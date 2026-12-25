@@ -42,6 +42,11 @@ names of the keys are copied in 1024 parts, each when it is written or before a 
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
 
+A replica that has to take all keys of its primary keeps the files of its last whole copy until the new keys are on disk:
+the journal that goes with these is called `journal.<n>.new` until then, and a start without their snapshot removes
+it. Meanwhile `SAVE`, `BGSAVE` and `BGREWRITEAOF` are errors there. In memory it has the keys already, and `INFO
+replication` says so: it can become the primary, and takes writes once they are on disk.
+
 Streams longer than 64 MB of entries keep the older entries in segment files under `<data dir>/kv/streams`
 and only their ids in memory (28 bytes an entry), so a stream may be larger than memory; reads of old
 entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry.
@@ -168,7 +173,9 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   notifications (`notify-keyspace-events`, expiry and eviction events included).
 - **Bitmaps, HyperLogLog, geo:** `SETBIT GETBIT BITCOUNT BITPOS BITOP BITFIELD BITFIELD_RO`, `PFADD PFCOUNT
   PFMERGE`, `GEOADD GEOHASH GEOPOS GEODIST GEORADIUS GEORADIUSBYMEMBER (and _RO) GEOSEARCH GEOSEARCHSTORE`
-- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua); the name of a library has at most 64 KB
+- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua); the name of a library has at most 64 KB. A
+  node of 1.3.2 or older reads the code of a library as text: bytes that are not UTF-8 are replaced there, as long as a
+  cluster is updated node by node, and after a return to such a version
 - **Databases and copies of values:** `SELECT 0..15 MOVE SWAPDB COPY ... DB`, `DUMP RESTORE`, `SORT SORT_RO`
 - **JSON:** the `JSON.*` commands of RedisJSON, with JSONPath and the legacy paths
 - **Search:** `FT.CREATE SEARCH AGGREGATE INFO DROPINDEX ALTER TAGVALS _LIST` of RediSearch 2.10 (dialect 1, TFIDF

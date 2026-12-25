@@ -71,6 +71,9 @@ pub trait Hooks: Send + Sync {
 /// The longest id a document may have: a hash with a longer key is in no index.
 pub const LONGEST_ID: usize = 512;
 
+const BETWEEN_COPIES: &str =
+    "ERR this replica takes the keys of its primary anew: the snapshot on disk stays until they are whole";
+
 /// A part of the hashes of the declared indices ([`Kv::hashes`]).
 #[derive(Default)]
 pub struct Hashes {
@@ -226,6 +229,22 @@ impl Drop for Rewriting {
     }
 }
 
+/// The keys are being replaced, see [`Kv::restore_as`].
+struct Replacing<'a>(&'a AtomicBool);
+
+impl<'a> Replacing<'a> {
+    fn new(on: &'a AtomicBool) -> Self {
+        on.store(true, Ordering::SeqCst);
+        Replacing(on)
+    }
+}
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The right of a primary to take writes, given by the masters for some time.
 #[derive(Clone, Copy)]
 struct Lease {
@@ -303,6 +322,8 @@ pub struct Kv {
     pub(crate) imports: std::sync::Mutex<Vec<migrate::Import>>,
     /// When slots were last cleared to be copied here (ms since the epoch).
     pub(crate) import_at: AtomicI64,
+    /// See [`Replacing`].
+    replacing: AtomicBool,
     /// Goes up when slots begin or end to move, or the owner of some changes.
     pub(crate) slots_gen: AtomicU64,
     /// About how many bytes the built documents of `FT.SEARCH` take.
@@ -533,6 +554,7 @@ impl Kv {
             has_caught_up: AtomicBool::new(false),
             imports: Default::default(),
             import_at: AtomicI64::new(0),
+            replacing: AtomicBool::new(false),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
             sentinel_view: RwLock::new(None),
@@ -972,8 +994,7 @@ impl Kv {
             ..Default::default()
         };
         // (first: half of the keys must not pass for all of them)
-        self.repl.reset("", 0);
-        self.outdated();
+        self.leave_history();
         let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
     }
 
@@ -1547,11 +1568,11 @@ impl Kv {
             r => r?,
         };
         refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        let _replacing = o.loading.then(|| Replacing::new(&self.replacing));
         if o.loading {
             // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
             // them must not be taken for all of them)
-            self.repl.reset("", 0);
-            self.outdated();
+            self.leave_history();
         }
         let done = refuse::whole(|| refuse::accepted(|| self.replace_all(paths, o)));
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
@@ -1666,6 +1687,16 @@ impl Kv {
         Ok(self.db.len())
     }
 
+    /// The keys are about to be of no history, and the files stay with the one they have: no snapshot sees one of the two
+    /// without the other.
+    fn leave_history(&self) {
+        // (the disk first, then the keys)
+        let _turn = self.aof.as_ref().map(|a| a.turn());
+        let _all = self.db.lock_all();
+        self.outdated();
+        self.repl.reset("", 0);
+    }
+
     /// The keys are replaced without records of that: see [`aof::Aof::outdated`].
     pub(crate) fn outdated(&self) {
         if let Some(a) = &self.aof {
@@ -1677,7 +1708,6 @@ impl Kv {
     /// already is of the state before. Ends early when `over`.
     pub(crate) fn settle_keys(self: &Arc<Self>, history: (&str, u64), over: &dyn Fn() -> bool) -> Result<(), String> {
         let Some(aof) = &self.aof else { return Ok(()) };
-        // (also after a snapshot that began while the keys were replaced: it has some of them)
         aof.outdated();
         loop {
             while aof.rewriting.load(Ordering::Relaxed) && !over() {
@@ -1695,28 +1725,73 @@ impl Kv {
         aof.flush(true).map_err(|e| e.to_string())
     }
 
-    /// Writes a snapshot now; the journal starts over after it.
+    /// Whether the files are the last whole copy this replica has: its keys are being replaced, or they were and are not
+    /// on disk yet, and only [`Kv::settle_keys`] knows when they are whole again and of which history. (One that became
+    /// the primary has what it has.)
+    fn between_copies(&self) -> bool {
+        self.aof.as_ref().is_some_and(|a| a.owed())
+            && (self.repl.replica.load(Ordering::SeqCst) || self.replacing.load(Ordering::SeqCst))
+    }
+
+    /// Writes a snapshot; the journal starts over after it. Without `wait` it is made by a thread of its own from the
+    /// start: that one waits for the disk before it has the state of the keys.
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
         self.rewrite_as(wait, None)
     }
 
     /// [`Kv::rewrite`] that says the keys are those of `history` (its id and the offset) instead of the one the store has
-    /// now.
-    pub(crate) fn rewrite_as(self: &Arc<Self>, wait: bool, history: Option<(&str, u64)>) -> Result<(), String> {
+    /// now; it waits.
+    fn rewrite_as(self: &Arc<Self>, wait: bool, history: Option<(&str, u64)>) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
         };
+        if history.is_none() && self.between_copies() {
+            return Err(BETWEEN_COPIES.into());
+        }
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
         // (however this ends, a panic or a thread that cannot start included)
         let busy = Rewriting(aof.clone());
+        if wait || history.is_some() {
+            return self.snapshot(busy, history, false);
+        }
+        let me = self.clone();
+        rdb_common::thread::Builder::new()
+            .name("kv-snapshot".into())
+            .spawn(move || {
+                if me.snapshot(busy, None, true).is_err() {
+                    aof.rewrite_failed.store(true, Ordering::SeqCst);
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
+    }
+
+    /// The work of [`Kv::rewrite_as`]. In the `background` it does not begin any more once the server stops: who waits for
+    /// that finds the journal at rest.
+    fn snapshot(&self, busy: Rewriting, history: Option<(&str, u64)>, background: bool) -> Result<(), String> {
+        let r = self.snapshot_as(&busy.0, history, background);
+        if let Err(e) = &r {
+            rdb_log(&format!("kv: snapshot failed: {e}"));
+        }
+        r
+    }
+
+    fn snapshot_as(&self, aof: &aof::Aof, history: Option<(&str, u64)>, background: bool) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("ERR journal rotation failed: {e}");
-        // (what the journal was given is written before the keys are locked: little is left to do then)
-        let _ = aof.flush(false);
         let turn = aof.turn();
+        if background && self.stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // (what the journal was given is written before the keys are locked: little is left to do then)
+        let _ = aof.flush_in(&turn, false);
         let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
+            // (once more: a replica may have begun to take new keys since)
+            if history.is_none() && self.between_copies() {
+                return Err(BETWEEN_COPIES.into());
+            }
             let old = aof.rotate().map_err(failed)?;
             let known = match history {
                 Some((id, off)) => vec![repl::history_record(id, off)],
@@ -1725,39 +1800,15 @@ impl Kv {
             (old, self.db.capture(&mut lk), known)
         };
         let gen = old.settle().map_err(failed)?;
-        drop(turn);
         let mut meta: Vec<MetaRec> = repl_rec.into_iter().map(MetaRec::Own).collect();
+        // (these change with a record in the journal, or, when all is replaced, by who had the turn first)
         meta.extend(self.meta_records());
-        let me = self.clone();
-        let job = move || {
-            let r = busy.0.write_snapshot(gen, &entries, meta);
-            drop(entries);
-            drop(busy);
-            match r {
-                Ok(()) => {
-                    if let Some(a) = &me.aof {
-                        a.whole_again(gen);
-                    }
-                    me.stats.dirty.store(0, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(e) => {
-                    rdb_log(&format!("kv: snapshot failed: {e}"));
-                    Err(format!("ERR snapshot failed: {e}"))
-                }
-            }
-        };
-        if wait {
-            job()
-        } else {
-            rdb_common::thread::Builder::new()
-                .name("kv-snapshot".into())
-                .spawn(move || {
-                    let _ = job();
-                })
-                .map(|_| ())
-                .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
-        }
+        drop(turn);
+        aof.write_snapshot(gen, &entries, meta)
+            .map_err(|e| format!("ERR snapshot failed: {e}"))?;
+        aof.whole_again(gen);
+        self.stats.dirty.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Runs a command as a trusted internal client (the HTTP API, stream sinks): no blocking, no authentication.
@@ -2384,21 +2435,20 @@ fn cron(kv: Arc<Kv>) {
             kv.db.recount();
         }
         if let Some(a) = &kv.aof {
-            // (what a failed sync lost of the journal is on disk again with a snapshot of all keys)
-            if a.lost() && tick >= later && tick.is_multiple_of(50) && !a.rewriting.load(Ordering::Relaxed) {
-                if let Err(e) = kv.rewrite(false) {
-                    rdb_log(&format!("kv: snapshot after a failed sync: {e}"));
-                    later = tick + 100;
-                }
+            if a.rewrite_failed.swap(false, Ordering::SeqCst) {
+                later = tick + 100;
             }
+            if tick < later || a.rewriting.load(Ordering::SeqCst) || kv.between_copies() {
+                continue;
+            }
+            // (what a failed sync lost of the journal is on disk again with a snapshot of all keys. A replica that became
+            // the primary before its keys were there takes writes once they are)
+            let lost = a.lost() && (tick.is_multiple_of(50) || a.owed());
             let size = a.journal_size();
             let min = kv.cfg.rewrite_min;
-            if min > 0
-                && tick >= later
-                && size >= min
-                && size >= 2 * a.snapshot_size.load(Ordering::Relaxed)
-                && !a.rewriting.load(Ordering::Relaxed)
-            {
+            let long = min > 0 && size >= min && size >= 2 * a.snapshot_size.load(Ordering::Relaxed);
+            // (only begun here: expired keys do not wait for the disk)
+            if lost || long {
                 if let Err(e) = kv.rewrite(false) {
                     rdb_log(&format!("kv: automatic snapshot: {e}"));
                     later = tick + 100;

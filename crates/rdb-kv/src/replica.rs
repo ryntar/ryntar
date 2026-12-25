@@ -68,7 +68,7 @@ impl Kv {
             loading: true,
             ..Default::default()
         };
-        self.outdated();
+        self.leave_history();
         if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], &o).reply {
             return Err(e);
         }
@@ -208,6 +208,10 @@ impl Kv {
                 if self.repl.continue_as(id) {
                     self.note_history();
                 }
+                // (the keys are those of an earlier sync that ended before they were on disk)
+                if self.aof.as_ref().is_some_and(|a| a.owed()) {
+                    self.settle_keys((id, o), &over)?;
+                }
                 o
             }
             ["+FULL", id, o] => {
@@ -233,10 +237,14 @@ impl Kv {
                     ..Default::default()
                 };
                 self.restore_as(std::slice::from_ref(&tmp.0), &o2).map_err(e)?;
-                // (first on disk, then known: with the new history and the old keys there this replica would go on from the
-                // wrong keys after a restart, and as the next primary it would serve them)
-                self.settle_keys((id, o), &over)?;
+                if !self.repl.replica.load(Relaxed) {
+                    return Ok(());
+                }
+                // (it has every record up to here, and says so at once: should the primary go now, this may be the only
+                // copy. On disk the older keys keep their own history until these are there, so a restart does not take
+                // the one for the other, and no write is acknowledged before)
                 self.repl.reset(id, o);
+                self.settle_keys((id, o), &over)?;
                 crate::rdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }

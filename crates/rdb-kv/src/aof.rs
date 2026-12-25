@@ -60,7 +60,79 @@ struct State {
     long: bool,
     /// See [`Aof::outdated`].
     outdated: bool,
+    /// The file goes on from a snapshot that is not on disk yet, and not from the files there are: a start without that
+    /// snapshot must not read it (see [`apart_path`]).
+    apart: bool,
 }
+
+/// A mutex that is given to who asked first. (The writer lets go of its locks and takes them again at once: with a plain
+/// mutex a snapshot, or a long record, could wait a minute for them while others write without a pause.)
+#[derive(Default)]
+struct Fair<T> {
+    line: Line,
+    of: Mutex<T>,
+}
+
+/// Drops the value first, then lets in who is next.
+pub struct Held<'a, T> {
+    of: std::sync::MutexGuard<'a, T>,
+    _place: Place<'a>,
+}
+
+/// The next number to give out, and the one whose turn it is.
+#[derive(Default)]
+struct Line(Mutex<(u64, u64)>, Condvar);
+
+struct Place<'a>(&'a Line);
+
+impl<T> Fair<T> {
+    fn new(of: T) -> Fair<T> {
+        Fair {
+            line: Line::default(),
+            of: Mutex::new(of),
+        }
+    }
+
+    fn lock(&self) -> Held<'_, T> {
+        let mut st = self.line.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mine = st.0;
+        st.0 += 1;
+        let st = self
+            .line
+            .1
+            .wait_while(st, |s| s.1 != mine)
+            .unwrap_or_else(|p| p.into_inner());
+        drop(st);
+        let place = Place(&self.line);
+        Held {
+            of: self.of.lock().unwrap_or_else(|p| p.into_inner()),
+            _place: place,
+        }
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap_or_else(|p| p.into_inner()).1 += 1;
+        self.0 .1.notify_all();
+    }
+}
+
+impl<T> std::ops::Deref for Held<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.of
+    }
+}
+
+impl<T> std::ops::DerefMut for Held<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.of
+    }
+}
+
+/// See [`Aof::turn`].
+pub type Turn<'a> = Held<'a, ()>;
 
 /// What of the current file is good.
 struct Written {
@@ -82,13 +154,15 @@ pub struct Aof {
     more: Condvar,
     /// Held while a buffer is written and put on disk, and by who is about to rotate: that one waits for it before it
     /// locks the keys, not after. Taken before every other lock.
-    turn: Mutex<()>,
+    turn: Fair<()>,
     /// Held while the writer writes a buffer, and by a rotation.
-    wlock: Mutex<Written>,
+    wlock: Fair<Written>,
     /// The last sequence number on disk (fsynced for `always`).
     synced: Mutex<u64>,
     done: Condvar,
     pub rewriting: AtomicBool,
+    /// The last snapshot in the background failed: the next one waits a while. Taken by who starts them.
+    pub rewrite_failed: AtomicBool,
     /// Size of the last snapshot, for the automatic rewrite.
     pub snapshot_size: AtomicU64,
     pub last_save: AtomicU64,
@@ -102,14 +176,26 @@ fn journal_path(dir: &Path, gen: u64) -> PathBuf {
     dir.join(format!("journal.{gen}.resp"))
 }
 
+/// Where journal `gen` is until the snapshot it goes on from is on disk, when that one takes the place of keys no record
+/// leads away from. A start that finds the older files reads those alone, and is where they were.
+fn apart_path(dir: &Path, gen: u64) -> PathBuf {
+    dir.join(format!("journal.{gen}{APART}"))
+}
+
+const APART: &str = ".new";
+
 /// Journals in the directory, by generation.
 fn journals(dir: &Path) -> io::Result<Vec<u64>> {
+    named(dir, ".resp")
+}
+
+fn named(dir: &Path, end: &str) -> io::Result<Vec<u64>> {
     let mut v = Vec::new();
     for e in fs::read_dir(dir)? {
         let n = e?.file_name().to_string_lossy().to_string();
         if let Some(g) = n
             .strip_prefix("journal.")
-            .and_then(|r| r.strip_suffix(".resp"))
+            .and_then(|r| r.strip_suffix(end))
             .and_then(|g| g.parse().ok())
         {
             v.push(g);
@@ -322,7 +408,7 @@ impl Replay {
                     f.sync_all()?;
                 }
                 self.aof.st.lock().unwrap_or_else(|p| p.into_inner()).size = end;
-                self.aof.wlock.lock().unwrap_or_else(|p| p.into_inner()).len = end;
+                self.aof.wlock.lock().len = end;
             }
         }
         Ok(())
@@ -351,6 +437,15 @@ impl Aof {
                 }
             }
         }
+        for g in named(dir, APART)? {
+            let (from, to) = (apart_path(dir, g), journal_path(dir, g));
+            // (its snapshot is there: the process ended before it got its name)
+            if has_snapshot && g == first_gen && !to.exists() {
+                fs::rename(from, to)?;
+            } else {
+                let _ = fs::remove_file(from);
+            }
+        }
         let gens = journals(dir)?;
         let live: Vec<u64> = gens.iter().copied().filter(|&g| g >= first_gen).collect();
         let last = live.last().copied().unwrap_or(first_gen);
@@ -374,10 +469,11 @@ impl Aof {
                 size,
                 long: false,
                 outdated: false,
+                apart: false,
             }),
             more: Condvar::new(),
-            turn: Mutex::new(()),
-            wlock: Mutex::new(Written {
+            turn: Fair::default(),
+            wlock: Fair::new(Written {
                 len: size,
                 torn: false,
                 unsynced: false,
@@ -386,6 +482,7 @@ impl Aof {
             synced: Mutex::new(0),
             done: Condvar::new(),
             rewriting: AtomicBool::new(false),
+            rewrite_failed: AtomicBool::new(false),
             snapshot_size: AtomicU64::new(snapshot_size),
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
@@ -449,7 +546,7 @@ impl Aof {
 
     /// [`Aof::append`] of `len` bytes, straight to the file. If that fails they wait in the buffer, as others do.
     fn append_long(&self, recs: &[Vec<Bytes>], len: u64) -> u64 {
-        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.wlock.lock();
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
         let r = Aof::put(&mut st.file, &mut w, &st.buf).and_then(|()| {
@@ -556,8 +653,12 @@ impl Aof {
     /// Writes the buffer to the file, with `fsync` when `sync` or when writes wait for it (`always`). After an error
     /// nothing is lost: the buffer waits for the next try.
     pub fn flush(&self, sync: bool) -> io::Result<()> {
-        let _turn = self.turn();
-        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        self.flush_in(&self.turn(), sync)
+    }
+
+    /// [`Aof::flush`] by who has the turn.
+    pub fn flush_in(&self, _turn: &Turn, sync: bool) -> io::Result<()> {
+        let mut w = self.wlock.lock();
         let (buf, seq, gen, mut file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
             let f = st.file.try_clone()?;
@@ -591,9 +692,15 @@ impl Aof {
     }
 
     /// Waits until nothing is written or put on disk; nothing is as long as this is kept. To be called before the keys
-    /// are locked for [`Aof::rotate`].
-    pub fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(|p| p.into_inner())
+    /// are locked for [`Aof::rotate`]. Who asks first gets it first.
+    pub fn turn(&self) -> Turn<'_> {
+        self.turn.lock()
+    }
+
+    /// Whether the files are of other keys than those there are, see [`Aof::outdated`]: until a snapshot is on disk.
+    pub fn owed(&self) -> bool {
+        let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.outdated || st.apart
     }
 
     /// Whether a sync failed since the last snapshot, or the files are [`Aof::outdated`].
@@ -602,9 +709,10 @@ impl Aof {
     }
 
     /// The keys are not those of the files any more, and no record says so: a snapshot of them is owed. Until there is
-    /// one no write is acknowledged, and none goes to the files: a restart would add it to the old keys.
+    /// one no write is acknowledged, and none goes to the files: they stay what they are, the keys there were with their
+    /// history, and a restart before that snapshot is on disk finds them so.
     pub fn outdated(&self) {
-        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.wlock.lock();
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         w.sync_failed_in = st.gen;
         st.outdated = true;
@@ -617,7 +725,7 @@ impl Aof {
 
     /// The snapshot that journal `gen` goes on from is on disk: nothing of what a failed sync lost is needed any more.
     pub fn whole_again(&self, gen: u64) {
-        let w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let w = self.wlock.lock();
         // (`unsynced` of the file of `gen` stays: its next sync says how it is)
         if !self.lost() || self.st.lock().unwrap_or_else(|p| p.into_inner()).gen != gen {
             return;
@@ -630,22 +738,21 @@ impl Aof {
     /// Starts a new journal file: what follows goes there. Called while every shard is locked; the old file is only
     /// on disk after [`Rotated::settle`], and nothing is written to the new one until then.
     pub fn rotate(&self) -> io::Result<Rotated<'_>> {
-        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = self.wlock.lock();
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
-        if st.outdated {
-            // (what follows belongs to the snapshot that is made now. A restart that does not find it has the old keys, and
-            // these are of no history then: no primary goes on from there)
-            resp::encode_cmd(&mut st.buf, &crate::repl::history_record("", 0));
-        }
         Aof::put(&mut st.file, &mut w, &st.buf)?;
         st.buf.clear();
-        st.outdated = false;
         let gen = st.gen + 1;
-        let new = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(journal_path(&self.dir, gen))?;
+        // (what follows belongs to the snapshot that is made now, not to the keys of the older files)
+        let apart = st.outdated || st.apart;
+        let path = match apart {
+            true => apart_path(&self.dir, gen),
+            false => journal_path(&self.dir, gen),
+        };
+        let new = OpenOptions::new().create(true).append(true).open(path)?;
+        st.outdated = false;
+        st.apart = apart;
         let old = std::mem::replace(&mut st.file, new);
         w.len = 0;
         st.gen = gen;
@@ -683,14 +790,31 @@ impl Aof {
         drop(f);
         let dst = self.dir.join("snapshot.resp");
         fs::rename(&tmp, &dst)?;
+        // (first: with the next journal in its place and the older snapshot there, its records would go to the wrong keys)
         sync_dir(&self.dir)?;
+        self.join(gen)?;
         self.snapshot_size
             .store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
         self.last_save.store(now_secs(), Ordering::Relaxed);
         for g in journals(&self.dir)?.into_iter().filter(|&g| g < gen) {
             let _ = fs::remove_file(journal_path(&self.dir, g));
         }
+        for g in named(&self.dir, APART)?.into_iter().filter(|&g| g < gen) {
+            let _ = fs::remove_file(apart_path(&self.dir, g));
+        }
         Ok(())
+    }
+
+    /// The snapshot that journal `gen` goes on from is on disk: it is one of the files from now on.
+    fn join(&self, gen: u64) -> io::Result<()> {
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        if !st.apart || st.gen != gen {
+            return Ok(());
+        }
+        fs::rename(apart_path(&self.dir, gen), journal_path(&self.dir, gen))?;
+        st.apart = false;
+        drop(st);
+        sync_dir(&self.dir)
     }
 }
 
@@ -839,7 +963,7 @@ fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// A journal file that was just replaced by the next one.
 pub struct Rotated<'a> {
     aof: &'a Aof,
-    w: std::sync::MutexGuard<'a, Written>,
+    w: Held<'a, Written>,
     old: File,
     seq: u64,
     pub gen: u64,
@@ -1037,7 +1161,7 @@ mod tests {
         // (as `flush` and `Rotated::settle` leave it)
         a.lost.store(true, Ordering::Relaxed);
         a.failed.store(true, Ordering::Relaxed);
-        a.wlock.lock().unwrap().sync_failed_in = 1;
+        a.wlock.lock().sync_failed_in = 1;
         let seq = a.append(&[rec("SET b 1")]);
         a.flush(true).unwrap();
         assert!(!a.wait(seq) && a.refusal().is_some());
@@ -1136,16 +1260,68 @@ mod tests {
         let seq = a.append(&[rec("SET c 1")]);
         a.flush(true).unwrap();
         assert!(!a.wait(seq));
-        // (the snapshot was not finished)
-        assert_eq!(all(&d), ["SET a 1", "RYNTAR.REPL id 5", "RYNTAR.REPL  0", "SET c 1"]);
+        // (the snapshot was not finished: a start finds the old keys as they were, and nothing else)
+        let old = ["SET a 1", "RYNTAR.REPL id 5"];
+        let copy = |to: &Path| {
+            let _ = fs::remove_dir_all(to);
+            fs::create_dir_all(to).unwrap();
+            for e in fs::read_dir(&d).unwrap() {
+                let e = e.unwrap().path();
+                fs::copy(&e, to.join(e.file_name().unwrap())).unwrap();
+            }
+        };
+        let c = temp("owed-copy");
+        copy(&c);
+        assert_eq!(all(&c), old);
+        // (nor after a snapshot that failed, and another one)
+        assert!(a.owed());
+        let gen2 = a.rotate().unwrap().settle().unwrap();
+        a.append(&[rec("SET d 1")]);
+        a.flush(true).unwrap();
+        copy(&c);
+        assert_eq!(all(&c), old);
+        assert_eq!(gen2, gen + 1);
         let db = crate::db::Db::new();
         let none = db.capture(&mut db.lock_all());
-        a.write_snapshot(gen, &none, Vec::new()).unwrap();
-        a.whole_again(gen);
+        a.write_snapshot(gen2, &none, Vec::new()).unwrap();
+        assert!(!a.owed());
+        // (the process ends between the two names)
+        copy(&c);
+        fs::rename(journal_path(&c, gen2), apart_path(&c, gen2)).unwrap();
+        assert_eq!(all(&c), ["SET d 1"]);
+        a.whole_again(gen2);
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
-        assert_eq!(all(&d), ["SET c 1"]);
-        let _ = fs::remove_dir_all(&d);
+        assert_eq!(all(&d), ["SET d 1"]);
+        for d in [&d, &c] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// Who takes it without a pause does not keep others waiting.
+    #[test]
+    fn a_fair_lock_is_given_in_order() {
+        let t = Arc::new(Fair::<()>::default());
+        let first = t.lock();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut all = Vec::new();
+        for i in 0..5 {
+            let (t2, o) = (t.clone(), order.clone());
+            all.push(rdb_common::thread::spawn(move || {
+                let _held = t2.lock();
+                o.lock().unwrap().push(i);
+            }));
+            while t.line.0.lock().unwrap().0 < i + 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(first);
+        // (the last in the line, however fast it asks again)
+        drop(t.lock());
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3, 4]);
+        for h in all {
+            h.join().unwrap();
+        }
     }
 
     /// A slow disk holds up the snapshot, not the commands.
