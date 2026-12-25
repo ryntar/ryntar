@@ -2635,6 +2635,16 @@ impl Clause for TextClause {
         let mut cs = terms.iter().map(|t| t.cursor()).collect::<EsResult<Vec<_>>>()?;
         let mut words = vec![0u64; (ROWS / 64) as usize];
         let mut n = 0;
+        // a term far more frequent than the others: how many rows it has is known, and it is looked at only where the
+        // others are
+        let mut common = None;
+        if let Some((i, t)) = terms.iter().enumerate().max_by_key(|(_, t)| t.df()) {
+            let others = terms.iter().map(|t| t.df()).sum::<u64>() - t.df();
+            if others.saturating_mul(16) < t.df() {
+                n = live_df(t, deletes)?;
+                common = Some(cs.swap_remove(i));
+            }
+        }
         // (the parts without a row of any term are passed over)
         while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < self.rows) {
             crate::util::paced(1024);
@@ -2646,10 +2656,22 @@ impl Clause for TextClause {
             for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
                 words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
             }
+            if let Some(c) = &mut common {
+                for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
+                    let mut left = *w;
+                    while left != 0 {
+                        let row = lo + i as u32 * 64 + left.trailing_zeros();
+                        if c.advance(row) == row {
+                            *w &= !(left & left.wrapping_neg());
+                        }
+                        left &= left - 1;
+                    }
+                }
+            }
             n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
             words.fill(0);
         }
-        cs.iter().try_for_each(|c| c.status())?;
+        cs.iter().chain(&common).try_for_each(|c| c.status())?;
         Ok(Some(n))
     }
 
@@ -3285,6 +3307,13 @@ mod tests {
         );
         let mut asked = 0;
         for i in 0..240 {
+            if i == 120 {
+                let b: String = (0..rows)
+                    .step_by(7)
+                    .map(|r| format!("{{\"delete\":{{\"_id\":\"{r}\"}}}}\n"))
+                    .collect();
+                assert_eq!(http(&s, "POST", "/w/_bulk?refresh=true", b.as_bytes()).0, 200);
+            }
             let n = 1 + rnd(4);
             let w: Vec<u64> = (0..n).map(|_| rnd(if i % 2 == 0 { 4 } else { 30 })).collect();
             let word = |i: &u64| format!("w{i}");
@@ -3322,6 +3351,20 @@ mod tests {
             for size in [1, 10, 100] {
                 assert_eq!(ask(size), all[..size.min(all.len())], "{size} of {q}");
             }
+            // (counted without scores, and as the scored matches are gone through)
+            let total = |size: usize| {
+                let body = json!({"size": size, "track_total_hits": true, "query": q});
+                http(
+                    &s,
+                    "POST",
+                    "/w/_search?request_cache=false",
+                    body.to_string().as_bytes(),
+                )
+                .1["hits"]["total"]
+                    .clone()
+            };
+            assert_eq!(total(0), total(1), "{q}");
+            assert!(all.len() == 10_000 || total(0)["value"] == all.len(), "{q}");
             asked += usize::from(all.len() > 100);
         }
         assert!(asked > 100, "{asked}");

@@ -1437,10 +1437,17 @@ impl<'a> PostingsCursor<'a> {
             } else {
                 docs.partition_point(|&d| d < hi)
             };
+            // (a word is written once for all its neighbours: of a frequent term several are in one)
+            let (mut at, mut bits) = (0, 0u64);
             for &d in &docs[..k] {
-                let at = d - base;
-                words[(at / 64) as usize] |= 1 << (at % 64);
+                let d = d - base;
+                if (d / 64) as usize != at {
+                    words[at] |= bits;
+                    (at, bits) = ((d / 64) as usize, 0);
+                }
+                bits |= 1 << (d % 64);
             }
+            words[at] |= bits;
             if !whole {
                 self.i += k;
                 self.doc = self.docs[self.i];
