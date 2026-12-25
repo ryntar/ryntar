@@ -5,7 +5,7 @@ use rdb_common::btree::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 pub const SHARD_BITS: u32 = 10;
 pub const SHARDS: usize = 1 << SHARD_BITS;
@@ -51,9 +51,55 @@ enum Bucket {
     Many(Vec<Entry>),
 }
 
+/// The entries of a shard at the moment of a [`Capture`].
+type Part = Arc<Vec<Entry>>;
+
+/// What the shards leave for a [`Capture`] that has not come to them yet.
+struct Left {
+    parts: Vec<Mutex<Option<Part>>>,
+    /// There was no memory for the entries of a shard that had to change.
+    short: AtomicBool,
+}
+
+/// All entries as they are at one moment, for a snapshot. Taking it costs next to nothing: each shard is copied when it
+/// is read ([`Capture::part`]) or before it changes first, whichever comes first. The names are copied, the values are
+/// shared. Where there is no memory for a copy the capture fails, as a `fork` of Redis does, and the commands go on.
+pub(crate) struct Capture {
+    shards: Arc<[Mutex<Shard>]>,
+    left: Arc<Left>,
+}
+
+impl Capture {
+    pub const PARTS: usize = SHARDS;
+
+    /// The entries of shard `i`. Each can be had once.
+    pub fn part(&self, i: usize) -> Result<Part, String> {
+        const NO_ROOM: &str = "there is no memory for a snapshot now";
+        {
+            let mut g = self.shards[i].lock().unwrap_or_else(|p| p.into_inner());
+            let mine = |w: &Weak<Left>| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&self.left));
+            if g.captures.iter().any(mine) {
+                crate::refuse::fits(g.copy_size()).map_err(|e| format!("{NO_ROOM}: {e}"))?;
+                let all = g.copy();
+                g.captures.retain(|w| !mine(w));
+                return Ok(all);
+            }
+        }
+        if self.left.short.load(Ordering::Acquire) {
+            return Err(NO_ROOM.into());
+        }
+        let part = self.left.parts[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+        part.ok_or_else(|| "a part of the keys was taken already".into())
+    }
+}
+
 #[derive(Default)]
 pub struct Shard {
+    /// Its number.
+    at: usize,
     map: BTreeMap<u64, Bucket>,
+    /// The captures that have to get the entries before they change.
+    captures: Vec<Weak<Left>>,
     /// Keys with an expiry.
     pub volatile: usize,
     pub count: usize,
@@ -88,6 +134,43 @@ impl SlotCounts {
 const GONE: usize = 64;
 
 impl Shard {
+    fn copy(&self) -> Part {
+        let mut all = Vec::with_capacity(self.count);
+        all.extend(self.all().cloned());
+        Arc::new(all)
+    }
+    /// The memory of [`Shard::copy`].
+    fn copy_size(&self) -> usize {
+        self.count * std::mem::size_of::<Entry>() + self.all().map(|e| e.key.len() + 16).sum::<usize>()
+    }
+    /// Called before anything changes in here: the captures get what there is.
+    #[inline]
+    fn changes(&mut self) {
+        if !self.captures.is_empty() {
+            self.leave();
+        }
+    }
+    #[cold]
+    fn leave(&mut self) {
+        // (one whose reader is gone needs nothing)
+        let waiting: Vec<Arc<Left>> = self.captures.iter().filter_map(Weak::upgrade).collect();
+        if !waiting.is_empty() {
+            let bytes = self.copy_size();
+            // (it is no part of what the command asked for, which is not refused for it)
+            if crate::refuse::left() < bytes {
+                waiting.iter().for_each(|w| w.short.store(true, Ordering::Release));
+            } else {
+                crate::refuse::found(bytes);
+                self.give(&waiting, crate::refuse::accepted(|| self.copy()));
+            }
+        }
+        self.captures.clear();
+    }
+    fn give(&self, to: &[Arc<Left>], all: Part) {
+        for w in to {
+            *w.parts[self.at].lock().unwrap_or_else(|p| p.into_inner()) = Some(all.clone());
+        }
+    }
     pub fn get(&self, h: u64, key: &[u8]) -> Option<&Entry> {
         match self.map.get(&h)? {
             Bucket::One(e) => (e.key == key).then_some(e),
@@ -95,6 +178,11 @@ impl Shard {
         }
     }
     pub fn get_mut(&mut self, h: u64, key: &[u8]) -> Option<&mut Entry> {
+        self.changes();
+        self.accessed(h, key)
+    }
+    /// The entry, of which only the time and the number of accesses may be changed: no capture needs those.
+    pub fn accessed(&mut self, h: u64, key: &[u8]) -> Option<&mut Entry> {
         match self.map.get_mut(&h)? {
             Bucket::One(e) => (e.key == key).then_some(e),
             Bucket::Many(v) => v.iter_mut().find(|e| e.key == key),
@@ -102,6 +190,7 @@ impl Shard {
     }
     /// Puts `e` in place of the entry of its key; returns the old one.
     pub fn insert(&mut self, h: u64, e: Entry) -> Option<Entry> {
+        self.changes();
         // (every key comes in here, those of the journal, a snapshot or a primary too)
         let db = crate::dbs::of(&e.key);
         if db != 0 {
@@ -196,6 +285,7 @@ impl Shard {
     }
     /// Removes an entry of the hash `h` whose key is one of `which`.
     pub fn remove_any(&mut self, h: u64, which: impl Fn(&[u8]) -> bool) -> Option<Entry> {
+        self.changes();
         let key = match self.map.get(&h)? {
             Bucket::One(e) => which(&e.key).then(|| e.key.clone()),
             Bucket::Many(v) => v.iter().find(|e| which(&e.key)).map(|e| e.key.clone()),
@@ -203,6 +293,7 @@ impl Shard {
         self.remove(h, &key)
     }
     pub fn remove(&mut self, h: u64, key: &[u8]) -> Option<Entry> {
+        self.changes();
         let out = match self.map.get_mut(&h)? {
             Bucket::One(e) => {
                 if e.key != key {
@@ -270,6 +361,7 @@ impl Shard {
         }
         // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
+        let waiting: Vec<Arc<Left>> = self.captures.drain(..).filter_map(|w| w.upgrade()).collect();
         if let Some(g) = &mut self.gone {
             for (h, b) in &old {
                 g[*h as usize % GONE] = match b {
@@ -278,7 +370,16 @@ impl Shard {
                 };
             }
         }
-        if old.len() > 10_000 {
+        // (nobody else needs them: no copy)
+        if !waiting.is_empty() && crate::refuse::left() < old.len() * std::mem::size_of::<Entry>() {
+            waiting.iter().for_each(|w| w.short.store(true, Ordering::Release));
+        } else if !waiting.is_empty() {
+            let all = old.into_values().flat_map(|b| match b {
+                Bucket::One(e) => vec![e],
+                Bucket::Many(v) => v,
+            });
+            self.give(&waiting, Arc::new(all.collect()));
+        } else if old.len() > 10_000 {
             let _ = rdb_common::thread::Builder::new()
                 .name("kv-free".into())
                 .spawn(move || drop(old));
@@ -286,6 +387,7 @@ impl Shard {
     }
     /// [`Shard::clear`], with each entry given to `each`: it may keep the key without a copy of it.
     pub fn clear_into(&mut self, mut each: impl FnMut(Entry)) {
+        self.changes();
         self.count = 0;
         self.mem = 0;
         self.volatile = 0;
@@ -324,7 +426,7 @@ impl Shard {
 }
 
 pub struct Db {
-    shards: Vec<Mutex<Shard>>,
+    shards: Arc<[Mutex<Shard>]>,
     hasher: RandomState,
     ver: AtomicU64,
     /// Bumped by `FLUSHDB` and `FLUSHALL`: every watched key counts as modified.
@@ -349,7 +451,14 @@ impl Default for Db {
 impl Db {
     pub fn new() -> Db {
         Db {
-            shards: (0..SHARDS).map(|_| Mutex::new(Shard::default())).collect(),
+            shards: (0..SHARDS)
+                .map(|at| {
+                    Mutex::new(Shard {
+                        at,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
             hasher: RandomState::new(),
             ver: AtomicU64::new(now_us()),
             epoch: AtomicU64::new(0),
@@ -457,6 +566,23 @@ impl Db {
         let start = guards.iter().map(|g| g.mem).sum();
         Locked { idx, guards, start }
     }
+    /// All entries as they are now; `lk` has every shard.
+    pub(crate) fn capture(&self, lk: &mut Locked) -> Capture {
+        debug_assert!(lk.all());
+        let left = Arc::new(Left {
+            parts: (0..SHARDS).map(|_| Mutex::new(None)).collect(),
+            short: AtomicBool::new(false),
+        });
+        for g in lk.shards() {
+            // (those of readers that gave up)
+            g.captures.retain(|w| w.strong_count() > 0);
+            g.captures.push(Arc::downgrade(&left));
+        }
+        Capture {
+            shards: self.shards.clone(),
+            left,
+        }
+    }
     pub fn len(&self) -> usize {
         (0..SHARDS).map(|i| self.shard(i).count).sum()
     }
@@ -515,5 +641,76 @@ impl<'a> Locked<'a> {
     }
     pub fn all(&self) -> bool {
         self.idx.len() == SHARDS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put(db: &Db, k: &str, v: &str) {
+        let (key, h) = (k.as_bytes().to_vec(), db.hash(k.as_bytes()));
+        let e = Entry::new(key, Value::Str(v.as_bytes().to_vec()), 0, 1, 0);
+        db.lock(std::iter::once(k.as_bytes())).shard(h).insert(h, e);
+    }
+
+    fn read(c: &Capture) -> Vec<(String, String)> {
+        let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+        let mut out = Vec::new();
+        for i in 0..Capture::PARTS {
+            for e in c.part(i).unwrap().iter() {
+                if let Value::Str(s) = &*e.val {
+                    out.push((text(&e.key), text(s)));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// A capture has the keys of its moment, whatever happens to them before they are read.
+    #[test]
+    fn a_capture_has_the_keys_of_its_moment() {
+        let db = Db::new();
+        let name = |i: usize| format!("k{i:04}");
+        (0..3000).for_each(|i| put(&db, &name(i), "1"));
+        let first = db.capture(&mut db.lock_all());
+        for i in 0..1000 {
+            let k = name(i);
+            let h = db.hash(k.as_bytes());
+            let mut lk = db.lock(std::iter::once(k.as_bytes()));
+            match i % 3 {
+                0 => drop(lk.shard(h).remove(h, k.as_bytes())),
+                1 => {
+                    let e = lk.shard(h).get_mut(h, k.as_bytes()).unwrap();
+                    if let Value::Str(s) = Arc::make_mut(&mut e.val) {
+                        s.push(b'2');
+                    }
+                }
+                _ => {
+                    drop(lk);
+                    put(&db, &format!("new{i}"), "3");
+                }
+            }
+        }
+        // (one that nobody reads is no burden)
+        drop(db.capture(&mut db.lock_all()));
+        let second = db.capture(&mut db.lock_all());
+        db.lock_all().shards().for_each(|g| g.clear());
+        put(&db, "last", "4");
+        let old: Vec<_> = (0..3000).map(|i| (name(i), "1".to_string())).collect();
+        assert_eq!(read(&first), old);
+        let now = read(&second);
+        assert_eq!(now.len(), 3000 - 334 + 333);
+        assert_eq!(now.iter().filter(|e| e.1 == "12").count(), 333);
+        assert!(!now.iter().any(|e| e.0 == "last"));
+        assert!(first.part(0).is_err());
+        assert!((0..SHARDS).all(|i| db.shard(i).captures.is_empty()));
+        // (what is only read, and when, needs no copy)
+        let third = db.capture(&mut db.lock_all());
+        let h = db.hash(b"last");
+        db.shard(Db::shard_of(h)).accessed(h, b"last").unwrap().lru = 7;
+        assert_eq!(db.shard(Db::shard_of(h)).captures.len(), 1);
+        assert_eq!(read(&third), [("last".to_string(), "4".to_string())]);
     }
 }

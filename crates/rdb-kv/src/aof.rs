@@ -6,7 +6,7 @@
 //! the order they happened. A thread writes the buffer to the file: at once and with `fsync` before the reply for
 //! `always` (one `fsync` serves every command waiting, the group commit), with an `fsync` each second for
 //! `everysec`, and leaving it to the system for `no`.
-use crate::db::Entry;
+use crate::db::{Capture, Entry};
 use crate::resp::{self, Parsed, Part, Reply};
 use crate::types::{Bytes, Value};
 use std::fs::{self, File, OpenOptions};
@@ -58,6 +58,8 @@ struct State {
     size: u64,
     /// A record went past the buffer ([`Aof::append_long`]): it still has to reach the disk.
     long: bool,
+    /// See [`Aof::outdated`].
+    outdated: bool,
 }
 
 /// What of the current file is good.
@@ -78,6 +80,9 @@ pub struct Aof {
     st: Mutex<State>,
     /// Signals the writer that something was appended.
     more: Condvar,
+    /// Held while a buffer is written and put on disk, and by who is about to rotate: that one waits for it before it
+    /// locks the keys, not after. Taken before every other lock.
+    turn: Mutex<()>,
     /// Held while the writer writes a buffer, and by a rotation.
     wlock: Mutex<Written>,
     /// The last sequence number on disk (fsynced for `always`).
@@ -368,8 +373,10 @@ impl Aof {
                 seq: 0,
                 size,
                 long: false,
+                outdated: false,
             }),
             more: Condvar::new(),
+            turn: Mutex::new(()),
             wlock: Mutex::new(Written {
                 len: size,
                 torn: false,
@@ -396,13 +403,24 @@ impl Aof {
         Fsync::from_u8(self.fsync.load(Ordering::Relaxed))
     }
     pub fn set_fsync(&self, f: Fsync) {
-        self.fsync.store(f as u8, Ordering::Relaxed);
+        self.fsync.store(f as u8, Ordering::SeqCst);
+        // (nobody waits for the disk any more)
+        let _synced = self.synced.lock().unwrap_or_else(|p| p.into_inner());
+        self.done.notify_all();
     }
 
     /// Appends records; returns the sequence number to wait for (`always`).
     pub fn append(&self, recs: &[Vec<Bytes>]) -> u64 {
         if recs.is_empty() {
             return 0;
+        }
+        {
+            // (a snapshot of the keys comes that has this)
+            let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+            if st.outdated {
+                st.seq += 1;
+                return st.seq;
+            }
         }
         // (what is long goes to the file from here: beside the values there may be no room for it once more)
         const LONG: u64 = AT_ONCE as u64;
@@ -468,11 +486,12 @@ impl Aof {
             return true;
         }
         let g = self.synced.lock().unwrap_or_else(|p| p.into_inner());
+        let always = || self.fsync() == Fsync::Always;
         let g = self
             .done
-            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed))
+            .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed) && always())
             .unwrap_or_else(|p| p.into_inner());
-        *g >= seq
+        *g >= seq || !self.failed.load(Ordering::Relaxed) && !always()
     }
 
     /// Why no more is written: the last write of the journal failed (`MISCONF`, as Redis answers).
@@ -534,9 +553,10 @@ impl Aof {
         Ok(())
     }
 
-    /// Writes the buffer to the file, with `fsync` when `sync`. After an error nothing is lost: the buffer waits
-    /// for the next try.
+    /// Writes the buffer to the file, with `fsync` when `sync` or when writes wait for it (`always`). After an error
+    /// nothing is lost: the buffer waits for the next try.
     pub fn flush(&self, sync: bool) -> io::Result<()> {
+        let _turn = self.turn();
         let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let (buf, seq, gen, mut file) = {
             let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
@@ -549,7 +569,8 @@ impl Aof {
             st.buf.extend(later);
             return Err(e);
         }
-        if sync && w.unsynced {
+        // (looked at now that the buffer is taken: who appended to it may count on a setting that is newer than `sync`)
+        if (sync || self.fsync() == Fsync::Always) && w.unsynced {
             if let Err(e) = file.sync_data() {
                 w.sync_failed_in = gen;
                 self.lost.store(true, Ordering::Relaxed);
@@ -562,16 +583,36 @@ impl Aof {
         }
         self.failed.store(false, Ordering::Relaxed);
         let mut s = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        if seq > *s {
+        if seq > *s && !w.unsynced {
             *s = seq;
         }
         self.done.notify_all();
         Ok(())
     }
 
-    /// Whether a sync failed since the last snapshot.
+    /// Waits until nothing is written or put on disk; nothing is as long as this is kept. To be called before the keys
+    /// are locked for [`Aof::rotate`].
+    pub fn turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether a sync failed since the last snapshot, or the files are [`Aof::outdated`].
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
+    }
+
+    /// The keys are not those of the files any more, and no record says so: a snapshot of them is owed. Until there is
+    /// one no write is acknowledged, and none goes to the files: a restart would add it to the old keys.
+    pub fn outdated(&self) {
+        let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+        w.sync_failed_in = st.gen;
+        st.outdated = true;
+        drop(st);
+        self.lost.store(true, Ordering::Relaxed);
+        self.failed.store(true, Ordering::Relaxed);
+        drop(w);
+        self.done.notify_all();
     }
 
     /// The snapshot that journal `gen` goes on from is on disk: nothing of what a failed sync lost is needed any more.
@@ -592,8 +633,14 @@ impl Aof {
         let mut w = self.wlock.lock().unwrap_or_else(|p| p.into_inner());
         let mut st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         let st = &mut *st;
+        if st.outdated {
+            // (what follows belongs to the snapshot that is made now. A restart that does not find it has the old keys, and
+            // these are of no history then: no primary goes on from there)
+            resp::encode_cmd(&mut st.buf, &crate::repl::history_record("", 0));
+        }
         Aof::put(&mut st.file, &mut w, &st.buf)?;
         st.buf.clear();
+        st.outdated = false;
         let gen = st.gen + 1;
         let new = OpenOptions::new()
             .create(true)
@@ -617,7 +664,7 @@ impl Aof {
     }
 
     /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`.
-    pub(crate) fn write_snapshot(&self, gen: u64, entries: Vec<Entry>, meta: Vec<crate::MetaRec>) -> io::Result<()> {
+    pub(crate) fn write_snapshot(&self, gen: u64, entries: &Capture, meta: Vec<crate::MetaRec>) -> io::Result<()> {
         let tmp = self.dir.join("snapshot.tmp");
         let mut f = io::BufWriter::new(File::create(&tmp)?);
         let mut buf = Vec::new();
@@ -626,8 +673,10 @@ impl Aof {
         for r in &meta {
             r.write(&mut f)?;
         }
-        for e in entries {
-            write_entry(&mut f, &e)?;
+        for i in 0..Capture::PARTS {
+            for e in entries.part(i).map_err(io::Error::other)?.iter() {
+                write_entry(&mut f, e)?;
+            }
         }
         let f = f.into_inner().map_err(|e| e.into_error())?;
         f.sync_all()?;
@@ -994,7 +1043,9 @@ mod tests {
         assert!(!a.wait(seq) && a.refusal().is_some());
         let gen = a.rotate().unwrap().settle().unwrap();
         assert!(!a.wait(seq) && a.refusal().is_some());
-        a.write_snapshot(gen, Vec::new(), Vec::new()).unwrap();
+        let db = crate::db::Db::new();
+        let none = db.capture(&mut db.lock_all());
+        a.write_snapshot(gen, &none, Vec::new()).unwrap();
         a.whole_again(gen);
         a.flush(true).unwrap();
         assert!(a.wait(seq) && a.refusal().is_none());
@@ -1042,6 +1093,81 @@ mod tests {
         let l: Vec<usize> = all(&d).iter().map(|x| x.len()).collect();
         assert_eq!(l.len(), 4);
         assert_eq!(l[2], 6 + (5 << 20));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// What was written without a sync is not on disk for who asks for that later, and who waits is let go when nobody has
+    /// to wait any more.
+    #[test]
+    fn a_new_setting_holds_for_the_writes_after_it() {
+        let d = temp("setting");
+        let (a, _) = Aof::open(&d, Fsync::EverySec).unwrap();
+        let seq = a.append(&[rec("SET a 1")]);
+        a.flush(false).unwrap();
+        assert!(*a.synced.lock().unwrap() < seq);
+        a.set_fsync(Fsync::Always);
+        // (the writer decided before)
+        a.flush(false).unwrap();
+        assert!(*a.synced.lock().unwrap() >= seq && a.wait(seq));
+        let seq = a.append(&[rec("SET b 1")]);
+        let b = a.clone();
+        let t = rdb_common::thread::spawn(move || b.wait(seq));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!t.is_finished());
+        a.set_fsync(Fsync::No);
+        assert!(t.join().unwrap());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Keys that were replaced without records: nothing is added to the old ones, and a restart before the snapshot of
+    /// the new ones does not take the old ones for a part of any history.
+    #[test]
+    fn a_snapshot_is_owed_for_keys_that_were_replaced() {
+        let d = temp("owed");
+        let (a, _) = Aof::open(&d, Fsync::Always).unwrap();
+        a.append(&[rec("SET a 1"), rec("RYNTAR.REPL id 5")]);
+        a.flush(true).unwrap();
+        a.outdated();
+        let seq = a.append(&[rec("SET b 1")]);
+        a.flush(true).unwrap();
+        assert!(!a.wait(seq) && a.refusal().is_some());
+        assert_eq!(all(&d), ["SET a 1", "RYNTAR.REPL id 5"]);
+        let gen = a.rotate().unwrap().settle().unwrap();
+        let seq = a.append(&[rec("SET c 1")]);
+        a.flush(true).unwrap();
+        assert!(!a.wait(seq));
+        // (the snapshot was not finished)
+        assert_eq!(all(&d), ["SET a 1", "RYNTAR.REPL id 5", "RYNTAR.REPL  0", "SET c 1"]);
+        let db = crate::db::Db::new();
+        let none = db.capture(&mut db.lock_all());
+        a.write_snapshot(gen, &none, Vec::new()).unwrap();
+        a.whole_again(gen);
+        a.flush(true).unwrap();
+        assert!(a.wait(seq) && a.refusal().is_none());
+        assert_eq!(all(&d), ["SET c 1"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A slow disk holds up the snapshot, not the commands.
+    #[test]
+    fn a_snapshot_waits_for_the_disk_before_it_locks_the_keys() {
+        let d = temp("turn");
+        let kv = crate::Kv::open(crate::Config {
+            dir: Some(d.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        kv.call(rec("SET a 1"));
+        let aof = kv.aof.clone().unwrap();
+        let disk = aof.turn();
+        let k = kv.clone();
+        let t = rdb_common::thread::spawn(move || k.rewrite(true));
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        assert!(matches!(kv.call(rec("APPEND a 2")), Reply::Int(2)));
+        assert!(t0.elapsed() < Duration::from_secs(1) && !t.is_finished());
+        drop(disk);
+        t.join().unwrap().unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 }

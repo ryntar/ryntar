@@ -1949,6 +1949,14 @@ fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
     let t = rdb_common::thread::spawn(move || kv.replicate(addr, None, st));
     until("the replica to follow", || p.kv.repl.ready() == 1);
     // (a key only the replica has goes with a new copy)
+    let own = [&b"SET"[..], b"mine", b"1"].map(<[u8]>::to_vec);
+    r.kv.run(
+        &own,
+        &rdb_kv::Opts {
+            loading: true,
+            ..Default::default()
+        },
+    );
     c.cmd(&["SET", "a", "1"]);
     assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));
     let from = p.kv.repl.end();
@@ -1963,6 +1971,7 @@ fn a_write_larger_than_the_backlog_reaches_the_replica_without_a_new_copy() {
         r.kv.repl.applied.load(std::sync::atomic::Ordering::Relaxed) == p.kv.repl.end()
     });
     assert_eq!(Cli::new(r.addr).cmd(&["STRLEN", "big"]), V::I(80 << 20));
+    assert_eq!(Cli::new(r.addr).cmd(&["GET", "mine"]), b("1"));
     // (taken by the replica: the next write leaves only the backlog)
     c.cmd(&["SET", "after", "1"]);
     assert_eq!(c.cmd(&["WAIT", "1", "5000"]), V::I(1));

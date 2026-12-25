@@ -469,7 +469,7 @@ impl Ctx<'_> {
         }
         let clock = self.clock();
         let lfu = self.kv.lfu();
-        let e = self.lk.shard(h).get_mut(h, key)?;
+        let e = self.lk.shard(h).accessed(h, key)?;
         touch_access(e, clock, lfu);
         Some(e)
     }

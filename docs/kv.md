@@ -37,7 +37,8 @@ builds it again.
 
 Data lives in `<data dir>/kv`: a journal of write commands (`journal.<n>.resp`) and a snapshot
 (`snapshot.resp`), both in the Redis protocol. The journal is rewritten into a snapshot in the background
-once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAOF`. A kill -9 under load
+once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAOF`. Commands go on meanwhile: the
+names of the keys are copied in 1024 parts, each when it is written or before a key of it changes. A kill -9 under load
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
 

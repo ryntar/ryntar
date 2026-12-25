@@ -970,6 +970,7 @@ impl Kv {
         };
         // (first: half of the keys must not pass for all of them)
         self.repl.reset("", 0);
+        self.outdated();
         let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
     }
 
@@ -1485,17 +1486,9 @@ impl Kv {
     /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
     /// the capture holds the locks, the values are shared, not copied.
     pub fn dump(&self) -> Result<Dump, String> {
-        let mut entries = capture(&mut self.db.lock_all())?;
+        let entries = self.db.capture(&mut self.db.lock_all());
         // (what an unfinished move left of the slots of other shards is not this shard's)
-        if let Some(v) = self.cluster() {
-            if let Some(mine) = v.mine() {
-                entries.retain(|e| mine.owns(cluster::slot(&e.key)));
-            }
-        }
-        Ok(Dump {
-            entries,
-            meta: self.meta_records(),
-        })
+        Ok(Dump::new(entries, self.meta_records(), self.cluster()))
     }
 
     /// Replaces the whole store with the records of dumps (`restore` of a snapshot with its global state): keys,
@@ -1555,6 +1548,7 @@ impl Kv {
             // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
             // them must not be taken for all of them)
             self.repl.reset("", 0);
+            self.outdated();
         }
         let done = refuse::whole(|| refuse::accepted(|| self.replace_all(paths, o)));
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
@@ -1669,8 +1663,43 @@ impl Kv {
         Ok(self.db.len())
     }
 
+    /// The keys are replaced without records of that: see [`aof::Aof::outdated`].
+    pub(crate) fn outdated(&self) {
+        if let Some(a) = &self.aof {
+            a.outdated();
+        }
+    }
+
+    /// Puts the keys on disk, those of `history`, after they were replaced without records of that. A snapshot that runs
+    /// already is of the state before. Ends early when `over`.
+    pub(crate) fn settle_keys(self: &Arc<Self>, history: (&str, u64), over: &dyn Fn() -> bool) -> Result<(), String> {
+        let Some(aof) = &self.aof else { return Ok(()) };
+        // (also after a snapshot that began while the keys were replaced: it has some of them)
+        aof.outdated();
+        loop {
+            while aof.rewriting.load(Ordering::Relaxed) && !over() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if over() {
+                return Err("stopped before the keys were on disk".into());
+            }
+            match self.rewrite_as(true, Some(history)) {
+                Err(e) if e.contains("already in progress") => {}
+                r => break r?,
+            }
+        }
+        // (writes are acknowledged again)
+        aof.flush(true).map_err(|e| e.to_string())
+    }
+
     /// Writes a snapshot now; the journal starts over after it.
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
+        self.rewrite_as(wait, None)
+    }
+
+    /// [`Kv::rewrite`] that says the keys are those of `history` (its id and the offset) instead of the one the store has
+    /// now.
+    pub(crate) fn rewrite_as(self: &Arc<Self>, wait: bool, history: Option<(&str, u64)>) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
         };
@@ -1680,18 +1709,26 @@ impl Kv {
         // (however this ends, a panic or a thread that cannot start included)
         let busy = Rewriting(aof.clone());
         let failed = |e: std::io::Error| format!("ERR journal rotation failed: {e}");
+        // (what the journal was given is written before the keys are locked: little is left to do then)
+        let _ = aof.flush(false);
+        let turn = aof.turn();
         let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
-            let v = capture(&mut lk).map_err(|e| format!("ERR there is no memory for a snapshot now: {e}"))?;
             let old = aof.rotate().map_err(failed)?;
-            (old, v, self.repl.history())
+            let known = match history {
+                Some((id, off)) => vec![repl::history_record(id, off)],
+                None => self.repl.history(),
+            };
+            (old, self.db.capture(&mut lk), known)
         };
         let gen = old.settle().map_err(failed)?;
+        drop(turn);
         let mut meta: Vec<MetaRec> = repl_rec.into_iter().map(MetaRec::Own).collect();
         meta.extend(self.meta_records());
         let me = self.clone();
         let job = move || {
-            let r = busy.0.write_snapshot(gen, entries, meta);
+            let r = busy.0.write_snapshot(gen, &entries, meta);
+            drop(entries);
             drop(busy);
             match r {
                 Ok(()) => {
@@ -1986,8 +2023,11 @@ pub enum Place {
 
 /// A capture of the whole store ([`Kv::dump`]).
 pub struct Dump {
-    entries: Vec<db::Entry>,
+    entries: db::Capture,
     meta: Vec<MetaRec>,
+    /// Only the keys of the slots this node has in there; None: all.
+    view: Option<Arc<cluster::View>>,
+    written: std::sync::atomic::AtomicUsize,
 }
 
 /// A record of what the store knows besides the keys.
@@ -2073,11 +2113,22 @@ impl Kv {
 }
 
 impl Dump {
-    pub fn keys(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn new(entries: db::Capture, meta: Vec<MetaRec>, view: Option<Arc<cluster::View>>) -> Dump {
+        Dump {
+            entries,
+            meta,
+            view,
+            written: Default::default(),
+        }
     }
 
-    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written.
+    /// The keys that [`Dump::write_to`] wrote.
+    pub fn keys(&self) -> usize {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written. This can be
+    /// done once: what is written is given up.
     /// Keys that expired since the capture are written with their expiry and go when they are read back.
     pub fn write_to(&self, w: &mut dyn Write) -> io::Result<u64> {
         struct Counted<'a>(&'a mut dyn Write, u64);
@@ -2096,8 +2147,14 @@ impl Dump {
         for r in &self.meta {
             r.write(&mut out)?;
         }
-        for e in &self.entries {
-            aof::write_entry(&mut out, e)?;
+        let mine = self.view.as_ref().and_then(|v| v.mine());
+        for i in 0..db::Capture::PARTS {
+            for e in self.entries.part(i).map_err(io::Error::other)?.iter() {
+                if mine.is_none_or(|m| m.owns(cluster::slot(&e.key))) {
+                    aof::write_entry(&mut out, e)?;
+                    self.written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         out.flush()?;
         drop(out);
@@ -2116,22 +2173,6 @@ pub fn oom() -> Reply {
 
 fn rdb_log(s: &str) {
     eprintln!("{s}");
-}
-
-/// The entries of all keys: their values are shared, their names are not. There may be many, so the memory is looked
-/// for first, and where there is none this fails, as a `fork` of Redis does: the journal goes on without a snapshot.
-pub(crate) fn capture(lk: &mut db::Locked) -> Result<Vec<db::Entry>, String> {
-    let (mut n, mut bytes) = (0, 0);
-    for e in lk.shards().flat_map(|g| g.all()) {
-        n += 1;
-        bytes += e.key.len() + 16;
-    }
-    refuse::fits(bytes + n * std::mem::size_of::<db::Entry>())?;
-    let mut out = Vec::with_capacity(n);
-    for g in lk.shards() {
-        out.extend(g.all().cloned());
-    }
-    Ok(out)
 }
 
 /// About what the record of a dump takes as a value. (Of JSON each value has a place of its own, however short its text
