@@ -286,6 +286,10 @@ impl<'a> Ctx<'a> {
             self.fx.modified.push(key.to_vec());
         }
         self.fx.journal.push(vec![b"DEL".to_vec(), key.to_vec()]);
+        // (XREADGROUP waits for the stream to go, too)
+        if self.kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.fx.woken.push(key.to_vec());
+        }
         if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
             // (search indexes drop it at their next query)
             self.kv

@@ -1053,7 +1053,7 @@ fn sinks_of(kv: &rdb_kv::Kv) -> Vec<Sink> {
     kv.meta_of("sink:")
         .into_iter()
         .filter_map(|(name, v)| {
-            let j: J = serde_json::from_str(&v).ok()?;
+            let j: J = serde_json::from_slice(&v).ok()?;
             Sink::of(name, &j)
         })
         .collect()
@@ -1090,7 +1090,7 @@ fn take_shared(kv: &rdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster:
         if !all {
             return false;
         }
-        kv.set_meta(GIVEN, "1");
+        kv.set_meta(GIVEN, b"1");
     }
     let mut new = false;
     for (n, j) in &indices {
@@ -1107,7 +1107,7 @@ fn take_shared(kv: &rdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster:
     for (n, j) in &sinks {
         let Some(x) = Sink::of(n.clone(), j) else { continue };
         if !there.contains(&x) {
-            kv.set_meta(&format!("sink:{n}"), &j.to_string());
+            kv.set_meta(&format!("sink:{n}"), j.to_string().as_bytes());
         }
     }
     for x in there.iter().filter(|x| !sinks.iter().any(|(n, _)| *n == x.name)) {
@@ -2923,7 +2923,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                     return Some(err(400, "kv_exception", e));
                 }
             }
-            kv.set_meta(&format!("sink:{name}"), &s.declaration().to_string());
+            kv.set_meta(&format!("sink:{name}"), s.declaration().to_string().as_bytes());
             out(200, json!({"acknowledged": true}))
         }
         ("DELETE", ["_kv", "_sink", name]) => {

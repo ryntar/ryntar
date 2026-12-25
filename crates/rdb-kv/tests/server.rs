@@ -3328,3 +3328,140 @@ fn scripts_read_any_json_and_answer_booleans() {
     );
     s.stop();
 }
+
+/// The code of a library is bytes: a constant of a script may be any.
+#[test]
+fn a_library_keeps_every_byte_of_its_code() {
+    let dir = tmpdir("libbytes");
+    let code = b"#!lua name=bin\nredis.register_function('f', function() return '\xff\x00\xfe\\0' end)";
+    let want = V::B(b"\xff\x00\xfe\x00".to_vec());
+    let s = start(Some(dir.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmdb(&[b"FUNCTION", b"LOAD", code]), b("bin"));
+    assert_eq!(c.cmd(&["FCALL", "f", "0"]), want);
+    let V::B(dump) = c.cmd(&["FUNCTION", "DUMP"]) else {
+        panic!("no dump")
+    };
+    s.stop();
+    let s = start(Some(dir.clone()));
+    let mut c = Cli::new(s.addr);
+    assert_eq!(c.cmd(&["FCALL", "f", "0"]), want);
+    c.cmd(&["FUNCTION", "FLUSH"]);
+    assert_eq!(c.cmdb(&[b"FUNCTION", b"RESTORE", &dump]), V::S("OK".into()));
+    assert_eq!(c.cmd(&["FCALL", "f", "0"]), want);
+    s.stop();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn definitions_of_indexes_are_text_and_their_text_fields_have_a_limit() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let bad = c.cmdb(&[b"FT.CREATE", b"i", b"SCHEMA", b"\xff", b"TEXT"]);
+    assert!(matches!(&bad, V::E(e) if e.contains("UTF-8")), "{bad:?}");
+    // (fields of other types have no part in it)
+    let names: Vec<String> = (0..130).map(|i| format!("f{i}")).collect();
+    let mut args = vec!["FT.CREATE", "i", "SCHEMA"];
+    for (i, n) in names.iter().enumerate() {
+        args.extend([n.as_str(), if i < 60 { "NUMERIC" } else { "TEXT" }]);
+    }
+    assert_eq!(c.cmd(&args), V::S("OK".into()));
+    c.cmd(&["HSET", "a", "f60", "red", "f129", "blue"]);
+    c.cmd(&["HSET", "b", "f60", "blue", "f129", "red"]);
+    let of = |c: &mut Cli, q: &str| c.cmd(&["FT.SEARCH", "i", q, "NOCONTENT"]);
+    assert_eq!(of(&mut c, "@f129:blue"), V::A(vec![V::I(1), b("a")]));
+    assert_eq!(of(&mut c, "@f60:blue"), V::A(vec![V::I(1), b("b")]));
+    let more: Vec<String> = (0..59).map(|i| format!("g{i}")).collect();
+    let mut args = vec!["FT.ALTER", "i", "SCHEMA", "ADD"];
+    more.iter().for_each(|n| args.extend([n.as_str(), "TEXT"]));
+    let full = c.cmd(&args);
+    assert!(matches!(&full, V::E(e) if e.contains("128 TEXT")), "{full:?}");
+    s.stop();
+}
+
+#[test]
+fn a_claim_of_nothing_changes_nothing() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XADD", "s", "1-1", "f", "v"]);
+    c.cmd(&["XGROUP", "CREATE", "s", "g", "0"]);
+    c.cmd(&["XREADGROUP", "GROUP", "g", "a", "STREAMS", "s", ">"]);
+    c.cmd(&["XGROUP", "CREATECONSUMER", "s", "g", "b"]);
+    for claim in [
+        &["XCLAIM", "s", "g", "b", "3600000", "1-1"][..],
+        &["XAUTOCLAIM", "s", "g", "b", "3600000", "0"],
+    ] {
+        c.cmd(&["WATCH", "s"]);
+        c.cmd(claim);
+        c.cmd(&["MULTI"]);
+        c.cmd(&["PING"]);
+        assert_eq!(c.cmd(&["EXEC"]), V::A(vec![V::S("PONG".into())]), "{claim:?}");
+    }
+    assert_eq!(c.cmd(&["XCLAIM", "s", "g", "b", "0", "1-1", "JUSTID"]), arr(&["1-1"]));
+    s.stop();
+}
+
+#[test]
+fn keys_of_a_slot_are_counted_as_they_come_and_go() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let V::I(slot) = c.cmd(&["CLUSTER", "KEYSLOT", "{t}"]) else {
+        panic!("no slot")
+    };
+    let count = |_: &mut Cli| V::I(s.kv.count_in_slot(slot as u16) as i64);
+    c.cmd(&["MSET", "{t}1", "a", "{t}2", "b", "other", "c"]);
+    assert_eq!(count(&mut c), V::I(2));
+    c.cmd(&["SET", "{t}3", "a"]);
+    c.cmd(&["SET", "{t}3", "b"]);
+    c.cmd(&["RENAME", "{t}1", "{t}4"]);
+    c.cmd(&["DEL", "{t}2", "other"]);
+    assert_eq!(count(&mut c), V::I(2));
+    c.cmd(&["FLUSHALL"]);
+    assert_eq!(count(&mut c), V::I(0));
+    c.cmd(&["SADD", "{t}5", "a"]);
+    assert_eq!(count(&mut c), V::I(1));
+    c.cmd(&["SPOP", "{t}5"]);
+    assert_eq!((count(&mut c), c.cmd(&["DBSIZE"])), (V::I(0), V::I(0)));
+    s.stop();
+}
+
+#[test]
+fn clients_that_wait_for_other_things_are_not_in_the_way() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let blocked = |c: &mut Cli, n: usize| {
+        let t = Instant::now();
+        while !matches!(c.cmd(&["INFO", "clients"]), V::B(i) if String::from_utf8_lossy(&i).contains(&format!("blocked_clients:{n}\r")))
+        {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let wait = |c: &mut Cli, n: usize, args: &[&str]| {
+        let mut w = Cli::new(s.addr);
+        w.send(args);
+        blocked(c, n);
+        w
+    };
+    // (BLMOVE waits for `from`, not for `k`)
+    let _mover = wait(&mut c, 1, &["BLMOVE", "from", "k", "LEFT", "LEFT", "0"]);
+    let mut z = wait(&mut c, 2, &["BZPOPMIN", "k", "0"]);
+    let mut l1 = wait(&mut c, 3, &["BLPOP", "k", "0"]);
+    let mut l2 = wait(&mut c, 4, &["BLPOP", "k", "0"]);
+    c.cmd(&["RPUSH", "k", "1", "2", "3"]);
+    assert_eq!(l1.read(), arr(&["k", "1"]));
+    assert_eq!(l2.read(), arr(&["k", "2"]));
+    c.cmd(&["DEL", "k"]);
+    c.cmd(&["ZADD", "k", "1", "m"]);
+    assert_eq!(z.read(), arr(&["k", "m", "1"]));
+    // (a group that waits hears that its stream has expired)
+    c.cmd(&["XGROUP", "CREATE", "s", "g", "$", "MKSTREAM"]);
+    let mut g = wait(
+        &mut c,
+        2,
+        &["XREADGROUP", "GROUP", "g", "a", "BLOCK", "0", "STREAMS", "s", ">"],
+    );
+    c.cmd(&["PEXPIRE", "s", "20"]);
+    assert!(matches!(g.read(), V::E(e) if e.starts_with("NOGROUP")));
+    s.stop();
+}

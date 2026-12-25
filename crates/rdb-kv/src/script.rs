@@ -48,7 +48,7 @@ type Found = Vec<(String, Func, Function)>;
 struct Lib {
     name: String,
     /// (that of the metadata, no copy)
-    code: Arc<str>,
+    code: Arc<[u8]>,
     funcs: Vec<String>,
 }
 
@@ -1685,11 +1685,11 @@ impl Engine {
 
     /// Loads a library that was accepted. What the ones before it left behind goes first where it is in the way: the
     /// interpreter does not look for it before it says that it has no more.
-    fn take_in(&mut self, kv: &Kv, code: &Arc<str>) -> Result<(), String> {
+    fn take_in(&mut self, kv: &Kv, code: &Arc<[u8]>) -> Result<(), String> {
         for again in [false, true] {
             kv.limit_lua(&self.lua);
             let r = self
-                .load_lib(code.as_bytes())
+                .load_lib(code)
                 .and_then(|(name, fs)| self.add(name, code.clone(), fs));
             match r {
                 Err(e) if no_room(&e) && !again => {
@@ -1702,7 +1702,7 @@ impl Engine {
     }
 
     /// Adds a loaded library (names are kept in lower case: they are matched ignoring case).
-    fn add(&mut self, name: String, code: Arc<str>, fs: Found) -> Result<(), String> {
+    fn add(&mut self, name: String, code: Arc<[u8]>, fs: Found) -> Result<(), String> {
         let names = fs.iter().map(|(n, _, _)| n.to_ascii_lowercase()).collect();
         for (n, f, lf) in fs {
             let k = n.to_ascii_lowercase();
@@ -2307,7 +2307,7 @@ impl Kv {
                                 (Reply::str("functions"), Reply::Array(fs)),
                             ];
                             if code {
-                                m.push((Reply::str("library_code"), Reply::str(&l.code)));
+                                m.push((Reply::str("library_code"), Reply::bulk(&*l.code)));
                             }
                             Reply::Map(m)
                         })
@@ -2351,7 +2351,7 @@ impl Kv {
                 buf.reserve_exact(all.iter().map(|(_, c)| c.len() + 4).sum());
                 for (_, code) in &all {
                     buf.extend_from_slice(&(code.len() as u32).to_be_bytes());
-                    buf.extend_from_slice(code.as_bytes());
+                    buf.extend_from_slice(code);
                 }
                 Reply::Bulk(buf)
             }
@@ -2416,7 +2416,7 @@ impl Kv {
             name
         };
         let done = Reply::Bulk(name.clone().into_bytes());
-        self.set_libs(vec![(name, Some(s(code).into()))], done)
+        self.set_libs(vec![(name, Some(code.into()))], done)
     }
 
     fn function_restore(&self, payload: &[u8], policy: &str) -> (Reply, u64) {
@@ -2491,20 +2491,20 @@ impl Kv {
                 }
             }
         }
-        let mut changes: Vec<(String, Option<Arc<str>>)> = Vec::new();
+        let mut changes: Vec<(String, Option<Arc<[u8]>>)> = Vec::new();
         if policy == "flush" {
             // (also those there is no memory to load)
             changes.extend(self.meta_of(LIB_PREFIX).into_iter().map(|(n, _)| (n, None)));
         }
         drop(g);
         for (c, (n, _)) in codes.iter().zip(libs) {
-            changes.push((n, Some(s(c).into())));
+            changes.push((n, Some(c.as_slice().into())));
         }
         self.set_libs(changes, Reply::Ok)
     }
 
     /// Changes libraries: their records go to the journal and to the replicas like data. Answers `done`.
-    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>, done: Reply) -> (Reply, u64) {
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<[u8]>>)>, done: Reply) -> (Reply, u64) {
         if changes.is_empty() {
             return (done, 0);
         }
@@ -2521,11 +2521,7 @@ impl Kv {
             let k = format!("{LIB_PREFIX}{}", name.to_ascii_lowercase());
             match code {
                 Some(c) => {
-                    recs.push(vec![
-                        b"RYNTAR.META".to_vec(),
-                        k.clone().into_bytes(),
-                        c.as_bytes().to_vec(),
-                    ]);
+                    recs.push(vec![b"RYNTAR.META".to_vec(), k.clone().into_bytes(), c.to_vec()]);
                     self.meta_local(&k, Some(c));
                 }
                 None => {

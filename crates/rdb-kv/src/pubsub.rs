@@ -3,6 +3,7 @@ use crate::glob;
 use crate::refuse::Waiting;
 use crate::resp::{self, Reply};
 use crate::types::Bytes;
+use indexmap::IndexMap;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
@@ -351,7 +352,24 @@ fn send_all(conns: &[Arc<Conn>], m: &[Option<Message>; 2]) {
 #[derive(Default)]
 pub struct PubSub {
     channels: Mutex<HashMap<Bytes, Vec<Arc<Conn>>>>,
-    patterns: Mutex<Vec<(Bytes, Arc<Conn>)>>,
+    patterns: Mutex<Patterns>,
+}
+
+/// The patterns with those that subscribed to them.
+#[derive(Default)]
+struct Patterns {
+    of: IndexMap<Arc<[u8]>, Vec<Arc<Conn>>>,
+    /// All of them, for the publications: they are matched outside of the lock. None: they changed since.
+    list: Option<Arc<Vec<Arc<[u8]>>>>,
+}
+
+impl Patterns {
+    fn list(&mut self) -> Arc<Vec<Arc<[u8]>>> {
+        if self.list.is_none() {
+            self.list = Some(Arc::new(self.of.keys().cloned().collect()));
+        }
+        self.list.clone().unwrap_or_default()
+    }
 }
 
 impl PubSub {
@@ -366,7 +384,7 @@ impl PubSub {
         };
         let patterns = {
             let p = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-            table(p.len(), p.capacity())
+            table(p.of.len(), p.of.capacity())
         };
         channels + patterns + n * 300 + bytes * 3
     }
@@ -388,14 +406,39 @@ impl PubSub {
         }
     }
     pub fn psubscribe(&self, pat: &[u8], c: &Arc<Conn>) {
-        let mut v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-        if !v.iter().any(|(p, x)| x.id == c.id && p == pat) {
-            v.push((pat.to_vec(), c.clone()));
+        let mut g = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
+        match g.of.get_mut(pat) {
+            Some(v) if v.iter().any(|x| x.id == c.id) => {}
+            Some(v) => v.push(c.clone()),
+            None => {
+                g.list = None;
+                g.of.insert(pat.into(), vec![c.clone()]);
+            }
         }
     }
     pub fn punsubscribe(&self, pat: &[u8], id: u64) {
-        let mut v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-        v.retain(|(p, x)| !(x.id == id && p == pat));
+        let mut g = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(v) = g.of.get_mut(pat) else { return };
+        v.retain(|x| x.id != id);
+        if v.is_empty() {
+            g.list = None;
+            g.of.swap_remove(pat);
+        }
+    }
+
+    /// The patterns that match `ch`, with their subscribers.
+    fn matching(&self, ch: &[u8]) -> Vec<(Arc<[u8]>, Vec<Arc<Conn>>)> {
+        let lock = || self.patterns.lock().unwrap_or_else(|p| p.into_inner());
+        // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
+        let all = lock().list();
+        let hits: Vec<_> = all.iter().filter(|p| glob::matches(p, ch)).collect();
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let g = lock();
+        hits.into_iter()
+            .filter_map(|p| Some((p.clone(), g.of.get(p)?.clone())))
+            .collect()
     }
 
     /// Sends `msg` to the subscribers of `ch`; returns how many got it. It goes to all of them or, where there is no
@@ -412,28 +455,22 @@ impl PubSub {
             .get(ch)
             .cloned()
             .unwrap_or_default();
-        let pats: Vec<(Bytes, Arc<Conn>)> = {
-            let v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-            v.iter().filter(|(p, _)| glob::matches(p, ch)).cloned().collect()
-        };
-        let n = (direct.len() + pats.len()) as i64;
+        let pats = self.matching(ch);
+        let n = (direct.len() + pats.iter().map(|p| p.1.len()).sum::<usize>()) as i64;
         if n == 0 {
             return 0;
         }
         // (a message is encoded once for each protocol that its subscribers speak, not once for each of them)
         let m = frames(&[b"message", ch, msg], direct.iter());
-        let mut of: HashMap<&Bytes, [Option<Message>; 2]> = HashMap::new();
-        for (p, _) in &pats {
-            of.entry(p).or_insert_with(|| {
-                let all = pats.iter().filter(|x| x.0 == *p).map(|x| &x.1);
-                frames(&[b"pmessage", p, ch, msg], all)
-            });
-        }
+        let of: Vec<[Option<Message>; 2]> = pats
+            .iter()
+            .map(|(p, conns)| frames(&[b"pmessage", p, ch, msg], conns.iter()))
+            .collect();
         // (a message that was begun has to be ended)
         crate::refuse::commit();
         send_all(&direct, &m);
-        for (p, c) in &pats {
-            post(c, &of[p]);
+        for ((_, conns), m) in pats.iter().zip(&of) {
+            send_all(conns, m);
         }
         n
     }
@@ -458,11 +495,7 @@ impl PubSub {
             .unwrap_or(0) as i64
     }
     pub fn numpat(&self) -> i64 {
-        let v = self.patterns.lock().unwrap_or_else(|p| p.into_inner());
-        let mut u: Vec<&Bytes> = v.iter().map(|(p, _)| p).collect();
-        u.sort();
-        u.dedup();
-        u.len() as i64
+        self.patterns.lock().unwrap_or_else(|p| p.into_inner()).of.len() as i64
     }
     pub fn channel_count(&self) -> usize {
         self.channels.lock().unwrap_or_else(|p| p.into_inner()).len()

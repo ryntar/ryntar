@@ -4,7 +4,7 @@ use crate::types::{Bytes, Value};
 use rdb_common::btree::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub const SHARD_BITS: u32 = 10;
@@ -64,6 +64,24 @@ pub struct Shard {
     pub sweep: u64,
     /// The versions of the keys removed last, by their hash; from the first `WATCH` of a key of this shard on.
     gone: Option<Box<[u64; GONE]>>,
+    /// Where its keys are counted by hash slot, once that was asked for.
+    slots: Option<Arc<SlotCounts>>,
+}
+
+/// How many keys of database 0 are in each hash slot, over all shards.
+struct SlotCounts {
+    keys: Vec<AtomicU32>,
+    /// A shard was emptied at once and counts no more: the next question counts again.
+    stale: AtomicBool,
+}
+
+impl SlotCounts {
+    fn of(&self, key: &[u8]) -> Option<&AtomicU32> {
+        match crate::dbs::of(key) {
+            0 => self.keys.get(crate::cluster::slot(key) as usize),
+            _ => None,
+        }
+    }
 }
 
 /// (two keys that share a place only make a transaction run again)
@@ -94,6 +112,9 @@ impl Shard {
         }
         self.count += 1;
         self.mem += e.mem;
+        if let Some(n) = self.slots.as_ref().and_then(|s| s.of(&e.key)) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
         if e.exp != 0 {
             self.volatile += 1;
         }
@@ -144,6 +165,9 @@ impl Shard {
         self.mem = self.mem.saturating_sub(o.mem);
         if o.exp != 0 {
             self.volatile -= 1;
+        }
+        if let Some(n) = self.slots.as_ref().and_then(|s| s.of(&o.key)) {
+            n.fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(n) = self.other(&o.key) {
             n.0 -= 1;
@@ -241,6 +265,9 @@ impl Shard {
         self.mem = 0;
         self.volatile = 0;
         self.others = None;
+        if let Some(s) = self.slots.take() {
+            s.stale.store(true, Ordering::Release);
+        }
         // (a large keyspace is freed on another thread, as FLUSHALL ASYNC does)
         let old = std::mem::take(&mut self.map);
         if let Some(g) = &mut self.gone {
@@ -263,6 +290,9 @@ impl Shard {
         self.mem = 0;
         self.volatile = 0;
         self.others = None;
+        if let Some(s) = self.slots.take() {
+            s.stale.store(true, Ordering::Release);
+        }
         for (h, b) in std::mem::take(&mut self.map) {
             let v = match b {
                 Bucket::One(e) => vec![e],
@@ -301,6 +331,7 @@ pub struct Db {
     pub epoch: AtomicU64,
     /// Sum of the memory of the shards (also kept per shard under its lock).
     pub used: AtomicUsize,
+    slots: Mutex<Option<Arc<SlotCounts>>>,
 }
 
 fn now_us() -> u64 {
@@ -323,7 +354,37 @@ impl Db {
             ver: AtomicU64::new(now_us()),
             epoch: AtomicU64::new(0),
             used: AtomicUsize::new(0),
+            slots: Mutex::new(None),
         }
+    }
+    /// How many keys of database 0 are in hash slot `slot`, those included that expired and were not looked at since (as
+    /// Redis counts them). The first question counts the keys of every shard, one shard after another; from then on the
+    /// counts follow the writes.
+    pub fn count_in_slot(&self, slot: u16) -> usize {
+        let mut all = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let counts = match all.as_ref().filter(|c| !c.stale.load(Ordering::Acquire)) {
+            Some(c) => c.clone(),
+            None => {
+                let c = Arc::new(SlotCounts {
+                    keys: (0..crate::cluster::SLOTS).map(|_| AtomicU32::new(0)).collect(),
+                    stale: AtomicBool::new(false),
+                });
+                for i in 0..SHARDS {
+                    let mut g = self.shard(i);
+                    for n in g.all().filter_map(|e| c.of(&e.key)) {
+                        n.fetch_add(1, Ordering::Relaxed);
+                    }
+                    g.slots = Some(c.clone());
+                }
+                *all = Some(c.clone());
+                c
+            }
+        };
+        drop(all);
+        counts
+            .keys
+            .get(slot as usize)
+            .map_or(0, |n| n.load(Ordering::Relaxed) as usize)
     }
     /// The hash of a key, never 0 (0 is the cursor that starts and ends a `SCAN`).
     pub fn hash(&self, key: &[u8]) -> u64 {

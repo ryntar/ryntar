@@ -1,6 +1,7 @@
 //! Sorted sets over several keys (union, intersection, difference, stores, multi-key pops), list multi-key pops
 //! and LCS.
 use super::{eq, float, int, syntax};
+use crate::block::Line;
 use crate::ctx::{note, wrongtype, Ctx};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value, ZSet};
@@ -522,8 +523,12 @@ fn no_turn(_: &Ctx, _: &[u8]) -> bool {
     true
 }
 
-fn turn(c: &Ctx, k: &[u8]) -> bool {
-    c.no_block || c.kv.blk.first(k, c.client)
+fn turn_zset(c: &Ctx, k: &[u8]) -> bool {
+    c.no_block || c.kv.blk.first(k, c.client, Line::ZSETS)
+}
+
+fn turn_list(c: &Ctx, k: &[u8]) -> bool {
+    c.no_block || c.kv.blk.first(k, c.client, Line::LISTS)
 }
 
 /// `numkeys key... MIN|MAX|LEFT|RIGHT [COUNT n]` from `a[at]`: the keys, the side word, the count.
@@ -606,7 +611,7 @@ pub fn bzmpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     c.custom_journal = true;
-    match zpop_first(c, &keys, !min, n, &turn) {
+    match zpop_first(c, &keys, !min, n, &turn_zset) {
         Ok(Some(r)) => zmpop_reply(Some(r)),
         Ok(None) => would_block(c),
         Err(e) => e,
@@ -618,7 +623,7 @@ fn bzpop(c: &mut Ctx, a: &[Bytes], max: bool) -> Reply {
         return e;
     }
     c.custom_journal = true;
-    match zpop_first(c, &a[1..a.len() - 1], max, 1, &turn) {
+    match zpop_first(c, &a[1..a.len() - 1], max, 1, &turn_zset) {
         Ok(Some((k, mut items))) => {
             let (m, s) = items.remove(0);
             Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(m), Reply::Double(s)])
@@ -663,7 +668,7 @@ pub fn blmpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     c.custom_journal = true;
-    match lpop_first(c, &keys, left, n, &turn) {
+    match lpop_first(c, &keys, left, n, &turn_list) {
         Ok(Some(r)) => lmpop_reply(Some(r)),
         Ok(None) => would_block(c),
         Err(e) => e,

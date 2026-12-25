@@ -254,7 +254,7 @@ pub struct Kv {
     pub crowded: AtomicBool,
     /// Settings of the embedding program (stream sinks), journaled with the data.
     /// (shared: the code of a library of functions is as long as it likes, and nobody copies it to look at it)
-    meta: RwLock<BTreeMap<String, Arc<str>>>,
+    meta: RwLock<BTreeMap<String, Arc<[u8]>>>,
     hooks: RwLock<Option<Arc<dyn Hooks>>>,
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
@@ -560,10 +560,7 @@ impl Kv {
                 return;
             }
             if r[0] == b"RYNTAR.META" && r.len() == 3 {
-                kv.meta_local(
-                    &String::from_utf8_lossy(&r[1]),
-                    Some(String::from_utf8_lossy(&r[2]).into()),
-                );
+                kv.meta_local(&String::from_utf8_lossy(&r[1]), Some(r[2].as_slice().into()));
                 return;
             }
             if r[0] == b"RYNTAR.UNMETA" && r.len() == 2 {
@@ -654,7 +651,7 @@ impl Kv {
         self.index_of(key)
     }
 
-    pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<str>>) {
+    pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<[u8]>>) {
         if k.starts_with(script::LIB_PREFIX) {
             self.lua_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -673,12 +670,12 @@ impl Kv {
     }
 
     /// The settings of the embedding program.
-    pub fn meta(&self) -> Vec<(String, Arc<str>)> {
+    pub fn meta(&self) -> Vec<(String, Arc<[u8]>)> {
         self.meta_of("")
     }
 
     /// Those whose names begin with `prefix`, named without it.
-    pub fn meta_of(&self, prefix: &str) -> Vec<(String, Arc<str>)> {
+    pub fn meta_of(&self, prefix: &str) -> Vec<(String, Arc<[u8]>)> {
         self.meta
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -692,15 +689,11 @@ impl Kv {
         self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(k)
     }
 
-    pub fn set_meta(&self, k: &str, v: &str) {
+    pub fn set_meta(&self, k: &str, v: &[u8]) {
         refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, Some(v.into()));
-        self.journal(&[vec![
-            b"RYNTAR.META".to_vec(),
-            k.as_bytes().to_vec(),
-            v.as_bytes().to_vec(),
-        ]]);
+        self.journal(&[vec![b"RYNTAR.META".to_vec(), k.as_bytes().to_vec(), v.to_vec()]]);
     }
 
     pub fn del_meta(&self, k: &str) {
@@ -1618,7 +1611,7 @@ impl Kv {
                     self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
                 Some(b"RYNTAR.META") if r.len() == 3 => {
-                    self.set_meta(&String::from_utf8_lossy(&r[1]), &String::from_utf8_lossy(&r[2]));
+                    self.set_meta(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
                 Some(_) => {
                     // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
@@ -1955,7 +1948,7 @@ pub(crate) enum MetaRec {
     Own(Vec<Bytes>),
     /// A name and its value, the one of the store: the texts of all libraries together may be a large part of the memory
     /// there is, and nothing refuses the threads that write them out.
-    Meta(String, Arc<str>),
+    Meta(String, Arc<[u8]>),
 }
 
 impl MetaRec {
@@ -1964,7 +1957,7 @@ impl MetaRec {
         match self {
             MetaRec::Own(r) => resp::write_cmd(w, r),
             MetaRec::Meta(k, v) => {
-                let parts = [b"RYNTAR.META", k.as_bytes(), v.as_bytes()].map(resp::Part::Bytes);
+                let parts = [b"RYNTAR.META", k.as_bytes(), v].map(resp::Part::Bytes);
                 resp::write_parts(w, &parts)
             }
         }
@@ -1999,24 +1992,25 @@ impl Kv {
 
     /// How many keys of database 0 are in hash slot `s`.
     pub fn count_in_slot(&self, s: u16) -> usize {
-        let now = now_ms();
-        let here = |e: &&db::Entry| !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s;
-        (0..db::SHARDS)
-            .map(|i| self.db.shard(i).all().filter(here).count())
-            .sum()
+        self.db.count_in_slot(s)
     }
 
     /// Up to `max` keys of database 0 in hash slot `s`.
     pub fn keys_in_slot(&self, s: u16, max: usize) -> Vec<Bytes> {
         let now = now_ms();
+        // (it ends with the last key there is: an empty slot costs nothing)
+        let mut left = self.count_in_slot(s);
         let mut out = Vec::new();
         for i in 0..db::SHARDS {
             for e in self.db.shard(i).all() {
-                if out.len() >= max {
+                if left == 0 || out.len() >= max {
                     return out;
                 }
-                if !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
-                    out.push(e.key.clone());
+                if dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
+                    left -= 1;
+                    if !e.expired(now) {
+                        out.push(e.key.clone());
+                    }
                 }
             }
         }

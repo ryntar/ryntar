@@ -1,5 +1,6 @@
 //! A client connection: authentication, protocol version, transactions, subscriptions, blocking commands; and the
 //! commands about the server rather than the keys (`INFO`, `CONFIG`, `COMMAND`, `PUBLISH`, ...).
+use crate::block::Line;
 use crate::cmd::{self, eq};
 use crate::ctx::note;
 use crate::pubsub::Conn;
@@ -1519,13 +1520,24 @@ impl Session {
         }
         let timeout_reply = Reply::NilArray;
         let kv = self.kv.clone();
+        // (what an answer depends on beside the keys)
+        let place = || {
+            let on = |b: &std::sync::atomic::AtomicBool| b.load(Ordering::Relaxed);
+            (
+                kv.slots_gen.load(Ordering::Acquire),
+                on(&kv.cluster_on),
+                on(&kv.proxy),
+                on(&kv.repl.replica),
+                kv.no_writes().is_some(),
+            )
+        };
         let mut waiting: Option<Waiting> = None;
         loop {
             // (the server ended it: an element taken now would go nowhere)
             if waiting.is_some() && (self.conn.is_dead() || rdb_common::holders::is_ended()) {
                 return None;
             }
-            let seen = kv.blk.asked(self.id);
+            let (seen, here) = (kv.blk.asked(self.id), place());
             // (the slot may have gone to another shard, or begun to, meanwhile: also while the replies before this
             // command waited for the disk or a replica)
             self.slots = kv.slots_gen.load(Ordering::Acquire);
@@ -1533,14 +1545,15 @@ impl Session {
                 Some(v) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, &argv),
                 _ => None,
             };
-            let mut moving = false;
+            // (what is said of slots that move changes with no write to the keys: it is asked again and again)
+            let mut again = false;
             if let Some(r) = elsewhere {
-                moving = matches!(&r, Reply::Err(e) if e.starts_with("TRYAGAIN"));
-                if !moving {
+                again = matches!(&r, Reply::Err(e) if e.starts_with("TRYAGAIN"));
+                if !again {
                     return Some(r);
                 }
             }
-            if !moving {
+            if !again {
                 let o = kv.run(&argv, &self.opts(true));
                 // (a key that changed type while the client waited does not wake it: Redis serves only the
                 // keys of the type it waits for)
@@ -1553,6 +1566,7 @@ impl Session {
                     self.seq = self.seq.max(o.seq);
                     return Some(o.reply);
                 }
+                again = moved;
                 if let Some(r) = o.retry_as {
                     argv = r;
                 }
@@ -1563,9 +1577,21 @@ impl Session {
                 if let Err(e) = crate::refuse::fits(spec.keys(&argv).map(long).sum()) {
                     return Some(Reply::Err(e));
                 }
-                let keys: Vec<Bytes> = spec.keys(&argv).map(|i| argv[i].clone()).collect();
+                // (it waits for the list it takes from, and stands in nobody's way at the one it puts to)
+                let all = match name {
+                    "blmove" | "brpoplpush" => 1,
+                    _ => usize::MAX,
+                };
+                let keys: Vec<Bytes> = spec.keys(&argv).take(all).map(|i| argv[i].clone()).collect();
                 let nokey = name == "xreadgroup";
-                if let Err(e) = kv.blk.register(&keys, self.id, nokey) {
+                let line = match name {
+                    "xread" => Line::READERS,
+                    // (`GROUP name consumer` may stand anywhere before the keys)
+                    "xreadgroup" => Line::group(cmd::stream::group_of(&argv)),
+                    n if n.starts_with("bz") => Line::ZSETS,
+                    _ => Line::LISTS,
+                };
+                if let Err(e) = kv.blk.register(&keys, self.id, line, nokey) {
                     return Some(Reply::Err(e));
                 }
                 waiting = Some(Waiting {
@@ -1577,31 +1603,38 @@ impl Session {
                 // (once more: a write just before did not know of this client)
                 continue;
             }
-            let left = match deadline {
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        return Some(timeout_reply);
+            // (the command runs again after a write to its keys, or when the keys are elsewhere: not before. The rest is
+            // looked at from time to time)
+            loop {
+                let left = match deadline {
+                    Some(d) => {
+                        let now = Instant::now();
+                        if now >= d {
+                            return Some(timeout_reply);
+                        }
+                        d - now
                     }
-                    d - now
+                    None => Duration::from_millis(100),
+                };
+                if let Some(err) = kv.blk.take_unblock(self.id) {
+                    return Some(if err {
+                        Reply::err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+                    } else {
+                        timeout_reply
+                    });
                 }
-                None => Duration::from_millis(100),
-            };
-            if let Some(err) = kv.blk.take_unblock(self.id) {
-                return Some(if err {
-                    Reply::err("UNBLOCKED client unblocked via CLIENT UNBLOCK")
-                } else {
-                    timeout_reply
-                });
+                if kv.stop.load(Ordering::Relaxed) {
+                    return Some(timeout_reply);
+                }
+                if self.gone() {
+                    return None;
+                }
+                let _waits = self.waits(bytes);
+                let woken = kv.blk.wait(self.id, left.min(Duration::from_millis(100)));
+                if woken || again || place() != here {
+                    break;
+                }
             }
-            if kv.stop.load(Ordering::Relaxed) {
-                return Some(timeout_reply);
-            }
-            if self.gone() {
-                return None;
-            }
-            let _waits = self.waits(bytes);
-            kv.blk.wait(self.id, left.min(Duration::from_millis(100)));
         }
     }
 
