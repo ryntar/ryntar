@@ -419,6 +419,19 @@ impl Clause for BoolClause {
         Ok(acc)
     }
 
+    fn count(&self, deletes: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+        if !self.opt.is_empty() || !self.not.is_empty() || self.msm > 0 || self.req.len() < 2 {
+            return Ok(None);
+        }
+        let Some(terms) = self.req.iter().map(|c| c.as_term()).collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        match terms.into_iter().collect::<Option<Vec<_>>>() {
+            Some(terms) => super::leaf_text::count_all(terms, deletes, self.rows).map(Some),
+            None => Ok(Some(0)),
+        }
+    }
+
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
         fn all(cs: &[Box<dyn Clause>]) -> Option<Vec<Box<dyn Verifier + '_>>> {
             cs.iter().map(|c| c.verifier()).collect()

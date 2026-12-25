@@ -9,7 +9,7 @@
 //!   `term_res` computes them, and block-max skipping once a top-k collector says which score is competitive.
 
 use super::clause::{BitSink, Clause, Est, Verifier, Within};
-use super::wand::{DocScorer, Filled, LAST_ROW};
+use super::wand::{loose, DocScorer, Filled, LAST_ROW};
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
 use crate::textfmt::{PostingsCursor, TermInfo, GROUP, NO_MORE};
@@ -151,6 +151,10 @@ impl Clause for TextTermLeaf {
         Est::exact(self.term.as_ref().map_or(0, |t| t.df()))
     }
 
+    fn as_term(&self) -> Option<Option<&TermDocs>> {
+        Some(self.term.as_ref())
+    }
+
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
         Ok(match within {
             None => sorted_bitmap(&self.docs_in(0, self.rows)?, self.rows),
@@ -199,6 +203,56 @@ impl Clause for TextTermLeaf {
     fn name(&self) -> &'static str {
         "text_term"
     }
+}
+
+/// How many rows that are not in `deletes` have all the terms. The rows of the rarest are bits, of one part of the
+/// segment after another; a term that is not much more frequent gives its bits too, a more frequent one is looked up.
+pub(crate) fn count_all(mut terms: Vec<&TermDocs>, deletes: Option<&RoaringBitmap>, rows: u32) -> EsResult<u64> {
+    const ROWS: u32 = 1 << 17;
+    terms.sort_by_key(|t| t.df());
+    let Some((lead, others)) = terms.split_first() else {
+        return Ok(0);
+    };
+    let mut c = lead.cursor()?;
+    let mut others = others
+        .iter()
+        .map(|t| Ok((t.cursor()?, t.df() / 8 < lead.df())))
+        .collect::<EsResult<Vec<_>>>()?;
+    let (mut words, mut bits) = (vec![0u64; (ROWS / 64) as usize], vec![0u64; (ROWS / 64) as usize]);
+    let mut n = 0;
+    while c.doc() < rows {
+        crate::util::paced(1024);
+        let lo = c.doc() & !(ROWS - 1);
+        let hi = lo.saturating_add(ROWS).min(rows);
+        words.fill(0);
+        c.set_bits(lo, hi, &mut words);
+        for (o, near) in &mut others {
+            if *near {
+                bits.fill(0);
+                o.advance(lo);
+                o.set_bits(lo, hi, &mut bits);
+                words.iter_mut().zip(&bits).for_each(|(w, b)| *w &= b);
+                continue;
+            }
+            for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
+                let mut left = *w;
+                while left != 0 {
+                    let row = lo + i as u32 * 64 + left.trailing_zeros();
+                    if o.advance(row) != row {
+                        *w &= !(left & left.wrapping_neg());
+                    }
+                    left &= left - 1;
+                }
+            }
+        }
+        for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
+            words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
+        }
+        n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+    }
+    c.status()?;
+    others.iter().try_for_each(|(o, _)| o.status())?;
+    Ok(n)
 }
 
 /// A look at the bounds of a term's postings ahead of its cursor. The rows asked for ascend.
@@ -388,6 +442,22 @@ impl DocScorer for TermScorer<'_> {
 
     fn group_end(&mut self, target: u32) -> u32 {
         self.look.group_end(&self.c, target)
+    }
+
+    fn by_blocks(&self) -> bool {
+        true
+    }
+
+    fn best(&mut self, end: u32, rest: f64, thr: f32, out: &mut Vec<(u32, f32)>) {
+        let (sim, norms) = (self.sim, self.norms);
+        self.c.each_before(end.saturating_add(1), |docs, freqs| {
+            for (&d, &f) in docs.iter().zip(freqs) {
+                let s = sim.score(f as f32, norms[d as usize]);
+                if loose(s as f64 + rest) > thr {
+                    out.push((d, s));
+                }
+            }
+        });
     }
 
     fn fill(&mut self, end: u32, out: &mut Filled) {

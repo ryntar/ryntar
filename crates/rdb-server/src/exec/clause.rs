@@ -114,6 +114,11 @@ pub trait Clause: Send + Sync {
         Ok(None)
     }
 
+    /// The postings of the one term of a text field whose rows these are; `None` inside: it is not in the segment.
+    fn as_term(&self) -> Option<Option<&super::leaf_text::TermDocs>> {
+        None
+    }
+
     /// Short name of the physical clause (profiles, tests).
     #[cfg_attr(not(test), allow(dead_code))] // (used by tests: they name the clause they report)
     fn name(&self) -> &'static str;

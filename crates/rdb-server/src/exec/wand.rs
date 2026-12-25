@@ -91,6 +91,23 @@ pub(crate) trait DocScorer {
         true
     }
 
+    /// Whether [`DocScorer::best`] of this part is worth it: it is read a block at a time.
+    fn by_blocks(&self) -> bool {
+        false
+    }
+    /// The matches from the current one to `end` whose score together with `rest` may be above `thr`, into `out`, and
+    /// moves on past `end`.
+    fn best(&mut self, end: u32, rest: f64, thr: f32, out: &mut Vec<(u32, f32)>) {
+        let mut d = self.doc();
+        while d <= end && d != NO_MORE {
+            let s = self.score();
+            if loose(s as f64 + rest) > thr {
+                out.push((d, s));
+            }
+            d = self.next();
+        }
+    }
+
     /// Gives `out` the matches before `end` from the current one on, with their scores, and moves on to the first `>= end`.
     fn fill(&mut self, end: u32, out: &mut Filled) {
         let mut d = self.doc();
@@ -1447,7 +1464,7 @@ fn sum(on: &[bool], scores: &[f32]) -> f64 {
 
 /// A bound in `f64` made safe against the rounding of a sum in another order.
 #[inline]
-fn loose(b: f64) -> f32 {
+pub(crate) fn loose(b: f64) -> f32 {
     (b * (1.0 + 1e-6) + 1e-30) as f32
 }
 
@@ -1475,6 +1492,12 @@ struct ConjScorer<'a> {
     extra: f64,
     needs_opt: bool,
     score: f32,
+    /// with a threshold: the rows of the leading part in the range that may beat it, with its scores, read at once
+    led: Vec<(u32, f32)>,
+    led_at: usize,
+    by_blocks: bool,
+    /// the score of the leading part on the row, when it has moved on
+    lead_score: Option<f32>,
 }
 
 impl<'a> ConjScorer<'a> {
@@ -1498,7 +1521,12 @@ impl<'a> ConjScorer<'a> {
             extra: 0.0,
             needs_opt: false,
             score: 0.0,
+            led: Vec::new(),
+            led_at: 0,
+            by_blocks: false,
+            lead_score: None,
         };
+        s.by_blocks = s.order.first().is_some_and(|&i| s.ps[i].by_blocks());
         s.doc = s.find(from);
         s
     }
@@ -1541,6 +1569,29 @@ impl<'a> ConjScorer<'a> {
         self.end = Some(end);
     }
 
+    /// The next row `>= target` of the leading part; in the range set, or [`NO_MORE`] when that has none.
+    fn led(&mut self, target: u32, end: u32, thr: f32) -> u32 {
+        while let Some(&(row, score)) = self.led.get(self.led_at) {
+            self.led_at += 1;
+            if row >= target && loose(score as f64 + self.rest[1] + self.extra) > thr {
+                self.lead_score = Some(score);
+                return row;
+            }
+        }
+        self.lead_score = None;
+        let lead = &mut self.ps[self.order[0]];
+        if lead.advance(target) > end {
+            return NO_MORE;
+        }
+        self.led.clear();
+        self.led_at = 0;
+        lead.best(end, self.rest[1] + self.extra, thr, &mut self.led);
+        match self.led.is_empty() {
+            true => NO_MORE,
+            false => self.led(target, end, thr),
+        }
+    }
+
     fn find(&mut self, mut target: u32) -> u32 {
         if self.ps.is_empty() {
             return NO_MORE;
@@ -1553,7 +1604,21 @@ impl<'a> ConjScorer<'a> {
                 return NO_MORE;
             }
             let lead = self.order[0];
-            let row = self.ps[lead].approach(target);
+            let row = match (self.thr, self.end) {
+                (Some(thr), Some(end)) if self.by_blocks => {
+                    let row = self.led(target, end, thr);
+                    if row == NO_MORE {
+                        // (none is left in the range)
+                        if end >= LAST_ROW {
+                            return NO_MORE;
+                        }
+                        target = end + 1;
+                        continue;
+                    }
+                    row
+                }
+                _ => self.ps[lead].approach(target),
+            };
             if row == NO_MORE {
                 return NO_MORE;
             }
@@ -1571,7 +1636,7 @@ impl<'a> ConjScorer<'a> {
                     target = row;
                     continue;
                 }
-                known = self.ps[lead].bound_here() as f64;
+                known = self.lead_score.unwrap_or_else(|| self.ps[lead].bound_here()) as f64;
                 if loose(known + self.rest[1] + self.extra) <= thr {
                     target = row + 1;
                     continue;
@@ -1621,8 +1686,12 @@ impl<'a> ConjScorer<'a> {
 impl ConjScorer<'_> {
     /// The score of the row every part is on.
     fn total(&mut self) -> f32 {
-        for (s, p) in self.scores.iter_mut().zip(&mut self.ps) {
-            *s = p.score();
+        let lead = self.order.first().copied().filter(|_| self.lead_score.is_some());
+        for (i, (s, p)) in self.scores.iter_mut().zip(&mut self.ps).enumerate() {
+            *s = match self.lead_score {
+                Some(of) if lead == Some(i) => of,
+                _ => p.score(),
+            };
         }
         // (without optional parts this is the sum of the others)
         both(sum(&self.on, &self.scores), sum(&self.opt_on, &self.opt_scores))

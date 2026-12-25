@@ -153,6 +153,15 @@ fn unpack32(b: &[u8], at: usize, w: u32, out: &mut [u32]) {
         out.iter_mut().for_each(|x| *x = 0);
         return;
     }
+    macro_rules! widths {
+        ($($w:literal)*) => {
+            match w {
+                $($w if out.len() == BLOCK => return unpack_block::<$w>(b, at, out),)*
+                _ => {}
+            }
+        };
+    }
+    widths!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
     let mask = if w == 32 { u32::MAX as u64 } else { (1u64 << w) - 1 };
     let mut bit = at * 8;
     for x in out.iter_mut() {
@@ -160,6 +169,18 @@ fn unpack32(b: &[u8], at: usize, w: u32, out: &mut [u32]) {
         let word = u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]));
         *x = ((word >> (bit & 7)) & mask) as u32;
         bit += w as usize;
+    }
+}
+
+/// [`unpack32`] of a whole block of a width known to the compiler: eight values are `W` bytes, so all shifts are constants.
+fn unpack_block<const W: usize>(b: &[u8], at: usize, out: &mut [u32]) {
+    let b = &b[at..at + BLOCK / 8 * W + 8];
+    for (c, eight) in out.chunks_exact_mut(8).enumerate() {
+        let from = &b[c * W..c * W + W + 8];
+        for (k, x) in eight.iter_mut().enumerate() {
+            let bit = k * W;
+            *x = (rd_u64(from, bit / 8) >> (bit % 8)) as u32 & ((1 << W) - 1);
+        }
     }
 }
 
