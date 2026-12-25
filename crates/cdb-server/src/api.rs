@@ -4472,6 +4472,9 @@ impl Server {
             }
         }
         if let Some(i) = idx {
+            if let Some(sg) = &suggest {
+                crate::scope::check_suggest(self, i, sg, false)?;
+            }
             self.cat().apply_alias_filters(i, &mut body);
         } else if let Some(pid) = body.get("pit").and_then(|p| p.get("id")).and_then(|x| x.as_str()) {
             let filter = self
@@ -4479,6 +4482,9 @@ impl Server {
                 .lock()
                 .ok()
                 .and_then(|m| m.get(pid).and_then(|p| p.alias_filter.clone()));
+            if let Some(sg) = &suggest {
+                crate::scope::check_suggest(self, crate::join::PIT, sg, filter.is_some())?;
+            }
             if let Some(f) = filter {
                 crate::index::filter_search(&mut body, &f);
             }
@@ -6050,6 +6056,7 @@ mod server_tests {
     /// Words of files are taken when an index is made; afterwards only `_reload_search_analyzers` reads them.
     #[test]
     fn analysis_files_are_kept_with_the_index() {
+        let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
         let (s, dir) = server();
         let conf = dir.join("conf");
         std::fs::create_dir_all(conf.join("analysis")).unwrap();

@@ -1093,6 +1093,52 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
 }
 
+/// A client that reaches an index only through a filtered alias neither changes the documents the filter hides, however
+/// their routing is written, nor sees their words.
+#[test]
+fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
+    let file = std::env::temp_dir().join(format!("ryntar-aliasauth-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\npart:write=ax:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    // (root:pw, then part:pw)
+    let mut c = Cluster::start_as("aliasauth", true, &args, Some("Basic cm9vdDpwdw=="));
+    assert_eq!(c.filtered("a"), "ax");
+    // the hidden document is on the shard of its routing, not on that of its id
+    for i in 0..12 {
+        let doc = r#"{"k":"y","n":0,"t":"topsecret"}"#;
+        c.call(0, "PUT", &format!("/a/_doc/r{i}?routing=7&refresh=true"), doc);
+    }
+    c.auth = Some("Basic cGFydDpwdw==");
+    let mut tried = 0;
+    for i in 0..12 {
+        for routing in [r#""routing":7"#, r#""routing":"7""#, r#""_routing":"7""#] {
+            let meta = format!(r#""_index":"ax","_id":"r{i}",{routing}"#);
+            let body = format!("{{\"index\":{{{meta}}}}}\n{{\"k\":\"x\",\"n\":5}}\n{{\"delete\":{{{meta}}}}}\n");
+            let (_, r) = c.try_call(i % 3, "POST", "/_bulk", &body).unwrap();
+            for item in r["items"].as_array().expect("items") {
+                let one = item.as_object().unwrap().values().next().unwrap();
+                assert_eq!(one["status"], 403, "{r}");
+                tried += 1;
+            }
+        }
+    }
+    assert_eq!(tried, 72);
+    let suggest = r#"{"suggest":{"s":{"text":"topsecre","term":{"field":"t"}}}}"#;
+    let pit = c.call(1, "POST", "/ax/_pit?keep_alive=1m", "")["id"].clone();
+    let on_pit = suggest.replacen('{', &format!("{{\"pit\":{{\"id\":{pit}}},"), 1);
+    for n in 0..3 {
+        for (path, body) in [("/ax/_search", suggest), ("/_search", suggest), ("/_search", &on_pit)] {
+            let (status, r) = c.try_call(n, "POST", path, body).unwrap();
+            assert_eq!(status, 403, "{path} {r}");
+        }
+        assert_eq!(c.call(n, "POST", "/ax/_search", "")["hits"]["total"]["value"], 6);
+    }
+    c.auth = Some("Basic cm9vdDpwdw==");
+    let r = c.call(0, "POST", "/a/_search", suggest);
+    assert_eq!(r["suggest"]["s"][0]["options"][0]["text"], "topsecret", "{r}");
+    let _ = std::fs::remove_file(file);
+}
+
 /// The nodes of a cluster whose clients have credentials follow each other all the same.
 #[test]
 fn kv_replicas_follow_where_clients_sign_in() {

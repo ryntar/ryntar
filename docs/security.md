@@ -116,6 +116,8 @@ What a credential without its role everywhere may do, as in Elasticsearch:
 * **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
   a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
   checked by the index it goes to after the pipelines, and refused alone.
+* The `term` and `phrase` suggesters read the words of whole indices: through an alias with a filter they are refused to
+  a client without a right on the index behind it.
 * For ES|QL and SQL an index that may not be read does not exist (400 `Unknown index`); a `more_like_this` document
   that may not be read is ignored.
 * `_cat/indices`, `_cat/shards` and `_cat/segments` need `monitor` as well. They, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list

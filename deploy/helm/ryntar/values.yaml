@@ -11,7 +11,8 @@ clusterName: ryntar
 storage:
   url: ""
   endpoint: ""
-  # for real GCS: Workload Identity (metadata server) or a secret with a token
+  # for real GCS: Workload Identity (metadata server), or a Secret with an access token under the key `token`. Such a
+  # token lives about an hour: something has to renew the Secret; the pods read it again every few minutes
   tokenSecret: ""
 
 master:

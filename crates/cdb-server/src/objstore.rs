@@ -683,7 +683,7 @@ impl GcsStore {
         }
     }
 
-    /// Token: GCS_TOKEN or the GKE metadata server (Workload Identity). Not needed for the emulator.
+    /// Token: the file GCS_TOKEN_FILE, GCS_TOKEN or the GKE metadata server (Workload Identity). Not needed for the emulator.
     ///
     /// Without a token nothing is sent: the storage would refuse it for good, where the metadata server may be back soon.
     fn auth(&self, r: ureq::Request) -> Result<ureq::Request, Fail> {
@@ -713,6 +713,10 @@ impl GcsStore {
     /// A token and how long it holds.
     fn new_token(&self) -> Result<(String, Duration), String> {
         const KEEP: u64 = 1800;
+        // (a token of Google lives an hour: only a file that something renews keeps the storage open)
+        if let Ok(f) = std::env::var("GCS_TOKEN_FILE") {
+            return token_of(&f).map(|k| (k, Duration::from_secs(300)));
+        }
         if let Ok(k) = std::env::var("GCS_TOKEN") {
             return Ok((k, Duration::from_secs(KEEP)));
         }
@@ -778,6 +782,14 @@ impl GcsStore {
             "{what}: object storage unavailable after {} attempts: {last}",
             self.attempts
         )))
+    }
+}
+
+fn token_of(file: &str) -> Result<String, String> {
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+    match text.trim() {
+        "" => Err(format!("{file} is empty")),
+        k => Ok(k.to_string()),
     }
 }
 
@@ -1492,11 +1504,25 @@ mod tests {
         std::env::temp_dir().join(format!("objst-{tag}-{}", crate::util::new_id()))
     }
 
+    #[test]
+    fn the_file_of_a_token_is_read_each_time() {
+        let f = tmp("token");
+        let name = f.to_str().unwrap();
+        assert!(token_of(name).is_err());
+        for t in ["one", "two\n"] {
+            std::fs::write(&f, t).unwrap();
+            assert_eq!(token_of(name).unwrap(), t.trim());
+        }
+        std::fs::write(&f, "\n").unwrap();
+        assert!(token_of(name).is_err());
+        let _ = std::fs::remove_file(&f);
+    }
+
     /// A metadata server that is away for a moment ends no request, and nothing goes to the storage without a token.
     #[test]
     fn a_token_is_waited_for() {
         use std::io::{BufRead, Write};
-        if std::env::var("GCS_TOKEN").is_ok() {
+        if ["GCS_TOKEN", "GCS_TOKEN_FILE"].iter().any(|k| std::env::var(k).is_ok()) {
             return;
         }
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

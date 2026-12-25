@@ -5912,8 +5912,7 @@ fn parse_bulk(
             }
         }
         if let Some(i) = id.as_deref().filter(|_| crate::scope::is_limited()) {
-            let given = m.get("routing").and_then(|r| r.as_str()).or(req.param("routing"));
-            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given, &mut last_checked) {
+            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given.as_deref(), &mut last_checked) {
                 errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, i, &e)));
                 pos += 1;
                 continue;
@@ -6315,6 +6314,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         (None, Some((_, f))) => f.clone(),
         _ => None,
     };
+    if let Some(sg) = b.get("suggest") {
+        crate::scope::check_suggest(&n.server, &within, sg, pit_context.is_some() && seen.is_some())?;
+    }
     if let Some(f) = seen {
         crate::index::filter_search(&mut b, &f);
     }

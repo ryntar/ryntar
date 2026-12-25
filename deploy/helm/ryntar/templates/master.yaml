@@ -1,3 +1,4 @@
+{{- include "ryntar.alone" . }}
 apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-master, labels: {app: ryntar, role: master}}

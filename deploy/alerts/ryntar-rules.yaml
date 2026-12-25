@@ -26,7 +26,8 @@ groups:
           summary: "ryntar: cluster has been yellow for over 10 minutes: replicas are missing"
           description: "Replicas are unassigned or not started (too few data nodes, allocation constraints, storage)."
       - alert: RyntarNoRaftLeader
-        expr: max(ryntar_raft_has_leader) == 0
+        # (only masters have the metric: without any of them it is absent)
+        expr: max(ryntar_raft_has_leader) == 0 or (absent(ryntar_raft_has_leader) and on() ryntar_cluster_nodes)
         for: 1m
         labels: {severity: critical}
         annotations:

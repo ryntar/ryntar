@@ -139,6 +139,10 @@ impl<'de> Deserialize<'de> for Files {
 
 static DIRECTORY: RwLock<Option<PathBuf>> = RwLock::new(None);
 
+/// Held by the tests that set what is one for the process: this directory, the policy of repositories.
+#[cfg(test)]
+pub(crate) static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Sets the configuration directory at the start of a server (`Config::path_conf`); none: no file is read.
 pub fn configure(dir: Option<&Path>) -> EsResult<()> {
     let found = match dir {

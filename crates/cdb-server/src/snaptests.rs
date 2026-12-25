@@ -1997,6 +1997,7 @@ fn ordered(text: &str, all: bool) -> String {
 /// files of its own.
 #[test]
 fn words_from_files_are_in_the_snapshot() {
+    let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
     let (d, d2, rd, conf) = (
         Dir::new("anf"),
         Dir::new("anf2"),
@@ -2056,6 +2057,7 @@ fn words_from_files_are_in_the_snapshot() {
 /// byte but for what differs from run to run.
 #[test]
 fn es_recorded_answers() {
+    let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
     const ROOT: &str = "/tmp/snaprepo";
     let data: J = serde_json::from_str(include_str!("testdata/es_recorded_snapshots.json")).unwrap();
     let (d, repos) = (Dir::new("rec"), Dir::new("rec-repo"));
