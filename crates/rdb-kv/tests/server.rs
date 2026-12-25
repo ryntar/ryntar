@@ -2016,6 +2016,25 @@ fn a_move_of_slots_is_ended_by_its_own_leader_only() {
     sa.kv.settle_moves();
     sa.kv.set_cluster(Some(view("a", 8192, true)));
     assert_eq!(c.cmd(&["GET", "bar"]), b("1"));
+    // the second shard takes keys from the copy that began last only: what an older one sent arrives in vain
+    let mut d = Cli::new(sb.addr);
+    let value = c.cmd(&["DUMP", "bar"]);
+    let V::B(value) = value else { panic!("{value:?}") };
+    let restore = |d: &mut Cli, id: &str| {
+        d.cmd(&["RYNTAR.IMPORTING", id]);
+        d.raw(format!("*5\r\n$7\r\nRESTORE\r\n$3\r\nbar\r\n$1\r\n0\r\n${}\r\n", value.len()).as_bytes());
+        d.raw(&value);
+        d.raw(b"\r\n$7\r\nREPLACE\r\n");
+        d.read()
+    };
+    assert!(matches!(d.cmd(&["RYNTAR.CLEARSLOTS", "5000", "8191", "one"]), V::I(1)));
+    assert_eq!(restore(&mut d, "one"), V::S("OK".into()));
+    assert!(matches!(d.cmd(&["RYNTAR.CLEARSLOTS", "5000", "8191", "two"]), V::I(1)));
+    assert!(matches!(restore(&mut d, "one"), V::E(_)));
+    assert_eq!(restore(&mut d, "two"), V::S("OK".into()));
+    sb.kv.set_cluster(Some(view("b", 5000, true)));
+    assert!(matches!(restore(&mut d, "two"), V::E(_)), "it has the slots by now");
+    sb.kv.set_cluster(Some(view("b", 8192, true)));
     // a new leader takes the slots over at once, and the former one has no say in it any more
     assert_eq!(c.cmd(&["RYNTAR.MIGRATE", &to, "5000", "8191", "t1b"]), V::I(1));
     c.cmd(&["RYNTAR.UNBLOCK", "5000", "8191", "t1"]);

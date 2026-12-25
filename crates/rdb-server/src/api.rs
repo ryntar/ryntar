@@ -1499,20 +1499,6 @@ impl Server {
         Ok(())
     }
 
-    /// Routing with the error as a value (internal calls).
-    pub(crate) fn handle_checked(&self, req: &Request) -> EsResult<Response> {
-        let r = self.route(req)?;
-        if r.status >= 400 {
-            let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-            return Err(EsError::new(
-                r.status,
-                v["error"]["type"].as_str().unwrap_or("exception"),
-                v["error"]["reason"].as_str().unwrap_or("").to_string(),
-            ));
-        }
-        Ok(r)
-    }
-
     /// Handling without the cluster layer (single node; in a cluster — checks against the local catalog).
     pub(crate) fn route_local(&self, req: &Request) -> EsResult<Response> {
         let segments = req.segments();

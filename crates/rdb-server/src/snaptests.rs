@@ -989,12 +989,13 @@ fn a_crash_at_any_step_leaves_the_repository_usable() {
                     }
                 } else {
                     assert_eq!(restored(&checker, "r", "s2", "a"), two, "{at}");
-                    if now.contains_key("s1") {
-                        assert_eq!(restored(&checker, "r", "s1", "a"), one, "{at}");
-                    }
                 }
                 // once the dead server is known to be dead, its name is free and its garbage is collected
                 age(&*st);
+                // (until then the snapshot it was deleting is not restored: it may still go)
+                if what != "create" && now.contains_key("s1") {
+                    assert_eq!(restored(&checker, "r", "s1", "a"), one, "{at}");
+                }
                 if now.get("s2").is_none_or(|x| x != "SUCCESS") {
                     let r = call(&checker, "PUT", "/_snapshot/r/s2?wait_for_completion=true", J::Null);
                     assert_eq!(r.0, 200, "{at}: {}", r.1);
@@ -2184,7 +2185,7 @@ fn a_snapshot_made_again_under_a_name_is_not_deleted_for_the_old_one() {
     good(&s, "PUT", "/_snapshot/r", reg.def());
     good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
     let old = [("s".to_string(), Some("another".to_string()))];
-    snaprepo::delete_snapshots(&st, "r", &old, &Default::default()).unwrap();
+    snaprepo::delete_snapshots(&st, "r", &old, &Default::default(), &|_| Ok(false)).unwrap();
     assert_eq!(restored(&s, "r", "s", "a").len(), 5);
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
     assert_eq!(bad(&s, "GET", "/_snapshot/r/s", J::Null).0, 404);
@@ -2207,6 +2208,48 @@ fn a_snapshot_being_restored_stays() {
         "{why}"
     );
     assert!(why.contains("during a restore in progress"), "{why}");
+    // one that begins after the first look of a deletion is seen under the lock: nothing is removed
+    let st = fs(&repo.0);
+    let doc = snaprepo::read_doc(&*st, "s").unwrap().unwrap().unwrap();
+    let snaps = [("s".to_string(), doc.head["uuid"].as_str().map(String::from))];
+    let files = st.list("").unwrap();
+    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| Ok(true));
+    assert!(c.is_ok());
+    let c = snaprepo::delete_snapshots(&st, "r", &snaps, &Default::default(), &|_| {
+        Err(crate::error::EsError::illegal("the notes cannot be read"))
+    });
+    assert!(c.is_err());
+    assert_eq!(st.list("").unwrap(), files);
     s.snaps.restores.lock().unwrap().clear();
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
+}
+
+/// A deletion that did not see the restore removes the snapshot while the restore waits for its lock.
+#[test]
+fn a_restore_waits_for_a_deletion_and_looks_again() {
+    let (d, repo) = (Dir::new("late"), Dir::new("late-repo"));
+    let s = server(&d.0);
+    bulk(&s, "a", 0..5, "x");
+    let st = fs(&repo.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    let marker = json!({"state": "IN_PROGRESS", "uuid": "u", "snapshots": ["s"]});
+    let lock = snaprepo::Claim::acquire(&st, snaprepo::GC_LOCK, marker, &Default::default(), false);
+    let lock = lock.unwrap().unwrap();
+    rdb_common::thread::scope(|sc| {
+        let body = json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "b"});
+        let h = sc.spawn(|| bad(&s, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", body));
+        while s.snaps.restores.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!h.is_finished(), "the restore does not wait");
+        st.delete("snap-s.json").unwrap();
+        drop(lock);
+        let (_, typ, why) = h.join().unwrap();
+        assert_eq!(typ, "snapshot_restore_exception", "{why}");
+        assert!(why.contains("snapshot does not exist"), "{why}");
+    });
+    assert_eq!(bad(&s, "GET", "/b", J::Null).0, 404);
 }

@@ -354,22 +354,36 @@ impl Claim {
 
 /// Waits (bounded) until no live blob collection holds the repository; the lock of a dead one is removed.
 pub fn wait_no_gc(st: &dyn ObjectStore, repo: &str, snap: &str) -> EsResult<()> {
+    let why = "cannot snapshot while a snapshot deletion is in-progress";
+    wait_lock(st, &|_| true, &|| concurrent(repo, snap, why))
+}
+
+/// Waits (bounded) until no live deletion of the snapshot runs. (One of others keeps the files of this one.)
+pub fn wait_not_deleted(st: &dyn ObjectStore, repo: &str, snap: &str) -> EsResult<()> {
+    let why = "cannot restore a snapshot while a snapshot deletion is in-progress";
+    // (a server of a version before 1.4.0 does not say which it deletes)
+    let is_of = |v: &J| v["snapshots"].as_array().is_none_or(|a| a.iter().any(|s| s == snap));
+    wait_lock(st, &is_of, &|| concurrent(repo, snap, why))
+}
+
+/// `counts`: whether to wait for the deletion that this lock is of.
+fn wait_lock(st: &dyn ObjectStore, counts: &dyn Fn(&J) -> bool, late: &dyn Fn() -> EsError) -> EsResult<()> {
     let end = Instant::now() + GC_WAIT;
     loop {
         match st.get(GC_LOCK)? {
             None => return Ok(()),
             Some(b) => {
-                if serde_json::from_slice::<J>(&b).map_or(true, |v| is_stale(&v)) && remove_dead(st, GC_LOCK, &b)? {
+                let lock = serde_json::from_slice::<J>(&b).ok();
+                if lock.as_ref().is_some_and(|v| !counts(v)) {
+                    return Ok(());
+                }
+                if lock.is_none_or(|v| is_stale(&v)) && remove_dead(st, GC_LOCK, &b)? {
                     return Ok(());
                 }
             }
         }
         if Instant::now() >= end {
-            return Err(concurrent(
-                repo,
-                snap,
-                "cannot snapshot while a snapshot deletion is in-progress",
-            ));
+            return Err(late());
         }
         std::thread::sleep(Duration::from_millis(if cfg!(test) { 5 } else { 200 }));
     }
@@ -665,14 +679,19 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
 /// then the blobs: a crash leaves the other snapshots whole, and at most garbage.
 /// A snapshot is a name and the uuid that was seen under it: one made with the name since stays. No uuid: its
 /// description could not be read.
+/// `stays`: whether a snapshot must stay, because it is being restored. It is asked under the lock: a restore says first
+/// that it is there, then waits for the lock and looks whether the snapshot still is ([`wait_no_gc`]). So one of the two
+/// sees the other, whoever is first. An error: nothing is deleted.
 pub fn delete_snapshots(
     st: &Store,
     repo: &str,
     snaps: &[(String, Option<String>)],
     me: &Identity,
+    stays: &dyn Fn(&str) -> EsResult<bool>,
 ) -> EsResult<Collected> {
     let label = snaps.first().map_or("_cleanup", |s| s.0.as_str());
-    let doc = json!({"state": "IN_PROGRESS", "snapshot": label, "uuid": util::uuid()});
+    let names: Vec<&str> = snaps.iter().map(|s| s.0.as_str()).collect();
+    let doc = json!({"state": "IN_PROGRESS", "snapshot": label, "snapshots": names, "uuid": util::uuid()});
     // (two deletions follow each other, as in Elasticsearch, instead of one of them failing)
     let end = Instant::now() + GC_WAIT;
     let lock = loop {
@@ -693,7 +712,7 @@ pub fn delete_snapshots(
             Some(Ok(v)) => v.head["uuid"].as_str().map(String::from),
             Some(Err(_)) => None,
         };
-        if now == *uuid {
+        if now == *uuid && !stays(s)? {
             there.push(snap_key(s));
         }
     }
@@ -782,7 +801,9 @@ mod tests {
 
     fn delete(st: &Store, snap: &str) -> EsResult<Collected> {
         let uuid = read_doc(&**st, snap)?.and_then(|d| d.ok()?.head["uuid"].as_str().map(String::from));
-        delete_snapshots(st, "r", &[(snap.to_string(), uuid)], &Identity::default())
+        delete_snapshots(st, "r", &[(snap.to_string(), uuid)], &Identity::default(), &|_| {
+            Ok(false)
+        })
     }
 
     fn snap_doc(name: &str, base: &str) -> J {

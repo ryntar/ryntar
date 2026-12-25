@@ -768,7 +768,7 @@ fn delete_repos(srv: &Server, expr: &str) -> EsResult<Response> {
 fn cleanup(srv: &Server, name: &str) -> EsResult<Response> {
     let (st, def) = open(srv, name)?;
     check_writable(name, &def)?;
-    let c = repo::delete_snapshots(&st, name, &[], &identity(srv))?;
+    let c = repo::delete_snapshots(&st, name, &[], &identity(srv), &|_| Ok(false))?;
     if c.skipped {
         return Err(EsError::new(
             503,
@@ -1094,10 +1094,21 @@ impl Pins {
     }
 
     /// Pins the latest manifest of a shard: its segments stay in the object store while the pin does.
-    fn pin(&self, uuid: &str, shard: u32, snap: &str) -> EsResult<(u64, Vec<SegFile>)> {
+    /// `since`: the manifest its primary has just published; an older one, or none, is not taken for the shard.
+    fn pin(&self, uuid: &str, shard: u32, snap: &str, since: Option<&str>) -> EsResult<(u64, Vec<SegFile>)> {
         let prefix = format!("idx/{uuid}/{shard}/manifest-");
         for _ in 0..20 {
-            let Some(last) = self.st.list(&prefix)?.pop() else {
+            let last = self.st.list(&prefix)?.pop();
+            if last.as_deref() < since {
+                return Err(EsError::new(
+                    503,
+                    "snapshot_exception",
+                    format!(
+                        "the manifest that shard [{shard}] of [{uuid}] has just published is not in the object store"
+                    ),
+                ));
+            }
+            let Some(last) = last else {
                 return Ok((0, Vec::new()));
             };
             let Some(b) = self.st.get(&last)? else { continue };
@@ -1280,41 +1291,29 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
         match (cluster, pins) {
             (Some(n), Some(pins)) => {
                 // the current state of the primaries goes to the object store first
-                let failed = if run.partial {
-                    crate::memgov::apart(|| crate::cluster::publish_shards(n, i))
-                } else {
-                    Default::default()
-                };
-                let path = format!("/{}/_refresh", crate::util::url_encode(&i.name));
-                let fake = Request {
-                    method: "POST".into(),
-                    path,
-                    query: vec![],
-                    headers: vec![],
-                    body: vec![],
-                };
-                if !run.partial {
-                    if let Err(e) = crate::memgov::apart(|| srv.handle_checked(&fake)) {
-                        return Err(snap_exc(&run.repo, &run.snap, &run.uuid, &e.reason));
-                    }
-                }
-                for sh in 0..i.shard_count() {
-                    if !has_primary(n, &i.name, sh) {
-                        shards.push(ShardCopy {
-                            seq: 0,
-                            src: Source::Missing("primary shard is not allocated".into()),
-                        });
-                        continue;
-                    }
-                    if let Some(why) = failed.get(&sh) {
+                let sent = crate::memgov::apart(|| crate::cluster::publish_shards(n, i));
+                for (sh, sent) in sent.into_iter().enumerate() {
+                    let sh = sh as u32;
+                    let sent = match has_primary(n, &i.name, sh) {
+                        true => sent,
+                        false => Err("primary shard is not allocated".to_string()),
+                    };
+                    let since = match sent {
+                        Ok(manifest) => manifest,
                         // (what the store has of it is older than what was acknowledged)
-                        shards.push(ShardCopy {
-                            seq: 0,
-                            src: Source::Missing(why.clone()),
-                        });
-                        continue;
-                    }
-                    let (seq, segs) = pins.pin(&i.uuid, sh, &run.uuid)?;
+                        Err(why) if run.partial => {
+                            shards.push(ShardCopy {
+                                seq: 0,
+                                src: Source::Missing(why),
+                            });
+                            continue;
+                        }
+                        Err(why) => {
+                            let why = format!("[{}][{sh}] {why}", i.name);
+                            return Err(snap_exc(&run.repo, &run.snap, &run.uuid, why));
+                        }
+                    };
+                    let (seq, segs) = pins.pin(&i.uuid, sh, &run.uuid, since.as_deref())?;
                     for f in &segs {
                         for (ext, ..) in &f.files {
                             validate_seg_file(&f.base, ext)?;
@@ -2303,7 +2302,7 @@ pub(crate) fn copy_all(
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {
-    match repo::delete_snapshots(st, rname, &[], &identity(srv)) {
+    match repo::delete_snapshots(st, rname, &[], &identity(srv), &|_| Ok(false)) {
         Ok(c) if c.skipped => {
             locked(&srv.snaps.uncollected).insert(rname.into());
         }
@@ -2344,16 +2343,14 @@ fn clear_away(srv: &Server, rname: &str, st: &Store, def: &J, created: bool) {
                 // (only whole snapshots count: failed ones must not push out the good ones)
                 let good: Vec<usize> = (0..done.len()).filter(|&i| done[i].1).collect();
                 let keep = good.len().checked_sub(max.max(1)).map_or(0, |k| good[k]);
-                // (one that is being restored goes after the next snapshot)
-                let old: Vec<(String, Option<String>)> = done[..keep]
-                    .iter()
-                    .filter(|d| !being_restored(srv, rname, &d.0))
-                    .map(|d| (d.0.clone(), d.2.clone()))
-                    .collect();
+                let old: Vec<(String, Option<String>)> =
+                    done[..keep].iter().map(|d| (d.0.clone(), d.2.clone())).collect();
                 let old = &old[..];
                 if !old.is_empty() {
                     collect = false;
-                    match repo::delete_snapshots(st, rname, old, &identity(srv)) {
+                    // (one that is being restored goes after the next snapshot)
+                    let stays = |s: &str| being_restored(srv, rname, s);
+                    match repo::delete_snapshots(st, rname, old, &identity(srv), &stays) {
                         Ok(c) if c.skipped => {
                             locked(&srv.snaps.uncollected).insert(rname.into());
                         }
@@ -2953,16 +2950,26 @@ fn wait_end(run: &Running, limit: Duration) -> bool {
 }
 
 /// Whether a restore reads the snapshot now, on this node or another of the cluster.
-fn being_restored(srv: &Server, rname: &str, snap: &str) -> bool {
+fn being_restored(srv: &Server, rname: &str, snap: &str) -> EsResult<bool> {
     if locked(&srv.snaps.restores)
         .iter()
         .any(|r| r.repo == rname && r.snap == snap)
     {
-        return true;
+        return Ok(true);
     }
-    srv.node
-        .get()
-        .is_some_and(|n| crate::snaprestore::restored_elsewhere(n, rname, snap))
+    match srv.node.get() {
+        Some(n) => crate::snaprestore::restored_elsewhere(n, rname, snap),
+        None => Ok(false),
+    }
+}
+
+/// A snapshot that is being restored cannot be deleted.
+fn not_restored(srv: &Server, rname: &str, snap: &str) -> EsResult<bool> {
+    if being_restored(srv, rname, snap)? {
+        let why = "cannot delete snapshot during a restore in progress";
+        return Err(concurrent(rname, snap, why));
+    }
+    Ok(false)
 }
 
 fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Response> {
@@ -2990,12 +2997,9 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
     if !names.is_empty() {
         check_writable(rname, &def)?;
     }
-    if let Some(n) = names.iter().find(|n| being_restored(srv, rname, n)) {
-        return Err(concurrent(
-            rname,
-            n,
-            "cannot delete snapshot during a restore in progress",
-        ));
+    // (before one that is being made is aborted)
+    for n in &names {
+        not_restored(srv, rname, n)?;
     }
     // snapshots being made are aborted first
     let mut finished = Vec::new();
@@ -3035,14 +3039,8 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         if finished.is_empty() {
             return Ok(());
         }
-        if let Some((n, _)) = finished.iter().find(|(n, _)| being_restored(srv, &rname2, n)) {
-            return Err(concurrent(
-                &rname2,
-                n,
-                "cannot delete snapshot during a restore in progress",
-            ));
-        }
-        let c = repo::delete_snapshots(&st, &rname2, &finished, &identity(srv))?;
+        let stays = |s: &str| not_restored(srv, &rname2, s);
+        let c = repo::delete_snapshots(&st, &rname2, &finished, &identity(srv), &stays)?;
         if c.skipped {
             locked(&srv.snaps.uncollected).insert(rname2.clone());
         }
@@ -3219,5 +3217,29 @@ mod tests {
             );
             assert!(!e.reason.contains("AKIA-TEST"));
         }
+    }
+
+    /// After a failover the store may have an older manifest than the one the shard was published with.
+    #[test]
+    fn a_manifest_older_than_the_published_one_is_not_pinned() {
+        let d = std::env::temp_dir().join(format!("pin-{}", crate::util::new_id()));
+        let st: Store = Arc::new(crate::objstore::FsStore::new(&d).unwrap());
+        let name = |gen: u32| format!("idx/u/0/manifest-{:010}-{gen:016}.json", 1);
+        let m = Manifest {
+            next: None,
+            term: Some(1),
+            gen: Some(1),
+            seq: 7,
+            segs: Vec::new(),
+            heartbeat_ms: None,
+        };
+        let pins = Pins::new(st.clone());
+        assert!(pins.pin("u", 0, "s", Some(&name(1))).is_err(), "there is none");
+        assert!(matches!(pins.pin("u", 0, "s", None), Ok((0, _))));
+        st.put(&name(1), &serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(matches!(pins.pin("u", 0, "s", Some(&name(1))), Ok((7, _))));
+        assert!(pins.pin("u", 0, "s", Some(&name(2))).is_err());
+        drop(pins);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

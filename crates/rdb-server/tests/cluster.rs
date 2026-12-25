@@ -1240,6 +1240,34 @@ fn a_kv_primary_that_leaves_ahead_of_its_replicas_is_waited_for() {
     assert_eq!(last, "yes", "n{p} led, n{q} leads");
 }
 
+/// A node that starts says that it is ready only once it has the keys: a roll-out replaces the next one then.
+#[test]
+fn a_node_is_ready_once_it_has_the_keys() {
+    let mut c = Cluster::start_kv("kvready", true, &["--kv-appendfsync", "everysec"]);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let q = (p + 1) % 3;
+    let ready = |c: &Cluster| c.try_call(q, "GET", "/_health/ready", "").is_some_and(|r| r.0 == 200);
+    let wait_ready = |c: &Cluster| {
+        let t0 = Instant::now();
+        while !ready(c) {
+            assert!(t0.elapsed() < Duration::from_secs(60), "n{q} does not get ready");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_ready(&c);
+    c.nodes[q].kill().unwrap();
+    let _ = c.nodes[q].wait();
+    // (what it lacks takes a while to load)
+    let large = "v".repeat(1 << 20);
+    for i in 0..40 {
+        assert_eq!(redis(c.kv[p], &["SET", &format!("l{i}"), &large]).unwrap(), "+OK");
+    }
+    assert_eq!(redis(c.kv[p], &["SET", "last", "yes"]).unwrap(), "+OK");
+    c.nodes[q] = c.spawn(q);
+    wait_ready(&c);
+    assert_eq!(redis(c.kv[q], &["GET", "last"]).as_deref(), Ok("yes"));
+}
+
 /// A primary that freezes and wakes up after another node took its place acknowledges no write.
 #[cfg(unix)]
 #[test]

@@ -137,16 +137,40 @@ fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to
 
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
-/// the rest of its lease, while the next primary took others.
-pub(crate) fn leave(kv: &rdb_kv::Kv, node: &crate::cluster::Node) {
+/// the rest of its lease, while the next primary took others. A replica that is still taking the keys is waited for until
+/// `end`, with writes going on.
+pub(crate) fn leave(kv: &rdb_kv::Kv, node: &crate::cluster::Node, end: Instant) {
+    const LAST: Duration = Duration::from_secs(5);
+    let follows = || kv.repl.replica.load(Ordering::Relaxed);
+    let has_others = || {
+        let s = node.sm.get();
+        let (count, members) = layout(&s);
+        let shard = |n: &str| members.get(n).copied();
+        let mut nodes = s.nodes.iter().filter(|(_, n)| n.alive && !n.kv.is_empty());
+        nodes.any(|(name, _)| *name != node.conf.id && (count == 1 || shard(name) == shard(&node.conf.id)))
+    };
+    while !follows() && kv.repl.ready() == 0 && Instant::now() + LAST < end && has_others() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
     kv.give_up_lease();
-    if kv.repl.replica.load(Ordering::Relaxed) {
+    if follows() {
         return;
     }
     // (writes that had passed the check)
     std::thread::sleep(Duration::from_millis(100));
+    let until = end;
     let end = kv.repl.end();
-    let followed = kv.repl.wait(end, 1, Some(Duration::from_secs(5))) > 0;
+    let has = || kv.repl.replicas().iter().map(|r| r.1).max();
+    // (as long as one gets nearer to the end: one that hangs is not worth a shard without a primary)
+    let followed = loop {
+        let before = has();
+        if kv.repl.wait(end, 1, Some(LAST)) > 0 {
+            break true;
+        }
+        if has() <= before || Instant::now() + LAST > until {
+            break false;
+        }
+    };
     if !followed {
         rdb_common::log!(
             Module::Core,
@@ -1223,6 +1247,30 @@ fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     None
 }
 
+/// Whether this node has the keys of its shard, as far as anybody can tell: it leads the shard, or has what the live
+/// `primary` had when it was first asked (`goal`: the history and the offset then), or there is no such primary.
+fn caught_up(
+    kv: &rdb_kv::Kv,
+    primary: Option<&str>,
+    goal: &mut Option<(String, u64)>,
+    auth: Option<&(String, String)>,
+) -> bool {
+    if !kv.repl.replica.load(Ordering::Relaxed) {
+        return true;
+    }
+    let Some(addr) = primary else { return true };
+    if !kv.repl.linked.load(Ordering::Relaxed) {
+        // (the primary may be another one the next time)
+        *goal = None;
+        return false;
+    }
+    if goal.as_ref().is_none_or(|g| g.0 != kv.repl.id()) {
+        *goal = records_of(addr, auth).filter(|r| !r.replica).map(|r| (r.id, r.off));
+    }
+    let has = |g: &(String, u64)| g.0 == kv.repl.id() && kv.repl.applied.load(Ordering::Relaxed) >= g.1;
+    goal.as_ref().is_some_and(has)
+}
+
 /// The largest offset in `history` of the live nodes of the shard other than `me`; None: none of them has it.
 fn others_off(
     s: &crate::cluster::CState,
@@ -2247,6 +2295,9 @@ fn cluster(
     let mut behind: Option<std::time::Instant> = None;
     // (that it was chosen for records it has no more)
     let mut told = false;
+    // (what the primary had when this node came to follow it: `caught_up`)
+    let mut goal = None;
+    let began = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(300));
         let Some(c) = core.upgrade() else { break };
@@ -2284,6 +2335,7 @@ fn cluster(
         let proxy = count > 1 && !node.conf.data;
         kv.proxy.store(proxy, Ordering::Relaxed);
         if proxy {
+            kv.has_caught_up.store(true, Ordering::Relaxed);
             end(&mut follow);
             continue;
         }
@@ -2308,6 +2360,16 @@ fn cluster(
         } else {
             members.get(&me).and_then(|i| primary_of(&s, &primary_key(count, *i)))
         };
+        // (once is enough: a node that loses its primary later is no reason to take it out of the service)
+        // (a node without a shard gets one from the leader of the masters)
+        let has_shard = count == 1 || members.contains_key(&me) || began.elapsed() > Duration::from_secs(60);
+        if has_shard && !kv.has_caught_up.load(Ordering::Relaxed) {
+            let live = |p: &String| s.nodes.get(p).filter(|n| n.alive && !n.kv.is_empty());
+            let addr = primary.as_ref().and_then(live).map(|n| n.kv.as_str());
+            if caught_up(&kv, addr, &mut goal, auth.as_ref()) {
+                kv.has_caught_up.store(true, Ordering::Relaxed);
+            }
+        }
         match primary {
             Some(p) if p == me => {
                 kv.settle_moves();
@@ -2438,6 +2500,8 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     if cfg.cluster.is_some() {
         // (a node takes writes only once the cluster made it the primary)
         kv.repl.replica.store(true, Ordering::Relaxed);
+    } else {
+        kv.has_caught_up.store(true, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
     let pending = Arc::new(Pending::default());

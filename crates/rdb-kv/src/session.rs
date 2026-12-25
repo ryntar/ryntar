@@ -100,8 +100,9 @@ struct Watched {
 struct Session {
     /// Authenticated as the cluster's own user (`Kv::cluster_auth`): may run the internal commands of resharding.
     cluster_peer: bool,
-    /// The connection of a slot copy (`RYNTAR.IMPORTING`): its keys are taken whatever the slot's owner.
-    importing: bool,
+    /// The connection of a slot copy (`RYNTAR.IMPORTING [id]`): its keys are taken though another shard has the slots,
+    /// while it is the last copy of them that began.
+    importing: Option<Bytes>,
     /// Connections to the primaries, on a node that holds no keys (`proxy.rs`).
     ups: crate::proxy::Upstreams,
     watched: Option<Watched>,
@@ -248,7 +249,7 @@ impl Session {
         kv.ctl.add_conn(conn.clone());
         Session {
             cluster_peer: false,
-            importing: false,
+            importing: None,
             ups: Default::default(),
             watched: None,
             from_proxy: false,
@@ -385,7 +386,7 @@ impl Session {
             let mut at = 0;
             loop {
                 // (a command that does not fit in the memory there is, or a client that broke the protocol)
-                reader.large = self.importing;
+                reader.large = self.importing.is_some();
                 let read = match reader.is_long() || buf.len() - at > LONG {
                     false => Ok(reader.next(&buf[at..], self.authed)),
                     true => crate::refuse::run(|| reader.next(&buf[at..], self.authed)),
@@ -538,7 +539,7 @@ impl Session {
             loading: false,
             read_only: self.read_only,
             db: self.db,
-            slots: (!self.importing && self.kv.cluster_on.load(Ordering::Relaxed)).then_some(self.slots),
+            slots: (self.kv.cluster_on.load(Ordering::Relaxed)).then_some(self.slots),
         }
     }
 
@@ -1157,7 +1158,10 @@ impl Session {
                 (spec.keys(argv).filter_map(slot).collect(), spec.write())
             }
         };
-        if self.importing || slots.is_empty() || matches!(name, "exec" | "discard" | "multi") {
+        if let Some(id) = self.importing.as_ref().filter(|_| !slots.is_empty()) {
+            return self.kv.not_imported(id, &slots);
+        }
+        if slots.is_empty() || matches!(name, "exec" | "discard" | "multi") {
             return None;
         }
         if let Some(o) = slots.first().and_then(|&s| sort_elsewhere(name, argv, s)) {
@@ -1317,7 +1321,7 @@ impl Session {
             {
                 let r = match name.as_str() {
                     "ryntar.importing" => {
-                        self.importing = true;
+                        self.importing = Some(argv.get(1).cloned().unwrap_or_default());
                         Reply::Ok
                     }
                     "ryntar.migrate" => crate::migrate::migrate(&self.kv, &argv),

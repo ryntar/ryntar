@@ -285,6 +285,10 @@ pub struct Kv {
     leaving: AtomicBool,
     /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
     pub(crate) moving: RwLock<Vec<migrate::Move>>,
+    /// A node of a cluster: it has had the keys of its shard since it started. Set by the server.
+    pub has_caught_up: AtomicBool,
+    /// The copies that may write here: `migrate::Import`.
+    pub(crate) imports: std::sync::Mutex<Vec<migrate::Import>>,
     /// When slots were last cleared to be copied here (ms since the epoch).
     pub(crate) import_at: AtomicI64,
     /// Goes up when slots begin or end to move, or the owner of some changes.
@@ -504,6 +508,8 @@ impl Kv {
             growing: AtomicUsize::new(0),
             leaving: AtomicBool::new(false),
             moving: RwLock::new(Vec::new()),
+            has_caught_up: AtomicBool::new(false),
+            imports: Default::default(),
             import_at: AtomicI64::new(0),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),

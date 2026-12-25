@@ -39,6 +39,16 @@ impl Move {
     }
 }
 
+/// Slots that are copied here, and the copy that may do it: the last one that had them cleared (`RYNTAR.CLEARSLOTS`).
+/// The former primary of a shard may be cut off from its cluster while it copies: what it sent before arrives when the
+/// new primary has copied newer values, and would replace them.
+#[derive(Debug)]
+pub(crate) struct Import {
+    from: u16,
+    to: u16,
+    id: Bytes,
+}
+
 /// Who has slots, as this node sees it now.
 #[derive(PartialEq)]
 enum Owner {
@@ -148,9 +158,43 @@ impl Kv {
         }
     }
 
+    /// The copy `id` writes to the slots from now on, and none before it.
+    fn import(&self, from: u16, to: u16, id: &[u8]) {
+        {
+            let mut all = self.imports.lock().unwrap_or_else(|p| p.into_inner());
+            all.retain(|i| i.to < from || to < i.from);
+            all.push(Import {
+                from,
+                to,
+                id: id.to_vec(),
+            });
+        }
+        self.slots_gen.fetch_add(1, AcqRel);
+        // (as in `block`: writes of another copy that were let in before end here, the others see the change)
+        drop(self.db.lock_all());
+    }
+
+    /// Why the copy `id` may not write to the slots, if so.
+    pub(crate) fn not_imported(&self, id: &[u8], slots: &[u16]) -> Option<Reply> {
+        let all = self.imports.lock().unwrap_or_else(|p| p.into_inner());
+        let known = |s: &u16| all.iter().any(|i| i.from <= *s && *s <= i.to && i.id == id);
+        if !slots.iter().all(known) {
+            return Some(Reply::err(
+                "ERR another copy of the slots has begun, or none is known here",
+            ));
+        }
+        drop(all);
+        let mine = |s: &u16| self.owner_of(*s, *s) == Owner::Me;
+        slots
+            .iter()
+            .any(mine)
+            .then(|| Reply::err("ERR this node has the slots"))
+    }
+
     /// A node that is no primary moves nothing.
     pub fn forget_moves(&self) {
         self.moves_mut().clear();
+        self.imports.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.slots_gen.fetch_add(1, AcqRel);
     }
 }
@@ -210,11 +254,14 @@ pub fn migrate(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
 
 fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Result<i64, Reply> {
     let mut ups = crate::proxy::Upstreams::default();
+    // (a leader may ask twice, and the primary may change between: each copy is told from the others)
+    let id = [token, b"-", crate::repl::new_id().as_bytes()].concat();
     // (what an earlier copy that failed left there: keys deleted here since would come back)
     let clear = vec![
         b"RYNTAR.CLEARSLOTS".to_vec(),
         from.to_string().into_bytes(),
         to.to_string().into_bytes(),
+        id.clone(),
     ];
     match ups.call(kv, addr, false, &[clear]) {
         Ok(r) if r[0].first() != Some(&b'-') => {}
@@ -227,7 +274,7 @@ fn copy(kv: &Arc<Kv>, addr: &str, (from, to): (u16, u16), token: &[u8]) -> Resul
         Err(e) => return Err(Reply::err(format!("ERR copy to {addr}: {e}"))),
     }
     // (the shard that takes the keys does not own their slots yet)
-    let first = || vec![vec![b"RYNTAR.IMPORTING".to_vec()]];
+    let first = || vec![vec![b"RYNTAR.IMPORTING".to_vec(), id.clone()]];
     let mut send = |cmds: &[Vec<Bytes>]| match ups.call(kv, addr, false, cmds) {
         Ok(rs) => match rs.iter().find(|r| r.first() == Some(&b'-')) {
             Some(e) => Err(Reply::err(format!(
@@ -353,17 +400,18 @@ fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> Result<i64, Reply> {
     Ok(n)
 }
 
-/// `RYNTAR.CLEARSLOTS <from> <to>`: deletes the keys of slots that belong to another shard, before they are copied
-/// here; the number deleted.
+/// `RYNTAR.CLEARSLOTS <from> <to> [id]`: deletes the keys of slots that belong to another shard, before they are copied
+/// here by `id`; the number deleted.
 pub fn clear_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     let Some((from, to)) = range(a) else {
-        return Reply::err("ERR RYNTAR.CLEARSLOTS <from> <to>");
+        return Reply::err("ERR RYNTAR.CLEARSLOTS <from> <to> [id]");
     };
     // (a node that does not know its shard now may well have them)
     if kv.owner_of(from, to) != Owner::Other {
         return Reply::err("ERR this node has the slots");
     }
     kv.import_at.store(crate::now_ms(), Relaxed);
+    kv.import(from, to, token(a, 3));
     delete(kv, from, to).map_or_else(|e| e, Reply::Int)
 }
 

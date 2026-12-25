@@ -2192,6 +2192,12 @@ impl Node {
         Ok(Some((last.clone(), m)))
     }
 
+    /// The manifest the data of a copy here comes from.
+    fn base_of(&self, uuid: &str, shard: u32) -> Option<String> {
+        let c = self.copies.lock().unwrap_or_else(|p| p.into_inner());
+        c.get(&(uuid.to_string(), shard))?.base.clone()
+    }
+
     fn set_base(&self, uuid: &str, shard: u32, name: Option<String>) {
         if let Ok(mut c) = self.copies.lock() {
             if let Some(x) = c.get_mut(&(uuid.to_string(), shard)) {
@@ -4009,9 +4015,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
+            let sh = b["shard"].as_u64().unwrap_or(0) as u32;
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
-                .and_then(|i| n.publish(&i, b["shard"].as_u64().unwrap_or(0) as u32))
-                .and_then(|s| ok(json!({"seq": s})))
+                .and_then(|i| Ok((n.publish(&i, sh)?, n.base_of(&i.uuid, sh))))
+                .and_then(|(seq, manifest)| ok(json!({"seq": seq, "manifest": manifest})))
         }
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
             let b: NewManifest<Manifest> = match serde_json::from_slice(&req.body) {
@@ -5056,30 +5063,32 @@ fn shard_query_wire(n: &Node, b: &J) -> EsResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Publishes the primaries of an index; the shards that failed, and why.
-pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
+/// Publishes the primaries of an index. Of every shard: the manifest its primary has then in the object store (None: the
+/// node is of a version that does not say it), or why there is none.
+pub(crate) fn publish_shards(n: &Node, i: &Index) -> Vec<Result<Option<String>, String>> {
     let s = n.sm.get();
-    let jobs: Vec<(u32, String)> = s
-        .indices
-        .get(&i.name)
-        .filter(|im| im.uuid == i.uuid)
-        .into_iter()
-        .flat_map(|im| im.routing.iter().enumerate())
-        .filter_map(|(sh, r)| Some((sh as u32, s.nodes.get(r.primary.as_ref()?)?.addr.clone())))
-        .collect();
+    let im = s.indices.get(&i.name).filter(|im| im.uuid == i.uuid);
+    let addr = |sh: u32| {
+        let node = im?.routing.get(sh as usize)?.primary.as_ref()?;
+        Some(s.nodes.get(node)?.addr.clone())
+    };
     rdb_common::thread::scope(|sc| {
-        let hs: Vec<_> = jobs
-            .iter()
-            .map(|(sh, addr)| {
+        let hs: Vec<_> = (0..i.shard_count())
+            .map(|sh| {
+                let addr = addr(sh).ok_or("primary shard is not allocated")?;
                 let b = json!({"uuid": i.uuid, "shard": sh});
-                sc.spawn(move || {
-                    n.post_timeout(addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
-                        .err()
-                        .map(|e| (*sh, e.reason))
-                })
+                Ok(sc.spawn(move || {
+                    n.post_timeout(&addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
+                        .map(|r| r["manifest"].as_str().map(String::from))
+                        .map_err(|e| e.reason)
+                }))
             })
             .collect();
-        hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        let end = |h: Result<rdb_common::thread::ScopedJoinHandle<_>, &str>| {
+            let r = h?.join();
+            r.unwrap_or_else(|_| Err("its publication ended without an answer".into()))
+        };
+        hs.into_iter().map(end).collect()
     })
 }
 
@@ -6283,7 +6292,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
             .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
             .collect();
         hs.into_iter()
-            .filter_map(|h| h.join().ok().and_then(|r| r.err()))
+            .filter_map(|h| h.join().unwrap_or_else(|_| Err(err500("a shard gave no answer"))).err())
             .collect()
     });
     if let Some(e) = errs.into_iter().next() {

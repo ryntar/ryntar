@@ -1571,13 +1571,17 @@ impl Restoring {
 }
 
 /// Whether a live node of the cluster restores the snapshot: every restore has a note in the object store.
-pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> bool {
-    let notes = n.store.list(&format!("{NOTES}/")).unwrap_or_default();
-    notes.iter().any(|k| {
-        let note = n.store.get(k).ok().flatten();
-        let v = note.and_then(|b| serde_json::from_slice::<J>(&b).ok());
-        v.is_some_and(|v| v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v))
-    })
+/// Notes that cannot be read are an error: nobody knows then.
+pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> EsResult<bool> {
+    for k in n.store.list(&format!("{NOTES}/"))? {
+        // (none: that restore ended meanwhile)
+        let Some(note) = n.store.get(&k)? else { continue };
+        let v = serde_json::from_slice::<J>(&note).unwrap_or_default();
+        if v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Names being restored, so that two restores do not copy into the same name, and the repository stays.
@@ -1644,11 +1648,20 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
         None => return Err(missing()),
     };
     let mut plan = make_plan(srv, rname, snap, &info, &b)?;
+    let uuid = info.head["uuid"].clone();
     drop(info);
-    // (from here on the snapshot cannot be deleted. All of it may be ended until the indices get into the catalog: what
+    // (from here on no deletion of the snapshot begins. All of it may be ended until the indices get into the catalog: what
     // there is of them is removed)
     let mut reserved = Reserved::new(srv, rname, snap, &plan)?;
     let note = note(srv, &plan)?;
+    // (one that began before did not see this restore: it ends first, and may have removed the snapshot)
+    if !crate::snapshot::readonly(&def) {
+        repo::wait_not_deleted(&*st, rname, snap)?;
+    }
+    match repo::read_doc(&*st, snap)? {
+        Some(Ok(v)) if v.head["uuid"] == uuid => {}
+        _ => return Err(missing()),
+    }
     let jobs = jobs(&*st, &plan)?;
     if let Some(g) = &plan.global {
         let missing = g["kv"]["missing"].as_array().map_or(0, Vec::len);

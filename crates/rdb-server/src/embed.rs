@@ -45,6 +45,8 @@ pub(crate) struct Core {
     origins: Vec<String>,
     /// only programs of this machine reach the HTTP listener
     loopback: bool,
+    /// the kv module is on; its keys are loaded after the first requests are answered
+    with_kv: bool,
 }
 
 /// Whether the page of a browser may send this request. A page of any site can send a POST to a server in the reach
@@ -145,7 +147,9 @@ impl Core {
         match req.path.as_str() {
             "/_health/live" => return http::Response::json(200, b"{\"live\":true}".to_vec()),
             "/_health/ready" => {
-                let ready = self.api.node.get().is_none_or(|n| n.probe_ready());
+                // (a roll-out replaces the next node when this one is ready: it has to have the keys then)
+                let kv = !self.with_kv || self.kv().is_some_and(|kv| kv.has_caught_up.load(Ordering::Relaxed));
+                let ready = kv && self.api.node.get().is_none_or(|n| n.probe_ready());
                 return http::Response::json(
                     if ready { 200 } else { 503 },
                     format!("{{\"ready\":{ready}}}").into_bytes(),
@@ -612,6 +616,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
             let ip = h.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
             h.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback())
         }),
+        with_kv: cfg.kv.is_some(),
     });
     let mut server = Server {
         core,
@@ -845,9 +850,10 @@ impl Server {
             let _ = leaving.set(Instant::now());
             if let Some(n) = node {
                 rdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
+                let end = Instant::now() + grace;
                 n.drain(grace, || {
                     if let Some(kv) = core.kv() {
-                        crate::kvglue::leave(&kv, &n);
+                        crate::kvglue::leave(&kv, &n, end);
                     }
                 });
             } else {
