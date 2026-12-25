@@ -239,7 +239,7 @@ pub(crate) fn count_all(mut terms: Vec<&TermDocs>, deletes: Option<&RoaringBitma
                 while left != 0 {
                     let row = lo + i as u32 * 64 + left.trailing_zeros();
                     if o.advance(row) != row {
-                        *w &= !(left & left.wrapping_neg());
+                        *w &= !left.isolate_lowest_one();
                     }
                     left &= left - 1;
                 }
@@ -311,10 +311,7 @@ impl Look {
         while k <= last {
             // (a few blocks of a group by themselves, more by the bound of the group)
             let stop = (k / GROUP * GROUP + GROUP).min(last + 1);
-            match Some(k / GROUP)
-                .filter(|_| stop - k > 4)
-                .and_then(|g| c.group_bound(g, sim))
-            {
+            match (stop - k > 4).then_some(k / GROUP).and_then(|g| c.group_bound(g, sim)) {
                 Some(g) => b = b.max(g),
                 None => (k..stop).for_each(|k| b = b.max(c.block_bound(k, sim))),
             }
@@ -374,7 +371,7 @@ impl<'a> TermScorer<'a> {
         let Some(thr) = self.thr else { return self.c.doc() };
         let nb = self.c.blocks();
         while k < nb {
-            if k % GROUP == 0 && self.c.group_bound(k / GROUP, self.sim).is_some_and(|b| b <= thr) {
+            if k.is_multiple_of(GROUP) && self.c.group_bound(k / GROUP, self.sim).is_some_and(|b| b <= thr) {
                 k += GROUP;
                 continue;
             }

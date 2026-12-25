@@ -1034,11 +1034,13 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
 }
 
 fn scored_parts(parts: &[BPart], from: u32) -> EsResult<Vec<Box<dyn DocScorer + '_>>> {
-    let of = |p| match p {
-        &BPart::Scored(ref b) => scorer_from(b, from),
-        &BPart::Const(..) => part_scorer(p),
-    };
-    parts.iter().map(of).collect()
+    parts
+        .iter()
+        .map(|p| match p {
+            BPart::Scored(b) => scorer_from(b, from),
+            BPart::Const(..) => part_scorer(p),
+        })
+        .collect()
 }
 
 /// Whether a `bool` is nothing but clauses with scores: some that must match and perhaps optional ones, or some of which
@@ -2734,7 +2736,7 @@ impl Clause for TextClause {
                     while left != 0 {
                         let row = lo + i as u32 * 64 + left.trailing_zeros();
                         if c.advance(row) == row {
-                            *w &= !(left & left.wrapping_neg());
+                            *w &= !left.isolate_lowest_one();
                         }
                         left &= left - 1;
                     }
@@ -2831,10 +2833,7 @@ fn count_any(
             has[(d - lo) as usize] = 0;
         }
         // (at most 128 ones fit a byte)
-        n += has
-            .chunks(128)
-            .map(|c| u64::from(c.iter().fold(0u8, |n, x| n + x)))
-            .sum::<u64>();
+        n += has.chunks(128).map(|c| u64::from(c.iter().sum::<u8>())).sum::<u64>();
         has.fill(0);
     }
     cs.iter().try_for_each(|c| c.status())?;
