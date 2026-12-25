@@ -1629,6 +1629,7 @@ pub fn idf(doc_freq: u64, doc_count: u64) -> f32 {
 /// BM25 scorer for a single term (or phrase): weight and the table of inverse norms.
 pub struct Bm25 {
     weight: f32,
+    avgdl: f32,
     cache: [f32; 256],
 }
 
@@ -1654,6 +1655,7 @@ impl Bm25 {
         }
         Bm25 {
             weight: boost * idf,
+            avgdl,
             cache,
         }
     }
@@ -1668,7 +1670,7 @@ impl Bm25 {
     }
 
     #[inline]
-    fn inv_norm(avgdl: f32, norm: u8) -> f32 {
+    pub(crate) fn inv_norm(avgdl: f32, norm: u8) -> f32 {
         1.0 / (K1 * ((1.0 - B) + B * byte4_to_int(norm) as f32 / avgdl))
     }
 
@@ -1679,6 +1681,29 @@ impl Bm25 {
         let ni = Self::inv_norm(Self::avgdl(doc_count, sum_ttf), norm);
         weight - weight / (1.0 + freq * ni)
     }
+
+    /// An upper bound of the scores of documents none of which would score better than one with `freq` and `norm` if
+    /// their mean length were `mean`. What the length takes off changes by no more than the mean does.
+    #[inline]
+    pub fn bound(&self, freq: f32, norm: u8, mean: f32) -> f32 {
+        if mean == self.avgdl {
+            return self.score(freq, norm);
+        }
+        // (a little more than it comes to, for the rounding)
+        let tf = freq * Self::inv_norm(mean, norm) * (self.avgdl / mean).max(1.0) * 1.000_001;
+        self.weight - self.weight / (1.0 + tf)
+    }
+
+    /// For every norm a frequency below which no score is above `thr`.
+    pub fn least_freqs(&self, thr: f32, out: &mut [f32; 256]) {
+        // (the score is reckoned with a few roundings of its weight)
+        let (w, thr) = (self.weight as f64, thr as f64 - self.weight as f64 * 3e-7);
+        let tf = if thr < w { w / (w - thr) - 1.0 } else { f64::INFINITY };
+        for (o, ni) in out.iter_mut().zip(&self.cache) {
+            *o = (tf / *ni as f64 * (1.0 - 1e-6)) as f32;
+        }
+    }
+
     /// An upper bound of every score (the limit for an unbounded frequency).
     pub fn max(&self) -> f32 {
         self.weight.max(0.0)

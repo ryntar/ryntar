@@ -59,7 +59,123 @@ pub(crate) trait DocScorer {
     /// Rows scoring `<= thr` are no longer wanted: the scorer may skip them (and every later call raises it).
     fn set_min_competitive(&mut self, _thr: f32) {}
     fn status(&self) -> EsResult<()>;
+
+    // What lets a scorer of several parts pass over rows without reading them. `target` never falls from one call of
+    // `block_end` or `bound_upto` to the next, and nothing is decoded for them.
+
+    /// The last row that has one bound with `target`.
+    fn block_end(&mut self, _target: u32) -> u32 {
+        LAST_ROW
+    }
+    /// The last row of a wider range that has one bound with `target`.
+    fn group_end(&mut self, _target: u32) -> u32 {
+        LAST_ROW
+    }
+    /// An upper bound of the scores of the matches in `target..=end`.
+    fn bound_upto(&mut self, _target: u32, _end: u32) -> f32 {
+        self.max_score()
+    }
+
+    // A match may be found in two steps: `approach` moves to the first row `>= target` that may be one, `confirm` tells
+    // whether it is. Who approaches a part does not call `next` and `advance` of it.
+
+    fn approach(&mut self, target: u32) -> u32 {
+        self.advance(target)
+    }
+    /// An upper bound of the score of the row that was approached.
+    fn bound_here(&mut self) -> f32 {
+        self.score()
+    }
+    /// False also for an error, which `status` then tells; no row is approached after it.
+    fn confirm(&mut self) -> bool {
+        true
+    }
+
+    /// Whether [`DocScorer::best`] of this part is worth it: it is read a block at a time.
+    fn by_blocks(&self) -> bool {
+        false
+    }
+    /// The matches from the current one to `end` whose score together with `rest` may be above `thr`, into `out`, and
+    /// moves on past `end`.
+    fn best(&mut self, end: u32, rest: f64, thr: f32, out: &mut Vec<(u32, f32)>) {
+        let mut d = self.doc();
+        while d <= end && d != NO_MORE {
+            let s = self.score();
+            if loose(s as f64 + rest) > thr {
+                out.push((d, s));
+            }
+            d = self.next();
+        }
+    }
+
+    /// Gives `out` the matches before `end` from the current one on, with their scores, and moves on to the first `>= end`.
+    fn fill(&mut self, end: u32, out: &mut Filled) {
+        let mut d = self.doc();
+        while d < end {
+            out.put(d, self.score());
+            d = self.next();
+        }
+    }
 }
+
+/// Rows a [`Filled`] is about.
+const SPAN: u32 = 2048;
+const SPAN_WORDS: usize = (SPAN / 64) as usize;
+
+/// The matches of one part in the rows of a [`Window`].
+pub(crate) struct Filled<'a> {
+    lo: u32,
+    on: &'a mut [u64],
+    scores: &'a mut [f32],
+    any: &'a mut [u64],
+    sums: &'a mut [f64],
+}
+
+impl Filled<'_> {
+    #[inline]
+    pub(crate) fn put(&mut self, row: u32, score: f32) {
+        let i = (row - self.lo) as usize % SPAN as usize;
+        let (w, bit) = (i / 64, 1u64 << (i % 64));
+        self.on[w] |= bit;
+        self.scores[i] = score;
+        // (a sum that belongs to an earlier window is not cleared but replaced)
+        let sum = if self.any[w] & bit == 0 { 0.0 } else { self.sums[i] };
+        self.sums[i] = sum + score as f64;
+        self.any[w] |= bit;
+    }
+}
+
+/// The scores of the leading parts of a [`SumScorer`] in the rows `lo..hi`: each part is read at a stretch, instead of
+/// comparing the rows all of them are on once per row.
+struct Window {
+    lo: u32,
+    hi: u32,
+    /// `order[..ess]` were not leading when it was filled
+    ess: usize,
+    /// per part
+    on: Vec<u64>,
+    scores: Vec<f32>,
+    /// of all of them: the rows, and the sums of the scores in no particular order
+    any: Vec<u64>,
+    sums: Vec<f64>,
+}
+
+impl Window {
+    /// The first row `>= from` with a match.
+    #[inline]
+    fn next(&self, from: u32) -> Option<u32> {
+        let i = (from - self.lo) as usize;
+        let mut w = i / 64;
+        let mut bits = self.any.get(w)? & (!0 << (i % 64));
+        while bits == 0 {
+            w += 1;
+            bits = *self.any.get(w)?;
+        }
+        Some(self.lo + w as u32 * 64 + bits.trailing_zeros())
+    }
+}
+
+pub(crate) const LAST_ROW: u32 = NO_MORE - 1;
 
 // ------------------------------------------------------------------------------------------ shard plan
 
@@ -880,7 +996,7 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             let ps: Vec<Box<dyn DocScorer + '_>> =
                 parts.iter().map(|p| scorer_from(p, from)).collect::<EsResult<_>>()?;
             if *min >= ps.len() {
-                Box::new(ConjScorer::new(ps, from))
+                Box::new(ConjScorer::new(ps, Vec::new(), from))
             } else {
                 Box::new(SumScorer::new(ps, *min, from))
             }
@@ -893,7 +1009,7 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             min_should,
             boost,
             rows,
-        } => Box::new(BoolScorer::new(
+        } if !plain_bool(must, should, filter, must_not, *min_should, *boost) => Box::new(BoolScorer::new(
             must,
             should,
             filter,
@@ -902,7 +1018,46 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             *boost,
             *rows,
         )?),
+        // (its score is the sum of the parts, as that of a `match`)
+        Bound::Bool { must, should, .. } => {
+            let (mut of, opt) = match must.is_empty() {
+                true => (scored_parts(should, from)?, Vec::new()),
+                false => (scored_parts(must, from)?, scored_parts(should, from)?),
+            };
+            match (of.len(), must.is_empty()) {
+                (1, _) if opt.is_empty() => of.remove(0),
+                (_, false) => Box::new(ConjScorer::new(of, opt, from)),
+                (_, true) => Box::new(SumScorer::new(of, 1, from)),
+            }
+        }
     })
+}
+
+fn scored_parts(parts: &[BPart], from: u32) -> EsResult<Vec<Box<dyn DocScorer + '_>>> {
+    let of = |p| match p {
+        &BPart::Scored(ref b) => scorer_from(b, from),
+        &BPart::Const(..) => part_scorer(p),
+    };
+    parts.iter().map(of).collect()
+}
+
+/// Whether a `bool` is nothing but clauses with scores: some that must match and perhaps optional ones, or some of which
+/// one must.
+fn plain_bool(
+    must: &[BPart],
+    should: &[BPart],
+    filter: &[Box<dyn Clause>],
+    must_not: &[Box<dyn Clause>],
+    min_should: usize,
+    boost: f32,
+) -> bool {
+    let bare = filter.is_empty() && must_not.is_empty() && boost == 1.0;
+    // (a scorer of one part takes the bounds of that part)
+    let scored = |l: &[BPart]| l.iter().all(|p| matches!(p, BPart::Scored(_)));
+    bare && match must.is_empty() {
+        false => min_should == 0 && scored(must) && scored(should),
+        true => min_should == 1 && !should.is_empty() && scored(should),
+    }
 }
 
 // ------------------------------------------------------------------------------------------ scorers
@@ -1293,32 +1448,60 @@ impl DocScorer for DisMaxScorer<'_> {
 /// The `f64` sum of the scores of the parts on the row, in clause order, as `f32` (`Combiner`).
 #[inline]
 fn sum_in_order(on: &[bool], scores: &[f32]) -> f32 {
+    sum(on, scores) as f32
+}
+
+#[inline]
+fn sum(on: &[bool], scores: &[f32]) -> f64 {
     let mut acc = 0f64;
     for (o, s) in on.iter().zip(scores) {
         if *o {
             acc += *s as f64;
         }
     }
-    acc as f32
+    acc
 }
 
 /// A bound in `f64` made safe against the rounding of a sum in another order.
 #[inline]
-fn loose(b: f64) -> f32 {
+pub(crate) fn loose(b: f64) -> f32 {
     (b * (1.0 + 1e-6) + 1e-30) as f32
 }
 
-/// Every part on the row (a `match` with operator `and`): leapfrog led by the cheapest part.
+/// Every part on the row (a `match` with operator `and`, the `must` of a `bool`): leapfrog led by the cheapest part. With
+/// a threshold the ranges of rows are passed over in which the bounds of the parts together do not beat it, and so are the
+/// rows where what is known of the parts read so far and the bounds of the others do not. Optional parts (the `should`
+/// of a `bool`) only add to the score; where the others alone cannot beat the threshold, one of them has to be there.
 struct ConjScorer<'a> {
+    /// in the order of the query
     ps: Vec<Box<dyn DocScorer + 'a>>,
+    /// parts, the cheapest first
     order: Vec<usize>,
     doc: u32,
     on: Vec<bool>,
     scores: Vec<f32>,
+    thr: Option<f32>,
+    /// the last row the bounds hold for (none hold yet: `None`), of each part and of `order[k..]` together
+    end: Option<u32>,
+    bounds: Vec<f32>,
+    rest: Vec<f64>,
+    opt: Vec<Box<dyn DocScorer + 'a>>,
+    opt_on: Vec<bool>,
+    opt_scores: Vec<f32>,
+    /// the bound of the optional parts together in the range, and whether it takes one of them to beat the threshold
+    extra: f64,
+    needs_opt: bool,
+    score: f32,
+    /// with a threshold: the rows of the leading part in the range that may beat it, with its scores, read at once
+    led: Vec<(u32, f32)>,
+    led_at: usize,
+    by_blocks: bool,
+    /// the score of the leading part on the row, when it has moved on
+    lead_score: Option<f32>,
 }
 
 impl<'a> ConjScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, opt: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
         let mut order: Vec<usize> = (0..ps.len()).collect();
         order.sort_by_key(|&i| (ps[i].cost(), i));
         let n = ps.len();
@@ -1328,29 +1511,190 @@ impl<'a> ConjScorer<'a> {
             doc: 0,
             on: vec![true; n],
             scores: vec![0.0; n],
+            thr: None,
+            end: None,
+            bounds: vec![0.0; n],
+            rest: vec![0.0; n + 1],
+            opt_on: vec![false; opt.len()],
+            opt_scores: vec![0.0; opt.len()],
+            opt,
+            extra: 0.0,
+            needs_opt: false,
+            score: 0.0,
+            led: Vec::new(),
+            led_at: 0,
+            by_blocks: false,
+            lead_score: None,
         };
+        s.by_blocks = s.order.first().is_some_and(|&i| s.ps[i].by_blocks());
         s.doc = s.find(from);
         s
     }
 
-    fn find(&mut self, mut target: u32) -> u32 {
-        'outer: loop {
-            if target == NO_MORE || self.ps.is_empty() {
-                return NO_MORE;
+    /// The first row `>= target` whose range may have a competitive row; its bounds are set.
+    fn in_range(&mut self, mut target: u32, thr: f32) -> u32 {
+        loop {
+            if let Some(end) = self.end.filter(|e| target <= *e) {
+                if loose(self.rest[0] + self.extra) > thr {
+                    return target;
+                }
+                if end >= LAST_ROW {
+                    return NO_MORE;
+                }
+                target = end + 1;
             }
-            target = self.ps[self.order[0]].advance(target);
             if target == NO_MORE {
                 return NO_MORE;
             }
+            crate::util::paced(1);
+            let lead = self.order[0];
+            // (a wide range first: many at once are passed over by it)
+            let end = self.ps[lead].group_end(target);
+            self.set_bounds(target, end);
+            if loose(self.rest[0] + self.extra) > thr {
+                let end = self.ps[lead].block_end(target);
+                self.set_bounds(target, end);
+            }
+        }
+    }
+
+    fn set_bounds(&mut self, target: u32, end: u32) {
+        for k in (0..self.order.len()).rev() {
+            let i = self.order[k];
+            self.bounds[i] = self.ps[i].bound_upto(target, end);
+            self.rest[k] = self.rest[k + 1] + self.bounds[i] as f64;
+        }
+        self.extra = self.opt.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum();
+        self.needs_opt = !self.opt.is_empty() && self.thr.is_some_and(|thr| loose(self.rest[0]) <= thr);
+        self.end = Some(end);
+    }
+
+    /// The next row `>= target` of the leading part; in the range set, or [`NO_MORE`] when that has none.
+    fn led(&mut self, target: u32, end: u32, thr: f32) -> u32 {
+        while let Some(&(row, score)) = self.led.get(self.led_at) {
+            self.led_at += 1;
+            if row >= target && loose(score as f64 + self.rest[1] + self.extra) > thr {
+                self.lead_score = Some(score);
+                return row;
+            }
+        }
+        self.lead_score = None;
+        let lead = &mut self.ps[self.order[0]];
+        if lead.advance(target) > end {
+            return NO_MORE;
+        }
+        self.led.clear();
+        self.led_at = 0;
+        lead.best(end, self.rest[1] + self.extra, thr, &mut self.led);
+        match self.led.is_empty() {
+            true => NO_MORE,
+            false => self.led(target, end, thr),
+        }
+    }
+
+    fn find(&mut self, mut target: u32) -> u32 {
+        if self.ps.is_empty() {
+            return NO_MORE;
+        }
+        'outer: loop {
+            if let Some(thr) = self.thr {
+                target = self.in_range(target, thr);
+            }
+            if target == NO_MORE {
+                return NO_MORE;
+            }
+            let lead = self.order[0];
+            let row = match (self.thr, self.end) {
+                (Some(thr), Some(end)) if self.by_blocks => {
+                    let row = self.led(target, end, thr);
+                    if row == NO_MORE {
+                        // (none is left in the range)
+                        if end >= LAST_ROW {
+                            return NO_MORE;
+                        }
+                        target = end + 1;
+                        continue;
+                    }
+                    row
+                }
+                _ => self.ps[lead].approach(target),
+            };
+            if row == NO_MORE {
+                return NO_MORE;
+            }
+            if self.needs_opt {
+                let at = self.opt.iter_mut().map(|p| p.advance(row)).min().unwrap_or(NO_MORE);
+                if at != row {
+                    // (in the next range it may do without)
+                    target = at.min(self.end.map_or(at, |e| e.saturating_add(1))).max(row + 1);
+                    continue;
+                }
+            }
+            let mut known = 0f64;
+            if let Some(thr) = self.thr {
+                if self.end.is_some_and(|e| row > e) {
+                    target = row;
+                    continue;
+                }
+                known = self.lead_score.unwrap_or_else(|| self.ps[lead].bound_here()) as f64;
+                if loose(known + self.rest[1] + self.extra) <= thr {
+                    target = row + 1;
+                    continue;
+                }
+            }
             for k in 1..self.order.len() {
-                let d = self.ps[self.order[k]].advance(target);
-                if d != target {
+                let i = self.order[k];
+                if let Some(thr) = self.thr {
+                    // (the bound of the block the row would be in, before that block is read)
+                    let b = self.ps[i].bound_upto(row, row) as f64;
+                    if loose(known + b + self.rest[k + 1] + self.extra) <= thr {
+                        target = row + 1;
+                        continue 'outer;
+                    }
+                }
+                let d = self.ps[i].approach(row);
+                if d != row {
                     target = d;
                     continue 'outer;
                 }
+                if let Some(thr) = self.thr {
+                    known += self.ps[i].bound_here() as f64;
+                    if loose(known + self.rest[k + 1] + self.extra) <= thr {
+                        target = row + 1;
+                        continue 'outer;
+                    }
+                }
             }
-            return target;
+            if self.ps.iter_mut().all(|p| p.confirm()) {
+                if self.opt.is_empty() {
+                    return row;
+                }
+                for (i, p) in self.opt.iter_mut().enumerate() {
+                    self.opt_on[i] = p.advance(row) == row;
+                    self.opt_scores[i] = if self.opt_on[i] { p.score() } else { 0.0 };
+                }
+                self.score = self.total();
+                if self.thr.is_none_or(|thr| self.score > thr) {
+                    return row;
+                }
+            }
+            target = row + 1;
         }
+    }
+}
+
+impl ConjScorer<'_> {
+    /// The score of the row every part is on.
+    fn total(&mut self) -> f32 {
+        let lead = self.order.first().copied().filter(|_| self.lead_score.is_some());
+        for (i, (s, p)) in self.scores.iter_mut().zip(&mut self.ps).enumerate() {
+            *s = match self.lead_score {
+                Some(of) if lead == Some(i) => of,
+                _ => p.score(),
+            };
+        }
+        // (without optional parts this is the sum of the others)
+        both(sum(&self.on, &self.scores), sum(&self.opt_on, &self.opt_scores))
     }
 }
 
@@ -1371,25 +1715,44 @@ impl DocScorer for ConjScorer<'_> {
         self.doc
     }
     fn score(&mut self) -> f32 {
-        for (i, p) in self.ps.iter_mut().enumerate() {
-            self.scores[i] = p.score();
+        match self.opt.is_empty() {
+            true => self.total(),
+            false => self.score,
         }
-        sum_in_order(&self.on, &self.scores)
     }
     fn max_score(&self) -> f32 {
-        loose(self.ps.iter().map(|p| p.max_score() as f64).sum())
+        loose(self.ps.iter().chain(&self.opt).map(|p| p.max_score() as f64).sum())
     }
     fn cost(&self) -> u64 {
         self.ps.iter().map(|p| p.cost()).min().unwrap_or(0)
     }
+    fn set_min_competitive(&mut self, thr: f32) {
+        self.thr = Some(thr);
+    }
+    fn block_end(&mut self, target: u32) -> u32 {
+        self.order.first().map_or(LAST_ROW, |&i| self.ps[i].block_end(target))
+    }
+    fn group_end(&mut self, target: u32) -> u32 {
+        self.order.first().map_or(LAST_ROW, |&i| self.ps[i].group_end(target))
+    }
+    fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
+        loose(
+            self.ps
+                .iter_mut()
+                .chain(&mut self.opt)
+                .map(|p| p.bound_upto(target, end) as f64)
+                .sum(),
+        )
+    }
     fn status(&self) -> EsResult<()> {
-        self.ps.iter().try_for_each(|p| p.status())
+        self.ps.iter().chain(&self.opt).try_for_each(|p| p.status())
     }
 }
 
-/// At least `min` of the parts on the row (`min < parts`). With `min == 1` and a threshold: MaxScore — the
-/// parts whose maximum scores together cannot beat the threshold do not lead (they are only advanced to the
-/// rows the others lead to, and not even then when the row cannot become competitive).
+/// At least `min` of the parts on the row (`min < parts`). With `min == 1` and a threshold: MaxScore over ranges of rows —
+/// the parts whose bounds in the range together cannot beat the threshold do not lead (they are only advanced to the
+/// rows the others lead to, and not even then when the row cannot become competitive), and a range where all of them
+/// cannot is passed over.
 struct SumScorer<'a> {
     ps: Vec<Box<dyn DocScorer + 'a>>,
     min: usize,
@@ -1397,98 +1760,241 @@ struct SumScorer<'a> {
     on: Vec<bool>,
     scores: Vec<f32>,
     score: f32,
-    /// parts by maximum score, ascending, and the sums of the maxima of `order[..i]`
+    /// parts by their bounds in the range, ascending, and the sums of the bounds of `order[..i]`
     order: Vec<usize>,
     prefix: Vec<f64>,
+    bounds: Vec<f32>,
+    /// the last row of the range, and of the wider one that was found to have competitive rows
+    end: u32,
+    wide: Option<u32>,
     /// `order[..ess]` do not lead
     ess: usize,
+    /// the sum of the greatest scores of all rows
+    max: f64,
     thr: Option<f32>,
+    /// the parts by their greatest scores of all rows, descending, and how many of them a row above the threshold has to
+    /// have one of
+    all: Vec<usize>,
+    needed: usize,
+    win: Window,
 }
 
 impl<'a> SumScorer<'a> {
     fn new(ps: Vec<Box<dyn DocScorer + 'a>>, min: usize, from: u32) -> SumScorer<'a> {
         let n = ps.len();
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| ps[a].max_score().total_cmp(&ps[b].max_score()).then(a.cmp(&b)));
-        let mut prefix = vec![0f64; n + 1];
-        for (k, &i) in order.iter().enumerate() {
-            prefix[k + 1] = prefix[k] + ps[i].max_score() as f64;
-        }
         let mut s = SumScorer {
+            bounds: ps.iter().map(|p| p.max_score()).collect(),
             ps,
             min: min.max(1),
             doc: 0,
             on: vec![false; n],
             scores: vec![0.0; n],
             score: 0.0,
-            order,
-            prefix,
+            order: (0..n).collect(),
+            prefix: vec![0f64; n + 1],
+            end: LAST_ROW,
+            wide: None,
             ess: 0,
+            max: 0.0,
             thr: None,
+            all: Vec::new(),
+            needed: n,
+            win: Window {
+                lo: 0,
+                hi: 0,
+                ess: 0,
+                on: Vec::new(),
+                scores: Vec::new(),
+                any: Vec::new(),
+                sums: Vec::new(),
+            },
         };
+        s.sort();
+        s.max = s.prefix[n];
+        s.all = s.order.iter().rev().copied().collect();
         s.doc = s.find(from);
         s
     }
 
-    fn find(&mut self, mut target: u32) -> u32 {
+    /// Orders the parts by their bounds.
+    fn sort(&mut self) {
+        let b = &self.bounds;
+        self.order.sort_by(|&x, &y| b[x].total_cmp(&b[y]).then(x.cmp(&y)));
+        for (k, &i) in self.order.iter().enumerate() {
+            self.prefix[k + 1] = self.prefix[k] + b[i] as f64;
+        }
+    }
+
+    /// The parts that lead: the others cannot beat the threshold together.
+    fn lead(&mut self, thr: f32) {
+        self.ess = 0;
+        while self.ess < self.ps.len() && loose(self.prefix[self.ess + 1]) <= thr {
+            self.ess += 1;
+        }
+    }
+
+    /// The first row `>= target` whose range may have a competitive row; the range is set.
+    fn in_range(&mut self, mut target: u32, thr: f32) -> u32 {
         let n = self.ps.len();
         loop {
             if target == NO_MORE {
                 return NO_MORE;
             }
-            let mut cand = NO_MORE;
-            for &i in &self.order[self.ess..] {
-                cand = cand.min(self.ps[i].advance(target));
+            crate::util::paced(n);
+            let wide = self.wide.is_some_and(|w| target <= w);
+            let mut end = LAST_ROW;
+            // (the blocks of the parts that matter: those of a common word are short, and its bound hardly changes)
+            for &i in &self.all[..self.needed] {
+                let p = &mut self.ps[i];
+                end = end.min(if wide { p.block_end(target) } else { p.group_end(target) });
             }
-            if cand == NO_MORE {
+            let mut sum = 0f64;
+            for (b, p) in self.bounds.iter_mut().zip(&mut self.ps) {
+                *b = p.bound_upto(target, end);
+                sum += *b as f64;
+            }
+            if loose(sum) <= thr {
+                if end >= LAST_ROW {
+                    return NO_MORE;
+                }
+                target = end + 1;
+            } else if wide {
+                self.end = end;
+                self.sort();
+                self.lead(thr);
+                return target;
+            } else {
+                self.wide = Some(end);
+            }
+        }
+    }
+
+    fn find(&mut self, target: u32) -> u32 {
+        match self.min {
+            1 => self.find_any(target),
+            _ => self.find_several(target),
+        }
+    }
+
+    /// Reads the leading parts in the rows from `lo`, which one of them is on, within the range.
+    fn fill(&mut self, lo: u32) {
+        let (n, w) = (self.ps.len(), &mut self.win);
+        let span = SPAN as usize;
+        if w.any.is_empty() {
+            w.on = vec![0; n * SPAN_WORDS];
+            w.scores = vec![0.0; n * span];
+            w.any = vec![0; SPAN_WORDS];
+            w.sums = vec![0.0; span];
+        }
+        w.on.fill(0);
+        w.any.fill(0);
+        (w.lo, w.hi, w.ess) = (lo, lo.saturating_add(SPAN).min(self.end.saturating_add(1)), self.ess);
+        for &i in &self.order[self.ess..] {
+            let mut out = Filled {
+                lo,
+                on: &mut w.on[i * SPAN_WORDS..][..SPAN_WORDS],
+                scores: &mut w.scores[i * span..][..span],
+                any: &mut w.any,
+                sums: &mut w.sums,
+            };
+            self.ps[i].fill(w.hi, &mut out);
+        }
+    }
+
+    /// The first row `>= target` that any part is on, and above the threshold if there is one.
+    fn find_any(&mut self, mut target: u32) -> u32 {
+        let n = self.ps.len();
+        loop {
+            if let Some(thr) = self.thr.filter(|_| target > self.end || self.ess >= n) {
+                // (a range whose parts all fail by now is over)
+                if self.ess >= n && target <= self.end {
+                    target = self.end.saturating_add(1);
+                }
+                target = self.in_range(target, thr);
+            }
+            if target == NO_MORE {
                 return NO_MORE;
             }
-            let mut count = 0;
-            let mut part = 0f64;
-            for &i in &self.order[self.ess..] {
-                let on = self.ps[i].doc() == cand;
-                self.on[i] = on;
-                if on {
-                    count += 1;
-                    let s = self.ps[i].score();
-                    self.scores[i] = s;
-                    part += s as f64;
+            if target >= self.win.hi {
+                crate::util::paced(n);
+                let mut row = NO_MORE;
+                for &i in &self.order[self.ess..] {
+                    row = row.min(self.ps[i].advance(target));
                 }
-            }
-            if let Some(thr) = self.thr {
-                if loose(part + self.prefix[self.ess]) <= thr {
-                    target = cand + 1;
+                if row > self.end {
+                    // (no leading part has a row in the range; one that does not lead here may lead in the next)
+                    if self.end >= LAST_ROW {
+                        return NO_MORE;
+                    }
+                    target = self.end + 1;
                     continue;
                 }
+                self.fill(row);
+                target = row;
             }
-            // the parts that do not lead, the largest maxima first
-            for k in (0..self.ess).rev() {
-                let i = self.order[k];
-                let on = self.ps[i].advance(cand) == cand;
-                self.on[i] = on;
-                if on {
-                    count += 1;
-                    let s = self.ps[i].score();
-                    self.scores[i] = s;
-                    part += s as f64;
+            let ess = self.win.ess;
+            while let Some(row) = self.win.next(target) {
+                let at = (row - self.win.lo) as usize;
+                let mut sum = self.win.sums[at];
+                target = row + 1;
+                if self.thr.is_some_and(|thr| loose(sum + self.prefix[ess]) <= thr) {
+                    continue;
                 }
-                if let Some(thr) = self.thr {
-                    if loose(part + self.prefix[k]) <= thr {
+                for &i in &self.order[ess..] {
+                    self.on[i] = self.win.on[i * SPAN_WORDS + at / 64] >> (at % 64) & 1 == 1;
+                    self.scores[i] = self.win.scores[i * SPAN as usize + at];
+                }
+                // the parts that do not lead, the largest bounds first
+                for k in (0..ess).rev() {
+                    let i = self.order[k];
+                    let on = self.ps[i].advance(row) == row;
+                    self.on[i] = on;
+                    if on {
+                        let s = self.ps[i].score();
+                        self.scores[i] = s;
+                        sum += s as f64;
+                    }
+                    if self.thr.is_some_and(|thr| loose(sum + self.prefix[k]) <= thr) {
                         for &j in &self.order[..k] {
                             self.on[j] = false;
                         }
                         break;
                     }
                 }
-            }
-            if count >= self.min && count <= n {
                 let s = sum_in_order(&self.on, &self.scores);
                 if self.thr.is_none_or(|t| s > t) {
                     self.score = s;
-                    return cand;
+                    return row;
                 }
             }
-            target = cand + 1;
+            target = self.win.hi;
+        }
+    }
+
+    /// The first row `>= target` that at least `min` parts are on.
+    fn find_several(&mut self, mut target: u32) -> u32 {
+        loop {
+            crate::util::paced(self.ps.len());
+            let mut row = NO_MORE;
+            for p in &mut self.ps {
+                row = row.min(p.advance(target));
+            }
+            if row == NO_MORE {
+                return NO_MORE;
+            }
+            let mut count = 0;
+            for (i, p) in self.ps.iter().enumerate() {
+                self.on[i] = p.doc() == row;
+                count += usize::from(self.on[i]);
+            }
+            if count >= self.min {
+                for (i, p) in self.ps.iter_mut().enumerate().filter(|(i, _)| self.on[*i]) {
+                    self.scores[i] = p.score();
+                }
+                self.score = sum_in_order(&self.on, &self.scores);
+                return row;
+            }
+            target = row + 1;
         }
     }
 }
@@ -1513,7 +2019,7 @@ impl DocScorer for SumScorer<'_> {
         self.score
     }
     fn max_score(&self) -> f32 {
-        loose(self.prefix[self.ps.len()])
+        loose(self.max)
     }
     fn cost(&self) -> u64 {
         self.ps.iter().map(|p| p.cost()).sum()
@@ -1522,13 +2028,41 @@ impl DocScorer for SumScorer<'_> {
         if self.min != 1 {
             return;
         }
-        self.thr = Some(thr);
-        // the largest prefix of maxima that cannot beat the threshold together
-        let mut e = 0;
-        while e < self.ps.len() && loose(self.prefix[e + 1]) <= thr {
-            e += 1;
+        if self.thr.is_none() {
+            // (the bounds so far are those of all rows: ranges begin after the rows that are read already, for which the
+            // parts, which have moved on, no longer tell a bound)
+            self.end = self.doc.max(self.win.hi.saturating_sub(1));
         }
-        self.ess = e;
+        self.thr = Some(thr);
+        self.lead(thr);
+        let mut rest: f64 = self.all[self.needed..]
+            .iter()
+            .map(|&i| self.ps[i].max_score() as f64)
+            .sum();
+        while self.needed > 1 {
+            rest += self.ps[self.all[self.needed - 1]].max_score() as f64;
+            if loose(rest) > thr {
+                break;
+            }
+            self.needed -= 1;
+        }
+    }
+    fn block_end(&mut self, target: u32) -> u32 {
+        self.ps
+            .iter_mut()
+            .map(|p| p.block_end(target))
+            .min()
+            .unwrap_or(LAST_ROW)
+    }
+    fn group_end(&mut self, target: u32) -> u32 {
+        self.ps
+            .iter_mut()
+            .map(|p| p.group_end(target))
+            .min()
+            .unwrap_or(LAST_ROW)
+    }
+    fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
+        loose(self.ps.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum())
     }
     fn status(&self) -> EsResult<()> {
         self.ps.iter().try_for_each(|p| p.status())
@@ -1988,11 +2522,8 @@ impl TextClause {
         let mut words = vec![0u64; ((hi.max(base) - base) as usize).div_ceil(64)];
         for t in terms {
             let mut c = t.cursor()?;
-            let mut d = c.advance(lo);
-            while d < hi {
-                words[((d - base) / 64) as usize] |= 1 << (d % 64);
-                d = c.next();
-            }
+            c.advance(lo);
+            c.set_bits(base, hi, &mut words);
             c.status()?;
         }
         let mut sink = super::clause::BitSink::new();
@@ -2163,6 +2694,59 @@ impl Clause for TextClause {
         })
     }
 
+    /// Any of several terms: the postings set the bits of one part of the rows after another (so few that they stay in
+    /// the nearest cache), and the set ones are counted.
+    fn count(&self, deletes: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+        const ROWS: u32 = 1 << 17;
+        let Some(terms) = self.any_term().filter(|_| self.all.get().is_none()) else {
+            return Ok(None);
+        };
+        let mut cs = terms.iter().map(|t| t.cursor()).collect::<EsResult<Vec<_>>>()?;
+        let mut words = vec![0u64; (ROWS / 64) as usize];
+        let mut n = 0;
+        // a term far more frequent than the others: how many rows it has is known, and it is looked at only where the
+        // others are
+        let mut common = None;
+        if let Some((i, t)) = terms.iter().enumerate().max_by_key(|(_, t)| t.df()) {
+            let others = terms.iter().map(|t| t.df()).sum::<u64>() - t.df();
+            if others.saturating_mul(16) < t.df() {
+                n = live_df(t, deletes)?;
+                common = Some(cs.swap_remove(i));
+            }
+        }
+        if common.is_none() && terms.iter().map(|t| t.df()).sum::<u64>() > u64::from(self.rows) / 16 {
+            return count_any(cs, deletes, self.rows).map(Some);
+        }
+        // (the parts without a row of any term are passed over)
+        while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < self.rows) {
+            crate::util::paced(1024);
+            let lo = at & !(ROWS - 1);
+            let hi = lo.saturating_add(ROWS).min(self.rows);
+            for c in &mut cs {
+                c.set_bits(lo, hi, &mut words);
+            }
+            for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
+                words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
+            }
+            if let Some(c) = &mut common {
+                for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
+                    let mut left = *w;
+                    while left != 0 {
+                        let row = lo + i as u32 * 64 + left.trailing_zeros();
+                        if c.advance(row) == row {
+                            *w &= !(left & left.wrapping_neg());
+                        }
+                        left &= left - 1;
+                    }
+                }
+            }
+            n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+            words.fill(0);
+        }
+        cs.iter().chain(&common).try_for_each(|c| c.status())?;
+        Ok(Some(n))
+    }
+
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
         match Words::of(self) {
             Ok(None) => {}
@@ -2225,6 +2809,36 @@ impl Ord for Entry {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         o.score.total_cmp(&self.score).then(self.doc.cmp(&o.doc))
     }
+}
+
+/// How many rows that are not in `deletes` one of the cursors has, where they have many: with a byte per row.
+fn count_any(
+    mut cs: Vec<crate::textfmt::PostingsCursor<'_>>,
+    deletes: Option<&RoaringBitmap>,
+    rows: u32,
+) -> EsResult<u64> {
+    const ROWS: usize = 1 << 16;
+    let mut has = Box::new([0u8; ROWS]);
+    let mut n = 0u64;
+    while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < rows) {
+        crate::util::paced(1024);
+        let lo = at - at % ROWS as u32;
+        let hi = lo.saturating_add(ROWS as u32).min(rows);
+        for c in &mut cs {
+            c.set_bytes(hi, &mut has);
+        }
+        for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
+            has[(d - lo) as usize] = 0;
+        }
+        // (at most 128 ones fit a byte)
+        n += has
+            .chunks(128)
+            .map(|c| u64::from(c.iter().fold(0u8, |n, x| n + x)))
+            .sum::<u64>();
+        has.fill(0);
+    }
+    cs.iter().try_for_each(|c| c.status())?;
+    Ok(n)
 }
 
 /// The exact live rows of one term's postings: its document frequency less the deleted rows holding it.
@@ -2764,6 +3378,98 @@ mod tests {
             }
         }
         assert!(some > 300, "too few matches: {some}");
+    }
+
+    /// The best ten with rows passed over by the bounds are the first ten of all matches, which are scored one by one.
+    #[test]
+    fn rows_are_passed_over_only_below_the_best() {
+        let s = server();
+        let m = json!({"settings": {"number_of_shards": 1, "number_of_replicas": 0},
+            "mappings": {"properties": {"t": {"type": "text"}}}});
+        assert_eq!(http(&s, "PUT", "/w", m.to_string().as_bytes()).0, 200);
+        let mut x = 7u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        // (words from very common to rare, in documents of very different lengths, in runs)
+        let rows = 12_000u64;
+        let mut b = String::new();
+        for r in 0..rows {
+            let len = 1 + rnd(if (r / 500).is_multiple_of(3) { 6 } else { 60 });
+            let words: Vec<String> = (0..len)
+                .map(|_| format!("w{}", (rnd(1000) * rnd(1000) * rnd(40)) / 1_000_000))
+                .collect();
+            b += &format!("{{\"index\":{{\"_id\":\"{r}\"}}}}\n{{\"t\":\"{}\"}}\n", words.join(" "));
+        }
+        assert_eq!(http(&s, "POST", "/w/_bulk?refresh=true", b.as_bytes()).0, 200);
+        assert_eq!(
+            http(&s, "POST", "/w/_forcemerge?max_num_segments=1&flush=true", b"").0,
+            200
+        );
+        let mut asked = 0;
+        for i in 0..240 {
+            if i == 120 {
+                let b: String = (0..rows)
+                    .step_by(7)
+                    .map(|r| format!("{{\"delete\":{{\"_id\":\"{r}\"}}}}\n"))
+                    .collect();
+                assert_eq!(http(&s, "POST", "/w/_bulk?refresh=true", b.as_bytes()).0, 200);
+            }
+            let n = 1 + rnd(4);
+            let w: Vec<u64> = (0..n).map(|_| rnd(if i % 2 == 0 { 4 } else { 30 })).collect();
+            let word = |i: &u64| format!("w{i}");
+            let text = w.iter().map(word).collect::<Vec<_>>().join(" ");
+            let term = |i: &u64| json!({"match": {"t": word(i)}});
+            let phrase = json!({"match_phrase": {"t": text}});
+            let q = match i % 8 {
+                0 | 1 => json!({"match": {"t": text}}),
+                2 | 3 => json!({"match": {"t": {"query": text, "operator": "and"}}}),
+                4 => phrase,
+                5 => json!({"bool": {"must": [phrase, term(&rnd(9))]}}),
+                6 => {
+                    json!({"bool": {"should": [phrase, term(&rnd(9)), {"bool": {"must": w.iter().map(term).collect::<Vec<_>>()}}]}})
+                }
+                _ => json!({"match_phrase": {"t": {"query": text, "slop": 2}}}),
+            };
+            let ask = |size: usize| {
+                let body = json!({"size": size, "track_total_hits": false, "_source": false, "query": q});
+                let (st, r) = http(
+                    &s,
+                    "POST",
+                    "/w/_search?request_cache=false",
+                    body.to_string().as_bytes(),
+                );
+                assert_eq!(st, 200, "{r}");
+                let hit = |h: &serde_json::Value| (h["_id"].to_string(), h["_score"].to_string());
+                r["hits"]["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(hit)
+                    .collect::<Vec<_>>()
+            };
+            let all = ask(10_000);
+            for size in [1, 10, 100] {
+                assert_eq!(ask(size), all[..size.min(all.len())], "{size} of {q}");
+            }
+            // (counted without scores, and as the scored matches are gone through)
+            let total = |size: usize| {
+                let body = json!({"size": size, "track_total_hits": true, "query": q});
+                http(
+                    &s,
+                    "POST",
+                    "/w/_search?request_cache=false",
+                    body.to_string().as_bytes(),
+                )
+                .1["hits"]["total"]
+                    .clone()
+            };
+            assert_eq!(total(0), total(1), "{q}");
+            assert!(all.len() == 10_000 || total(0)["value"] == all.len(), "{q}");
+            asked += usize::from(all.len() > 100);
+        }
+        assert!(asked > 100, "{asked}");
     }
 
     /// A conjunction whose rows all score the same (a prefix, constant, and a term of a one-token field): once
