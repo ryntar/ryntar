@@ -354,6 +354,7 @@ fn field<'a>(ctx: &'a ShardCtx<'_>, st: &SegState, name: &str) -> EsResult<Optio
             f.ty,
             FType::Ip | FType::Version | FType::Range(_) | FType::DenseVector(_) | FType::GeoPoint | FType::GeoShape
         )
+        || super::scripts::is_computed(f)
         || st.seg.multi.contains_key(&f.col)
     {
         return Ok(None);
@@ -3256,7 +3257,10 @@ impl AutoPlan {
         let Some(f) = ctx.mapping.get(&def.field) else {
             return Ok(None);
         };
-        if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. })) || st.seg.multi.contains_key(&f.col) {
+        if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. }))
+            || super::scripts::is_computed(f)
+            || st.seg.multi.contains_key(&f.col)
+        {
             return Ok(None);
         }
         let Some(col) = Col::open(&st.seg, f.col)? else {

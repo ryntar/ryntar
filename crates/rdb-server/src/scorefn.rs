@@ -1104,17 +1104,23 @@ pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T
     f()
 }
 
+/// Those of the rows `all` of a segment whose results count ([`among`]).
+pub fn only_among(st: &SegState, mut all: RoaringBitmap) -> RoaringBitmap {
+    AMONG.with_borrow(|a| {
+        if let Some((_, docs)) = a.as_ref().filter(|a| a.0 == st as *const SegState as usize) {
+            all &= docs;
+        }
+    });
+    all
+}
+
 /// `script` query: documents for which the script returns `true`.
 pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) -> EsResult<RoaringBitmap> {
     let binding = SegBinding::new(&script.prog, ctx, st)?;
     let mut docs = RoaringBitmap::new();
     let mut all = RoaringBitmap::new();
     all.insert_range(0..st.seg.rows);
-    AMONG.with_borrow(|a| {
-        if let Some((_, docs)) = a.as_ref().filter(|a| a.0 == st as *const SegState as usize) {
-            all &= docs;
-        }
-    });
+    let all = only_among(st, all);
     for (i, row) in all.iter().enumerate() {
         if i % 64 == 0 {
             crate::util::in_time();

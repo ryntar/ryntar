@@ -3146,7 +3146,7 @@ impl ShardExec for Remote<'_> {
                 .as_ref()
                 .and_then(|c| bincode::serialize(c).ok())
                 .map(|b| hex(&b));
-            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs, "wire": WIRE, "keep_alive_ms": self.keep});
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs, "wire": WIRE, "script_values": true, "keep_alive_ms": self.keep});
             let res = if n == self.node.conf.id {
                 // (ended for want of memory, it is asked of the next copy)
                 crate::memgov::guarded(|| self.node.shard_query(&body))
@@ -5058,7 +5058,10 @@ fn shard_query_wire(n: &Node, b: &J) -> EsResult<Vec<u8>> {
     let (result, token) = n.shard_query(b)?;
     let mut unsent = Unsent(n, Some(token));
     let mut out = WIRE.to_le_bytes().to_vec();
-    bincode::serialize_into(&mut out, &(&result, unsent.1.as_deref().unwrap_or(""))).map_err(err500)?;
+    // (a node of version 1.3 does not know all the values the scripts of this one have)
+    crate::painless::written(b["script_values"] != true, || {
+        bincode::serialize_into(&mut out, &(&result, unsent.1.as_deref().unwrap_or(""))).map_err(err500)
+    })?;
     unsent.1 = None;
     Ok(out)
 }

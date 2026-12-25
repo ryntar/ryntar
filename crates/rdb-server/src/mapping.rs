@@ -165,6 +165,34 @@ pub enum NormOp {
 }
 
 impl FieldDef {
+    /// A field that only one search has.
+    pub fn computed(path: String, ty: FType, col: u32) -> FieldDef {
+        FieldDef {
+            source_path: path.clone(),
+            path,
+            ty,
+            col,
+            shingle: 0,
+            index: false,
+            declared: None,
+            extra: BTreeMap::new(),
+            null_value: None,
+            copy_to: Vec::new(),
+            copy_from: Vec::new(),
+            ignore_malformed: false,
+            normalizer: None,
+            norm_ops: Vec::new(),
+            norm_lucene: false,
+            scaling: None,
+            constant: None,
+            token_count: None,
+            alias_of: None,
+            hidden: true,
+            nested: None,
+            also: Vec::new(),
+        }
+    }
+
     /// A keyword value as the field's normalizer stores and searches it.
     pub fn normalize<'a>(&self, s: &'a str) -> std::borrow::Cow<'a, str> {
         if self.norm_ops.is_empty() {
@@ -320,6 +348,9 @@ pub struct Mapping {
     /// root `dynamic_date_formats`
     #[serde(default)]
     pub dynamic_date_formats: Option<Vec<String>>,
+    /// the scripts of a search whose fields were added ([`crate::aggs::scripts::Computed::over`])
+    #[serde(skip)]
+    pub computed: Option<std::sync::Arc<crate::aggs::scripts::Computed>>,
     /// about how many bytes all this takes (see [`Mapping::weigh`])
     #[serde(skip)]
     weight: usize,

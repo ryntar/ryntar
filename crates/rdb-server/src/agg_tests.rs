@@ -55,7 +55,9 @@ fn parameters_are_read_as_what_they_stand_for() {
     );
     no(&s, terms(json!({"size": -1})), "must be greater than 0. Found [-1]");
     no(&s, terms(json!({"sizes": 1})), "[terms] unknown field [sizes]");
-    no(&s, terms(json!({"script": "_value"})), "scripts in [terms]");
+    // (a script of the values of the field)
+    let twice = terms(json!({"script": "_value + _value"}));
+    assert_eq!(buckets(&s, "a", twice)[0], (json!("aa"), 2));
     no(
         &s,
         terms(json!({"order": {"_key": "up"}})),
@@ -351,4 +353,69 @@ fn long_work_over_buckets_ends_in_time() {
     let (status, _) = call(&s, "POST /w/_search", &body.to_string());
     assert_eq!(status, 200);
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+}
+
+/// The requests of `testdata/es_recorded_agg_scripts.jsonl` (body, status, answer) get the recorded answers of
+/// Elasticsearch 9.5.7. Of an error: what a shard said, without its script and positions.
+#[test]
+fn scripts_answer_as_elasticsearch_did() {
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"i":{"type":"integer"},"l":{"type":"long"},"f":{"type":"double"},"d":{"type":"date"},"dd":{"type":"date","format":"dd/MM/yyyy"},"b":{"type":"boolean"},"k":{"type":"keyword"},"ks":{"type":"keyword"},"is":{"type":"integer"},"ip":{"type":"ip"},"t":{"type":"text"},"g":{"type":"geo_point"},"v":{"type":"version"},"u":{"type":"unsigned_long"},"r":{"type":"integer_range"}}}}"#;
+    good(&s, "PUT /aggscr-t", map);
+    let docs = [
+        r##"{"i": 1, "l": 10, "f": 1.5, "d": "2020-01-01T05:06:07.089Z", "dd": "01/01/2020", "b": true, "k": "Apple", "ks": ["x", "y"], "is": [3, 1, 3], "ip": "1.2.3.4", "t": "one two", "g": {"lat": 10, "lon": 20}}"##,
+        r##"{"i": 2, "l": 20, "f": 2.5, "d": "2020-01-03T23:30:00Z", "dd": "03/01/2020", "b": false, "k": "banana", "ks": ["y"], "is": [2], "ip": "10.0.0.1", "t": "two", "g": {"lat": 11, "lon": 21}}"##,
+        r##"{"i": 3, "l": 30, "f": -1.0, "d": "2020-02-05T00:00:00Z", "dd": "05/02/2020", "b": true, "k": "Cherry", "ks": ["z", "x"], "is": [5, 4], "ip": "::1", "t": "three"}"##,
+        r##"{"i": 4, "l": 40, "f": 100.25, "d": "2021-02-05T12:00:00Z", "b": true, "k": "Apple", "is": [1]}"##,
+        r##"{"i": 5, "l": -7, "k": "éclair"}"##,
+        r##"{"k": "none"}"##,
+    ];
+    for (id, doc) in docs.iter().enumerate() {
+        good(&s, &format!("PUT /aggscr-t/_doc/{id}"), doc);
+    }
+    good(&s, "POST /aggscr-t/_refresh", "");
+    good(&s, "POST /aggscr-t/_forcemerge?max_num_segments=1", "");
+    let mut wrong = Vec::new();
+    for line in include_str!("testdata/es_recorded_agg_scripts.jsonl").lines() {
+        let case: J = serde_json::from_str(line).unwrap();
+        let (status, r) = call(&s, "POST /aggscr-t/_search", case[0].as_str().unwrap());
+        let r = match status {
+            200 => r["aggregations"].clone(),
+            _ => said(&r["error"]),
+        };
+        if json!(status) != case[1] || r != case[2] {
+            wrong.push(format!("{}\n  ES {} {}\n  is {status} {r}", case[0], case[1], case[2]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// An error as the recorded answers have it.
+fn said(e: &J) -> J {
+    fn slim(x: &J) -> J {
+        let left = |k: &str| {
+            let out = [
+                "script_stack",
+                "root_cause",
+                "position",
+                "node",
+                "stack_trace",
+                "lang",
+                "script",
+            ];
+            !out.contains(&k)
+        };
+        match x {
+            J::Object(o) => o
+                .iter()
+                .filter(|(k, _)| left(k))
+                .map(|(k, v)| (k.clone(), slim(v)))
+                .collect(),
+            x => x.clone(),
+        }
+    }
+    match e.pointer("/failed_shards/0/reason") {
+        Some(why) => json!({ "SHARD": slim(why) }),
+        None => slim(e),
+    }
 }

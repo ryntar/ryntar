@@ -169,6 +169,8 @@ pub struct SearchReq {
     pub search_after: Option<Vec<J>>,
     pub highlight: Option<Highlight>,
     pub aggs: Option<J>,
+    /// the scripts that were in `aggs`
+    pub scripts: Option<Arc<aggs::scripts::Computed>>,
     pub track_scores: bool,
     pub post_filter: Option<Q>,
     /// Scroll continuation (never set from a request body): only hits after this position are returned.
@@ -953,6 +955,11 @@ impl SearchReq {
         if let Some(pf) = &post_filter {
             has_nested |= crate::nested::collect_inner(pf, &mut inner);
         }
+        let mut aggs = o.get("aggs").or(o.get("aggregations")).cloned();
+        let scripts = match &mut aggs {
+            Some(a) => aggs::scripts::take(a)?,
+            None => None,
+        };
         Ok(SearchReq {
             inner,
             has_nested,
@@ -967,7 +974,8 @@ impl SearchReq {
             track_total,
             search_after: o.get("search_after").and_then(|x| x.as_array()).cloned(),
             highlight,
-            aggs: o.get("aggs").or(o.get("aggregations")).cloned(),
+            aggs,
+            scripts,
             track_scores: flag("track_scores")?,
             post_filter,
             cursor: None,
@@ -1037,11 +1045,13 @@ impl SearchReq {
         // without hits (size 0) the score is needed only by aggregations that read it (top_hits, the
         // samplers, a top_metrics sorted by it)
         let hits = self.size > 0
+            || self.scripts.as_ref().is_some_and(|s| s.scores)
             || self.aggs.as_ref().is_some_and(|a| {
                 let text = a.to_string();
-                ["\"top_hits\"", "sampler\"", "\"top_metrics\""]
-                    .iter()
-                    .any(|k| text.contains(k))
+                (text.contains("\"map_script\"") && text.contains("_score"))
+                    || ["\"top_hits\"", "sampler\"", "\"top_metrics\""]
+                        .iter()
+                        .any(|k| text.contains(k))
             });
         self.min_score.is_some()
             || self.query.forces_scores()
@@ -2315,7 +2325,10 @@ fn search_shard(
     let trace = crate::obs::current();
     let t_setup = crate::obs::clock(&trace);
     let seg_attrs = |st: &SegState| json!({"shard": t.shard, "seg": st.seg.id, "rows": st.seg.rows});
-    let mapping = t.index.mapping();
+    let mapping = match &req.scripts {
+        Some(s) => s.over(&t.index.mapping())?,
+        None => t.index.mapping(),
+    };
     let need_scores = req.needs_scores();
     let names = req.names.of(&t.index, &mapping);
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores).with_names(&names);
@@ -4288,6 +4301,8 @@ pub fn search_with(
                 match (breaker, only_400) {
                     (true, _) => 429,
                     (_, true) => 400,
+                    // (a Java exception out of a script)
+                    _ if matches!(e.typ.as_str(), "class_cast_exception" | "null_pointer_exception") => 500,
                     _ => 503,
                 },
                 "search_phase_execution_exception",

@@ -88,7 +88,7 @@ impl RuntimeField {
                 let emitted = V::list(vec![]);
                 let params = V::from_json(params);
                 if let (V::Map(p), true) = (&params, self.reads.1) {
-                    p.borrow_mut().insert("_source".into(), V::from_json(source));
+                    p.borrow_mut().insert("_source", V::from_json(source));
                 }
                 prog.run(vec![
                     ("doc", doc_values(source, mapping, self.reads.0.as_deref())),

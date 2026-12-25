@@ -40,7 +40,7 @@ enum T {
     Objects(&'static str, &'static [(&'static str, T)]),
     /// the sources of a `composite`
     Sources,
-    /// a script: not run by this server's aggregations
+    /// a script, see [`super::scripts`]
     Script,
     /// whatever the aggregation makes of it
     Any,
@@ -303,7 +303,7 @@ fn object(
 }
 
 /// `[agg] failed to parse field [key]` around its cause.
-fn failed(parser: &str, key: &str, cause: EsError) -> EsError {
+pub(super) fn failed(parser: &str, key: &str, cause: EsError) -> EsError {
     // (a cause with a place of its own places its wrapper as well)
     let placed = cause.at.is_some()
         || cause.wrap
@@ -348,7 +348,10 @@ fn value(agg: &str, parser: &str, name: &str, key: &str, v: &J, t: T) -> EsResul
         };
     Ok(match (t, v) {
         (Any, _) => None,
-        (Script, _) => return Err(EsError::unsupported(format!("scripts in [{agg}] aggregations"))),
+        (Script, J::String(_) | J::Object(_)) => {
+            script(parser, v)?;
+            None
+        }
         (Text, J::String(_)) | (Scalar, J::String(_) | J::Number(_)) => None,
         (Missing, J::Object(_) | J::Array(_)) => return Err(kind()),
         (Missing, _) => None,
@@ -462,6 +465,36 @@ fn value(agg: &str, parser: &str, name: &str, key: &str, v: &J, t: T) -> EsResul
         (Sources, J::Object(_) | J::Array(_)) => each(v, |x| source(agg, name, x).map_err(|e| under(parser, key, e)))?,
         _ => return Err(kind()),
     })
+}
+
+/// Checks the definition of a script.
+pub(super) fn script(parser: &str, v: &J) -> EsResult<()> {
+    let o = match v {
+        J::String(_) => return Ok(()),
+        J::Object(o) => o,
+        other => {
+            let token = match other {
+                J::Array(_) => "START_ARRAY",
+                other => crate::vectors::token_name(other),
+            };
+            return Err(EsError::x_content(format!(
+                "[{{pos}}] [{parser}] script doesn't support values of type: {token}"
+            ))
+            .at_value("script"));
+        }
+    };
+    if let Some(k) = o
+        .keys()
+        .find(|k| !["source", "id", "lang", "params", "options"].contains(&k.as_str()))
+    {
+        let why = EsError::x_content(format!("[{{pos}}] [script] unknown field [{k}]")).at_key(k);
+        return Err(failed(parser, "script", why));
+    }
+    if !o.contains_key("source") {
+        let why = "must specify either [source] for an inline script or [id] for a stored script";
+        return Err(failed(parser, "script", EsError::illegal(why)));
+    }
+    Ok(())
 }
 
 /// An error of the parser of a value, unless it is about what this server does not do.

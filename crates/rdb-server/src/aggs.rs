@@ -27,6 +27,7 @@ mod geoagg;
 mod geoblock;
 mod params;
 mod rsampler;
+pub mod scripts;
 pub(crate) use rsampler::random_seed;
 mod sig;
 mod suborder;
@@ -1097,6 +1098,8 @@ pub struct CompSource {
     pub ip: bool,
     /// the field is a `version` field: keys are stored keys, printed as versions (set by `bind_ip`)
     pub version: bool,
+    /// the keys are 0 and 1, and print as `false` and `true`
+    pub boolean: bool,
     /// `missing` of a `multi_terms` term: the value documents without one count as
     pub missing: Option<J>,
     pub missing_order: MissingOrder,
@@ -1112,6 +1115,47 @@ pub enum MissingOrder {
     Default,
     First,
     Last,
+}
+
+/// The `after` value of a `terms` source over a field of a type, as its keys are compared with it.
+fn after_value(a: &mut J, ty: &FType) -> EsResult<()> {
+    let number = is_number_type(ty) || matches!(ty, FType::Boolean);
+    match (&*a, ty) {
+        (J::Bool(b), FType::Boolean) => *a = json!(*b as i64),
+        (J::String(_) | J::Bool(_), _) if number => {
+            let text = a.as_str().map_or_else(|| a.to_string(), String::from);
+            let bad = |_| params::not_a_number(&text);
+            *a = match text.parse::<i64>() {
+                Ok(n) => json!(n),
+                Err(_) => json!(text.parse::<f64>().map_err(bad)?),
+            };
+        }
+        (J::Number(_) | J::Bool(_), FType::Keyword { .. }) => {
+            let java = match &*a {
+                J::Bool(_) => "Boolean",
+                J::Number(n) if n.is_f64() => "Double",
+                J::Number(n) if n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => "Integer",
+                _ => "Long",
+            };
+            return Err(EsError::illegal(format!("invalid value, expected string, got {java}")));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `after` has a value its source cannot have.
+fn after_error(agg: &str, at: usize, e: EsError) -> EsError {
+    let why = format!("incompatible value in the position {at}: {}", e.reason);
+    let mut inner = EsError::illegal(why.clone());
+    inner.extra = vec![("caused_by".into(), J::Object(e.cause()))];
+    let mut out = EsError::new(
+        400,
+        "parse_exception",
+        format!("Cannot set after key in the composite aggregation [{agg}] - {why}"),
+    );
+    out.extra = vec![("caused_by".into(), J::Object(inner.cause()))];
+    out
 }
 
 impl CompSource {
@@ -1266,6 +1310,7 @@ impl CompSource {
                     None => json!(instant),
                 }
             }
+            (Some(TKey::I(i)), _) if self.boolean => json!(*i != 0),
             (Some(TKey::I(i)), _) => json!(i),
             (Some(TKey::F(bits)), _) => num_json(f64::from_bits(*bits)),
         }
@@ -1596,6 +1641,7 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
             missing_bucket,
             ip: false,
             version: false,
+            boolean: false,
             missing: None,
             missing_order,
             format: None,
@@ -1659,7 +1705,7 @@ fn parse_ip_range(v: &J) -> EsResult<Kind> {
     for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
         match k.as_str() {
             "field" | "ranges" | "keyed" | "missing" => {}
-            "script" => return Err(EsError::unsupported("scripts in [ip_range] aggregations")),
+            "script" => return Err(EsError::x_content("[{pos}] [ip_range] unknown field [script]").at_key("script")),
             _ => return Err(EsError::x_content(format!("[ip_range] unknown field [{k}]"))),
         }
     }
@@ -1753,7 +1799,7 @@ fn parse_ip_prefix(v: &J) -> EsResult<Kind> {
     for k in v.as_object().into_iter().flat_map(|o| o.keys()) {
         match k.as_str() {
             "field" | "prefix_length" | "is_ipv6" | "append_prefix_length" | "keyed" | "min_doc_count" | "missing" => {}
-            "script" => return Err(EsError::unsupported("scripts in [ip_prefix] aggregations")),
+            "script" => return Err(EsError::x_content("[{pos}] [ip_prefix] unknown field [script]").at_key("script")),
             _ => return Err(EsError::x_content(format!("[ip_prefix] unknown field [{k}]"))),
         }
     }
@@ -1867,6 +1913,17 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 return Err(EsError::unsupported("[top_hits] sorted on [version] fields"));
             }
             Kind::Composite { sources, after, .. } => {
+                for (at, s) in sources.iter_mut().enumerate() {
+                    if !matches!(s.kind, CompKind::Terms) {
+                        continue;
+                    }
+                    let Some(t) = ty(&s.field) else { continue };
+                    s.boolean = matches!(t, FType::Boolean);
+                    let a = after.as_mut().and_then(|a| a.get_mut(&s.name)).filter(|a| !a.is_null());
+                    if let Some(a) = a {
+                        after_value(a, &t).map_err(|e| after_error(&d.name, at, e))?;
+                    }
+                }
                 // versions are stored as keys (see `version`); `after` gives them as text
                 for s in sources.iter_mut().filter(|s| is_version(&s.field)) {
                     s.version = true;
@@ -2430,12 +2487,9 @@ fn field_of(v: &J, agg: &str) -> EsResult<String> {
     v.get("field")
         .and_then(|f| f.as_str())
         .map(String::from)
-        .ok_or_else(|| {
-            if v.get("script").is_some() {
-                EsError::unsupported(format!("scripts in [{agg}] aggregations"))
-            } else {
-                EsError::request("Required one of fields [field, script], but none were specified.")
-            }
+        .ok_or_else(|| match v.get("script") {
+            Some(_) => EsError::unsupported(format!("scripts in [{agg}] aggregations")),
+            None => EsError::request("Required one of fields [field, script], but none were specified."),
         })
 }
 
@@ -2962,9 +3016,6 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         let o = v
                             .get(key)
                             .ok_or_else(|| EsError::parsing(format!("[weighted_avg] requires [{key}] in [{name}]")))?;
-                        if o.get("script").is_some() {
-                            return Err(EsError::unsupported("scripts in [weighted_avg] aggregations"));
-                        }
                         Ok((
                             o.get("field")
                                 .and_then(|f| f.as_str())
@@ -3029,9 +3080,6 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         let o = v
                             .get(key)
                             .ok_or_else(|| EsError::parsing(format!("[t_test] requires [{key}] in [{name}]")))?;
-                        if o.get("script").is_some() {
-                            return Err(EsError::unsupported("scripts in [t_test] aggregations"));
-                        }
                         fields.push(
                             o.get("field")
                                 .and_then(|f| f.as_str())
@@ -3076,6 +3124,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             missing_bucket: false,
                             ip: false,
                             version: false,
+                            boolean: false,
                             missing: t.get("missing").filter(|m| !m.is_null()).cloned(),
                             missing_order: MissingOrder::Default,
                             format: t
@@ -3945,6 +3994,8 @@ struct Prep<'a> {
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
     range: Option<Arc<RangeAgg>>,
+    /// the rows a script of the node failed on, and what the node is besides
+    bad: Option<Box<(scripts::Failed, Special)>>,
     /// what a `Kind::X` reads in this segment
     x: Option<Box<ext::XPrep>>,
     subs: Vec<Prep<'a>>,
@@ -3957,6 +4008,7 @@ impl Prep<'_> {
     fn idle() -> Self {
         Prep {
             nest: None,
+            bad: None,
             dv: None,
             field: None,
             docs: Vec::new(),
@@ -3994,6 +4046,8 @@ enum Special {
     TopHits,
     /// a `Kind::X`: see [`ext::collect`]
     X,
+    /// a script failed on some rows: see [`Prep::bad`]
+    Bad,
     /// an aggregation over a `histogram` field: its (value, count) pairs, see [`collect_hist`]
     HistField,
 }
@@ -4300,6 +4354,25 @@ fn kept_docs(
     Ok(docs)
 }
 
+/// The values of a field in a segment. Those of a script are made now, of the rows the query found or of `all`; the rows
+/// it fails on go to `bad`.
+fn values_of(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    f: &FieldDef,
+    all: bool,
+    bad: &mut Option<scripts::Failed>,
+) -> EsResult<ext::Column> {
+    if !scripts::is_computed(f) {
+        return Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()));
+    }
+    let (column, failed) = scripts::column(ctx, st, f, all)?;
+    if let Some(rows) = failed {
+        bad.get_or_insert_default().add(rows, f);
+    }
+    Ok(column)
+}
+
 /// The column of an aggregation as if documents without a value had the value `fill`, with `shift` taken off all
 /// values.
 fn filled_column(
@@ -4446,10 +4519,19 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             )));
         }
     }
-    let dv = match &field {
-        Some(f) => Some(st.seg.dv(f.col)?),
-        None => None,
+    let mut bad = None;
+    let all = matches!(d.kind, Kind::Terms { min_doc_count: 0, .. });
+    let (dv, own_multi) = match &field {
+        Some(f) => {
+            let (dv, multi) = values_of(ctx, st, f, all, &mut bad)?;
+            (Some(dv), multi)
+        }
+        None => (None, None),
     };
+    // (an empty bucket for each term of the shard: the script runs on all documents, whatever the query)
+    if let (true, Some(b)) = (all, &bad) {
+        return Err(b.first(ctx, st));
+    }
     let docs = match &d.kind {
         Kind::Filter(q) => vec![filter_once(ctx, q, st)?],
         Kind::Nums { filters, .. } if !filters.is_empty() => filters
@@ -4504,7 +4586,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             NumsOp::WeightedAvg | NumsOp::TTest(..) => {
                 for name in fields {
                     if let Some(rf) = ctx.runtime_field(name).filter(|rf| rf.typ != "keyword") {
-                        comp.push(rf.column(st, ctx.mapping)?.0);
+                        let (dv, multi) = rf.column(st, ctx.mapping)?;
+                        comp.push(dv);
+                        mcomp.push(Some(multi).filter(|m| m.multi_rows() > 0));
                         continue;
                     }
                     comp.push(match ctx.mapping.get(name) {
@@ -4518,7 +4602,11 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                                 }
                             )))
                         }
-                        Some(f) if f.ty.is_numeric() => st.seg.dv(f.col)?,
+                        Some(f) if f.ty.is_numeric() => {
+                            let (dv, multi) = values_of(ctx, st, f, false, &mut bad)?;
+                            mcomp.push(multi);
+                            dv
+                        }
                         Some(f) => {
                             return Err(EsError::illegal(format!(
                                 "Field [{name}] of type [{}] is not supported for aggregation [{}]",
@@ -4530,8 +4618,14 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                                 }
                             )))
                         }
-                        None => Arc::new(Dv::Missing),
+                        None => {
+                            mcomp.push(None);
+                            Arc::new(Dv::Missing)
+                        }
                     });
+                }
+                if mcomp.iter().all(|m| m.is_none()) {
+                    mcomp.clear();
                 }
             }
             NumsOp::GeoBounds | NumsOp::GeoCentroid => match ctx.mapping.get(&fields[0]) {
@@ -4627,14 +4721,16 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                     };
                     return Err(crate::ip::no_such_agg(&f.path, agg));
                 }
-                Some(f) => st.seg.dv(f.col)?,
-                None => Arc::new(Dv::Missing),
+                Some(f) => {
+                    let (dv, multi) = values_of(ctx, st, f, false, &mut bad)?;
+                    mcomp.push(multi);
+                    dv
+                }
+                None => {
+                    mcomp.push(None);
+                    Arc::new(Dv::Missing)
+                }
             });
-            mcomp.push(
-                ctx.mapping
-                    .get(&s.field)
-                    .and_then(|f| st.seg.multi.get(&f.col).cloned()),
-            );
         }
         if mcomp.iter().all(|m| m.is_none()) {
             mcomp.clear();
@@ -4660,8 +4756,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 .cloned()
                 .unwrap_or_else(no_multi),
         ),
-        (None, Some(f)) => st.seg.multi.get(&f.col).cloned(),
-        (None, None) => None,
+        (None, _) => own_multi,
     };
     let (dv, multi) = match ignored {
         Some((dv, m)) => (Some(dv), Some(m)),
@@ -4678,6 +4773,15 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         _ => (dv, multi),
     };
+    let x = match &d.kind {
+        Kind::X(x) => Some(Box::new(ext::prep(d, x, ctx, st, &mut bad)?)),
+        _ => None,
+    };
+    // (a row the script failed on is looked at on the uncommon path)
+    let (special, bad) = match bad {
+        Some(b) => (Special::Bad, Some(Box::new((b, special)))),
+        None => (special, None),
+    };
     let multi = match special {
         Special::No => multi,
         _ => multi.or_else(|| Some(no_multi())),
@@ -4690,11 +4794,8 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         _ => None,
     };
-    let x = match &d.kind {
-        Kind::X(x) => Some(Box::new(ext::prep(d, x, ctx, st)?)),
-        _ => None,
-    };
     Ok(Prep {
+        bad,
         shapes,
         nest: None,
         x,
@@ -4727,6 +4828,7 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
     Ok(Prep {
         shapes: None,
         nest: None,
+        bad: None,
         x: None,
         comp: Vec::new(),
         mcomp: Vec::new(),
@@ -4768,6 +4870,7 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
     Ok(Prep {
         shapes: None,
         nest: nest.map(Box::new),
+        bad: None,
         x: None,
         comp: Vec::new(),
         mcomp: Vec::new(),
@@ -5125,6 +5228,53 @@ fn collect_rare(
             b.count += 1;
             for (i, sd) in d.subs.iter().enumerate() {
                 collect_one(sd, &mut subs[i], &mut b.subs[i], up, score, &level.ctx, &level.st)?;
+            }
+        }
+        (
+            Kind::Nums {
+                op: op @ (NumsOp::WeightedAvg | NumsOp::TTest(..)),
+                missing,
+                filters,
+                ..
+            },
+            St::Nums(acc),
+        ) if !p.mcomp.is_empty() => {
+            let side = |i: usize| -> Vec<f64> {
+                if filters.get(i).is_some_and(|f| f.is_some()) && !p.docs[i].contains(row) {
+                    return Vec::new();
+                }
+                let mut out: Vec<f64> = p.comp[i].f64(r).or(missing[i]).into_iter().collect();
+                match p.mcomp[i].as_deref().map(|m| (m.range(row), m.vals())) {
+                    Some((at, crate::index::MvVals::F(v))) => out.extend(v.slice(at)),
+                    Some((at, crate::index::MvVals::I(v))) => out.extend(v.slice(at).map(|x| x as f64)),
+                    _ => {}
+                }
+                out
+            };
+            let (a, b) = (side(0), side(1));
+            let single = |what: &str, which: &str| {
+                Err(EsError::new(
+                    400,
+                    "illegal_argument_exception",
+                    format!(
+                        "Encountered more than one {what} for a single document. Use a script to combine multiple {which} into a single value."
+                    ),
+                ))
+            };
+            match op {
+                NumsOp::WeightedAvg if !a.is_empty() && b.len() > 1 => return single("weight", "weights-per-doc"),
+                NumsOp::WeightedAvg => {
+                    for (x, w) in a.iter().zip(b.iter().cycle()) {
+                        op.add(acc, *x, *w);
+                    }
+                }
+                NumsOp::TTest(0, _) if a.is_empty() || b.is_empty() => {}
+                NumsOp::TTest(0, _) if a.len() > 1 || b.len() > 1 => return single("value", "values per doc"),
+                NumsOp::TTest(0, _) => op.add(acc, a[0], b[0]),
+                _ => {
+                    a.iter().for_each(|x| op.add(acc, *x, f64::NAN));
+                    b.iter().for_each(|x| op.add(acc, f64::NAN, *x));
+                }
             }
         }
         (
@@ -5704,7 +5854,12 @@ fn collect_multi(
     if p.special == Special::HistField {
         return collect_hist(d, p, s, row);
     }
-    if p.special != Special::No {
+    let special = match &p.bad {
+        Some(b) if b.0.has(row) => return Err(b.0.error(ctx, st, row)),
+        Some(b) => b.1,
+        None => p.special,
+    };
+    if special != Special::No {
         return collect_special(d, p, s, row, score, ctx, st);
     }
     if let Some(range) = p.range.clone() {
@@ -6626,6 +6781,36 @@ impl ShardAggs {
         scores: Option<&[f32]>,
         kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
+        if ctx.mapping.computed.is_none() {
+            return self.collect_all(ctx, st, docs, scores, kr);
+        }
+        // the column of a script is as large as that of a field and there may be a hundred of them: the root aggregations
+        // are collected one after another, each with its columns
+        scripts::with_scores(ctx, scores, || {
+            let (defs, states) = (std::mem::take(&mut self.defs), std::mem::take(&mut self.states));
+            let mut out = Ok(());
+            let mut done = Vec::with_capacity(states.len());
+            let mut kept = Vec::with_capacity(defs.len());
+            for (d, s) in defs.into_iter().zip(states) {
+                (self.defs, self.states) = (vec![d], vec![s]);
+                out = out.and_then(|()| self.collect_all(ctx, st, docs, scores, kr));
+                kept.append(&mut self.defs);
+                done.append(&mut self.states);
+            }
+            (self.defs, self.states) = (kept, done);
+            out
+        })
+    }
+
+    /// All root aggregations together.
+    fn collect_all(
+        &mut self,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+        docs: &RoaringBitmap,
+        scores: Option<&[f32]>,
+        kr: Option<crate::exec::KeyRange>,
+    ) -> EsResult<()> {
         crate::memgov::check_search("<agg>")?;
         if self.deferred {
             ext::enter_segment(ctx, st);
@@ -6786,10 +6971,17 @@ impl ShardAggs {
     /// After the last segment of the shard: the aggregations that choose their documents or buckets from
     /// the whole shard collect their sub-aggregations now.
     pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<()> {
-        if !self.deferred {
-            return Ok(());
+        if self.deferred {
+            ext::replay_all(&self.defs, &mut self.states, ctx, &mut ext::Walk::default())?;
         }
-        ext::replay_all(&self.defs, &mut self.states, ctx, &mut ext::Walk::default())
+        for (d, s) in self.defs.iter().zip(self.states.iter_mut()) {
+            if let (Kind::X(x), St::X(s)) = (&d.kind, s) {
+                if let (ext::XDef::Stats(def), ext::XSt::Stats(s)) = (&**x, &mut **s) {
+                    xstats::combine_here(def, s)?;
+                }
+            }
+        }
+        xstats::settle(&self.defs)
     }
 
     /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
@@ -8060,6 +8252,15 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 }
             };
             let some = m.count > 0;
+            // (only a script gives such values: one is enough)
+            if some && m.sum.value.is_nan() && *kind != MetricKind::ValueCount {
+                return Ok(match kind {
+                    MetricKind::Stats => {
+                        json!({"count": m.count, "min": "NaN", "max": "NaN", "avg": "NaN", "sum": "NaN"})
+                    }
+                    _ => json!({"value": "NaN"}),
+                });
+            }
             match kind {
                 MetricKind::Sum if date => {
                     json!({"value": num_json(m.sum.value), "value_as_string": fmt_date(m.sum.value)})
@@ -8137,7 +8338,12 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             J::Object(res)
         }
         (Kind::ExtStats { sigma, .. }, St::Ext(m)) => {
-            let opt = |v: Option<f64>| v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
+            // (only a script gives such values)
+            let nan = m.count > 0 && m.sum.value.is_nan();
+            let opt = |v: Option<f64>| match nan {
+                true => J::String("NaN".into()),
+                false => v.filter(|x| x.is_finite()).map_or(J::Null, num_json),
+            };
             let (avg, var, var_s) = (m.avg(), m.variance(), m.variance_sampling());
             let (std, std_s) = (var.map(f64::sqrt), var_s.map(f64::sqrt));
             let bound = |std: Option<f64>, sign: f64| opt(avg.zip(std).map(|(a, s)| a + sign * sigma * s));
@@ -8148,7 +8354,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 "min": opt((m.count > 0).then_some(m.min)),
                 "max": opt((m.count > 0).then_some(m.max)),
                 "avg": opt(avg),
-                "sum": num_json(m.sum.value),
+                "sum": if nan { opt(None) } else { num_json(m.sum.value) },
                 "sum_of_squares": opt((m.count > 0).then_some(m.sum_sq.value)),
                 "variance": opt(var),
                 "variance_population": opt(var),
@@ -8400,8 +8606,17 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     (TKey::I(i), _) => {
                         o.insert("key".into(), json!(i));
                     }
-                    (TKey::F(f), _) => {
-                        o.insert("key".into(), num_json(f64::from_bits(*f)));
+                    (TKey::F(f), fty) => {
+                        let v = f64::from_bits(*f);
+                        let key = if v.is_nan() { "NaN".into() } else { num_json(v) };
+                        o.insert("key".into(), key);
+                        // (what a script made of the values of a date or a boolean)
+                        let text = match fty {
+                            Some(FType::Date { .. }) => Some(date_text(format, v as i64)),
+                            Some(FType::Boolean) => Some((v != 0.0).to_string()),
+                            _ => None,
+                        };
+                        o.extend(text.map(|t| ("key_as_string".into(), J::String(t))));
                     }
                 }
                 o.insert("doc_count".into(), json!(b.count));

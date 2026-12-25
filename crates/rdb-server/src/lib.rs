@@ -176,6 +176,7 @@ mod scope;
 mod scorefn;
 mod scoreform;
 mod script;
+mod scriptdoc;
 mod search;
 mod searchapp;
 mod segparts;

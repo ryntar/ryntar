@@ -1794,6 +1794,75 @@ fn a_scripted_metric_adds_up_the_shards_of_all_nodes() {
     }
 }
 
+/// Values of scripts, and sets and maps in the state of a `scripted_metric`, meet from the shards of all nodes.
+#[test]
+fn the_scripts_of_aggregations_run_on_all_nodes() {
+    let c = Cluster::start("agg-scripts");
+    c.call(
+        0,
+        "PUT",
+        "/as",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"},"d":{"type":"date"}}}}"#,
+    );
+    let docs: String = (0..300)
+        .map(|i| {
+            let (n, k, day) = (i % 100, i % 3, i % 4 + 1);
+            format!("{{\"index\":{{}}}}\n{{\"n\":{n},\"k\":\"k{k}\",\"d\":\"2020-01-0{day}T10:00:00Z\"}}\n")
+        })
+        .collect();
+    c.call(1, "POST", "/as/_bulk?refresh=true", &docs);
+    let q = json!({"size": 0, "aggs": {
+        "t": {"terms": {"script": "doc['k'].value.toUpperCase()"}, "aggs": {
+            "m": {"max": {"field": "n", "script": {"source": "_value * params.x", "params": {"x": 2}}}},
+            "u": {"scripted_metric": {
+                "init_script": "state.s = new HashSet()", "map_script": "state.s.add(doc['n'].value)",
+                "combine_script": "return state.s",
+                "reduce_script": "Set s = new HashSet(); for (x in states) { s.addAll(x) } return s.size()"}}}},
+        "h": {"histogram": {"script": "doc['n'].value / 10", "interval": 5}},
+        "d": {"date_histogram": {"script": "doc['d'].value.plusDays(1)", "calendar_interval": "day"}},
+        "c": {"cardinality": {"script": "doc['n'].value % 7"}},
+        "p": {"scripted_metric": {
+            "init_script": "state.m = new HashMap()",
+            "map_script": "String k = doc['k'].value; Set s = state.m.get(k); \
+                if (s == null) { s = new HashSet(); state.m.put(k, s) } s.add(doc['d'].value.getDayOfMonth())",
+            "combine_script": "return state.m",
+            "reduce_script": "Map m = new TreeMap(); for (x in states) { for (e in x.entrySet()) { \
+                Set s = m.get(e.getKey()); if (s == null) { m.put(e.getKey(), e.getValue()) } \
+                else { s.addAll(e.getValue()) } } } \
+                List r = new ArrayList(); for (e in m.entrySet()) { r.add([e.getKey(), e.getValue().size()]) } return r"}}
+    }});
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/as/_search", &q.to_string());
+        assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+        let a = &r["aggregations"];
+        for (i, k) in ["K0", "K1", "K2"].iter().enumerate() {
+            let b = &a["t"]["buckets"][i];
+            assert_eq!((&b["key"], &b["doc_count"]), (&json!(k), &json!(100)), "{r}");
+            assert_eq!(
+                (&b["m"]["value"], &b["u"]["value"]),
+                (&json!(198.0), &json!(100)),
+                "{r}"
+            );
+        }
+        let counts = |of: &str| -> Vec<u64> {
+            let b = a[of]["buckets"].as_array().unwrap();
+            b.iter().map(|b| b["doc_count"].as_u64().unwrap()).collect()
+        };
+        assert_eq!((counts("h"), counts("d")), (vec![150, 150], vec![75; 4]), "{r}");
+        assert_eq!(a["c"]["value"], json!(7), "{r}");
+        assert_eq!(a["p"]["value"], json!([["k0", 4], ["k1", 4], ["k2", 4]]), "{r}");
+    }
+    // a script that fails on one node's document fails the search as on one node
+    let bad = json!({"size": 0, "aggs": {"t": {"terms": {"script": "doc['k'].value.foo()"}}}});
+    let (status, r) = c.try_call(0, "POST", "/as/_search", &bad.to_string()).unwrap();
+    let why = &r["error"]["failed_shards"][0]["reason"]["caused_by"]["reason"];
+    assert_eq!(
+        (status, why),
+        (400, &json!("dynamic method [java.lang.String, foo/0] not found")),
+        "{r}"
+    );
+}
+
 /// The first writes to a stream, from every node at once, all go to it.
 #[test]
 fn first_writes_to_a_stream_at_once_all_arrive() {

@@ -761,7 +761,8 @@ pub struct XPrep {
     /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
     /// per field of `cols`: mapped as a boolean
-    bools: Vec<bool>,
+    /// the map script of a `scripted_metric`
+    map: Option<Box<crate::scriptdoc::Bound>>,
     /// `variable_width_histogram`: the value of the documents without one
     missing_f64: Option<f64>,
     /// `random_sampler`: the rows of the sample (`None`: every row) and whether the sub-aggregations collect
@@ -783,15 +784,20 @@ pub(super) fn unsupported_field(f: &FieldDef, agg: &str) -> EsError {
 }
 
 /// The values of a field in a segment: its column, or the terms of a text field with `fielddata`.
-fn column_of(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Column> {
+fn column_of(
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    f: &FieldDef,
+    bad: &mut Option<super::scripts::Failed>,
+) -> EsResult<Column> {
     if crate::fielddata::enabled(f) {
         let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
         return Ok((dv, Some(multi)));
     }
-    Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()))
+    super::values_of(ctx, st, f, false, bad)
 }
 
-type Column = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
+pub(super) type Column = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
 /// Whether the values of a field are terms or whole numbers a bucket can be keyed by.
 fn term_like(f: &FieldDef) -> bool {
@@ -813,7 +819,13 @@ fn missing_key(missing: Option<&J>, f: Option<&FieldDef>) -> EsResult<Option<TKe
         .transpose()
 }
 
-pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<XPrep> {
+pub(super) fn prep(
+    d: &AggDef,
+    x: &XDef,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    bad: &mut Option<super::scripts::Failed>,
+) -> EsResult<XPrep> {
     let mut p = XPrep {
         seg: CUR_SEG.with(|c| c.get()),
         dv: None,
@@ -829,14 +841,14 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         shapes: None,
         missing_instant: None,
         cols: Vec::new(),
-        bools: Vec::new(),
+        map: None,
         missing_f64: None,
         sample: None,
         noop: false,
         text: None,
     };
-    let column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
-        (p.dv, p.multi) = column_of(ctx, st, f).map(|(dv, multi)| (Some(dv), multi))?;
+    let mut column = |p: &mut XPrep, f: &FieldDef| -> EsResult<()> {
+        (p.dv, p.multi) = column_of(ctx, st, f, bad).map(|(dv, multi)| (Some(dv), multi))?;
         p.ip = matches!(f.ty, FType::Ip);
         Ok(())
     };
@@ -945,11 +957,12 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
         }
         XDef::Stats(def) => {
             xstats::check(def, &d.name, ctx)?;
+            if let xstats::SDef::Scripted(def) = def {
+                p.map = Some(Box::new(def.bind(ctx, st)?));
+            }
             for name in def.fields() {
-                let f = ctx.mapping.get(name);
-                p.bools.push(f.is_some_and(|f| matches!(f.ty, FType::Boolean)));
-                p.cols.push(match f {
-                    Some(f) => Some((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())),
+                p.cols.push(match ctx.mapping.get(name) {
+                    Some(f) => Some(super::values_of(ctx, st, f, false, bad)?),
                     None => None,
                 });
             }
@@ -1042,7 +1055,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                     if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
                         let mut least: Option<Arc<str>> = None;
                         for s in &ctx.snap.segs {
-                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f)?.0 {
+                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f, &mut None)?.0 {
                                 if let Some(m) = dict.iter().min() {
                                     if least.as_ref().is_none_or(|l| m < l) {
                                         least = Some(m.clone());
@@ -1127,9 +1140,9 @@ pub(super) fn collect(
     st: &SegState,
 ) -> EsResult<()> {
     let Prep { x: xp, subs, .. } = p;
-    let Some(xp) = xp.as_deref() else { return Ok(()) };
+    let Some(xp) = xp.as_deref_mut() else { return Ok(()) };
     match (x, s) {
-        (XDef::Stats(def), XSt::Stats(st)) => xstats::collect(def, st, &xp.cols, &xp.bools, row, score)?,
+        (XDef::Stats(def), XSt::Stats(st)) => xstats::collect(def, st, &xp.cols, &mut xp.map, row, score)?,
         (XDef::RareTerms { .. }, XSt::Buckets(map)) => {
             let mut keys = match xp.dv.as_deref() {
                 Some(dv) => row_terms(dv, xp.multi.as_deref(), row),
@@ -1833,7 +1846,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         }
         match &f.nested {
             None => {
-                let (dv, multi) = column_of(ctx, st, f)?;
+                let (dv, multi) = column_of(ctx, st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
@@ -1849,7 +1862,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                 let Some(level) = crate::nested::agg_down(ctx, st, path)? else {
                     continue;
                 };
-                let (dv, multi) = column_of(ctx, &level.st, f)?;
+                let (dv, multi) = column_of(ctx, &level.st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }

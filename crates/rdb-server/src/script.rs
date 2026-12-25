@@ -195,6 +195,9 @@ fn settle(e: &mut E, param: &dyn Fn(&str) -> bool, field: &dyn Fn(&str) -> bool,
 /// The name of the call around a division of two integers.
 const INTEGER: &str = "__integer";
 
+/// Before the name of a function of `InternalQlScriptUtils` in a call.
+const QL: &str = "ql:";
+
 /// What a script sees of the document it runs on.
 pub trait DocView {
     /// First (smallest) value of the field; `Val::Null` when the document has none.
@@ -730,6 +733,19 @@ impl Parser {
                     }
                     let (args, h) = self.args()?;
                     return node(E::Call(f, args), h + 1);
+                }
+                "InternalQlScriptUtils" => {
+                    self.expect(".")?;
+                    let f = match self.t.get(self.i).cloned() {
+                        Some(T::Id(f)) => f,
+                        _ => return Err(unsupported("InternalQlScriptUtils")),
+                    };
+                    self.i += 1;
+                    let (args, h) = self.args()?;
+                    if f == "docValue" || !crate::painless::is_sql("InternalQlScriptUtils", &f, args.len()) {
+                        return Err(unsupported(&format!("InternalQlScriptUtils.{f}")));
+                    }
+                    return node(E::Call(format!("{QL}{f}"), args), h + 1);
                 }
                 "return" => return self.expr(),
                 other => match crate::vectors::VecFn::parse(other) {
@@ -1800,6 +1816,10 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::VecElem(field, index) => {
             let (vectors, row) = doc.vector(field)?;
             Val::Num(vectors.element(row, num(&ev(index, p, doc)?)?)?)
+        }
+        E::Call(f, args) if f.starts_with(QL) => {
+            let a: Vec<Val> = args.iter().map(|x| ev(x, p, doc)).collect::<EsResult<_>>()?;
+            crate::painless::sql_value(&f[QL.len()..], &a)?
         }
         E::Call(f, args) => {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;

@@ -6757,20 +6757,20 @@ mod server_tests {
     }
 
     #[test]
-    fn a_map_script_cannot_hide_the_state_it_grows() {
+    fn a_map_script_keeps_the_state_it_was_given() {
         let (s, dir) = server();
         assert_eq!(call(&s, "POST", "/w/_bulk?refresh=true", &bulk_body("w", 300)).0, 200);
         let grow =
-            "String x = 'xxxxxxxxxxxxxxxx'; for (int i = 0; i < 17; i++) { x = x + x } state.l.add(x); state = 0";
+            "String x = 'xxxxxxxxxxxxxxxx'; for (int i = 0; i < 10; i++) { x = x + x } state.l.add(x); state = [:]";
         let search = |map: &str| {
             let b = json!({"size": 0, "aggs": {"m": {"scripted_metric": {
                 "init_script": "state.l = []", "map_script": map,
                 "combine_script": "return state.l.size()", "reduce_script": "def n = 0; for (x in states) { n += x } return n"}}}});
             call(&s, "POST", "/w/_search", &b.to_string())
         };
+        // (what it puts into the variable is gone after the row, as in Elasticsearch)
         let (st, r) = search(grow);
-        assert!(st == 400 || !r["_shards"]["failures"].is_null(), "{st} {r}");
-        assert!(r.to_string().contains("larger than the limit"), "{r}");
+        assert_eq!((st, &r["aggregations"]["m"]["value"]), (200, &json!(300)), "{r}");
         let (st, r) = search("state.l.add(1)");
         assert_eq!((st, &r["aggregations"]["m"]["value"]), (200, &json!(300)), "{r}");
         drop(s);
@@ -10541,7 +10541,7 @@ mod server_tests {
             "mad": {"median_absolute_deviation": {"field": "n"}},
             "box": {"boxplot": {"field": "n"}},
             "none": {"boxplot": {"field": "missing_field"}},
-            "wavg": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "n"}}},
+            "wavg": {"weighted_avg": {"value": {"script": "doc.n.value"}, "weight": {"script": "doc.n.value"}}},
             "wnone": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "nope"}}},
             "wmiss": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "nope", "missing": 2}}},
             "bounds": {"geo_bounds": {"field": "loc"}},
@@ -10559,7 +10559,8 @@ mod server_tests {
         // the first value of each document is both value and weight: 91 / 21
         assert_eq!(r["wavg"]["value"], json!(91.0 / 21.0));
         assert_eq!(r["wnone"]["value"], J::Null);
-        assert_eq!(r["wmiss"]["value"], json!(3.5));
+        // (2 and 20 of one document, both with its weight)
+        assert_eq!(r["wmiss"]["value"], json!(41.0 / 7.0));
         assert_eq!(
             r["bounds"],
             // (the coordinates of the doc values, as Elasticsearch aggregates them)
@@ -10594,6 +10595,10 @@ mod server_tests {
         );
         assert_eq!(r["m"]["sum_other_doc_count"], json!(0));
         assert_eq!(bad(json!({"m": {"multi_terms": {"terms": [{"field": "k"}]}}})), 400);
+        assert_eq!(
+            bad(json!({"m": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "n"}}}})),
+            400
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

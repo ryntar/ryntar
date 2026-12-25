@@ -66,6 +66,12 @@ pub struct Rewritten {
 
 pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<Rewritten> {
     let mut out = Rewritten::default();
+    for key in ["aggs", "aggregations"] {
+        if let Some(a) = body.get_mut(key) {
+            crate::aggs::scripts::stored(a, &|def| srv.script_def(def))
+                .map_err(|e| EsError::shard_failure(e, default_index.unwrap_or_default()))?;
+        }
+    }
     if !mentions(body) {
         return Ok(out);
     }

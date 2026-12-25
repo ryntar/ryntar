@@ -1,18 +1,26 @@
 //! Painless scripts with statements: the scripts that change documents (`_update`, `_update_by_query`,
-//! `_reindex`, the ingest `script` processor). Expressions evaluated once per row of a segment (sorting,
-//! scoring, filtering) are compiled by `script` instead, which is built for that.
+//! `_reindex`, the ingest `script` processor), those of runtime fields and of aggregations. Expressions evaluated once
+//! per row of a segment (sorting, scoring, filtering) are compiled by `script` instead, which is built for that.
 //!
-//! Supported: declarations (`def`, `int`, `long`, `double`, `float`, `boolean`, `String`, `List`, `Map`, `var`),
-//! assignment and compound assignment, `++` / `--`, `if` / `else`, `for`, for-each, `while`, `break`,
+//! Supported: declarations (`def`, `int`, `long`, `double`, `float`, `boolean`, `String`, `List`, `Map`, `Set`, `var`),
+//! assignment and compound assignment, `++` / `--`, `if` / `else`, `for`, for-each, `while`, `do`, `break`,
 //! `continue`, `return`, ternary and elvis operators, null-safe access (`?.`), list and map literals,
-//! `new ArrayList()` / `new HashMap()` / `new Random()`, lambdas of one parameter where a method takes one (`removeIf`),
-//! and the common methods of strings, lists, maps and numbers. Values are JSON values; lists and maps are
-//! shared by reference, as in Painless. Sets are refused: a JSON value cannot keep one.
+//! `new ArrayList()` / `new HashMap()` / `new HashSet()` / `new Random()`, lambdas where a method takes one (`removeIf`,
+//! `sort`, `computeIfAbsent`), the common methods of strings, lists, maps, sets and numbers, dates ([`time`]), and the
+//! functions of translated SQL queries ([`sql`]). Lists, maps and sets are shared by reference, as in Painless, and a
+//! `HashMap` or `HashSet` has the order of Java ([`table`]). There is one kind of whole number, a `long`.
+mod frozen;
+mod sql;
+mod table;
+mod time;
 use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
+
+pub use frozen::{written, Frozen};
+pub use table::{Key, Order, Table};
+pub use time::Time;
 
 /// Statements a script may execute (the loop counter of Painless, applied to the whole script).
 const MAX_STEPS: u64 = 1_000_000;
@@ -40,9 +48,81 @@ pub enum V {
     Num(f64),
     Str(Rc<str>),
     List(Shared<Vec<V>>),
-    Map(Shared<indexmap::IndexMap<String, V>>),
+    Map(Shared<Table<V>>),
+    Set(Shared<Table<()>>),
+    /// an entry of a map (`entrySet()`): its key and its value
+    Entry(Rc<(V, V)>),
+    Time(Rc<Time>),
+    /// `doc`: the row of a segment a script is at
+    Doc(Rc<Doc>),
+    /// `doc['f']`: the values of a field there
+    Vals(Vals),
     /// `java.util.Random`: only a script holds one, it has no JSON form
     Rng(Rc<JavaRandom>),
+}
+
+/// The fields of a row, read when a script asks for them.
+pub trait Row {
+    /// The place of a field; an error where the script may not read it, `None`: the mapping has no such one.
+    fn field(&self, name: &str) -> EsResult<Option<u32>>;
+    /// Whether the mapping has it, for the script to read or not.
+    fn has(&self, name: &str) -> EsResult<bool> {
+        Ok(self.field(name)?.is_some())
+    }
+    fn len(&self, field: u32) -> usize;
+    /// The `i`th value, which is there.
+    fn value(&self, field: u32, i: usize) -> V;
+    /// `doc['f']` is the first value itself (`lang: expression`).
+    fn plain(&self) -> bool {
+        false
+    }
+}
+
+pub struct Doc(pub Box<dyn Row>);
+
+impl std::fmt::Debug for Doc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("doc")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Vals(Rc<Doc>, u32, Read);
+
+/// How a script came to the values of a field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Read {
+    /// `doc['f']`
+    Doc,
+    /// `field('f')`: `get` takes what is there instead of a value
+    Field,
+    /// the same of a field the mapping has not: it is empty
+    Unmapped,
+}
+
+impl Vals {
+    fn len(&self) -> usize {
+        match self.2 {
+            Read::Unmapped => 0,
+            _ => self.0 .0.len(self.1),
+        }
+    }
+    fn at(&self, i: usize) -> V {
+        self.0 .0.value(self.1, i)
+    }
+    pub fn list(&self) -> Vec<V> {
+        (0..self.len()).map(|i| self.at(i)).collect()
+    }
+    fn first(&self) -> EsResult<V> {
+        match self.len() {
+            0 => Err(no_value()),
+            _ => Ok(self.at(0)),
+        }
+    }
+}
+
+fn no_value() -> EsError {
+    err("A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!")
 }
 
 /// What a list or map holds.
@@ -57,13 +137,20 @@ impl Holds for Vec<V> {
     }
 }
 
-impl Holds for indexmap::IndexMap<String, V> {
+impl Holds for Table<V> {
     fn take_inner(&mut self) -> Vec<V> {
-        self.drain(..).map(|(_, v)| v).filter(V::is_container).collect()
+        self.drain().map(|(_, v)| v).filter(V::is_container).collect()
     }
 }
 
-/// A list or map, which more than one variable or value may hold. Its last holder frees what is in it level by level:
+impl Holds for Table<()> {
+    // (what is in a set is a copy, and has nothing to be freed apart)
+    fn take_inner(&mut self) -> Vec<V> {
+        Vec::new()
+    }
+}
+
+/// A list, map or set, which more than one variable or value may hold. Its last holder frees what is in it level by level:
 /// a script can nest hundreds of thousands of them, more than there is stack for one call in another.
 #[derive(Debug, Default)]
 pub struct Shared<T: Holds>(Rc<RefCell<T>>);
@@ -110,17 +197,8 @@ impl Watch {
         let mut all = rustc_hash::FxHashSet::default();
         let mut next = vec![of.clone()];
         while let Some(v) = next.pop() {
-            match &v {
-                V::List(l) => {
-                    all.insert(Rc::as_ptr(l) as *const () as usize);
-                    next.extend(l.borrow().iter().filter(|v| v.is_container()).cloned());
-                }
-                V::Map(m) => {
-                    all.insert(Rc::as_ptr(m) as *const () as usize);
-                    next.extend(m.borrow().values().filter(|v| v.is_container()).cloned());
-                }
-                _ => {}
-            }
+            all.extend(v.home().map(|p| p as usize));
+            v.inner(|x| next.push(x.clone()));
         }
         Watch { of, all }
     }
@@ -282,7 +360,7 @@ impl V {
             },
             J::String(s) => V::Str(Rc::from(s.as_str())),
             J::Array(a) => V::list(a.iter().map(V::from_json).collect()),
-            J::Object(o) => V::map(o.iter().map(|(k, v)| (k.clone(), V::from_json(v))).collect()),
+            J::Object(o) => V::map(o.iter().map(|(k, v)| (k.as_str().into(), V::from_json(v))).collect()),
         }
     }
 
@@ -308,11 +386,11 @@ impl V {
         let mut left = Left {
             limit: bytes,
             bytes,
-            tree: MAX_VALUE_TREE,
+            tree: tree_of(bytes),
         };
         self.check_in(&mut Vec::new(), &mut left)?;
         // (what is about to be made is not in the memory of the process yet)
-        if MAX_VALUE_TREE - left.tree > LOOK {
+        if tree_of(bytes) - left.tree > LOOK {
             crate::memgov::check_search("script")?;
         }
         Ok(())
@@ -332,7 +410,7 @@ impl V {
             Ok(())
         };
         match self {
-            V::Null | V::Bool(_) | V::Int(_) | V::Big(_) | V::Num(_) => {
+            V::Null | V::Bool(_) | V::Int(_) | V::Big(_) | V::Num(_) | V::Time(_) => {
                 work(1);
                 Ok(())
             }
@@ -355,21 +433,41 @@ impl V {
                 enter(Rc::as_ptr(m) as *const (), path)?;
                 let m = m.borrow();
                 work(1);
-                for (k, v) in m.iter() {
-                    left.spend(printed(k) + 2, 2 * NODE + k.len())?;
+                for (k, v) in m.all() {
+                    left.spend(printed_key(k) + 2, 2 * NODE + k.text_len())?;
                     v.check_in(path, left)?;
                 }
                 path.pop();
                 Ok(())
             }
-            V::Rng(_) => Err(err("cannot write a value of type [java.util.Random]")),
+            V::Set(s) => {
+                let s = s.borrow();
+                work(1 + s.len() / PIECE);
+                left.spend(s.len() + 2, s.len() * NODE)?;
+                for (k, ()) in s.all() {
+                    left.spend(printed_key(k), k.text_len())?;
+                }
+                Ok(())
+            }
+            V::Entry(e) => {
+                work(1);
+                left.spend(20, 4 * NODE)?;
+                e.0.check_in(path, left)?;
+                e.1.check_in(path, left)
+            }
+            V::Vals(d) => {
+                work(1 + d.len());
+                left.spend(d.len() + 2, d.len() * NODE)?;
+                (0..d.len()).try_for_each(|i| d.at(i).check_in(path, left))
+            }
+            V::Rng(_) | V::Doc(_) => Err(err(format!("cannot write a value of type [{}]", self.type_name()))),
         }
     }
 
     /// A value that was looked at.
     fn json(&self) -> J {
         match self {
-            V::Null | V::Rng(_) => J::Null,
+            V::Null | V::Rng(_) | V::Doc(_) => J::Null,
             V::Bool(b) => J::Bool(*b),
             V::Int(i) => J::from(*i),
             V::Big(u) => J::from(*u),
@@ -379,62 +477,164 @@ impl V {
                 .unwrap_or_else(|| J::String(crate::util_fmt::java_double_string(*x))),
             V::Str(s) => J::String(s.to_string()),
             V::List(l) => J::Array(l.borrow().iter().map(V::json).collect()),
-            V::Map(m) => J::Object(m.borrow().iter().map(|(k, v)| (k.clone(), v.json())).collect()),
+            V::Map(m) => J::Object(m.borrow().iter().map(|(k, v)| (key_text(k), v.json())).collect()),
+            V::Set(s) => J::Array(s.borrow().keys().map(|k| V::from_key(k).json()).collect()),
+            V::Entry(e) => serde_json::json!({"key": e.0.json(), "value": e.1.json()}),
+            V::Vals(d) => J::Array(d.list().iter().map(V::json).collect()),
+            V::Time(t) => J::String(t.printed()),
         }
+    }
+
+    pub fn from_key(k: &Key) -> V {
+        match k {
+            Key::Null => V::Null,
+            Key::Bool(b) => V::Bool(*b),
+            Key::Int(i) => V::Int(*i),
+            Key::Big(u) => V::Big(*u),
+            Key::Num(x) => V::Num(f64::from_bits(*x)),
+            Key::Str(s) => V::Str(s.clone()),
+            Key::Time(t) => V::Time(t.clone()),
+            Key::List(l) => V::list(l.iter().map(V::from_key).collect()),
+        }
+    }
+
+    /// The value as a key of a map or an element of a set.
+    fn key(&self) -> EsResult<Key> {
+        Ok(match self {
+            V::Null => Key::Null,
+            V::Bool(b) => Key::Bool(*b),
+            V::Int(i) => Key::Int(*i),
+            V::Big(u) => Key::Big(*u),
+            V::Num(x) => Key::Num(if x.is_nan() { f64::NAN } else { *x }.to_bits()),
+            V::Str(s) => Key::Str(s.clone()),
+            V::Time(t) => Key::Time(t.clone()),
+            V::List(l) => {
+                stack()?;
+                copied(l.borrow().len())?;
+                Key::List(l.borrow().iter().map(V::key).collect::<EsResult<_>>()?)
+            }
+            V::Vals(d) => Key::List(d.list().iter().map(V::key).collect::<EsResult<_>>()?),
+            V::Map(_) | V::Set(_) | V::Entry(_) | V::Doc(_) | V::Rng(_) => {
+                return Err(EsError::unsupported(format!(
+                    "a [{}] as the key of a map or in a set",
+                    self.type_name()
+                )))
+            }
+        })
+    }
+
+    pub fn doc(row: impl Row + 'static) -> V {
+        V::Doc(Rc::new(Doc(Box::new(row))))
+    }
+
+    /// `toString` of what a script returned.
+    pub fn said(&self) -> EsResult<String> {
+        self.text()
+    }
+
+    pub fn time(t: Time) -> V {
+        V::Time(Rc::new(t))
+    }
+
+    pub fn set(items: Table<()>) -> V {
+        V::Set(Shared(Rc::new(RefCell::new(items))))
+    }
+
+    /// What a loop goes over, or one of the methods that take a collection; `None`: it is none.
+    fn items(&self) -> EsResult<Option<Vec<V>>> {
+        Ok(Some(match self {
+            V::List(l) => {
+                copied(l.borrow().len())?;
+                l.borrow().clone()
+            }
+            V::Set(s) => {
+                let s = s.borrow();
+                work_checked(s.len())?;
+                copied(s.len())?;
+                s.keys().map(V::from_key).collect()
+            }
+            V::Vals(d) => d.list(),
+            _ => return Ok(None),
+        }))
     }
 
     pub fn list(items: Vec<V>) -> V {
         V::List(Shared(Rc::new(RefCell::new(items))))
     }
 
-    pub fn map(items: indexmap::IndexMap<String, V>) -> V {
+    pub fn map(items: Table<V>) -> V {
         V::Map(Shared(Rc::new(RefCell::new(items))))
     }
 
     fn is_container(&self) -> bool {
-        matches!(self, V::List(_) | V::Map(_))
+        matches!(self, V::List(_) | V::Map(_) | V::Entry(_))
+    }
+
+    /// The address of a list, map or set.
+    fn home(&self) -> Option<*const ()> {
+        Some(match self {
+            V::List(l) => Rc::as_ptr(l) as *const (),
+            V::Map(m) => Rc::as_ptr(m) as *const (),
+            V::Set(s) => Rc::as_ptr(s) as *const (),
+            _ => return None,
+        })
+    }
+
+    /// Shows `f` the lists and maps directly in it.
+    fn inner(&self, mut f: impl FnMut(&V)) {
+        match self {
+            V::List(l) => l.borrow().iter().filter(|v| v.is_container()).for_each(f),
+            V::Map(m) => m
+                .borrow()
+                .all()
+                .map(|(_, v)| v)
+                .filter(|v| v.is_container())
+                .for_each(f),
+            // (its key is a copy)
+            V::Entry(e) if e.1.is_container() => f(&e.1),
+            _ => {}
+        }
+    }
+
+    fn as_home(&self, var: bool) -> Home {
+        Home {
+            at: self.home().unwrap_or(std::ptr::null()),
+            // (the variable and the value itself)
+            alone: var && self.holders() == 2,
+        }
+    }
+
+    /// How many hold it, if it is a list, map or set.
+    fn holders(&self) -> usize {
+        match self {
+            V::List(l) => Rc::strong_count(l),
+            V::Map(m) => Rc::strong_count(m),
+            V::Set(s) => Rc::strong_count(s),
+            _ => 0,
+        }
     }
 
     /// Refuses to put `self` into the list or map at `home` when that one is in it: nothing would ever free them.
     /// `alone`: `home` is held by one variable and by the call under way only.
     fn not_in(&self, home: *const (), alone: bool) -> EsResult<()> {
-        if alone {
-            // (nothing holds it but a variable, so no other value has it in it)
-            let itself = match self {
-                V::List(l) => Rc::as_ptr(l) as *const () == home,
-                V::Map(m) => Rc::as_ptr(m) as *const () == home,
-                _ => false,
-            };
-            if !itself {
-                return Ok(());
-            }
+        // (nothing holds it but a variable, so no other value has it in it)
+        if alone && !matches!(self, V::Entry(_)) && self.home() != Some(home) {
+            return Ok(());
         }
         let mut todo: Vec<V> = Vec::new();
-        let look = |v: &V, todo: &mut Vec<V>| -> EsResult<()> {
-            let at = match v {
-                V::List(l) => Rc::as_ptr(l) as *const (),
-                V::Map(m) => Rc::as_ptr(m) as *const (),
-                _ => return Ok(()),
-            };
-            if at == home {
+        if self.is_container() {
+            todo.push(self.clone());
+        }
+        while let Some(v) = todo.pop() {
+            if v.home() == Some(home) {
                 return Err(err("Iterable object is self-referencing itself"));
             }
-            todo.push(v.clone());
-            Ok(())
-        };
-        look(self, &mut todo)?;
-        while let Some(v) = todo.pop() {
-            match &v {
-                V::List(l) => {
-                    work_checked(1 + l.borrow().len())?;
-                    l.borrow().iter().try_for_each(|x| look(x, &mut todo))?;
-                }
-                V::Map(m) => {
-                    work_checked(1 + m.borrow().len())?;
-                    m.borrow().values().try_for_each(|x| look(x, &mut todo))?;
-                }
-                _ => {}
-            }
+            work_checked(match &v {
+                V::List(l) => 1 + l.borrow().len(),
+                V::Map(m) => 1 + m.borrow().len(),
+                _ => 1,
+            })?;
+            v.inner(|x| todo.push(x.clone()));
         }
         Ok(())
     }
@@ -449,7 +649,7 @@ impl V {
         V::Str(Rc::from(s.as_ref()))
     }
 
-    fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &'static str {
         match self {
             V::Null => "null",
             V::Bool(_) => "boolean",
@@ -459,7 +659,46 @@ impl V {
             V::Str(_) => "String",
             V::List(_) => "List",
             V::Map(_) => "Map",
+            V::Set(_) => "Set",
+            V::Entry(_) => "Map.Entry",
+            V::Time(t) => t.type_name(),
+            V::Doc(_) => "doc",
+            V::Vals(_) => "ScriptDocValues",
             V::Rng(_) => "java.util.Random",
+        }
+    }
+
+    /// The class of the value in Java.
+    fn java_name(&self) -> &'static str {
+        match self {
+            V::Bool(_) => "java.lang.Boolean",
+            V::Int(i) if i32::try_from(*i).is_ok() => "java.lang.Integer",
+            V::Int(_) => "java.lang.Long",
+            V::Num(_) => "java.lang.Double",
+            V::Str(_) => "java.lang.String",
+            V::List(_) => "java.util.ArrayList",
+            V::Map(m) => match m.borrow().order() {
+                Order::Hash(_) => "java.util.HashMap",
+                Order::Sorted => "java.util.TreeMap",
+                Order::Put => "java.util.LinkedHashMap",
+            },
+            V::Set(m) => match m.borrow().order() {
+                Order::Hash(_) => "java.util.HashSet",
+                Order::Sorted => "java.util.TreeSet",
+                Order::Put => "java.util.LinkedHashSet",
+            },
+            V::Entry(_) => "java.util.HashMap.Node",
+            V::Vals(d) => match d.len() {
+                0 => "org.elasticsearch.index.fielddata.ScriptDocValues",
+                _ => match d.at(0) {
+                    V::Int(_) => "org.elasticsearch.index.fielddata.ScriptDocValues.Longs",
+                    V::Num(_) => "org.elasticsearch.index.fielddata.ScriptDocValues.Doubles",
+                    V::Bool(_) => "org.elasticsearch.index.fielddata.ScriptDocValues.Booleans",
+                    V::Time(_) => "org.elasticsearch.index.fielddata.ScriptDocValues.Dates",
+                    _ => "org.elasticsearch.index.fielddata.ScriptDocValues.Strings",
+                },
+            },
+            v => v.type_name(),
         }
     }
 
@@ -473,18 +712,76 @@ impl V {
                 s.to_string()
             }
             V::Null => "null".into(),
-            V::Num(x) if x.fract() == 0.0 && x.is_finite() => format!("{x:.1}"),
-            V::List(_) | V::Map(_) => {
-                let j = self.json_within(MAX_STRING_LEN)?;
+            V::Num(x) => crate::util_fmt::java_double_string(*x),
+            V::Time(t) => t.text(),
+            V::List(_) | V::Map(_) | V::Set(_) | V::Entry(_) | V::Vals(_) => {
+                self.check(MAX_STRING_LEN)?;
                 work_checked(0)?;
-                let s = j.to_string();
+                let mut s = String::new();
+                self.say(&mut s);
                 check_len(s.len())?;
                 made(s.len());
                 check_made()?;
                 s
             }
-            other => other.to_json().to_string(),
+            V::Doc(_) | V::Rng(_) => self.type_name().into(),
+            V::Bool(b) => b.to_string(),
+            V::Int(i) => i.to_string(),
+            V::Big(u) => u.to_string(),
         })
+    }
+
+    /// `toString` of a value that was looked at.
+    fn say(&self, out: &mut String) {
+        let list = |l: &[V], out: &mut String| {
+            out.push('[');
+            for (i, v) in l.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                v.say(out);
+            }
+            out.push(']');
+        };
+        match self {
+            V::List(l) => list(&l.borrow(), out),
+            V::Vals(d) => list(&d.list(), out),
+            V::Set(s) => {
+                out.push('[');
+                for (i, k) in s.borrow().keys().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    k.say(out);
+                }
+                out.push(']');
+            }
+            V::Map(m) if m.borrow().order() == Order::Sorted && point(&m.borrow()).is_some() => {
+                let (lat, lon) = point(&m.borrow()).unwrap_or_default();
+                let of = crate::util_fmt::java_double_string;
+                out.push_str(&format!("{}, {}", of(lat), of(lon)));
+            }
+            V::Map(m) => {
+                out.push('{');
+                for (i, (k, v)) in m.borrow().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    k.say(out);
+                    out.push('=');
+                    v.say(out);
+                }
+                out.push('}');
+            }
+            V::Entry(e) => {
+                e.0.say(out);
+                out.push('=');
+                e.1.say(out);
+            }
+            V::Str(s) => out.push_str(s),
+            // (of what is no text or collection it cannot fail)
+            v => out.push_str(&v.text().unwrap_or_default()),
+        }
     }
 
     /// The bytes of [`V::text`] of a string.
@@ -496,6 +793,26 @@ impl V {
     }
 }
 
+fn key_text(k: &Key) -> String {
+    match k {
+        Key::Str(s) => s.to_string(),
+        k => {
+            let mut s = String::new();
+            k.say(&mut s);
+            s
+        }
+    }
+}
+
+fn printed_key(k: &Key) -> usize {
+    match k {
+        Key::Str(s) => printed(s),
+        Key::List(l) => 2 + l.iter().map(|k| 1 + printed_key(k)).sum::<usize>(),
+        Key::Time(_) => 26,
+        _ => 8,
+    }
+}
+
 /// The bytes of a string as JSON: a control character takes six, a quote two.
 fn printed(s: &str) -> usize {
     let more = |b: u8| match b {
@@ -504,6 +821,17 @@ fn printed(s: &str) -> usize {
         _ => 0,
     };
     s.len() + 2 + s.bytes().map(more).sum::<usize>()
+}
+
+/// A `geo_point`: a script reads it as a sorted map, which no other value it is given is, and prints it as Java does.
+fn point(m: &Table<V>) -> Option<(f64, f64)> {
+    let of = |k: &str| m.at(&Key::Str(k.into())).and_then(as_f64);
+    (m.len() == 2).then(|| of("lat").zip(of("lon"))).flatten()
+}
+
+/// The memory of a value that may be `bytes` long as JSON.
+fn tree_of(bytes: usize) -> usize {
+    bytes.max(MAX_VALUE_TREE)
 }
 
 /// What a value may still take as JSON.
@@ -521,7 +849,8 @@ impl Left {
             .ok_or_else(|| err(format!("value is larger than the limit of [{}] bytes", self.limit)))?;
         self.tree = self.tree.checked_sub(tree).ok_or_else(|| {
             err(format!(
-                "value takes more than the limit of [{MAX_VALUE_TREE}] bytes of memory"
+                "value takes more than the limit of [{}] bytes of memory",
+                tree_of(self.limit)
             ))
         })?;
         Ok(())
@@ -574,10 +903,10 @@ enum T {
     Op(&'static str),
 }
 
-const OPS: [&str; 44] = [
-    "===", "!==", "?.", "?:", "->", "++", "--", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+",
-    "-", "*", "/", "%", "<", ">", "!", "=", "?", ":", ".", ",", ";", "(", ")", "[", "]", "{", "}", "&", "|", "^", "~",
-    "@", "#",
+const OPS: [&str; 53] = [
+    ">>>=", ">>>", "<<=", ">>=", "&=", "|=", "^=", "<<", ">>", "===", "!==", "?.", "?:", "->", "++", "--", "+=", "-=",
+    "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "!", "=", "?", ":", ".",
+    ",", ";", "(", ")", "[", "]", "{", "}", "&", "|", "^", "~", "@", "#",
 ];
 
 fn lex(src: &str) -> EsResult<Vec<T>> {
@@ -663,7 +992,7 @@ fn lex(src: &str) -> EsResult<Vec<T>> {
             }
             out.push(T::Id(c[start..i].iter().collect()));
         } else {
-            let rest: String = c[i..(i + 3).min(c.len())].iter().collect();
+            let rest: String = c[i..(i + 4).min(c.len())].iter().collect();
             let op = OPS
                 .iter()
                 .find(|o| rest.starts_with(**o))
@@ -678,14 +1007,19 @@ fn lex(src: &str) -> EsResult<Vec<T>> {
 // ---------------------------------------------------------------------------------------------------------
 // syntax tree
 
+/// The number of a name in the script (see [`Program::names`]).
+pub type Name = u32;
+
 #[derive(Debug)]
 enum Stmt {
     Expr(Expr),
-    Decl(Vec<(String, Option<Expr>)>),
+    Decl(Vec<(Name, Option<Expr>)>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
+    /// `do body while (cond)`
+    Until(Box<Stmt>, Expr),
     For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
-    ForIn(String, Expr, Box<Stmt>),
+    ForIn(Name, Expr, Box<Stmt>),
     Block(Vec<Stmt>),
     Return(Option<Expr>),
     Break,
@@ -695,20 +1029,27 @@ enum Stmt {
 #[derive(Debug)]
 enum Expr {
     Lit(Lit),
-    Var(String),
+    Var(Name),
     /// `target.name` (`true` — null-safe)
-    Field(Box<Expr>, String, bool),
+    Field(Box<Expr>, Rc<str>, bool),
     Index(Box<Expr>, Box<Expr>),
     /// `target.method(args)` (`true` — null-safe)
     Call(Box<Expr>, String, Vec<Expr>, bool),
     /// `Math.max(a, b)`, `Integer.parseInt(s)`
     Static(String, String, Vec<Expr>),
+    /// a constant of a class: `ChronoUnit.DAYS`
+    Const(String, String),
+    /// a function of a translated SQL query
+    Sql(String, Vec<Expr>),
     New(String, Vec<Expr>),
     ListLit(Vec<Expr>),
     MapLit(Vec<(Expr, Expr)>),
-    Lambda(String, Box<Expr>),
+    /// its parameters, and an expression or a block
+    Lambda(Vec<Name>, Box<Stmt>),
     Neg(Box<Expr>),
     Not(Box<Expr>),
+    /// `~x`
+    Flip(Box<Expr>),
     Bin(&'static str, Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -722,7 +1063,7 @@ enum Expr {
     InstanceOf(Box<Expr>, String),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Lit {
     Null,
     Bool(bool),
@@ -731,7 +1072,7 @@ enum Lit {
     Str(Rc<str>),
 }
 
-const TYPES: [&str; 21] = [
+const TYPES: [&str; 47] = [
     "def",
     "var",
     "int",
@@ -753,7 +1094,72 @@ const TYPES: [&str; 21] = [
     "Long",
     "Double",
     "Boolean",
+    "Set",
+    "HashSet",
+    "TreeSet",
+    "LinkedHashSet",
+    "TreeMap",
+    "LinkedHashMap",
+    "LinkedList",
+    "Collection",
+    "Iterable",
+    "Entry",
+    "Number",
+    "Float",
+    "Short",
+    "Byte",
+    "Character",
+    "CharSequence",
+    "StringBuilder",
+    "ZonedDateTime",
+    "LocalDate",
+    "LocalTime",
+    "LocalDateTime",
+    "Instant",
+    "ZoneId",
+    "DayOfWeek",
+    "Month",
+    "DateTimeFormatter",
 ];
+
+/// Classes with functions or constants a script may use.
+const CLASSES: [&str; 30] = [
+    "Math",
+    "Integer",
+    "Long",
+    "Double",
+    "Float",
+    "String",
+    "Boolean",
+    "Character",
+    "Objects",
+    "Collections",
+    "Comparator",
+    "Arrays",
+    "List",
+    "Map",
+    "Set",
+    "ZonedDateTime",
+    "Instant",
+    "LocalDate",
+    "ZoneId",
+    "ZoneOffset",
+    "DateTimeFormatter",
+    "ChronoUnit",
+    "ChronoField",
+    "IsoFields",
+    "TextStyle",
+    "Locale",
+    "DayOfWeek",
+    "Month",
+    "InternalSqlScriptUtils",
+    "InternalQlScriptUtils",
+];
+
+/// The names every program knows, by their places.
+const NAMES: [&str; 2] = ["doc", EMITTED];
+const DOC: Name = 0;
+const EMIT: Name = 1;
 
 struct Parser {
     t: Vec<T>,
@@ -761,9 +1167,32 @@ struct Parser {
     depth: usize,
     /// operators of chains in the statement so far
     chained: usize,
+    names: Vec<Box<str>>,
+    /// those that the script declares
+    own: Vec<Name>,
+}
+
+/// How many `>` a token closes.
+fn closes(t: &T) -> usize {
+    match t {
+        T::Op(o @ (">" | ">>" | ">>>")) => o.len(),
+        _ => 0,
+    }
 }
 
 impl Parser {
+    fn name(&mut self, name: &str) -> Name {
+        let at = self.names.iter().position(|n| **n == *name).unwrap_or_else(|| {
+            self.names.push(name.into());
+            self.names.len() - 1
+        });
+        at as Name
+    }
+    fn declared(&mut self, name: &str) -> Name {
+        let n = self.name(name);
+        self.own.push(n);
+        n
+    }
     fn peek(&self) -> Option<&T> {
         self.t.get(self.i)
     }
@@ -826,22 +1255,19 @@ impl Parser {
             return false;
         }
         let mut j = self.i + 1;
+        // (`Map.Entry e`)
+        if matches!((self.t.get(j), self.t.get(j + 1)), (Some(T::Op(".")), Some(T::Id(e))) if e == "Entry") {
+            j += 2;
+        }
         // generic parameters and array brackets
         if matches!(self.t.get(j), Some(T::Op("<"))) {
             let mut depth = 0;
             while let Some(t) = self.t.get(j) {
-                match t {
-                    T::Op("<") => depth += 1,
-                    T::Op(">") => {
-                        depth -= 1;
-                        if depth == 0 {
-                            j += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
+                depth = (depth + usize::from(*t == T::Op("<"))).saturating_sub(closes(t));
                 j += 1;
+                if depth == 0 {
+                    break;
+                }
             }
         }
         while matches!((self.t.get(j), self.t.get(j + 1)), (Some(T::Op("[")), Some(T::Op("]")))) {
@@ -852,14 +1278,13 @@ impl Parser {
 
     fn skip_type(&mut self) {
         self.i += 1;
+        if self.is(".") && matches!(self.t.get(self.i + 1), Some(T::Id(e)) if e == "Entry") {
+            self.i += 2;
+        }
         if self.is("<") {
-            let mut depth = 0;
+            let mut depth = 0usize;
             while let Some(t) = self.peek() {
-                match t {
-                    T::Op("<") => depth += 1,
-                    T::Op(">") => depth -= 1,
-                    _ => {}
-                }
+                depth = (depth + usize::from(*t == T::Op("<"))).saturating_sub(closes(t));
                 self.i += 1;
                 if depth == 0 {
                     break;
@@ -900,11 +1325,26 @@ impl Parser {
         // a `double` or `float` local holds a double whatever its initializer (`double t = 0` is 0.0)
         let floating = matches!(self.peek(), Some(T::Id(t)) if matches!(t.as_str(), "double" | "float" | "Double" | "Float"))
             && !matches!(self.t.get(self.i + 1), Some(T::Op("[")));
+        // (`int n;` is 0)
+        let array = matches!(self.t.get(self.i + 1), Some(T::Op("[")));
+        let unset = match self.peek() {
+            Some(T::Id(t)) if !array => match t.as_str() {
+                "int" | "long" | "short" | "byte" => Some(Lit::Int(0)),
+                "double" | "float" => Some(Lit::Num(0.0)),
+                "boolean" => Some(Lit::Bool(false)),
+                _ => None,
+            },
+            _ => None,
+        };
         self.skip_type();
         let mut vars = Vec::new();
         loop {
             let name = self.ident()?;
-            let init = if self.eat("=") { Some(self.expr()?) } else { None };
+            let name = self.declared(&name);
+            let init = match self.eat("=") {
+                true => Some(self.expr()?),
+                false => unset.clone().map(Expr::Lit),
+            };
             let init = match init {
                 Some(e) if floating => Some(Expr::Cast("double".into(), Box::new(e))),
                 other => other,
@@ -945,6 +1385,21 @@ impl Parser {
             self.expect(")")?;
             return Ok(Stmt::While(cond, Box::new(self.block_or_statement()?)));
         }
+        if self.is_id("do") && matches!(self.t.get(self.i + 1), Some(T::Op("{"))) {
+            self.i += 1;
+            let body = self.block_or_statement()?;
+            if !self.is_id("while") {
+                return Err(compile_err("expected [while] after the body of [do]"));
+            }
+            self.i += 1;
+            self.expect("(")?;
+            let cond = self.expr()?;
+            self.expect(")")?;
+            if !self.eat(";") && !self.is("}") && self.peek().is_some() {
+                return Err(compile_err(format!("expected [;] but found [{:?}]", self.peek())));
+            }
+            return Ok(Stmt::Until(Box::new(body), cond));
+        }
         if self.is_id("for") {
             self.i += 1;
             self.expect("(")?;
@@ -960,6 +1415,7 @@ impl Parser {
                 if each {
                     let name = name.clone();
                     self.i += 2;
+                    let name = self.declared(&name);
                     let items = self.expr()?;
                     self.expect(")")?;
                     return Ok(Stmt::ForIn(name, items, Box::new(self.block_or_statement()?)));
@@ -1021,6 +1477,12 @@ impl Parser {
             ("*=", Some("*")),
             ("/=", Some("/")),
             ("%=", Some("%")),
+            ("&=", Some("&")),
+            ("|=", Some("|")),
+            ("^=", Some("^")),
+            ("<<=", Some("<<")),
+            (">>=", Some(">>")),
+            (">>>=", Some(">>>")),
         ] {
             if self.eat(op) {
                 if !matches!(target, Expr::Var(_) | Expr::Field(..) | Expr::Index(..)) {
@@ -1069,10 +1531,14 @@ impl Parser {
             let prec = match op {
                 "||" => 1,
                 "&&" => 2,
-                "==" | "!=" | "===" | "!==" => 3,
-                "<" | "<=" | ">" | ">=" => 4,
-                "+" | "-" => 5,
-                "*" | "/" | "%" => 6,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" | "===" | "!==" => 6,
+                "<" | "<=" | ">" | ">=" => 7,
+                "<<" | ">>" | ">>>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
                 _ => break,
             };
             if prec <= min {
@@ -1111,6 +1577,9 @@ impl Parser {
         if self.eat("!") {
             return Ok(Expr::Not(Box::new(self.unary()?)));
         }
+        if self.eat("~") {
+            return Ok(Expr::Flip(Box::new(self.unary()?)));
+        }
         for (op, delta) in [("++", 1), ("--", -1)] {
             if self.eat(op) {
                 let target = self.unary()?;
@@ -1143,7 +1612,7 @@ impl Parser {
                     let args = self.arguments()?;
                     e = Expr::Call(Box::new(e), name, args, safe);
                 } else {
-                    e = Expr::Field(Box::new(e), name, safe);
+                    e = Expr::Field(Box::new(e), name.as_str().into(), safe);
                 }
             } else if self.eat("[") {
                 let index = self.expr()?;
@@ -1161,19 +1630,51 @@ impl Parser {
         Ok(e)
     }
 
-    /// Arguments after an opening parenthesis; a lambda `x -> expr` may be one of them.
+    /// The parameters of a lambda that begins here, up to its arrow: `x ->`, `(a, b) ->`, `(String a, int b) ->`.
+    fn parameters(&mut self) -> EsResult<Option<Vec<Name>>> {
+        if let (Some(T::Id(name)), Some(T::Op("->"))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
+            let name = name.clone();
+            self.i += 2;
+            return Ok(Some(vec![self.declared(&name)]));
+        }
+        if !self.is("(") {
+            return Ok(None);
+        }
+        let end = (self.i + 1..self.t.len()).find(|i| matches!(self.t[*i], T::Op("(" | ")")));
+        if !end.is_some_and(|e| self.t[e] == T::Op(")") && self.t.get(e + 1) == Some(&T::Op("->"))) {
+            return Ok(None);
+        }
+        self.i += 1;
+        let mut out = Vec::new();
+        while !self.eat(")") {
+            if self.at_declaration() {
+                self.skip_type();
+            }
+            let name = self.ident()?;
+            out.push(self.declared(&name));
+            if !self.is(")") {
+                self.expect(",")?;
+            }
+        }
+        self.expect("->")?;
+        Ok(Some(out))
+    }
+
+    /// Arguments after an opening parenthesis; lambdas (`x -> expr`, `(a, b) -> { ... }`) may be among them.
     fn arguments(&mut self) -> EsResult<Vec<Expr>> {
         let mut args = Vec::new();
         if self.eat(")") {
             return Ok(args);
         }
         loop {
-            if let (Some(T::Id(name)), Some(T::Op("->"))) = (self.t.get(self.i), self.t.get(self.i + 1)) {
-                let name = name.clone();
-                self.i += 2;
-                args.push(Expr::Lambda(name, Box::new(self.expr()?)));
-            } else {
-                args.push(self.expr()?);
+            match self.parameters()? {
+                Some(names) if self.is("{") => {
+                    self.deeper()?;
+                    args.push(Expr::Lambda(names, Box::new(self.block_or_statement()?)));
+                    self.depth -= 1;
+                }
+                Some(names) => args.push(Expr::Lambda(names, Box::new(Stmt::Expr(self.expr()?)))),
+                None => args.push(self.expr()?),
             }
             if !self.eat(",") {
                 break;
@@ -1187,7 +1688,7 @@ impl Parser {
         let tok = self
             .peek()
             .cloned()
-            .ok_or_else(|| compile_err("unexpected end of script"))?;
+            .ok_or_else(|| compile_err("unexpected end of script."))?;
         self.i += 1;
         Ok(match tok {
             T::Int(i) => Expr::Lit(Lit::Int(i)),
@@ -1239,23 +1740,51 @@ impl Parser {
                     self.expect("(")?;
                     Expr::New(ty, self.arguments()?)
                 }
-                "Math" | "Integer" | "Long" | "Double" | "Float" | "String" | "Boolean" | "Objects" | "Collections"
-                | "Arrays"
-                    if self.is(".") =>
-                {
+                class if CLASSES.contains(&class) && self.is(".") => {
                     self.i += 1;
                     let name = self.ident()?;
-                    if self.eat("(") {
-                        Expr::Static(w, name, self.arguments()?)
-                    } else {
-                        Expr::Static(w, name, vec![])
+                    if !self.eat("(") {
+                        return Ok(match Time::constant(class, &name) {
+                            Some(_) => Expr::Const(w, name),
+                            None => Expr::Static(w, name, vec![]),
+                        });
                     }
+                    let args = self.arguments()?;
+                    if let "InternalSqlScriptUtils" | "InternalQlScriptUtils" = class {
+                        if !sql::takes(class, &name).is_some_and(|n| n.contains(&args.len())) {
+                            let place = match class {
+                                "InternalSqlScriptUtils" => {
+                                    "org.elasticsearch.xpack.sql.expression.function.scalar.whitelist"
+                                }
+                                _ => "org.elasticsearch.xpack.ql.expression.function.scalar.whitelist",
+                            };
+                            return Err(compile_err(format!(
+                                "static method [{place}.{class}, {name}/{}] not found",
+                                args.len()
+                            )));
+                        }
+                        return Ok(Expr::Sql(name, args));
+                    }
+                    Expr::Static(w, name, args)
+                }
+                // `field('f')` and `$('f', instead)` read what `doc` does
+                "field" | "$" if self.is("(") => {
+                    self.i += 1;
+                    let mut args = self.arguments()?;
+                    if args.len() != if w == "$" { 2 } else { 1 } {
+                        return Err(compile_err(format!(
+                            "Unknown call [{w}] with [{}] arguments.",
+                            args.len()
+                        )));
+                    }
+                    args.insert(0, Expr::Var(DOC));
+                    Expr::Static("$".into(), w, args)
                 }
                 "emit" if self.is("(") => {
                     self.i += 1;
                     Expr::Static(String::new(), w, self.arguments()?)
                 }
-                _ => Expr::Var(w),
+                _ => Expr::Var(self.name(&w)),
             },
             other => return Err(compile_err(format!("unexpected [{other:?}]"))),
         })
@@ -1266,6 +1795,9 @@ impl Parser {
 #[derive(Debug)]
 pub struct Program {
     body: Vec<Stmt>,
+    /// what a [`Name`] stands for
+    names: Vec<Box<str>>,
+    own: Vec<Name>,
 }
 
 pub fn compile(src: &str) -> EsResult<Program> {
@@ -1281,12 +1813,23 @@ pub fn compile(src: &str) -> EsResult<Program> {
         i: 0,
         depth: 0,
         chained: 0,
+        names: NAMES.map(Box::from).into(),
+        own: Vec::new(),
     };
     let mut body = Vec::new();
     while p.peek().is_some() {
         body.push(p.statement()?);
     }
-    Ok(Program { body })
+    if body.is_empty() {
+        return Err(compile_err(
+            "invalid function definition: found no statements for function [execute] with [0] parameters",
+        ));
+    }
+    Ok(Program {
+        body,
+        names: p.names,
+        own: p.own,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1299,8 +1842,10 @@ enum Flow {
     Return(V),
 }
 
-struct Run {
-    scopes: Vec<HashMap<String, V>>,
+struct Run<'p> {
+    names: &'p [Box<str>],
+    /// the variables, those of inner blocks last
+    vars: Vec<(Name, V)>,
     steps: u64,
     /// `doc`, which has a field of the mapping or refuses it
     doc: Option<V>,
@@ -1329,7 +1874,7 @@ impl DocReads {
                 self.stmt(a);
                 b.iter().for_each(|b| self.stmt(b));
             }
-            Stmt::While(c, b) | Stmt::ForIn(_, c, b) => {
+            Stmt::While(c, b) | Stmt::Until(b, c) | Stmt::ForIn(_, c, b) => {
                 self.expr(c);
                 self.stmt(b);
             }
@@ -1345,12 +1890,12 @@ impl DocReads {
     }
 
     fn expr(&mut self, e: &Expr) {
-        let doc = |e: &Expr| matches!(e, Expr::Var(n) if n == "doc");
+        let doc = |e: &Expr| matches!(e, Expr::Var(DOC));
         match e {
             Expr::Lit(Lit::Str(s)) => self.texts.push(s.to_string()),
-            Expr::Lit(_) => {}
+            Expr::Lit(_) | Expr::Const(..) => {}
             Expr::Var(_) => self.others |= doc(e),
-            Expr::Field(of, name, _) if doc(of) => self.fields.push(name.clone()),
+            Expr::Field(of, name, _) if doc(of) => self.fields.push(name.to_string()),
             Expr::Index(of, name) if doc(of) => match &**name {
                 Expr::Lit(Lit::Str(s)) => self.fields.push(s.to_string()),
                 name => {
@@ -1365,10 +1910,19 @@ impl DocReads {
                     args.iter().for_each(|a| self.expr(a));
                 }
             },
+            Expr::Lambda(_, b) => self.stmt(b),
+            // (`InternalQlScriptUtils.docValue(doc, 'f')`)
+            Expr::Sql(f, args) if f == "docValue" && args.first().is_some_and(doc) => match &args[1..] {
+                [Expr::Lit(Lit::Str(s))] => self.fields.push(s.to_string()),
+                args => {
+                    self.others = true;
+                    args.iter().for_each(|a| self.expr(a));
+                }
+            },
             Expr::Field(a, ..)
-            | Expr::Lambda(_, a)
             | Expr::Neg(a)
             | Expr::Not(a)
+            | Expr::Flip(a)
             | Expr::Step(a, ..)
             | Expr::Cast(_, a)
             | Expr::InstanceOf(a, _) => self.expr(a),
@@ -1385,7 +1939,19 @@ impl DocReads {
                 self.expr(of);
                 args.iter().for_each(|a| self.expr(a));
             }
-            Expr::Static(_, _, l) | Expr::New(_, l) | Expr::ListLit(l) => l.iter().for_each(|e| self.expr(e)),
+            Expr::Static(c, _, args) if c == "$" => {
+                match &args[1] {
+                    Expr::Lit(Lit::Str(s)) => self.fields.push(s.to_string()),
+                    name => {
+                        self.others = true;
+                        self.expr(name);
+                    }
+                }
+                args[2..].iter().for_each(|a| self.expr(a));
+            }
+            Expr::Static(_, _, l) | Expr::Sql(_, l) | Expr::New(_, l) | Expr::ListLit(l) => {
+                l.iter().for_each(|e| self.expr(e))
+            }
             Expr::MapLit(l) => l.iter().for_each(|(k, v)| {
                 self.expr(k);
                 self.expr(v);
@@ -1451,6 +2017,17 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
         (V::Str(x), V::Str(y)) => x == y,
         (V::List(x), V::List(y)) if Rc::ptr_eq(x, y) => true,
         (V::Map(x), V::Map(y)) if Rc::ptr_eq(x, y) => true,
+        (V::Set(x), V::Set(y)) if Rc::ptr_eq(x, y) => true,
+        (V::Time(x), V::Time(y)) => x == y,
+        (V::Entry(x), V::Entry(y)) => {
+            equal_in(&x.0, &y.0, depth + 1, budget) && equal_in(&x.1, &y.1, depth + 1, budget)
+        }
+        (V::Set(x), V::Set(y)) => {
+            let (x, y) = (x.borrow(), y.borrow());
+            work(x.len());
+            x.len() == y.len() && x.all().all(|(k, _)| y.at(k).is_some())
+        }
+        (V::Vals(x), V::Vals(y)) => equal_in(&V::list(x.list()), &V::list(y.list()), depth + 1, budget),
         (V::List(x), V::List(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| equal_in(p, q, depth + 1, budget))
@@ -1458,10 +2035,10 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
         (V::Map(x), V::Map(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len()
-                && x.iter()
+                && x.all()
                     // (a name is read to find it, and compared with the one found)
-                    .inspect(|(k, _)| work(k.len() / PIECE))
-                    .all(|(k, v)| y.get(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
+                    .inspect(|(k, _)| work(k.text_len() / PIECE))
+                    .all(|(k, v)| y.at(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
         }
         _ => match (as_f64(a), as_f64(b)) {
             (Some(x), Some(y)) => x == y,
@@ -1486,6 +2063,7 @@ fn compare(a: &V, b: &V) -> EsResult<std::cmp::Ordering> {
             work_checked(x.len().min(y.len()) / PIECE)?;
             Ok(x.cmp(y))
         }
+        (V::Time(x), V::Time(y)) => Ok(x.order(y)),
         (V::Int(x), V::Int(y)) => Ok(x.cmp(y)),
         (V::Big(x), V::Big(y)) => Ok(x.cmp(y)),
         (V::Int(_), V::Big(_)) => Ok(std::cmp::Ordering::Less),
@@ -1508,6 +2086,16 @@ fn arithmetic(op: &str, a: &V, b: &V) -> EsResult<V> {
         check_len(x.len() + y.len())?;
         return Ok(V::str(x + &y));
     }
+    let side = match (a, b) {
+        (V::Null, _) => Some("left"),
+        (_, V::Null) => Some("right"),
+        _ => None,
+    };
+    if let Some(side) = side {
+        return Err(err(format!(
+            "Cannot invoke \"Object.getClass()\" because \"{side}\" is null"
+        )));
+    }
     match (a, b) {
         (V::Int(x), V::Int(y)) => Ok(match op {
             "+" => V::Int(x.wrapping_add(*y)),
@@ -1516,14 +2104,25 @@ fn arithmetic(op: &str, a: &V, b: &V) -> EsResult<V> {
             "/" | "%" if *y == 0 => return Err(err("/ by zero")),
             "/" => V::Int(x.wrapping_div(*y)),
             "%" => V::Int(x.wrapping_rem(*y)),
+            "&" => V::Int(x & y),
+            "|" => V::Int(x | y),
+            "^" => V::Int(x ^ y),
+            "<<" => V::Int(x.wrapping_shl(*y as u32)),
+            ">>" => V::Int(x.wrapping_shr(*y as u32)),
+            ">>>" => V::Int((*x as u64).wrapping_shr(*y as u32) as i64),
             _ => return Err(err(format!("unknown operator [{op}]"))),
         }),
+        (V::Bool(x), V::Bool(y)) if matches!(op, "&" | "|" | "^") => Ok(V::Bool(match op {
+            "&" => x & y,
+            "|" => x | y,
+            _ => x ^ y,
+        })),
         _ => {
             let (Some(x), Some(y)) = (as_f64(a), as_f64(b)) else {
                 return Err(err(format!(
-                    "cannot apply [{op}] to types [{}] and [{}]",
-                    a.type_name(),
-                    b.type_name()
+                    "Cannot apply [{op}] operation to types [{}] and [{}].",
+                    a.java_name(),
+                    b.java_name()
                 )));
             };
             Ok(V::Num(match op {
@@ -1554,7 +2153,55 @@ pub fn statements() -> u64 {
     DONE.with(|d| d.get())
 }
 
-/// Bytes of strings, lists and maps one run may make (it may keep them all).
+/// What one run may do and make.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    steps: u64,
+    /// bytes of strings, lists and maps (it may keep them all)
+    made: usize,
+    /// elements of a list, map or set
+    len: usize,
+    /// bytes of what a run leaves, as JSON
+    left: usize,
+}
+
+const USUAL: Limits = Limits {
+    steps: MAX_STEPS,
+    made: MAX_MADE,
+    len: MAX_COLLECTION_LEN,
+    left: MAX_VALUE_BYTES,
+};
+
+/// Those of the scripts of a `scripted_metric`: Elasticsearch has none for them. What they keep is held by the memory of
+/// the process ([`check_made`]), and how long they take by the request, which can be cancelled.
+pub const WIDE: Limits = Limits {
+    steps: 4_000_000_000,
+    made: 4 << 30,
+    len: 200_000_000,
+    left: 4 << 30,
+};
+
+thread_local! {
+    static LIMITS: Cell<Limits> = const { Cell::new(USUAL) };
+}
+
+fn limits() -> Limits {
+    LIMITS.with(Cell::get)
+}
+
+/// Other limits for the scripts this thread runs while it is held.
+pub struct Widened(Limits);
+
+pub fn widened(to: Limits) -> Widened {
+    Widened(LIMITS.with(|l| l.replace(to)))
+}
+
+impl Drop for Widened {
+    fn drop(&mut self) {
+        LIMITS.with(|l| l.set(self.0));
+    }
+}
+
 const MAX_MADE: usize = 128 << 20;
 /// The memory of the process is looked at each time a run made this much.
 const LOOK: usize = 16 << 20;
@@ -1591,8 +2238,9 @@ fn dropped_bytes(bytes: usize) {
 /// An error once the script made too much, or the process is short of memory.
 fn check_made() -> EsResult<()> {
     let (large, all) = MADE.with(|m| m.get());
-    if large > MAX_MADE {
-        return Err(err(format!("the script makes more than [{MAX_MADE}] bytes of values")));
+    let most = limits().made;
+    if large > most {
+        return Err(err(format!("the script makes more than [{most}] bytes of values")));
     }
     if all > LOOK {
         MADE.with(|m| m.set((large, 0)));
@@ -1610,8 +2258,22 @@ fn copied(n: usize) -> EsResult<()> {
 }
 
 /// [`copied`] for the entries of a map, their names included.
-fn copied_map(m: &indexmap::IndexMap<String, V>) -> EsResult<()> {
-    copied(m.keys().map(|k| 5 + k.len() / PIECE).sum())
+fn copied_map<T>(m: &Table<T>) -> EsResult<()> {
+    copied(m.all().map(|(k, _)| 5 + k.text_len() / PIECE).sum())
+}
+
+/// An element more in a list, map or set of `len`: too many are refused. (What it takes is seen by the next look at the
+/// memory, and is not counted for the run: the number is limited.)
+fn grown(len: usize, what: &str) -> EsResult<()> {
+    let most = limits().len;
+    if len >= most {
+        return Err(err(format!("{what} is larger than the limit of [{most}] elements")));
+    }
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large, all.saturating_add(48)));
+    });
+    Ok(())
 }
 
 fn work(n: usize) {
@@ -1622,12 +2284,36 @@ fn work(n: usize) {
 /// [`work`], or an error once a script may do no more.
 fn work_checked(n: usize) -> EsResult<()> {
     work(n);
-    if WORK.with(|w| w.get()) / WORK_PER_STEP > MAX_STEPS {
+    if WORK.with(|w| w.get()) / WORK_PER_STEP > limits().steps {
         return Err(err(
             "The maximum number of statements that can be executed in a loop has been reached.",
         ));
     }
     Ok(())
+}
+
+/// `items` in the order of `cmp`, which may fail and may contradict itself. Equal ones stay as they are.
+fn sorted(mut items: Vec<V>, mut cmp: impl FnMut(&V, &V) -> EsResult<std::cmp::Ordering>) -> EsResult<Vec<V>> {
+    let (n, mut width) = (items.len(), 1);
+    while width < n {
+        let mut out = Vec::with_capacity(n);
+        let mut rest = items.into_iter();
+        loop {
+            let mut a = rest.by_ref().take(width).collect::<Vec<_>>().into_iter().peekable();
+            let mut b = rest.by_ref().take(width).collect::<Vec<_>>().into_iter().peekable();
+            if a.peek().is_none() {
+                break;
+            }
+            while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                out.extend(if cmp(x, y)?.is_gt() { b.next() } else { a.next() });
+            }
+            out.extend(a);
+            out.extend(b);
+        }
+        items = out;
+        width *= 2;
+    }
+    Ok(items)
 }
 
 /// The first of `items` that equals `x`.
@@ -1643,17 +2329,31 @@ fn place<'v>(items: impl Iterator<Item = &'v V>, x: &V) -> EsResult<Option<usize
     Ok(None)
 }
 
-impl Run {
+/// What a call of a method is about to change, looked at beforehand.
+struct Home {
+    at: *const (),
+    /// held by one variable and by the call only
+    alone: bool,
+}
+
+impl Home {
+    fn takes(&self, v: &V) -> EsResult<()> {
+        v.not_in(self.at, self.alone)
+    }
+}
+
+impl Run<'_> {
     fn tick(&mut self) -> EsResult<()> {
         self.steps += 1;
         crate::util::paced(4);
         // (one step can go over a large list or string: that counts too)
-        if self.steps + WORK.with(|w| w.get()) / WORK_PER_STEP > MAX_STEPS {
+        let limits = limits();
+        if self.steps + WORK.with(|w| w.get()) / WORK_PER_STEP > limits.steps {
             return Err(err(
                 "The maximum number of statements that can be executed in a loop has been reached.",
             ));
         }
-        if MADE.with(|m| m.get().1) > LOOK || MADE.with(|m| m.get().0) > MAX_MADE {
+        if MADE.with(|m| m.get().1) > LOOK || MADE.with(|m| m.get().0) > limits.made {
             check_made()?;
         }
         Ok(())
@@ -1661,7 +2361,7 @@ impl Run {
 
     /// `name` is not in the map `m`: an error where the map is `doc`, which has every field of the mapping. `asks`: the
     /// script only asks whether the field is there.
-    fn no_field(&self, m: &Shared<indexmap::IndexMap<String, V>>, name: &str, asks: bool) -> EsResult<()> {
+    fn no_field(&self, m: &Shared<Table<V>>, name: &str, asks: bool) -> EsResult<()> {
         if !matches!(&self.doc, Some(V::Map(d)) if Rc::ptr_eq(d, m)) {
             return Ok(());
         }
@@ -1672,41 +2372,43 @@ impl Run {
         }
         match asks {
             true => Ok(()),
-            false => Err(err(format!("No field found for [{name}] in mapping"))),
+            false => Err(unmapped(name)),
         }
     }
 
-    /// The value of `name` in the map `m`.
-    fn entry(&self, m: &Shared<indexmap::IndexMap<String, V>>, name: &str) -> EsResult<V> {
-        if let Some(v) = m.borrow().get(name) {
+    /// The value of `k` in the map `m`.
+    fn entry(&self, m: &Shared<Table<V>>, k: &Key) -> EsResult<V> {
+        if let Some(v) = m.borrow().at(k) {
             return Ok(v.clone());
         }
-        self.no_field(m, name, false)?;
+        if self.doc.is_some() {
+            self.no_field(m, &key_text(k), false)?;
+        }
         Ok(V::Null)
     }
 
-    fn lookup(&self, name: &str) -> Option<V> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
+    fn lookup(&self, name: Name) -> Option<&V> {
+        self.vars.iter().rev().find(|v| v.0 == name).map(|v| &v.1)
     }
 
-    fn set_var(&mut self, name: &str, v: V) -> EsResult<()> {
-        for s in self.scopes.iter_mut().rev() {
-            if let Some(slot) = s.get_mut(name) {
-                *slot = v;
-                return Ok(());
-            }
-        }
-        Err(err(format!("variable [{name}] is not defined")))
+    fn unknown(&self, name: Name) -> EsError {
+        err(format!("variable [{}] is not defined", self.names[name as usize]))
     }
 
-    fn declare(&mut self, name: &str, v: V) {
-        if let Some(s) = self.scopes.last_mut() {
-            s.insert(name.to_string(), v);
+    fn set_var(&mut self, name: Name, v: V) -> EsResult<()> {
+        match self.vars.iter_mut().rev().find(|v| v.0 == name) {
+            Some(slot) => slot.1 = v,
+            None => return Err(self.unknown(name)),
         }
+        Ok(())
+    }
+
+    fn declare(&mut self, name: Name, v: V) {
+        self.vars.push((name, v));
     }
 
     fn block(&mut self, body: &[Stmt]) -> EsResult<Flow> {
-        self.scopes.push(HashMap::new());
+        let outer = self.vars.len();
         let mut flow = Flow::Next;
         for s in body {
             flow = self.stmt(s)?;
@@ -1714,7 +2416,7 @@ impl Run {
                 break;
             }
         }
-        self.scopes.pop();
+        self.vars.truncate(outer);
         Ok(flow)
     }
 
@@ -1732,7 +2434,7 @@ impl Run {
                         Some(e) => self.eval(e)?,
                         None => V::Null,
                     };
-                    self.declare(name, v);
+                    self.declare(*name, v);
                 }
                 Flow::Next
             }
@@ -1747,9 +2449,12 @@ impl Run {
             }
             Stmt::Block(body) => self.block(body)?,
             Stmt::While(cond, body) => {
+                let outer = self.vars.len();
                 while truthy(&self.eval(cond)?)? {
                     self.tick()?;
-                    match self.stmt(body)? {
+                    let flow = self.stmt(body)?;
+                    self.vars.truncate(outer);
+                    match flow {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         Flow::Next | Flow::Continue => {}
@@ -1757,11 +2462,29 @@ impl Run {
                 }
                 Flow::Next
             }
+            Stmt::Until(body, cond) => {
+                let outer = self.vars.len();
+                loop {
+                    self.tick()?;
+                    let flow = self.stmt(body)?;
+                    self.vars.truncate(outer);
+                    match flow {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Next | Flow::Continue => {}
+                    }
+                    if !truthy(&self.eval(cond)?)? {
+                        break;
+                    }
+                }
+                Flow::Next
+            }
             Stmt::For(init, cond, step, body) => {
-                self.scopes.push(HashMap::new());
+                let outer = self.vars.len();
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
+                let inner = self.vars.len();
                 let mut out = Flow::Next;
                 loop {
                     self.tick()?;
@@ -1770,7 +2493,9 @@ impl Run {
                             break;
                         }
                     }
-                    match self.stmt(body)? {
+                    let flow = self.stmt(body)?;
+                    self.vars.truncate(inner);
+                    match flow {
                         Flow::Break => break,
                         Flow::Return(v) => {
                             out = Flow::Return(v);
@@ -1782,32 +2507,34 @@ impl Run {
                         self.eval(st)?;
                     }
                 }
-                self.scopes.pop();
+                self.vars.truncate(outer);
                 out
             }
             Stmt::ForIn(name, items, body) => {
                 // a snapshot: the collection may change inside the loop
                 let mut held = 0;
                 let items: Vec<V> = match self.eval(items)? {
-                    V::List(l) => {
-                        held = l.borrow().len();
-                        copied(held)?;
-                        l.borrow().clone()
-                    }
                     V::Map(m) => {
                         copied_map(&m.borrow())?;
-                        m.borrow().keys().map(V::str).collect()
+                        m.borrow().keys().map(V::from_key).collect()
                     }
                     V::Null => return Err(err("cannot iterate over null")),
-                    other => return Err(err(format!("cannot iterate over [{}]", other.type_name()))),
+                    v => match v.items()? {
+                        Some(l) => {
+                            held = l.len();
+                            l
+                        }
+                        None => return Err(err(format!("cannot iterate over [{}]", v.type_name()))),
+                    },
                 };
                 let mut out = Flow::Next;
                 for item in items {
                     self.tick()?;
-                    self.scopes.push(HashMap::from([(name.clone(), item)]));
-                    let flow = self.stmt(body);
-                    self.scopes.pop();
-                    match flow? {
+                    let outer = self.vars.len();
+                    self.declare(*name, item);
+                    let flow = self.stmt(body)?;
+                    self.vars.truncate(outer);
+                    match flow {
                         Flow::Break => break,
                         Flow::Return(v) => {
                             out = Flow::Return(v);
@@ -1831,51 +2558,104 @@ impl Run {
     }
 
     fn assign(&mut self, target: &Expr, v: V) -> EsResult<()> {
-        match target {
-            Expr::Var(name) => self.set_var(name, v),
-            Expr::Field(obj, name, _) => match self.eval(obj)? {
-                V::Map(m) => {
-                    let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&m) == 2;
-                    v.not_in(Rc::as_ptr(&m) as *const (), alone)?;
-                    m.borrow_mut().insert(name.clone(), v);
-                    Ok(())
-                }
-                other => Err(err(format!("cannot set field [{name}] on [{}]", other.type_name()))),
-            },
-            Expr::Index(obj, index) => {
-                let key = self.eval(index)?;
-                match self.eval(obj)? {
-                    V::Map(m) => {
-                        let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&m) == 2;
-                        v.not_in(Rc::as_ptr(&m) as *const (), alone)?;
-                        let key = key.text()?;
-                        m.borrow_mut().insert(key, v);
-                        Ok(())
-                    }
-                    V::List(l) => {
-                        let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&l) == 2;
-                        v.not_in(Rc::as_ptr(&l) as *const (), alone)?;
-                        let i = as_index(&key, l.borrow().len())?;
-                        l.borrow_mut()[i] = v;
-                        Ok(())
-                    }
-                    other => Err(err(format!("cannot index into [{}]", other.type_name()))),
-                }
+        let (obj, key) = match target {
+            Expr::Var(name) => return self.set_var(*name, v),
+            Expr::Field(obj, name, _) => (obj, V::Str(name.clone())),
+            Expr::Index(obj, index) => (obj, self.eval(index)?),
+            _ => return Err(err("cannot assign to this expression")),
+        };
+        let into = self.eval(obj)?;
+        let home = into.as_home(matches!(**obj, Expr::Var(_)));
+        match &into {
+            V::Map(m) => {
+                home.takes(&v)?;
+                grown(m.borrow().len(), "map")?;
+                m.borrow_mut().insert(key.key()?, v);
+                Ok(())
             }
-            _ => Err(err("cannot assign to this expression")),
+            V::List(l) if matches!(target, Expr::Index(..)) => {
+                home.takes(&v)?;
+                let i = as_index(&key, l.borrow().len())?;
+                l.borrow_mut()[i] = v;
+                Ok(())
+            }
+            other => Err(err(match target {
+                Expr::Index(..) => format!("cannot index into [{}]", other.type_name()),
+                _ => format!("cannot set field [{}] on [{}]", key.text()?, other.type_name()),
+            })),
         }
     }
 
-    /// Calls a one-parameter lambda (or fails for anything else given where a function is expected).
-    fn call_lambda(&mut self, f: &Expr, arg: V) -> EsResult<V> {
-        let Expr::Lambda(name, body) = f else {
+    /// Calls a lambda (or fails for anything else given where a function is expected).
+    fn call_lambda<const N: usize>(&mut self, f: &Expr, args: [V; N]) -> EsResult<V> {
+        let Expr::Lambda(names, body) = f else {
             return Err(err("a function (x -> expression) is expected here"));
         };
+        if names.len() != N {
+            return Err(err(format!("a function of [{N}] parameters is expected here")));
+        }
         self.tick()?;
-        self.scopes.push(HashMap::from([(name.clone(), arg)]));
-        let v = self.eval(body);
-        self.scopes.pop();
-        v
+        let outer = self.vars.len();
+        self.vars.extend(names.iter().copied().zip(args));
+        let v = match &**body {
+            Stmt::Expr(e) => self.eval(e),
+            s => self.stmt(s).map(|f| match f {
+                Flow::Return(v) => v,
+                _ => V::Null,
+            }),
+        }?;
+        self.vars.truncate(outer);
+        Ok(v)
+    }
+
+    /// The field `name` of the row a script is at; an error where the mapping has no such one.
+    fn doc_field(&self, d: &Rc<Doc>, name: &V) -> EsResult<V> {
+        let V::Str(name) = name else {
+            return Err(err(format!("cannot cast [{}] to [String]", name.type_name())));
+        };
+        match d.0.field(name)? {
+            Some(f) if d.0.plain() => Ok(d.0.value(f, 0)),
+            Some(f) => Ok(V::Vals(Vals(d.clone(), f, Read::Doc))),
+            None => Err(unmapped(name)),
+        }
+    }
+
+    fn field_of(&self, v: &V, name: &Rc<str>) -> EsResult<V> {
+        let none = || err(format!("[{}] has no field [{name}]", v.type_name()));
+        Ok(match v {
+            V::Map(m) => self.entry(m, &Key::Str(name.clone()))?,
+            V::Doc(d) => self.doc_field(d, &V::Str(name.clone()))?,
+            V::Vals(d) => match &**name {
+                "value" => d.first()?,
+                "values" => v.clone(),
+                "length" => V::Int(d.len() as i64),
+                "empty" => V::Bool(d.len() == 0),
+                "lat" | "lon" => match d.first()? {
+                    V::Map(m) => self.entry(&m, &Key::Str(name.clone()))?,
+                    _ => return Err(none()),
+                },
+                _ => return Err(err(format!("Illegal list shortcut value [{name}]."))),
+            },
+            V::List(l) => match &**name {
+                "length" => V::Int(l.borrow().len() as i64),
+                "empty" => V::Bool(l.borrow().is_empty()),
+                // the doc values of a field (`doc['f'].value`)
+                "value" => l.borrow().first().cloned().ok_or_else(no_value)?,
+                _ => return Err(err(format!("Illegal list shortcut value [{name}]."))),
+            },
+            V::Set(s) if &**name == "empty" => V::Bool(s.borrow().is_empty()),
+            V::Str(s) if &**name == "empty" => V::Bool(s.is_empty()),
+            V::Entry(e) => match &**name {
+                "key" => e.0.clone(),
+                "value" => e.1.clone(),
+                _ => return Err(none()),
+            },
+            V::Time(t) => t.property(name)?,
+            // (a field of `lang: expression`)
+            V::Num(_) if &**name == "value" => v.clone(),
+            V::Null => return Err(err(format!("cannot access field [{name}] of a null value"))),
+            _ => return Err(none()),
+        })
     }
 
     fn eval(&mut self, e: &Expr) -> EsResult<V> {
@@ -1889,28 +2669,25 @@ impl Run {
                 Lit::Num(x) => V::Num(*x),
                 Lit::Str(s) => V::Str(s.clone()),
             },
-            Expr::Var(name) => self
-                .lookup(name)
-                .ok_or_else(|| err(format!("variable [{name}] is not defined")))?,
+            Expr::Var(name) => match self.lookup(*name) {
+                Some(v) => v.clone(),
+                None => return Err(self.unknown(*name)),
+            },
             Expr::Field(obj, name, safe) => match self.eval(obj)? {
                 V::Null if *safe => V::Null,
-                V::Map(m) => self.entry(&m, name)?,
-                V::List(l) if name == "length" => V::Int(l.borrow().len() as i64),
-                // the doc values of a field (`doc['f'].value`)
-                V::List(l) if name == "value" => l.borrow().first().cloned().ok_or_else(|| {
-                    err("A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!")
-                })?,
-                V::Null => return Err(err(format!("cannot access field [{name}] of a null value"))),
-                other => return Err(err(format!("[{}] has no field [{name}]", other.type_name()))),
+                v => self.field_of(&v, name)?,
             },
             Expr::Index(obj, index) => {
                 let key = self.eval(index)?;
                 match self.eval(obj)? {
-                    V::Map(m) => self.entry(&m, &key.text()?)?,
+                    V::Map(m) => self.entry(&m, &key.key()?)?,
+                    V::Doc(d) => self.doc_field(&d, &key)?,
                     V::List(l) => {
                         let l = l.borrow();
                         l[as_index(&key, l.len())?].clone()
                     }
+                    V::Vals(d) if d.len() == 0 => return Err(no_value()),
+                    V::Vals(d) => d.at(as_index(&key, d.len())?),
                     V::Str(s) => {
                         work_checked(s.len() / PIECE)?;
                         let chars: Vec<char> = s.chars().collect();
@@ -1929,12 +2706,40 @@ impl Run {
                 }
                 self.method(&target, name, args, matches!(**obj, Expr::Var(_)))?
             }
+            Expr::Const(class, name) => {
+                Time::constant(class, name).ok_or_else(|| err(format!("[{class}.{name}] is not available")))?
+            }
+            Expr::Sql(name, args) => match (name.as_str(), args.as_slice()) {
+                ("docValue", [doc, field]) => {
+                    let field = self.eval(field)?;
+                    match self.eval(doc)? {
+                        V::Doc(d) => match d.0.field(&field.text()?)? {
+                            Some(f) if d.0.len(f) > 0 => d.0.value(f, 0),
+                            _ => V::Null,
+                        },
+                        V::Map(m) => match m.borrow().at(&field.key()?) {
+                            Some(V::List(l)) => l.borrow().first().cloned().unwrap_or(V::Null),
+                            _ => V::Null,
+                        },
+                        _ => return Err(err("[docValue] takes [doc] and the name of a field")),
+                    }
+                }
+                (name, [a]) => sql::call(name, &[self.eval(a)?])?,
+                (name, [a, b]) => sql::call(name, &[self.eval(a)?, self.eval(b)?])?,
+                (name, args) => {
+                    let vals: Vec<V> = args.iter().map(|a| self.eval(a)).collect::<EsResult<_>>()?;
+                    sql::call(name, &vals)?
+                }
+            },
             Expr::Static(class, name, args) => {
                 let vals: Vec<V> = args.iter().map(|a| self.eval(a)).collect::<EsResult<_>>()?;
                 if class.is_empty() {
                     // `emit(value)` of a runtime field script: the values go to the list the caller passed
-                    let Some(V::List(out)) = self.lookup(EMITTED) else {
-                        return Err(err("[emit] is only available in runtime field scripts"));
+                    let Some(V::List(out)) = self.lookup(EMIT) else {
+                        return Err(compile_err(format!(
+                            "Unknown call [emit] with [{}] arguments.",
+                            args.len()
+                        )));
                     };
                     match vals.as_slice() {
                         [_] if out.borrow().len() >= MAX_EMITTED => {
@@ -1944,7 +2749,7 @@ impl Run {
                             )))
                         }
                         [v] => {
-                            v.not_in(Rc::as_ptr(&out) as *const (), false)?;
+                            v.not_in(Rc::as_ptr(out) as *const (), false)?;
                             out.borrow_mut().push(v.clone())
                         }
                         _ => return Err(err("[emit] takes one value")),
@@ -1954,31 +2759,50 @@ impl Run {
                 static_call(class, name, &vals)?
             }
             Expr::New(ty, args) => match ty.as_str() {
-                // a set would be a list here, and add() would keep duplicates: a wrong answer, so a refusal
                 "HashSet" | "TreeSet" | "LinkedHashSet" => {
-                    return Err(EsError::illegal(format!(
-                        "not supported by this server: [new {ty}] in a painless script"
-                    )))
-                }
-                "ArrayList" | "LinkedList" => match args.first() {
-                    Some(a) => match self.eval(a)? {
-                        V::List(l) => {
-                            copied(l.borrow().len())?;
-                            V::list(l.borrow().clone())
+                    let given = args.first().map(|a| self.eval(a)).transpose()?;
+                    let given = match given {
+                        // (`new HashSet(16)`)
+                        Some(V::Int(n)) if n >= 0 => {
+                            let mut t = made_as(ty, 0);
+                            t.expect(n.min(1 << 30) as usize * 3 / 4);
+                            return Ok(V::set(t));
                         }
-                        _ => V::list(vec![]),
-                    },
-                    None => V::list(vec![]),
-                },
+                        Some(v) => v,
+                        None => return Ok(V::set(made_as(ty, 0))),
+                    };
+                    if let V::Set(s) = &given {
+                        let s = s.borrow();
+                        copied_map(&s)?;
+                        let mut t = made_as(ty, s.len());
+                        s.pour(&mut t);
+                        return Ok(V::set(t));
+                    }
+                    let l = given
+                        .items()?
+                        .ok_or_else(|| err(format!("cannot make a [{ty}] of [{}]", given.type_name())))?;
+                    let mut t = made_as(ty, l.len());
+                    for v in &l {
+                        t.insert(v.key()?, ());
+                    }
+                    V::set(t)
+                }
+                "ArrayList" | "LinkedList" => V::list(match args.first() {
+                    Some(a) => self.eval(a)?.items()?.unwrap_or_default(),
+                    None => vec![],
+                }),
                 "HashMap" | "LinkedHashMap" | "TreeMap" => match args.first() {
                     Some(a) => match self.eval(a)? {
                         V::Map(m) => {
-                            copied_map(&m.borrow())?;
-                            V::map(m.borrow().clone())
+                            let m = m.borrow();
+                            copied_map(&m)?;
+                            let mut t = made_as(ty, m.len());
+                            m.pour(&mut t);
+                            V::map(t)
                         }
-                        _ => V::map(Default::default()),
+                        _ => V::map(made_as(ty, 0)),
                     },
-                    None => V::map(Default::default()),
+                    None => V::map(made_as(ty, 0)),
                 },
                 "StringBuilder" | "String" => match args.first() {
                     Some(a) => V::str(self.eval(a)?.text()?),
@@ -1999,9 +2823,9 @@ impl Run {
             }
             Expr::MapLit(entries) => {
                 copied(entries.len() * 5)?;
-                let mut m = indexmap::IndexMap::new();
+                let mut m = Table::hashed();
                 for (k, v) in entries {
-                    let key = self.eval(k)?.text()?;
+                    let key = self.eval(k)?.key()?;
                     m.insert(key, self.eval(v)?);
                 }
                 V::map(m)
@@ -2012,6 +2836,10 @@ impl Run {
                 V::Big(u) => V::Num(-(u as f64)),
                 V::Num(f) => V::Num(-f),
                 other => return Err(err(format!("cannot negate [{}]", other.type_name()))),
+            },
+            Expr::Flip(x) => match self.eval(x)? {
+                V::Int(i) => V::Int(!i),
+                other => return Err(err(format!("cannot apply [~] to [{}]", other.type_name()))),
             },
             Expr::Not(x) => V::Bool(!truthy(&self.eval(x)?)?),
             Expr::And(a, b) => V::Bool(truthy(&self.eval(a)?)? && truthy(&self.eval(b)?)?),
@@ -2045,7 +2873,11 @@ impl Run {
                     Some(op) => {
                         let current = self.eval(target)?;
                         let rhs = self.eval(value)?;
-                        arithmetic(op, &current, &rhs)?
+                        match (&current, arithmetic(op, &current, &rhs)?) {
+                            // (`x += 2.5` leaves a whole number one)
+                            (V::Int(_), V::Num(x)) => V::Int(x as i64),
+                            (_, v) => v,
+                        }
                     }
                 };
                 self.assign(target, v.clone())?;
@@ -2064,6 +2896,12 @@ impl Run {
             Expr::Cast(ty, x) => {
                 let v = self.eval(x)?;
                 match (ty.as_str(), &v) {
+                    ("char" | "Character", V::Int(i)) => {
+                        V::str(char::from_u32((*i as u16) as u32).unwrap_or('\u{fffd}').to_string())
+                    }
+                    ("int" | "long" | "short" | "byte", V::Str(s)) if s.encode_utf16().nth(1).is_none() => {
+                        V::Int(s.encode_utf16().next().unwrap_or(0) as i64)
+                    }
                     ("int" | "long" | "short" | "byte" | "Integer" | "Long", V::Num(f)) => V::Int(f.trunc() as i64),
                     ("double" | "float" | "Double", V::Int(i)) => V::Num(*i as f64),
                     ("double" | "float" | "Double", V::Big(u)) => V::Num(*u as f64),
@@ -2079,8 +2917,10 @@ impl Run {
                     (ty.as_str(), &v),
                     ("String", V::Str(_))
                         | ("Boolean", V::Bool(_))
-                        | ("List" | "ArrayList" | "Collection", V::List(_))
+                        | ("List" | "ArrayList" | "Collection" | "Iterable", V::List(_))
                         | ("Map" | "HashMap", V::Map(_))
+                        | ("Set" | "HashSet" | "Collection" | "Iterable", V::Set(_))
+                        | ("ZonedDateTime", V::Time(_))
                         | ("Integer" | "Long", V::Int(_))
                         | ("Double" | "Float", V::Num(_))
                         | ("BigInteger", V::Big(_))
@@ -2090,47 +2930,177 @@ impl Run {
         })
     }
 
-    fn method(&mut self, target: &V, name: &str, args: &[Expr], var: bool) -> EsResult<V> {
-        // methods that take a function are evaluated here; the rest take plain values
-        if let (V::List(l), "removeIf" | "forEach" | "anyMatch" | "allMatch") = (target, name) {
-            let f = args.first().ok_or_else(|| err(format!("[{name}] takes a function")))?;
-            copied(l.borrow().len())?;
-            let items: Vec<V> = l.borrow().clone();
-            let held = items.len();
-            let out = match name {
-                "removeIf" => {
-                    let mut keep = Vec::with_capacity(items.len());
-                    for item in items {
-                        if !truthy(&self.call_lambda(f, item.clone())?)? {
-                            keep.push(item);
-                        }
+    /// The methods that take a function; `None`: `name` is none of them.
+    fn with_function(&mut self, target: &V, name: &str, args: &[Expr]) -> EsResult<Option<V>> {
+        let f = match args.last() {
+            Some(f @ Expr::Lambda(..)) => f,
+            // (`sort(null)`, `sort(Comparator.reverseOrder())`)
+            Some(f @ Expr::Static(c, ..)) if name == "sort" && c == "Comparator" => f,
+            Some(f) if matches!(name, "removeIf" | "forEach" | "anyMatch" | "allMatch") => f,
+            _ => return Ok(None),
+        };
+        if let V::Map(m) = target {
+            return self.on_map(m, name, &args[..args.len() - 1], f);
+        }
+        let Some(items) = target.items()? else { return Ok(None) };
+        let held = items.len();
+        let mut kept = Vec::new();
+        let out = match (name, target) {
+            ("sort", V::List(l)) => {
+                let back = match f {
+                    Expr::Static(_, order, _) if order == "reverseOrder" => Some(true),
+                    Expr::Static(_, order, _) if order == "naturalOrder" => Some(false),
+                    Expr::Lambda(..) => None,
+                    _ => return Err(err("[sort] takes a function of two values")),
+                };
+                let items = sorted(items, |x, y| match back {
+                    Some(true) => compare(y, x),
+                    Some(false) => compare(x, y),
+                    None => match self.call_lambda(f, [x.clone(), y.clone()])? {
+                        V::Int(n) => Ok(n.cmp(&0)),
+                        V::Num(x) => Ok((x as i64).cmp(&0)),
+                        v => Err(err(format!("cannot cast [{}] to [int]", v.type_name()))),
+                    },
+                })?;
+                *l.borrow_mut() = items;
+                V::Null
+            }
+            ("removeIf", V::List(_) | V::Set(_)) => {
+                for item in items {
+                    if !truthy(&self.call_lambda(f, [item.clone()])?)? {
+                        kept.push(item);
                     }
-                    let removed = keep.len() != l.borrow().len();
-                    *l.borrow_mut() = keep;
-                    V::Bool(removed)
                 }
-                "forEach" => {
-                    for item in items {
-                        self.call_lambda(f, item)?;
+                let removed = kept.len() != held;
+                match target {
+                    V::List(l) => *l.borrow_mut() = std::mem::take(&mut kept),
+                    V::Set(s) => {
+                        let keys: Table<()> = kept.iter().map(|v| Ok((v.key()?, ()))).collect::<EsResult<_>>()?;
+                        s.borrow_mut().retain(|k, _| keys.at(k).is_some());
                     }
+                    _ => {}
+                }
+                V::Bool(removed)
+            }
+            ("forEach" | "each", _) => {
+                for item in items {
+                    self.call_lambda(f, [item])?;
+                }
+                if name == "each" {
+                    target.clone()
+                } else {
                     V::Null
                 }
-                _ => {
-                    let any = name == "anyMatch";
-                    let mut found = false;
-                    for item in items {
-                        if truthy(&self.call_lambda(f, item)?)? == any {
-                            found = true;
+            }
+            ("anyMatch" | "allMatch" | "any" | "every", _) => {
+                let any = matches!(name, "anyMatch" | "any");
+                let mut found = false;
+                for item in items {
+                    if truthy(&self.call_lambda(f, [item])?)? == any {
+                        found = true;
+                        break;
+                    }
+                }
+                V::Bool(found == any)
+            }
+            ("find" | "findAll" | "count", _) => {
+                for item in items {
+                    if truthy(&self.call_lambda(f, [item.clone()])?)? {
+                        kept.push(item);
+                        if name == "find" {
                             break;
                         }
                     }
-                    V::Bool(found == any)
                 }
-            };
-            dropped(held);
-            return Ok(out);
+                match name {
+                    "find" => kept.pop().unwrap_or(V::Null),
+                    "count" => V::Int(kept.len() as i64),
+                    _ => {
+                        copied(kept.len())?;
+                        V::list(std::mem::take(&mut kept))
+                    }
+                }
+            }
+            ("collect", _) => {
+                for item in items {
+                    kept.push(self.call_lambda(f, [item])?);
+                }
+                copied(kept.len())?;
+                V::list(std::mem::take(&mut kept))
+            }
+            _ => return Ok(None),
+        };
+        dropped(held);
+        Ok(Some(out))
+    }
+
+    /// The methods of a map that take a function `f`, after `args`.
+    fn on_map(&mut self, m: &Shared<Table<V>>, name: &str, args: &[Expr], f: &Expr) -> EsResult<Option<V>> {
+        if name == "forEach" {
+            copied_map(&m.borrow())?;
+            let all: Vec<(V, V)> = m.borrow().iter().map(|(k, v)| (V::from_key(k), v.clone())).collect();
+            for (k, v) in all {
+                self.call_lambda(f, [k, v])?;
+            }
+            return Ok(Some(V::Null));
         }
-        let a: Vec<V> = args.iter().map(|x| self.eval(x)).collect::<EsResult<_>>()?;
+        if !matches!(name, "computeIfAbsent" | "computeIfPresent" | "compute" | "merge") {
+            return Ok(None);
+        }
+        if args.len() != 1 + usize::from(name == "merge") {
+            return Err(err(format!("method [{name}] is given a wrong number of arguments")));
+        }
+        let k = self.eval(&args[0])?;
+        let key = k.key()?;
+        let old = m.borrow().at(&key).cloned().unwrap_or(V::Null);
+        let there = !matches!(old, V::Null);
+        let new = match name {
+            "computeIfAbsent" if there => return Ok(Some(old)),
+            "computeIfAbsent" => self.call_lambda(f, [k])?,
+            "computeIfPresent" if !there => return Ok(Some(V::Null)),
+            "computeIfPresent" | "compute" => self.call_lambda(f, [k, old])?,
+            _ => {
+                let v = self.eval(&args[1])?;
+                match there {
+                    true => self.call_lambda(f, [old, v])?,
+                    false => v,
+                }
+            }
+        };
+        if matches!(new, V::Null) {
+            m.borrow_mut().remove(&key);
+            return Ok(Some(V::Null));
+        }
+        new.not_in(Rc::as_ptr(m) as *const (), false)?;
+        grown(m.borrow().len(), "map")?;
+        m.borrow_mut().insert(key, new.clone());
+        Ok(Some(new))
+    }
+
+    fn method(&mut self, target: &V, name: &str, args: &[Expr], var: bool) -> EsResult<V> {
+        // methods that take a function are evaluated here; the rest take plain values
+        if let Some(v) = self.with_function(target, name, args)? {
+            return Ok(v);
+        }
+        // (most calls have one argument at most: no list is made for it)
+        let one;
+        let many: Vec<V>;
+        let a: &[V] = match args {
+            [] => &[],
+            [x] => {
+                one = [self.eval(x)?];
+                &one
+            }
+            l => {
+                many = l.iter().map(|x| self.eval(x)).collect::<EsResult<_>>()?;
+                &many
+            }
+        };
+        self.on_values(target, name, a, var)
+    }
+
+    /// A method on values.
+    fn on_values(&mut self, target: &V, name: &str, a: &[V], var: bool) -> EsResult<V> {
         // (most methods go over the whole of what they are called on, or copy it)
         let light = matches!(
             name,
@@ -2139,11 +3109,14 @@ impl Run {
         let size = |v: &V| match v {
             V::List(l) => l.borrow().len(),
             V::Map(m) => m.borrow().len(),
+            V::Set(m) => m.borrow().len(),
             V::Str(s) => s.len() / PIECE,
             _ => 0,
         };
         match target {
-            V::List(_) | V::Map(_) if light || matches!(name, "size" | "length") => {}
+            V::Doc(_) | V::Vals(_) | V::Time(_) | V::Entry(_) => {}
+            V::Set(_) if matches!(name, "contains" | "addAll") => {}
+            V::List(_) | V::Map(_) | V::Set(_) if light || matches!(name, "size" | "length") => {}
             V::List(l) if name == "sort" => {
                 let n = l.borrow().len();
                 let bytes: usize = l.borrow().iter().map(size).sum();
@@ -2154,31 +3127,28 @@ impl Run {
             _ => work_checked(size(target) + a.iter().map(size).sum::<usize>())?,
         }
         // (what goes into a list or map)
-        let home = match target {
-            V::List(l) => Rc::as_ptr(l) as *const (),
-            V::Map(m) => Rc::as_ptr(m) as *const (),
-            _ => std::ptr::null(),
-        };
-        // (the variable and `target`)
-        let alone = var
-            && match target {
-                V::List(l) => Rc::strong_count(l) == 2,
-                V::Map(m) => Rc::strong_count(m) == 2,
-                _ => false,
-            };
-        if !home.is_null() && matches!(name, "add" | "addAll" | "set" | "put" | "putAll") {
+        let home = target.as_home(var);
+        if matches!(target, V::List(_) | V::Map(_))
+            && matches!(name, "add" | "addAll" | "set" | "put" | "putAll" | "putIfAbsent")
+        {
             a.iter().try_for_each(|v| match v {
                 // (not the list or map itself, but what is in it)
-                V::List(l) if name == "addAll" => l.borrow().iter().try_for_each(|x| x.not_in(home, alone)),
-                V::Map(m) if name == "putAll" => m.borrow().values().try_for_each(|x| x.not_in(home, alone)),
-                v => v.not_in(home, alone),
+                V::List(l) if name == "addAll" => l.borrow().iter().try_for_each(|x| home.takes(x)),
+                V::Map(m) if name == "putAll" => m.borrow().all().try_for_each(|(_, x)| home.takes(x)),
+                v => home.takes(v),
             })?;
         }
         let arg = |i: usize| -> EsResult<&V> {
             a.get(i)
                 .ok_or_else(|| err(format!("method [{name}] needs {} argument(s)", i + 1)))
         };
-        let unknown = || err(format!("method [{name}] is not defined for [{}]", target.type_name()));
+        let unknown = || {
+            err(format!(
+                "dynamic method [{}, {name}/{}] not found",
+                target.java_name(),
+                a.len()
+            ))
+        };
         Ok(match target {
             V::List(l) => match name {
                 "add" if a.len() == 2 => {
@@ -2187,38 +3157,66 @@ impl Run {
                         V::Int(i) if *i as usize == len => len,
                         other => as_index(other, len)?,
                     };
-                    if l.borrow().len() >= MAX_COLLECTION_LEN {
-                        return Err(err(format!(
-                            "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
-                        )));
-                    }
+                    grown(l.borrow().len(), "list")?;
                     work_checked((len - i) / PIECE)?;
                     l.borrow_mut().insert(i, a[1].clone());
                     V::Null
                 }
                 "add" => {
-                    if l.borrow().len() >= MAX_COLLECTION_LEN {
-                        return Err(err(format!(
-                            "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
-                        )));
-                    }
+                    grown(l.borrow().len(), "list")?;
                     l.borrow_mut().push(arg(0)?.clone());
                     V::Bool(true)
                 }
-                "addAll" => match arg(0)? {
-                    V::List(other) => {
-                        copied(other.borrow().len())?;
-                        let items = other.borrow().clone();
-                        if l.borrow().len() + items.len() > MAX_COLLECTION_LEN {
-                            return Err(err(format!(
-                                "list is larger than the limit of [{MAX_COLLECTION_LEN}] elements"
-                            )));
+                "addAll" => match arg(0)?.items()? {
+                    Some(items) => {
+                        if !items.is_empty() {
+                            grown(l.borrow().len() + items.len() - 1, "list")?;
                         }
+                        let any = !items.is_empty();
                         l.borrow_mut().extend(items);
-                        V::Bool(true)
+                        V::Bool(any)
                     }
-                    _ => return Err(err("[addAll] takes a list")),
+                    None => return Err(err("[addAll] takes a list")),
                 },
+                "containsAll" => {
+                    let there = target.items()?.unwrap_or_default();
+                    let mut all = true;
+                    for x in arg(0)?.items()?.unwrap_or_default() {
+                        all = all && place(there.iter(), &x)?.is_some();
+                    }
+                    V::Bool(all)
+                }
+                "removeAll" | "retainAll" => {
+                    let of = arg(0)?.items()?.unwrap_or_default();
+                    let mut keep = Vec::new();
+                    for x in target.items()?.unwrap_or_default() {
+                        if place(of.iter(), &x)?.is_some() == (name == "retainAll") {
+                            keep.push(x);
+                        }
+                    }
+                    let changed = keep.len() != l.borrow().len();
+                    *l.borrow_mut() = keep;
+                    V::Bool(changed)
+                }
+                "subList" => {
+                    let l = l.borrow();
+                    let (V::Int(from), V::Int(to)) = (arg(0)?, arg(1)?) else {
+                        return Err(err("[subList] takes two whole numbers"));
+                    };
+                    if *from < 0 {
+                        return Err(err(format!("fromIndex = {from}")));
+                    }
+                    if *to > l.len() as i64 {
+                        return Err(err(format!("toIndex = {to}")));
+                    }
+                    if from > to {
+                        return Err(err(format!("fromIndex({from}) > toIndex({to})")));
+                    }
+                    let part = &l[*from as usize..*to as usize];
+                    copied(part.len())?;
+                    V::list(part.to_vec())
+                }
+                "equals" => V::Bool(equal(target, arg(0)?)?),
                 "remove" => match arg(0)? {
                     // remove(int) takes an index, as in Java
                     V::Int(_) => {
@@ -2261,17 +3259,7 @@ impl Run {
                 }
                 "sort" => {
                     copied(l.borrow().len())?;
-                    let mut items = l.borrow().clone();
-                    let mut failed = None;
-                    items.sort_by(|x, y| {
-                        compare(x, y).unwrap_or_else(|e| {
-                            failed.get_or_insert(e);
-                            std::cmp::Ordering::Equal
-                        })
-                    });
-                    if let Some(e) = failed {
-                        return Err(e);
-                    }
+                    let items = sorted(l.borrow().clone(), compare)?;
                     dropped(items.len());
                     *l.borrow_mut() = items;
                     V::Null
@@ -2283,37 +3271,50 @@ impl Run {
                 "toString" => V::str(target.text()?),
                 _ => return Err(unknown()),
             },
-            V::Rng(r) => r.call(name, &a)?.ok_or_else(unknown)?,
+            V::Rng(r) => r.call(name, a)?.ok_or_else(unknown)?,
             V::Map(m) => match name {
-                "get" => self.entry(m, &arg(0)?.text()?)?,
+                "get" => self.entry(m, &arg(0)?.key()?)?,
                 "getOrDefault" => m
                     .borrow()
-                    .get(arg(0)?.text()?.as_str())
+                    .at(&arg(0)?.key()?)
                     .cloned()
                     .unwrap_or_else(|| a.get(1).cloned().unwrap_or(V::Null)),
                 "put" => {
-                    let (key, v) = (arg(0)?.text()?, arg(1)?.clone());
+                    let (key, v) = (arg(0)?.key()?, arg(1)?.clone());
+                    grown(m.borrow().len(), "map")?;
                     m.borrow_mut().insert(key, v).unwrap_or(V::Null)
                 }
+                "putIfAbsent" => {
+                    let (key, v) = (arg(0)?.key()?, arg(1)?.clone());
+                    let there = m.borrow().at(&key).cloned();
+                    match there {
+                        Some(v) if !matches!(v, V::Null) => v,
+                        _ => {
+                            grown(m.borrow().len(), "map")?;
+                            m.borrow_mut().insert(key, v);
+                            V::Null
+                        }
+                    }
+                }
                 "putAll" => match arg(0)? {
+                    V::Map(other) if Rc::ptr_eq(m, other) => V::Null,
                     V::Map(other) => {
                         copied_map(&other.borrow())?;
-                        let entries = other.borrow().clone();
-                        m.borrow_mut().extend(entries);
+                        grown(m.borrow().len() + other.borrow().len(), "map")?;
+                        other.borrow().pour(&mut m.borrow_mut());
                         V::Null
                     }
                     _ => return Err(err("[putAll] takes a map")),
                 },
                 "remove" => {
-                    let key = arg(0)?.text()?;
-                    let old = m.borrow_mut().shift_remove(key.as_str());
+                    let old = m.borrow_mut().remove(&arg(0)?.key()?);
                     old.unwrap_or(V::Null)
                 }
                 "containsKey" => {
-                    let k = arg(0)?.text()?;
-                    let there = m.borrow().contains_key(k.as_str());
-                    if !there {
-                        self.no_field(m, &k, true)?;
+                    let k = arg(0)?.key()?;
+                    let there = m.borrow().at(&k).is_some();
+                    if !there && self.doc.is_some() {
+                        self.no_field(m, &key_text(&k), true)?;
                     }
                     V::Bool(there)
                 }
@@ -2322,29 +3323,24 @@ impl Run {
                     V::Bool(place(m.borrow().values(), x0)?.is_some())
                 }
                 "keySet" => {
-                    copied(m.borrow().keys().map(|k| 3 + k.len() / PIECE).sum())?;
-                    V::list(m.borrow().keys().map(V::str).collect())
+                    copied_map(&m.borrow())?;
+                    let m = m.borrow();
+                    let mut t = Table::new(m.order());
+                    for k in m.keys() {
+                        t.insert(k.clone(), ());
+                    }
+                    V::set(t)
                 }
                 "values" => {
                     copied(m.borrow().len())?;
                     V::list(m.borrow().values().cloned().collect())
                 }
                 "entrySet" => V::list({
-                    // (a map with a table for each)
-                    copied(m.borrow().keys().map(|k| 24 + k.len() / PIECE).sum())?;
-                    m.borrow()
-                        .iter()
-                        .map(|(k, v)| {
-                            V::map(indexmap::IndexMap::from([
-                                ("key".to_string(), V::str(k)),
-                                ("value".to_string(), v.clone()),
-                            ]))
-                        })
-                        .collect()
+                    copied(m.borrow().len() * 4)?;
+                    let entry = |(k, v): (&Key, &V)| V::Entry(Rc::new((V::from_key(k), v.clone())));
+                    m.borrow().iter().map(entry).collect()
                 }),
-                // an entry of entrySet()
-                "getKey" => m.borrow().get("key").cloned().unwrap_or(V::Null),
-                "getValue" => m.borrow().get("value").cloned().unwrap_or(V::Null),
+                "equals" => V::Bool(equal(target, arg(0)?)?),
                 "size" => V::Int(m.borrow().len() as i64),
                 "isEmpty" => V::Bool(m.borrow().is_empty()),
                 "clear" => {
@@ -2352,6 +3348,106 @@ impl Run {
                     V::Null
                 }
                 "toString" => V::str(target.text()?),
+                _ => return Err(unknown()),
+            },
+            V::Set(s) => match name {
+                "add" => {
+                    let k = arg(0)?.key()?;
+                    grown(s.borrow().len(), "set")?;
+                    V::Bool(s.borrow_mut().insert(k, ()).is_none())
+                }
+                "addAll" => {
+                    let before = s.borrow().len();
+                    match arg(0)? {
+                        V::Set(o) if Rc::ptr_eq(s, o) => {}
+                        V::Set(o) => {
+                            let o = o.borrow();
+                            work_checked(o.len())?;
+                            let all = o.in_place_for(&s.borrow());
+                            for (k, _) in all {
+                                grown(s.borrow().len(), "set")?;
+                                s.borrow_mut().insert(k.clone(), ());
+                            }
+                        }
+                        o => {
+                            for v in o.items()?.ok_or_else(|| err("[addAll] takes a collection"))? {
+                                grown(s.borrow().len(), "set")?;
+                                s.borrow_mut().insert(v.key()?, ());
+                            }
+                        }
+                    }
+                    V::Bool(s.borrow().len() > before)
+                }
+                "remove" => V::Bool(s.borrow_mut().remove(&arg(0)?.key()?).is_some()),
+                "contains" => V::Bool(s.borrow().at(&arg(0)?.key()?).is_some()),
+                "containsAll" | "removeAll" | "retainAll" => {
+                    let of = arg(0)?.items()?.unwrap_or_default();
+                    let of: Table<()> = of.iter().map(|v| Ok((v.key()?, ()))).collect::<EsResult<_>>()?;
+                    let before = s.borrow().len();
+                    match name {
+                        "containsAll" => return Ok(V::Bool(of.all().all(|(k, _)| s.borrow().at(k).is_some()))),
+                        _ => {
+                            let keep = name == "retainAll";
+                            s.borrow_mut().retain(|k, _| of.at(k).is_some() == keep);
+                        }
+                    }
+                    V::Bool(s.borrow().len() < before)
+                }
+                "size" => V::Int(s.borrow().len() as i64),
+                "isEmpty" => V::Bool(s.borrow().is_empty()),
+                "clear" => {
+                    s.borrow_mut().clear();
+                    V::Null
+                }
+                "join" => {
+                    let sep = a.first().map(V::text).transpose()?.unwrap_or_default();
+                    joined(target.items()?.unwrap_or_default().iter(), &sep)?
+                }
+                "equals" => V::Bool(equal(target, arg(0)?)?),
+                "toString" => V::str(target.text()?),
+                _ => return Err(unknown()),
+            },
+            V::Entry(e) => match name {
+                "getKey" => e.0.clone(),
+                "getValue" => e.1.clone(),
+                "toString" => V::str(target.text()?),
+                "equals" => V::Bool(equal(target, arg(0)?)?),
+                _ => return Err(unknown()),
+            },
+            V::Time(t) => t.call(name, a)?.ok_or_else(unknown)?,
+            V::Doc(d) => match name {
+                "get" => self.doc_field(d, arg(0)?)?,
+                "containsKey" => V::Bool(d.0.has(&arg(0)?.text()?)?),
+                _ => return Err(unknown()),
+            },
+            V::Vals(d) => match name {
+                "size" | "getLength" => V::Int(d.len() as i64),
+                "isEmpty" => V::Bool(d.len() == 0),
+                "getValue" => d.first()?,
+                // (`field('f').get(0)`: what stands for a value where there is none)
+                "get" if d.2 != Read::Doc => match a {
+                    [instead] if d.len() == 0 => instead.clone(),
+                    [_] => d.at(0),
+                    _ => match as_index(arg(0)?, usize::MAX >> 1)? {
+                        i if i < d.len() => d.at(i),
+                        _ => arg(1)?.clone(),
+                    },
+                },
+                "get" => match a.get(1) {
+                    Some(or) if as_index(arg(0)?, d.len()).is_err() => or.clone(),
+                    None if d.len() == 0 => return Err(no_value()),
+                    _ => match arg(0)? {
+                        V::Int(i) if *i < 0 || *i as usize >= d.len() => {
+                            return Err(err(format!(
+                                "A document doesn't have a value for a field at position [{i}]!"
+                            )))
+                        }
+                        i => d.at(as_index(i, d.len())?),
+                    },
+                },
+                "contains" | "indexOf" | "join" | "toString" | "containsAll" | "subList" | "equals" => {
+                    return self.on_values(&V::list(d.list()), name, a, false);
+                }
                 _ => return Err(unknown()),
             },
             V::Str(s) => {
@@ -2381,11 +3477,15 @@ impl Run {
                     "endsWith" => V::Bool(s.ends_with(text(0)?.as_str())),
                     "equals" => V::Bool(equal(target, arg(0)?)?),
                     "equalsIgnoreCase" => V::Bool(s.to_lowercase() == text(0)?.to_lowercase()),
-                    "compareTo" => V::Int(match s.as_ref().cmp(text(0)?.as_str()) {
-                        std::cmp::Ordering::Less => -1,
-                        std::cmp::Ordering::Equal => 0,
-                        std::cmp::Ordering::Greater => 1,
-                    }),
+                    // (how far the first characters that differ are apart, or else the lengths)
+                    "compareTo" => {
+                        let other = text(0)?;
+                        let apart = s.encode_utf16().zip(other.encode_utf16()).find(|(x, y)| x != y);
+                        V::Int(match apart {
+                            Some((x, y)) => x as i64 - y as i64,
+                            None => s.encode_utf16().count() as i64 - other.encode_utf16().count() as i64,
+                        })
+                    }
                     "indexOf" => {
                         let needle = text(0)?;
                         V::Int(s.find(needle.as_str()).map_or(-1, |b| s[..b].chars().count() as i64))
@@ -2463,7 +3563,7 @@ impl Run {
                         V::list(s.split(sep.as_str()).map(V::str).collect())
                     }
                     "toString" => target.clone(),
-                    "hashCode" => V::Int(s.chars().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32)) as i64),
+                    "hashCode" => V::Int(table::text_hash(s) as i64),
                     _ => return Err(unknown()),
                 }
             }
@@ -2484,7 +3584,76 @@ impl Run {
     }
 }
 
+/// The table of a class of maps or sets, for `n` elements it is made of.
+fn made_as<T>(class: &str, n: usize) -> Table<T> {
+    match class {
+        "HashMap" if n > 0 => {
+            let mut t = Table::hashed();
+            t.expect(n);
+            t
+        }
+        "HashSet" if n > 0 => Table::hashed_for(n),
+        "HashMap" | "HashSet" => Table::hashed(),
+        "TreeMap" | "TreeSet" => Table::new(table::Order::Sorted),
+        _ => Table::default(),
+    }
+}
+
+fn unmapped(name: &str) -> EsError {
+    err(format!("No field found for [{name}] in mapping"))
+}
+
+/// Whether `InternalSqlScriptUtils` or `InternalQlScriptUtils` has a function of so many arguments.
+pub fn is_sql(class: &str, name: &str, args: usize) -> bool {
+    sql::takes(class, name).is_some_and(|n| n.contains(&args))
+}
+
+/// Such a function on the values of the scripts of single expressions.
+pub fn sql_value(name: &str, a: &[crate::script::Val]) -> EsResult<crate::script::Val> {
+    use crate::script::Val;
+    let of = |v: &Val| match v {
+        Val::Num(x) => V::Num(*x),
+        Val::Bool(b) => V::Bool(*b),
+        Val::Str(s) => V::Str(Rc::from(s.as_str())),
+        Val::Null => V::Null,
+        Val::List(l) => V::list(l.iter().map(|x| V::Num(*x)).collect()),
+    };
+    let a: Vec<V> = a.iter().map(of).collect();
+    Ok(match sql::call(name, &a)? {
+        V::Null => Val::Null,
+        V::Bool(b) => Val::Bool(b),
+        v => match as_f64(&v) {
+            Some(x) => Val::Num(x),
+            None => Val::Str(v.text()?),
+        },
+    })
+}
+
+/// `field('f')`, `$('f', instead)`.
+fn field_call(name: &str, a: &[V]) -> EsResult<V> {
+    let (Some(V::Doc(d)), Some(V::Str(f))) = (a.first(), a.get(1)) else {
+        return Err(err(format!(
+            "[{name}] takes the name of a field, where there are documents"
+        )));
+    };
+    let vals = match d.0.field(f)? {
+        Some(at) => Vals(d.clone(), at, Read::Field),
+        None => Vals(d.clone(), 0, Read::Unmapped),
+    };
+    Ok(match a.get(2) {
+        None => V::Vals(vals),
+        Some(instead) if vals.len() == 0 => instead.clone(),
+        Some(_) => vals.at(0),
+    })
+}
+
 fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
+    if class == "$" {
+        return field_call(name, a);
+    }
+    if let Some(v) = Time::made(class, name, a)? {
+        return Ok(v);
+    }
     let num = |i: usize| -> EsResult<f64> {
         a.get(i)
             .and_then(as_f64)
@@ -2537,10 +3706,78 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
         ("String", "valueOf") => V::str(a.first().map(V::text).transpose()?.unwrap_or_default()),
         ("String", "join") => {
             let sep = a.first().map(V::text).transpose()?.unwrap_or_default();
-            match a.get(1) {
-                Some(V::List(l)) => joined(l.borrow().iter(), &sep)?,
+            match a.get(1).map(V::items).transpose()?.flatten() {
+                Some(l) => joined(l.iter(), &sep)?,
                 _ => joined(a[1.min(a.len())..].iter(), &sep)?,
             }
+        }
+        ("Integer" | "Long" | "Double" | "Float" | "Boolean", "compare") => match (a, class) {
+            ([V::Num(x), V::Num(y)], _) => V::Int(x.total_cmp(y) as i64),
+            ([x @ V::Int(_), y @ V::Int(_)], _) => V::Int(compare(x, y)? as i64),
+            ([V::Bool(x), V::Bool(y)], _) => V::Int(x.cmp(y) as i64),
+            ([_, _], "Double" | "Float") => V::Int(num(0)?.total_cmp(&num(1)?) as i64),
+            _ => return Err(err(format!("{class}.{name} takes two values of the type"))),
+        },
+        ("Integer" | "Long", "max" | "min" | "sum") => match a {
+            [V::Int(x), V::Int(y)] => V::Int(match name {
+                "max" => *x.max(y),
+                "min" => *x.min(y),
+                _ => x.wrapping_add(*y),
+            }),
+            _ => return Err(err(format!("{class}.{name} takes two whole numbers"))),
+        },
+        ("Double" | "Float", "max" | "min" | "sum") => V::Num(match name {
+            "max" => num(0)?.max(num(1)?),
+            "min" => num(0)?.min(num(1)?),
+            _ => num(0)? + num(1)?,
+        }),
+        ("Double" | "Float", "isNaN") => V::Bool(num(0)?.is_nan()),
+        ("Double" | "Float", "isInfinite") => V::Bool(num(0)?.is_infinite()),
+        ("Double", "NaN") => V::Num(f64::NAN),
+        ("Double", "POSITIVE_INFINITY") => V::Num(f64::INFINITY),
+        ("Double", "NEGATIVE_INFINITY") => V::Num(f64::NEG_INFINITY),
+        ("Double", "MAX_VALUE") => V::Num(f64::MAX),
+        ("Double", "MIN_VALUE") => V::Num(5e-324),
+        ("Double" | "Float", "toString") if !a.is_empty() => V::str(V::Num(num(0)?).text()?),
+        ("Integer" | "Long" | "Double" | "Float" | "Boolean", "toString") => {
+            V::str(a.first().map(V::text).transpose()?.unwrap_or_default())
+        }
+        ("Objects", "hash" | "hashCode") => return Err(EsError::unsupported(format!("[{class}.{name}] in a script"))),
+        ("Objects", "requireNonNullElse") => match a {
+            [V::Null, d] => d.clone(),
+            [v, _] => v.clone(),
+            _ => return Err(err(format!("{class}.{name} takes two values"))),
+        },
+        ("Collections", "emptySet") => V::set(Default::default()),
+        ("Collections", "singletonList") | ("List", "of") => {
+            copied(a.len())?;
+            V::list(a.to_vec())
+        }
+        ("Collections", "sort" | "reverse") => match a {
+            [V::List(l)] => {
+                copied(l.borrow().len())?;
+                let mut items = l.borrow().clone();
+                match name {
+                    "reverse" => items.reverse(),
+                    _ => items = sorted(items, compare)?,
+                }
+                dropped(items.len());
+                *l.borrow_mut() = items;
+                V::Null
+            }
+            _ => return Err(err(format!("{class}.{name} takes a list"))),
+        },
+        ("Collections", "max" | "min") => {
+            let l = a.first().map(V::items).transpose()?.flatten().unwrap_or_default();
+            let mut it = l.into_iter();
+            let mut best = it.next().ok_or_else(|| err("the collection is empty"))?;
+            for v in it {
+                let c = compare(&v, &best)?;
+                if c.is_gt() && name == "max" || c.is_lt() && name == "min" {
+                    best = v;
+                }
+            }
+            best
         }
         ("Objects", "equals") => V::Bool(a.len() == 2 && equal(&a[0], &a[1])?),
         ("Objects", "isNull") => V::Bool(matches!(a.first(), Some(V::Null) | None)),
@@ -2584,22 +3821,70 @@ impl Program {
         out
     }
 
+    /// The variables `vars`, by their numbers here. (One the script does not name it cannot read.)
+    fn begin<'p>(&'p self, vars: Vec<(&str, V)>, asked: Option<std::sync::Arc<[String]>>) -> Run<'p> {
+        let known = |(k, v): (&str, V)| Some((self.names.iter().position(|n| **n == *k)? as Name, v));
+        let vars: Vec<(Name, V)> = vars.into_iter().filter_map(known).collect();
+        Run {
+            doc: vars
+                .iter()
+                .find(|v| v.0 == DOC && matches!(v.1, V::Map(_)))
+                .map(|v| v.1.clone()),
+            asked,
+            names: &self.names,
+            vars,
+            steps: 0,
+        }
+    }
+
+    /// The number of the variable `name`, if the program names it.
+    pub fn name(&self, name: &str) -> Option<Name> {
+        self.names.iter().position(|n| **n == *name).map(|i| i as Name)
+    }
+
+    /// An error if the script names a variable that it neither declares nor is `given`.
+    pub fn resolved(&self, given: &[&str]) -> EsResult<()> {
+        let unknown = |(i, n): (usize, &str)| {
+            let known = i < NAMES.len() || given.contains(&n) || self.own.contains(&(i as Name));
+            (!known).then(|| compile_err(format!("cannot resolve symbol [{n}]")))
+        };
+        self.names
+            .iter()
+            .map(|n| &**n)
+            .enumerate()
+            .find_map(unknown)
+            .map_or(Ok(()), Err)
+    }
+
+    /// Runs the program for one row of many, with the variables `given`. What it makes is not looked at, and the caller
+    /// guards the whole ([`crate::api::guarded_reading`]). `room` is kept from row to row.
+    pub fn step(&self, given: &[(Name, V)], room: &mut Vec<(Name, V)>) -> EsResult<V> {
+        WORK.with(|w| w.set(0));
+        MADE.with(|m| m.set((0, m.get().1)));
+        room.clear();
+        room.extend_from_slice(given);
+        let mut run = Run {
+            names: &self.names,
+            vars: std::mem::take(room),
+            steps: 0,
+            doc: None,
+            asked: None,
+        };
+        let out = self.body_of(&mut run);
+        *room = run.vars;
+        out
+    }
+
     fn run_with(&self, vars: Vec<(&str, V)>, asked: Option<std::sync::Arc<[String]>>, look: bool) -> EsResult<V> {
         WORK.with(|w| w.set(0));
         MADE.with(|m| m.set((0, 0)));
         // (a script may put something else in the variable: what the caller holds is looked at all the same)
         let given: Vec<V> = vars
             .iter()
-            .filter(|(_, v)| look && matches!(v, V::List(_) | V::Map(_)))
+            .filter(|(_, v)| look && v.home().is_some())
             .map(|(_, v)| v.clone())
             .collect();
-        let doc = vars.iter().find(|(k, _)| *k == "doc").map(|(_, v)| v.clone());
-        let mut run = Run {
-            doc,
-            asked,
-            scopes: vec![vars.into_iter().map(|(k, v)| (k.to_string(), v)).collect()],
-            steps: 0,
-        };
+        let mut run = self.begin(vars, asked);
         let last = self.body_of(&mut run);
         DONE.with(|d| {
             let work = WORK.with(|w| w.get()) / WORK_PER_STEP;
@@ -2610,17 +3895,14 @@ impl Program {
             return Ok(last);
         }
         // what the caller reads back must be serializable: no self-references, bounded depth and size
+        let most = limits().left;
         for v in &given {
-            v.check(MAX_VALUE_BYTES)?;
+            v.check(most)?;
         }
-        for v in run.scopes[0].values().chain(std::iter::once(&last)) {
-            let same = |g: &V| match (g, v) {
-                (V::List(a), V::List(b)) => Rc::ptr_eq(a, b),
-                (V::Map(a), V::Map(b)) => Rc::ptr_eq(a, b),
-                _ => false,
-            };
-            if matches!(v, V::List(_) | V::Map(_)) && !given.iter().any(same) {
-                v.check(MAX_VALUE_BYTES)?;
+        for v in run.vars.iter().map(|v| &v.1).chain(std::iter::once(&last)) {
+            let there = v.home();
+            if there.is_some() && !given.iter().any(|g| g.home() == there) {
+                v.check(most)?;
             }
         }
         Ok(last)
@@ -2747,12 +4029,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn a_set_is_refused_rather_than_kept_as_a_list_with_duplicates() {
+    fn a_set_has_no_duplicates() {
         for ty in ["HashSet", "TreeSet", "LinkedHashSet"] {
-            let p = compile(&format!("def s = new {ty}(); s.add(1); s.add(1); return s.size()")).unwrap();
-            let e = p.run(vec![]).unwrap_err();
-            assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"), "{ty}");
-            assert!(e.reason.contains("not supported by this server"), "{}", e.reason);
+            assert_eq!(
+                value(&format!(
+                    "def s = new {ty}(); def l = [s.add(1), s.add(1)]; return [s.size(), l]"
+                )),
+                json!([1, [true, false]])
+            );
         }
     }
 
@@ -2902,7 +4186,7 @@ mod tests {
         assert!(runtime("1 / 0").contains("by zero"));
         assert!(runtime("null.size()").contains("null"));
         assert!(runtime("while (true) { }").contains("maximum number of statements"));
-        assert!(runtime("'a'.frobnicate()").contains("not defined"));
+        assert!(runtime("'a'.frobnicate()").contains("frobnicate/0] not found"));
     }
 }
 
