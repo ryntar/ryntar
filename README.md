@@ -4,7 +4,7 @@
 
 # Ryntar
 
-**Elasticsearch-compatible search server in Rust: 4.7× faster, on a fraction of the memory.**
+**Elasticsearch-compatible search server in Rust: 4.7× lower median latency in Rally tests, a third of the memory.**
 
 [**Website**](https://ryntar.com/) · [**Documentation**](https://ryntar.com/docs/) · [**Benchmarks**](https://ryntar.com/benchmarks/) · [**Live demo**](https://ryntar.com/demo/)
 
@@ -18,7 +18,7 @@ Ryntar is an open-source search and analytics server. It speaks the Elasticsearc
 clients and queries and change only the address.
 
 - **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
-- **Small.** 6 MB of memory when idle, runs from 256 MB. One binary, no JVM, a 36 MB Docker image.
+- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 36 MB Docker image.
 - **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
   [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
