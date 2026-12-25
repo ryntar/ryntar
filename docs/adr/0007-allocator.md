@@ -1,6 +1,6 @@
 # ADR-0007. Allocator: mimalloc
 
-Measured (`cargo bench -p cdb-engine --bench alloc`, query pattern: 4 large buffers + 1000 objects of 64 bytes):
+Measured (`cargo bench -p rdb-engine --bench alloc`, query pattern: 4 large buffers + 1000 objects of 64 bytes):
 
 | | system (macOS) | mimalloc |
 |---|---|---|

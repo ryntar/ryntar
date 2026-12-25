@@ -11,12 +11,12 @@ use crate::query::{exec_agg, exec_topn, AggQuery, AggResult, ExecCtx, TopNQuery,
 use crate::scan::{Pred, SegmentView};
 use crate::schema::TableSchema;
 use crate::table::{Table, TableOptions};
-use cdb_common::log::{Level, Module};
-use cdb_common::metrics::METRICS;
-use cdb_common::{log, Error, Result};
-use cdb_format::manifest::{self, ShardManifest};
-use cdb_format::storage::{MemStorage, Storage};
-use cdb_format::BlockCache;
+use rdb_common::log::{Level, Module};
+use rdb_common::metrics::METRICS;
+use rdb_common::{log, Error, Result};
+use rdb_format::manifest::{self, ShardManifest};
+use rdb_format::storage::{MemStorage, Storage};
+use rdb_format::BlockCache;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 

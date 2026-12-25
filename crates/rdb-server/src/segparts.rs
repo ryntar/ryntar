@@ -17,7 +17,7 @@
 //! base of the segment the table belongs to, which is what cluster publication and `Seg::file_suffixes` list.
 //!
 //! Packs. Before the meta file of a new segment is written, its part files (all but `.seg`, `.src`, `.meta`) are
-//! packed into one file `{base}.pack` (`index::pack_parts`, `cdb_format::pack`): the server's storage reads a
+//! packed into one file `{base}.pack` (`index::pack_parts`, `rdb_format::pack`): the server's storage reads a
 //! member as the file it was, so parts open their files by the same names. Segments written before packs, and
 //! files a part adds later (a text index built on first use), stay files of their own; a pack goes with its
 //! segment. On geonames this is 356 files instead of 2852, for 0.06% more bytes (members are page-aligned).
@@ -42,9 +42,9 @@ use crate::idtable::IdTable;
 use crate::index::{ChildOf, Index, MultiCols, PendingDoc, Seg, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::vectors::VecDir;
-use cdb_common::sync::{Arc, LazyLock, OnceLock};
-use cdb_format::storage::Storage;
-use cdb_format::SegmentReader;
+use rdb_common::sync::{Arc, LazyLock, OnceLock};
+use rdb_format::storage::Storage;
+use rdb_format::SegmentReader;
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -338,7 +338,7 @@ static BUILTIN: LazyLock<Vec<Arc<dyn SegPart>>> = LazyLock::new(|| {
 
 /// Parts registered by tests (after the built-in ones).
 #[cfg(test)]
-static EXTRA: cdb_common::sync::Mutex<Vec<Arc<dyn SegPart>>> = cdb_common::sync::Mutex::new(Vec::new());
+static EXTRA: rdb_common::sync::Mutex<Vec<Arc<dyn SegPart>>> = rdb_common::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn register_test_part(p: Arc<dyn SegPart>) {
@@ -417,7 +417,7 @@ pub(crate) fn remove_all(seg: &Seg) {
 /// directory holds some files per segment for every part, and a merge drops several segments at once.
 pub struct DirFiles<'a> {
     seg: &'a Seg,
-    list: cdb_common::sync::OnceLock<Option<Arc<Vec<String>>>>,
+    list: rdb_common::sync::OnceLock<Option<Arc<Vec<String>>>>,
 }
 
 thread_local! {
@@ -438,7 +438,7 @@ impl<'a> DirFiles<'a> {
     fn new(seg: &'a Seg) -> Self {
         DirFiles {
             seg,
-            list: cdb_common::sync::OnceLock::new(),
+            list: rdb_common::sync::OnceLock::new(),
         }
     }
 
@@ -753,13 +753,13 @@ mod tests {
     use crate::api::{Server, ServerConf};
     use crate::btree::BTreeSet;
     use crate::oracle::http;
-    use cdb_common::sync::Mutex;
-    use cdb_format::storage::MemStorage;
+    use rdb_common::sync::Mutex;
+    use rdb_format::storage::MemStorage;
     use serde_json::{json, Value as J};
 
     fn server(storage: Arc<dyn Storage>) -> Server {
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-        let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
             version: "9.5.7".into(),

@@ -1,6 +1,6 @@
 [package]
 license.workspace = true
-name = "cdb-cli"
+name = "rdb-cli"
 version.workspace = true
 edition.workspace = true
 
@@ -9,13 +9,13 @@ name = "ryntar"
 path = "src/main.rs"
 
 [dependencies]
-cdb-common.workspace = true
+rdb-common.workspace = true
 signal-hook.workspace = true
 crc32fast.workspace = true
 libc.workspace = true
-cdb-codec.workspace = true
-cdb-format.workspace = true
-cdb-engine.workspace = true
+rdb-codec.workspace = true
+rdb-format.workspace = true
+rdb-engine.workspace = true
 mimalloc = { workspace = true, optional = true }
 
 [features]

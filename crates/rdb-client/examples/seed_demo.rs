@@ -1,8 +1,8 @@
 //! Creates the index `demo-cities` the two report examples read, with a few documents.
 //!
-//!     cargo run -p ryntar-client --example seed_demo -- http://127.0.0.1:9200
+//!     cargo run -p rdb-client --example seed_demo -- http://127.0.0.1:9200
+use rdb_client::{Client, Error};
 use reqwest::Method;
-use ryntar_client::{Client, Error};
 
 /// Id, name, country, population (rounded figures, for the demo only).
 const CITIES: &[(&str, &str, &str, u64)] = &[

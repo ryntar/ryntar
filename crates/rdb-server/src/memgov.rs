@@ -1,6 +1,6 @@
 //! Memory governor: keeps the process under the memory it may use (the limit of its container, or the RAM).
 //!
-//! The memory budget (`cdb_common::mem`) counts what the caches and the large structures of a search hold. It
+//! The memory budget (`rdb_common::mem`) counts what the caches and the large structures of a search hold. It
 //! does not see the rest: documents being indexed, term maps of segment builds, parsed JSON, aggregation buckets,
 //! freed memory the allocator still keeps. In a small container that rest is larger than what is counted, and the
 //! kernel kills the process. So the governor works from both ends:
@@ -25,13 +25,13 @@
 //! ClickHouse's `operator new` or an error of PostgreSQL's `palloc` does. Every request of a client is such work
 //! ([`request`]) until it begins to change what others see ([`commit`], called where indices, the catalog and the state
 //! of the cluster are changed), as a transaction of PostgreSQL is until its critical section. Parts of it that change
-//! nothing may be stoppable after that too (the next document of a bulk). Critical sections ([`cdb_common::sync`]) and
+//! nothing may be stoppable after that too (the next document of a bulk). Critical sections ([`rdb_common::sync`]) and
 //! [`acknowledged`] work never are. Code within stoppable work may be left at any allocation: what it has to put back
 //! it puts back in a `Drop`.
 //!
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::{Condvar, Mutex, RwLock};
+use rdb_common::sync::{Condvar, Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -147,7 +147,7 @@ static LIVE: AtomicIsize = AtomicIsize::new(0);
 /// threads there are. With ten thousand connections the rest of each would be more memory than there is.
 #[inline]
 fn share() -> isize {
-    cdb_common::thread::share() as isize
+    rdb_common::thread::share() as isize
 }
 
 const DELTA_MAX: isize = 256 << 10;
@@ -190,7 +190,7 @@ pub fn allocated(n: isize) {
                 meter(sum);
             }
             LIVE.fetch_add(sum, Ordering::Relaxed);
-            cdb_common::holders::took(sum);
+            rdb_common::holders::took(sum);
         }
     });
 }
@@ -231,13 +231,13 @@ fn admitted(n: usize, more: isize) -> bool {
             Claim::Gone => {}
         }
     }
-    if STOPPABLE.get() && cdb_common::sync::is_firm() {
+    if STOPPABLE.get() && rdb_common::sync::is_firm() {
         // (it is only put off: the first allocation after the critical section is looked at)
         let _ = DELTA.try_with(|d| {
             let most = share() - 1;
             let sum = uncounted(d.get()) + more - most;
             LIVE.fetch_add(sum, Ordering::Relaxed);
-            cdb_common::holders::took(sum);
+            rdb_common::holders::took(sum);
             d.set(most);
         });
         meter(more);
@@ -282,7 +282,7 @@ fn claim(n: usize, more: isize) -> Claim {
     }
     if d != ENDED {
         let _ = DELTA.try_with(|d| d.set(0));
-        cdb_common::holders::took(sum);
+        rdb_common::holders::took(sum);
     }
     Claim::Taken
 }
@@ -355,7 +355,7 @@ fn metered(n: isize) {
                 std::thread::current().name().unwrap_or(""),
                 if must() { ", acknowledged" } else { "" },
                 if soon { ", stoppable" } else { "" },
-                if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                if rdb_common::sync::is_firm() { ", firm" } else { "" },
                 std::backtrace::Backtrace::force_capture()
             )
         });
@@ -429,9 +429,9 @@ thread_local! {
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// From now on a refused allocation ends the request that asked for it, where the program has an [`Allocator`] and is
-/// built with the permission `cdb-alloc` needs; otherwise the log says that a request may end the server.
+/// built with the permission `rdb-alloc` needs; otherwise the log says that a request may end the server.
 pub fn end_requests() {
-    let hooked = cdb_alloc::on_failure(|| {
+    let hooked = rdb_alloc::on_failure(|| {
         if !REFUSED.get() {
             last_words();
         }
@@ -445,7 +445,7 @@ pub fn end_requests() {
                     GOV.used(),
                     GOV.ceiling(),
                     if must() { ", acknowledged" } else { "" },
-                    if cdb_common::sync::is_firm() { ", firm" } else { "" },
+                    if rdb_common::sync::is_firm() { ", firm" } else { "" },
                     std::backtrace::Backtrace::force_capture()
                 );
             }
@@ -455,18 +455,18 @@ pub fn end_requests() {
             raise(e);
         }
     });
-    cdb_common::thread::at_end(thread_ends);
+    rdb_common::thread::at_end(thread_ends);
     // (an allocation this large is counted at once)
     let probe = std::hint::black_box(vec![1u8; 2 * DELTA_MAX as usize]);
     let ours = LIVE.load(Ordering::Relaxed) != 0;
     drop(probe);
     let missing = match (ours, hooked) {
         (true, true) => None,
-        (false, _) => Some("the global allocator of the program is not a cdb_server::Allocator"),
-        (_, false) => Some("built without RUSTC_BOOTSTRAP=cdb_alloc (see .cargo/config.toml)"),
+        (false, _) => Some("the global allocator of the program is not a rdb_server::Allocator"),
+        (_, false) => Some("built without RUSTC_BOOTSTRAP=rdb_alloc (see .cargo/config.toml)"),
     };
     if let Some(why) = missing {
-        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn,
             "a request that takes more memory than there is may end the server"; reason = why);
     }
     HOOKED.store(hooked, Ordering::Relaxed);
@@ -498,7 +498,7 @@ pub(crate) fn may_raise() -> bool {
 #[inline]
 fn may_end() -> bool {
     // (an unwinding out of a `Drop` that runs in another one ends the process)
-    !must() && !cdb_common::sync::is_firm() && !std::thread::panicking()
+    !must() && !rdb_common::sync::is_firm() && !std::thread::panicking()
 }
 
 /// Runs work that may be ended at any allocation (see the module documentation); the error arrives at [`guarded`].
@@ -969,14 +969,14 @@ impl Gov {
         while self.over(WAIT) || (*g > 0 && g.saturating_add(bytes) > room) {
             let now = Instant::now();
             // (one that was ended for the memory it holds gives it back now, and one whose client is gone)
-            if now >= end || cdb_common::holders::is_over() {
+            if now >= end || rdb_common::holders::is_over() {
                 return None;
             }
             if !waits {
                 // (as before every wait of a connection)
                 waits = true;
                 drop(g);
-                cdb_common::thread::shed_stack(crate::http::WAITS_WITH);
+                rdb_common::thread::shed_stack(crate::http::WAITS_WITH);
                 g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
                 continue;
             }
@@ -1130,7 +1130,7 @@ pub fn take(bytes: usize, what: &str) {
 
 /// What is made once and stays (a dictionary): [`take`] for the about `bytes` of it before the first use, and where it is
 /// made nothing is refused.
-pub fn once<T>(it: &'static cdb_common::sync::LazyLock<T>, there: &AtomicBool, bytes: usize, what: &str) -> &'static T {
+pub fn once<T>(it: &'static rdb_common::sync::LazyLock<T>, there: &AtomicBool, bytes: usize, what: &str) -> &'static T {
     if !there.load(Ordering::Relaxed) {
         take(bytes, what);
         granted(bytes);
@@ -1360,7 +1360,7 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
 
 /// Sets the sizes for `limit` and says so when the memory is less than the server can keep within.
 pub fn init(limit: usize, total: usize) -> Sizes {
-    cdb_common::btree::looks_with(|bytes| match bytes {
+    rdb_common::btree::looks_with(|bytes| match bytes {
         0 => {
             let looks = may_raise();
             tick("<map>");
@@ -1380,7 +1380,7 @@ pub fn init(limit: usize, total: usize) -> Sizes {
     let s = Sizes::of(limit, total);
     *SIZES.write().unwrap_or_else(|p| p.into_inner()) = s;
     if total < REACHABLE_TOTAL {
-        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn,
             "the memory of this container or machine is below the supported minimum: the server may be killed by the kernel under load; give it at least 256 MB (512 MB for merges and aggregations over more than a few hundred thousand documents)";
             available_bytes = total as u64, minimum_bytes = REACHABLE_TOTAL as u64);
     }
@@ -1433,10 +1433,10 @@ impl Governor {
             } else if short.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(100) {
                 // (what they had has to be given back before the next look)
                 short = Some(Instant::now() + Duration::from_millis(100));
-                let n = cdb_common::holders::end_largest(used.saturating_sub(c / 100 * (REFUSE - 4)));
+                let n = rdb_common::holders::end_largest(used.saturating_sub(c / 100 * (REFUSE - 4)));
                 if n > 0 {
                     crate::obs::count("connections_ended_for_memory_total", &[], n as u64);
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn,
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn,
                         "memory is short: connections that held the most were closed"; connections = n);
                 }
             }
@@ -1481,7 +1481,7 @@ pub fn pretend(total: usize) {
 /// The memory of the container or machine.
 fn total_memory() -> usize {
     match PRETENDED.load(Ordering::Relaxed) {
-        0 => cdb_common::sysinfo::total_memory() as usize,
+        0 => rdb_common::sysinfo::total_memory() as usize,
         n => n,
     }
 }
@@ -1500,7 +1500,7 @@ impl Probe {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(Probe {
             page: usize::try_from(page).ok().filter(|p| *p > 0)?,
-            cgroup: cdb_common::sysinfo::cgroups()
+            cgroup: rdb_common::sysinfo::cgroups()
                 .into_iter()
                 .find(|d| d.join("memory.max").exists()),
         })
@@ -1554,13 +1554,13 @@ mod tests {
 
     #[test]
     fn what_a_thread_took_is_counted_when_it_ends() {
-        cdb_common::thread::at_end(thread_ends);
+        rdb_common::thread::at_end(thread_ends);
         // (each less than it counts at once)
         let part = share() / 2;
         let run = |n: isize| {
             let before = LIVE.load(Ordering::Relaxed);
             for _ in 0..200 {
-                cdb_common::thread::spawn(move || allocated(n)).join().unwrap();
+                rdb_common::thread::spawn(move || allocated(n)).join().unwrap();
             }
             LIVE.load(Ordering::Relaxed) - before
         };
@@ -1684,7 +1684,7 @@ mod tests {
         let e = G.write_error(10);
         assert_eq!((e.status, e.typ.as_str()), (429, "es_rejected_execution_exception"));
         assert_eq!(G.refused_writes.load(Ordering::Relaxed), 1);
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.wait(Duration::from_secs(20)));
             std::thread::sleep(Duration::from_millis(20));
             assert!(!h.is_finished());
@@ -1704,7 +1704,7 @@ mod tests {
         let a = G.body(6 * MB, 10 * MB, soon).unwrap();
         let _b = G.body(4 * MB, 10 * MB, soon).unwrap();
         assert!(G.body(MB, 10 * MB, soon).is_none());
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             let h = s.spawn(|| G.body(5 * MB, 10 * MB, Duration::from_secs(20)).is_some());
             std::thread::sleep(Duration::from_millis(20));
             drop(a);

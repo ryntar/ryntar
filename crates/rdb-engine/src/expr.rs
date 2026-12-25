@@ -8,8 +8,8 @@
 //! Null semantics: arithmetic and comparisons with null yield null; division by zero yields null;
 //! AND/OR — three-valued logic; `If(c, a, b)` picks `b` when `c` is false or null.
 use crate::scan::SegmentView;
-use cdb_codec::Bitmap;
-use cdb_common::{Error, Result};
+use rdb_codec::Bitmap;
+use rdb_common::{Error, Result};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -398,7 +398,7 @@ impl ColSource for BlockSource<'_> {
         let Some(meta) = self.view.reader.column(col)? else {
             return Ok(Loaded::AllNull);
         };
-        if meta.ty == cdb_format::ColType::Keyword {
+        if meta.ty == rdb_format::ColType::Keyword {
             return Err(Error::invalid(format!(
                 "column {col} is a keyword column and cannot be used in arithmetic"
             )));
@@ -407,7 +407,7 @@ impl ColSource for BlockSource<'_> {
         if blk.all_null() {
             return Ok(Loaded::AllNull);
         }
-        cdb_common::stage::timed(cdb_common::stage::Stage::Decode, || blk.decode_f64(out))?;
+        rdb_common::stage::timed(rdb_common::stage::Stage::Decode, || blk.decode_f64(out))?;
         Ok(Loaded::Values(blk.validity()))
     }
 }
@@ -428,7 +428,7 @@ impl ColSource for GatherSource<'_> {
         let Some(meta) = self.view.reader.column(col)? else {
             return Ok(Loaded::AllNull);
         };
-        if meta.ty == cdb_format::ColType::Keyword {
+        if meta.ty == rdb_format::ColType::Keyword {
             return Err(Error::invalid(format!(
                 "column {col} is a keyword column and cannot be used in arithmetic"
             )));

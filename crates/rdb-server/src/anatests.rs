@@ -1,7 +1,7 @@
 //! Text analysis and the queries of token graphs against recorded answers of Elasticsearch.
 use crate::api::{Server, ServerConf};
 use crate::http::Request;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Value as J};
 
 /// An answer with what differs from run to run left out, and its keys in order.
@@ -31,9 +31,9 @@ fn es_recorded_answers() {
     let data: J = serde_json::from_str(include_str!("testdata/es_recorded_analysis.json")).unwrap();
     let dir = std::env::temp_dir().join(format!("anarec-{}", crate::util::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let fs = cdb_format::storage::LocalFs::with_options(&dir, false, false).unwrap();
-    let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-    let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+    let fs = rdb_format::storage::LocalFs::with_options(&dir, false, false).unwrap();
+    let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+    let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
     let conf = ServerConf {
         version: "9.5.7".into(),

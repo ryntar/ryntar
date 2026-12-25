@@ -25,8 +25,8 @@
 //! trailer is longer than that), which the reader checks once per block.
 
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::Arc;
-use cdb_format::storage::{Mapped, Storage, StorageWrite};
+use rdb_common::sync::Arc;
+use rdb_format::storage::{Mapped, Storage, StorageWrite};
 use roaring::RoaringBitmap;
 
 pub const MAGIC: &[u8; 8] = b"RTXD0003";
@@ -583,7 +583,7 @@ impl<'a> TextWriter<'a> {
 impl Drop for TextWriter<'_> {
     fn drop(&mut self) {
         (self.main, self.pos, self.dict) = (None, None, None);
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         let all = [
             (self.pos_spilled, &self.pos_tmp),
             (self.dict_spilled, &self.dict_tmp),
@@ -1241,7 +1241,7 @@ mod tests {
     fn index_file_bytes_are_pinned() {
         let mut got = Vec::new();
         for (terms, docs) in [(300usize, 40u32), (80_000, 30)] {
-            let st = cdb_format::storage::MemStorage::new();
+            let st = rdb_format::storage::MemStorage::new();
             let rows = docs as usize;
             let norms: Vec<u8> = (0..rows).map(|r| (r % 200) as u8 + 1).collect();
             let present: RoaringBitmap = (0..docs).collect();

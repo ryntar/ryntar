@@ -4,7 +4,7 @@ use crate::analysis::Registry;
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef};
 use crate::textfmt::{encode_positions, PostingsCursor, TermInfo, TextFile, TextWriter};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use std::collections::HashMap;
 
 /// Term → postings while an index is built (FxHash: the terms are not chosen by an adversary that could
@@ -40,7 +40,7 @@ impl Postings {
 
 /// Length norms of a field by row, in the mapped index file.
 pub struct Norms {
-    map: cdb_common::sync::Arc<dyn cdb_format::storage::Mapped>,
+    map: rdb_common::sync::Arc<dyn rdb_format::storage::Mapped>,
     off: usize,
     len: usize,
 }
@@ -59,9 +59,9 @@ pub struct TextField {
     file: TextFile,
     /// postings decoded so far, by term number. Entries are only added, never replaced or removed, so a
     /// reference to a boxed `Postings` stays valid while the index lives.
-    postings: cdb_common::sync::Mutex<HashMap<u32, Box<Postings>>>,
+    postings: rdb_common::sync::Mutex<HashMap<u32, Box<Postings>>>,
     /// the key of the index in [`crate::index::STRUCTS`], which is told of the postings decoded later
-    pub cache_key: cdb_common::sync::OnceLock<(u64, u8, u32)>,
+    pub cache_key: rdb_common::sync::OnceLock<(u64, u8, u32)>,
     /// encoded length norm per row (0 — no field)
     pub norms: Norms,
     pub doc_count: u64,
@@ -165,7 +165,7 @@ struct Part {
     sum_ttf: u64,
 }
 
-fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<cdb_common::sync::Arc<crate::analysis::Analyzer>> {
+fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<rdb_common::sync::Arc<crate::analysis::Analyzer>> {
     match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => reg.get(analyzer),
         _ => reg.get("keyword"),
@@ -263,7 +263,7 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         Some(toks) => shingles(shingle, &toks, |term, w| f(term, w[0].pos)),
         // (a text that was there before the field, which Elasticsearch does not index at all, or that came with more
         // memory than there is now)
-        None => cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
+        None => rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
     });
 }
 
@@ -405,7 +405,7 @@ fn wr_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 /// Writes postings, sorted by term, as the run file `p`.
-fn write_run(storage: &dyn cdb_format::storage::Storage, p: String, list: Vec<(String, Acc)>) -> EsResult<String> {
+fn write_run(storage: &dyn rdb_format::storage::Storage, p: String, list: Vec<(String, Acc)>) -> EsResult<String> {
     // (a run is read back by the same build and deleted)
     let mut w = storage.create_scratch(&p)?;
     let mut buf = Vec::with_capacity(1 << 20);
@@ -435,7 +435,7 @@ fn write_run(storage: &dyn cdb_format::storage::Storage, p: String, list: Vec<(S
 
 /// Sequential reader of a run file.
 struct Run<'a> {
-    storage: &'a dyn cdb_format::storage::Storage,
+    storage: &'a dyn rdb_format::storage::Storage,
     path: String,
     size: u64,
     off: u64,
@@ -446,7 +446,7 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn open(storage: &'a dyn cdb_format::storage::Storage, path: String, piece: usize) -> EsResult<Run<'a>> {
+    fn open(storage: &'a dyn rdb_format::storage::Storage, path: String, piece: usize) -> EsResult<Run<'a>> {
         let size = storage.size(&path)?;
         Ok(Run {
             storage,
@@ -526,7 +526,7 @@ impl TextField {
         reg: &Registry,
         rows: u32,
         get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
-        storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
+        storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
         path: &str,
     ) -> EsResult<()> {
         Self::build_to_with(
@@ -547,7 +547,7 @@ impl TextField {
         reg: &Registry,
         rows: u32,
         get: &(dyn Fn(u32) -> EsResult<Option<Vec<Arc<str>>>> + Sync),
-        storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
+        storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
         path: &str,
         run_bytes: usize,
         window: u32,
@@ -561,7 +561,7 @@ impl TextField {
         let mut held = 0usize;
         let mut runs: Vec<String> = Vec::new();
         // every run file of the build, also of one that fails
-        let written: cdb_common::sync::Mutex<Vec<String>> = Default::default();
+        let written: rdb_common::sync::Mutex<Vec<String>> = Default::default();
         let write = |name: String, list: Vec<(String, Acc)>| -> EsResult<String> {
             let p = format!("{path}.{name}.tmp");
             written.lock().unwrap_or_else(|p| p.into_inner()).push(p.clone());
@@ -640,7 +640,7 @@ impl TextField {
 
 /// Writes the index file from the postings in memory (`map`) or, when there are runs, by merging the runs.
 fn write_index(
-    storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>,
+    storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>,
     path: &str,
     approximate: bool,
     st: Stats,
@@ -1015,7 +1015,7 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
     // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
     // copy of the text), so it is released as the rows are analysed
     const CHUNK: usize = 64;
-    type Chunk = cdb_common::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
+    type Chunk = rdb_common::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
     let picker = TextPicker::new(cx.child, &fields);
     let rows: Vec<Vec<Option<Vec<Arc<str>>>>> = (0..n)
         .into_par_iter()
@@ -1125,7 +1125,7 @@ pub(crate) fn merge_indexes(cx: &crate::segparts::MergeCx<'_>) -> EsResult<()> {
 /// dictionaries) the sources' postings in source order with rows mapped, dropped rows left out, positions
 /// copied as they are encoded; norms and `present` mapped; statistics recomputed.
 fn merge_field(
-    storage: &dyn cdb_format::storage::Storage,
+    storage: &dyn rdb_format::storage::Storage,
     path: &str,
     srcs: &[TextFile],
     rm: &crate::segparts::RowMap,
@@ -1225,9 +1225,9 @@ pub(crate) const POSITION_GAP: u32 = 100;
 /// for a search over many terms at once ([`crate::multiterm::TermMatcher::codes`]).
 #[derive(Default)]
 pub struct PackedTerms {
-    chunks: Vec<cdb_common::sync::Arc<cdb_format::StrVec>>,
+    chunks: Vec<rdb_common::sync::Arc<rdb_format::StrVec>>,
     /// the chunk being filled
-    open: cdb_format::StrVec,
+    open: rdb_format::StrVec,
     n: usize,
 }
 
@@ -1257,7 +1257,7 @@ impl PackedTerms {
         let c = std::mem::take(&mut self.open);
         let (offsets, bytes) = c.arrow_buffers();
         self.chunks
-            .push(cdb_common::sync::Arc::new(cdb_format::StrVec::from_parts(
+            .push(rdb_common::sync::Arc::new(rdb_format::StrVec::from_parts(
                 offsets.to_vec(),
                 bytes.to_vec(),
             )));
@@ -1267,7 +1267,7 @@ impl PackedTerms {
         if !self.open.is_empty() {
             self.seal();
         }
-        self.open = cdb_format::StrVec::default();
+        self.open = rdb_format::StrVec::default();
         self.chunks.shrink_to_fit();
     }
 
@@ -1345,7 +1345,7 @@ impl TextField {
     }
 
     /// Opens an index file (an error for a file of an older format, which the caller rebuilds).
-    pub fn open(storage: cdb_common::sync::Arc<dyn cdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
+    pub fn open(storage: rdb_common::sync::Arc<dyn rdb_format::storage::Storage>, path: &str) -> EsResult<TextField> {
         let file = TextFile::open(&*storage, path)?.ok_or_else(|| {
             crate::error::EsError::new(
                 500,
@@ -1360,8 +1360,8 @@ impl TextField {
             sum_ttf: file.sum_ttf,
             present: file.present()?,
             file,
-            postings: cdb_common::sync::Mutex::new(HashMap::new()),
-            cache_key: cdb_common::sync::OnceLock::new(),
+            postings: rdb_common::sync::Mutex::new(HashMap::new()),
+            cache_key: rdb_common::sync::OnceLock::new(),
         })
     }
 
@@ -1398,7 +1398,7 @@ impl TextField {
     /// All terms in dictionary order, for queries that look at the whole dictionary (fuzzy, wildcard, regexp,
     /// statistics). Read on first use and kept in the cache next to the index, under its own key, so the
     /// cache can drop it alone.
-    pub fn terms(&self) -> EsResult<cdb_common::sync::Arc<PackedTerms>> {
+    pub fn terms(&self) -> EsResult<rdb_common::sync::Arc<PackedTerms>> {
         let read = || -> EsResult<(PackedTerms, usize)> {
             let mut out = PackedTerms::default();
             let mut it = self.file.all_terms();
@@ -1412,13 +1412,13 @@ impl TextField {
         };
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 12, k.2), read),
-            None => read().map(|x| cdb_common::sync::Arc::new(x.0)),
+            None => read().map(|x| rdb_common::sync::Arc::new(x.0)),
         }
     }
 
     /// The characters of every one of `terms` ([`TextField::terms`]) as sets ([`crate::multiterm::letters`]), for fuzzy
     /// searches; built on first use and kept like the terms.
-    pub fn letters(&self, terms: &PackedTerms) -> EsResult<cdb_common::sync::Arc<crate::multiterm::LetterSets>> {
+    pub fn letters(&self, terms: &PackedTerms) -> EsResult<rdb_common::sync::Arc<crate::multiterm::LetterSets>> {
         let build = || -> EsResult<(crate::multiterm::LetterSets, usize)> {
             let sets = crate::multiterm::LetterSets::of(terms.iter(), terms.n);
             let w = sets.heap_bytes();
@@ -1426,7 +1426,7 @@ impl TextField {
         };
         match self.cache_key.get() {
             Some(k) => crate::index::STRUCTS.get_or_build((k.0, 18, k.2), build),
-            None => build().map(|x| cdb_common::sync::Arc::new(x.0)),
+            None => build().map(|x| rdb_common::sync::Arc::new(x.0)),
         }
     }
 
@@ -1916,14 +1916,14 @@ mod tests {
                 want.entry(t).or_default().push((r as u32, p));
             }
         }
-        let st: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
-            cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::new());
+        let st: rdb_common::sync::Arc<dyn rdb_format::storage::Storage> =
+            rdb_common::sync::Arc::new(rdb_format::storage::MemStorage::new());
         let mut files = Vec::new();
         for (run, window, name) in [(usize::MAX, 4096, "a"), (2000, 100, "b"), (1, 7, "c"), (1, 4096, "d")] {
             // (as the flush does: each row is given out once)
-            let left: Vec<cdb_common::sync::Mutex<_>> = rows
+            let left: Vec<rdb_common::sync::Mutex<_>> = rows
                 .iter()
-                .map(|r| cdb_common::sync::Mutex::new(Some(r.clone())))
+                .map(|r| rdb_common::sync::Mutex::new(Some(r.clone())))
                 .collect();
             let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
                 Ok(left[r as usize].lock().unwrap().take().expect("a row asked for twice"))
@@ -1991,8 +1991,8 @@ mod tests {
     /// Long postings (several blocks, frequencies above one, rows near the end) survive the block encoding.
     #[test]
     fn long_postings_roundtrip() {
-        let st: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
-            cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::new());
+        let st: rdb_common::sync::Arc<dyn rdb_format::storage::Storage> =
+            rdb_common::sync::Arc::new(rdb_format::storage::MemStorage::new());
         let rows = 1_000_003u32;
         let norms: Vec<u8> = (0..rows).map(|r| (r % 200) as u8 + 1).collect();
         let present: roaring::RoaringBitmap = (0..rows).collect();

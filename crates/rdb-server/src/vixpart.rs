@@ -41,9 +41,9 @@ use crate::mapping::FieldDef;
 use crate::multival::{MultiCol, MvVals};
 use crate::segparts::{BuildCx, MergeCx, PartOut, Rebuild, RebuildCx, RowMap, SegPart};
 use crate::vix::{f64_key, KeyCounts, ValueIndex, VxCursor, VxKind, VxWriter};
-use cdb_common::sync::{Arc, Mutex};
-use cdb_format::storage::{Mapped, Storage};
-use cdb_format::{ColType, SegmentReader};
+use rdb_common::sync::{Arc, Mutex};
+use rdb_format::storage::{Mapped, Storage};
+use rdb_format::{ColType, SegmentReader};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::cmp::Reverse;
@@ -479,7 +479,7 @@ struct DictWalk<'a> {
     dict: crate::col::KwDict<'a>,
     chunks: usize,
     c: usize,
-    ch: Option<Arc<cdb_format::StrVec>>,
+    ch: Option<Arc<rdb_format::StrVec>>,
     i: usize,
     code: usize,
 }
@@ -921,12 +921,12 @@ mod tests {
     use crate::btree::BTreeSet;
     use crate::index::{Dv, Index};
     use crate::oracle::http;
-    use cdb_format::storage::MemStorage;
+    use rdb_format::storage::MemStorage;
     use serde_json::{json, Map, Value as J};
 
     fn server(storage: Arc<dyn Storage>) -> Server {
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-        let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
             version: "9.5.7".into(),
@@ -1357,7 +1357,7 @@ mod tests {
 
     /// Flush and merge of `RYNTAR_VX_BENCH_DOCS` (default 2 000 000) documents with 8 indexed columns, with and
     /// without the value index part: load and merge times, the part's own time, bytes per value.
-    /// `cargo test --release -p cdb-server bench_value_index -- --ignored --nocapture`
+    /// `cargo test --release -p rdb-server bench_value_index -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench_value_index() {

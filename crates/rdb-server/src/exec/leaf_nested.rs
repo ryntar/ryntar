@@ -21,7 +21,7 @@ use crate::index::{Seg, SegState};
 use crate::mapping::FType;
 use crate::nested::{inside, join_rows, not_inside, not_nested, NestedQ, ScoreMode};
 use crate::query::{ShardCtx, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
 

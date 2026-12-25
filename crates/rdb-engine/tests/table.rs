@@ -1,19 +1,19 @@
 //! Table: atomic publication, idempotent loading, deletes, merges, crash recovery, sharding.
 mod common;
-use cdb_common::hash::hash_u64;
-use cdb_common::mem::MemoryBudget;
-use cdb_common::Error;
-use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
-use cdb_engine::naive::NaiveTable;
-use cdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::{col, TableSchema, Value};
-use cdb_engine::table::{route, Table, TableOptions};
-use cdb_engine::text::Utf8Policy;
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Array, Batch, Expr, Pred};
-use cdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage};
-use cdb_format::{BlockCache, ColType, StrVec};
 use common::*;
+use rdb_common::hash::hash_u64;
+use rdb_common::mem::MemoryBudget;
+use rdb_common::Error;
+use rdb_engine::agg::{AggArg, AggFunc, AggSpec};
+use rdb_engine::naive::NaiveTable;
+use rdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::{col, TableSchema, Value};
+use rdb_engine::table::{route, Table, TableOptions};
+use rdb_engine::text::Utf8Policy;
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::{Array, Batch, Expr, Pred};
+use rdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage};
+use rdb_format::{BlockCache, ColType, StrVec};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -220,7 +220,7 @@ fn parallel_loading_from_several_threads() {
     let table = new_table(st, 4);
     let parts: Vec<Vec<Vec<Value>>> = (0..8).map(|i| gen_rows(700, 100 + i, &format!("p{i}-"))).collect();
     let txn = table.begin();
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for p in &parts {
             let txn = &txn;
             s.spawn(move || txn.stage(&batch(p)).unwrap());
@@ -273,7 +273,7 @@ fn deletes_and_compaction() {
         limit: 20,
         columns: vec![3],
     };
-    let via_old = cdb_engine::query::exec_topn(table.ctx(), table.schema(), &snap.segments(None).unwrap(), &q).unwrap();
+    let via_old = rdb_engine::query::exec_topn(table.ctx(), table.schema(), &snap.segments(None).unwrap(), &q).unwrap();
     assert_eq!(via_old, model.naive().topn(&q));
     drop(snap);
     assert!(
@@ -340,7 +340,7 @@ fn merge_concurrent_with_deletes_and_writes() {
         .iter()
         .map(|e| e.id)
         .collect();
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         let t = &table;
         let h = s.spawn(move || t.compact(0, &ids).unwrap());
         std::thread::sleep(std::time::Duration::from_millis(60));
@@ -423,7 +423,7 @@ fn crash_at_random_point_leaves_no_trace() {
     };
     type Op = (
         &'static str,
-        Box<dyn Fn(&Table) -> cdb_common::Result<()>>,
+        Box<dyn Fn(&Table) -> rdb_common::Result<()>>,
         Box<dyn Fn(&mut Model)>,
     );
     let nr = new_rows.clone();
@@ -534,7 +534,7 @@ fn crash_at_random_point_leaves_no_trace() {
 
 #[test]
 fn crash_recovery_on_local_disk() {
-    let dir = std::env::temp_dir().join(format!("cdb-crash-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rdb-crash-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let fs: Arc<dyn Storage> = Arc::new(LocalFs::with_options(&dir, false, false).unwrap());
     let rows = gen_rows(800, 8, "d-");
@@ -567,7 +567,7 @@ fn text_policies_and_ingest_errors() {
     let schema = TableSchema::new(
         vec![
             col(0, "k", ColType::Keyword),
-            cdb_engine::schema::ColumnDef {
+            rdb_engine::schema::ColumnDef {
                 nfc: true,
                 ..col(1, "name", ColType::Keyword)
             },
@@ -812,9 +812,9 @@ struct TrickyStorage {
     unreadable: std::sync::Mutex<Option<String>>,
 }
 impl TrickyStorage {
-    fn check(&self, path: &str) -> cdb_common::Result<()> {
+    fn check(&self, path: &str) -> rdb_common::Result<()> {
         match &*self.unreadable.lock().unwrap() {
-            Some(p) if path.contains(p.as_str()) => Err(cdb_common::Error::io(
+            Some(p) if path.contains(p.as_str()) => Err(rdb_common::Error::io(
                 path,
                 std::io::Error::other("injected read error (EIO)"),
             )),
@@ -823,42 +823,42 @@ impl TrickyStorage {
     }
 }
 impl Storage for TrickyStorage {
-    fn open_read(&self, path: &str) -> cdb_common::Result<Option<Arc<dyn cdb_format::storage::ReadAt>>> {
+    fn open_read(&self, path: &str) -> rdb_common::Result<Option<Arc<dyn rdb_format::storage::ReadAt>>> {
         self.check(path)?;
         self.inner.open_read(path)
     }
-    fn read_at(&self, path: &str, offset: u64, len: usize) -> cdb_common::Result<Vec<u8>> {
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
         self.check(path)?;
         self.inner.read_at(path, offset, len)
     }
-    fn read_all(&self, path: &str) -> cdb_common::Result<Vec<u8>> {
+    fn read_all(&self, path: &str) -> rdb_common::Result<Vec<u8>> {
         self.check(path)?;
         self.inner.read_all(path)
     }
-    fn size(&self, path: &str) -> cdb_common::Result<u64> {
+    fn size(&self, path: &str) -> rdb_common::Result<u64> {
         self.check(path)?;
         self.inner.size(path)
     }
-    fn exists(&self, path: &str) -> cdb_common::Result<bool> {
+    fn exists(&self, path: &str) -> rdb_common::Result<bool> {
         self.inner.exists(path)
     }
-    fn create(&self, path: &str) -> cdb_common::Result<Box<dyn cdb_format::storage::StorageWrite>> {
+    fn create(&self, path: &str) -> rdb_common::Result<Box<dyn rdb_format::storage::StorageWrite>> {
         self.inner.create(path)
     }
-    fn rename(&self, from: &str, to: &str) -> cdb_common::Result<()> {
+    fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
         self.inner.rename(from, to)?;
         if to.ends_with("/CURRENT") && self.lie_about_current.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(cdb_common::Error::io(
+            return Err(rdb_common::Error::io(
                 to,
                 std::io::Error::other("injected: rename applied, acknowledgement lost"),
             ));
         }
         Ok(())
     }
-    fn delete(&self, path: &str) -> cdb_common::Result<()> {
+    fn delete(&self, path: &str) -> rdb_common::Result<()> {
         self.inner.delete(path)
     }
-    fn list(&self, dir: &str) -> cdb_common::Result<Vec<String>> {
+    fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
         self.inner.list(dir)
     }
 }
@@ -867,7 +867,7 @@ impl Storage for TrickyStorage {
 /// commit point, so a published manifest version is never written twice.
 #[test]
 fn publish_failures_never_desync_memory_from_current() {
-    use cdb_format::manifest;
+    use rdb_format::manifest;
     use std::sync::atomic::Ordering;
     let st = Arc::new(TrickyStorage {
         inner: Arc::new(MemStorage::new()),

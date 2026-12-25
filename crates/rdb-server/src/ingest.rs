@@ -514,9 +514,9 @@ fn java_replacement(java: &str, groups: usize) -> String {
     out
 }
 
-type Regexes = crate::util::Compiled<cdb_common::sync::Arc<crate::util::Groups>>;
-static REGEXES: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<Regexes>> =
-    cdb_common::sync::LazyLock::new(Default::default);
+type Regexes = crate::util::Compiled<rdb_common::sync::Arc<crate::util::Groups>>;
+static REGEXES: rdb_common::sync::LazyLock<rdb_common::sync::Mutex<Regexes>> =
+    rdb_common::sync::LazyLock::new(Default::default);
 
 /// Forgets compiled expressions, for the governor (which does not wait for them); about how many bytes.
 pub fn shrink_regexes(bytes: usize) -> usize {
@@ -524,8 +524,8 @@ pub fn shrink_regexes(bytes: usize) -> usize {
 }
 
 /// Compiles a processor regex once and reuses it across documents (bounded cache).
-pub(crate) fn cached_regex(pattern: &str) -> Result<cdb_common::sync::Arc<crate::util::Groups>, regex::Error> {
-    use cdb_common::sync::Arc;
+pub(crate) fn cached_regex(pattern: &str) -> Result<rdb_common::sync::Arc<crate::util::Groups>, regex::Error> {
+    use rdb_common::sync::Arc;
     let cache = &*REGEXES;
     if let Some(re) = cache.lock().ok().and_then(|c| c.get(pattern)) {
         return Ok(re);
@@ -539,7 +539,7 @@ pub(crate) fn cached_regex(pattern: &str) -> Result<cdb_common::sync::Arc<crate:
 }
 
 /// What takes the characters `trim` (as in the brackets of an expression) from both ends of a text.
-pub(crate) fn trimmer(trim: &str) -> Result<cdb_common::sync::Arc<crate::util::Groups>, String> {
+pub(crate) fn trimmer(trim: &str) -> Result<rdb_common::sync::Arc<crate::util::Groups>, String> {
     cached_regex(&format!("^[{trim}]+|[{trim}]+$")).map_err(|e| e.to_string())
 }
 
@@ -1993,7 +1993,7 @@ struct Psl {
 }
 
 fn psl() -> &'static Psl {
-    static PSL: cdb_common::sync::OnceLock<Psl> = cdb_common::sync::OnceLock::new();
+    static PSL: rdb_common::sync::OnceLock<Psl> = rdb_common::sync::OnceLock::new();
     PSL.get_or_init(|| {
         let mut p = Psl {
             rules: Default::default(),
@@ -3206,7 +3206,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         })?,
         (None, Some(p)) => {
             validate(p)?;
-            cdb_common::sync::Arc::new(p.clone())
+            rdb_common::sync::Arc::new(p.clone())
         }
         (None, None) => return Err(bad("required property [pipeline] is missing")),
     };

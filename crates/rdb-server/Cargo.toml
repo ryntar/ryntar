@@ -1,6 +1,6 @@
 [package]
 license.workspace = true
-name = "cdb-server"
+name = "rdb-server"
 version.workspace = true
 edition.workspace = true
 
@@ -12,12 +12,12 @@ test = false
 
 [dependencies]
 libm = "0.2"
-cdb-common = { workspace = true, features = ["serde"] }
-cdb-alloc.workspace = true
-cdb-codec.workspace = true
-cdb-format.workspace = true
-cdb-engine.workspace = true
-cdb-kv = { path = "../cdb-kv" }
+rdb-common = { workspace = true, features = ["serde"] }
+rdb-alloc.workspace = true
+rdb-codec.workspace = true
+rdb-format.workspace = true
+rdb-engine.workspace = true
+rdb-kv = { path = "../rdb-kv" }
 roaring.workspace = true
 # the batches of the journal
 lz4_flex.workspace = true

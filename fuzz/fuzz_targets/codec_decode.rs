@@ -1,6 +1,6 @@
 #![no_main]
 //! Integer and double codecs on arbitrary bytes: an error is acceptable; a panic or out-of-bounds access is not.
-use cdb_codec::{double, int};
+use rdb_codec::{double, int};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

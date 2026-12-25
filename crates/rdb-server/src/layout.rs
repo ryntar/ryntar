@@ -628,7 +628,7 @@ fn ask<'a>(srv: &Server, nodes: impl IntoIterator<Item = &'a Member>, what: Ask)
         Ask::Info => "/_internal/node/info",
         Ask::Stats => "/_internal/node/stats",
     };
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = nodes
             .into_iter()
             .map(|m| {

@@ -7,7 +7,7 @@ use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, limits, ShardCtx, Q};
 use crate::script;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
@@ -4104,7 +4104,7 @@ fn ignored_column(st: &SegState) -> (Arc<Dv>, Arc<crate::index::MultiCol>) {
     let m = crate::index::MultiCol::from_parts(&mrows, &offs, &crate::index::MvData::K(vals));
     let dv = Dv::K {
         codes,
-        valid: Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i])),
+        valid: Some(rdb_codec::Bitmap::from_fn(rows, |i| has[i])),
         dict: Arc::new(dict),
     };
     (Arc::new(dv), Arc::new(m))
@@ -4315,7 +4315,7 @@ fn filled_column(
     let value = |r: usize| dv.and_then(|dv| dv.f64(r)).or(fill);
     let valid = fill
         .is_none()
-        .then(|| cdb_codec::Bitmap::from_fn(n, |r| value(r).is_some()));
+        .then(|| rdb_codec::Bitmap::from_fn(n, |r| value(r).is_some()));
     let vals = (0..n).map(|r| value(r).unwrap_or(0.0) - shift).collect();
     let multi = multi.map(|m| {
         let mut further: Vec<(u32, f64)> = Vec::new();
@@ -4804,8 +4804,8 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
 
 /// Numeric column as slices (without matching on the variant for every row).
 enum NumCol<'a> {
-    F(&'a [f64], Option<&'a cdb_codec::Bitmap>),
-    I(&'a [i64], Option<&'a cdb_codec::Bitmap>),
+    F(&'a [f64], Option<&'a rdb_codec::Bitmap>),
+    I(&'a [i64], Option<&'a rdb_codec::Bitmap>),
     None,
 }
 
@@ -4878,7 +4878,7 @@ pub(crate) fn met_add_run(m: &mut Met, kind: MetricKind, vals: &[f64], rows: &[u
 fn ext_add_ints(
     m: &mut crate::aggmath::ExtMet,
     vals: &[i64],
-    valid: Option<&cdb_codec::Bitmap>,
+    valid: Option<&rdb_codec::Bitmap>,
     rows: impl Iterator<Item = u32> + Clone,
 ) {
     /// Below this magnitude every integer is a double, and sums of such integers are exact.

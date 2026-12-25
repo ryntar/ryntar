@@ -4,8 +4,8 @@
 //! Why a custom one rather than hyper/tokio: request handlers are synchronous computations on the core pool (rayon);
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
 use crate::tls::{self, Tls};
-use cdb_common::log::{Level, Module};
-use cdb_common::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use rdb_common::log::{Level, Module};
+use rdb_common::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -107,7 +107,7 @@ struct SentGuard {
 
 impl Drop for SentGuard {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         if std::thread::panicking() {
             return;
         }
@@ -366,7 +366,7 @@ impl Gate {
                 return Admit::Rejected;
             }
             // (one that is ended for what it holds does not wait for its turn, nor one whose client is gone)
-            if cdb_common::holders::is_over() {
+            if rdb_common::holders::is_over() {
                 s.1 -= 1;
                 return Admit::Rejected;
             }
@@ -380,7 +380,7 @@ impl Gate {
             if !slim && s.0 >= self.limits.max_inflight {
                 slim = true;
                 drop(s);
-                cdb_common::thread::shed_stack(WAITS_WITH);
+                rdb_common::thread::shed_stack(WAITS_WITH);
                 match self.state.lock() {
                     Ok(g) => s = g,
                     Err(_) => return Admit::Rejected,
@@ -492,7 +492,7 @@ struct Timed<S> {
     expired: bool,
     /// Bytes that came for the request, as long as nothing else has counted them.
     taken: Option<usize>,
-    /// They were more than one of many connections may hold while memory is short ([`cdb_common::holders`]).
+    /// They were more than one of many connections may hold while memory is short ([`rdb_common::holders`]).
     refused: bool,
     /// The reader of the request has been told so.
     told: bool,
@@ -523,9 +523,9 @@ impl<S: Slim> Timed<S> {
     fn rest(&mut self, buf: &mut [u8], waited: bool) {
         if !self.slim && (waited || crate::memgov::is_short()) {
             self.slim = true;
-            cdb_common::thread::shed(buf);
+            rdb_common::thread::shed(buf);
             self.s.slim();
-            cdb_common::thread::shed_stack(WAITS_WITH);
+            rdb_common::thread::shed_stack(WAITS_WITH);
         }
     }
 }
@@ -609,7 +609,7 @@ impl Write for Sock {
             if e.kind() != std::io::ErrorKind::WouldBlock {
                 return Err(e);
             }
-            cdb_common::thread::shed_stack(WAITS_WITH);
+            rdb_common::thread::shed_stack(WAITS_WITH);
         }
         (&*self.0).write(buf)
     }
@@ -638,7 +638,7 @@ impl<S: Read + Slim> Read for Timed<S> {
                     // request or its turn, it has that much meanwhile)
                     if let Some(t) = &mut self.taken {
                         *t += n;
-                        if !cdb_common::holders::fits(*t, crate::memgov::is_short) {
+                        if !rdb_common::holders::fits(*t, crate::memgov::is_short) {
                             // (these came and are given on: what is still to come is counted by them)
                             (self.refused, self.taken) = (true, None);
                         }
@@ -867,14 +867,14 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         t.idle_until = Instant::now() + limits.idle_timeout;
         (t.refused, t.told, t.slim) = (false, false, false);
         t.taken = Some(0);
-        cdb_common::holders::is(0);
+        rdb_common::holders::is(0);
         // (a thread keeps the pages its stack once had, and thousands of them wait here)
         let keep = if crate::memgov::is_short() {
             WAITS_WITH
         } else {
             256 << 10
         };
-        cdb_common::thread::shed_stack(keep);
+        rdb_common::thread::shed_stack(keep);
     }
     match r.fill_buf() {
         Ok([]) | Err(_) => return Err(ReadErr::Closed),
@@ -953,7 +953,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
             .next()
             .is_some_and(crate::auth::is_cluster_secret);
     if node {
-        cdb_common::holders::keep();
+        rdb_common::holders::keep();
         // (what came with its first bytes was counted before it was known whose they are)
         let t = r.get_mut();
         (t.taken, t.refused, t.told) = (None, false, false);
@@ -1135,7 +1135,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
             room.grow(body.len() + out.len(), 2 * limits.max_body)?;
             if room.held.is_none()
                 && !node
-                && !cdb_common::holders::fits(body.len() + out.len(), crate::memgov::is_short)
+                && !rdb_common::holders::fits(body.len() + out.len(), crate::memgov::is_short)
             {
                 return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(out.len()))));
             }
@@ -1146,8 +1146,8 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
     // times the bytes that came: it is counted before it is made)
     let size = weight(&target, &headers) + body.capacity();
     if !node {
-        cdb_common::holders::is(size);
-        let refused = r.get_ref().refused || !cdb_common::holders::fits(size, crate::memgov::is_short);
+        rdb_common::holders::is(size);
+        let refused = r.get_ref().refused || !rdb_common::holders::fits(size, crate::memgov::is_short);
         if refused && room.held.is_none() {
             return Err(ReadErr::Busy(Box::new(crate::memgov::too_much_held(size))));
         }
@@ -1173,7 +1173,7 @@ struct Room {
     held: Option<crate::memgov::BodyRoom>,
     bytes: usize,
     /// (bodies have a limit of their own together: those let in are not ended)
-    _busy: Option<cdb_common::holders::Busy>,
+    _busy: Option<rdb_common::holders::Busy>,
 }
 
 impl Room {
@@ -1185,12 +1185,12 @@ impl Room {
         let want = total.max(self.bytes * 2).min(max.max(total));
         self.held = None;
         // (what is here already is held while it waits for more, in no room any more: it may be ended for that)
-        let waits = cdb_common::holders::waits(self.bytes.min(total));
+        let waits = rdb_common::holders::waits(self.bytes.min(total));
         let held = crate::memgov::admit_body(want).map_err(|e| ReadErr::Busy(Box::new(e)));
         drop(waits);
         self.held = held?;
         crate::memgov::granted(want);
-        self._busy.get_or_insert_with(cdb_common::holders::busy);
+        self._busy.get_or_insert_with(rdb_common::holders::busy);
         self.bytes = want;
         Ok(())
     }
@@ -1411,7 +1411,7 @@ fn gzip_parts(body: &[u8], pool: Option<&rayon::ThreadPool>) -> Option<Vec<Vec<u
         .clamp(1, 8)
         .min(parts.len());
     let per = parts.len().div_ceil(threads);
-    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = cdb_common::thread::scope(|sc| {
+    let done: Vec<Option<Vec<(Vec<u8>, Crc)>>> = rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = parts
             .chunks(per)
             .enumerate()
@@ -1639,7 +1639,7 @@ fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate
         Ok(c) => talk(c, handler, gate, limits, spare),
         Err(e) => {
             crate::obs::count("tls_handshake_failures_total", &[], 1);
-            cdb_common::log!(Module::Core, Level::Debug, "TLS handshake failed"; error = e.to_string().as_str());
+            rdb_common::log!(Module::Core, Level::Debug, "TLS handshake failed"; error = e.to_string().as_str());
         }
     }
 }
@@ -1758,7 +1758,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             }
             Admit::Ok => {
                 let h = handler.clone();
-                let _busy = counted.then(cdb_common::holders::busy);
+                let _busy = counted.then(rdb_common::holders::busy);
                 let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&req))).unwrap_or_else(panicked);
                 if counted {
                     gate.leave();
@@ -1773,7 +1773,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         // (the client may take the answer as slowly as it likes: only that is held meanwhile)
         let method = req.method;
         drop((req.path, req.query, req.headers, req.body, _room));
-        cdb_common::holders::is(resp.body.len());
+        rdb_common::holders::is(resp.body.len());
         let w = &mut r.get_mut().s;
         if write_response(w, &method, accept_gzip, compat.as_deref(), resp, keep_alive).is_err() || !keep_alive {
             return;
@@ -1807,7 +1807,7 @@ impl Drop for ConnSlot {
 /// thread of the connection, which holds its slot from the accept on.
 pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
     let limits = gate.limits.clone();
-    let mut new = cdb_common::holders::Newcomers::default();
+    let mut new = rdb_common::holders::Newcomers::default();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1817,7 +1817,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                 let end = move || {
                     let _ = s.shutdown(std::net::Shutdown::Both);
                 };
-                let holder = cdb_common::holders::Holder::of(end, move || peer.is_closed());
+                let holder = rdb_common::holders::Holder::of(end, move || peer.is_closed());
                 let open = gate.conns.load(Ordering::Relaxed);
                 let spare = open >= limits.max_connections;
                 if open >= limits.max_connections.saturating_add(SPARE)
@@ -1840,7 +1840,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                     l.header_timeout = l.header_timeout.min(SPARE_WAIT);
                     l.max_body = l.max_body.min(SMALL_BODY);
                 }
-                let _ = cdb_common::thread::Builder::new()
+                let _ = rdb_common::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
@@ -1849,7 +1849,7 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                         handle_conn(stream, t.as_deref(), h, g, l, spare);
                     });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => cdb_common::thread::wait_to_accept(&listener, 100),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => rdb_common::thread::wait_to_accept(&listener, 100),
             Err(_) => std::thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1868,7 +1868,7 @@ mod tests {
         let handler: Handler = Arc::new(|_| Response::json(200, b"{}".to_vec()));
         let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
         let (g, s) = (gate.clone(), stop.clone());
-        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let t = rdb_common::thread::spawn(move || serve(l, None, handler, g, s));
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         c.write_all(b"POST /a HTTP/1.1\r\nContent-Length: 99999999999999\r\n\r\n")
@@ -1894,14 +1894,14 @@ mod tests {
         let addr = l.local_addr().unwrap();
         let handler: Handler = Arc::new(|_| {
             let end = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < end && !cdb_common::holders::is_over() {
+            while Instant::now() < end && !rdb_common::holders::is_over() {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Response::json(200, b"{}".to_vec())
         });
         let (gate, stop) = (Gate::new(Limits::default()), Arc::new(AtomicBool::new(false)));
         let (g, s) = (gate.clone(), stop.clone());
-        let t = cdb_common::thread::spawn(move || serve(l, None, handler, g, s));
+        let t = rdb_common::thread::spawn(move || serve(l, None, handler, g, s));
         let until = |busy: usize| {
             let start = Instant::now();
             while gate.busy() != busy {
@@ -1940,7 +1940,7 @@ mod tests {
             gate.set_door(d);
         }
         let (g, s) = (gate.clone(), stop.clone());
-        cdb_common::thread::spawn(move || serve(listener, None, handler, g, s));
+        rdb_common::thread::spawn(move || serve(listener, None, handler, g, s));
         (addr, gate, stop)
     }
 
@@ -2067,7 +2067,7 @@ mod tests {
         let handler: Handler =
             Arc::new(|req: &Request| Response::text(200, format!("{} {} {}", req.method, req.path, req.body.len())));
         let gate = Gate::new(limits.clone());
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             handle_conn(Sock(Arc::new(s)), None, handler, gate, limits, false);
         });
@@ -2104,7 +2104,7 @@ mod tests {
     fn on_sent_after_write() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize, bool)>();
+        let (tx, rx) = rdb_common::sync::mpsc::channel::<(bool, bool, usize, bool)>();
         let handler: Handler = Arc::new(move |_req: &Request| {
             let started = read_start();
             let mut r = Response::json(200, vec![b' '; 1000]);
@@ -2117,7 +2117,7 @@ mod tests {
         });
         let limits = fast();
         let gate = Gate::new(limits.clone());
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             handle_conn(Sock(Arc::new(s)), None, handler, gate, limits, false);
         });
@@ -2141,7 +2141,7 @@ mod tests {
         let (mut srv, _) = listener.accept().unwrap();
         drop(client);
         std::thread::sleep(Duration::from_millis(50));
-        let (tx, rx) = cdb_common::sync::mpsc::channel::<(bool, bool, usize)>();
+        let (tx, rx) = rdb_common::sync::mpsc::channel::<(bool, bool, usize)>();
         // larger than any socket buffer: the peer's reset fails the write
         let mut r = Response::json(200, vec![b' '; 32 << 20]);
         r.on_sent = Some(Box::new(move |s: Sent| {
@@ -2347,7 +2347,7 @@ mod tests {
         let gate = Gate::new(fast());
         let slot = ConnSlot::take(&gate);
         assert_eq!(gate.conns.load(Ordering::Relaxed), 1);
-        let _ = cdb_common::thread::spawn(move || {
+        let _ = rdb_common::thread::spawn(move || {
             let _slot = slot;
             panic!("connection thread died");
         })

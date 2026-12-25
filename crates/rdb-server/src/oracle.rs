@@ -15,7 +15,7 @@ use crate::api::{Server, ServerConf};
 use crate::btree::BTreeMap;
 use crate::exec;
 use crate::http::Request;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2499,13 +2499,13 @@ pub(crate) enum Step {
 pub(crate) const INDEX: &str = "oracle";
 
 pub(crate) fn server() -> Server {
-    server_on(Arc::new(cdb_format::storage::MemStorage::new()))
+    server_on(Arc::new(rdb_format::storage::MemStorage::new()))
 }
 
 /// A server over the given storage.
-pub(crate) fn server_on(storage: Arc<dyn cdb_format::storage::Storage>) -> Server {
-    let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-    let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+pub(crate) fn server_on(storage: Arc<dyn rdb_format::storage::Storage>) -> Server {
+    let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+    let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
     let conf = ServerConf {
         version: "9.5.7".into(),
@@ -2812,7 +2812,7 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
     let ext = g.ext;
     let schema = g.gen_mapping();
     let steps = g.gen_docs(max_docs);
-    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
     let s = server_on(storage.clone());
     // extended seeds: small column blocks (block statistics, several blocks per segment) on some, and some
     // segments without their value indexes (the fallbacks)
@@ -3436,7 +3436,7 @@ pub(crate) fn run_seed_geo(seed: u64, requests: u64, stats: &mut Stats) {
     let mut g = GeoGen::new(seed);
     let mapping = g.mapping();
     let steps = g.docs();
-    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
     let s = server_on(storage.clone());
     let block = [0u32, 16, 64, 256][(seed % 4) as usize];
     let key = Arc::as_ptr(&storage) as *const () as usize;
@@ -3740,7 +3740,7 @@ mod tests {
     }
 
     /// Term-matching seeds only (`ORACLE_TERMS_SEEDS=a..b`, default 26..40):
-    /// `cargo test -p cdb-server oracle_terms -- --ignored`
+    /// `cargo test -p rdb-server oracle_terms -- --ignored`
     #[test]
     #[ignore]
     fn oracle_terms() {
@@ -3759,7 +3759,7 @@ mod tests {
         check_health(&stats);
     }
 
-    /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default 20..26): `cargo test -p cdb-server oracle_geo -- --ignored`
+    /// Geo seeds only (`ORACLE_GEO_SEEDS=a..b`, default 20..26): `cargo test -p rdb-server oracle_geo -- --ignored`
     #[test]
     #[ignore]
     fn oracle_geo() {
@@ -3779,7 +3779,7 @@ mod tests {
     }
 
     /// `ORACLE_SEEDS=1,2,3` (default: 8 seeds from the clock, printed) and `ORACLE_REQUESTS=N` (default 10 000,
-    /// spread over the seeds). `cargo test -p cdb-server oracle_long -- --ignored --nocapture`
+    /// spread over the seeds). `cargo test -p rdb-server oracle_long -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn oracle_long() {
@@ -3829,7 +3829,7 @@ mod tests {
     fn old_storage_layout_answers_alike() {
         let mut rng = Rng::new(77);
         let mk = || {
-            let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+            let st: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
             (server_on(st.clone()), st)
         };
         let (mut old, old_st) = mk();
@@ -4005,7 +4005,7 @@ mod tests {
             }
             assert!(pages >= 3, "{stage}: {pages} scroll pages");
         };
-        let restart = |s: Server, st: &Arc<dyn cdb_format::storage::Storage>| {
+        let restart = |s: Server, st: &Arc<dyn rdb_format::storage::Storage>| {
             s.save_catalog().expect("save");
             let s2 = server_on(st.clone());
             s2.load_catalog().expect("load");

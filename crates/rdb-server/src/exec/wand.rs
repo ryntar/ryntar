@@ -39,7 +39,7 @@ use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
 use crate::textfmt::{TermInfo, NO_MORE};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 
 /// A segment's matches of a query in row order, with their scores. `next`/`advance` cannot fail: a read
@@ -1922,7 +1922,7 @@ struct TextClause {
     rows: u32,
     est: super::clause::Est,
     /// every match, once something asked for all of them
-    all: cdb_common::sync::OnceLock<RoaringBitmap>,
+    all: rdb_common::sync::OnceLock<RoaringBitmap>,
     /// rows without a match, as (from, to) in one number: a window that finds none may have looked far beyond its end
     bare: std::sync::atomic::AtomicU64,
 }

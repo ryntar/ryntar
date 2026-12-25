@@ -6,7 +6,7 @@ use crate::pubsub::Conn;
 use crate::resp::{self, Parsed, Reply};
 use crate::types::Bytes;
 use crate::{arity_ok, now_ms, unknown_command, ClientInfo, Kv, Opts, Policy, REDIS_VERSION};
-use cdb_common::btree::{BTreeMap, BTreeSet};
+use rdb_common::btree::{BTreeMap, BTreeSet};
 
 use std::io::{ErrorKind, Read};
 use std::net::{TcpListener, TcpStream};
@@ -18,7 +18,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
     crate::cpufit::start(kv.clone());
     let mut gen = 0;
     let open = Arc::new(AtomicUsize::new(0));
-    let mut new = cdb_common::holders::Newcomers::default();
+    let mut new = rdb_common::holders::Newcomers::default();
     while !kv.stop.load(Ordering::Relaxed) {
         match l.accept() {
             Ok((s, addr)) => {
@@ -38,14 +38,14 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                 };
                 let conn = Arc::new(conn);
                 let c = conn.clone();
-                let holder = cdb_common::holders::Holder::new(move || c.end());
+                let holder = rdb_common::holders::Holder::new(move || c.end());
                 if !new.let_in(&holder, n, || crate::refuse::short(0)) {
                     refuse(b"-OOM no memory for another client\r\n");
                     continue;
                 }
                 open.fetch_add(1, Ordering::Relaxed);
                 let (k, o) = (kv.clone(), open.clone());
-                let spawned = cdb_common::thread::Builder::new()
+                let spawned = rdb_common::thread::Builder::new()
                     .name("kv-conn".into())
                     .stack_size(crate::STACK)
                     .spawn(move || {
@@ -63,7 +63,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 // (new connection threads inherit the CPUs of this one)
                 crate::cpufit::follow(&mut gen);
-                cdb_common::thread::wait_to_accept(&l, 20)
+                rdb_common::thread::wait_to_accept(&l, 20)
             }
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
         }
@@ -308,20 +308,20 @@ impl Session {
     /// Whether the client may hold `n` bytes beside [`Session::stays`], however long.
     fn may_hold(&self, n: usize) -> bool {
         let n = self.stays() + n;
-        cdb_common::holders::is(n);
+        rdb_common::holders::is(n);
         crate::refuse::may_hold(n)
     }
 
     /// The one way for a session to wait: for its client to send or to read, for a key, for a replica, for the end of a
     /// pause. It has `n` bytes meanwhile beside [`Session::stays`], and may be ended for them.
-    fn waits(&self, n: usize) -> cdb_common::holders::Waits {
+    fn waits(&self, n: usize) -> rdb_common::holders::Waits {
         // (the pages of a stack stay with the thread, counted nowhere. While memory is short none keeps what is beyond
         // the usual, else those that ran something deep)
         let short = crate::refuse::short(0);
         if short || self.deep.take() {
-            cdb_common::thread::shed_stack(if short { 16 << 10 } else { 64 << 10 });
+            rdb_common::thread::shed_stack(if short { 16 << 10 } else { 64 << 10 });
         }
-        cdb_common::holders::waits(self.stays() + n)
+        rdb_common::holders::waits(self.stays() + n)
     }
 
     fn close(&mut self) {
@@ -345,7 +345,7 @@ impl Session {
         let fed = crate::repl::Repl::take_fed();
         if self.seq > 0 || fed > 0 {
             // (what was done is done: ended here, the client would not know)
-            let _busy = cdb_common::holders::busy();
+            let _busy = rdb_common::holders::busy();
             let safe = self.seq == 0 || self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
@@ -405,7 +405,7 @@ impl Session {
                         // (whatever it waits for, it has all of this meanwhile. A short one is not worth the look: what
                         // came in is looked at when it is read)
                         let bytes = heap(&argv);
-                        let _busy = cdb_common::holders::busy();
+                        let _busy = rdb_common::holders::busy();
                         let _held = self.holds(bytes);
                         self.outs = out.capacity();
                         let flow = if bytes > 4 << 10 && !self.may_hold(0) {
@@ -1518,7 +1518,7 @@ impl Session {
         let mut waiting: Option<Waiting> = None;
         loop {
             // (the server ended it: an element taken now would go nowhere)
-            if waiting.is_some() && (self.conn.is_dead() || cdb_common::holders::is_ended()) {
+            if waiting.is_some() && (self.conn.is_dead() || rdb_common::holders::is_ended()) {
                 return None;
             }
             let seen = kv.blk.asked(self.id);
@@ -1620,7 +1620,7 @@ impl Session {
 
     /// The client closed the connection (checked while it waits).
     fn gone(&self) -> bool {
-        if self.conn.is_dead() || cdb_common::holders::is_ended() {
+        if self.conn.is_dead() || rdb_common::holders::is_ended() {
             return true;
         }
         if self.sock.set_nonblocking(true).is_err() {

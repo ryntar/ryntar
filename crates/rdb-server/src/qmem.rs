@@ -8,8 +8,8 @@
 //! (`bytes_wanted`, `bytes_limit`, `durability: TRANSIENT`); a search wraps it as a failed shard, as
 //! Elasticsearch does.
 use crate::error::{EsError, EsResult};
-use cdb_common::mem::{MemoryBudget, Pool};
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::mem::{MemoryBudget, Pool};
+use rdb_common::sync::{Arc, Mutex};
 use serde_json::json;
 
 /// Reservations smaller than this are added up without touching the shared counters.

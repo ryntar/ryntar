@@ -7,7 +7,7 @@ use crate::scan::{Bound, Pred};
 use crate::schema::{TableSchema, Value};
 use crate::segbuild::{f64_key, i64_key};
 use crate::topn::SortBy;
-use cdb_format::ColType;
+use rdb_format::ColType;
 use std::collections::{BTreeMap, HashSet};
 
 /// In-memory table: rows with values in schema column order.

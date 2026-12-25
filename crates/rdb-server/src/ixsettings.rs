@@ -527,7 +527,7 @@ fn check_similarity(name: &str, value: &J) -> EsResult<()> {
 }
 
 /// Checks a change of the settings of these indices. `reopen`: as if they were closed for it.
-pub fn change(settings: &J, reopen: bool, indices: &[cdb_common::sync::Arc<crate::index::Index>]) -> EsResult<()> {
+pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate::index::Index>]) -> EsResult<()> {
     let flat = by_name(settings);
     let removes = |name: &str, value: &J| value.is_null() && (name.contains('*') || name.starts_with("archived."));
     let (mut fixed, mut closed) = (Vec::new(), Vec::new());

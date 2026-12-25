@@ -21,7 +21,7 @@ pub enum Val {
     Str(String),
     Null,
     /// a list of numbers (a parameter): the query vector of a vector function
-    List(cdb_common::sync::Arc<Vec<f64>>),
+    List(rdb_common::sync::Arc<Vec<f64>>),
 }
 
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ struct GeoDecay {
     field: String,
     /// the arguments are parameters and literals: they are resolved once, not per document
     constant: bool,
-    resolved: cdb_common::sync::Arc<cdb_common::sync::OnceLock<GeoDecayConsts>>,
+    resolved: rdb_common::sync::Arc<rdb_common::sync::OnceLock<GeoDecayConsts>>,
 }
 
 /// Origin (latitude, longitude), offset in meters and the scaling `0.5 * scale^2 / ln(decay)`.
@@ -406,7 +406,7 @@ impl Parser {
     fn nested(&mut self, f: fn(&mut Self) -> EsResult<Parsed>) -> EsResult<Parsed> {
         // (how much a level takes is the compiler's choice: the stack itself is looked at, too)
         const SPARE: usize = 96 << 10;
-        if self.depth >= limits::MAX_SCRIPT_NESTING || cdb_common::thread::stack_left() < SPARE {
+        if self.depth >= limits::MAX_SCRIPT_NESTING || rdb_common::thread::stack_left() < SPARE {
             return Err(too_deep());
         }
         self.depth += 1;
@@ -1308,7 +1308,7 @@ fn parse_source(v: &J) -> EsResult<Source> {
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
                 // a list of numbers is a query vector
-                J::Array(a) if a.iter().all(|n| n.is_number()) => Val::List(cdb_common::sync::Arc::new(
+                J::Array(a) if a.iter().all(|n| n.is_number()) => Val::List(rdb_common::sync::Arc::new(
                     a.iter().filter_map(|n| n.as_f64()).collect(),
                 )),
                 _ => return Err(unsupported("map parameters and lists of anything but numbers")),
@@ -1425,14 +1425,14 @@ fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) ->
 
 /// A column a [`Fast`] script reads.
 pub enum FastCol {
-    Num(cdb_common::sync::Arc<crate::index::Dv>),
+    Num(rdb_common::sync::Arc<crate::index::Dv>),
     /// latitudes and longitudes
     Geo(
-        cdb_common::sync::Arc<crate::index::Dv>,
-        cdb_common::sync::Arc<crate::index::Dv>,
+        rdb_common::sync::Arc<crate::index::Dv>,
+        rdb_common::sync::Arc<crate::index::Dv>,
     ),
     /// the vectors of a `dense_vector` field
-    Vector(cdb_common::sync::Arc<crate::vectors::VecCol>),
+    Vector(rdb_common::sync::Arc<crate::vectors::VecCol>),
 }
 
 /// A script compiled for one segment: numbers only, the columns bound. [`Fast::eval`] answers `None` where
@@ -1444,11 +1444,11 @@ enum F {
     C(f64),
     Score,
     /// a column; `true`: 0 for a document without a value (the `expression` language)
-    Col(cdb_common::sync::Arc<crate::index::Dv>, bool),
+    Col(rdb_common::sync::Arc<crate::index::Dv>, bool),
     /// a point's latitude (`true`) or longitude, then the same flag
     Geo(
-        cdb_common::sync::Arc<crate::index::Dv>,
-        cdb_common::sync::Arc<crate::index::Dv>,
+        rdb_common::sync::Arc<crate::index::Dv>,
+        rdb_common::sync::Arc<crate::index::Dv>,
         bool,
         bool,
     ),
@@ -2051,7 +2051,7 @@ mod tests {
             assert_eq!(compile(&fine).unwrap().eval(&p, &none).unwrap(), Val::Num(6.0));
             assert_eq!(compile("--2").unwrap().eval(&p, &none).unwrap(), Val::Num(2.0));
         };
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(run)
             .unwrap()

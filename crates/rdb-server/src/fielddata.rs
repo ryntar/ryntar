@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, MvData, SegState, STRUCTS};
 use crate::mapping::FieldDef;
 use crate::query::ShardCtx;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 
 pub type Column = (Arc<Dv>, Arc<MultiCol>);
 
@@ -63,7 +63,7 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
         crate::memgov::check_room(total as usize * 4, "<fielddata>")?;
         let mut codes = vec![0u32; rows];
         let mut vals = vec![0u32; total as usize];
-        let mut seen = cdb_codec::Bitmap::from_fn(rows, |_| false);
+        let mut seen = rdb_codec::Bitmap::from_fn(rows, |_| false);
         each(&mut |row, t| {
             if seen.get(row) {
                 vals[next[row] as usize] = t;

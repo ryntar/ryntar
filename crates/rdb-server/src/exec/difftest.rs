@@ -17,8 +17,8 @@ use crate::multival::MvVals;
 use crate::oracle::{self, Gen};
 use crate::query::{parse, ShardCtx, Q};
 use crate::vix::f64_key;
-use cdb_common::sync::Arc;
-use cdb_format::ColType;
+use rdb_common::sync::Arc;
+use rdb_format::ColType;
 use roaring::RoaringBitmap;
 
 struct R(u64);
@@ -376,7 +376,7 @@ fn run_seed(seed: u64, queries: u64, max_docs: u64, cov: &mut Cov) {
     let mut g = Gen::new_ext(seed);
     let schema = g.gen_mapping();
     let steps = g.gen_docs(max_docs);
-    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+    let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
     let s = oracle::server_on(storage.clone());
     let block = [16u32, 32, 64, 8192][r.below(4) as usize];
     let key = Arc::as_ptr(&storage) as *const () as usize;
@@ -474,7 +474,7 @@ fn clauses_equal_legacy() {
 }
 
 /// `EXEC_SEEDS=1,2,3` (default: 16 seeds from the clock), `EXEC_QUERIES` per seed (default 3000).
-/// `cargo test -p cdb-server clauses_equal_legacy_long -- --ignored --nocapture`
+/// `cargo test -p rdb-server clauses_equal_legacy_long -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn clauses_equal_legacy_long() {

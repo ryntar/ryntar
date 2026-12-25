@@ -9,11 +9,11 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-cdb-common = { path = "crates/cdb-common" }
-cdb-alloc = { path = "crates/cdb-alloc" }
-cdb-codec = { path = "crates/cdb-codec" }
-cdb-format = { path = "crates/cdb-format" }
-cdb-engine = { path = "crates/cdb-engine" }
+rdb-common = { path = "crates/rdb-common" }
+rdb-alloc = { path = "crates/rdb-alloc" }
+rdb-codec = { path = "crates/rdb-codec" }
+rdb-format = { path = "crates/rdb-format" }
+rdb-engine = { path = "crates/rdb-engine" }
 toml = "0.8"
 libc = "0.2"
 crc32fast = "1"

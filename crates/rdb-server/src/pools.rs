@@ -7,8 +7,8 @@
 //! A worker of rayon that waits for a part of its work takes up whatever else its pool has to do, and is held up until
 //! that is done: a small merge would wait for a large one that was begun on top of it. So a piece of work gets a pool that
 //! no other one uses, as long as there are not too many of them.
-use cdb_common::sync::{Arc, Mutex};
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use rdb_common::sync::{Arc, Mutex};
 
 /// Pools for one kind of work, made as they are needed and kept.
 pub struct Pools {
@@ -111,7 +111,7 @@ mod tests {
     fn work_does_not_wait_for_what_came_after_it() {
         static P: Pools = Pools::new("test");
         let (begun, long) = (mpsc::channel(), mpsc::channel());
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             // a long piece of work is under way, in the pool of its own
             s.spawn(move || {
                 P.install(move || {

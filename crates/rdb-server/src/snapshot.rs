@@ -21,7 +21,7 @@ use crate::objstore::{self, CrcReader, ObjectStore};
 pub use crate::snaprepo::validate_seg_file;
 use crate::snaprepo::{self as repo, blob_name, concurrent, in_progress, is_stale, Claim, Doc, Identity, Store};
 use crate::util;
-use cdb_common::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use rdb_common::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use serde_json::{json, Map, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -291,7 +291,7 @@ pub(crate) fn in_flight(srv: &Server) -> usize {
     srv.snaps.threads.load(Ordering::SeqCst)
 }
 
-fn locked<T>(m: &Mutex<T>) -> cdb_common::sync::MutexGuard<'_, T> {
+fn locked<T>(m: &Mutex<T>) -> rdb_common::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -312,7 +312,7 @@ pub(crate) fn identity(srv: &Server) -> Identity {
                 let id = util::uuid();
                 if let Err(e) = srv.storage.put_atomic(FILE, id.as_bytes()) {
                     // (the id then changes with every restart, and snapshots look like another server's)
-                    cdb_common::log!(cdb_common::log::Module::Storage, cdb_common::log::Level::Warn, "server id not saved"; error = e.to_string().as_str());
+                    rdb_common::log!(rdb_common::log::Module::Storage, rdb_common::log::Level::Warn, "server id not saved"; error = e.to_string().as_str());
                 }
                 id
             });
@@ -334,7 +334,7 @@ pub(crate) fn in_background(srv: &Server, f: impl FnOnce(&Server) + Send + 'stat
             }
             s.snaps.threads.fetch_add(1, Ordering::SeqCst);
             let s = Counted(s);
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("snapshot".into())
                 .spawn(move || {
                     let s = s;
@@ -373,7 +373,7 @@ pub fn janitor(srv: &Server, stop: &AtomicBool) {
 }
 
 pub(crate) fn warn(what: &str, e: &EsError) {
-    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, what; error = e.reason.as_str());
+    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, what; error = e.reason.as_str());
 }
 
 /// Removes the markers and locks that an earlier run of this server left in the repositories, without waiting
@@ -414,11 +414,11 @@ fn remove_own_dead(srv: &Server, stop: &AtomicBool) -> EsResult<()> {
     for (name, st, key, bytes) in seen {
         let removed = repo::remove_dead(&*st, &key, &bytes).unwrap_or_else(|e| {
             // (the other repositories do not wait for this one)
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "what an earlier run left in a snapshot repository could not be removed"; repository = &name, error = &e.reason);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "what an earlier run left in a snapshot repository could not be removed"; repository = &name, error = &e.reason);
             false
         });
         if removed {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "removed what an earlier run left in a snapshot repository"; repository = name.as_str(), file = key.as_str());
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removed what an earlier run left in a snapshot repository"; repository = name.as_str(), file = key.as_str());
             collect.insert(name, st);
         }
     }
@@ -488,7 +488,7 @@ pub(crate) fn readonly(def: &J) -> bool {
 pub(crate) fn rate(def: &J, key: &str, default: Option<u64>) -> Option<u64> {
     match text_of(def, key) {
         None => default,
-        Some(s) => cdb_common::config::parse_size(&s).filter(|n| *n > 0),
+        Some(s) => rdb_common::config::parse_size(&s).filter(|n| *n > 0),
     }
 }
 
@@ -563,7 +563,7 @@ fn parse_repo(name: &str, b: &J) -> EsResult<J> {
 fn check_values(def: &J) -> EsResult<()> {
     for k in ["max_snapshot_bytes_per_sec", "max_restore_bytes_per_sec"] {
         if let Some(v) = text_of(def, k) {
-            if cdb_common::config::parse_size(&v).is_none() && v != "-1" {
+            if rdb_common::config::parse_size(&v).is_none() && v != "-1" {
                 let why = format!(
                     "failed to parse setting [{k}] with value [{v}] as a size in bytes: unit is missing or unrecognized"
                 );
@@ -947,12 +947,12 @@ pub(crate) fn copy<'s>(
 }
 
 /// Reserves the buffers of the copy threads in the memory budget; with little room there are fewer threads.
-pub(crate) fn copiers(srv: &Server, dst: &dyn ObjectStore) -> EsResult<(usize, cdb_common::mem::Reservation)> {
+pub(crate) fn copiers(srv: &Server, dst: &dyn ObjectStore) -> EsResult<(usize, rdb_common::mem::Reservation)> {
     let each = dst.buffer_bytes() + CHUNK;
     // (fewer with little memory: each holds an upload part)
     let mut n = COPIERS.min(crate::memgov::sizes().merges);
     loop {
-        match srv.budget.reserve(cdb_common::mem::Pool::Ingest, n * each) {
+        match srv.budget.reserve(rdb_common::mem::Pool::Ingest, n * each) {
             Ok(r) => return Ok((n, r)),
             Err(e) if n == 1 => return Err(EsError::from(e)),
             Err(_) => n /= 2,
@@ -1063,7 +1063,7 @@ impl Pins {
         let names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>> = Arc::default();
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let (st2, n2, s2) = (st.clone(), names.clone(), stop.clone());
-        let thread = cdb_common::thread::Builder::new()
+        let thread = rdb_common::thread::Builder::new()
             .name("snapshot-pins".into())
             .spawn(move || {
                 let mut g = locked(&s2.0);
@@ -1450,7 +1450,7 @@ fn known_segments(st: &dyn ObjectStore, wanted: &HashSet<String>) -> EsResult<Kn
 /// changed, so an open handle reads one version; the size is read around the opening to belong to it.
 fn open_local(i: &Index, path: &str) -> EsResult<(u64, Box<dyn Read + Send>)> {
     struct Local {
-        file: Arc<dyn cdb_format::storage::ReadAt>,
+        file: Arc<dyn rdb_format::storage::ReadAt>,
         pos: u64,
         size: u64,
     }
@@ -1560,7 +1560,7 @@ impl Uploader<'_> {
                 &self.pace,
             )?;
             if index.is_none() && (len, c) != (*size, *crc) {
-                cdb_common::metrics::METRICS.checksum_failures_total.inc();
+                rdb_common::metrics::METRICS.checksum_failures_total.inc();
                 return Err(CopyFail::Source(EsError::new(
                     500,
                     "corrupt_index_exception",
@@ -1837,7 +1837,7 @@ fn upload(
             }
         }
     };
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(work);
         }
@@ -2180,7 +2180,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
 /// What a snapshot took at its moment: the copies of the shards and the keys of the kv module.
 struct Taken {
     copies: Vec<IndexCopy>,
-    kv: Option<cdb_kv::Dump>,
+    kv: Option<rdb_kv::Dump>,
 }
 
 /// The copy and the write that makes the snapshot; its description without the indices. On an error the marker is
@@ -2235,7 +2235,7 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
             format!("failed to update snapshot in repository: {}", e.reason),
         )
     })?;
-    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot created";
+    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "snapshot created";
         repository = run.repo.as_str(), snapshot = run.snap.as_str(), state = info["state"].as_str().unwrap_or(""),
         files_copied = info["stats"]["files_copied"].as_u64().unwrap_or(0),
         files_reused = info["stats"]["files_reused"].as_u64().unwrap_or(0),
@@ -2248,7 +2248,7 @@ pub(crate) struct TempFile(pub std::path::PathBuf);
 
 impl TempFile {
     /// In the data directory of the kv module (the root file system of a container may be read-only).
-    pub(crate) fn new(kv: &cdb_kv::Kv, what: &str) -> TempFile {
+    pub(crate) fn new(kv: &rdb_kv::Kv, what: &str) -> TempFile {
         TempFile(kv.temp_path(what))
     }
 }
@@ -2261,7 +2261,7 @@ impl Drop for TempFile {
 
 /// Writes the keys of a kv module as one object: the commands that make them again; their number, its size and
 /// its CRC-32.
-pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) -> EsResult<(usize, u64, u32)> {
+pub(crate) fn put_kv(st: &Store, kv: &rdb_kv::Kv, name: &str, d: &rdb_kv::Dump) -> EsResult<(usize, u64, u32)> {
     let fail = |e: std::io::Error| EsError::new(500, "snapshot_exception", format!("writing the kv keys failed: {e}"));
     let tmp = TempFile::new(kv, "kv-snapshot");
     let mut f = std::fs::OpenOptions::new()

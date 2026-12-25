@@ -152,7 +152,7 @@ thread_local! {
 
 impl<T: Holds> Drop for Shared<T> {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         let Some(inner) = Rc::get_mut(&mut self.0) else { return };
         let mut inner = inner.get_mut().take_inner();
         if inner.is_empty() {
@@ -552,7 +552,7 @@ fn err(reason: impl Into<String>) -> EsError {
 #[inline]
 fn stack() -> EsResult<()> {
     const SPARE: usize = 512 << 10;
-    if cdb_common::thread::stack_left() < SPARE {
+    if rdb_common::thread::stack_left() < SPARE {
         return Err(compile_err("the script is nested too deeply"));
     }
     Ok(())
@@ -2955,7 +2955,7 @@ fn the_deepest_script_has_the_stack() {
         ),
     ];
     for s in scripts {
-        let t = cdb_common::thread::spawn(move || {
+        let t = rdb_common::thread::spawn(move || {
             let p = compile(&s).unwrap_or_else(|e| panic!("{}: {s}", e.reason));
             p.run(vec![]).map(|v| v.to_json()).map_err(|e| e.reason)
         });

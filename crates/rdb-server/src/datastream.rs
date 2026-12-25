@@ -6,7 +6,7 @@
 //! The streams are kept as cluster-wide documents of the section `data_streams`:
 //! `{"template", "generation", "indices": [...]}`.
 
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 
 use serde_json::{json, Value as J};
 

@@ -1,18 +1,18 @@
 //! Replication: segment delivery, checksum verification, atomic switch, node failure.
 mod common;
-use cdb_common::{Error, Result};
-use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
-use cdb_engine::cluster::{replicate_shards, InProcessCluster};
-use cdb_engine::naive::NaiveTable;
-use cdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::Value;
-use cdb_engine::table::{Table, TableOptions};
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::Pred;
-use cdb_format::manifest;
-use cdb_format::storage::{MemStorage, Storage, StorageWrite};
-use cdb_format::BlockCache;
 use common::*;
+use rdb_common::{Error, Result};
+use rdb_engine::agg::{AggArg, AggFunc, AggSpec};
+use rdb_engine::cluster::{replicate_shards, InProcessCluster};
+use rdb_engine::naive::NaiveTable;
+use rdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::Value;
+use rdb_engine::table::{Table, TableOptions};
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::Pred;
+use rdb_format::manifest;
+use rdb_format::storage::{MemStorage, Storage, StorageWrite};
+use rdb_format::BlockCache;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -296,7 +296,7 @@ fn corrupted_transfer_is_rejected_and_replica_keeps_old_version() {
 /// Delivery interrupted midway: the replica stays on the old version and catches up after a repeated sync.
 #[test]
 fn interrupted_replication_is_invisible() {
-    use cdb_format::storage::FaultyStorage;
+    use rdb_format::storage::FaultyStorage;
     let src: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let ctx = ExecCtx::for_tests(2);
     let primary = Table::create(

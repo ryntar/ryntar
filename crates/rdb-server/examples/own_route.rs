@@ -2,16 +2,16 @@
 //! only what a page needs, instead of the whole Elasticsearch response.
 //!
 //! ```bash
-//! cargo run --profile fast -p cdb-server --example own_route
+//! cargo run --profile fast -p rdb-server --example own_route
 //! curl -s 'localhost:9200/shop/search?q=lamp'      # {"total":2,"products":[{"id":"1","name":"Desk lamp",...
 //! curl -s 'localhost:9200/products/_search?q=lamp' # the Elasticsearch API is served as well
 //! ```
-use cdb_server::{Config, Request, Response, Role, Server};
+use rdb_server::{Config, Request, Response, Role, Server};
 use serde_json::{json, Value};
 
 // (a request that takes more memory than there is ends with an error, not the program: see the crate documentation)
 #[global_allocator]
-static GLOBAL: cdb_server::Allocator<std::alloc::System> = cdb_server::Allocator(std::alloc::System);
+static GLOBAL: rdb_server::Allocator<std::alloc::System> = rdb_server::Allocator(std::alloc::System);
 
 fn search(req: &Request<'_>) -> Response {
     let Some(q) = req.query_param("q") else {
@@ -40,7 +40,7 @@ fn search(req: &Request<'_>) -> Response {
     Response::json(200, json!({"total": total, "products": products}).to_string())
 }
 
-fn main() -> Result<(), cdb_server::Error> {
+fn main() -> Result<(), rdb_server::Error> {
     let server = Server::builder(Config {
         data_dir: std::env::temp_dir().join("ryntar-example"),
         memory_limit: Some(512 << 20),

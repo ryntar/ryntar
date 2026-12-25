@@ -5,11 +5,11 @@
 use crate::expr::{CompiledExpr, Expr};
 use crate::schema::Value;
 use crate::segbuild::{f64_key, i64_key};
-use cdb_codec::{simd, Bitmap};
-use cdb_common::metrics::METRICS;
-use cdb_common::{Error, Result};
-use cdb_format::segment::{ColumnMeta, SegmentReader};
-use cdb_format::ColType;
+use rdb_codec::{simd, Bitmap};
+use rdb_common::metrics::METRICS;
+use rdb_common::{Error, Result};
+use rdb_format::segment::{ColumnMeta, SegmentReader};
+use rdb_format::ColType;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ pub struct SegmentView {
     pub reader: Arc<SegmentReader>,
     pub deletes: Option<Arc<RoaringBitmap>>,
     /// Profile of the current query: worker threads add stage times into it.
-    pub profile: Option<Arc<cdb_common::stage::Profile>>,
+    pub profile: Option<Arc<rdb_common::stage::Profile>>,
     /// Whether work may be split into pool tasks (see `par.rs`); decided by the query executor.
     pub par: bool,
 }
@@ -172,7 +172,7 @@ impl SegmentView {
         }
     }
     /// Segment view for a single query: stage profile and parallelism mode.
-    pub fn for_query(&self, profile: Arc<cdb_common::stage::Profile>, par: bool) -> Self {
+    pub fn for_query(&self, profile: Arc<rdb_common::stage::Profile>, par: bool) -> Self {
         SegmentView {
             reader: self.reader.clone(),
             deletes: self.deletes.clone(),
@@ -314,8 +314,8 @@ impl SegmentView {
         restrict: Option<&RoaringBitmap>,
         overlap: impl Fn(u64, u64) -> bool + Sync,
         contains_all: impl Fn(u64, u64) -> bool + Sync,
-        test: impl Fn(&cdb_codec::EncodedBlock, &mut Scratch) -> Result<Bitmap> + Sync,
-        test_row: impl Fn(&cdb_codec::EncodedBlock, usize) -> Result<bool> + Sync,
+        test: impl Fn(&rdb_codec::EncodedBlock, &mut Scratch) -> Result<Bitmap> + Sync,
+        test_row: impl Fn(&rdb_codec::EncodedBlock, usize) -> Result<bool> + Sync,
     ) -> Result<RoaringBitmap> {
         enum Out {
             Skip,

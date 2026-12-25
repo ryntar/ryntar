@@ -4,7 +4,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
 use crate::query::{did_you_mean, ShardCtx, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{Map, Value as J};
 
 /// The most fields one request may highlight.

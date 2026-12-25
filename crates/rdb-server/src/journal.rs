@@ -6,8 +6,8 @@
 //! at once, with one checksum and one sync. A file is only ever appended to by the process that made it; it goes as a
 //! whole, once every operation in it is in a segment the manifest of its shard names.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::{Arc, Mutex, MutexGuard};
-use cdb_format::storage::{Append, Storage};
+use rdb_common::sync::{Arc, Mutex, MutexGuard};
+use rdb_format::storage::{Append, Storage};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"RYNJRNL1";
@@ -168,7 +168,7 @@ pub struct Journal {
     /// whether somebody writes for all that wait; those are woken together when it is done (on a lock they would go on
     /// one by one, each behind the sync of the next request)
     busy: Mutex<bool>,
-    done: cdb_common::sync::Condvar,
+    done: rdb_common::sync::Condvar,
     /// of the operations put in, how many are written and how many are synced
     written: AtomicU64,
     synced: AtomicU64,
@@ -311,7 +311,7 @@ fn read(
         from += (n - mark.len() + 1) as u64;
     }
     if at < size {
-        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "the end of a journal was not written to the end: those writes were not acknowledged"; file = path, bytes = size - at);
+        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "the end of a journal was not written to the end: those writes were not acknowledged"; file = path, bytes = size - at);
     }
     Ok((Read { valid: at, upto }, before))
 }
@@ -355,7 +355,7 @@ impl Journal {
                 last_write: std::time::Instant::now(),
             }),
             busy: Mutex::new(false),
-            done: cdb_common::sync::Condvar::new(),
+            done: rdb_common::sync::Condvar::new(),
             written: AtomicU64::new(0),
             synced: AtomicU64::new(0),
             settled: (0..shards).map(|_| AtomicU64::new(0)).collect(),
@@ -474,7 +474,7 @@ impl Journal {
                 Ok(())
             }
             Err(e) => {
-                cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Error, "the journal cannot be written: the index takes no writes until its buffers are written out"; index = self.dir.as_str(), error = e.reason.as_str());
+                rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Error, "the journal cannot be written: the index takes no writes until its buffers are written out"; index = self.dir.as_str(), error = e.reason.as_str());
                 *lock(&self.why) = e.reason.clone();
                 Err(refused(&e.reason))
             }
@@ -722,7 +722,7 @@ pub fn held<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_format::storage::MemStorage;
+    use rdb_format::storage::MemStorage;
 
     fn op(shard: u32, seq_no: u64, id: &str, text: Option<&str>) -> Op {
         Op {
@@ -862,45 +862,45 @@ mod tests {
         struct Slow(MemStorage, Arc<AtomicU64>);
         struct SlowAppend(Box<dyn Append>, Arc<AtomicU64>);
         impl Append for SlowAppend {
-            fn write_all(&mut self, b: &[u8]) -> cdb_common::Result<()> {
+            fn write_all(&mut self, b: &[u8]) -> rdb_common::Result<()> {
                 self.0.write_all(b)
             }
-            fn sync(&mut self) -> cdb_common::Result<()> {
+            fn sync(&mut self) -> rdb_common::Result<()> {
                 self.1.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 Ok(())
             }
         }
         impl Storage for Slow {
-            fn append(&self, p: &str) -> cdb_common::Result<Box<dyn Append>> {
+            fn append(&self, p: &str) -> rdb_common::Result<Box<dyn Append>> {
                 Ok(Box::new(SlowAppend(self.0.append(p)?, self.1.clone())))
             }
-            fn read_at(&self, p: &str, o: u64, n: usize) -> cdb_common::Result<Vec<u8>> {
+            fn read_at(&self, p: &str, o: u64, n: usize) -> rdb_common::Result<Vec<u8>> {
                 self.0.read_at(p, o, n)
             }
-            fn size(&self, p: &str) -> cdb_common::Result<u64> {
+            fn size(&self, p: &str) -> rdb_common::Result<u64> {
                 self.0.size(p)
             }
-            fn exists(&self, p: &str) -> cdb_common::Result<bool> {
+            fn exists(&self, p: &str) -> rdb_common::Result<bool> {
                 self.0.exists(p)
             }
-            fn create(&self, p: &str) -> cdb_common::Result<Box<dyn cdb_format::storage::StorageWrite>> {
+            fn create(&self, p: &str) -> rdb_common::Result<Box<dyn rdb_format::storage::StorageWrite>> {
                 self.0.create(p)
             }
-            fn rename(&self, a: &str, b: &str) -> cdb_common::Result<()> {
+            fn rename(&self, a: &str, b: &str) -> rdb_common::Result<()> {
                 self.0.rename(a, b)
             }
-            fn delete(&self, p: &str) -> cdb_common::Result<()> {
+            fn delete(&self, p: &str) -> rdb_common::Result<()> {
                 self.0.delete(p)
             }
-            fn list(&self, d: &str) -> cdb_common::Result<Vec<String>> {
+            fn list(&self, d: &str) -> rdb_common::Result<Vec<String>> {
                 self.0.list(d)
             }
         }
         let syncs = Arc::new(AtomicU64::new(0));
         let st: Arc<dyn Storage> = Arc::new(Slow(MemStorage::new(), syncs.clone()));
         let (j, _) = open(&st).unwrap();
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             for t in 0..16u64 {
                 let j = &j;
                 s.spawn(move || {

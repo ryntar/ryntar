@@ -13,7 +13,7 @@ use super::wand::DocScorer;
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
 use crate::textfmt::{PostingsCursor, TermInfo, NO_MORE};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 
 /// One term of a segment's text index.
@@ -335,7 +335,7 @@ mod tests {
                 Some(vec![words.join(" ").into()])
             })
             .collect();
-        let st: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> { Ok(rows[r as usize].clone()) };
         TextField::build_to(&f, &reg, n, &get, &st, "t").unwrap();
         Arc::new(TextField::open(st, "t").unwrap())

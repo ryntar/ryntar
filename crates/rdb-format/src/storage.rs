@@ -1,9 +1,9 @@
 //! Storage behind a trait: local disk (pread or mmap), memory (tests), a failure-injecting wrapper.
 //! Object storage (S3/GCS) implements the same trait: all operations are range reads,
 //! whole-object writes, atomic pointer replacement.
-use cdb_common::metrics::METRICS;
-use cdb_common::sync::{Arc, Mutex, RwLock, Weak};
-use cdb_common::{io_ctx, Error, Result};
+use rdb_common::metrics::METRICS;
+use rdb_common::sync::{Arc, Mutex, RwLock, Weak};
+use rdb_common::{io_ctx, Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
@@ -1026,7 +1026,7 @@ mod tests {
     }
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cdb-st-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("rdb-st-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

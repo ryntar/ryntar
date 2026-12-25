@@ -1,11 +1,11 @@
 //! Building a segment from a batch: sorting by the sort key and writing columns.
 use crate::batch::{Array, Batch};
 use crate::schema::TableSchema;
-use cdb_codec::Bitmap;
-use cdb_common::{Error, Result};
-use cdb_format::segment::{KeywordOpts, SegmentSummary, SegmentWriter, WriteOpts};
-use cdb_format::storage::Storage;
-use cdb_format::{ColType, StrVec};
+use rdb_codec::Bitmap;
+use rdb_common::{Error, Result};
+use rdb_format::segment::{KeywordOpts, SegmentSummary, SegmentWriter, WriteOpts};
+use rdb_format::storage::Storage;
+use rdb_format::{ColType, StrVec};
 use std::collections::HashMap;
 
 /// Totally ordered key for f64 (−inf < … < −0 < +0 < … < +inf < NaN).

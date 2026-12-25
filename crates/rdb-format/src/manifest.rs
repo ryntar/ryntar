@@ -9,7 +9,7 @@
 //! <table>/shard-<S>/del-<id>-<v>.del      bitmap of deleted rows of the segment (Roaring)
 //! ```
 use crate::storage::Storage;
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const MANIFEST_FORMAT: u32 = 1;

@@ -12,7 +12,7 @@ use crate::error::EsResult;
 use crate::index::{Dv, MultiCol, MvVals, Seg, SegState};
 use crate::mapping::FType;
 use crate::query::ShardCtx;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 
 /// An aggregation this module collects in a segment, with the columns of its field.
@@ -542,7 +542,7 @@ fn centroid_sums(acc: &mut [f64], pts: &[(f64, f64)]) {
     acc[6] += pts.len() as f64;
 }
 
-static NO_ROWS: cdb_common::sync::LazyLock<RoaringBitmap> = cdb_common::sync::LazyLock::new(RoaringBitmap::new);
+static NO_ROWS: rdb_common::sync::LazyLock<RoaringBitmap> = rdb_common::sync::LazyLock::new(RoaringBitmap::new);
 
 /// The `geo_centroid` of the rows `docs` from a state whose sums are exact (`lat`, `lon`: their totals in units
 /// of 2⁻³⁰, see [`exact_total`]): every point's quantized coordinates are `enc_lat · 45` and `enc_lon · 90` such

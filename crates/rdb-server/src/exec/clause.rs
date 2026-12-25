@@ -30,10 +30,10 @@ use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
 use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
-use cdb_common::sync::Arc;
-use cdb_engine::scan::Pred;
-use cdb_format::segment::sort_dedup_by_bytes;
-use cdb_format::SortedKeys;
+use rdb_common::sync::Arc;
+use rdb_engine::scan::Pred;
+use rdb_format::segment::sort_dedup_by_bytes;
+use rdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 
@@ -473,7 +473,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
     let leaf = |pred: Option<Pred>| -> EsResult<Option<Box<dyn Clause>>> {
         Ok(ColLeaf::new(st, pred.map(Arc::new), score, "multi_term")?.map(|c| Box::new(c) as Box<dyn Clause>))
     };
-    let str_value = |s: &[u8]| cdb_engine::schema::Value::Str(s.to_vec());
+    let str_value = |s: &[u8]| rdb_engine::schema::Value::Str(s.to_vec());
     let prefix = |p: &[u8]| -> Pred {
         // the byte strings starting with `p`: from `p` up to (excluding) `p` with its last byte below 0xff raised
         let mut up = p.to_vec();
@@ -500,7 +500,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             let Some(meta) = reader.column(f.col)? else {
                 return leaf(None);
             };
-            if meta.ty != cdb_format::ColType::Keyword {
+            if meta.ty != rdb_format::ColType::Keyword {
                 return Ok(None);
             }
             let n = meta.kw.as_ref().map_or(0, |k| k.dict_count);
@@ -528,7 +528,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             let mut runs: Vec<(u32, u32)> = Vec::new();
             matcher.codes(
                 range,
-                cdb_format::SegmentReader::dict_chunk_len(),
+                rdb_format::SegmentReader::dict_chunk_len(),
                 |c| reader.dict_chunk_at(&meta, c),
                 |c| match runs.last_mut() {
                     Some(r) if r.1 + 1 == c => r.1 = c,
@@ -548,7 +548,7 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
                 return Ok(Some(Box::new(LegacyClause::with_docs(ctx, docs, score)?)));
             }
             let value =
-                |c: u32| -> EsResult<cdb_engine::schema::Value> { Ok(str_value(&reader.dict_entry(&meta, c)?)) };
+                |c: u32| -> EsResult<rdb_engine::schema::Value> { Ok(str_value(&reader.dict_entry(&meta, c)?)) };
             let mut preds = Vec::with_capacity(runs.len());
             for &(a, b) in &runs {
                 preds.push(Pred::range(f.col, Some((value(a)?, true)), Some((value(b)?, true))));

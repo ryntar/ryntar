@@ -4,7 +4,7 @@
 blocks (general compression removed), dictionary chunks, column metadata, bloom filters and inverted-index bitmaps.
 Decompressed vectors are not cached: unpacking at 0.5–0.7 ns/value is cheaper than the memory (8 bytes vs ~2.5 per value).
 
-**Measurements** (`cargo bench -p cdb-format`): a cache hit — 21 ns; a block read bypassing the cache: pread 12.3 µs,
+**Measurements** (`cargo bench -p rdb-format`): a cache hit — 21 ns; a block read bypassing the cache: pread 12.3 µs,
 mmap 10.7 µs; segment open: 21.6 vs 20.9 µs. mmap gives ~13% on a cold read, but page-cache memory
 is not subject to the process budget, and I/O errors turn into SIGBUS. Therefore pread is the default and mmap is an
 option, `io_mode = "mmap"`.

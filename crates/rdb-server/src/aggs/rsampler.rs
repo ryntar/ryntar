@@ -168,7 +168,7 @@ const PERMITTED_SAMPLE_RANGES: [f32; 3] = [256.0, 65536.0, 4294967296.0];
 
 /// `FastGeometric.LOOKUP_TABLE_FOR_FAST_LOG_2`.
 fn log_table() -> &'static [f32] {
-    static TABLE: cdb_common::sync::OnceLock<Vec<f32>> = cdb_common::sync::OnceLock::new();
+    static TABLE: rdb_common::sync::OnceLock<Vec<f32>> = rdb_common::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         let len = 1usize << (BITS + 1);
         let dx: u32 = 1 << SHIFT;

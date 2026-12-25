@@ -1,6 +1,6 @@
 #![no_main]
 //! Expression engine: a random tree built from bytes; vectorized evaluation is checked against a row-by-row reference.
-use cdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
+use rdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
 use libfuzzer_sys::fuzz_target;
 
 fn build(d: &mut &[u8], depth: u32) -> Expr {

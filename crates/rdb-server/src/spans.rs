@@ -5,7 +5,7 @@ use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
 use crate::text::{idf, Postings, TextField};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
 

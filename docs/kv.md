@@ -139,7 +139,7 @@ LOAD` and the like are writes in this sense (`NOPERM` otherwise), also inside sc
 ## Commands
 
 The replies are those of Redis 7.4, byte for byte: `scripts/kv-diff.py` sends
-`crates/cdb-kv/tests/diff/cases.txt` (some 540 commands with their edge cases, RESP2 and RESP3) to Redis and
+`crates/rdb-kv/tests/diff/cases.txt` (some 540 commands with their edge cases, RESP2 and RESP3) to Redis and
 to ryntar and compares the raw replies. The order of members in hashes and sets follows the compact
 encodings of Redis (insertion order up to 128 entries, sorted integers in small sets) as Redis does.
 
@@ -207,7 +207,7 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 (`--host`, so the tests that need to start or debug a server are left out by the suite itself). Passing in
 full: `type/incr string hash set zset list list-2 list-3 stream stream-cgroups`, `keyspace`, `expire`,
 `multi`, `pubsub`, `pubsubshard`, `protocol`, `info`, `info-command`, `auth` — some 1170 tests. Skipped by
-name, with the reasons: `crates/cdb-kv/tests/redis-suite/skip.txt`.
+name, with the reasons: `crates/rdb-kv/tests/redis-suite/skip.txt`.
 
 ### Not supported
 

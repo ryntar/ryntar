@@ -34,8 +34,8 @@ use crate::error::EsResult;
 use crate::index::{MultiCol, MvVals, SegState};
 use crate::query::ShardCtx;
 use crate::vix::{f64_key, key_f64, ValueIndex, VxKind};
-use cdb_common::sync::Arc;
-use cdb_format::ColType;
+use rdb_common::sync::Arc;
+use rdb_format::ColType;
 
 const SIGN: u64 = 1 << 63;
 

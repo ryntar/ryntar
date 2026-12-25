@@ -3,10 +3,10 @@
 //! identical for any split into batches and any number of threads.
 use crate::batch::{Array, Batch};
 use crate::schema::{col, TableSchema};
-use cdb_codec::Bitmap;
-use cdb_common::hash::hash_u64;
-use cdb_common::Result;
-use cdb_format::{ColType, StrVec};
+use rdb_codec::Bitmap;
+use rdb_common::hash::hash_u64;
+use rdb_common::Result;
+use rdb_format::{ColType, StrVec};
 
 #[derive(Clone, Debug)]
 pub struct GenSpec {

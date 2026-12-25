@@ -1,6 +1,6 @@
 [package]
 license.workspace = true
-name = "cdb-common"
+name = "rdb-common"
 version.workspace = true
 edition.workspace = true
 

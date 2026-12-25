@@ -5,13 +5,13 @@ use crate::scan::{Pred, SegmentView};
 use crate::schema::{TableSchema, Value};
 use crate::segbuild::key_f64;
 use crate::topn::{segment_topn, Cand, SortBy, SortSpec, NO_CODE};
-use cdb_common::log::{Level, Module};
-use cdb_common::mem::{MemoryBudget, Pool};
-use cdb_common::metrics::METRICS;
-use cdb_common::stage::{self, Profile, Stage, STAGES};
-use cdb_common::{log, Error, Result};
-use cdb_format::ColType;
 use rayon::prelude::*;
+use rdb_common::log::{Level, Module};
+use rdb_common::mem::{MemoryBudget, Pool};
+use rdb_common::metrics::METRICS;
+use rdb_common::stage::{self, Profile, Stage, STAGES};
+use rdb_common::{log, Error, Result};
+use rdb_format::ColType;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,7 @@ impl ExecCtx {
     pub fn new(threads: usize, budget: Arc<MemoryBudget>, slow_ms: u64, pin_threads: bool) -> Result<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.max(1))
-            .thread_name(|i| format!("cdb-exec-{i}"))
+            .thread_name(|i| format!("rdb-exec-{i}"))
             .start_handler(move |i| {
                 if pin_threads {
                     pin_current_thread(i);

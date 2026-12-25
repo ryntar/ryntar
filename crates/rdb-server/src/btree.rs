@@ -1,5 +1,5 @@
-//! The ordered maps and sets of the server: see [`cdb_common::btree`].
-pub use cdb_common::btree::*;
+//! The ordered maps and sets of the server: see [`rdb_common::btree`].
+pub use rdb_common::btree::*;
 
 #[cfg(test)]
 mod tests {

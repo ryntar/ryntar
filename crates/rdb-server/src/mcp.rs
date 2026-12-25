@@ -23,7 +23,7 @@ use crate::http::{Request, Response};
 use crate::routes::Database;
 use crate::settings::McpConfig;
 use crate::util::{object, shortened};
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::sync::{Arc, Mutex};
 use serde_json::{json, value::RawValue, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -400,7 +400,7 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
     // (a script or a WAIT ends with the call)
     // (the module says itself what of a command may be refused)
     let done =
-        crate::memgov::unstoppable(|| cdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role)));
+        crate::memgov::unstoppable(|| rdb_kv::until(call.limits.deadline, || crate::kvglue::http(core, &req, role)));
     let Some(r) = done else {
         return fail("the kv module is off");
     };

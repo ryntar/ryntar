@@ -32,7 +32,7 @@ use crate::api::guarded_reading;
 use crate::error::{EsError, EsResult};
 use crate::objstore::ObjectStore;
 use crate::util;
-use cdb_common::sync::{Arc, Condvar, Mutex};
+use rdb_common::sync::{Arc, Condvar, Mutex};
 use serde_json::{json, Value as J};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,7 +190,7 @@ impl Claim {
                     done: false,
                 };
                 claim.beat = Some(
-                    cdb_common::thread::Builder::new()
+                    rdb_common::thread::Builder::new()
                         .name("snapshot-beat".into())
                         .spawn(move || j.run())
                         .map_err(|e| EsError::new(500, "exception", format!("cannot start a thread: {e}")))?,
@@ -522,7 +522,7 @@ fn read_each<T: Send>(st: &dyn ObjectStore, f: impl Fn(Doc) -> Option<T> + Sync)
                     }
                 }
                 Err(e) => {
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "unreadable snapshot file"; file = name.as_str(), error = e.as_str())
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "unreadable snapshot file"; file = name.as_str(), error = e.as_str())
                 }
             }
         }
@@ -531,7 +531,7 @@ fn read_each<T: Send>(st: &dyn ObjectStore, f: impl Fn(Doc) -> Option<T> + Sync)
     if names.len() < 2 {
         read()?;
     } else {
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..READERS.min(names.len()))
                 .map(|_| s.spawn(crate::memgov::along(|| crate::memgov::guarded(read))))
                 .collect();
@@ -632,7 +632,7 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
         if let Some(b) = blobs {
             used.extend(b);
         } else {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "blob collection skipped: a snapshot is in progress or unreadable"; file = name.as_str());
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "blob collection skipped: a snapshot is in progress or unreadable"; file = name.as_str());
             return Ok(skipped);
         }
     }
@@ -831,7 +831,7 @@ mod tests {
     #[test]
     fn a_snapshot_name_is_claimed_exactly_once() {
         let (st, d) = store();
-        let wins: Vec<Claim> = cdb_common::thread::scope(|s| {
+        let wins: Vec<Claim> = rdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..8).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
             hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
         });
@@ -875,7 +875,7 @@ mod tests {
                     .as_bytes(),
             )
             .unwrap();
-            let wins: Vec<Claim> = cdb_common::thread::scope(|s| {
+            let wins: Vec<Claim> = rdb_common::thread::scope(|s| {
                 let hs: Vec<_> = (0..6).map(|_| s.spawn(|| acquire(&st, "snap-x.json"))).collect();
                 hs.into_iter().filter_map(|h| h.join().unwrap()).collect()
             });

@@ -5,9 +5,9 @@ use crate::index::{AliasMeta, Catalog, Forced, Index, OpResult};
 use crate::mapping::{Mapping, Settings};
 use crate::search::{self, SearchReq, Target};
 use crate::util;
-use cdb_common::sync::{Arc, Mutex, RwLock};
-use cdb_format::storage::Storage;
-use cdb_format::BlockCache;
+use rdb_common::sync::{Arc, Mutex, RwLock};
+use rdb_format::storage::Storage;
+use rdb_format::BlockCache;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -155,20 +155,20 @@ pub struct Server {
     pub conf: ServerConf,
     pub catalog: RwLock<Arc<Catalog>>,
     /// the changes of the catalog, one after another (see [`crate::index::CatalogWrite`])
-    changing: cdb_common::sync::Turn,
+    changing: rdb_common::sync::Turn,
     pub storage: Arc<dyn Storage>,
     pub cache: Arc<BlockCache>,
     pub pool: Arc<rayon::ThreadPool>,
-    pub budget: Arc<cdb_common::mem::MemoryBudget>,
+    pub budget: Arc<rdb_common::mem::MemoryBudget>,
     pits: Mutex<HashMap<String, Pit>>,
     scrolls: Mutex<HashMap<String, Scroll>>,
     /// cluster node (cluster mode)
-    pub node: cdb_common::sync::OnceLock<Arc<crate::cluster::Node>>,
+    pub node: rdb_common::sync::OnceLock<Arc<crate::cluster::Node>>,
     pub cluster_uuid: String,
     /// snapshots and restores under way
     pub snaps: crate::snapshot::State,
     /// the kv module, when it is on: snapshots with the global state include its keys
-    pub kv: cdb_common::sync::OnceLock<Arc<cdb_kv::Kv>>,
+    pub kv: rdb_common::sync::OnceLock<Arc<rdb_kv::Kv>>,
     /// hash and length of the catalog as it was last written to the disk
     saved: Mutex<Saved>,
     /// `Catalog::changes` of that one
@@ -225,7 +225,7 @@ impl std::io::Write for Digest {
 
 /// The catalog on its way to the disk.
 struct CatalogFile {
-    file: Box<dyn cdb_format::storage::StorageWrite>,
+    file: Box<dyn rdb_format::storage::StorageWrite>,
     digest: Digest,
 }
 
@@ -951,7 +951,7 @@ impl Server {
         storage: Arc<dyn Storage>,
         cache: Arc<BlockCache>,
         pool: Arc<rayon::ThreadPool>,
-        budget: Arc<cdb_common::mem::MemoryBudget>,
+        budget: Arc<rdb_common::mem::MemoryBudget>,
     ) -> Self {
         Server {
             conf,
@@ -963,8 +963,8 @@ impl Server {
             budget,
             pits: Mutex::new(HashMap::new()),
             scrolls: Mutex::new(HashMap::new()),
-            node: cdb_common::sync::OnceLock::new(),
-            kv: cdb_common::sync::OnceLock::new(),
+            node: rdb_common::sync::OnceLock::new(),
+            kv: rdb_common::sync::OnceLock::new(),
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
             saved: Mutex::default(),
@@ -979,7 +979,7 @@ impl Server {
         self
     }
 
-    pub(crate) fn cat(&self) -> cdb_common::sync::RwLockReadGuard<'_, Arc<Catalog>> {
+    pub(crate) fn cat(&self) -> rdb_common::sync::RwLockReadGuard<'_, Arc<Catalog>> {
         match self.catalog.read() {
             Ok(c) => c,
             Err(p) => p.into_inner(),
@@ -1048,8 +1048,8 @@ impl Server {
                 Err(e) => resp = crate::http::refusal(&e),
             }
         }
-        cdb_common::metrics::METRICS.queries_total.inc();
-        cdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
+        rdb_common::metrics::METRICS.queries_total.inc();
+        rdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
         resp
     }
 
@@ -1413,7 +1413,7 @@ impl Server {
         // (one that cannot be looked at is there all the same: the server must not begin anew over it)
         match self.storage.size("catalog.json") {
             Ok(_) => {}
-            Err(cdb_common::Error::NotFound(_)) => return Ok(0),
+            Err(rdb_common::Error::NotFound(_)) => return Ok(0),
             Err(e) => return Err(EsError::new(500, "exception", format!("catalog.json: {e}"))),
         }
         let bad = |e: serde_json::Error| EsError::new(500, "corrupt_state_exception", e.to_string());
@@ -1449,7 +1449,7 @@ impl Server {
             };
             if let Err(e) = part {
                 let (what, error) = (path.join("/"), e.to_string());
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "an entry of the catalog cannot be read and is left out"; entry = what.as_str(), error = error.as_str());
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "an entry of the catalog cannot be read and is left out"; entry = what.as_str(), error = error.as_str());
             }
             Ok(())
         });
@@ -1493,7 +1493,7 @@ impl Server {
             .into_shared();
         // (an index that cannot be opened answers so itself, and the others are there)
         if let Err(e) = self.open_index(&idx) {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "an index cannot be opened: it is not available until its files are back, or it is deleted and restored"; index = n.as_str(), uuid = idx.uuid.as_str(), error = e.reason.as_str());
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "an index cannot be opened: it is not available until its files are back, or it is deleted and restored"; index = n.as_str(), uuid = idx.uuid.as_str(), error = e.reason.as_str());
         }
         cat.indices.insert(n, idx);
         Ok(())
@@ -2492,7 +2492,7 @@ impl Server {
     fn keep_catalog(&self) {
         if self.node.get().is_none() {
             if let Err(e) = self.save_catalog() {
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "catalog save failed"; error = e.reason.as_str());
             }
         }
     }
@@ -2873,9 +2873,9 @@ impl Server {
                 .map_or(4, |n| n.get())
                 .min(list.len());
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let out: Vec<cdb_common::sync::Mutex<Option<EsResult<()>>>> =
-                list.iter().map(|_| cdb_common::sync::Mutex::new(None)).collect();
-            cdb_common::thread::scope(|sc| {
+            let out: Vec<rdb_common::sync::Mutex<Option<EsResult<()>>>> =
+                list.iter().map(|_| rdb_common::sync::Mutex::new(None)).collect();
+            rdb_common::thread::scope(|sc| {
                 for _ in 0..threads {
                     sc.spawn(|| loop {
                         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4623,7 +4623,7 @@ impl Server {
             };
             // (a changed mapping gives other answers over the same segments)
             // (the shards of an index stand together)
-            let first = |i: usize| i == 0 || !cdb_common::sync::Arc::ptr_eq(&targets[i].index, &targets[i - 1].index);
+            let first = |i: usize| i == 0 || !rdb_common::sync::Arc::ptr_eq(&targets[i].index, &targets[i - 1].index);
             let mapped: String = (0..targets.len())
                 .filter(|i| first(*i))
                 .map(|i| format!("~{}", targets[i].index.mapping.generation()))
@@ -5123,7 +5123,7 @@ impl Server {
         &self,
         body: &J,
         idx: Option<&&str>,
-    ) -> EsResult<Option<cdb_common::sync::Arc<crate::analysis::Analyzer>>> {
+    ) -> EsResult<Option<rdb_common::sync::Arc<crate::analysis::Analyzer>>> {
         let part = |name: &str| body.get(name).filter(|v| !v.is_null() && v.as_array() != Some(&vec![]));
         let tokenizer = match (part("tokenizer"), part("filter"), part("char_filter")) {
             (Some(t), ..) => t.clone(),
@@ -5870,9 +5870,9 @@ mod server_tests {
     }
 
     fn server() -> (Server, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", util::new_id()));
-        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let dir = std::env::temp_dir().join(format!("rdbs-test-{}", util::new_id()));
+        let storage: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
@@ -5907,12 +5907,12 @@ mod server_tests {
             bulk(&s, &format!("s{k}"), 300);
             assert_eq!(call(&s, "POST", "/lk/_refresh", "").0, 200);
         }
-        let (done, finished) = cdb_common::sync::mpsc::channel();
+        let (done, finished) = rdb_common::sync::mpsc::channel();
         let q: Vec<f32> = (0..32).map(|i| i as f32).collect();
         let query = json!({"knn": {"field": "v", "query_vector": q, "k": 10, "num_candidates": 500}}).to_string();
         for t in 0..4 {
             let (s, done, query) = (s.clone(), done.clone(), query.clone());
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 for round in 0..12 {
                     if t < 2 {
                         for _ in 0..8 {
@@ -6531,8 +6531,8 @@ mod server_tests {
         // server stays alive: a segment that is dropped takes its files with it)
         s.save_catalog().unwrap();
         let first = s;
-        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let storage: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
@@ -6578,11 +6578,11 @@ mod server_tests {
     /// search fails with 429 `circuit_breaking_exception` as a failed shard (plan task 13.3).
     #[test]
     fn requests_over_the_query_memory_get_429() {
-        use cdb_common::mem::Pool;
-        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", util::new_id()));
-        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        use rdb_common::mem::Pool;
+        let dir = std::env::temp_dir().join(format!("rdbs-test-{}", util::new_id()));
+        let storage: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
         // query quota: 128 KiB
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 128 << 10, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 128 << 10, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
@@ -7229,7 +7229,7 @@ mod server_tests {
             }
             let bg = {
                 let index = index.clone();
-                cdb_common::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
+                rdb_common::thread::spawn(move || while index.merge_once(0, &|| true).unwrap() {})
             };
             assert_eq!(call(&s, "POST", "/bm/_forcemerge", "").0, 200);
             assert!(!index.merge_wanted(0, false));
@@ -7623,7 +7623,7 @@ mod server_tests {
         let s = Arc::new(s);
         let threads = 8;
         let per = 25;
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for t in 0..threads {
                 let s = s.clone();
                 sc.spawn(move || {
@@ -11736,8 +11736,8 @@ mod server_tests {
         // alive: a segment that is dropped takes its files with it)
         s.save_catalog().unwrap();
         let first = s;
-        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let storage: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
@@ -12007,8 +12007,8 @@ mod server_tests {
         // takes its files with it)
         s.save_catalog().unwrap();
         let first = s;
-        let storage: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let storage: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {

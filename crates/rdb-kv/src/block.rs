@@ -314,7 +314,7 @@ mod tests {
         w.register(&key("a"), 1, false).unwrap();
         w.register(&key("b"), 2, false).unwrap();
         let other = w.clone();
-        cdb_common::thread::spawn(move || other.wake(&[b"a".to_vec()]))
+        rdb_common::thread::spawn(move || other.wake(&[b"a".to_vec()]))
             .join()
             .unwrap();
         let t = Instant::now();
@@ -324,7 +324,7 @@ mod tests {
         // client 1 tries, and wakes client 2; this thread woke 1 as well
         w.wake(&key("a"));
         let c = w.clone();
-        let both = cdb_common::thread::spawn(move || {
+        let both = rdb_common::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             let seen = c.asked(1);
             c.wake(&[b"b".to_vec()]);

@@ -446,7 +446,7 @@ pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
     let ids: Vec<&str> = ids.into_iter().filter(|i| once.insert(*i)).collect();
     let (mut pinned, mut excluded): (Vec<J>, Vec<J>) = (vec![], vec![]);
     // (copies: the rules are matched without the lock of the catalog)
-    let sets: Vec<cdb_common::sync::Arc<J>> = srv.with_meta(SECTION, |sets| {
+    let sets: Vec<rdb_common::sync::Arc<J>> = srv.with_meta(SECTION, |sets| {
         ids.iter()
             .map(|id| sets.and_then(|s| s.get(*id)).cloned().ok_or_else(|| not_found(id)))
             .collect::<EsResult<_>>()

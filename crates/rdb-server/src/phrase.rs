@@ -2,7 +2,7 @@
 //! from direct generators (terms of a field within a few edits), and the corrections — the token
 //! sequences with at most `max_errors` changed tokens — are scored by a language model over the terms
 //! (and shingles) of the field: `exp(Σ log10(channel · P(word | previous words)))`.
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value as J};
@@ -29,8 +29,8 @@ impl Dict {
     fn load(field: &str, targets: &[Target]) -> EsResult<Option<(Arc<Dict>, Arc<Analyzer>)>> {
         type Kept = (String, Vec<ShardRef>, Arc<Dict>);
         /// (a snapshot is not kept alive for it)
-        type ShardRef = cdb_common::sync::Weak<crate::index::ShardSnapshot>;
-        static KEPT: cdb_common::sync::Mutex<Vec<Kept>> = cdb_common::sync::Mutex::new(Vec::new());
+        type ShardRef = rdb_common::sync::Weak<crate::index::ShardSnapshot>;
+        static KEPT: rdb_common::sync::Mutex<Vec<Kept>> = rdb_common::sync::Mutex::new(Vec::new());
         /// Terms of all dictionaries kept.
         const MOST: usize = 1 << 20;
         let same = |k: &Kept| {

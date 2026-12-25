@@ -8,10 +8,10 @@
 use crate::expr::CompiledExpr;
 use crate::scan::SegmentView;
 use crate::segbuild::{f64_key, i64_key};
-use cdb_common::stage::{self, Stage};
-use cdb_common::{Error, Result};
-use cdb_format::segment::ColumnMeta;
-use cdb_format::ColType;
+use rdb_common::stage::{self, Stage};
+use rdb_common::{Error, Result};
+use rdb_format::segment::ColumnMeta;
+use rdb_format::ColType;
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -401,7 +401,7 @@ pub fn segment_topn(
                     let valueless = !bm.has_minmax && !bm.has_nan; // the block has only nulls
                     let prunable = !valueless && bound < thr;
                     if (prunable || valueless) && !has_nulls {
-                        cdb_common::metrics::METRICS.blocks_pruned_total.inc();
+                        rdb_common::metrics::METRICS.blocks_pruned_total.inc();
                         continue;
                     }
                     let blk = view.reader.block(&meta, b)?;
@@ -705,7 +705,7 @@ mod tests {
         assert_eq!(e, vec![(9, 4), (8, 3)]);
         // merging partial results is equivalent to a single pass
         let data: Vec<(u64, u32)> = (0..500u32)
-            .map(|i| (cdb_common::hash::hash_u64(i as u64) % 20, i))
+            .map(|i| (rdb_common::hash::hash_u64(i as u64) % 20, i))
             .collect();
         let mut whole = TopK::new(10);
         data.iter().for_each(|(o, r)| whole.offer(*o, *r));
@@ -731,7 +731,7 @@ mod tests {
     /// (ord desc, code, row) order, and keeps the wait list bounded.
     #[test]
     fn compaction_preserves_exact_topk() {
-        let code_of = |row: u32| (cdb_common::hash::hash_u64(row as u64 ^ 0xabc) % 1000) as u32;
+        let code_of = |row: u32| (rdb_common::hash::hash_u64(row as u64 ^ 0xabc) % 1000) as u32;
         let mut fill = |c: &mut [(u32, u32)]| -> Result<()> {
             c.iter_mut().for_each(|x| x.0 = code_of(x.1));
             c.reverse(); // the resolver is free to reorder
@@ -744,7 +744,7 @@ mod tests {
             (300, 50_000, 5),
         ] {
             let data: Vec<(u64, u32)> = (0..n)
-                .map(|i| (cdb_common::hash::hash_u64(i as u64) % values, i))
+                .map(|i| (rdb_common::hash::hash_u64(i as u64) % values, i))
                 .collect();
             let mut want: Vec<(u64, u32, u32)> = data.iter().map(|(o, r)| (*o, code_of(*r), *r)).collect();
             want.sort_unstable_by(|a, b| b.0.cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));

@@ -6,14 +6,14 @@
 //! `memory.rs` finds that only if it guesses which. Here the allocator compares the two for every command that writes, over
 //! values of every shape: the test does not need the memory to be short, and a command without a line in [`CASES`] fails.
 #![allow(clippy::disallowed_types)]
-use cdb_server::{ClusterConfig, Config, KvConfig, Server, UNSTOPPABLE};
+use rdb_server::{ClusterConfig, Config, KvConfig, Server, UNSTOPPABLE};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 #[global_allocator]
-static GLOBAL: cdb_server::Allocator<mimalloc::MiMalloc> = cdb_server::Allocator(mimalloc::MiMalloc);
+static GLOBAL: rdb_server::Allocator<mimalloc::MiMalloc> = rdb_server::Allocator(mimalloc::MiMalloc);
 
 /// Things in a value, or in a command.
 const N: usize = 40_000;
@@ -401,7 +401,7 @@ fn writes(c: &mut Client) -> BTreeSet<String> {
 fn run(crowded: bool) {
     let dir = std::env::temp_dir().join(format!("ryntar-accounted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    cdb_server::pretend(64 << 30);
+    rdb_server::pretend(64 << 30);
     let server = Server::builder(Config {
         http_addr: "127.0.0.1:0".into(),
         data_dir: dir.clone(),
@@ -442,7 +442,7 @@ fn run(crowded: bool) {
             let mut from = l.0.get_ref().try_clone().unwrap();
             from.set_read_timeout(None).unwrap();
             listeners.push(l);
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let mut b = [0; 64 << 10];
                 while from.read(&mut b).is_ok_and(|n| n > 0) {}
             });
@@ -457,7 +457,7 @@ fn run(crowded: bool) {
     for case in CASES {
         // (alone, and with a copy that shares it: then it is copied before it is changed)
         for shared in [false, true] {
-            cdb_server::watch_unstoppable(0);
+            rdb_server::watch_unstoppable(0);
             assert_eq!(c.call(&command("FLUSHALL")).0, "+OK");
             let words: BTreeSet<&str> = case.split(' ').map(|w| w.trim_start_matches("dump:")).collect();
             let mut dumps = BTreeMap::new();
@@ -526,7 +526,7 @@ fn run(crowded: bool) {
                 }
             }
             eprintln!("CASE {case}{}", if shared { " (shared)" } else { "" });
-            cdb_server::watch_unstoppable(MOST);
+            rdb_server::watch_unstoppable(MOST);
             let mut r = c.call(&args).0;
             if case.starts_with('~') {
                 r = if r.starts_with('-') {
@@ -537,7 +537,7 @@ fn run(crowded: bool) {
             }
             // (what follows the reply)
             c.call(&command("PING"));
-            cdb_server::watch_unstoppable(0);
+            rdb_server::watch_unstoppable(0);
             eprintln!("SAID {}", r.chars().take(200).collect::<String>());
         }
     }
@@ -667,7 +667,7 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
 fn run_requests(cluster: bool) {
     let dir = std::env::temp_dir().join(format!("ryntar-accounted-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    cdb_server::pretend(64 << 30);
+    rdb_server::pretend(64 << 30);
     let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
     let addr = free.local_addr().expect("a port").to_string();
     drop(free);
@@ -691,7 +691,7 @@ fn run_requests(cluster: bool) {
             maxmemory: Some(2 << 30),
             ..KvConfig::default()
         }),
-        mcp: Some(cdb_server::McpConfig::default()),
+        mcp: Some(rdb_server::McpConfig::default()),
         ..Config::default()
     })
     .start()
@@ -711,9 +711,9 @@ fn run_requests(cluster: bool) {
             assert!(status < 300, "{r:.100}: {status} {said}");
         }
         eprintln!("CASE {request}");
-        cdb_server::watch_unstoppable(MOST);
+        rdb_server::watch_unstoppable(MOST);
         let (status, said) = ask(at, request);
-        cdb_server::watch_unstoppable(0);
+        rdb_server::watch_unstoppable(0);
         eprintln!(
             "SAID {}{}",
             if status < 300 { "" } else { "-" },
@@ -754,7 +754,7 @@ fn child(name: &str, kind: &str) -> String {
             let part = &part[at..];
             let part = part[1..].find(UNSTOPPABLE).map_or(part, |end| &part[..=end]);
             // (what waits to be written into the journal has a limit of its own, for all commands together)
-            if part.contains("<cdb_kv::aof::Aof>::append") {
+            if part.contains("<rdb_kv::aof::Aof>::append") {
                 continue;
             }
             // (threads that work for all requests, a little at a time: where the machine is slow they do it meanwhile)
@@ -762,7 +762,7 @@ fn child(name: &str, kind: &str) -> String {
             if head.contains("`catalog-saver`") || head.contains("`refresher`") {
                 continue;
             }
-            let ours = |l: &&str| l.contains("cdb_kv::") || l.contains("cdb_server::");
+            let ours = |l: &&str| l.contains("rdb_kv::") || l.contains("rdb_server::");
             let own = |l: &&str| {
                 !["memgov", "Allocator", "alloc::", "core::"]
                     .iter()
@@ -779,7 +779,7 @@ fn child(name: &str, kind: &str) -> String {
 
 /// Runs `f` in a thread that is named as the client of the tests: what it makes to send is not taken by the server.
 fn as_client(f: impl FnOnce() + Send + 'static) {
-    let client = cdb_common::thread::Builder::new().name("no_request-client".into());
+    let client = rdb_common::thread::Builder::new().name("no_request-client".into());
     let ran = client.spawn(f).expect("a thread").join();
     assert!(ran.is_ok(), "the client ended");
 }
@@ -812,12 +812,12 @@ fn programs_give_back_their_memory() {
     }
     as_client(|| {
         // (what is in use is told by the allocator: the process also has what it keeps for the next ones)
-        cdb_server::pretend(4 << 30);
+        rdb_server::pretend(4 << 30);
         let dir = std::env::temp_dir().join(format!("ryntar-programs-{}", std::process::id()));
         let server = Server::builder(Config {
             http_addr: "127.0.0.1:0".into(),
             data_dir: dir.clone(),
-            mcp: Some(cdb_server::McpConfig::default()),
+            mcp: Some(rdb_server::McpConfig::default()),
             ..Config::default()
         })
         .start()

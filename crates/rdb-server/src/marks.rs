@@ -16,7 +16,7 @@ use serde_json::Value as J;
 pub(crate) type Value = (usize, Vec<Token>);
 
 /// A marked piece: its bytes in the joined text and the text of the query that found it.
-pub(crate) type Mark = (usize, usize, cdb_common::sync::Arc<str>);
+pub(crate) type Mark = (usize, usize, rdb_common::sync::Arc<str>);
 
 /// A word of a phrase: a term, or the start of one.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -187,7 +187,7 @@ impl Marker<'_, '_> {
             Q::FunctionScore(fs) => self.query(&fs.query, known, false)?,
             Q::Pinned { organic, .. } => self.query(organic, false, false)? || known || self.matches_row(q)?,
             Q::MoreLikeThis(m) => {
-                let q = ctx.expand_once(cdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
+                let q = ctx.expand_once(rdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
                 self.query(&q, known, unscored)?
             }
             Q::Positional(p, _) => {
@@ -315,7 +315,7 @@ impl Marker<'_, '_> {
             }
             Q::QueryString { ast, opts } => self.anywhere(&*ctx.query_string(ast, opts)?),
             Q::MoreLikeThis(m) => {
-                let q = ctx.expand_once(cdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
+                let q = ctx.expand_once(rdb_common::sync::Arc::as_ptr(m) as usize, || m.expand(ctx))?;
                 self.anywhere(&q)
             }
             Q::MultiMatch { fields, .. } => {
@@ -503,7 +503,7 @@ impl Marker<'_, '_> {
             None => String::new(),
         };
         let name = words.iter().map(|w| name(w)).collect::<Vec<_>>().join(PHRASE_SEP);
-        let name: cdb_common::sync::Arc<str> = name.into();
+        let name: rdb_common::sync::Arc<str> = name.into();
         let forward = offs.is_sorted();
         // the first slot of every word there is, and for each slot which of these it repeats: the places of a word are
         // collected once

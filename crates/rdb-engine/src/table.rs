@@ -10,18 +10,18 @@ use crate::scan::{Pred, SegmentView};
 use crate::schema::{TableSchema, Value};
 use crate::segbuild::{sort_permutation, write_segment, write_segment_with};
 use crate::text::{sanitize, Utf8Policy};
-use cdb_codec::compress::Compression;
-use cdb_codec::Bitmap;
-use cdb_common::hash::hash_bytes;
-use cdb_common::log::{Level, Module};
-use cdb_common::mem::Pool;
-use cdb_common::metrics::METRICS;
-use cdb_common::{log, Error, Result};
-use cdb_format::manifest::{self, DeleteFile, SegmentEntry, ShardManifest, TableManifest, MANIFEST_FORMAT};
-use cdb_format::segment::WriteOpts;
-use cdb_format::storage::Storage;
-use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use rayon::prelude::*;
+use rdb_codec::compress::Compression;
+use rdb_codec::Bitmap;
+use rdb_common::hash::hash_bytes;
+use rdb_common::log::{Level, Module};
+use rdb_common::mem::Pool;
+use rdb_common::metrics::METRICS;
+use rdb_common::{log, Error, Result};
+use rdb_format::manifest::{self, DeleteFile, SegmentEntry, ShardManifest, TableManifest, MANIFEST_FORMAT};
+use rdb_format::segment::WriteOpts;
+use rdb_format::storage::Storage;
+use rdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -1037,8 +1037,8 @@ impl Table {
     pub fn spawn_merger(self: &Arc<Self>, interval: Duration) -> MergerHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let (table, flag) = (Arc::downgrade(self), stop.clone());
-        let thread = cdb_common::thread::Builder::new()
-            .name("cdb-merge".into())
+        let thread = rdb_common::thread::Builder::new()
+            .name("rdb-merge".into())
             .spawn(move || {
                 while !flag.load(Ordering::Relaxed) {
                     let Some(t) = table.upgrade() else { break };

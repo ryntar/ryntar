@@ -509,7 +509,7 @@ fn searches_of_an_idle_index_wait_for_its_refresh() {
             );
         }
         i.sleep();
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for _ in 0..6 {
                 sc.spawn(|| assert_eq!(count(&s, "/i/_count"), round * 200));
             }

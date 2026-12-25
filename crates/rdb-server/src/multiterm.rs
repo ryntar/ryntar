@@ -545,7 +545,7 @@ impl TermMatcher {
         &self,
         range: std::ops::Range<u32>,
         chunk_len: usize,
-        mut chunk: impl FnMut(usize) -> Result<cdb_common::sync::Arc<cdb_format::StrVec>, E>,
+        mut chunk: impl FnMut(usize) -> Result<rdb_common::sync::Arc<rdb_format::StrVec>, E>,
         mut hit: impl FnMut(u32),
     ) -> Result<(), E> {
         if range.is_empty() {
@@ -879,7 +879,7 @@ impl LetterSets {
 /// A dictionary with the [`letters`] of its terms.
 pub struct Lettered<'a, D: ?Sized> {
     pub terms: &'a D,
-    pub sets: cdb_common::sync::Arc<LetterSets>,
+    pub sets: rdb_common::sync::Arc<LetterSets>,
 }
 
 impl<D: SortedTerms + ?Sized> SortedTerms for Lettered<'_, D> {
@@ -1734,9 +1734,9 @@ mod tests {
             dict.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             dict.dedup();
             let chunk_len = 1 + next(5);
-            let chunks: Vec<cdb_common::sync::Arc<cdb_format::StrVec>> = dict
+            let chunks: Vec<rdb_common::sync::Arc<rdb_format::StrVec>> = dict
                 .chunks(chunk_len)
-                .map(|c| cdb_common::sync::Arc::new(cdb_format::StrVec::from_iter(c.iter().map(|s| s.as_bytes()))))
+                .map(|c| rdb_common::sync::Arc::new(rdb_format::StrVec::from_iter(c.iter().map(|s| s.as_bytes()))))
                 .collect();
             let mut ms: Vec<(String, TermMatcher)> = patterns
                 .iter()

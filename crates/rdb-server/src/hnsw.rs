@@ -19,7 +19,7 @@
 //! (level 0 first) — for the upper levels the count and the nodes (delta varints) — and per node its degree
 //! and its sorted neighbours (delta varints).
 
-use cdb_common::sync::Mutex;
+use rdb_common::sync::Mutex;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -522,7 +522,7 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     } else {
         // (each may be ended for want of memory where the caller may: then the build is)
         use crate::memgov;
-        let ended = cdb_common::thread::scope(|s| {
+        let ended = rdb_common::thread::scope(|s| {
             let all: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(memgov::along(|| {

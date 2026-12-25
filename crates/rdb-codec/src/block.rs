@@ -11,7 +11,7 @@ use crate::compress::{self, Compression};
 use crate::double::{self, F64Scheme, F64View};
 use crate::int::{self, IntView};
 use crate::{bitpack, Rd};
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -996,7 +996,7 @@ mod tests {
     fn presence_modes_and_sizes() {
         let n = 65536;
         let vals: Vec<f64> = (0..n as u64)
-            .map(|i| (cdb_common::hash::hash_u64(i) % 10000) as f64 / 100.0)
+            .map(|i| (rdb_common::hash::hash_u64(i) % 10000) as f64 / 100.0)
             .collect();
         let all = vec![true; n];
         let none = vec![false; n];
@@ -1005,7 +1005,7 @@ mod tests {
         let s = check_f64(&vals, &sparse, Compression::Lz4);
         assert!(s < 400, "sparse block: {s} bytes for 66 values");
         let half: Vec<bool> = (0..n as u64)
-            .map(|i| cdb_common::hash::hash_u64(i ^ 99).is_multiple_of(2))
+            .map(|i| rdb_common::hash::hash_u64(i ^ 99).is_multiple_of(2))
             .collect();
         let h = check_f64(&vals, &half, Compression::Lz4);
         let a = check_f64(&vals, &all, Compression::Lz4);
@@ -1043,13 +1043,13 @@ mod tests {
             // zstd is an external C library, miri cannot call it
             let comp = [Compression::None, Compression::Lz4, if cfg!(miri) { Compression::Lz4 } else { Compression::Zstd }][comp as usize];
             let values: Vec<f64> = rows.iter().map(|(b, d, k)| if *k == 0 { f64::from_bits(*b) } else { *d as f64 / 100.0 }).collect();
-            let valid: Vec<bool> = rows.iter().map(|(b, _, _)| (cdb_common::hash::hash_u64(*b) % 100) < density as u64).collect();
+            let valid: Vec<bool> = rows.iter().map(|(b, _, _)| (rdb_common::hash::hash_u64(*b) % 100) < density as u64).collect();
             check_f64(&values, &valid, comp);
         }
         #[test]
         fn i64_roundtrip(rows in proptest::collection::vec((any::<i64>(), 0i64..100), 0..700), density in 0u32..101, narrow in any::<bool>()) {
             let values: Vec<i64> = rows.iter().map(|(a, b)| if narrow { *b } else { *a }).collect();
-            let valid: Vec<bool> = rows.iter().map(|(a, _)| (cdb_common::hash::hash_u64(*a as u64) % 100) < density as u64).collect();
+            let valid: Vec<bool> = rows.iter().map(|(a, _)| (rdb_common::hash::hash_u64(*a as u64) % 100) < density as u64).collect();
             check_i64(&values, &valid, Compression::Lz4);
         }
         #[test]
@@ -1521,7 +1521,7 @@ mod access_tests {
 
     /// ns per point read per codec: steady state (block already touched) and first read of a fresh block,
     /// new access structures vs the previous unpack-once path, plus decode times of sparse/compact blocks.
-    /// `cargo test --release -p cdb-codec point_read_bench -- --ignored --nocapture`
+    /// `cargo test --release -p rdb-codec point_read_bench -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn point_read_bench() {

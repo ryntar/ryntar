@@ -34,9 +34,9 @@ use crate::multival::{MultiCol, MvVals};
 use crate::segparts::{BuildCx, MergeCx, PartOut, Rebuild, RebuildCx, SegPart};
 use crate::vix::{ValueIndex, VxKind, VxWriter};
 use crate::vixpart::Sorter;
-use cdb_common::sync::Arc;
-use cdb_format::storage::Storage;
-use cdb_format::SegmentReader;
+use rdb_common::sync::Arc;
+use rdb_format::storage::Storage;
+use rdb_format::SegmentReader;
 
 /// Crossing cells with at most this many entries are classified point by point (tests: small, so that small
 /// segments have cells within and crossing regions).

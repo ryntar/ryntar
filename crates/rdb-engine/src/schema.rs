@@ -1,6 +1,6 @@
 //! Table schema and scalar values.
-use cdb_common::{Error, Result};
-use cdb_format::ColType;
+use rdb_common::{Error, Result};
+use rdb_format::ColType;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug)]

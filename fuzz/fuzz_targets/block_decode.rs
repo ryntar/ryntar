@@ -1,5 +1,5 @@
 #![no_main]
-use cdb_codec::{EncodedBlock, Kind};
+use rdb_codec::{EncodedBlock, Kind};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

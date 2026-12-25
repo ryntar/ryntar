@@ -6,7 +6,7 @@
 //! more than [`TOTAL`]; past that the process ends, as a container does, and the attack is reported.
 // (the standard collections are kept out of the server, where memory may be refused)
 #![allow(clippy::disallowed_types)]
-use cdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
+use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -76,7 +76,7 @@ unsafe impl std::alloc::GlobalAlloc for Capped {
 }
 
 #[global_allocator]
-static GLOBAL: cdb_server::Allocator<Capped> = cdb_server::Allocator(Capped(mimalloc::MiMalloc));
+static GLOBAL: rdb_server::Allocator<Capped> = rdb_server::Allocator(Capped(mimalloc::MiMalloc));
 
 /// Where in this file a request is sent from: `@` one of the attack, `=` one that only prepares it.
 #[track_caller]
@@ -351,9 +351,9 @@ impl Target {
         let command = &command;
         let sent = AtomicUsize::new(0);
         let sent = &sent;
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             // (named as the client of the tests: what it makes to send is not taken by the server)
-            let client = cdb_common::thread::Builder::new().name("no_request-sends".into());
+            let client = rdb_common::thread::Builder::new().name("no_request-sends".into());
             s.spawn_as(client, move || -> std::io::Result<()> {
                 for i in 0..n {
                     let args = command(i);
@@ -3344,7 +3344,7 @@ const ATTACKS: &[Attack] = &[
         c.extend((0..t.n(150_000)).map(|i| s(&["HSET", &format!("d{i}"), "t", "a,b,c,d,e,f,g,h,i,j"])));
         t.redis(&c);
         let done = std::sync::atomic::AtomicBool::new(false);
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             sc.spawn(|| {
                 t.redis(&[s(&["FT.SEARCH", "i", "@t:{a}", "LIMIT", "0", "1"])]);
                 done.store(true, std::sync::atomic::Ordering::Release);
@@ -3585,7 +3585,7 @@ const ATTACKS: &[Attack] = &[
         all.extend((0..200).map(|k| format!("k{}", k % 20)));
         t.redis(&[all.clone()]);
         // (some at the same time)
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| t.redis(&[all.clone(), all.clone()]));
             }
@@ -3722,7 +3722,7 @@ const ATTACKS: &[Attack] = &[
             });
         };
         run();
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             s.spawn(run);
             run();
         });
@@ -3733,7 +3733,7 @@ const ATTACKS: &[Attack] = &[
         let mut c = TcpStream::connect(kv).expect("connect");
         c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut confirmed = c.try_clone().expect("the same connection");
-        cdb_common::thread::spawn(move || std::io::copy(&mut confirmed, &mut std::io::sink()));
+        rdb_common::thread::spawn(move || std::io::copy(&mut confirmed, &mut std::io::sink()));
         let channel = |i: usize| format!("{i:06}{}", "c".repeat(10_000));
         for i in 0..t.n(1_000) {
             let name = channel(i);
@@ -4029,7 +4029,7 @@ const ATTACKS: &[Attack] = &[
         let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<String>>();
         t.redis(&[s(&["FT.CREATE", "w", "SCHEMA", "t", "TAG"])]);
         let over = std::sync::atomic::AtomicBool::new(false);
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for k in 0..2 {
                 let over = &over;
                 sc.spawn(move || {
@@ -4174,7 +4174,7 @@ const ATTACKS: &[Attack] = &[
         let mut c = vec![s(&["FT.CREATE", "i", "SCHEMA", "t", "TAG"])];
         c.extend((0..n).map(|i| s(&["HSET", &format!("d{i}"), "t", "a,b,c", "u", "z"])));
         t.redis(&c);
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             sc.spawn(|| t.redis(&[s(&["FT.SEARCH", "i", "@t:{a}", "LIMIT", "0", "1"])]));
             sc.spawn(|| {
                 std::thread::sleep(Duration::from_millis(120));
@@ -4729,7 +4729,7 @@ const ATTACKS: &[Attack] = &[
     ("changes of a large document at once", |t| {
         // (each round compares and sends the whole of it again)
         let pad = "x".repeat(t.n(8_000_000));
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for k in 0..8 {
                 let pad = &pad;
                 sc.spawn(move || {
@@ -4894,7 +4894,7 @@ const ATTACKS: &[Attack] = &[
         for k in 0..2 {
             t.send("PUT", &format!("/{i}/_doc/{k}"), &big);
         }
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for k in 0..6 {
                 let i = &i;
                 sc.spawn(move || {
@@ -4925,7 +4925,7 @@ const ATTACKS: &[Attack] = &[
         let large = json!({"rules": (0..30).map(large).collect::<Vec<_>>()});
         for _ in 0..2 {
             t.json("PUT", "/_query_rules/grows/_rule/r1", small.clone());
-            cdb_common::thread::scope(|sc| {
+            rdb_common::thread::scope(|sc| {
                 for k in 0..15 {
                     let mut small = small.clone();
                     sc.spawn(move || {
@@ -4950,7 +4950,7 @@ const ATTACKS: &[Attack] = &[
             "let a = new Uint8Array(60000000); a.fill(1); return a.length;",
         ];
         for _ in 0..3 {
-            cdb_common::thread::scope(|sc| {
+            rdb_common::thread::scope(|sc| {
                 for k in 0..12 {
                     let code = calls[k % calls.len()].replace("INDEX", &i);
                     sc.spawn(move || {
@@ -4991,7 +4991,7 @@ const ATTACKS: &[Attack] = &[
         t.few();
         // (a longer line is refused)
         let long = "p".repeat(t.n(200_000).min(15_000));
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for _ in 0..16 {
                 sc.spawn(|| {
                     for _ in 0..300 {
@@ -5201,8 +5201,8 @@ fn signs_in() -> bool {
 /// `basic:of this test only`
 const BASIC: &str = "Authorization: Basic YmFzaWM6b2YgdGhpcyB0ZXN0IG9ubHk=\r\n";
 
-fn credentials() -> Vec<cdb_server::Credential> {
-    use cdb_server::{Credential, Role};
+fn credentials() -> Vec<rdb_server::Credential> {
+    use rdb_server::{Credential, Role};
     if !signs_in() {
         return vec![];
     }
@@ -5271,11 +5271,11 @@ fn little_memory() {
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
     };
-    cdb_server::pretend(TOTAL);
+    rdb_server::pretend(TOTAL);
     CAP.store(TOTAL, Ordering::Relaxed);
     // (`WATCH`: megabytes; what `accounted.rs` holds against each other at small sizes shows at these with few)
     let few = std::env::var("WATCH").ok().and_then(|n| n.parse::<usize>().ok());
-    cdb_server::watch_unstoppable(few.map_or(TOTAL / 10, |n| n << 20));
+    rdb_server::watch_unstoppable(few.map_or(TOTAL / 10, |n| n << 20));
 }
 
 /// Two ports and a directory, as [`PEER`] has them.
@@ -5352,7 +5352,7 @@ fn target(server: &Server, part: usize) -> Target {
 fn again(at: &str, nodes: usize) {
     let (ports, dir) = place(at);
     little_memory();
-    cdb_server::watch_unstoppable(0);
+    rdb_server::watch_unstoppable(0);
     let server = Server::builder(node(&dir, ports, 0)).start().expect("start");
     ready(&server, nodes, &mut None, nodes == 1);
     let before = std::fs::read_to_string(dir.join("before")).expect("the answer before");
@@ -5383,7 +5383,7 @@ fn peer(at: &str) {
 fn attacked(name: &str, nodes: usize) {
     let attack = ATTACKS.iter().find(|a| a.0 == name).expect("an attack").1;
     // (a server that hangs fails, too)
-    cdb_common::thread::spawn(|| {
+    rdb_common::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(600));
         eprintln!("the attack takes more than ten minutes");
         std::process::abort();
@@ -5457,7 +5457,7 @@ fn attacked(name: &str, nodes: usize) {
     }
     server.shutdown().expect("a clean end");
     // (nothing may refuse what was accepted)
-    cdb_server::watch_unstoppable(0);
+    rdb_server::watch_unstoppable(0);
     if nodes == 0 {
         let now = target(&start(), 1).all();
         assert!(has_all(&now, &before), "it had {before} and has {now}");
@@ -5656,10 +5656,10 @@ fn unasked(err: &str) -> Option<usize> {
     let limited = |report: &str| {
         let first = report.lines().next().unwrap_or("");
         first.contains("`http-accept`")
-            || report.contains("<cdb_kv::aof::Aof>::append")
-            || report.contains("<cdb_kv::repl::Pieces")
+            || report.contains("<rdb_kv::aof::Aof>::append")
+            || report.contains("<rdb_kv::repl::Pieces")
     };
-    let starts: Vec<usize> = err.match_indices(cdb_server::UNSTOPPABLE).map(|m| m.0).collect();
+    let starts: Vec<usize> = err.match_indices(rdb_server::UNSTOPPABLE).map(|m| m.0).collect();
     let end = |k: usize| starts.get(k + 1).copied().unwrap_or(err.len());
     (0..starts.len())
         .find(|k| !limited(&err[starts[*k]..end(*k)]))
@@ -5688,7 +5688,7 @@ fn attack(nodes: usize, side_by_side: usize) {
     assert!(!list.is_empty(), "no attack is named [{only}]");
     let next = AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for _ in 0..side_by_side {
             s.spawn(|| {
                 while let Some(name) = list.get(next.fetch_add(1, Ordering::Relaxed)) {

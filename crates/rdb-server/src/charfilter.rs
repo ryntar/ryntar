@@ -4,7 +4,7 @@
 //! Ported from Apache Lucene 10 (Apache License 2.0; see THIRD-PARTY.md): `MappingCharFilter`,
 //! `BaseCharFilter`, `JapaneseIterationMarkCharFilter`.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use std::collections::HashMap;
 
 const ILLEGAL: &str = "illegal_argument_exception";

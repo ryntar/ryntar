@@ -1,18 +1,18 @@
 //! Stability: directory locking, read failures, "disk full", memory budget, long-running cycle (soak),
 //! stress of concurrent loading / queries / merges, edge cases of reference cross-checking.
 mod common;
-use cdb_common::mem::{MemoryBudget, Pool};
-use cdb_common::Error;
-use cdb_engine::agg::{AggArg, AggFunc, AggOut, AggSpec};
-use cdb_engine::naive::NaiveTable;
-use cdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::{col, TableSchema, Value};
-use cdb_engine::table::{Table, TableOptions};
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Array, Batch, Expr, Pred};
-use cdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage};
-use cdb_format::{BlockCache, ColType};
 use common::*;
+use rdb_common::mem::{MemoryBudget, Pool};
+use rdb_common::Error;
+use rdb_engine::agg::{AggArg, AggFunc, AggOut, AggSpec};
+use rdb_engine::naive::NaiveTable;
+use rdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::{col, TableSchema, Value};
+use rdb_engine::table::{Table, TableOptions};
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::{Array, Batch, Expr, Pred};
+use rdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage};
+use rdb_format::{BlockCache, ColType};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -94,7 +94,7 @@ fn check(table: &Table, model: &HashMap<Vec<u8>, Vec<Value>>, ctx: &str) {
     }
 }
 fn tmp(name: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("cdb-stab-{name}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("rdb-stab-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
@@ -318,7 +318,7 @@ fn memory_budget_is_never_exceeded() {
     let stop = AtomicBool::new(false);
     let peak = AtomicUsize::new(0);
     let (mut ok, mut rejected) = (0, 0);
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         let _stop = Stop(&stop);
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
@@ -392,10 +392,10 @@ fn memory_budget_is_never_exceeded() {
 
 /// Long cycle: load → publish → queries → deletes → merges → cleanup of old versions.
 /// Tracked memory, file count and open descriptors reach a plateau; at the end the tracker = 0.
-/// 300 cycles by default; `CDB_SOAK_CYCLES=5000` — a long run.
+/// 300 cycles by default; `RDB_SOAK_CYCLES=5000` — a long run.
 #[test]
 fn soak_resources_reach_plateau() {
-    let cycles: usize = std::env::var("CDB_SOAK_CYCLES")
+    let cycles: usize = std::env::var("RDB_SOAK_CYCLES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
@@ -515,13 +515,13 @@ fn concurrent_load_query_merge_delete() {
         ExecCtx::for_tests(4),
     )
     .unwrap();
-    let rounds: usize = std::env::var("CDB_STRESS_ROUNDS")
+    let rounds: usize = std::env::var("RDB_STRESS_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(25);
     let stop = AtomicBool::new(false);
     let merger = t.spawn_merger(Duration::from_millis(3));
-    let loaded: Vec<Vec<Vec<Value>>> = cdb_common::thread::scope(|s| {
+    let loaded: Vec<Vec<Vec<Value>>> = rdb_common::thread::scope(|s| {
         let _stop = Stop(&stop);
         let loaders: Vec<_> = (0..3u64)
             .map(|l| {
@@ -648,7 +648,7 @@ fn edge_shapes_match_naive() {
     let schema = TableSchema::new(cols, 0, vec![]).unwrap();
     let nrows = 120usize;
     let value = |r: usize, c: u32| -> Value {
-        let h = cdb_common::hash::hash_u64((r as u64) << 20 | c as u64);
+        let h = rdb_common::hash::hash_u64((r as u64) << 20 | c as u64);
         match h % 40 {
             0 => Value::Null,
             1 => Value::F64(f64::NAN),

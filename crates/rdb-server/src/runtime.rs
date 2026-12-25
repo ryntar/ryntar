@@ -7,7 +7,7 @@
 //! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
 //! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
 
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use std::cmp::Ordering;
 
 use serde_json::{json, Map, Value as J};
@@ -180,7 +180,7 @@ impl RuntimeField {
             per[row as usize] = self.values(&compiled, &src, mapping)?;
         }
         let has: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
-        let valid = Some(cdb_codec::Bitmap::from_fn(rows, |i| has[i]));
+        let valid = Some(rdb_codec::Bitmap::from_fn(rows, |i| has[i]));
         let (mut mrows, mut offs): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         let data;
         let dv = match self.typ.as_str() {

@@ -1,6 +1,6 @@
 # cargo-fuzz (requires nightly): cargo +nightly fuzz run segment_read
 [package]
-name = "cdb-fuzz"
+name = "rdb-fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
@@ -10,9 +10,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-cdb-codec = { path = "../crates/cdb-codec" }
-cdb-format = { path = "../crates/cdb-format" }
-cdb-engine = { path = "../crates/cdb-engine" }
+rdb-codec = { path = "../crates/rdb-codec" }
+rdb-format = { path = "../crates/rdb-format" }
+rdb-engine = { path = "../crates/rdb-engine" }
 
 [workspace]
 

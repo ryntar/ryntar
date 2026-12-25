@@ -8,7 +8,7 @@ after its load held 2852 files for 2.3 GB (92 segments, about 30 files each), wh
 open mappings and fsyncs, and makes snapshots and copies slower than the bytes need.
 
 **Decision.** Before the meta file of a new segment (flush or merge) is written, its part files are copied into
-`{base}.pack` and deleted (`index::pack_parts`, `cdb_format::pack::write_pack`). A pack is
+`{base}.pack` and deleted (`index::pack_parts`, `rdb_format::pack::write_pack`). A pack is
 `members | directory | directory offset | magic`, each member at a 4096-aligned offset so that a reader casting
 mapped bytes sees the alignment of a file of its own. The server's storage is wrapped in `PackFs`: a path
 `{base}.{suffix}` with no file of its own is served (map, read, size, exists) from the pack of `{base}`. Parts

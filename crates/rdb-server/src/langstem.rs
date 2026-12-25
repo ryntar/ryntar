@@ -836,8 +836,8 @@ fn rslp_steps(data: &str) -> std::collections::HashMap<String, RslpStep> {
 
 /// `GalicianStemmer` (RSLP-based).
 pub fn galician(w: &str) -> String {
-    static STEPS: cdb_common::sync::OnceLock<std::collections::HashMap<String, RslpStep>> =
-        cdb_common::sync::OnceLock::new();
+    static STEPS: rdb_common::sync::OnceLock<std::collections::HashMap<String, RslpStep>> =
+        rdb_common::sync::OnceLock::new();
     let steps = STEPS.get_or_init(|| rslp_steps(include_str!("../data/rslp/galician.tsv")));
     let mut s: Vec<char> = w.chars().collect();
     let mut len = s.len();

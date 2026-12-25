@@ -8,7 +8,7 @@ use crate::http::Request;
 use crate::objstore::{FsStore, ObjectStore, TEST_STORES};
 use crate::snaprepo;
 use crate::util;
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Value as J};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -34,13 +34,13 @@ impl Drop for Dir {
 
 fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
     // (with fsync off: a crash here is a process that stops, not a power failure)
-    let fs = cdb_format::storage::LocalFs::with_options(dir, false, false).unwrap();
+    let fs = rdb_format::storage::LocalFs::with_options(dir, false, false).unwrap();
     server_on(Arc::new(fs), ingest)
 }
 
-fn server_on(fs: Arc<dyn cdb_format::Storage>, ingest: usize) -> Arc<Server> {
-    let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, ingest);
-    let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+fn server_on(fs: Arc<dyn rdb_format::Storage>, ingest: usize) -> Arc<Server> {
+    let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, ingest);
+    let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
     let conf = ServerConf {
         version: "9.5.7".into(),
@@ -286,8 +286,8 @@ fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String,
 #[test]
 fn a_failed_build_leaves_no_files() {
     let d = Dir::new("full");
-    let fs: Arc<dyn cdb_format::Storage> = Arc::new(cdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
-    let faulty = Arc::new(cdb_format::FaultyStorage::new(fs.clone(), i64::MAX));
+    let fs: Arc<dyn rdb_format::Storage> = Arc::new(rdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(rdb_format::FaultyStorage::new(fs.clone(), i64::MAX));
     let s = server_on(faulty.clone(), 256 << 20);
     let map =
         json!({"settings": {"index.refresh_interval": "-1"}, "mappings": {"properties": {"t": {"type": "text"}}}});
@@ -792,7 +792,7 @@ fn a_snapshot_is_one_moment_of_the_shard() {
             .collect()
     };
     let (acked, stop) = (AtomicU64::new(0), AtomicBool::new(false));
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         sc.spawn(|| {
             let mut i = 0usize;
             while !stop.load(Ordering::SeqCst) {
@@ -1033,7 +1033,7 @@ fn a_restarted_server_removes_what_it_left() {
         st.put("blobs/u~u1_0_seg-1.seg", b"x").unwrap();
     }
     let s = server(&d.0);
-    cdb_common::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
+    rdb_common::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
     let end = Instant::now() + Duration::from_secs(30);
     while st.head("snap-x.json").unwrap().is_some() {
         assert!(Instant::now() < end);
@@ -1198,7 +1198,7 @@ fn two_servers_share_a_repository() {
         bulk(s, &format!("i{k}"), 0..60, "one");
     }
     let wins = AtomicU64::new(0);
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         for (k, s) in servers.iter().enumerate() {
             let wins = &wins;
             sc.spawn(move || {
@@ -1425,10 +1425,10 @@ impl FakeS3 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (m, secret) = (me.clone(), secret.to_string());
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             for c in l.incoming().flatten() {
                 let (m, secret) = (m.clone(), secret.clone());
-                cdb_common::thread::spawn(move || while m.serve(&c, &secret).is_some() {});
+                rdb_common::thread::spawn(move || while m.serve(&c, &secret).is_some() {});
             }
         });
         (me, format!("http://{addr}"))
@@ -1819,10 +1819,10 @@ impl FakeGcs {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let m = me.clone();
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             for c in l.incoming().flatten() {
                 let m = m.clone();
-                cdb_common::thread::spawn(move || while m.serve(&c).is_some() {});
+                rdb_common::thread::spawn(move || while m.serve(&c).is_some() {});
             }
         });
         (me, format!("http://{addr}"))

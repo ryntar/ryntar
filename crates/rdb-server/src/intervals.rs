@@ -10,7 +10,7 @@ use crate::multiterm::TermMatcher;
 use crate::query::{limits, ShardCtx};
 use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};

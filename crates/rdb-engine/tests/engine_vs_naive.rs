@@ -1,18 +1,18 @@
 //! Cross-check of the engine against the naive reference implementation on random data and queries.
 mod common;
-use cdb_codec::compress::Compression;
-use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
-use cdb_engine::expr::CmpOp;
-use cdb_engine::naive::NaiveTable;
-use cdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::Value;
-use cdb_engine::segbuild::write_segment;
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Expr, Pred, SegmentView};
-use cdb_format::segment::WriteOpts;
-use cdb_format::storage::MemStorage;
-use cdb_format::{BlockCache, SegmentReader};
 use common::*;
+use rdb_codec::compress::Compression;
+use rdb_engine::agg::{AggArg, AggFunc, AggSpec};
+use rdb_engine::expr::CmpOp;
+use rdb_engine::naive::NaiveTable;
+use rdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::Value;
+use rdb_engine::segbuild::write_segment;
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::{Expr, Pred, SegmentView};
+use rdb_format::segment::WriteOpts;
+use rdb_format::storage::MemStorage;
+use rdb_format::{BlockCache, SegmentReader};
 use std::sync::Arc;
 
 struct Fixture {
@@ -347,7 +347,7 @@ fn errors_not_panics() {
     // memory budget: the query is rejected with a clear error
     let tight = ExecCtx::new(
         2,
-        cdb_common::mem::MemoryBudget::new(1 << 20, 1 << 20, 1024, 1 << 20),
+        rdb_common::mem::MemoryBudget::new(1 << 20, 1 << 20, 1024, 1 << 20),
         1_000_000,
         false,
     )
@@ -390,11 +390,11 @@ fn slow_log_has_stage_breakdown() {
     }
     let f = fixture(20_000, 2, 3, 512);
     let buf = Arc::new(Mutex::new(Vec::new()));
-    cdb_common::log::set_sink(Some(Box::new(Capture(buf.clone()))));
-    cdb_common::log::set_format(cdb_common::log::Format::Json);
+    rdb_common::log::set_sink(Some(Box::new(Capture(buf.clone()))));
+    rdb_common::log::set_format(rdb_common::log::Format::Json);
     // threshold 0 ms: any query counts as slow
-    let ctx = ExecCtx::new(4, cdb_common::mem::MemoryBudget::unlimited(), 0, false).unwrap();
-    let before = cdb_common::metrics::METRICS.slow_queries_total.get();
+    let ctx = ExecCtx::new(4, rdb_common::mem::MemoryBudget::unlimited(), 0, false).unwrap();
+    let before = rdb_common::metrics::METRICS.slow_queries_total.get();
     let q = TopNQuery {
         filter: Pred::range(4, Some((Value::F64(-5000.0), true)), None),
         sort: SortSpec {
@@ -416,12 +416,12 @@ fn slow_log_has_stage_breakdown() {
         }],
     };
     exec_agg(&ctx, &f.naive.schema, &f.segs, &q).unwrap();
-    cdb_common::log::set_sink(None);
-    cdb_common::log::set_format(cdb_common::log::Format::Text);
+    rdb_common::log::set_sink(None);
+    rdb_common::log::set_format(rdb_common::log::Format::Text);
     let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     let lines: Vec<&str> = out.lines().filter(|l| l.contains("\"module\":\"slow\"")).collect();
     assert!(lines.len() >= 2, "{out}");
-    assert!(cdb_common::metrics::METRICS.slow_queries_total.get() >= before + 2);
+    assert!(rdb_common::metrics::METRICS.slow_queries_total.get() >= before + 2);
     let field = |line: &str, name: &str| -> f64 {
         let key = format!("\"{name}\":");
         let rest = &line[line.find(&key).unwrap_or_else(|| panic!("no field {name}: {line}")) + key.len()..];
@@ -458,7 +458,7 @@ fn slow_log_has_stage_breakdown() {
 #[test]
 fn pinned_thread_pool_executes_queries() {
     let f = fixture(2000, 2, 8, 128);
-    let ctx = ExecCtx::new(3, cdb_common::mem::MemoryBudget::unlimited(), 1_000_000, true).unwrap();
+    let ctx = ExecCtx::new(3, rdb_common::mem::MemoryBudget::unlimited(), 1_000_000, true).unwrap();
     let q = TopNQuery {
         filter: Pred::All,
         sort: SortSpec {
@@ -539,11 +539,11 @@ fn count_distinct_on_large_integers_is_not_merged_by_float_rounding() {
                 }],
             };
             let want = match f.naive.agg(&q).groups[0].1[0] {
-                cdb_engine::agg::AggOut::Distinct(v) => v,
+                rdb_engine::agg::AggOut::Distinct(v) => v,
                 ref o => panic!("{o:?}"),
             };
             let got = match exec_agg(&f.ctx, &f.naive.schema, &f.segs, &q).unwrap().groups[0].1[0] {
-                cdb_engine::agg::AggOut::Distinct(v) => v,
+                rdb_engine::agg::AggOut::Distinct(v) => v,
                 ref o => panic!("{o:?}"),
             };
             assert!(want > 3700.0, "the reference counts exact integers: {want}");

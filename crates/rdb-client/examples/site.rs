@@ -1,6 +1,6 @@
 //! A minimal site: a separate web service that answers browsers and asks Ryntar for the data.
 //!
-//!     browser ──HTTP──▶ this site ──ryntar-client──▶ Ryntar (any node that takes client requests)
+//!     browser ──HTTP──▶ this site ──rdb-client──▶ Ryntar (any node that takes client requests)
 //!
 //! Two pages, one per kind of report:
 //!     GET /cities/DE      a list of documents
@@ -14,7 +14,7 @@
 //! every search of every page. Here: a user sees only the countries allowed to them, no page may ask for
 //! more than 100 documents, and every search is logged.
 //!
-//!     cargo run -p ryntar-client --example site -- http://127.0.0.1:9200
+//!     cargo run -p rdb-client --example site -- http://127.0.0.1:9200
 //!     curl -H 'x-user: admin' http://127.0.0.1:8080/population      all four countries
 //!     curl -H 'x-user: anna'  http://127.0.0.1:8080/population      DE and FR only
 //!     curl -H 'x-user: anna'  http://127.0.0.1:8080/cities/IT       an empty list
@@ -24,7 +24,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use ryntar_client::{Buckets, Call, Client, Error, Metric, Page, Response as Found};
+use rdb_client::{Buckets, Call, Client, Error, Metric, Page, Response as Found};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -215,8 +215,8 @@ fn json_response(value: &impl Serialize) -> Response {
 /// What a page answers when something fails. The details of a Ryntar error go to the log, not to the browser.
 struct SiteError(StatusCode, String);
 
-impl From<ryntar_client::Error> for SiteError {
-    fn from(e: ryntar_client::Error) -> Self {
+impl From<rdb_client::Error> for SiteError {
+    fn from(e: rdb_client::Error) -> Self {
         eprintln!("ryntar: {e}");
         match e {
             Error::Rejected(_) => SiteError(StatusCode::FORBIDDEN, "not allowed".into()),

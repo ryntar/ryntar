@@ -1,5 +1,5 @@
 //! Logging does not allocate on the hot path: we count allocations with a global allocator.
-use cdb_common::log::{self, Level, Module};
+use rdb_common::log::{self, Level, Module};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,12 +46,12 @@ fn hot_path_does_not_allocate() {
         log::set_level(Module::Exec, Level::Info);
         let name = String::from("table-with-a-long-name");
         // warm-up: the thread-local buffer is created once
-        cdb_common::log!(Module::Exec, Level::Info, "warmup"; table = &name, rows = 1u64);
+        rdb_common::log!(Module::Exec, Level::Info, "warmup"; table = &name, rows = 1u64);
         TRACK.with(|t| t.set(true));
         let before = ALLOCS.load(Ordering::Relaxed);
         for i in 0..1000u64 {
-            cdb_common::log!(Module::Exec, Level::Info, "query done"; table = &name, rows = i, ms = 1.5, ok = true);
-            cdb_common::log!(Module::Exec, Level::Trace, "disabled"; rows = i);
+            rdb_common::log!(Module::Exec, Level::Info, "query done"; table = &name, rows = i, ms = 1.5, ok = true);
+            rdb_common::log!(Module::Exec, Level::Trace, "disabled"; rows = i);
         }
         let after = ALLOCS.load(Ordering::Relaxed);
         TRACK.with(|t| t.set(false));

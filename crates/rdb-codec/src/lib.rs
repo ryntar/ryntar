@@ -10,7 +10,7 @@ pub mod simd;
 pub use bitmap::Bitmap;
 pub use block::{encode_block_f64, encode_block_i64, BlockStats, EncodedBlock, Kind};
 
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 
 /// Byte cursor with bounds checking: any shortage of data → `Error::Corrupt`, never a panic.
 pub struct Rd<'a> {

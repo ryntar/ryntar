@@ -8,7 +8,7 @@ use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::masks::Masks;
 use crate::query::{self, ShardCtx, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::cmp::Ordering;
@@ -215,7 +215,7 @@ pub struct SearchReq {
     /// term statistics of all shards from a DFS phase between nodes (cluster mode)
     pub dfs_stats: Option<Arc<crate::query::DfsStats>>,
     /// the DFS phase between nodes: where a shard records the statistics it looks up
-    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<crate::query::DfsStats>>>,
+    pub dfs_collect: Option<Arc<rdb_common::sync::Mutex<crate::query::DfsStats>>>,
     /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
     /// fetching the hits or building a response (never set from a request body)
     pub page_only: bool,
@@ -1273,7 +1273,7 @@ pub(crate) enum KeySrc {
     Script(
         crate::hitfields::SegBinding,
         Arc<ScriptSort>,
-        cdb_common::sync::Mutex<Option<EsError>>,
+        rdb_common::sync::Mutex<Option<EsError>>,
     ),
     Missing(SK),
     /// A field of nested objects: the key of every row, computed from its objects when the segment is
@@ -1390,9 +1390,9 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
 
 /// Block bounds of the columns sorted on, by column. An entry is valid while its column is alive: the weak
 /// reference tells a column that was dropped and whose address was reused.
-static BLOCKS: cdb_common::sync::LazyLock<
-    cdb_common::sync::Mutex<std::collections::HashMap<usize, (cdb_common::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
-> = cdb_common::sync::LazyLock::new(Default::default);
+static BLOCKS: rdb_common::sync::LazyLock<
+    rdb_common::sync::Mutex<std::collections::HashMap<usize, (rdb_common::sync::Weak<Dv>, Arc<Vec<Blk>>)>>,
+> = rdb_common::sync::LazyLock::new(Default::default);
 
 fn blocks_of(dv: &Arc<Dv>) -> Option<Arc<Vec<Blk>>> {
     let key = Arc::as_ptr(dv) as usize;
@@ -1661,7 +1661,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
         SortField::Script(sc) => KeySrc::Script(
             crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?,
             sc.clone(),
-            cdb_common::sync::Mutex::new(None),
+            rdb_common::sync::Mutex::new(None),
         ),
         SortField::Nested(ns) => {
             let (keys, like, missing) = crate::nested::sort_keys(ctx, st, s, ns)?;
@@ -2632,9 +2632,9 @@ fn search_shard(
                 let base = total;
                 #[cfg(test)]
                 PAR_COUNTS.fetch_add(1, Relaxed);
-                let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
+                let slots: Vec<rdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = clauses[si..]
                     .iter_mut()
-                    .map(|c| cdb_common::sync::Mutex::new(c.take()))
+                    .map(|c| rdb_common::sync::Mutex::new(c.take()))
                     .collect();
                 let mode = crate::exec::Mode::current();
                 let one = |i: usize| -> EsResult<u64> {
@@ -2847,9 +2847,9 @@ fn search_shard(
         }
     }
     let mut pre: Vec<Option<EsResult<query::Res>>> = if !windowed && on_clauses && plain && segs.len() > 1 {
-        let cs: Vec<cdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
+        let cs: Vec<rdb_common::sync::Mutex<Option<EsResult<Box<dyn exec::Clause>>>>> = std::mem::take(&mut clauses)
             .into_iter()
-            .map(cdb_common::sync::Mutex::new)
+            .map(rdb_common::sync::Mutex::new)
             .collect();
         // (a segment whose clause the parallel compile above left out compiles here)
         let take = |i: usize, st: &SegState| cs[i].lock().ok().and_then(|mut c| c.take()).or_else(|| compile_seg(st));
@@ -3809,9 +3809,9 @@ pub struct ReqCache {
     pub evictions: u64,
 }
 
-pub static REQ_CACHE: cdb_common::sync::LazyLock<cdb_common::sync::Mutex<ReqCache>> =
-    cdb_common::sync::LazyLock::new(|| {
-        cdb_common::sync::Mutex::new(ReqCache {
+pub static REQ_CACHE: rdb_common::sync::LazyLock<rdb_common::sync::Mutex<ReqCache>> =
+    rdb_common::sync::LazyLock::new(|| {
+        rdb_common::sync::Mutex::new(ReqCache {
             map: Default::default(),
             bytes: 0,
             cap: 64 << 20,
@@ -4083,12 +4083,12 @@ impl<'a> ShardClaim<'a> {
 /// A shard that failed is not asked again, as in Elasticsearch.
 #[derive(Debug, Default)]
 pub struct Passes {
-    failed: cdb_common::sync::Mutex<std::collections::HashMap<usize, EsError>>,
+    failed: rdb_common::sync::Mutex<std::collections::HashMap<usize, EsError>>,
     timed_out: std::sync::atomic::AtomicBool,
 }
 
 impl Passes {
-    fn failed(&self) -> cdb_common::sync::MutexGuard<'_, std::collections::HashMap<usize, EsError>> {
+    fn failed(&self) -> rdb_common::sync::MutexGuard<'_, std::collections::HashMap<usize, EsError>> {
         self.failed.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
@@ -4120,8 +4120,8 @@ pub fn search_with(
     let n = exec.shards();
     let shard_nanos: Vec<std::sync::atomic::AtomicU64> = (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
     // shards — as tasks in arrival order (FIFO): tasks of earlier requests are not displaced by new ones
-    let slots: Vec<cdb_common::sync::Mutex<Option<EsResult<ShardResult>>>> =
-        (0..n).map(|_| cdb_common::sync::Mutex::new(None)).collect();
+    let slots: Vec<rdb_common::sync::Mutex<Option<EsResult<ShardResult>>>> =
+        (0..n).map(|_| rdb_common::sync::Mutex::new(None)).collect();
     let trace = crate::obs::current();
     // stage `query`: all shards, until the last one is done (a span of level 1 per shard)
     let t_query = crate::obs::clock(&trace);
@@ -5581,11 +5581,11 @@ mod request_limit_tests {
     }
 
     fn server() -> (Server, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("cdbs-limits-{}", crate::util::new_id()));
-        let storage: Arc<dyn cdb_format::storage::Storage> =
-            Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-        let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+        let dir = std::env::temp_dir().join(format!("rdbs-limits-{}", crate::util::new_id()));
+        let storage: Arc<dyn rdb_format::storage::Storage> =
+            Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
             version: "9.5.7".into(),
@@ -5898,7 +5898,7 @@ mod shard_claim_tests {
 mod serialized_hits_tests {
     use crate::api::Server;
     use crate::http::Request;
-    use cdb_common::sync::Arc;
+    use rdb_common::sync::Arc;
     use serde_json::{json, Value as J};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -5910,11 +5910,11 @@ mod serialized_hits_tests {
     pub(super) static SERIALIZED: AtomicUsize = AtomicUsize::new(0);
 
     fn server() -> (Server, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", crate::util::new_id()));
-        let storage: Arc<dyn cdb_format::storage::Storage> =
-            Arc::new(cdb_format::storage::LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-        let cache = cdb_format::cache::BlockCache::new(64 << 20, budget.clone());
+        let dir = std::env::temp_dir().join(format!("rdbs-test-{}", crate::util::new_id()));
+        let storage: Arc<dyn rdb_format::storage::Storage> =
+            Arc::new(rdb_format::storage::LocalFs::new(&dir).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = rdb_format::cache::BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(3).build().expect("pool"));
         let conf = crate::api::ServerConf {
             version: "9.5.7".into(),
@@ -6180,12 +6180,12 @@ mod serialized_hits_tests {
     }
 }
 /// In-process timing of the response path on a sample of geonames (`BENCH_DIR`: `mapping.json`, `docs.json`):
-/// `cargo test --release -p cdb-server --lib fetch_bench -- --ignored --nocapture`.
+/// `cargo test --release -p rdb-server --lib fetch_bench -- --ignored --nocapture`.
 #[cfg(test)]
 mod fetch_bench {
     use crate::api::Server;
     use crate::http::Request;
-    use cdb_common::sync::Arc;
+    use rdb_common::sync::Arc;
     use serde_json::json;
     use std::time::Instant;
 
@@ -6205,11 +6205,11 @@ mod fetch_bench {
     #[ignore]
     fn fetch_bench() {
         let dir = std::env::var("BENCH_DIR").unwrap_or("/src/.bench".into());
-        let tmp = std::env::temp_dir().join(format!("cdbs-bench-{}", crate::util::new_id()));
-        let storage: Arc<dyn cdb_format::storage::Storage> =
-            Arc::new(cdb_format::storage::LocalFs::new(&tmp).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(2 << 30, 512 << 20, 512 << 20, 512 << 20);
-        let cache = cdb_format::cache::BlockCache::new(256 << 20, budget.clone());
+        let tmp = std::env::temp_dir().join(format!("rdbs-bench-{}", crate::util::new_id()));
+        let storage: Arc<dyn rdb_format::storage::Storage> =
+            Arc::new(rdb_format::storage::LocalFs::new(&tmp).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(2 << 30, 512 << 20, 512 << 20, 512 << 20);
+        let cache = rdb_format::cache::BlockCache::new(256 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = crate::api::ServerConf {
             version: "9.5.7".into(),

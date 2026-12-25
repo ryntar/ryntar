@@ -1,8 +1,8 @@
 //! Block cache with CLOCK eviction, split into shards, accounted in bytes against the common memory budget.
 //! The cache holds encoded blocks, dictionary chunks and column metadata.
-use cdb_common::mem::{MemoryBudget, Pool};
-use cdb_common::metrics::METRICS;
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::mem::{MemoryBudget, Pool};
+use rdb_common::metrics::METRICS;
+use rdb_common::sync::{Arc, Mutex};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ type KeyMap = HashMap<CacheKey, usize, std::hash::BuildHasherDefault<KeyHasher>>
 impl CacheKey {
     #[inline]
     fn mixed(&self) -> u64 {
-        cdb_common::hash::hash_u64(self.file ^ ((self.kind as u64) << 56) ^ ((self.a as u64) << 24) ^ self.b as u64)
+        rdb_common::hash::hash_u64(self.file ^ ((self.kind as u64) << 56) ^ ((self.a as u64) << 24) ^ self.b as u64)
     }
 }
 impl std::hash::Hash for CacheKey {
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn concurrent() {
         let cache = BlockCache::unbounded(1 << 20);
-        cdb_common::thread::scope(|s| {
+        rdb_common::thread::scope(|s| {
             for t in 0..8u32 {
                 let c = &cache;
                 s.spawn(move || {

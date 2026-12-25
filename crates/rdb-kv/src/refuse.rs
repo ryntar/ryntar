@@ -13,7 +13,7 @@
 //! it asks for [`room`].
 //!
 //! What a command changes without a [`commit`], because it goes on reading after that (an expired key it removes, the
-//! table a map keeps), is a critical section: `cdb_common::sync::Firm`. Ordered maps are those of `cdb_common::btree`: the
+//! table a map keeps), is a critical section: `rdb_common::sync::Firm`. Ordered maps are those of `rdb_common::btree`: the
 //! ones of the standard library do not expect to be left while they split a node.
 use crate::resp::Reply;
 use std::sync::OnceLock;
@@ -211,10 +211,10 @@ impl Drop for Waiting {
     }
 }
 
-/// Whether the client of this thread may hold `n` bytes beside its buffers while it waits, see [`cdb_common::holders`].
+/// Whether the client of this thread may hold `n` bytes beside its buffers while it waits, see [`rdb_common::holders`].
 #[inline]
 pub(crate) fn may_hold(n: usize) -> bool {
-    cdb_common::holders::fits(n, || short(0))
+    rdb_common::holders::fits(n, || short(0))
 }
 
 /// Whether `more` bytes for a client are too much beside those that wait.

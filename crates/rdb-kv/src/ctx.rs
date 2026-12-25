@@ -267,7 +267,7 @@ impl<'a> Ctx<'a> {
             }
             Some(e) if !loading && e.expired(now) => {
                 // (a command that only reads may still be ended after this)
-                let _firm = cdb_common::sync::Firm::new();
+                let _firm = rdb_common::sync::Firm::new();
                 sh.remove(h, key);
                 self.expired(key);
                 false

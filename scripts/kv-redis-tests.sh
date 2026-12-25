@@ -6,14 +6,14 @@
 # REDIS_SRC: an unpacked source tree of Redis 7.4 (its tests/ are used, nothing is built). KV_BINARY: an
 # x86-64/arm64 Linux build of examples/kv-server. Units default to the data types. Tests that need what kv does
 # not have (DUMP/RESTORE, SORT, bitmaps, DEBUG, replication...) are skipped by name, listed with the reasons in
-# crates/cdb-kv/tests/redis-suite/skip.txt; when a unit stops on such a command the test is added there and the
+# crates/rdb-kv/tests/redis-suite/skip.txt; when a unit stops on such a command the test is added there and the
 # unit runs again (SKIP_LEARN=1), so the list says what was skipped and why only if you edit the reason in.
 set -e
 SRC=$1; BIN=$2; shift 2
 [ -x "$SRC/runtest" ] || { echo "$SRC: no runtest here (give the unpacked tree, e.g. .../redis-7.4.2)" >&2; exit 2; }
 UNITS=${*:-type/incr type/string type/hash type/set type/zset type/list type/list-2 type/list-3 type/stream type/stream-cgroups}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-SKIP=$HERE/crates/cdb-kv/tests/redis-suite/skip.txt
+SKIP=$HERE/crates/rdb-kv/tests/redis-suite/skip.txt
 docker network create kvt >/dev/null 2>&1 || true
 docker rm -f kvsuite kvsuite-tcl >/dev/null 2>&1 || true
 docker run -d --rm --name kvsuite --network kvt -m 1g -v "$BIN":/kv:ro debian:bookworm-slim /kv 0.0.0.0:6379 >/dev/null

@@ -2,7 +2,7 @@
 //! spaces of Java. The tables (`data/folding`) hold what Elasticsearch 9.5.7 makes of each character; the rest is
 //! Unicode: decomposition, case folding, digits.
 
-use cdb_common::sync::LazyLock;
+use rdb_common::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// Lines of `form TAB character character ...` (in hexadecimal), by character.

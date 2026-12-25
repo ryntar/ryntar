@@ -1,11 +1,11 @@
-# Writing a site on Rust with `ryntar-client`
+# Writing a site on Rust with `rdb-client`
 
-`ryntar-client` (`crates/ryntar-client`) is a small client for sites and services written in Rust. It does not
+`rdb-client` (`crates/rdb-client`) is a small client for sites and services written in Rust. It does not
 contain the database: a site stays a separate program that sends ordinary search requests over HTTP. What the
 client adds is a cheap way to read the answers.
 
 ```
-browser ──HTTP──▶ your site ──ryntar-client──▶ Ryntar
+browser ──HTTP──▶ your site ──rdb-client──▶ Ryntar
 ```
 
 In a cluster the site talks to the client service, that is to nodes with the `coordinator` role. A coordinator
@@ -17,10 +17,10 @@ not need to know which node holds what.
 Start a server (or use a cluster), then from the repository root:
 
 ```
-cargo run -p ryntar-client --example seed_demo         -- http://127.0.0.1:9200
-cargo run -p ryntar-client --example report_cities     -- http://127.0.0.1:9200 DE
-cargo run -p ryntar-client --example report_population -- http://127.0.0.1:9200
-cargo run -p ryntar-client --example site              -- http://127.0.0.1:9200
+cargo run -p rdb-client --example seed_demo         -- http://127.0.0.1:9200
+cargo run -p rdb-client --example report_cities     -- http://127.0.0.1:9200 DE
+cargo run -p rdb-client --example report_population -- http://127.0.0.1:9200
+cargo run -p rdb-client --example site              -- http://127.0.0.1:9200
 curl -H 'x-user: admin' http://127.0.0.1:8080/cities/DE
 curl -H 'x-user: anna'  http://127.0.0.1:8080/population
 ```
@@ -37,7 +37,7 @@ curl -H 'x-user: anna'  http://127.0.0.1:8080/population
 Add to the site's `Cargo.toml`:
 
 ```toml
-ryntar-client = { path = "../ryntar/crates/ryntar-client" }
+rdb-client = { path = "../ryntar/crates/rdb-client" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
@@ -45,7 +45,7 @@ serde_json = "1"
 1. **One client for the whole site.** It keeps the connections open; clone it freely.
 
    ```rust
-   let ryntar = ryntar_client::Client::new("http://ryntar:9200")?;
+   let ryntar = rdb_client::Client::new("http://ryntar:9200")?;
    // with credentials: .basic_auth("site", "secret")
    ```
 

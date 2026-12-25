@@ -40,7 +40,7 @@ use crate::db::Db;
 use crate::pubsub::PubSub;
 use crate::resp::Reply;
 use crate::types::Bytes;
-use cdb_common::btree::BTreeMap;
+use rdb_common::btree::BTreeMap;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -570,7 +570,7 @@ impl Kv {
             let Some(r) = kv.take_string(r) else { return };
             let out = kv.run(&r, &o);
             if let Reply::Err(e) = &out.reply {
-                cdb_log(&format!(
+                rdb_log(&format!(
                     "kv: journal record {} failed on replay: {e}",
                     String::from_utf8_lossy(&r[0])
                 ));
@@ -638,7 +638,7 @@ impl Kv {
             let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
             if ix.iter().any(|(_, p)| key.starts_with(p)) && SAID.swap(minute, Ordering::Relaxed) != minute {
                 let from = String::from_utf8_lossy(&key[..64]);
-                cdb_log(&format!(
+                rdb_log(&format!(
                     "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: [{from}...]"
                 ));
             }
@@ -903,7 +903,7 @@ impl Kv {
         c.db = o.db;
         let reply = apply(&mut c, spec, argv);
         let noted = rec.is_none_or(|r| may_note(self, r));
-        let firm = cdb_common::sync::Firm::new();
+        let firm = rdb_common::sync::Firm::new();
         let seq = match rec {
             Some(_) if !noted => 0,
             Some(r) => self.journal_fed(r, true),
@@ -960,7 +960,7 @@ impl Kv {
         let failed = |r: &[Bytes], reply: &Reply| {
             if let Reply::Err(e) = reply {
                 let name = String::from_utf8_lossy(&r[0]);
-                cdb_log(&format!("kv: a record of the primary failed: {name} {e}"));
+                rdb_log(&format!("kv: a record of the primary failed: {name} {e}"));
             }
         };
         if let [r] = recs {
@@ -997,7 +997,7 @@ impl Kv {
         if !may_note(self, recs) {
             return 0;
         }
-        let firm = cdb_common::sync::Firm::new();
+        let firm = rdb_common::sync::Firm::new();
         let seq = self.journal_fed(recs, true);
         let fx = std::mem::take(&mut c.fx);
         drop(c);
@@ -1063,7 +1063,7 @@ impl Kv {
                 Step::Script(argv, db) => {
                     c.db = db;
                     let (r, back) = self.script_in(Some(c), &argv, &Opts { db, ..*o });
-                    let held = cdb_common::sync::Firm::new();
+                    let held = rdb_common::sync::Firm::new();
                     c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
@@ -1105,7 +1105,7 @@ impl Kv {
                 continue;
             }
             let r = apply(&mut c, spec, &argv);
-            let held = cdb_common::sync::Firm::new();
+            let held = rdb_common::sync::Firm::new();
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
                 self.ctl.read(o.client, spec.keys(&argv).map(|i| &argv[i]), false);
             }
@@ -1115,7 +1115,7 @@ impl Kv {
             replies.push(room.keep(r));
             self.stats.commands.fetch_add(1, Ordering::Relaxed);
         }
-        let firm = cdb_common::sync::Firm::new();
+        let firm = rdb_common::sync::Firm::new();
         let seq = if recs.len() > 1 {
             let mut all = vec![vec![b"MULTI".to_vec()]];
             all.extend(recs);
@@ -1153,7 +1153,7 @@ impl Kv {
             return 0;
         }
         // (a record is there whole, for the replicas and in the journal, or the bytes after it are read wrong)
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         // (a delivery from a group counts once, as in Redis; the pending-entry updates it journals do not count)
         let xpel = recs
             .iter()
@@ -1189,10 +1189,10 @@ impl Kv {
     }
 
     /// Effects of a command after its locks: notifications, index updates, blocked clients. The change is done and
-    /// written down, so its critical section is over ([`Firm`](cdb_common::sync::Firm)): each of these begins one of its
+    /// written down, so its critical section is over ([`Firm`](rdb_common::sync::Firm)): each of these begins one of its
     /// own, or may be refused.
     fn post(&self, fx: Effects) {
-        let firm = cdb_common::sync::Firm::new();
+        let firm = rdb_common::sync::Firm::new();
         if fx.flushed {
             self.ctl.flushed();
         } else if !fx.modified.is_empty() {
@@ -1217,7 +1217,7 @@ impl Kv {
                 }
             });
         }
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         self.tell_hashes(fx.hashes);
         if fx.wake {
             self.blk.wake_all();
@@ -1325,7 +1325,7 @@ impl Kv {
             let lk = self.db.lock(std::iter::once(key.as_slice()));
             let mut c = Ctx::new(self, lk, now_ms());
             // (from the change to its record nothing ends it, whoever needs the room)
-            let firm = cdb_common::sync::Firm::new();
+            let firm = rdb_common::sync::Firm::new();
             if c.del(&key) {
                 c.fx.journal.push(vec![b"DEL".to_vec(), key.clone()]);
                 c.notify(note::EVICTED, "evicted", &key);
@@ -1669,7 +1669,7 @@ impl Kv {
                     Ok(())
                 }
                 Err(e) => {
-                    cdb_log(&format!("kv: snapshot failed: {e}"));
+                    rdb_log(&format!("kv: snapshot failed: {e}"));
                     Err(format!("ERR snapshot failed: {e}"))
                 }
             }
@@ -1677,7 +1677,7 @@ impl Kv {
         if wait {
             job()
         } else {
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-snapshot".into())
                 .spawn(move || {
                     let _ = job();
@@ -2056,7 +2056,7 @@ pub fn oom() -> Reply {
     Reply::err("OOM command not allowed when used memory > 'maxmemory'.")
 }
 
-fn cdb_log(s: &str) {
+fn rdb_log(s: &str) {
     eprintln!("{s}");
 }
 
@@ -2177,7 +2177,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     };
     // (what it changed is told to everyone who has to know: the journal, the replicas, the indexes)
     // Who calls this goes on so until the locks are given back; what another command does in between is its own.
-    let _firm = cdb_common::sync::Firm::new();
+    let _firm = rdb_common::sync::Firm::new();
     // (one that writes looks at it before it changes anything, see `cmd::json::places`: what was changed is no error)
     if spec.name.starts_with("json.") && json::too_many() && !spec.write() {
         r = json::too_many_error();
@@ -2218,21 +2218,21 @@ impl Server {
         if let Some(a) = kv.aof.clone() {
             let stop = kv.stop.clone();
             threads.push(
-                cdb_common::thread::Builder::new()
+                rdb_common::thread::Builder::new()
                     .name("kv-journal".into())
                     .spawn(move || a.writer(stop))?,
             );
         }
         let k = kv.clone();
         threads.push(
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-cron".into())
                 .stack_size(STACK)
                 .spawn(move || cron(k))?,
         );
         let k = kv.clone();
         threads.push(
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-accept".into())
                 .spawn(move || session::accept(k, listener))?,
         );
@@ -2274,7 +2274,7 @@ fn cron(kv: Arc<Kv>) {
             // (what a failed sync lost of the journal is on disk again with a snapshot of all keys)
             if a.lost() && tick >= later && tick.is_multiple_of(50) && !a.rewriting.load(Ordering::Relaxed) {
                 if let Err(e) = kv.rewrite(false) {
-                    cdb_log(&format!("kv: snapshot after a failed sync: {e}"));
+                    rdb_log(&format!("kv: snapshot after a failed sync: {e}"));
                     later = tick + 100;
                 }
             }
@@ -2287,7 +2287,7 @@ fn cron(kv: Arc<Kv>) {
                 && !a.rewriting.load(Ordering::Relaxed)
             {
                 if let Err(e) = kv.rewrite(false) {
-                    cdb_log(&format!("kv: automatic snapshot: {e}"));
+                    rdb_log(&format!("kv: automatic snapshot: {e}"));
                     later = tick + 100;
                 }
             }

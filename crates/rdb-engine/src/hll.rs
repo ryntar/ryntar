@@ -52,7 +52,7 @@ impl Hll {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_common::hash::hash_u64;
+    use rdb_common::hash::hash_u64;
 
     #[test]
     fn accuracy_and_merge() {

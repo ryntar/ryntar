@@ -1,5 +1,5 @@
 //! Micro-benchmark of the clause executor against the legacy evaluator on one segment of 2M documents:
-//! `cargo test --release -p cdb-server exec_bench -- --ignored --nocapture` (`EXEC_BENCH_DOCS` to change the
+//! `cargo test --release -p rdb-server exec_bench -- --ignored --nocapture` (`EXEC_BENCH_DOCS` to change the
 //! size). Both sides produce the live match bitmap of the segment in filter context; the results are checked
 //! equal.
 
@@ -7,7 +7,7 @@ use super::*;
 use crate::index::Index;
 use crate::oracle::{self, http};
 use crate::query::{parse, ShardCtx};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::json;
 use std::time::Instant;
 

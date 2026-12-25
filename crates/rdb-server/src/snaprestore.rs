@@ -22,7 +22,7 @@ use crate::snapshot::{
     param_bool, rate, valid_snapshot_name, warn, CopyFail, Pace, INVALID_FILENAME_CHARS, INVALID_FILENAME_TEXT,
 };
 use crate::util;
-use cdb_common::sync::Mutex;
+use rdb_common::sync::Mutex;
 use serde_json::{json, Map, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -671,7 +671,7 @@ struct Plan {
     snap: String,
     indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
-    streams: Vec<(String, cdb_common::sync::Arc<J>)>,
+    streams: Vec<(String, rdb_common::sync::Arc<J>)>,
     global: Option<J>,
     failed_shards: usize,
     /// what the rest of the restore takes when the indices are there and it is too late to refuse it
@@ -949,7 +949,7 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
 }
 
 /// The local storage of a node as the destination of a copy.
-struct LocalStore<'a>(&'a dyn cdb_format::storage::Storage);
+struct LocalStore<'a>(&'a dyn rdb_format::storage::Storage);
 
 impl ObjectStore for LocalStore<'_> {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
@@ -1028,7 +1028,7 @@ fn copy_files(
             let err = match copy(&source, dst, &format!("{prefix}{}", j.path), &pace) {
                 Ok(got) if got == (j.size, j.crc) => continue,
                 Ok(_) => {
-                    cdb_common::metrics::METRICS.checksum_failures_total.inc();
+                    rdb_common::metrics::METRICS.checksum_failures_total.inc();
                     restore_err(format!(
                         "{} checksum mismatch for blob [{}]: the file in the repository is damaged",
                         plan.at, j.blob
@@ -1042,7 +1042,7 @@ fn copy_files(
             return;
         }
     };
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for _ in 0..threads.min(jobs.len().max(1)) {
             s.spawn(work);
         }
@@ -1075,7 +1075,7 @@ pub fn sweep_local(srv: &Server) -> EsResult<()> {
         if live.contains(uuid) {
             srv.storage.delete(&note)?;
         } else {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "removing the files of a restore that did not finish"; uuid = uuid);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removing the files of a restore that did not finish"; uuid = uuid);
             remove_local(srv, uuid);
         }
     }
@@ -1150,7 +1150,7 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
 fn register_local(
     srv: &Server,
     plan: &Plan,
-    open: Vec<cdb_common::sync::Arc<Index>>,
+    open: Vec<rdb_common::sync::Arc<Index>>,
     staged: &mut StagedLocal,
 ) -> EsResult<()> {
     {
@@ -1323,7 +1323,7 @@ fn run_cluster(
         }
         if let Err(why) = remove_unused(n, &uuids) {
             // (the note stays with the files, for the sweep; the client learns why the restore failed)
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "files of a failed restore could not be removed yet"; error = &why.reason);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "files of a failed restore could not be removed yet"; error = &why.reason);
             claim.abandon();
         }
         Err(e)
@@ -1450,7 +1450,7 @@ fn restore_kv(srv: &Server, st: &Store, g: &J, keys: &[crate::snapshot::TempFile
 /// The CRC-32 of each, where it is known, is that of what was read here.
 pub(crate) fn load_kv(
     st: &Store,
-    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    kv: &rdb_common::sync::Arc<rdb_kv::Kv>,
     names: &[(&str, Option<u32>)],
 ) -> EsResult<()> {
     let names: Vec<(&str, Option<u64>, Option<u32>)> = names.iter().map(|(n, crc)| (*n, None, *crc)).collect();
@@ -1499,7 +1499,7 @@ fn read_kv<W: std::io::Write>(
 /// Reads the objects with kv keys (each with its size and CRC-32, where they are known) into files of the module.
 fn fetch_kv(
     st: &Store,
-    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    kv: &rdb_common::sync::Arc<rdb_kv::Kv>,
     names: &[(&str, Option<u64>, Option<u32>)],
 ) -> EsResult<Vec<crate::snapshot::TempFile>> {
     let mut files = Vec::new();
@@ -1705,7 +1705,7 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
         crate::memgov::step(|| restore_global(srv, g))?;
         restore_kv(srv, st, g, &keys)?;
     }
-    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
+    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "snapshot restored"; snapshot = plan.at.as_str(), indices = plan.indices.len() as u64);
     Ok(())
 }
 

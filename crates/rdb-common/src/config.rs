@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn precedence_cli_env_file_default() {
-        let dir = std::env::temp_dir().join(format!("cdb-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rdb-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("c.toml");
         std::fs::write(&f, "threads = 3\ndefault_shards = 5\ncompression = \"zstd\"\nmemory_limit = \"64MB\"\n[log_modules]\nexec = \"debug\"\n").unwrap();

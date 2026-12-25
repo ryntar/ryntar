@@ -6,12 +6,12 @@ use crate::cat::{size, Cell};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 /// Process start, for uptimes.
-pub(crate) static STARTED: cdb_common::sync::LazyLock<(std::time::Instant, u128)> =
-    cdb_common::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
+pub(crate) static STARTED: rdb_common::sync::LazyLock<(std::time::Instant, u128)> =
+    rdb_common::sync::LazyLock::new(|| (std::time::Instant::now(), crate::util::now_ms()));
 
 pub fn mark_started() {
     let _ = &*STARTED;

@@ -9,7 +9,7 @@ use crate::error::{EsError, EsResult};
 use crate::mapping::FieldDef;
 use crate::query::{limits, Fuzz, ShardCtx, Q};
 use crate::spans::{Positional, SpanQ};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::Value as J;
 
 /// Lucene refuses graphs deeper than this.

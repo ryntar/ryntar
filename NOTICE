@@ -35,7 +35,7 @@ THIRD-PARTY.md. In short:
 - Stop word lists by Jacques Savoy (BSD).
 - HyperLogLog++ tables as shipped in Elasticsearch 7.10.2 (Apache License 2.0).
 - Unicode Character Database and ICU4X data (Unicode License).
-- OpenJDK break-iterator data files under crates/cdb-server/data/jdk/
+- OpenJDK break-iterator data files under crates/rdb-server/data/jdk/
   (GNU General Public License version 2 with the Classpath Exception),
   shipped unmodified; source: the OpenJDK repository.
 

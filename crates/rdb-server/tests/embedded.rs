@@ -1,5 +1,5 @@
 //! The library started inside a process, through its public interface only.
-use cdb_server::{encode_segment, Config, Credential, Error, HttpLimits, Response, Role, Server};
+use rdb_server::{encode_segment, Config, Credential, Error, HttpLimits, Response, Role, Server};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -185,7 +185,7 @@ fn own_routes_next_to_the_api_and_data_after_a_restart() {
 fn permissions_of_routes_and_of_requests_inside() {
     let _one = alone();
     let dir = Dir::new("auth");
-    let write = |req: &cdb_server::Request<'_>| {
+    let write = |req: &rdb_server::Request<'_>| {
         req.database().request(
             "PUT",
             "/notes/_doc/1?refresh=true",
@@ -331,7 +331,7 @@ fn refused_starts_leave_the_process_free() {
     let _one = alone();
     let dir = Dir::new("refused");
     let other = Dir::new("refused-other");
-    let ok = |_: &cdb_server::Request<'_>| Response::text(200, "");
+    let ok = |_: &rdb_server::Request<'_>| Response::text(200, "");
     for path in ["/_search", "/goods", "/goods/_search", "/{x}/y"] {
         let r = Server::builder(config(&dir.0)).route("GET", path, ok).start();
         assert!(matches!(&r, Err(Error::Route(m)) if m.contains(path)), "{path}");
@@ -459,7 +459,7 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     .start()
     .unwrap();
     assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
         std::thread::sleep(Duration::from_millis(250));
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
@@ -470,7 +470,7 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     let slow = r#"ryntar_slow_requests_total{endpoint="app"} 1"#;
     assert!(metrics.lines().any(|l| l == slow), "{metrics}");
     let addr = server.addr();
-    let slow = cdb_common::thread::spawn(move || {
+    let slow = rdb_common::thread::spawn(move || {
         let mut c = std::net::TcpStream::connect(addr).unwrap();
         c.write_all(b"POST /app/slow HTTP/1.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
@@ -614,7 +614,7 @@ fn snapshots_with_the_global_state_keep_the_kv_keys() {
         path_repo: vec![repo.0.to_str().unwrap().into()],
         ..config(&dir.0)
     };
-    cfg.kv = Some(cdb_server::KvConfig {
+    cfg.kv = Some(rdb_server::KvConfig {
         addr: "127.0.0.1:0".into(),
         ..Default::default()
     });
@@ -687,7 +687,7 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         ],
         ..config(&dir.0)
     };
-    cfg.kv = Some(cdb_server::KvConfig {
+    cfg.kv = Some(rdb_server::KvConfig {
         addr: "127.0.0.1:0".into(),
         appendfsync: "always".into(),
         ..Default::default()
@@ -834,7 +834,7 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         credentials: vec![credential("root", Role::Admin)],
         ..config(&dir.0)
     };
-    cfg.kv = Some(cdb_server::KvConfig {
+    cfg.kv = Some(rdb_server::KvConfig {
         addr: "127.0.0.1:0".into(),
         ..Default::default()
     });
@@ -889,7 +889,7 @@ fn bulks_and_refreshes_side_by_side() {
         out
     };
     let t0 = Instant::now();
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for w in 0..2 {
             s.spawn(move || {
                 for n in 0..300 {
@@ -945,14 +945,14 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
             credential("shop", Role::None).on(Role::Write, ["orders-*"]),
             credential("root", Role::Admin),
         ],
-        mcp: Some(cdb_server::McpConfig {
+        mcp: Some(rdb_server::McpConfig {
             timeout: Duration::from_millis(1500),
             memory: 32 << 20,
             max_ops: 20,
         }),
         ..config(&dir.0)
     };
-    cfg.kv = Some(cdb_server::KvConfig {
+    cfg.kv = Some(rdb_server::KvConfig {
         addr: "127.0.0.1:0".into(),
         ..Default::default()
     });
@@ -1126,7 +1126,7 @@ fn kv_and_search_share_memory_unless_kv_maxmemory_is_set() {
             memory_limit: Some(full),
             ..config(&dir.0)
         };
-        cfg.kv = Some(cdb_server::KvConfig {
+        cfg.kv = Some(rdb_server::KvConfig {
             addr: "127.0.0.1:0".into(),
             maxmemory: max,
             ..Default::default()

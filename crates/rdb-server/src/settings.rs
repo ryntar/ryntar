@@ -2,7 +2,7 @@
 //! environment for `ryntar-server`.
 use crate::auth::{self, Credential, Role};
 use crate::http::Limits;
-use cdb_common::config::{parse_cli, parse_size};
+use rdb_common::config::{parse_cli, parse_size};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -266,7 +266,7 @@ impl Default for ClusterConfig {
     }
 }
 
-/// The options of the server besides those of `cdb_common` (`--name`, `RYNTAR_NAME`): name, what it is.
+/// The options of the server besides those of `rdb_common` (`--name`, `RYNTAR_NAME`): name, what it is.
 const FLAGS: &[(&str, &str)] = &[
     ("http-addr", "address of the HTTP API, 127.0.0.1:9200"),
     ("http-max-body", "largest request body, 100MB"),
@@ -335,7 +335,7 @@ pub fn help() -> String {
     );
     let mut line = |name: &str, what: &str| out.push_str(&format!("  --{name:<26}{what}\n"));
     line("config", "configuration file (TOML)");
-    for (name, default, what) in cdb_common::config::OPTIONS {
+    for (name, default, what) in rdb_common::config::OPTIONS {
         let default = if default.is_empty() {
             String::new()
         } else {
@@ -360,7 +360,7 @@ fn check_names(args: &[String]) -> Result<(), String> {
         let common = name.replace('-', "_");
         let known = common == "config"
             || FLAGS.iter().any(|f| f.0 == name)
-            || cdb_common::config::OPTIONS.iter().any(|o| o.0 == common);
+            || rdb_common::config::OPTIONS.iter().any(|o| o.0 == common);
         if !known {
             return Err(format!("unknown option --{name} (see --help)"));
         }
@@ -500,12 +500,12 @@ fn tls_config(rest: &[String]) -> Result<Option<TlsConfig>, Error> {
     }
 }
 
-fn core_config(args: &[String]) -> Result<cdb_common::config::Config, Error> {
+fn core_config(args: &[String]) -> Result<rdb_common::config::Config, Error> {
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
     parse_cli(args)
-        .and_then(|cli| cdb_common::config::Config::load(&cli, &env))
+        .and_then(|cli| rdb_common::config::Config::load(&cli, &env))
         .map_err(|e| Error::Config(e.to_string()))
 }
 
@@ -696,7 +696,7 @@ pub(crate) struct Memory {
 
 impl Memory {
     pub fn of(c: &Config) -> Result<Memory, Error> {
-        let total = cdb_common::sysinfo::total_memory() as usize;
+        let total = rdb_common::sysinfo::total_memory() as usize;
         let limit = c.memory_limit.unwrap_or((total as f64 * 0.75) as usize);
         if limit < 16 << 20 {
             return Err(Error::Config(format!("memory_limit: minimum 16MB, got {limit} bytes")));

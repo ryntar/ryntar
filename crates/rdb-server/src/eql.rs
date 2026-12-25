@@ -441,9 +441,9 @@ impl Filter {
 
 /// The values of a field in a segment.
 struct Column {
-    dv: cdb_common::sync::Arc<crate::index::Dv>,
+    dv: rdb_common::sync::Arc<crate::index::Dv>,
     /// the values after the first
-    multi: Option<cdb_common::sync::Arc<crate::index::MultiCol>>,
+    multi: Option<rdb_common::sync::Arc<crate::index::MultiCol>>,
     kind: Kind,
 }
 
@@ -463,7 +463,7 @@ impl Column {
     fn of(ctx: &crate::query::ShardCtx<'_>, st: &crate::index::SegState, name: &str) -> EsResult<Column> {
         use crate::mapping::FType;
         let bare = |kind| Column {
-            dv: cdb_common::sync::Arc::new(crate::index::Dv::Missing),
+            dv: rdb_common::sync::Arc::new(crate::index::Dv::Missing),
             multi: None,
             kind,
         };

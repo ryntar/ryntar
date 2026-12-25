@@ -7,7 +7,7 @@
 //! * `3 RLE`    runs:u32 values:vector[runs] lengths:vector[runs]
 use crate::bitpack::{self, packed_len, width_of};
 use crate::Rd;
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 
 pub const T_CONST: u8 = 0;
 pub const T_FOR: u8 = 1;
@@ -396,7 +396,7 @@ mod tests {
         let runs: Vec<i64> = (0..5000).map(|i| (i / 500) * 1_000_003).collect();
         assert_eq!(rt(&runs, IntScheme::Auto), T_RLE);
         let small: Vec<i64> = (0..5000u64)
-            .map(|i| (cdb_common::hash::hash_u64(i) % 1000) as i64 - 500)
+            .map(|i| (rdb_common::hash::hash_u64(i) % 1000) as i64 - 500)
             .collect();
         assert_eq!(rt(&small, IntScheme::Auto), T_FOR);
         rt(&[i64::MIN, i64::MAX, 0, -1, 1, i64::MIN, i64::MAX], IntScheme::Auto);

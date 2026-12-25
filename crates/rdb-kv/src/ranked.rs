@@ -207,7 +207,7 @@ impl<'a> Places<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_common::btree::BTreeSet;
+    use rdb_common::btree::BTreeSet;
 
     #[test]
     fn as_a_btree_set() {

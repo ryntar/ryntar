@@ -5,8 +5,8 @@
 //!   * `_source` is read straight into `City`, strings borrowed from the response body;
 //!   * `scan` reads all matches page by page, so memory is one page however long the list is.
 //!
-//!     cargo run -p ryntar-client --example report_cities -- http://127.0.0.1:9200 DE
-use ryntar_client::{Client, Error, Page};
+//!     cargo run -p rdb-client --example report_cities -- http://127.0.0.1:9200 DE
+use rdb_client::{Client, Error, Page};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;

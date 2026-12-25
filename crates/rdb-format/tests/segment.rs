@@ -1,10 +1,10 @@
-use cdb_codec::compress::Compression;
-use cdb_codec::Bitmap;
-use cdb_common::hash::hash_u64;
-use cdb_common::Result;
-use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, SortedKeys, WriteOpts};
-use cdb_format::storage::{MemStorage, Storage, StorageWrite};
-use cdb_format::{BlockCache, ColType, StrVec};
+use rdb_codec::compress::Compression;
+use rdb_codec::Bitmap;
+use rdb_common::hash::hash_u64;
+use rdb_common::Result;
+use rdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, SortedKeys, WriteOpts};
+use rdb_format::storage::{MemStorage, Storage, StorageWrite};
+use rdb_format::{BlockCache, ColType, StrVec};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -353,7 +353,7 @@ fn fuzz_corrupted_files_never_panic() {
     )
     .unwrap();
     let good = st.read_all("seg").unwrap();
-    let iterations: u64 = std::env::var("CDB_FUZZ_ITERS")
+    let iterations: u64 = std::env::var("RDB_FUZZ_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4000);
@@ -444,7 +444,7 @@ fn fuzz_corrupted_files_never_panic() {
 fn reads_golden_v2_file() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/golden_v2.seg");
     let c = make(2000, 1);
-    if std::env::var("CDB_REGENERATE_GOLDEN").is_ok() {
+    if std::env::var("RDB_REGENERATE_GOLDEN").is_ok() {
         let st = MemStorage::new();
         write(
             &st,
@@ -458,7 +458,7 @@ fn reads_golden_v2_file() {
         .unwrap();
         std::fs::write(&path, st.read_all("g").unwrap()).unwrap();
     }
-    let bytes = std::fs::read(&path).expect("tests/data/golden_v2.seg (CDB_REGENERATE_GOLDEN=1 to create it)");
+    let bytes = std::fs::read(&path).expect("tests/data/golden_v2.seg (RDB_REGENERATE_GOLDEN=1 to create it)");
     let st = Arc::new(MemStorage::new());
     st.put("g", &bytes).unwrap();
     let seg = SegmentReader::open(st, "g", BlockCache::unbounded(1 << 20)).unwrap();
@@ -630,7 +630,7 @@ fn prefix_sort_equals_byte_sort() {
         let mut want = v.clone();
         want.sort_unstable();
         want.dedup();
-        cdb_format::segment::sort_dedup_by_bytes(&mut v, |x| x.as_slice());
+        rdb_format::segment::sort_dedup_by_bytes(&mut v, |x| x.as_slice());
         assert_eq!(v, want, "round {round}");
         let k = SortedKeys::from_sorted(want.iter().map(|x| x.as_slice())).expect("sorted");
         assert_eq!(k.len(), want.len());
@@ -685,7 +685,7 @@ fn keyword_column_bytes_are_pinned() {
 /// `prepare_keyword_merged`, `prepare_*_with`) give the same file, byte for byte, as the gathered values.
 #[test]
 fn merged_columns_have_the_bytes_of_the_gathered_values() {
-    use cdb_format::segment::{merge_dicts, DictInput};
+    use rdb_format::segment::{merge_dicts, DictInput};
     let mut seed = 11u64;
     let mut below = |n: u64| {
         seed = hash_u64(seed);

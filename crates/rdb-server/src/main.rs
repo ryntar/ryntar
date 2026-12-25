@@ -1,7 +1,7 @@
-//! ryntar-server: the server of the `cdb_server` library as a program. What belongs to a process rather than to a
+//! ryntar-server: the server of the `rdb_server` library as a program. What belongs to a process rather than to a
 //! library is here: the allocator, the limit of open files, the log settings, signals and exit codes.
-use cdb_common::log::{Level, Module};
-use cdb_server::{Allocator, Config, Error, Server};
+use rdb_common::log::{Level, Module};
+use rdb_server::{Allocator, Config, Error, Server};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ fn tune_allocator() {
 
 /// Less than 2 GB of memory, of the machine or the container.
 fn small_memory() -> bool {
-    cdb_common::sysinfo::total_memory() < 2 << 30
+    rdb_common::sysinfo::total_memory() < 2 << 30
 }
 
 /// Huge pages off: the kernel charges a huge page whole while any part of it is in use. Each thread has regions of its
@@ -114,19 +114,19 @@ fn main() {
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        print!("{}", cdb_server::help());
+        print!("{}", rdb_server::help());
         return;
     }
     if args.iter().any(|a| a == "--version") {
         println!("ryntar-server {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    cdb_server::init_logging(&args).unwrap_or_else(|e| fail(e));
+    rdb_server::init_logging(&args).unwrap_or_else(|e| fail(e));
     let open_files = raise_open_files_limit();
     if open_files != 0 && open_files < 32_768 {
         // (Elasticsearch asks for 65535 in production mode; macOS caps a process at kern.maxfilesperproc,
         // 61440 by default, so only a limit well below that is worth a warning)
-        cdb_common::log!(Module::Core, Level::Warn,
+        rdb_common::log!(Module::Core, Level::Warn,
             "the open files limit is low: segments may fail to open under load; raise it (ulimit -n 65535)";
             limit = open_files.to_string().as_str());
     }
@@ -140,7 +140,7 @@ fn main() {
     }
     let server = Server::builder(config).start().unwrap_or_else(|e| fail(e));
     let stop = server.stop_handle();
-    cdb_common::thread::spawn(move || {
+    rdb_common::thread::spawn(move || {
         while !term.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -148,7 +148,7 @@ fn main() {
     });
     // (running requests end, and what they wrote after the first flush is written out too)
     if let Err(e) = server.shutdown_at_stop() {
-        cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
+        rdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
         std::process::exit(1);
     }
     std::process::exit(0);

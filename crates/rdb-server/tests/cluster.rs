@@ -601,7 +601,7 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
         c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
     }
     c.call(0, "PUT", "/old/_doc/1?refresh=true", r#"{"n":1}"#);
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for n in 0..3 {
             let c = &c;
             s.spawn(move || {
@@ -626,7 +626,7 @@ fn alias_changes_of_several_nodes_do_not_undo_each_other() {
 #[test]
 fn templates_and_settings_changed_at_once_are_all_kept() {
     let c = Cluster::start("templates");
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for n in 0..3 {
             let c = &c;
             s.spawn(move || {
@@ -987,7 +987,7 @@ fn writers(
     (0..4)
         .map(|w| {
             let (kv, stop) = (kv.clone(), stop.clone());
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let (mut acked, mut ids, mut at) = (0u64, Vec::new(), w % kv.len());
                 let mut i = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1199,7 +1199,7 @@ fn a_kv_primary_that_leaves_ahead_of_its_replicas_is_waited_for() {
         .iter()
         .map(|&i| {
             let port = c.kv[i];
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
                 use std::io::{Read, Write};
                 (&s).write_all(b"EVAL_RO \"while true do end\" 0\r\n").unwrap();
@@ -1258,13 +1258,13 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
     // (writes that wait in its queue all this time)
     let port = c.kv[p];
     let queued: Vec<_> = (0..4)
-        .map(|i| cdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .map(|i| rdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
         .collect();
     let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
     // (the clients of `redis` wait 10 s: the frozen node wakes up while the first ones may still be there)
     let q = wait_primary(&c, &rest, "after the freeze");
     let late: Vec<_> = (4..8)
-        .map(|i| cdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
+        .map(|i| rdb_common::thread::spawn(move || (i, redis(port, &["SET", &format!("old{i}"), "1"]))))
         .collect();
     std::thread::sleep(Duration::from_millis(300));
     signal("-CONT");
@@ -1359,7 +1359,7 @@ fn alias_changes_stay_while_a_master_is_away() {
         assert!(Instant::now() < up, "no leader");
         std::thread::sleep(Duration::from_millis(200));
     }
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for n in 0..2 {
             let c = &c;
             s.spawn(move || {
@@ -1584,7 +1584,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let kv = c.kv.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st = stop.clone();
-    let w = cdb_common::thread::spawn(move || {
+    let w = rdb_common::thread::spawn(move || {
         let mut acked = 0u64;
         let mut n = 0u64;
         while !st.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1671,7 +1671,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let kv = c.kv.clone();
     let st = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st2 = st.clone();
-    let w = cdb_common::thread::spawn(move || {
+    let w = rdb_common::thread::spawn(move || {
         let mut acked = 0u64;
         let mut n = 0u64;
         while !st2.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1776,7 +1776,7 @@ fn first_writes_to_a_stream_at_once_all_arrive() {
         "/_index_template/t",
         r#"{"index_patterns":["once-*"],"data_stream":{},"template":{"settings":{"number_of_replicas":0}}}"#,
     );
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for i in 0..9 {
             let c = &c;
             s.spawn(move || {
@@ -2184,7 +2184,7 @@ fn a_write_the_store_does_not_take_at_first_is_done_once() {
     let uuid = std::fs::read_dir(&of).unwrap().next().unwrap().unwrap().path();
     let mode = |m: u32| std::fs::set_permissions(uuid.join("0"), std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500);
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for n in 0..3 {
             let c = &c;
             s.spawn(move || {
@@ -2209,7 +2209,7 @@ fn mappings_changed_at_once_keep_every_field_and_its_column() {
     let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
     c.call(0, "PUT", "/m", m);
     const EACH: usize = 6;
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for n in 0..3 {
             let c = &c;
             s.spawn(move || {
@@ -2259,9 +2259,9 @@ fn a_data_node_does_not_stay_with_a_master_that_stands_still() {
     let mut c = Cluster::start("standing");
     let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = stub.local_addr().unwrap().port();
-    cdb_common::thread::spawn(move || {
+    rdb_common::thread::spawn(move || {
         for s in stub.incoming().flatten() {
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let mut s = s;
                 let mut b = [0u8; 4096];
                 while let Some(n) = s.read(&mut b).ok().filter(|n| *n > 0) {

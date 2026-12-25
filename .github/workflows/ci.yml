@@ -40,7 +40,7 @@ jobs:
       - run: cargo test --workspace --release
         env:
           CARGO_BUILD_JOBS: 1
-          CDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
+          RDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
 
   miri:
     runs-on: ubuntu-latest
@@ -90,10 +90,10 @@ jobs:
         with:
           toolchain: 1.100.0
       # long loop of load → queries → deletes → merges: memory, files and descriptors reach a plateau
-      - run: cargo test --release -p cdb-engine --test stability
+      - run: cargo test --release -p rdb-engine --test stability
         env:
-          CDB_SOAK_CYCLES: 3000
-          CDB_STRESS_ROUNDS: 200
+          RDB_SOAK_CYCLES: 3000
+          RDB_STRESS_ROUNDS: 200
 
   oracle:
     # Random requests answered by two executors and compared: other seeds each time, printed for a repetition
@@ -103,7 +103,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
-      - run: cargo test --release -p cdb-server --lib oracle_ -- --ignored --nocapture --test-threads 1
+      - run: cargo test --release -p rdb-server --lib oracle_ -- --ignored --nocapture --test-threads 1
         env:
           CARGO_BUILD_JOBS: 1
 
@@ -136,13 +136,13 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           git checkout --detach "$(git rev-parse --verify --end-of-options "origin/$BASE^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$BASE^{commit}")"
-          cargo build --release -p cdb-cli
+          cargo build --release --bin ryntar
           target/release/ryntar gen --data-dir /tmp/base --table t --rows 2000000 --doubles 30 --log-level warn
           target/release/ryntar bench --data-dir /tmp/base --table t --iters 600 --cold-iters 20 --json base.json --log-level warn
       - name: head
         run: |
           git checkout ${{ github.sha }}
-          cargo build --release -p cdb-cli
+          cargo build --release --bin ryntar
           target/release/ryntar gen --data-dir /tmp/head --table t --rows 2000000 --doubles 30 --log-level warn
           target/release/ryntar bench --data-dir /tmp/head --table t --iters 600 --cold-iters 20 --json head.json --log-level warn
       - run: python3 scripts/bench_compare.py base.json head.json --max-ratio 1.5 --metrics warm_p50,qps_n

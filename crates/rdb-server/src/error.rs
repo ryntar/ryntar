@@ -497,9 +497,9 @@ impl EsError {
     }
 }
 
-impl From<cdb_common::Error> for EsError {
-    fn from(e: cdb_common::Error) -> Self {
-        use cdb_common::Error as E;
+impl From<rdb_common::Error> for EsError {
+    fn from(e: rdb_common::Error) -> Self {
+        use rdb_common::Error as E;
         match e {
             E::MemoryExceeded { .. } => EsError::new(
                 429,

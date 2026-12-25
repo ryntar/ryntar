@@ -1,6 +1,6 @@
 //! `ryntar hwprobe` — what this machine can physically do: memory, disk, CRC and decoding throughput.
 //! These numbers give the theoretical limits for the scenarios in docs/bench.md of the parent repository ryntar/main.
-use cdb_common::Result;
+use rdb_common::Result;
 use std::io::{Read, Write};
 use std::time::Instant;
 
@@ -16,7 +16,7 @@ fn best<T>(n: usize, mut f: impl FnMut() -> T) -> f64 {
 
 fn par(threads: usize, f: impl Fn(usize) + Sync) -> f64 {
     let t = Instant::now();
-    cdb_common::thread::scope(|s| {
+    rdb_common::thread::scope(|s| {
         for i in 0..threads {
             let f = &f;
             s.spawn(move || f(i));
@@ -26,7 +26,7 @@ fn par(threads: usize, f: impl Fn(usize) + Sync) -> f64 {
 }
 
 pub fn probe(dir: &std::path::Path) -> Result<()> {
-    let cpus = cdb_common::sysinfo::available_cpus();
+    let cpus = rdb_common::sysinfo::available_cpus();
     println!("| probe | 1 thread | {cpus} threads |\n|---|---|---|");
     const MB: usize = 256;
     let n = MB << 20;
@@ -54,13 +54,13 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     );
     drop(chunks);
     let fl: Vec<f64> = (0..n / 8).map(|i| i as f64 * 0.5).collect();
-    let one = best(5, || cdb_codec::simd::sum_f64(&fl, None).0);
+    let one = best(5, || rdb_codec::simd::sum_f64(&fl, None).0);
     let parts: Vec<Vec<f64>> = (0..cpus).map(|_| vec![1.5f64; 8 << 20]).collect();
     let many = (0..3)
         .map(|_| {
             par(cpus, |i| {
                 for _ in 0..4 {
-                    std::hint::black_box(cdb_codec::simd::sum_f64(&parts[i], None));
+                    std::hint::black_box(rdb_codec::simd::sum_f64(&parts[i], None));
                 }
             })
         })
@@ -77,11 +77,11 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     println!("| CRC32 | {:.1} GB/s | — |", MB as f64 / 1024.0 / one);
     // ALP decoding: a block of 8192 values with 2 decimal places
     let vals: Vec<f64> = (0..8192u64)
-        .map(|i| (cdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
+        .map(|i| (rdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
         .collect();
     let mut enc = Vec::new();
-    cdb_codec::encode_block_f64(&vals, None, cdb_codec::compress::Compression::None, &mut enc);
-    let blk = cdb_codec::EncodedBlock::parse(cdb_codec::Kind::F64, vals.len(), &enc)?;
+    rdb_codec::encode_block_f64(&vals, None, rdb_codec::compress::Compression::None, &mut enc);
+    let blk = rdb_codec::EncodedBlock::parse(rdb_codec::Kind::F64, vals.len(), &enc)?;
     let mut out = Vec::new();
     let one = best(2000, || blk.decode_f64(&mut out).map(|_| out[5]).unwrap_or(0.0));
     println!(
@@ -91,9 +91,9 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         8192.0 * 8.0 / 1e9 / one
     );
     // disk
-    std::fs::create_dir_all(dir).map_err(|e| cdb_common::Error::io("mkdir", e))?;
+    std::fs::create_dir_all(dir).map_err(|e| rdb_common::Error::io("mkdir", e))?;
     let path = dir.join("hwprobe.bin");
-    let io = |e| cdb_common::Error::io("hwprobe file", e);
+    let io = |e| rdb_common::Error::io("hwprobe file", e);
     // (whatever fails below, the file goes)
     struct Gone<'a>(&'a std::path::Path);
     impl Drop for Gone<'_> {
@@ -147,7 +147,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
         let mut buf = vec![0u8; 16 << 10];
         let t = Instant::now();
         for i in 0..20_000u64 {
-            let off = cdb_common::hash::hash_u64(i) % ((4 * n - buf.len()) as u64);
+            let off = rdb_common::hash::hash_u64(i) % ((4 * n - buf.len()) as u64);
             f.read_exact_at(&mut buf, off).map_err(io)?;
         }
         let per = t.elapsed().as_secs_f64() / 20_000.0;

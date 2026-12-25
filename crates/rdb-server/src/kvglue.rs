@@ -1,4 +1,4 @@
-//! The kv module (`cdb-kv`, the Redis protocol) inside the server: its users are the server's, its memory is
+//! The kv module (`rdb-kv`, the Redis protocol) inside the server: its users are the server's, its memory is
 //! carved out of the server's limit, its data lives in `<data dir>/kv`; hashes under a declared prefix are
 //! documents of a search index, and a stream can feed an index (a sink); `/_kv` and `/_queue` reach it over HTTP.
 use crate::auth::{self, Role};
@@ -8,10 +8,10 @@ use crate::http::{Request, Response};
 use crate::settings::{Config, Error, KvConfig, Memory};
 use crate::snaprepo::Store;
 use crate::util::object;
-use cdb_common::log::{Level, Module};
-use cdb_common::sync::{Arc, Mutex, Weak};
-use cdb_kv::ctx::HashChange;
-use cdb_kv::resp::Reply;
+use rdb_common::log::{Level, Module};
+use rdb_common::sync::{Arc, Mutex, Weak};
+use rdb_kv::ctx::HashChange;
+use rdb_kv::resp::Reply;
 use serde_json::{json, Value as J};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -77,7 +77,7 @@ pub fn search_room(full: usize, kv_used: usize) -> usize {
 /// Shared memory: every 200 ms the caches of the search are fitted into what the keys leave. Their caps follow
 /// the room in proportion (the structure cache 45% of it, as of a whole limit), and what they hold above it is
 /// evicted, the block cache first.
-fn balance(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, full: usize, stop: Arc<AtomicBool>) {
+fn balance(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, full: usize, stop: Arc<AtomicBool>) {
     let structs_cap = crate::index::STRUCTS.cap.load(Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(200));
@@ -100,7 +100,7 @@ fn balance(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, full: usize, stop: Arc<AtomicB
 
 /// The running module.
 pub struct Running {
-    server: Option<cdb_kv::Server>,
+    server: Option<rdb_kv::Server>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -138,7 +138,7 @@ fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
 /// the rest of its lease, while the next primary took others.
-pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
+pub(crate) fn leave(kv: &rdb_kv::Kv, node: &crate::cluster::Node) {
     kv.give_up_lease();
     if kv.repl.replica.load(Ordering::Relaxed) {
         return;
@@ -148,7 +148,7 @@ pub(crate) fn leave(kv: &cdb_kv::Kv, node: &crate::cluster::Node) {
     let end = kv.repl.end();
     let followed = kv.repl.wait(end, 1, Some(Duration::from_secs(5))) > 0;
     if !followed {
-        cdb_common::log!(
+        rdb_common::log!(
             Module::Core,
             Level::Warn,
             "kv: this node leaves before a replica has its last records"
@@ -189,7 +189,7 @@ fn cluster_login(secret: String, tls: bool) -> (String, String) {
     (CLUSTER_USER.to_string(), pass)
 }
 
-fn auth_fn(secret: Option<String>) -> Option<Arc<cdb_kv::AuthFn>> {
+fn auth_fn(secret: Option<String>) -> Option<Arc<rdb_kv::AuthFn>> {
     if !auth::clients_enabled() {
         return None;
     }
@@ -214,7 +214,7 @@ struct Pending {
     /// an index was declared here by another node: every hash is looked at
     declared: AtomicBool,
     q: Mutex<Queue>,
-    more: cdb_common::sync::Condvar,
+    more: rdb_common::sync::Condvar,
 }
 
 #[derive(Default)]
@@ -338,9 +338,9 @@ impl Pending {
     }
 }
 
-struct Indexer(Arc<Pending>, Weak<cdb_kv::Kv>);
+struct Indexer(Arc<Pending>, Weak<rdb_kv::Kv>);
 
-impl cdb_kv::Hooks for Indexer {
+impl rdb_kv::Hooks for Indexer {
     fn hashes(&self, changes: Vec<HashChange>) -> bool {
         let kv = self.1.upgrade();
         let all = kv.is_some_and(|kv| kv.indices().iter().all(|(_, p)| !p.is_empty()));
@@ -395,7 +395,7 @@ const BATCH: usize = 8 << 20;
 
 /// The bulk lines of the first hash changes, and how many those are: each key as it is now, whatever the change was. An
 /// error when there is no memory for them: a hash is held some times over while its line is made.
-fn hash_lines(kv: &cdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usize)> {
+fn hash_lines(kv: &rdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usize)> {
     crate::api::guarded_reading(|| {
         let mut out = Vec::new();
         let line = |out: &mut Vec<u8>, v: &J| {
@@ -444,7 +444,7 @@ const TOO_MUCH: &str = "circuit_breaking_exception";
 
 /// Held from reading hashes until they are indexed: `_bulk` knows no order of its own, and one that read a hash
 /// earlier must not write it later.
-static INDEXING: cdb_common::sync::Turn = cdb_common::sync::Turn::new();
+static INDEXING: rdb_common::sync::Turn = rdb_common::sync::Turn::new();
 
 /// Hashes that an index will never take: how many, and why it does not take the first of them.
 #[derive(Default)]
@@ -479,7 +479,7 @@ fn is_shut(error: &J) -> bool {
 }
 
 /// Indexes hash changes: those to try again (the index is busy or away), and those it will never take.
-fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Refused) {
+fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Refused) {
     let _one = INDEXING.wait();
     let (mut again, mut refused) = (Vec::new(), Refused::default());
     // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
@@ -490,10 +490,10 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
     let mut mine = Vec::new();
     for c in changes.into_iter().filter(|c| declared.contains(&c.index)) {
         match kv.place(&c.key) {
-            cdb_kv::Place::Here => mine.push(c),
+            rdb_kv::Place::Here => mine.push(c),
             // (the shard that has the slot now indexes it: here the key goes because it moved)
-            cdb_kv::Place::Elsewhere => {}
-            cdb_kv::Place::Unknown => again.push(c),
+            rdb_kv::Place::Elsewhere => {}
+            rdb_kv::Place::Unknown => again.push(c),
         }
     }
     let mut parts = vec![mine];
@@ -513,7 +513,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 continue;
             }
             Err(e) => {
-                cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.reason.as_str(), first = text(&part[0].key).as_str());
+                rdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.reason.as_str(), first = text(&part[0].key).as_str());
                 again.append(&mut part);
                 continue;
             }
@@ -544,7 +544,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
                 continue;
             }
             Err((_, e)) => {
-                cdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
+                rdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
                 again.append(&mut part);
                 // (memory is short whatever is asked for, and that took half a minute to find out: the rest waits, too)
                 again.extend(parts.drain(..).flatten());
@@ -570,7 +570,7 @@ fn index_hashes(core: &Core, kv: &cdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
 
 /// Documents of the declared indices whose hashes are gone: deletes that a crash, or the loss of the primary, kept
 /// from the index. Given to `each` in parts; false: an index could not be read whole.
-fn stale_docs(core: &Core, kv: &cdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut dyn FnMut(Vec<HashChange>)) -> bool {
+fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut dyn FnMut(Vec<HashChange>)) -> bool {
     let mut whole = true;
     for (index, prefix) in kv.indices() {
         // (nothing tells its documents from those that others wrote)
@@ -634,7 +634,7 @@ const INDEXED: &str = "indexed";
 /// Before hashes that were not taken are sent again.
 const PAUSE: Duration = Duration::from_millis(500);
 
-fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<AtomicBool>) {
+fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<AtomicBool>) {
     let mark = kv.cfg.dir.as_ref().map(|d| d.join(INDEXED));
     // (after a crash nobody knows what was still to be indexed: every hash goes again, those that are in are refused
     // by their version)
@@ -729,7 +729,7 @@ fn indexer(core: Weak<Core>, kv: Arc<cdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         drop(core);
         if let Some(e) = refused.why.first() {
             lost += refused.n as u64;
-            cdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.n as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
+            rdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.n as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
         }
         if !again.is_empty() {
             // (nothing went in: what fills the memory each time must not do so all the time)
@@ -783,7 +783,7 @@ impl Sink {
             // (an id has at most 512 bytes)
             true if self.stream.len() > 400 => format!(
                 "{:016x}:{}",
-                cdb_kv::cmd::dump::crc64(0, self.stream.as_bytes()),
+                rdb_kv::cmd::dump::crc64(0, self.stream.as_bytes()),
                 text(entry)
             ),
             true => format!("{}:{}", self.stream, text(entry)),
@@ -828,7 +828,7 @@ fn entry_doc(fields: &[Reply]) -> J {
 
 /// Moves what the sink's group has to the index: pending entries first (a crash between the index and the
 /// acknowledgement sends them again, under the same ids), then new ones. Returns how many went.
-fn sink_step(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Result<usize, String> {
+fn sink_step(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Result<usize, String> {
     let g = sink_group(s);
     let id = if pending { "0" } else { ">" };
     let r = kv.call_here(vec![
@@ -897,7 +897,7 @@ thread_local! {
 }
 
 /// Indexes entries of a stream and acknowledges them.
-fn sink_part(kv: &Arc<cdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Reply]) -> Result<usize, String> {
+fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Reply]) -> Result<usize, String> {
     if entries.is_empty() {
         return Ok(0);
     }
@@ -1025,7 +1025,7 @@ fn declared<'a>(name: &str, what: &str, keys: &str, mut there: impl ExactSizeIte
     Ok(())
 }
 
-fn sinks_of(kv: &cdb_kv::Kv) -> Vec<Sink> {
+fn sinks_of(kv: &rdb_kv::Kv) -> Vec<Sink> {
     kv.meta_of("sink:")
         .into_iter()
         .filter_map(|(name, v)| {
@@ -1044,7 +1044,7 @@ fn shared(s: &crate::cluster::CState, what: &str) -> Vec<(String, J)> {
 }
 
 /// The declarations of the cluster on the primary of a shard, whose replicas follow it. True: an index is new here.
-fn take_shared(kv: &cdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster::CState) -> bool {
+fn take_shared(kv: &rdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster::CState) -> bool {
     /// This shard gave those it had by itself (older versions kept them so) to the cluster.
     const GIVEN: &str = "declared:shared";
     let (indices, sinks) = (shared(s, "index:"), shared(s, "sink:"));
@@ -1092,7 +1092,7 @@ fn take_shared(kv: &cdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster:
     new
 }
 
-fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
+fn sinks(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
     // (a sink that failed waits by itself, the others go on)
     let mut waits: std::collections::HashMap<String, (std::time::Instant, u32)> = Default::default();
@@ -1135,7 +1135,7 @@ fn sinks(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     }
                 }
                 Err(e) => {
-                    cdb_common::log!(Module::Ingest, Level::Warn, "kv: stream sink failed"; sink = s.name.as_str(), error = e.as_str());
+                    rdb_common::log!(Module::Ingest, Level::Warn, "kv: stream sink failed"; sink = s.name.as_str(), error = e.as_str());
                     // (what is pending comes before what is new)
                     started.retain(|n| *n != s.name);
                     let n = failed.map_or(0, |f| (f.1 + 1).min(6));
@@ -1181,12 +1181,12 @@ fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
     if let Some((u, p)) = auth {
-        cdb_kv::resp::encode_cmd(
+        rdb_kv::resp::encode_cmd(
             &mut b,
             &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()],
         );
     }
-    cdb_kv::resp::encode_cmd(&mut b, &[b"INFO".to_vec(), b"replication".to_vec()]);
+    rdb_kv::resp::encode_cmd(&mut b, &[b"INFO".to_vec(), b"replication".to_vec()]);
     w.write_all(&b).ok()?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
@@ -1334,7 +1334,7 @@ fn even_table(count: usize) -> Vec<(u16, u16, usize)> {
 
 /// The shard of each slot, from a table.
 fn owners(t: &[(u16, u16, usize)]) -> Vec<usize> {
-    let mut o = vec![0usize; cdb_kv::cluster::SLOTS as usize];
+    let mut o = vec![0usize; rdb_kv::cluster::SLOTS as usize];
     for &(a, b, i) in t {
         for x in a..=b {
             o[x as usize] = i;
@@ -1453,7 +1453,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
             let l = json!({"count": target, "members": members, "slots": slots});
             let done = change(node, &s, "shards", Some(l));
             if done {
-                cdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
+                rdb_common::log!(Module::Core, Level::Info, "kv shards removed"; count = target as u64, previous = count as u64);
             }
             return done;
         }
@@ -1468,7 +1468,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     match call(&src, &["RYNTAR.MIGRATE", &dst, &f, &t, &token]) {
         Some(r) if r.starts_with(':') => {}
         r => {
-            cdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
+            rdb_common::log!(Module::Core, Level::Warn, "kv slots not copied"; from = from as u64, to = to as u64, reply = r.unwrap_or_default().as_str());
             let _ = call(&src, &["RYNTAR.UNBLOCK", &f, &t, &token]);
             let mut failed = failed();
             let wait = failed.get(&from).map_or(Duration::from_millis(500), |f| 2 * f.1);
@@ -1507,9 +1507,9 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
             return false;
         }
     }
-    // (the old shard deletes the keys once its view has the new owner: see `cdb_kv::migrate::drop_slots`)
+    // (the old shard deletes the keys once its view has the new owner: see `rdb_kv::migrate::drop_slots`)
     let r = call(&src, &["RYNTAR.DROPSLOTS", &f, &t, &token]);
-    cdb_common::log!(Module::Core, Level::Info, "kv slots moved"; from = from as u64, to = to as u64, shard = shard as u64, deleted = r.unwrap_or_default().as_str());
+    rdb_common::log!(Module::Core, Level::Info, "kv slots moved"; from = from as u64, to = to as u64, shard = shard as u64, deleted = r.unwrap_or_default().as_str());
     true
 }
 
@@ -1528,12 +1528,12 @@ fn kv_call(
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
     if let Some((u, p)) = auth {
-        cdb_kv::resp::encode_cmd(
+        rdb_kv::resp::encode_cmd(
             &mut b,
             &[b"AUTH".to_vec(), u.as_bytes().to_vec(), p.as_bytes().to_vec()],
         );
     }
-    cdb_kv::resp::encode_cmd(&mut b, &argv.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>());
+    rdb_kv::resp::encode_cmd(&mut b, &argv.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>());
     w.write_all(&b).ok()?;
     let mut r = BufReader::new(s);
     let t0 = std::time::Instant::now();
@@ -1749,7 +1749,7 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         // (this node may hear of the last move of slots a little later than the one that asks: it would leave out keys
         // that no other shard has any more)
         if let Some(r) = b["slots"].as_array() {
-            let mut want = vec![false; cdb_kv::cluster::SLOTS as usize];
+            let mut want = vec![false; rdb_kv::cluster::SLOTS as usize];
             for r in r {
                 let at = |i: usize| r[i].as_u64().unwrap_or(0) as usize;
                 if let Some(w) = want.get_mut(at(0)..=at(1)) {
@@ -1833,7 +1833,7 @@ pub(crate) fn may_lead(node: &crate::cluster::Node, id: &str, history: Option<&s
 
 /// Renews the lease of this node while the masters give it. In a thread of its own: the work of [`cluster`] can take
 /// longer than the lease.
-fn lease(kv: Arc<cdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
+fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let now = || (std::time::Instant::now(), crate::util::now_ms() as u64);
     let (t, ms) = now();
     // (none before the masters were asked)
@@ -1889,7 +1889,7 @@ fn refuses(addr: &str) -> bool {
 
 /// The slots of shard `i` of `count`, evenly.
 fn slots_of(i: usize, count: usize) -> (u16, u16) {
-    let n = cdb_kv::cluster::SLOTS as usize;
+    let n = rdb_kv::cluster::SLOTS as usize;
     ((i * n / count) as u16, ((i + 1) * n / count - 1) as u16)
 }
 
@@ -1953,7 +1953,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                         sizes[*i] += 1;
                     }
                     let i = (0..count).min_by_key(|&i| (sizes[i], i)).unwrap_or(0);
-                    cdb_common::log!(Module::Core, Level::Info, "kv node put in a shard"; node = name.as_str(), shard = i as u64);
+                    rdb_common::log!(Module::Core, Level::Info, "kv node put in a shard"; node = name.as_str(), shard = i as u64);
                     members.insert(name.clone(), i);
                 }
             }
@@ -1979,7 +1979,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     .map(|(n, _)| n.clone())
                     .next_back()
                 {
-                    cdb_common::log!(Module::Core, Level::Info, "kv node moved to a new shard"; node = name.as_str(), from = big as u64, to = empty as u64);
+                    rdb_common::log!(Module::Core, Level::Info, "kv node moved to a new shard"; node = name.as_str(), from = big as u64, to = empty as u64);
                     members.insert(name, empty);
                 }
             }
@@ -2099,7 +2099,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                 let first = !away_since.contains_key(&shard);
                 let t = *away_since.entry(shard).or_insert_with(std::time::Instant::now);
                 if first {
-                    cdb_common::log!(Module::Core, Level::Warn, "kv: the only node with the records of a shard is away; the shard waits for it"; shard = shard as u64, node = primary.as_deref().unwrap_or(""), seconds = COME_BACK.as_secs());
+                    rdb_common::log!(Module::Core, Level::Warn, "kv: the only node with the records of a shard is away; the shard waits for it"; shard = shard as u64, node = primary.as_deref().unwrap_or(""), seconds = COME_BACK.as_secs());
                 }
                 if t.elapsed() < COME_BACK {
                     continue;
@@ -2112,7 +2112,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             if let Some((same, off, name, has)) = best {
                 away_since.remove(&shard);
                 if !same && !history.is_empty() {
-                    cdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
+                    rdb_common::log!(Module::Core, Level::Warn, "kv: no node has the records of the former primary"; shard = shard as u64);
                 }
                 // (it is chosen for these records: it has to have them still when it becomes the primary)
                 let entry = match same {
@@ -2120,7 +2120,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     false => json!({"node": name}),
                 };
                 if change(&node, &s, &key, Some(entry)) {
-                    cdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
+                    rdb_common::log!(Module::Core, Level::Info, "kv primary chosen"; node = name.as_str(), shard = shard as u64, offset = off, previous = primary.as_deref().unwrap_or(""));
                 }
             }
         }
@@ -2128,9 +2128,9 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
         // own: a copy may take long, and shards may lose their primaries meanwhile)
         if count > 1 && moving.as_ref().is_none_or(|t| t.is_finished()) {
             let (n, a) = (node.clone(), auth.clone());
-            moving = cdb_common::thread::Builder::new()
+            moving = rdb_common::thread::Builder::new()
                 .name("kv-reshard".into())
-                .stack_size(cdb_kv::STACK)
+                .stack_size(rdb_kv::STACK)
                 .spawn(move || {
                     let _led = term.map(crate::raft::Led::of);
                     reshard_step(&n, a.as_ref());
@@ -2141,10 +2141,10 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
 }
 
 /// `host:port` as a node of a view; None when it is not one.
-fn addr_node(name: &str, addr: &str) -> Option<cdb_kv::cluster::Node> {
+fn addr_node(name: &str, addr: &str) -> Option<rdb_kv::cluster::Node> {
     let (h, p) = addr.rsplit_once(':')?;
-    Some(cdb_kv::cluster::Node {
-        id: cdb_kv::cluster::node_id(name),
+    Some(rdb_kv::cluster::Node {
+        id: rdb_kv::cluster::node_id(name),
         host: h.to_string(),
         port: p.parse().ok()?,
         offset: 0,
@@ -2159,7 +2159,7 @@ fn views(
     count: usize,
     members: &crate::btree::BTreeMap<String, usize>,
     sentinel_name: &str,
-) -> (Option<cdb_kv::cluster::View>, Option<cdb_kv::sentinel::View>) {
+) -> (Option<rdb_kv::cluster::View>, Option<rdb_kv::sentinel::View>) {
     let live = |name: &String| s.nodes.get(name).filter(|n| n.alive && !n.kv.is_empty());
     if count > 1 {
         let table = slot_table(s, count);
@@ -2172,7 +2172,7 @@ fn views(
                 .filter(|(n, j)| **j == i && Some(*n) != p.as_ref())
                 .filter_map(|(n, _)| live(n).and_then(|x| addr_node(n, &x.kv)))
                 .collect();
-            shards.push(cdb_kv::cluster::Shard {
+            shards.push(rdb_kv::cluster::Shard {
                 slots: table.iter().filter(|r| r.2 == i).map(|r| (r.0, r.1)).collect(),
                 primary,
                 replicas,
@@ -2184,9 +2184,9 @@ fn views(
             .filter(|(name, n)| n.alive && !n.kv.is_empty() && !members.contains_key(*name))
             .filter_map(|(name, n)| addr_node(name, &n.kv))
             .collect();
-        let view = cdb_kv::cluster::View {
+        let view = rdb_kv::cluster::View {
             shards,
-            me: cdb_kv::cluster::node_id(me),
+            me: rdb_kv::cluster::node_id(me),
             epoch: 1,
             extra,
         };
@@ -2194,7 +2194,7 @@ fn views(
     }
     let p = primary_of(s, "primary");
     let sent = |name: &String, n: &crate::cluster::NodeInfo| {
-        addr_node(name, &n.kv).map(|x| cdb_kv::sentinel::Addr {
+        addr_node(name, &n.kv).map(|x| rdb_kv::sentinel::Addr {
             id: x.id,
             host: x.host,
             port: x.port,
@@ -2202,7 +2202,7 @@ fn views(
     };
     let all: Vec<(&String, &crate::cluster::NodeInfo)> =
         s.nodes.iter().filter(|(_, n)| n.alive && !n.kv.is_empty()).collect();
-    let view = cdb_kv::sentinel::View {
+    let view = rdb_kv::sentinel::View {
         name: sentinel_name.to_string(),
         primary: p
             .as_ref()
@@ -2214,7 +2214,7 @@ fn views(
             .filter_map(|(n, x)| sent(n, x))
             .collect(),
         sentinels: all.iter().filter_map(|(n, x)| sent(n, x)).collect(),
-        me: cdb_kv::cluster::node_id(me),
+        me: rdb_kv::cluster::node_id(me),
         epoch: 1,
     };
     (None, Some(view))
@@ -2224,7 +2224,7 @@ fn views(
 /// the shard replicate from it; a node without data (a coordinator) is, with several shards, a proxy to them.
 #[allow(clippy::too_many_arguments)]
 fn cluster(
-    kv: Arc<cdb_kv::Kv>,
+    kv: Arc<rdb_kv::Kv>,
     core: Weak<Core>,
     port: u16,
     auth: Option<(String, String)>,
@@ -2276,7 +2276,7 @@ fn cluster(
         }
         if count != want_shards && !warned {
             warned = true;
-            cdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
+            rdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
         }
         let (cv, sv) = views(&s, &me, count, &members, &sentinel_name);
         kv.set_cluster(cv);
@@ -2293,10 +2293,10 @@ fn cluster(
                 if a != b {
                     end(&mut follow);
                     if let Err(e) = kv.forget() {
-                        cdb_common::log!(Module::Core, Level::Error, "kv node in a new shard: its keys cannot be dropped"; from = a as u64, to = b as u64, error = e.as_str());
+                        rdb_common::log!(Module::Core, Level::Error, "kv node in a new shard: its keys cannot be dropped"; from = a as u64, to = b as u64, error = e.as_str());
                         continue;
                     }
-                    cdb_common::log!(Module::Core, Level::Info, "kv node in a new shard: its keys dropped"; from = a as u64, to = b as u64);
+                    rdb_common::log!(Module::Core, Level::Info, "kv node in a new shard: its keys dropped"; from = a as u64, to = b as u64);
                 }
             }
             if now.is_some() {
@@ -2318,7 +2318,7 @@ fn cluster(
                 if entry.is_some_and(|e| leads_again(e, kv.repl.replica.load(Ordering::Relaxed), &kv.repl.id())) {
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
                     kv.promote();
-                    cdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
+                    rdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
                 }
                 if count > 1 && !kv.repl.replica.load(Ordering::Relaxed) && take_shared(&kv, &node, &s) {
                     pending.declared.store(true, Ordering::Relaxed);
@@ -2344,7 +2344,7 @@ fn cluster(
                         if !takes_over(has, others, since.elapsed()) {
                             if !told {
                                 told = true;
-                                cdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
+                                rdb_common::log!(Module::Core, Level::Warn, "kv: chosen as the primary, this node has no records any more; it waits for another that has them"; seconds = COME_BACK.as_secs());
                             }
                             continue;
                         }
@@ -2365,7 +2365,7 @@ fn cluster(
                     // (what was left of an earlier lease is not for the history that begins)
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
                     kv.promote();
-                    cdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
+                    rdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
             }
             Some(p) => {
@@ -2379,9 +2379,9 @@ fn cluster(
                 end(&mut follow);
                 let (k2, a2, au, flag) = (kv.clone(), addr.clone(), auth.clone(), Arc::new(AtomicBool::new(false)));
                 let f2 = flag.clone();
-                if let Ok(h) = cdb_common::thread::Builder::new()
+                if let Ok(h) = rdb_common::thread::Builder::new()
                     .name("kv-replica".into())
-                    .stack_size(cdb_kv::STACK)
+                    .stack_size(rdb_kv::STACK)
                     .spawn(move || k2.replicate(a2, au, f2))
                 {
                     follow = Some((addr, flag, h));
@@ -2396,9 +2396,9 @@ fn cluster(
 /// Starts the module of `k`, with the data directory of `cfg`.
 pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Error> {
     let bad = |what: &str, v: &str| Error::Config(format!("kv {what}: unknown value [{v}]"));
-    let policy = cdb_kv::Policy::parse(&k.policy).ok_or_else(|| bad("maxmemory policy", &k.policy))?;
-    let fsync = cdb_kv::aof::Fsync::parse(&k.appendfsync).ok_or_else(|| bad("appendfsync", &k.appendfsync))?;
-    let kcfg = cdb_kv::Config {
+    let policy = rdb_kv::Policy::parse(&k.policy).ok_or_else(|| bad("maxmemory policy", &k.policy))?;
+    let fsync = rdb_kv::aof::Fsync::parse(&k.appendfsync).ok_or_else(|| bad("appendfsync", &k.appendfsync))?;
+    let kcfg = rdb_kv::Config {
         addr: k.addr.clone(),
         maxmemory: k.maxmemory.unwrap_or(0),
         policy,
@@ -2407,11 +2407,11 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         auth: auth_fn(auth::cluster_secret()),
         maxclients: k.maxclients,
         // (in a cluster a write in `always` is acknowledged once a replica has it too)
-        min_replicas: usize::from(cfg.cluster.is_some() && fsync == cdb_kv::aof::Fsync::Always),
+        min_replicas: usize::from(cfg.cluster.is_some() && fsync == rdb_kv::aof::Fsync::Always),
         ..Default::default()
     };
     // (the memory of the process, as `carve_memory` divided it)
-    cdb_kv::refuse::set(cdb_kv::refuse::Refuser {
+    rdb_kv::refuse::set(rdb_kv::refuse::Refuser {
         begin: crate::memgov::begin,
         run: crate::memgov::command,
         commit: crate::memgov::commit,
@@ -2430,11 +2430,11 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         accepted: |f| crate::memgov::accepted(f),
         whole: |f| crate::memgov::unstoppable(f),
     });
-    cdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
+    rdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {
         0 => Memory::of(cfg)?.limit + k.maxmemory.unwrap_or(0),
         full => full,
     });
-    let kv = cdb_kv::Kv::open(kcfg).map_err(|e| Error::Start(format!("kv: {e}")))?;
+    let kv = rdb_kv::Kv::open(kcfg).map_err(|e| Error::Start(format!("kv: {e}")))?;
     if cfg.cluster.is_some() {
         // (a node takes writes only once the cluster made it the primary)
         kv.repl.replica.store(true, Ordering::Relaxed);
@@ -2446,22 +2446,22 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     let mut threads = Vec::new();
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .name("kv-indexer".into())
-            .stack_size(cdb_kv::STACK)
+            .stack_size(rdb_kv::STACK)
             .spawn(move || indexer(w, k2, pending, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
     let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
     threads.push(
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .name("kv-sinks".into())
-            .stack_size(cdb_kv::STACK)
+            .stack_size(rdb_kv::STACK)
             .spawn(move || sinks(k2, w, st))
             .map_err(|e| Error::Start(e.to_string()))?,
     );
     let server =
-        cdb_kv::Server::serve(kv.clone()).map_err(|e| Error::Listen(format!("listen {} (kv): {e}", k.addr)))?;
+        rdb_kv::Server::serve(kv.clone()).map_err(|e| Error::Listen(format!("listen {} (kv): {e}", k.addr)))?;
     if cfg.cluster.is_some() {
         let (k2, w, st, port) = (kv.clone(), Arc::downgrade(core), stop.clone(), server.addr.port());
         let (shards, sname) = (k.shards, k.sentinel_name.clone());
@@ -2470,16 +2470,16 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             .flatten();
         let (k3, w3, st3) = (kv.clone(), w.clone(), stop.clone());
         threads.push(
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-lease".into())
-                .stack_size(cdb_kv::STACK)
+                .stack_size(rdb_kv::STACK)
                 .spawn(move || lease(k3, w3, st3))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
         threads.push(
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-cluster".into())
-                .stack_size(cdb_kv::STACK)
+                .stack_size(rdb_kv::STACK)
                 .spawn(move || cluster(k2, w, port, auth, shards, sname, told, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
@@ -2488,15 +2488,15 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     if full > 0 {
         let (k2, w, st) = (kv.clone(), Arc::downgrade(core), stop.clone());
         threads.push(
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name("kv-memory".into())
-                .stack_size(cdb_kv::STACK)
+                .stack_size(rdb_kv::STACK)
                 .spawn(move || balance(k2, w, full, st))
                 .map_err(|e| Error::Start(e.to_string()))?,
         );
     }
     let _ = core.set_kv(kv);
-    cdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
+    rdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
     Ok(Running {
         server: Some(server),
         stop,
@@ -2720,7 +2720,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             if argv.is_empty() {
                 return Some(err(400, "parse_exception", "empty command"));
             }
-            if role < Role::Write && cdb_kv::cmd::lookup(&argv[0]).is_none_or(|s| s.write()) {
+            if role < Role::Write && rdb_kv::cmd::lookup(&argv[0]).is_none_or(|s| s.write()) {
                 return Some(err(403, "security_exception", "writing commands need the role [Write]"));
             }
             kv_reply(kv.call_routed(argv))
@@ -2770,7 +2770,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                 };
                 at = part.next;
                 n += part.found.len();
-                let most = cdb_kv::LONGEST_ID;
+                let most = rdb_kv::LONGEST_ID;
                 let long = part.long.1.into_iter();
                 lost.append(Refused {
                     n: part.long.0,

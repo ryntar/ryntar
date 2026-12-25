@@ -8,7 +8,7 @@ use crate::ctx::Ctx;
 use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
-use cdb_common::btree::{BTreeMap, BTreeSet};
+use rdb_common::btree::{BTreeMap, BTreeSet};
 /// (words of the documents are chosen by clients: the hash has a seed)
 type Words<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 type WordSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;

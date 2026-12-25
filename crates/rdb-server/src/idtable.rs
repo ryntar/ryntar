@@ -20,9 +20,9 @@
 //! `lookup: rows × (hash u64, row u32), sorted | sparse: ceil(rows / STRIDE) × hash u64`.
 //! A merge reads either and writes version 2.
 use crate::error::{EsError, EsResult};
-use cdb_common::log::{Level, Module};
-use cdb_common::sync::Arc;
-use cdb_format::storage::{Mapped, Storage, StorageWrite};
+use rdb_common::log::{Level, Module};
+use rdb_common::sync::Arc;
+use rdb_format::storage::{Mapped, Storage, StorageWrite};
 use std::collections::HashMap;
 
 const MAGIC: u32 = 0x5344_4952; // "RIDS"
@@ -431,7 +431,7 @@ pub struct MappedIds {
     seqs_dir: usize,
     table_at: usize,
     /// the long runs of taken slots that a search met
-    crowds: cdb_common::sync::RwLock<Vec<Arc<Crowd>>>,
+    crowds: rdb_common::sync::RwLock<Vec<Arc<Crowd>>>,
 }
 
 /// Taken slots side by side, far more than there are where ids are spread as they should be: ids may be chosen so.
@@ -658,7 +658,7 @@ impl MappedIds {
 /// document would be made a second time.
 fn read_or_end<T>(r: EsResult<T>, else_: T) -> T {
     r.unwrap_or_else(|e| {
-        cdb_common::log!(Module::Core, Level::Error, "an id file cannot be read"; error = e.reason.as_str());
+        rdb_common::log!(Module::Core, Level::Error, "an id file cannot be read"; error = e.reason.as_str());
         if crate::memgov::may_raise() {
             crate::memgov::raise(e);
         }
@@ -1005,7 +1005,7 @@ mod tests {
         let near = |i: &u64| home(slot_hash(format!("{i}").as_bytes()), cap) < cap / 100;
         let ids: Vec<Box<str>> = (0..).filter(near).take(N).map(|i| format!("{i}").into()).collect();
         let vers = vec![(1, 1); N];
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let began = std::time::Instant::now();
         write(&*st, "c.ids", &ids, &vers).unwrap();
         let t = IdTable::open(st, "c.ids").unwrap();
@@ -1020,7 +1020,7 @@ mod tests {
         eprintln!("crowd: {:?}", began.elapsed());
         // the table of ids as they usually are is the one that is written without any of this
         let ids: Vec<Box<str>> = (0..5000).map(|i| format!("doc-{i}").into()).collect();
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         write(&*st, "u.ids", &ids, &vec![(1, 1); 5000]).unwrap();
         let t = IdTable::open(st, "u.ids").unwrap();
         assert!((0..5000).all(|r| t.row_of(&ids[r]) == Some(r as u32)));
@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_lookup() {
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let ids: Vec<Box<str>> = (0..1000).map(|i| format!("doc-{i}").into()).collect();
         let vers: Vec<(u64, u64)> = (0..1000).map(|i| (i as u64 % 3 + 1, i as u64 * 2)).collect();
         write(&*st, "a.ids", &ids, &vers).unwrap();
@@ -1057,7 +1057,7 @@ mod tests {
     /// versions and seq_nos over the whole u64 range and constant ones, row counts around block sizes.
     #[test]
     fn shapes_and_sizes() {
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut rnd = move || {
             x ^= x << 13;
@@ -1097,7 +1097,7 @@ mod tests {
 
     #[test]
     fn corrupt_files_fail_to_open() {
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let ids: Vec<Box<str>> = (0..100).map(|i| format!("d{i}").into()).collect();
         write(&*st, "c.ids", &ids, &[]).unwrap();
         let good = st.read_all("c.ids").unwrap();
@@ -1116,7 +1116,7 @@ mod tests {
     #[test]
     #[ignore]
     fn size_and_speed() {
-        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let n = 1_000_000;
         let ids: Vec<Box<str>> = (0..n)
             .map(|i: u64| format!("AaJLXPJ2AAAA{:08x}", i.wrapping_mul(0x9e37_79b9) >> 8).into())

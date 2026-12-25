@@ -37,10 +37,10 @@
 //! Segments written before this file existed carry the same data, as [`LegacyMultiCol`], in their meta file;
 //! they are converted once at open into an owned buffer in this layout and read through the same accessors.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::Arc;
-use cdb_engine::scan::Pred;
-use cdb_format::storage::{Mapped, Storage};
-use cdb_format::view;
+use rdb_common::sync::Arc;
+use rdb_engine::scan::Pred;
+use rdb_format::storage::{Mapped, Storage};
+use rdb_format::view;
 use roaring::RoaringBitmap;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -505,7 +505,7 @@ impl MultiCol {
     /// Validates an encoded structure (`what` names it in errors).
     pub fn parse(buf: Arc<dyn Mapped>, file: bool, what: &str) -> EsResult<MultiCol> {
         let b = buf.bytes();
-        let c = |e: cdb_common::Error| corrupt(what, e);
+        let c = |e: rdb_common::Error| corrupt(what, e);
         if view::u32_at(b, 0).map_err(c)? != MAGIC {
             return Err(corrupt(what, "bad magic"));
         }
@@ -574,7 +574,7 @@ impl MultiCol {
     /// Opens the `.mv` file of a segment column.
     pub fn open(storage: &dyn Storage, path: &str) -> EsResult<MultiCol> {
         let buf = storage.map(path).map_err(|e| match e {
-            cdb_common::Error::Corrupt(_) | cdb_common::Error::NotFound(_) => corrupt(path, e),
+            rdb_common::Error::Corrupt(_) | rdb_common::Error::NotFound(_) => corrupt(path, e),
             e => EsError::from(e),
         })?;
         Self::parse(buf, true, path)
@@ -604,7 +604,7 @@ impl MultiCol {
     /// dictionary of a keyword column: predicates on strings are translated to codes once, the scan compares
     /// integers.
     pub fn matching(&self, p: &Pred, dict: &[Arc<str>]) -> RoaringBitmap {
-        use cdb_engine::schema::Value;
+        use rdb_engine::schema::Value;
         let num = |v: &Value| match v {
             Value::I64(x) => Some(*x as f64),
             Value::F64(x) => Some(*x),
@@ -636,7 +636,7 @@ impl MultiCol {
                     }
                     Pred::Range { lo, hi, .. } => {
                         // the dictionary is sorted: a range of strings is a range of codes
-                        let bound = |b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
+                        let bound = |b: &rdb_engine::scan::Bound, lower: bool| match &b.value {
                             Value::Str(s) => Some(dict.partition_point(|d| {
                                 let o = d.as_bytes().cmp(s.as_slice());
                                 if lower == b.inclusive {
@@ -680,7 +680,7 @@ impl MultiCol {
                 }
                 Pred::Range { lo, hi, .. } => {
                     // integer bounds are compared exactly; fractional ones as numbers
-                    let ok = |x: i64, b: &cdb_engine::scan::Bound, lower: bool| match &b.value {
+                    let ok = |x: i64, b: &rdb_engine::scan::Bound, lower: bool| match &b.value {
                         Value::I64(v) => match (lower, b.inclusive) {
                             (true, true) => x >= *v,
                             (true, false) => x > *v,
@@ -707,11 +707,11 @@ impl MultiCol {
                     None => RoaringBitmap::new(),
                 },
                 Pred::In(_, vs) => {
-                    let want = cdb_engine::scan::FloatSet::new(vs.iter().filter_map(num));
+                    let want = rdb_engine::scan::FloatSet::new(vs.iter().filter_map(num));
                     self.rows_where(|i| want.contains(vals.get(i)))
                 }
                 Pred::Range { lo, hi, .. } => {
-                    let ok = |x: f64, b: &cdb_engine::scan::Bound, lower: bool| {
+                    let ok = |x: f64, b: &rdb_engine::scan::Bound, lower: bool| {
                         num(&b.value).is_some_and(|v| match (lower, b.inclusive) {
                             (true, true) => x >= v,
                             (true, false) => x > v,
@@ -733,7 +733,7 @@ impl MultiCol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_format::storage::MemStorage;
+    use rdb_format::storage::MemStorage;
 
     struct Rng(u64);
     impl Rng {
@@ -961,8 +961,8 @@ mod tests {
         mem.put("x.mv2", &m.bytes()[..20]).unwrap();
         assert!(MultiCol::open(&mem, "x.mv2").is_err());
         // a real file mapping: readable after the path is deleted
-        let dir = std::env::temp_dir().join(format!("cdbs-mv-{}", crate::util::new_id()));
-        let fs = cdb_format::storage::LocalFs::new(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("rdbs-mv-{}", crate::util::new_id()));
+        let fs = rdb_format::storage::LocalFs::new(&dir).unwrap();
         let mapped = m.write(&fs, "s/x.mv1").unwrap();
         fs.delete("s/x.mv1").unwrap();
         assert_eq!(mapped.range(0), 0..2);
@@ -974,7 +974,7 @@ mod tests {
 
     #[test]
     fn predicates_over_further_values() {
-        use cdb_engine::schema::Value;
+        use rdb_engine::schema::Value;
         let ints = MultiCol::build(&[(1u32, 5i64), (1, 9), (4, 7)], MvData::I);
         let rows = |p: Pred| ints.matching(&p, &[]).iter().collect::<Vec<u32>>();
         assert_eq!(rows(Pred::Eq(0, Value::I64(9))), vec![1]);
@@ -1010,13 +1010,13 @@ mod server_tests {
     use crate::api::{Server, ServerConf};
     use crate::btree::{BTreeMap, BTreeSet};
     use crate::oracle::http;
-    use cdb_common::sync::Arc;
-    use cdb_format::storage::{MemStorage, Storage};
+    use rdb_common::sync::Arc;
+    use rdb_format::storage::{MemStorage, Storage};
     use serde_json::{json, Value as J};
 
     fn server(storage: Arc<dyn Storage>) -> Server {
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
-        let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {
             version: "9.5.7".into(),

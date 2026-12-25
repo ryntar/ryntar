@@ -1,6 +1,6 @@
 [package]
 license.workspace = true
-name = "cdb-alloc"
+name = "rdb-alloc"
 version.workspace = true
 edition.workspace = true
 build = "build.rs"

@@ -38,13 +38,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RYNTAR_REQUIRE_REFUSAL");
     println!("cargo:rustc-check-cfg=cfg(refusal_hook)");
     let allowed = std::env::var("RUSTC_BOOTSTRAP").unwrap_or_default();
-    if (allowed == "1" || allowed.split(',').any(|c| c == "cdb_alloc")) && compiles() {
+    if (allowed == "1" || allowed.split(',').any(|c| c == "rdb_alloc")) && compiles() {
         println!("cargo:rustc-cfg=refusal_hook");
         return;
     }
     assert!(
         std::env::var_os("RYNTAR_REQUIRE_REFUSAL").is_none(),
-        "the interface `set_alloc_error_hook` cannot be used: RUSTC_BOOTSTRAP=cdb_alloc is missing, or this compiler has another form of it"
+        "the interface `set_alloc_error_hook` cannot be used: RUSTC_BOOTSTRAP=rdb_alloc is missing, or this compiler has another form of it"
     );
     println!("cargo:warning=a request that takes more memory than there is may end the server: `set_alloc_error_hook` cannot be used in this build");
 }

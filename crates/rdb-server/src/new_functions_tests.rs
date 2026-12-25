@@ -3,8 +3,8 @@
 //! Expected answers of the functions free in Elasticsearch are those of version 9.5.7 for the same requests.
 use crate::api::{Server, ServerConf};
 use crate::http::Request;
-use cdb_common::sync::Arc;
-use cdb_format::cache::BlockCache;
+use rdb_common::sync::Arc;
+use rdb_format::cache::BlockCache;
 use serde_json::{json, Value as J};
 
 struct Dir(std::path::PathBuf);
@@ -19,13 +19,13 @@ impl Drop for Dir {
 
 impl S {
     fn new() -> S {
-        let dir = std::env::temp_dir().join(format!("cdbs-test-{}", crate::util::new_id()));
+        let dir = std::env::temp_dir().join(format!("rdbs-test-{}", crate::util::new_id()));
         S::open(Arc::new(Dir(dir)))
     }
 
     fn open(dir: Arc<Dir>) -> S {
-        let storage = Arc::new(cdb_format::storage::LocalFs::new(&dir.0).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let storage = Arc::new(rdb_format::storage::LocalFs::new(&dir.0).expect("fs"));
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("pool"));
         let conf = ServerConf {

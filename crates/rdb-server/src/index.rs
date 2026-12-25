@@ -11,14 +11,14 @@ use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::text::TextField;
 use crate::util;
 use crate::vectors::{VecCol, VecDir};
-use cdb_codec::compress::{self, Compression};
-use cdb_codec::Bitmap;
-use cdb_common::sync::{Arc, Mutex, RwLock};
-use cdb_engine::scan::SegmentView;
-use cdb_format::cache::CacheKey;
-use cdb_format::segment::{KeywordOpts, PreparedCol, SegmentWriter, WriteOpts};
-use cdb_format::storage::Storage;
-use cdb_format::{BlockCache, ColType, SegmentReader, StrVec};
+use rdb_codec::compress::{self, Compression};
+use rdb_codec::Bitmap;
+use rdb_common::sync::{Arc, Mutex, RwLock};
+use rdb_engine::scan::SegmentView;
+use rdb_format::cache::CacheKey;
+use rdb_format::segment::{KeywordOpts, PreparedCol, SegmentWriter, WriteOpts};
+use rdb_format::storage::Storage;
+use rdb_format::{BlockCache, ColType, SegmentReader, StrVec};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::HashMap;
@@ -871,7 +871,7 @@ enum SrcDir {
 /// The `.src` file of a segment, mapped, with its block directory. A block, decompressed, is `count u32 |
 /// offsets (count + 1) × u32 | documents`.
 pub struct SrcFile {
-    map: Arc<dyn cdb_format::storage::Mapped>,
+    map: Arc<dyn rdb_format::storage::Mapped>,
     dir: SrcDir,
     rows: u32,
     /// where the checksums of the blocks are; files of older versions have none
@@ -1047,7 +1047,7 @@ fn src_block(lens: impl ExactSizeIterator<Item = u32>, docs: &[&[u8]], legacy: b
 /// Writes the `.src` file of a segment: documents in row order, packed into blocks, or whole blocks of
 /// another segment copied as they are.
 struct SrcWriter {
-    w: Box<dyn cdb_format::storage::StorageWrite>,
+    w: Box<dyn rdb_format::storage::StorageWrite>,
     /// the old layout (tests): blocks of 32 documents / 32 KB in LZ4, the directory goes to the meta file
     legacy: bool,
     pos: u64,
@@ -1449,7 +1449,7 @@ impl Drop for Unfinished<'_> {
         if self.done {
             return;
         }
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         let start = format!("{}{}", self.dir, self.name);
         let files = self.storage.list(&self.dir).unwrap_or_default();
         for f in files.iter().filter(|f| f.starts_with(&start)) {
@@ -1461,8 +1461,8 @@ impl Drop for Unfinished<'_> {
 /// How many `Seg` objects in the process are open over the files of each segment. Files are deleted when
 /// the last one is closed: a shard copy removed from the node and returned to it opens the same files, while the old
 /// objects are still alive in queries and pinned contexts (ADR-0032).
-static OPEN_SEGS: cdb_common::sync::LazyLock<Mutex<HashMap<String, usize>>> =
-    cdb_common::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static OPEN_SEGS: rdb_common::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    rdb_common::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn seg_opened(base: &str, child: Option<&ChildOf>) {
     *OPEN_SEGS
@@ -1474,7 +1474,7 @@ fn seg_opened(base: &str, child: Option<&ChildOf>) {
 
 impl Drop for Seg {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         {
             let mut m = OPEN_SEGS.lock().unwrap_or_else(|p| p.into_inner());
             let key = seg_file(&self.base, self.child.as_deref(), "");
@@ -1501,7 +1501,7 @@ impl Drop for Seg {
         // the files of the segment parts (ids, vectors, multi-values, text indexes, ...), and their pack
         crate::segparts::remove_all(self);
         if self.child.is_none() {
-            let _ = self.storage.delete(&format!("{}.{}", self.base, cdb_format::pack::EXT));
+            let _ = self.storage.delete(&format!("{}.{}", self.base, rdb_format::pack::EXT));
         }
         let _ = self.storage.delete(&self.src_path);
         let _ = self.storage.delete(self.reader.path());
@@ -1709,7 +1709,7 @@ impl Seg {
     }
 
     /// The codes of a keyword column, and which rows have one (`None`: all).
-    fn decode_codes(&self, meta: &cdb_format::segment::ColumnMeta) -> EsResult<(Vec<u32>, Option<Bitmap>)> {
+    fn decode_codes(&self, meta: &rdb_format::segment::ColumnMeta) -> EsResult<(Vec<u32>, Option<Bitmap>)> {
         let n = self.rows as usize;
         let br = self.reader.block_rows();
         let mut codes = Vec::with_capacity(n);
@@ -1947,7 +1947,7 @@ impl Seg {
                 let stored = self.src.whole(bi)?;
                 // (the offsets are moved past the header: the decoded block is kept whole, without a copy)
                 let data = compress::unwrap(stored)?.into_owned();
-                let mut r = cdb_codec::Rd::new(&data);
+                let mut r = rdb_codec::Rd::new(&data);
                 let cnt = r.u32()? as usize;
                 if cnt >= data.len() / 4 {
                     return Err(EsError::new(
@@ -2091,8 +2091,8 @@ fn block_rows(storage: &Arc<dyn Storage>) -> u32 {
 
 /// Test override of the rows per column block: (address of the storage, rows).
 #[cfg(test)]
-pub(crate) static TEST_BLOCK_ROWS: cdb_common::sync::Mutex<Vec<(usize, u32)>> =
-    cdb_common::sync::Mutex::new(Vec::new());
+pub(crate) static TEST_BLOCK_ROWS: rdb_common::sync::Mutex<Vec<(usize, u32)>> =
+    rdb_common::sync::Mutex::new(Vec::new());
 
 #[derive(Clone)]
 pub struct SegState {
@@ -2117,7 +2117,7 @@ pub struct ShardSnapshot {
     pub segs: Vec<SegState>,
     pub version: u64,
     /// the tables of nested objects of the segments, as one snapshot per nested path (built on first use)
-    nested: cdb_common::sync::OnceLock<Vec<(String, Arc<ShardSnapshot>)>>,
+    nested: rdb_common::sync::OnceLock<Vec<(String, Arc<ShardSnapshot>)>>,
 }
 
 impl ShardSnapshot {
@@ -2125,7 +2125,7 @@ impl ShardSnapshot {
         ShardSnapshot {
             segs,
             version,
-            nested: cdb_common::sync::OnceLock::new(),
+            nested: rdb_common::sync::OnceLock::new(),
         }
     }
 
@@ -2179,7 +2179,7 @@ fn inflight_cap() -> usize {
 
 /// Threads of the pool one segment build runs in (`RYNTAR_BUILD_THREADS`).
 fn build_threads() -> usize {
-    static N: cdb_common::sync::OnceLock<usize> = cdb_common::sync::OnceLock::new();
+    static N: rdb_common::sync::OnceLock<usize> = rdb_common::sync::OnceLock::new();
     *N.get_or_init(|| env_count("RYNTAR_BUILD_THREADS").unwrap_or(3))
 }
 
@@ -2204,7 +2204,7 @@ fn off_pool<R: Send>(f: impl FnOnce() -> EsResult<R> + Send) -> EsResult<R> {
         crate::memgov::guarded(|| {
             match rayon::ThreadPoolBuilder::new()
                 .num_threads(build_threads())
-                .stack_size(cdb_common::thread::STACK)
+                .stack_size(rdb_common::thread::STACK)
                 .start_handler(begin)
                 .build()
             {
@@ -2213,7 +2213,7 @@ fn off_pool<R: Send>(f: impl FnOnce() -> EsResult<R> + Send) -> EsResult<R> {
             }
         })
     });
-    cdb_common::thread::scope(|s| match s.spawn(run).join() {
+    rdb_common::thread::scope(|s| match s.spawn(run).join() {
         Ok(r) => r,
         Err(panic) => std::panic::resume_unwind(panic),
     })
@@ -2228,7 +2228,7 @@ static BUILD_POOLS: Mutex<Vec<rayon::ThreadPool>> = Mutex::new(Vec::new());
 /// its batch held in memory and unpublished all that time.
 fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     // builds at once (`RYNTAR_BUILD_SLOTS`): each holds the term maps of its text fields in memory
-    static SLOTS: cdb_common::sync::OnceLock<(Option<usize>, usize)> = cdb_common::sync::OnceLock::new();
+    static SLOTS: rdb_common::sync::OnceLock<(Option<usize>, usize)> = rdb_common::sync::OnceLock::new();
     let (given, by_cores) = *SLOTS.get_or_init(|| {
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         // (measured on pmc, 10 cores: 4 builds at once load in 239 s with a peak footprint of 4.4 GB, 6 in
@@ -2257,7 +2257,7 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
         None => match rayon::ThreadPoolBuilder::new()
             .num_threads(build_threads())
             .thread_name(|i| format!("build-{i}"))
-            .stack_size(cdb_common::thread::STACK)
+            .stack_size(rdb_common::thread::STACK)
             .build()
         {
             Ok(p) => p,
@@ -2272,7 +2272,7 @@ fn in_build_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     out
 }
 /// Segment builds running now (see `in_build_pool`).
-static BUILDS: (Mutex<usize>, cdb_common::sync::Condvar) = (Mutex::new(0), cdb_common::sync::Condvar::new());
+static BUILDS: (Mutex<usize>, rdb_common::sync::Condvar) = (Mutex::new(0), rdb_common::sync::Condvar::new());
 
 /// Another batch of this shard may be written out without the lock now: batches being written out hold memory
 /// too, their bytes at most half the indexing buffer budget of the node ([`inflight_bytes_room`]).
@@ -2373,7 +2373,7 @@ impl Shard {
 
     /// Whether a merge of the shard runs now (index stats: `merges.current`).
     pub fn merging_now(&self) -> bool {
-        matches!(self.merging.try_lock(), Err(cdb_common::sync::TryLockError::WouldBlock))
+        matches!(self.merging.try_lock(), Err(rdb_common::sync::TryLockError::WouldBlock))
     }
 
     /// [`lookup_in`] over the written-out and the published segments of the shard.
@@ -2615,7 +2615,7 @@ pub struct Shard {
     pub id: u32,
     write: Mutex<ShardWrite>,
     /// signalled when a batch written out without the lock is installed
-    settled: cdb_common::sync::Condvar,
+    settled: rdb_common::sync::Condvar,
     /// held while a merge of the shard runs: a forced merge and a background one do not merge the same segments
     /// side by side (one of them would be thrown away, its sources kept on disk until it is). In it: before when the
     /// background ones are not tried again, after one that did not fit into the memory
@@ -2639,7 +2639,7 @@ const MERGE_ALWAYS_BYTES: f64 = (32 << 20) as f64;
 impl Shard {
     /// The write state once no batch is being written out: what a refresh, a recovery or a replica operation
     /// changes must not race an install.
-    fn lock_settled(&self) -> EsResult<cdb_common::sync::MutexGuard<'_, ShardWrite>> {
+    fn lock_settled(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
@@ -2655,7 +2655,7 @@ impl Shard {
 
     /// The write state once another batch may be written out (see [`inflight_room`]). Batches of other shards
     /// finish without signalling this one: the wait wakes up now and then to look.
-    fn lock_room(&self) -> EsResult<cdb_common::sync::MutexGuard<'_, ShardWrite>> {
+    fn lock_room(&self) -> EsResult<rdb_common::sync::MutexGuard<'_, ShardWrite>> {
         let mut w = self
             .write
             .lock()
@@ -2723,10 +2723,10 @@ impl MappingCell {
         *self.0.write().unwrap_or_else(|p| p.into_inner()) = m;
     }
 
-    pub fn write(&self) -> Result<MappingWrite<'_>, cdb_common::sync::PoisonError<MappingWrite<'_>>> {
+    pub fn write(&self) -> Result<MappingWrite<'_>, rdb_common::sync::PoisonError<MappingWrite<'_>>> {
         match self.0.write() {
             Ok(g) => Ok(MappingWrite(g, &self.1)),
-            Err(p) => Err(cdb_common::sync::PoisonError::new(MappingWrite(
+            Err(p) => Err(rdb_common::sync::PoisonError::new(MappingWrite(
                 p.into_inner(),
                 &self.1,
             ))),
@@ -2735,7 +2735,7 @@ impl MappingCell {
 }
 
 /// The mapping under its write lock. The first change copies the mapping if a snapshot of it is in use.
-pub struct MappingWrite<'a>(cdb_common::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
+pub struct MappingWrite<'a>(rdb_common::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
 
 impl std::ops::Deref for MappingWrite<'_> {
     type Target = Mapping;
@@ -2781,29 +2781,29 @@ pub struct Index {
     /// held by the search that refreshes an idle index: see `note_search`
     waking: Mutex<()>,
     /// why the index cannot be used: see `load_local`
-    broken: cdb_common::sync::OnceLock<String>,
+    broken: rdb_common::sync::OnceLock<String>,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
     pub has_vectors: Arc<std::sync::atomic::AtomicBool>,
     /// The index itself, when it is shared ([`Index::into_shared`]): batches over the buffer budget are then
     /// written out in threads of their own, and the request that filled the buffer does not wait for them.
-    this: cdb_common::sync::OnceLock<cdb_common::sync::Weak<Index>>,
+    this: rdb_common::sync::OnceLock<rdb_common::sync::Weak<Index>>,
     /// The aliases and data streams it is in (`_index` in a query matches them too), kept by [`CatalogWrite::put`].
     names: RwLock<Arc<Vec<String>>>,
     /// the number of the mapping in `{uuid}/mapping.json` (see [`Index::keep_mapping`])
     mapping_kept: Mutex<Option<u64>>,
     /// the documents that bring new fields, one after another (see [`Index::learn`])
-    learning: cdb_common::sync::Turn,
+    learning: rdb_common::sync::Turn,
     /// it is a copy that takes the new fields of a document (see [`Index::learner`])
     learns: bool,
     /// on a single node: the writes that are not in segments yet
-    journal: cdb_common::sync::OnceLock<crate::journal::Journal>,
+    journal: rdb_common::sync::OnceLock<crate::journal::Journal>,
     /// when the journal was last synced on its own, and looked at
     journal_seen: Mutex<(std::time::Instant, std::time::Instant)>,
 }
 
 /// A file of the storage as a writer of `std`; the error of the storage is kept.
-struct Written(Box<dyn cdb_format::storage::StorageWrite>, Option<cdb_common::Error>);
+struct Written(Box<dyn rdb_format::storage::StorageWrite>, Option<rdb_common::Error>);
 
 impl std::io::Write for Written {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -3246,7 +3246,7 @@ impl Forced {
 
 impl Index {
     /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
-    pub(crate) fn query_budget(&self) -> Arc<cdb_common::mem::MemoryBudget> {
+    pub(crate) fn query_budget(&self) -> Arc<rdb_common::mem::MemoryBudget> {
         self.cache.budget().clone()
     }
 }
@@ -3465,7 +3465,7 @@ impl Index {
                     base: 0,
                     inflight: Vec::new(),
                 }),
-                settled: cdb_common::sync::Condvar::new(),
+                settled: rdb_common::sync::Condvar::new(),
                 merging: Mutex::new(None),
                 fewer: Mutex::new(None),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
@@ -3489,7 +3489,7 @@ impl Index {
             has_vectors: Arc::new(std::sync::atomic::AtomicBool::new(has_vectors)),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
-            this: cdb_common::sync::OnceLock::new(),
+            this: rdb_common::sync::OnceLock::new(),
             learning: Default::default(),
             learns: false,
             journal: Default::default(),
@@ -3519,7 +3519,7 @@ impl Index {
             has_vectors: self.has_vectors.clone(),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
-            this: cdb_common::sync::OnceLock::new(),
+            this: rdb_common::sync::OnceLock::new(),
             learning: Default::default(),
             learns: true,
             journal: Default::default(),
@@ -4892,7 +4892,7 @@ impl Index {
                     if let J::String(text) = x {
                         let an = self.analyzers.get(analyzer)?;
                         use crate::memgov;
-                        let n = if memgov::must() || cdb_common::sync::is_firm() {
+                        let n = if memgov::must() || rdb_common::sync::is_firm() {
                             // (the field may be younger than the document: see `text::each_term`. With a lock held it
                             // is one of a replica that has got a manifest)
                             an.analyze_stored(text, |t| t.map(|t| t.len()))
@@ -4904,7 +4904,7 @@ impl Index {
                         match n {
                             Some(n) => got.push(Val::I(n as i64)),
                             None => {
-                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a text has no count of its tokens: its analyzer makes too much of it"; analyzer = analyzer.as_str(), text_bytes = text.len() as u64)
+                                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a text has no count of its tokens: its analyzer makes too much of it"; analyzer = analyzer.as_str(), text_bytes = text.len() as u64)
                             }
                         }
                     }
@@ -5292,7 +5292,7 @@ impl Index {
                 match r {
                     // (as in Elasticsearch: a document that is refused now is left out, the others are not lost for it)
                     Err(e) if e.status == 400 => {
-                        cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Error, "a write of the journal is refused and left out"; index = self.name.as_str(), seq_no = seq_no, error = e.reason.as_str());
+                        rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Error, "a write of the journal is refused and left out"; index = self.name.as_str(), seq_no = seq_no, error = e.reason.as_str());
                         Ok(())
                     }
                     r => r,
@@ -5302,10 +5302,10 @@ impl Index {
         from.iter().enumerate().for_each(|(s, n)| j.settle(s as u32, *n));
         let _ = self.journal.set(j);
         if again > 0 {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "writes of the journal were done again"; index = self.name.as_str(), operations = again);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "writes of the journal were done again"; index = self.name.as_str(), operations = again);
             // (where that fails the files stay, and the next refresh tries again)
             if let Err(e) = crate::memgov::acknowledged(|| self.refresh()) {
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "the writes of the journal are not in segments yet"; index = self.name.as_str(), error = e.reason.as_str());
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "the writes of the journal are not in segments yet"; index = self.name.as_str(), error = e.reason.as_str());
             }
         }
         self.trim_journal(true);
@@ -5314,7 +5314,7 @@ impl Index {
 
     fn trim_journal(&self, end: bool) {
         if let Some(Err(e)) = self.journal.get().map(|j| j.trim(end)) {
-            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "an old file of the journal stays"; index = self.name.as_str(), error = e.reason.as_str());
+            rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "an old file of the journal stays"; index = self.name.as_str(), error = e.reason.as_str());
         }
     }
 
@@ -5328,7 +5328,7 @@ impl Index {
                     if self.storage.exists(&path)?
                         && StoredFile::json::<Manifest>(&*self.storage, &path)?.next.is_none()
                     {
-                        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "an older version has written to the index: its journal is set aside"; index = self.name.as_str());
+                        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "an older version has written to the index: its journal is set aside"; index = self.name.as_str());
                         crate::journal::set_aside(&*self.storage, &self.uuid)?;
                         break;
                     }
@@ -5366,12 +5366,12 @@ impl Index {
             let locked = if missed < left.len() + 1 {
                 match shard.write.try_lock() {
                     Ok(w) => Ok(w),
-                    Err(cdb_common::sync::TryLockError::WouldBlock) => {
+                    Err(rdb_common::sync::TryLockError::WouldBlock) => {
                         missed += 1;
                         left.push_back((sh, group));
                         continue;
                     }
-                    Err(cdb_common::sync::TryLockError::Poisoned(_)) => Err(()),
+                    Err(rdb_common::sync::TryLockError::Poisoned(_)) => Err(()),
                 }
             } else {
                 shard.write.lock().map_err(|_| ())
@@ -5412,7 +5412,7 @@ impl Index {
     }
 
     /// Writes the buffer out when it is over its budget (see `flush_unlocked`); takes the lock.
-    fn after_insert(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn after_insert(&self, shard: &Shard, w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         if over_pending_budget(&w) {
             if inflight_room(&w) && w.base < u32::MAX / 2 {
                 // the segment is built without the lock: the other writers of the shard go on meanwhile
@@ -5450,7 +5450,7 @@ impl Index {
     #[allow(clippy::too_many_arguments)]
     fn index_locked<'g>(
         &self,
-        mut w: cdb_common::sync::MutexGuard<'g, ShardWrite>,
+        mut w: rdb_common::sync::MutexGuard<'g, ShardWrite>,
         sh: u32,
         id: String,
         source: Arc<[u8]>,
@@ -5458,7 +5458,7 @@ impl Index {
         create: bool,
         if_seq: Option<(u64, u64)>,
         auto_id: bool,
-    ) -> (cdb_common::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
+    ) -> (rdb_common::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
         let journal = self.journal.get();
         if let Err(e) = w.check_writable().and_then(|()| journal.map_or(Ok(()), |j| j.check())) {
             return (w, Err(e));
@@ -5708,7 +5708,7 @@ impl Index {
             let _one = self.waking.lock().unwrap_or_else(|p| p.into_inner());
             if self.search_idle() {
                 if let Err(e) = self.refresh() {
-                    cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
+                    rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
                 }
                 seen();
             }
@@ -5768,7 +5768,7 @@ impl Index {
     fn refresh_now(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
         let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
-            cdb_common::thread::scope(|sc| {
+            rdb_common::thread::scope(|sc| {
                 let hs: Vec<_> = self
                     .shards
                     .iter()
@@ -5836,7 +5836,7 @@ impl Index {
     /// Writes the buffer out as `flush_locked` does, building the segment without the shard lock: the batch stays
     /// readable by `_id` meanwhile, and a document of it that was overwritten or deleted before the install is
     /// deleted from the new segment.
-    fn flush_unlocked(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn flush_unlocked(&self, shard: &Shard, w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         let batch = Self::take_batch(w);
         self.write_batch(shard, batch)
     }
@@ -5844,25 +5844,25 @@ impl Index {
     /// `flush_unlocked`, the batch written out in a thread of its own when the index is shared: the caller
     /// goes on at once. (A batch that cannot be written goes back into the buffer, as with `flush_unlocked`,
     /// and the error is logged.)
-    fn flush_soon(&self, shard: &Shard, w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
+    fn flush_soon(&self, shard: &Shard, w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> EsResult<()> {
         let Some(me) = self.this.get().and_then(|x| x.upgrade()) else {
             return self.flush_unlocked(shard, w);
         };
         let batch = Self::take_batch(w);
         let sid = shard.id as usize;
-        let job = cdb_common::sync::Mutex::new(Some((me, batch)));
+        let job = rdb_common::sync::Mutex::new(Some((me, batch)));
         let run = move || {
             let Some((me, batch)) = job.lock().ok().and_then(|mut j| j.take()) else {
                 return;
             };
             let sh = &me.shards[sid];
             if let Err(e) = me.write_batch(sh, batch).and_then(|()| me.keep_flushed(sh)) {
-                cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "writing out a batch failed"; index = me.name.as_str(), error = e.reason.as_str());
+                rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "writing out a batch failed"; index = me.name.as_str(), error = e.reason.as_str());
             }
         };
         let run = Arc::new(run);
         let r2 = run.clone();
-        if cdb_common::thread::Builder::new()
+        if rdb_common::thread::Builder::new()
             .name("flush".into())
             .spawn(move || r2())
             .is_err()
@@ -5880,14 +5880,14 @@ impl Index {
             let Ok(w) = shard.write.try_lock() else { continue };
             if w.pending_bytes >= 256 << 10 && inflight_room(&w) && w.base < u32::MAX / 2 {
                 if let Err(e) = self.flush_soon(shard, w) {
-                    cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "writing out a batch failed"; index = self.name.as_str(), error = e.reason.as_str());
+                    rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "writing out a batch failed"; index = self.name.as_str(), error = e.reason.as_str());
                 }
             }
         }
     }
 
     /// Takes the buffer of the shard as a batch being written out (`inflight`), and releases the lock.
-    fn take_batch(mut w: cdb_common::sync::MutexGuard<'_, ShardWrite>) -> Batch {
+    fn take_batch(mut w: rdb_common::sync::MutexGuard<'_, ShardWrite>) -> Batch {
         let pending = Arc::new(std::mem::take(&mut w.pending));
         let start = w.base;
         w.base += pending.len() as u32;
@@ -6683,7 +6683,7 @@ impl Index {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         Ok(Seg {
             id: seg_id,
@@ -6982,7 +6982,7 @@ impl Index {
             encode_meta_r(w, &meta, &multi_markers(&multi), &vectors, &nested, &routing)
         })?;
         let src = SrcFile::open(&*self.storage, &src_path, src_blocks, n as u32)?;
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         let seg = Seg {
             id: seg_id,
@@ -7056,7 +7056,7 @@ impl Index {
                 self.merge_shard_as_needed(shard.id, width)?;
             }
         };
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (1..threads).map(|_| sc.spawn(work)).collect();
             let mut r = work();
             for h in hs {
@@ -7141,7 +7141,7 @@ impl Index {
         }
         let next = crate::merge_policy::pick_forced(&sizes, max, max_rows, max == 1);
         if next.is_none() {
-            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "force merge stopped before the requested number of segments: merging more would not fit into the memory of the node"; index = self.name.as_str(), segments = segs.len() as u64, max_num_segments = max as u64);
+            rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "force merge stopped before the requested number of segments: merging more would not fit into the memory of the node"; index = self.name.as_str(), segments = segs.len() as u64, max_num_segments = max as u64);
         }
         next
     }
@@ -7220,9 +7220,9 @@ impl Index {
     /// Merges segments into a new one that is ready to be searched; `None` — they have no live rows.
     fn merge_segments(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
         let mut files = self.unfinished(shard, seg_id);
-        let unread = cdb_format::faults::count();
+        let unread = rdb_format::faults::count();
         let seg = self.write_merge(shard, seg_id, sources)?;
-        if cdb_format::faults::count() != unread {
+        if rdb_format::faults::count() != unread {
             // (what could not be read came as zeros)
             return Err(unreadable());
         }
@@ -7448,7 +7448,7 @@ impl Index {
             })
             .collect();
         drop(snap);
-        let merged: Vec<EsResult<Option<Seg>>> = cdb_common::thread::scope(|sc| {
+        let merged: Vec<EsResult<Option<Seg>>> = rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = jobs
                 .iter()
                 .skip(1)
@@ -7522,7 +7522,7 @@ impl Index {
 /// A keyword column of one source of a merge: the code of every row and which rows have one; the dictionary
 /// stays on disk.
 struct KeywordInput {
-    meta: Arc<cdb_format::segment::ColumnMeta>,
+    meta: Arc<rdb_format::segment::ColumnMeta>,
     codes: KeywordCodes,
     /// rows with a value (`None`: all)
     valid: Option<Bitmap>,
@@ -7649,14 +7649,14 @@ fn merge_keyword(
     for (si, x) in inputs.iter().enumerate() {
         slot.push(dicts.len());
         if let Some(x) = x {
-            dicts.push(cdb_format::segment::DictInput {
+            dicts.push(rdb_format::segment::DictInput {
                 reader: &segs[si].seg.reader,
                 meta: &x.meta,
                 used: &used[si],
             });
         }
     }
-    let (dict, remaps) = cdb_format::segment::merge_dicts(opts, &dicts)?;
+    let (dict, remaps) = rdb_format::segment::merge_dicts(opts, &dicts)?;
     drop(dicts);
     drop(used);
     let codes: Vec<&[u32]> = inputs
@@ -7793,7 +7793,7 @@ pub struct CatalogWrite<'a> {
 }
 
 impl<'a> CatalogWrite<'a> {
-    pub fn new(at: &'a RwLock<Arc<Catalog>>, turn: &'a cdb_common::sync::Turn) -> CatalogWrite<'a> {
+    pub fn new(at: &'a RwLock<Arc<Catalog>>, turn: &'a rdb_common::sync::Turn) -> CatalogWrite<'a> {
         let _turn = turn.wait();
         let now = at.read().unwrap_or_else(|p| p.into_inner()).clone();
         let new = Catalog::clone(&now);
@@ -8300,11 +8300,11 @@ fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_format::storage::{LocalFs, StorageWrite};
+    use rdb_format::storage::{LocalFs, StorageWrite};
 
     fn small_index(dir: &std::path::Path, uuid: &str) -> Index {
         let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(16 << 20, budget);
         let mapping =
             Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
@@ -8347,7 +8347,7 @@ mod tests {
     fn source_in_with_a_kept_block_reads_every_row() {
         let dir = std::env::temp_dir().join(format!("ryntar-srcin-{}", crate::util::new_id()));
         let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(16 << 20, budget);
         let mapping =
             Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
@@ -8420,35 +8420,35 @@ mod tests {
     }
 
     impl Storage for Flaky {
-        fn read_at(&self, path: &str, offset: u64, len: usize) -> cdb_common::Result<Vec<u8>> {
+        fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
             self.inner.read_at(path, offset, len)
         }
-        fn map(&self, path: &str) -> cdb_common::Result<Arc<dyn cdb_format::storage::Mapped>> {
+        fn map(&self, path: &str) -> rdb_common::Result<Arc<dyn rdb_format::storage::Mapped>> {
             self.inner.map(path)
         }
-        fn size(&self, path: &str) -> cdb_common::Result<u64> {
+        fn size(&self, path: &str) -> rdb_common::Result<u64> {
             self.inner.size(path)
         }
-        fn exists(&self, path: &str) -> cdb_common::Result<bool> {
+        fn exists(&self, path: &str) -> rdb_common::Result<bool> {
             self.inner.exists(path)
         }
-        fn create(&self, path: &str) -> cdb_common::Result<Box<dyn StorageWrite>> {
+        fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
             if path.ends_with(".seg") && self.fail.swap(false, Ordering::SeqCst) {
                 let hook = self.hook.lock().unwrap().take();
                 if let Some(h) = hook {
                     h();
                 }
-                return Err(cdb_common::Error::Corrupt("injected".into()));
+                return Err(rdb_common::Error::Corrupt("injected".into()));
             }
             self.inner.create(path)
         }
-        fn rename(&self, from: &str, to: &str) -> cdb_common::Result<()> {
+        fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
             self.inner.rename(from, to)
         }
-        fn delete(&self, path: &str) -> cdb_common::Result<()> {
+        fn delete(&self, path: &str) -> rdb_common::Result<()> {
             self.inner.delete(path)
         }
-        fn list(&self, dir: &str) -> cdb_common::Result<Vec<String>> {
+        fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
             self.inner.list(dir)
         }
     }
@@ -8465,7 +8465,7 @@ mod tests {
             hook: Mutex::new(None),
         });
         let storage: Arc<dyn Storage> = flaky.clone();
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(16 << 20, budget);
         let mapping =
             Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
@@ -8530,7 +8530,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(16 << 20, budget);
         let mapping =
             Mapping::from_json(&serde_json::json!({"properties": {"k": {"type": "keyword"}}})).expect("mapping");
@@ -8575,7 +8575,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(&dir).expect("fs"));
-            let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+            let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
             let cache = BlockCache::new(16 << 20, budget);
             let mapping = Mapping::from_json(&serde_json::json!({"properties": {
                 "k": {"type": "keyword"}, "many": {"type": "keyword"}, "few": {"type": "keyword"},
@@ -8593,7 +8593,7 @@ mod tests {
                 .into_shared();
             let mut x = 7u64;
             let mut below = |n: u64| {
-                x = cdb_common::hash::hash_u64(x);
+                x = rdb_common::hash::hash_u64(x);
                 (x >> 20) % n
             };
             for seg in 0..4 {
@@ -8718,7 +8718,7 @@ mod tests {
         let writers: Vec<_> = (0..4)
             .map(|t| {
                 let (index, stop) = (index.clone(), stop.clone());
-                cdb_common::thread::spawn(move || {
+                rdb_common::thread::spawn(move || {
                     let mut n = 0u64;
                     while !stop.load(Ordering::Relaxed) {
                         let docs: Vec<NewDoc> = (0..200)
@@ -8755,9 +8755,9 @@ mod tests {
         for round in 0..5 {
             let id = format!("mine-{round}");
             put_k(&index, &id, "x");
-            let (tx, rx) = cdb_common::sync::mpsc::channel();
+            let (tx, rx) = rdb_common::sync::mpsc::channel();
             let i2 = index.clone();
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let _ = tx.send(i2.refresh());
             });
             // (waiting for a pause of this stream took 15 s a refresh on average)
@@ -8917,13 +8917,13 @@ mod tests {
 pub struct StructCache {
     map: RwLock<(HashMap<StructKey, StructEntry>, usize)>,
     tick: AtomicU64,
-    /// one builder of a structure at a time (no lock of `cdb_common`: a builder may be refused memory)
+    /// one builder of a structure at a time (no lock of `rdb_common`: a builder may be refused memory)
     building: Mutex<HashMap<StructKey, Arc<std::sync::Mutex<()>>>>,
     pub cap: std::sync::atomic::AtomicUsize,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub evictions: AtomicU64,
-    budget: RwLock<Option<Arc<cdb_common::mem::MemoryBudget>>>,
+    budget: RwLock<Option<Arc<rdb_common::mem::MemoryBudget>>>,
 }
 
 type StructKey = (u64, u8, u32);
@@ -8938,7 +8938,7 @@ struct StructEntry {
 
 type StructMap = (HashMap<StructKey, StructEntry>, usize);
 
-pub static STRUCTS: cdb_common::sync::LazyLock<StructCache> = cdb_common::sync::LazyLock::new(StructCache::new);
+pub static STRUCTS: rdb_common::sync::LazyLock<StructCache> = rdb_common::sync::LazyLock::new(StructCache::new);
 
 impl StructCache {
     /// The bytes of what is in it.
@@ -8960,7 +8960,7 @@ impl StructCache {
     }
 
     /// Charges the entries, those cached already and those to come, to the cache pool of `budget` (once).
-    pub fn set_budget(&self, budget: Arc<cdb_common::mem::MemoryBudget>) {
+    pub fn set_budget(&self, budget: Arc<rdb_common::mem::MemoryBudget>) {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         {
             let mut b = self.budget.write().unwrap_or_else(|p| p.into_inner());
@@ -8985,7 +8985,7 @@ impl StructCache {
         *self.budget.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
-    fn budget(&self) -> Option<Arc<cdb_common::mem::MemoryBudget>> {
+    fn budget(&self) -> Option<Arc<rdb_common::mem::MemoryBudget>> {
         self.budget.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
@@ -9088,11 +9088,11 @@ impl StructCache {
             return;
         }
         loop {
-            if b.try_reserve(cdb_common::mem::Pool::Cache, bytes).is_ok() {
+            if b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok() {
                 if let Some(e) = g.0.get_mut(&k) {
                     e.charged += bytes;
                 } else {
-                    b.release(cdb_common::mem::Pool::Cache, bytes);
+                    b.release(rdb_common::mem::Pool::Cache, bytes);
                 }
                 return;
             }
@@ -9105,7 +9105,7 @@ impl StructCache {
     fn release(&self, charged: usize) {
         if charged > 0 {
             if let Some(b) = self.budget() {
-                b.release(cdb_common::mem::Pool::Cache, charged);
+                b.release(rdb_common::mem::Pool::Cache, charged);
             }
         }
     }
@@ -9286,7 +9286,7 @@ impl Index {
         };
         let src = SrcFile::open(&*self.storage, &file("src"), m.src_blocks, m.rows)?;
         let src_path = file("src");
-        let firm = cdb_common::sync::Firm::new();
+        let firm = rdb_common::sync::Firm::new();
         seg_opened(base, child.as_ref());
         let seg = Seg {
             id,
@@ -9671,7 +9671,7 @@ impl Index {
             let base = &f[..f.len() - name.len() + name.find('.').unwrap_or(name.len())];
             if of_segment && !known.contains(base) {
                 if let Err(e) = self.storage.delete(&f) {
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a file of an unfinished segment stays"; file = f.as_str(), error = e.to_string().as_str());
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a file of an unfinished segment stays"; file = f.as_str(), error = e.to_string().as_str());
                 }
             }
         }
@@ -9697,7 +9697,7 @@ impl Index {
             .set(format!("[{file}] cannot be read from the disk"))
             .is_ok()
         {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "a file cannot be read from the disk: the index is closed until the node starts again"; index = self.name.as_str(), file = file);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "a file cannot be read from the disk: the index is closed until the node starts again"; index = self.name.as_str(), file = file);
         }
     }
 
@@ -9741,7 +9741,7 @@ impl Index {
             // (only a manifest that is not there means an empty shard)
             let there = match self.storage.size(&path) {
                 Ok(_) => true,
-                Err(cdb_common::Error::NotFound(_)) => false,
+                Err(rdb_common::Error::NotFound(_)) => false,
                 Err(e) => return Err(e.into()),
             };
             if !there {
@@ -9817,7 +9817,7 @@ mod multi_tests {
     }
 
     fn mem() -> Arc<dyn Storage> {
-        Arc::new(cdb_format::storage::MemStorage::new())
+        Arc::new(rdb_format::storage::MemStorage::new())
     }
 
     fn file(ext: &str) -> String {
@@ -10182,7 +10182,7 @@ mod layout_size_tests {
             again.len(),
             lvl3.len()
         );
-        let mem = cdb_format::storage::MemStorage::new();
+        let mem = rdb_format::storage::MemStorage::new();
         let mut w = SrcWriter::create(&mem, "s.src", false).expect("create");
         w.copy(&new, 128).expect("copy");
         w.copy(&lvl3, 128).expect("copy");
@@ -10192,7 +10192,7 @@ mod layout_size_tests {
         let mut got = Vec::new();
         for b in 0..src.blocks() {
             let data = compress::unwrap(src.stored(b).expect("block")).expect("decode");
-            let mut r = cdb_codec::Rd::new(&data);
+            let mut r = rdb_codec::Rd::new(&data);
             let cnt = r.u32().expect("count") as usize;
             let offs: Vec<u32> = (0..=cnt).map(|_| r.u32().expect("offset")).collect();
             let rest = r.rest();
@@ -10221,7 +10221,7 @@ mod layout_size_tests {
 
     /// Sizes of the id file, the `_id` column and `_source` of existing segments in the old layout against the
     /// layout written now, without changing them (the new files go to memory). `RYNTAR_SIZE_BASES`: absolute
-    /// segment paths without extension, comma-separated. `cargo test -p cdb-server layout_sizes -- --ignored
+    /// segment paths without extension, comma-separated. `cargo test -p rdb-server layout_sizes -- --ignored
     /// --nocapture`
     #[test]
     #[ignore]
@@ -10229,11 +10229,11 @@ mod layout_size_tests {
         let Ok(list) = std::env::var("RYNTAR_SIZE_BASES") else {
             return;
         };
-        let mem: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let mem: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
         let mut tot = [0u64; 7];
         for full in list.split(',').filter(|s| !s.is_empty()) {
             let (dir, name) = full.rsplit_once('/').expect("path");
-            let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::new(dir).expect("dir"));
+            let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::new(dir).expect("dir"));
             let f = |ext: &str| format!("{name}.{ext}");
             let raw = st.read_all(&f("meta")).expect("meta");
             let (m, ..) = decode_meta_r(&raw[..], raw.len() as u64, name).expect("meta");
@@ -10264,7 +10264,7 @@ mod layout_size_tests {
             let mut raw_bytes = 0u64;
             for b in 0..src.blocks() {
                 let data = compress::unwrap(src.stored(b).expect("block")).expect("lz4");
-                let mut r = cdb_codec::Rd::new(&data);
+                let mut r = rdb_codec::Rd::new(&data);
                 let cnt = r.u32().expect("count") as usize;
                 let offs: Vec<u32> = (0..=cnt).map(|_| r.u32().expect("offset")).collect();
                 let docs = r.rest();
@@ -10300,7 +10300,7 @@ mod layout_size_tests {
 #[cfg(test)]
 mod struct_cache_budget_tests {
     use super::*;
-    use cdb_common::mem::{MemoryBudget, Pool};
+    use rdb_common::mem::{MemoryBudget, Pool};
 
     fn put(c: &StructCache, k: StructKey, w: usize) -> Arc<Vec<u8>> {
         c.get_or_build(k, || Ok((vec![0u8; 1], w))).expect("build")
@@ -10410,11 +10410,11 @@ fn pack_parts(st: &dyn Storage, base: &str) -> EsResult<()> {
                 && !s.ends_with("seg")
                 && !s.ends_with("src")
                 && !s.ends_with("meta")
-                && s != cdb_format::pack::EXT
+                && s != rdb_format::pack::EXT
                 && !s.contains('/')
         })
         .collect();
     suffixes.sort();
-    cdb_format::pack::write_pack(st, base, &suffixes)?;
+    rdb_format::pack::write_pack(st, base, &suffixes)?;
     Ok(())
 }

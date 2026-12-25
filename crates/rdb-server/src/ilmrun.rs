@@ -9,7 +9,7 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::sync::{Arc, Mutex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -786,7 +786,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                     more = go();
                 }
                 if let Err(e) = more {
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "ILM step failed"; index = i.name.as_str(), error = e.reason.as_str());
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "ILM step failed"; index = i.name.as_str(), error = e.reason.as_str());
                 }
             }
         }

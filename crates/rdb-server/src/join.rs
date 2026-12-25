@@ -173,7 +173,7 @@ pub struct Joined {
 }
 
 /// The indices of a target that the caller may search.
-pub(crate) fn indices_of(srv: &Server, target: &str) -> EsResult<Vec<cdb_common::sync::Arc<crate::index::Index>>> {
+pub(crate) fn indices_of(srv: &Server, target: &str) -> EsResult<Vec<rdb_common::sync::Arc<crate::index::Index>>> {
     let named = match target.starts_with(PIT) {
         true => None,
         false => crate::scope::narrow(srv, "POST", "_search", Some(target))?,

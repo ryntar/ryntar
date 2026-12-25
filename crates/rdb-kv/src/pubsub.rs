@@ -130,7 +130,7 @@ impl Conn {
             }
             self.wrote(m.len() - at);
         }
-        // (what the client does not take is held until it does, or until it is too much: `cdb_common::holders`)
+        // (what the client does not take is held until it does, or until it is too much: `rdb_common::holders`)
         if !all(&mut |b| s.write_all(b).is_ok()) {
             self.kill();
             return false;
@@ -219,7 +219,7 @@ impl Conn {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(Arc::downgrade(self));
             let me = self.clone();
-            let t = cdb_common::thread::Builder::new()
+            let t = rdb_common::thread::Builder::new()
                 .name("kv-push".into())
                 .stack_size(256 << 10)
                 .spawn(move || me.drain());
@@ -337,7 +337,7 @@ fn send_all(conns: &[Arc<Conn>], m: &[Option<Message>; 2]) {
         .min(conns.len().div_ceil(PER_THREAD))
         .max(1);
     let chunk = conns.len().div_ceil(threads);
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         for part in conns.chunks(chunk) {
             sc.spawn(move || {
                 for c in part {

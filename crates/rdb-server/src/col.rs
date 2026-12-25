@@ -8,10 +8,10 @@
 
 use crate::error::{EsError, EsResult};
 use crate::index::Seg;
-use cdb_codec::block::EncodedBlock;
-use cdb_common::sync::Arc;
-use cdb_format::segment::{BlockMeta, ColumnMeta};
-use cdb_format::{ColType, SegmentReader};
+use rdb_codec::block::EncodedBlock;
+use rdb_common::sync::Arc;
+use rdb_format::segment::{BlockMeta, ColumnMeta};
+use rdb_format::{ColType, SegmentReader};
 
 /// One column of one segment.
 pub struct Col {
@@ -310,7 +310,7 @@ impl KwDict<'_> {
         Ok(self.col.reader.dict_chunks(&self.col.meta)?)
     }
     /// The values of chunk `c`, in code order (one cache lookup for the chunk: whole-dictionary walks use it).
-    pub fn chunk(&self, c: usize) -> EsResult<Arc<cdb_format::StrVec>> {
+    pub fn chunk(&self, c: usize) -> EsResult<Arc<rdb_format::StrVec>> {
         Ok(self.col.reader.dict_chunk_at(&self.col.meta, c)?)
     }
     /// Number of values `< key` (`inclusive = false`) or `<= key` (`true`).
@@ -326,7 +326,7 @@ impl KwDict<'_> {
         Ok(self.col.reader.dict_lookup_sorted(&self.col.meta, keys)?)
     }
     /// [`KwDict::lookup_sorted`] of keys packed once for many segments.
-    pub fn lookup_keys(&self, keys: &cdb_format::SortedKeys) -> EsResult<Vec<u32>> {
+    pub fn lookup_keys(&self, keys: &rdb_format::SortedKeys) -> EsResult<Vec<u32>> {
         Ok(self.col.reader.dict_lookup_keys(&self.col.meta, keys)?)
     }
 }

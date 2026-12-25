@@ -1,4 +1,4 @@
-# `cdb-alloc` uses one interface of the standard library that is not stable yet (`set_alloc_error_hook`): it turns a
+# `rdb-alloc` uses one interface of the standard library that is not stable yet (`set_alloc_error_hook`): it turns a
 # refused allocation into the end of one request instead of the end of the process. No other crate may.
 [env]
-RUSTC_BOOTSTRAP = "cdb_alloc"
+RUSTC_BOOTSTRAP = "rdb_alloc"

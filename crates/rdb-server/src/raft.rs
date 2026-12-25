@@ -4,7 +4,7 @@
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
 //! A node that cannot persist never acknowledges: it answers "not granted" / "retry" and a leader steps down.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::{Arc, Condvar, Mutex};
+use rdb_common::sync::{Arc, Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value as J};
 use std::collections::{HashMap, HashSet};
@@ -419,7 +419,7 @@ impl Raft {
     ) -> EsResult<Arc<Raft>> {
         let r = Arc::new(Self::open(id, peers, dir, sm, stop)?);
         let rr = r.clone();
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .name("raft".into())
             .spawn(move || rr.run())
             .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -484,7 +484,7 @@ impl Raft {
         })
     }
 
-    fn lock(&self) -> cdb_common::sync::MutexGuard<'_, Inner> {
+    fn lock(&self) -> rdb_common::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -615,7 +615,7 @@ impl Raft {
                 Ok(())
             }
             Err(e) => {
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "raft: failed to persist state"; err = e.as_str());
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: failed to persist state"; err = e.as_str());
                 Err(e)
             }
         }
@@ -737,13 +737,13 @@ impl Raft {
             (i.p.term, li, i.term_at(li).unwrap_or(0))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
-        let (tx, votes) = cdb_common::sync::mpsc::channel();
+        let (tx, votes) = rdb_common::sync::mpsc::channel();
         for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             let addr = addr.clone();
             let me = self.clone();
             let req = req.clone();
             let tx = tx.clone();
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let mut granted = false;
                 if let Some(r) = me.rpc(&addr, "vote", &req) {
                     let rt = r["term"].as_u64().unwrap_or(0);
@@ -764,7 +764,7 @@ impl Raft {
         while n < self.quorum() && Instant::now() < end {
             match votes.recv_timeout(Duration::from_millis(50)) {
                 Ok(granted) => n += usize::from(granted),
-                Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(rdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 // (another node won meanwhile: there is nothing to wait for)
                 Err(_) if self.lock().role != Role::Candidate => break,
                 Err(_) => {}
@@ -798,13 +798,13 @@ impl Raft {
                 i.matched.insert(pid.clone(), 0);
             }
             i.matched.insert(self.id.clone(), li);
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "raft: became leader"; term = term);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "raft: became leader"; term = term);
         }
     }
 
     fn broadcast(self: &Arc<Self>) {
         let start = Instant::now();
-        let (tx, answers) = cdb_common::sync::mpsc::channel();
+        let (tx, answers) = rdb_common::sync::mpsc::channel();
         for (pid, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
             // (one that hangs is not sent more, and the others get their heartbeats without waiting for it)
             if !self.sending().insert(pid.clone()) {
@@ -813,7 +813,7 @@ impl Raft {
             let (pid, addr) = (pid.clone(), addr.clone());
             let me = self.clone();
             let tx = tx.clone();
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 struct Done(Arc<Raft>, String);
                 impl Drop for Done {
                     fn drop(&mut self) {
@@ -835,7 +835,7 @@ impl Raft {
         std::thread::sleep(HEARTBEAT.saturating_sub(Duration::from_millis(50)));
     }
 
-    fn sending(&self) -> cdb_common::sync::MutexGuard<'_, HashSet<String>> {
+    fn sending(&self) -> rdb_common::sync::MutexGuard<'_, HashSet<String>> {
         self.sending.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -846,7 +846,7 @@ impl Raft {
             return;
         }
         if self.answered(&i) < self.quorum() {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the majority does not answer, no longer the leader"; term = i.p.term);
             i.role = Role::Follower;
             i.leader = None;
             i.deadline = Instant::now() + election_timeout();
@@ -898,10 +898,10 @@ impl Raft {
         let r = match long < LONG {
             true => self.rpc_append(addr, req),
             // (a follower hears the leader when a message has come whole: until then it is told that there is one)
-            false => cdb_common::thread::scope(|s| {
-                let (done, over) = cdb_common::sync::mpsc::channel::<()>();
+            false => rdb_common::thread::scope(|s| {
+                let (done, over) = rdb_common::sync::mpsc::channel::<()>();
                 s.spawn(move || {
-                    use cdb_common::sync::mpsc::RecvTimeoutError::Timeout;
+                    use rdb_common::sync::mpsc::RecvTimeoutError::Timeout;
                     while matches!(over.recv_timeout(HEARTBEAT), Err(Timeout)) {
                         self.beat(pid, addr, term);
                     }
@@ -1190,7 +1190,7 @@ impl Raft {
                 Some(_) => {
                     if idx <= i.commit {
                         // a committed entry can never conflict with a legitimate leader: refuse, do not corrupt
-                        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "raft: append conflicts with a committed entry"; index = idx);
+                        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: append conflicts with a committed entry"; index = idx);
                         return retry(&i);
                     }
                     let keep = i.pos(idx);
@@ -1357,7 +1357,7 @@ mod tests {
 
     fn node(name: &str) -> (Raft, Arc<Sm>, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "cdb-raft-{name}-{}-{}",
+            "rdb-raft-{name}-{}-{}",
             std::process::id(),
             crate::util::now_ms()
         ));
@@ -1485,7 +1485,7 @@ mod tests {
         let r = Arc::new(r);
         let waits = {
             let r = r.clone();
-            cdb_common::thread::spawn(move || r.propose(text_of(&json!({"v": 7})).into()))
+            rdb_common::thread::spawn(move || r.propose(text_of(&json!({"v": 7})).into()))
         };
         while r.lock().waiting.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
@@ -1778,7 +1778,7 @@ mod tests {
     fn voter() -> String {
         use std::io::{Read, Write};
         let (l, a) = frozen();
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             for s in l.incoming() {
                 let Ok(mut s) = s else { return };
                 // (the whole request: what is left unread at the close resets the connection)

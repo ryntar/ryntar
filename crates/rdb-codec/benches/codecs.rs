@@ -1,9 +1,9 @@
-use cdb_codec::compress::{self, Compression};
-use cdb_codec::double::{self, F64Scheme};
-use cdb_codec::int::{self, IntScheme};
-use cdb_codec::{bitpack, encode_block_f64, simd, EncodedBlock, Kind};
-use cdb_common::hash::hash_u64;
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use rdb_codec::compress::{self, Compression};
+use rdb_codec::double::{self, F64Scheme};
+use rdb_codec::int::{self, IntScheme};
+use rdb_codec::{bitpack, encode_block_f64, simd, EncodedBlock, Kind};
+use rdb_common::hash::hash_u64;
 use std::time::Duration;
 
 const N: usize = 65536;

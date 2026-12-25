@@ -611,7 +611,7 @@ fn rules_changed_at_once_all_stay() {
         "criteria": [{"type": "exact", "metadata": "q", "values": ["a"]}], "actions": {"ids": ["1"]}})
     };
     good(&s, "PUT /_query_rules/set", json!({"rules": [rule(0)]}));
-    cdb_common::thread::scope(|t| {
+    rdb_common::thread::scope(|t| {
         for i in 1..9 {
             let (s, rule) = (&s, &rule);
             t.spawn(move || good(s, &format!("PUT /_query_rules/set/_rule/r{i}"), rule(i)));

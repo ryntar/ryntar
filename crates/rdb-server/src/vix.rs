@@ -61,8 +61,8 @@
 //! values, array contents) give wrong answers but never a panic or an out-of-bounds read, and whole-run
 //! materialization re-checks the containers (`RoaringBitmap::deserialize_from`) and reports an error.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::Arc;
-use cdb_format::storage::{Mapped, Storage, StorageWrite};
+use rdb_common::sync::Arc;
+use rdb_format::storage::{Mapped, Storage, StorageWrite};
 use roaring::RoaringBitmap;
 use std::io::Read;
 
@@ -102,18 +102,18 @@ pub enum VxKind {
     Code = 2,
 }
 
-/// Order-preserving key of a double, the order the core sorts doubles in (`cdb_engine::segbuild::f64_key`):
+/// Order-preserving key of a double, the order the core sorts doubles in (`rdb_engine::segbuild::f64_key`):
 /// −inf < … < −0.0 < +0.0 < … < +inf < NaN. `-0.0` and `+0.0` are distinct keys (as Lucene's sortable double
 /// bits and `Double.compare` order them), and every NaN, whatever its sign and payload, is the one greatest key.
 #[inline]
 pub fn f64_key(v: f64) -> i64 {
-    (cdb_engine::segbuild::f64_key(v) ^ SIGN) as i64
+    (rdb_engine::segbuild::f64_key(v) ^ SIGN) as i64
 }
 
 /// The double of a key made by [`f64_key`] (NaN comes back as the canonical quiet NaN).
 #[inline]
 pub fn key_f64(k: i64) -> f64 {
-    cdb_engine::segbuild::key_f64(k as u64 ^ SIGN)
+    rdb_engine::segbuild::key_f64(k as u64 ^ SIGN)
 }
 
 /// Key of an integer, date or boolean: the value itself.
@@ -965,7 +965,7 @@ impl ValueIndex {
     /// Maps and validates `path`.
     pub fn open(storage: &Arc<dyn Storage>, path: &str) -> EsResult<ValueIndex> {
         let buf = storage.map(path).map_err(|e| match e {
-            cdb_common::Error::Corrupt(_) | cdb_common::Error::NotFound(_) => corrupt(path, e),
+            rdb_common::Error::Corrupt(_) | rdb_common::Error::NotFound(_) => corrupt(path, e),
             e => EsError::from(e),
         })?;
         Self::from_mapped(buf, path)
@@ -2023,7 +2023,7 @@ impl Iterator for KeyCounts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_format::storage::MemStorage;
+    use rdb_format::storage::MemStorage;
 
     struct Rng(u64);
     impl Rng {
@@ -2461,7 +2461,7 @@ mod tests {
                 key_f64(f64_key(v)).to_bits(),
                 if v.is_nan() { f64::NAN.to_bits() } else { v.to_bits() }
             );
-            assert_eq!(f64_key(v) as u64 ^ SIGN, cdb_engine::segbuild::f64_key(v));
+            assert_eq!(f64_key(v) as u64 ^ SIGN, rdb_engine::segbuild::f64_key(v));
         }
         // every NaN is the one greatest key
         assert_eq!(f64_key(-f64::NAN), f64_key(f64::NAN));
@@ -2606,7 +2606,7 @@ mod tests {
     #[test]
     fn local_fs_mapping() {
         let dir = test_dir();
-        let fs: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::with_options(&dir, true, false).unwrap());
+        let fs: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::with_options(&dir, true, false).unwrap());
         let mut r = Rng(99);
         let mut pairs = gen(1, 20_000, &mut r);
         pairs.sort_unstable();
@@ -2621,13 +2621,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `cargo test --release -p cdb-server vix::tests::bench -- --ignored --nocapture`
+    /// `cargo test --release -p rdb-server vix::tests::bench -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn bench() {
         use std::time::Instant;
         let dir = test_dir();
-        let fs: Arc<dyn Storage> = Arc::new(cdb_format::storage::LocalFs::with_options(&dir, true, false).unwrap());
+        let fs: Arc<dyn Storage> = Arc::new(rdb_format::storage::LocalFs::with_options(&dir, true, false).unwrap());
         const N: u32 = 10_000_000;
         let mut r = Rng(0x5151_7272_9393_a4a4);
         for case in ["unique", "200 keys", "timestamps"] {

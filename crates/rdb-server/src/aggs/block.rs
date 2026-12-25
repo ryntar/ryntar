@@ -49,7 +49,7 @@
 use super::*;
 use crate::col::Col;
 use crate::index::Seg;
-use cdb_format::ColType;
+use rdb_format::ColType;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
@@ -421,7 +421,7 @@ const LIST_SHARE: u64 = 8;
 /// The selected rows of a segment, shared by the root aggregations over them.
 pub(super) struct Rows<'a> {
     docs: &'a RoaringBitmap,
-    listed: cdb_common::sync::OnceLock<Listed>,
+    listed: rdb_common::sync::OnceLock<Listed>,
 }
 
 /// The selected rows block by block: (block, where its rows are in `rows`), the rows as offsets in their block.
@@ -566,7 +566,7 @@ impl Reader {
         let col = Col::open(&self.seg, self.col.id())?.ok_or_else(|| internal("column vanished"))?;
         Ok(Reader::new(col, &self.seg, self.want))
     }
-    fn meta(&self, b: usize) -> &cdb_format::segment::BlockMeta {
+    fn meta(&self, b: usize) -> &rdb_format::segment::BlockMeta {
         self.col.block_meta(b)
     }
     /// Block `b` has no value at all.
@@ -2022,7 +2022,7 @@ impl Acc {
 }
 
 /// The bytes of a block's integer sum (`BlockMeta::sum`: an `i128`, low half first).
-fn meta_sum_bytes(m: &cdb_format::segment::BlockMeta) -> [u8; 16] {
+fn meta_sum_bytes(m: &rdb_format::segment::BlockMeta) -> [u8; 16] {
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&m.sum[0].to_le_bytes());
     out[8..].copy_from_slice(&m.sum[1].to_le_bytes());
@@ -2316,8 +2316,8 @@ impl CardVal {
 /// `f` of the dictionary values with the codes `codes` (ascending, repeats allowed), each chunk of the dictionary
 /// looked up once.
 fn for_codes(col: &Col, codes: impl Iterator<Item = u32>, mut f: impl FnMut(u32, &str)) -> EsResult<()> {
-    let (dict, per) = (col.dict(), cdb_format::SegmentReader::dict_chunk_len());
-    let mut at: Option<(usize, Arc<cdb_format::StrVec>)> = None;
+    let (dict, per) = (col.dict(), rdb_format::SegmentReader::dict_chunk_len());
+    let mut at: Option<(usize, Arc<rdb_format::StrVec>)> = None;
     for c in codes {
         let (ci, i) = (c as usize / per, c as usize % per);
         let chunk = match &at {

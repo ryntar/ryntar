@@ -10,7 +10,7 @@ use crate::objstore::{self, ObjectStore};
 use crate::raft::{Raft, StateMachine};
 use crate::search::{self, Cand, SearchReq, ShardExec, ShardResult, SortSpec, Target, SK};
 use crate::util;
-use cdb_common::sync::{Arc, Mutex, RwLock};
+use rdb_common::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value as J};
 use std::collections::{HashMap, HashSet};
@@ -226,7 +226,7 @@ impl CState {
 pub struct Sm {
     /// immutable state snapshot behind a pointer: reading is an Arc clone, without copying mappings
     pub state: RwLock<Arc<CState>>,
-    changed: (Mutex<u64>, cdb_common::sync::Condvar),
+    changed: (Mutex<u64>, rdb_common::sync::Condvar),
     /// the node ends: other nodes do not wait at it any more
     closed: std::sync::atomic::AtomicBool,
     /// The [`weight`] of the state when it was last measured, that of the commands that were let in since, and when
@@ -238,7 +238,7 @@ impl Sm {
     fn new() -> Arc<Sm> {
         Arc::new(Sm {
             state: RwLock::new(Arc::new(CState::default())),
-            changed: (Mutex::new(0), cdb_common::sync::Condvar::new()),
+            changed: (Mutex::new(0), rdb_common::sync::Condvar::new()),
             closed: Default::default(),
             size: Mutex::default(),
         })
@@ -987,7 +987,7 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
 
 /// `Read` over a local storage file (1 MiB reads), for streaming uploads.
 struct LocalFileReader<'a> {
-    st: &'a dyn cdb_format::storage::Storage,
+    st: &'a dyn rdb_format::storage::Storage,
     path: String,
     pos: u64,
     size: u64,
@@ -1085,13 +1085,13 @@ pub struct Node {
     asked_know: Mutex<Option<(Instant, u64)>>,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
-    shard_locks: Mutex<HashMap<(String, u32), Arc<cdb_common::sync::Turn>>>,
+    shard_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
     /// one manifest at a time is installed into a copy
-    install_locks: Mutex<HashMap<(String, u32), Arc<cdb_common::sync::Turn>>>,
+    install_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
     /// segments whose files came before their manifest, with the suffixes of the files ([`Node::fetch_ahead`])
     ahead: Mutex<HashMap<(String, u32), HashMap<String, Vec<String>>>>,
     /// one at a time sends the segments of a shard ahead ([`Node::send_ahead`])
-    ahead_locks: Mutex<HashMap<(String, u32), Arc<cdb_common::sync::Turn>>>,
+    ahead_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
     /// objects that nothing referred to when the garbage collection last looked
     unreferenced: Mutex<HashMap<(String, u32), HashSet<String>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
@@ -1103,7 +1103,7 @@ pub struct Node {
     pub stop: Arc<AtomicBool>,
     pub draining: AtomicBool,
     /// The address of this node's kv module, once it listens (published in the cluster state).
-    pub kv_addr: cdb_common::sync::OnceLock<String>,
+    pub kv_addr: rdb_common::sync::OnceLock<String>,
     applied: AtomicU64,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
@@ -1277,7 +1277,7 @@ impl Node {
             unfinished: Mutex::default(),
             stop,
             draining: AtomicBool::new(false),
-            kv_addr: cdb_common::sync::OnceLock::new(),
+            kv_addr: rdb_common::sync::OnceLock::new(),
             applied: AtomicU64::new(0),
             rr: AtomicU64::new(0),
             incarnation: util::uuid(),
@@ -1291,7 +1291,7 @@ impl Node {
             ("kv-elect", Node::kv_elect_loop),
         ] {
             let n = node.clone();
-            cdb_common::thread::Builder::new()
+            rdb_common::thread::Builder::new()
                 .name(name.into())
                 .spawn(move || f(n))
                 .map_err(err500)?;
@@ -1679,7 +1679,7 @@ impl Node {
                                 }
                             }
                             Err(e) => {
-                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "cluster state not read"; master = addr.as_str(), error = e.reason.as_str());
+                                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "cluster state not read"; master = addr.as_str(), error = e.reason.as_str());
                             }
                         }
                     }
@@ -1700,7 +1700,7 @@ impl Node {
                     // (the rest is applied: those who wait for this version go on)
                     Err(e) => {
                         if failed.as_ref().is_none_or(|(r, _)| *r != e.reason) {
-                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "apply state failed"; error = e.reason.as_str());
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "apply state failed"; error = e.reason.as_str());
                         }
                         failed = Some((e.reason, Instant::now()));
                     }
@@ -1726,7 +1726,7 @@ impl Node {
             // liveness: 3 consecutive misses (~3 s) — the node is unavailable
             // (all at once: nodes that are gone must not delay the word to the others)
             let me = &*self;
-            let oks: Vec<bool> = cdb_common::thread::scope(|sc| {
+            let oks: Vec<bool> = rdb_common::thread::scope(|sc| {
                 let hs: Vec<_> = s
                     .nodes
                     .iter()
@@ -1760,7 +1760,7 @@ impl Node {
             }
             let s = self.sm.get();
             for (name, uuid, shard, old, routing) in allocate(&s) {
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "routing change";
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "routing change";
                     index = name.as_str(), shard = shard as u64,
                     from = format!("p={:?} r={:?} s={:?} t={}", old.primary, old.replicas, old.started, old.term).as_str(),
                     to = format!("p={:?} r={:?} s={:?} t={}", routing.primary, routing.replicas, routing.started, routing.term).as_str());
@@ -1792,7 +1792,7 @@ impl Node {
                     // (a panic must not end the thread: nothing would become searchable any more)
                     if let Err(e) = crate::embed::unpanicked(|| self.publish(i, sh).map(|_| ())) {
                         if e.reason.starts_with("panic: ") {
-                            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Error, "the refresh of a shard failed"; index = i.name.as_str(), error = e.reason.as_str());
+                            rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Error, "the refresh of a shard failed"; index = i.name.as_str(), error = e.reason.as_str());
                         }
                     }
                 }
@@ -1823,7 +1823,7 @@ impl Node {
                     match crate::embed::unpanicked(merge) {
                         Ok(m) => merged |= m,
                         Err(e) => {
-                            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str())
+                            rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str())
                         }
                     }
                 }
@@ -1890,7 +1890,7 @@ impl Node {
                             if let Err(e) =
                                 crate::memgov::acknowledged(|| i.set_analysis_files(want.analysis_files.clone()))
                             {
-                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "analyzers not reloaded"; index = name.as_str(), error = e.reason.as_str());
+                                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "analyzers not reloaded"; index = name.as_str(), error = e.reason.as_str());
                             }
                         }
                         if let Ok(mut st) = i.settings.write() {
@@ -2027,7 +2027,7 @@ impl Node {
         }
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
-            let _g = (lock.wait(), cdb_common::sync::Firm::new());
+            let _g = (lock.wait(), rdb_common::sync::Firm::new());
             // (a recovery of the copy that went ends first)
             let installs = self.install_lock(&uuid, shard);
             let _i = installs.wait();
@@ -2045,10 +2045,10 @@ impl Node {
         }
         for (name, uuid, shard, primary, alloc) in start_recovery {
             let n = self.clone();
-            cdb_common::thread::spawn(move || {
+            rdb_common::thread::spawn(move || {
                 let mut delay = 200;
                 let t_rec = Instant::now();
-                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
                 let done = |n: &Node| {
                     if let Ok(mut c) = n.copies.lock() {
                         if let Some(x) = c.get_mut(&(uuid.clone(), shard)).filter(|x| x.alloc == alloc) {
@@ -2061,13 +2061,13 @@ impl Node {
                         Ok(()) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "ok")], 1);
                             crate::obs::observe("shard_recovery_seconds", &[], t_rec.elapsed());
-                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "shard recovery done"; index = name.as_str(), shard = shard as u64);
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "shard recovery done"; index = name.as_str(), shard = shard as u64);
                             done(&n);
                             break;
                         }
                         Err(e) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "retry")], 1);
-                            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
                             if !n.allocated(&uuid, shard, alloc) || n.stop.load(Ordering::Relaxed) {
                                 done(&n);
                                 break;
@@ -2200,7 +2200,7 @@ impl Node {
         }
     }
 
-    fn install_lock(&self, uuid: &str, shard: u32) -> Arc<cdb_common::sync::Turn> {
+    fn install_lock(&self, uuid: &str, shard: u32) -> Arc<rdb_common::sync::Turn> {
         self.install_locks
             .lock()
             .map(|mut m| m.entry((uuid.to_string(), shard)).or_default().clone())
@@ -2293,7 +2293,7 @@ impl Node {
             w.finish().map_err(EsError::from)?;
             if cr.hasher.finalize() != *crc || cr.len != *size {
                 let _ = st.delete(&tmp);
-                cdb_common::metrics::METRICS.checksum_failures_total.inc();
+                rdb_common::metrics::METRICS.checksum_failures_total.inc();
                 return Err(EsError::new(
                     500,
                     "corrupt_index_exception",
@@ -2444,7 +2444,7 @@ impl Node {
             }
         }
         if applied > 0 {
-            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "journal replayed";
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "journal replayed";
                 index = index.name.as_str(), shard = shard as u64, ops = applied as u64);
             crate::obs::count("wal_replayed_ops_total", &[("index", &index.name)], applied as u64);
         }
@@ -2564,7 +2564,7 @@ impl Node {
         // (what fails there fails here again, once the documents can be found on this node)
         let _ = self.send_ahead(index, shard);
         let lock = self.shard_lock(&index.uuid, shard);
-        let _g = (lock.wait(), cdb_common::sync::Firm::new());
+        let _g = (lock.wait(), rdb_common::sync::Firm::new());
         // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
@@ -2677,7 +2677,7 @@ impl Node {
             })
             .map_err(err500)?;
             let reps: Vec<String> = r.replicas.clone();
-            cdb_common::thread::scope(|sc| {
+            rdb_common::thread::scope(|sc| {
                 for rep in &reps {
                     let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                         continue;
@@ -2787,7 +2787,7 @@ impl Node {
             segs,
         })
         .map_err(err500)?;
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             for rep in r.replicas.iter().filter(|x| r.is_started(x)) {
                 let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                     continue;
@@ -2804,7 +2804,7 @@ impl Node {
     }
 
     /// Orders the operations of a shard and what is done with their result (it guards no data).
-    fn shard_lock(&self, uuid: &str, shard: u32) -> Arc<cdb_common::sync::Turn> {
+    fn shard_lock(&self, uuid: &str, shard: u32) -> Arc<rdb_common::sync::Turn> {
         self.shard_locks
             .lock()
             .map(|mut m| m.entry((uuid.to_string(), shard)).or_default().clone())
@@ -2941,7 +2941,7 @@ struct Remote<'a> {
 impl Remote<'_> {
     /// The term and phrase suggestions of every shard, each asked of a node that holds a started copy.
     fn collect_suggest(&self, sg: &J) -> EsResult<Vec<J>> {
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
                     sc.spawn(crate::memgov::along(move || {
@@ -2980,7 +2980,7 @@ impl Remote<'_> {
     /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
     /// `dfs_query_then_fetch` does before the query phase).
     fn collect_dfs(&self) -> EsResult<J> {
-        let results: Vec<EsResult<crate::query::DfsStats>> = cdb_common::thread::scope(|sc| {
+        let results: Vec<EsResult<crate::query::DfsStats>> = rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..self.shards.len())
                 .map(|i| {
                     sc.spawn(crate::memgov::along(move || {
@@ -3049,7 +3049,7 @@ impl Remote<'_> {
 /// reached the node's context limit and every search failed with too_many_scroll_contexts_exception.
 impl Drop for Remote<'_> {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         let used = match self.used.get_mut() {
             Ok(u) => std::mem::take(u),
             Err(_) => return,
@@ -3079,12 +3079,12 @@ const RELEASES_QUEUED: usize = 1024;
 /// Sends a release of search contexts from one long-lived thread. With [`RELEASES_QUEUED`] waiting (a node
 /// that does not answer) it is dropped and counted: the pins it would release expire anyway.
 fn release_later(r: ureq::Request, body: String) {
-    use cdb_common::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-    static TX: cdb_common::sync::OnceLock<Option<SyncSender<(ureq::Request, String)>>> =
-        cdb_common::sync::OnceLock::new();
+    use rdb_common::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    static TX: rdb_common::sync::OnceLock<Option<SyncSender<(ureq::Request, String)>>> =
+        rdb_common::sync::OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = sync_channel::<(ureq::Request, String)>(RELEASES_QUEUED);
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .name("free-ctx".into())
             .spawn(move || {
                 for (r, body) in rx {
@@ -3350,7 +3350,7 @@ type Answer = Arc<[u8]>;
 struct BulkSlot {
     /// `Some(Ok)` — applied, the response to repeat; `Some(Err)` — failed, the caller should send it again.
     done: Mutex<Option<Result<Answer, ()>>>,
-    cv: cdb_common::sync::Condvar,
+    cv: rdb_common::sync::Condvar,
 }
 
 /// Makes shard bulks idempotent against coordinator retries. A coordinator retries a shard bulk when the
@@ -3419,7 +3419,7 @@ struct BulkSlotGuard<'a> {
 
 impl Drop for BulkSlotGuard<'_> {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         let outcome = self.result.take();
         if let Ok(mut t) = self.table.lock() {
             match &outcome {
@@ -3461,7 +3461,7 @@ fn shard_bulk_once(n: &Node, b: &ShardBulk) -> EsResult<Answer> {
             None => {
                 let s = Arc::new(BulkSlot {
                     done: Mutex::new(None),
-                    cv: cdb_common::sync::Condvar::new(),
+                    cv: rdb_common::sync::Condvar::new(),
                 });
                 t.slots.insert(id.to_string(), s.clone());
                 (s, true)
@@ -4477,7 +4477,7 @@ pub(crate) fn delete_this_index(n: &Node, i: &Index) -> EsResult<()> {
 /// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
 fn drop_objects(n: &Node, uuid: &str) {
     let (store, uuid) = (n.store.clone(), uuid.to_string());
-    cdb_common::thread::spawn(move || {
+    rdb_common::thread::spawn(move || {
         if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
             for x in names {
                 let _ = store.delete(&x);
@@ -4838,7 +4838,7 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let (status, ap, a, init, un) = health;
         last = Some((s.clone(), health));
         let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
-        if !timed_out || Instant::now() >= end || cdb_common::holders::is_over() {
+        if !timed_out || Instant::now() >= end || rdb_common::holders::is_over() {
             let nodes = s.nodes.values().filter(|x| x.alive).count();
             let data = s.nodes.values().filter(|x| x.alive && x.data).count();
             let total = a + init + un;
@@ -4858,7 +4858,7 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         }
         // (what the stack was used for by the requests before)
         if !std::mem::replace(&mut waits, true) {
-            cdb_common::thread::shed_stack(32 << 10);
+            rdb_common::thread::shed_stack(32 << 10);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -5067,7 +5067,7 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> HashMap<u32, String> {
         .flat_map(|im| im.routing.iter().enumerate())
         .filter_map(|(sh, r)| Some((sh as u32, s.nodes.get(r.primary.as_ref()?)?.addr.clone())))
         .collect();
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .iter()
             .map(|(sh, addr)| {
@@ -5112,7 +5112,7 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
         bulk.ops.push(op);
     }
     crate::memgov::commit();
-    let results: Vec<EsResult<Vec<(usize, String, J)>>> = cdb_common::thread::scope(|sc| {
+    let results: Vec<EsResult<Vec<(usize, String, J)>>> = rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = groups
             .into_iter()
             .map(|((name, sh), (at, body))| {
@@ -5484,7 +5484,7 @@ impl Replicas<'_> {
     /// What fails stays in `at`, to be sent again.
     fn send(&mut self, n: &Node, at: &mut Unfinished) -> EsResult<()> {
         // (nothing but the network may keep them from the replicas)
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         if at.journal.is_none() {
             if at.rops.is_empty() {
                 return Ok(());
@@ -5511,7 +5511,7 @@ impl Replicas<'_> {
         let to: Vec<&String> = r.replicas.iter().filter(|x| !at.gone.contains(*x)).collect();
         let head = json!({"uuid": uuid, "shard": sh, "term": r.term}).to_string();
         let head = format!("{},\"ops\":\"", &head[..head.len() - 1]);
-        let failed: Vec<(String, bool)> = cdb_common::thread::scope(|sc| {
+        let failed: Vec<(String, bool)> = rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = to
                 .iter()
                 .map(|&rep| {
@@ -5523,7 +5523,7 @@ impl Replicas<'_> {
                             Ok(_) => None,
                             Err(e) if e.typ == "stale_primary_term_exception" => Some((rep.clone(), true)),
                             Err(e) => {
-                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "replication to replica failed";
+                                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "replication to replica failed";
                                     index = iname, shard = sh as u64, replica = rep.as_str(), error = format!("{}: {}", e.typ, e.reason).as_str());
                                 Some((rep.clone(), false))
                             }
@@ -6277,7 +6277,7 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     }
     let n_jobs = jobs.len();
     crate::memgov::commit();
-    let errs: Vec<EsError> = cdb_common::thread::scope(|sc| {
+    let errs: Vec<EsError> = rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
             .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
@@ -6487,7 +6487,7 @@ fn numbers_of<'a>(n: &Node, list: impl IntoIterator<Item = &'a Index>) -> HashMa
             _ => vec![],
         }
     };
-    let got: Vec<Numbers> = cdb_common::thread::scope(|sc| {
+    let got: Vec<Numbers> = rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = asked.iter().map(|(p, l)| sc.spawn(|| ask(p, l))).collect();
         hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
     });
@@ -6867,7 +6867,7 @@ impl Pinned<'_> {
 
 impl Drop for Pinned<'_> {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         for (node, id) in self.shards.iter().filter_map(|rs| rs.ctx.as_ref()) {
             if let Some(addr) = self.node.node_addr(node) {
                 let r = self.node.req(&addr, "/_internal/ctx/close");

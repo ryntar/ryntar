@@ -9,8 +9,8 @@ use crate::ctx::Ctx;
 use crate::resp::Reply;
 use crate::types::Bytes;
 use crate::{apply, arity_ok, now_ms, oom, refuse, Arc, Kv, Opts, Out, Policy};
-use cdb_common::btree::BTreeMap;
 use mlua::{Function, Lua, LuaOptions, MultiValue, StdLib, Table, Value, Variadic};
+use rdb_common::btree::BTreeMap;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -1345,7 +1345,7 @@ impl Engine {
                         }
                     }
                     let line: String = line.chars().take(LINE).collect();
-                    crate::cdb_log(&format!("kv script:{line}"));
+                    crate::rdb_log(&format!("kv script:{line}"));
                 }
                 Ok(())
             })?,
@@ -1759,7 +1759,7 @@ impl Engine {
             // (they were accepted, but what they build is as large as they like: there may be no room for it by now)
             match self.take_in(kv, &code) {
                 Err(e) if no_room(&e) => return false,
-                Err(e) => crate::cdb_log(&format!("kv: library {k} not loaded: {e}")),
+                Err(e) => crate::rdb_log(&format!("kv: library {k} not loaded: {e}")),
                 Ok(()) => {}
             }
         }
@@ -1903,7 +1903,7 @@ impl Kv {
                     self.lua_least.store(least, Ordering::Relaxed);
                     *g = Some(e);
                 }
-                Err(e) => crate::cdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
+                Err(e) => crate::rdb_log(&format!("kv: the Lua interpreter cannot start: {e}")),
             }
         }
         if let Some(e) = g.as_mut() {
@@ -1976,7 +1976,7 @@ impl Kv {
         let (reply, c) = self.script_in(None, argv, o);
         let mut seq = 0;
         if let Some(mut c) = c {
-            let firm = cdb_common::sync::Firm::new();
+            let firm = rdb_common::sync::Firm::new();
             let recs = std::mem::take(&mut c.fx.journal);
             seq = if recs.len() > 1 {
                 let mut all = vec![vec![b"MULTI".to_vec()]];
@@ -2640,7 +2640,7 @@ impl Kv {
                     match e.take_in(self, &c) {
                         Ok(()) => {}
                         Err(m) if no_room(&m) => fits = false,
-                        Err(m) => crate::cdb_log(&format!("kv: library {name} not loaded: {m}")),
+                        Err(m) => crate::rdb_log(&format!("kv: library {name} not loaded: {m}")),
                     }
                 }
             }

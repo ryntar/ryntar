@@ -6,7 +6,7 @@ use crate::mapping::{FType, FieldDef, Mapping};
 use crate::present::Reader;
 use crate::query::{ShardCtx, Q};
 use crate::script::{DocView, Val};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.

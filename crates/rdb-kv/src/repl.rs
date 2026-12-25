@@ -3,7 +3,7 @@
 //! backlog, so a replica that loses the connection for a short time continues where it was.
 use crate::resp;
 use crate::types::Bytes;
-use cdb_common::btree::BTreeMap;
+use rdb_common::btree::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,

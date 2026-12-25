@@ -10,7 +10,7 @@ use crate::auth::{self, Credential, Role};
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use cdb_common::sync::{Mutex, OnceLock};
+use rdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -274,7 +274,7 @@ fn random() -> String {
 /// One of the derivations that run at once: half of the processors, so that wrong passwords do not take them all.
 struct Turn;
 
-static TURNS: (Mutex<usize>, cdb_common::sync::Condvar) = (Mutex::new(0), cdb_common::sync::Condvar::new());
+static TURNS: (Mutex<usize>, rdb_common::sync::Condvar) = (Mutex::new(0), rdb_common::sync::Condvar::new());
 
 impl Turn {
     fn take() -> Turn {

@@ -2,7 +2,7 @@
 //! snapshot repositories only).
 //! Failures: timeouts, retries with exponential backoff; errors — `EsError` 503 `storage_exception`.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::{Arc, Mutex, RwLock};
+use rdb_common::sync::{Arc, Mutex, RwLock};
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -145,7 +145,7 @@ pub struct StoreStats {
     pub healthy: AtomicBool,
 }
 
-pub static STATS: cdb_common::sync::LazyLock<StoreStats> = cdb_common::sync::LazyLock::new(|| {
+pub static STATS: rdb_common::sync::LazyLock<StoreStats> = rdb_common::sync::LazyLock::new(|| {
     let s = StoreStats::default();
     s.healthy.store(true, Ordering::Relaxed);
     s
@@ -1359,7 +1359,7 @@ fn s3_target(settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<crat
     }
     let part = match get("buffer_size") {
         None => s3::DEFAULT_PART,
-        Some(v) => cdb_common::config::parse_size(&v)
+        Some(v) => rdb_common::config::parse_size(&v)
             .map(|n| n as usize)
             .filter(|n| (s3::MIN_PART..=s3::MAX_PART).contains(n))
             .ok_or_else(|| {
@@ -1529,7 +1529,7 @@ mod tests {
         let at = format!("http://{}", l.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = log.clone();
-        cdb_common::thread::spawn(move || {
+        rdb_common::thread::spawn(move || {
             let mut asked = 0;
             for c in l.incoming() {
                 let Ok(mut c) = c else { return };
@@ -1617,7 +1617,7 @@ mod tests {
             s.put(&format!("snap-{i}.json"), b"x").unwrap();
         }
         let stop = AtomicBool::new(false);
-        cdb_common::thread::scope(|sc| {
+        rdb_common::thread::scope(|sc| {
             sc.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
                     for _ in 0..3 {
@@ -1641,7 +1641,7 @@ mod tests {
     fn put_if_absent_creates_exactly_once() {
         let d = tmp("excl");
         let s = Arc::new(FsStore::new(&d).unwrap());
-        let wins: usize = cdb_common::thread::scope(|sc| {
+        let wins: usize = rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = (0..8u8)
                 .map(|i| {
                     let s = s.clone();

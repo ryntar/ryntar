@@ -4,7 +4,7 @@ use crate::analysis_files::Files;
 use crate::charfilter::CharFilter;
 use crate::error::{EsError, EsResult};
 use crate::tokengraph::{Decompounder, SynonymMap, WordDelimiter};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::Value as J;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
@@ -46,7 +46,7 @@ enum Turn {
     Free,
     Asked(usize),
     Taken {
-        _turn: cdb_common::sync::MutexGuard<'static, ()>,
+        _turn: rdb_common::sync::MutexGuard<'static, ()>,
     },
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn charge(bytes: usize) {
 fn look(bytes: usize) {
     // (as many megabytes as leave room for a dozen texts side by side)
     let many = (crate::memgov::GOV.ceiling() >> 26).max(16);
-    static ONE: cdb_common::sync::Mutex<()> = cdb_common::sync::Mutex::new(());
+    static ONE: rdb_common::sync::Mutex<()> = rdb_common::sync::Mutex::new(());
     let so_far = SO_FAR.get().saturating_add(bytes.max(1 << 20));
     SO_FAR.set(so_far);
     // (lists of tokens and texts grow by being copied into one twice as large, and the next filter makes them anew:
@@ -3567,7 +3567,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
             let word = |l: &str| l.split(',').next().unwrap_or("").trim().to_string();
             let user = match cx.user_rules(d, word)? {
                 Some(rules) if rules.is_empty() => None,
-                Some(rules) => Some(cdb_common::sync::Arc::new(
+                Some(rules) => Some(rdb_common::sync::Arc::new(
                     crate::kuromoji::UserDict::parse(&rules, cx.version > 0).map_err(|e| {
                         // (ES checks duplicates itself; Lucene's parse errors are runtime ones)
                         if e.starts_with("Found duplicate") {
@@ -3606,7 +3606,7 @@ fn tokenizer_of(t: &str, d: &J, cx: Cx) -> EsResult<Tokenizer> {
             let word = |l: &str| l.split_whitespace().next().unwrap_or("").to_string();
             let user = match cx.user_rules(d, word)? {
                 Some(rules) if rules.is_empty() => None,
-                Some(rules) => Some(cdb_common::sync::Arc::new(
+                Some(rules) => Some(rdb_common::sync::Arc::new(
                     crate::nori::UserDict::parse(&rules).map_err(EsError::illegal)?,
                 )),
                 None => None,
@@ -3927,8 +3927,8 @@ fn stop_words(language: Language) -> Filter {
 /// A built-in analyzer, built once: building one is not free (stop word sets, filter chains), and queries ask
 /// for the analyzer of a field every time they run.
 pub fn shared(name: &str) -> Option<Arc<Analyzer>> {
-    static BUILT: cdb_common::sync::LazyLock<cdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
-        cdb_common::sync::LazyLock::new(Default::default);
+    static BUILT: rdb_common::sync::LazyLock<rdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>> =
+        rdb_common::sync::LazyLock::new(Default::default);
     if let Some(a) = BUILT.read().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Some(a.clone());
     }
@@ -4017,7 +4017,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
 /// Index analyzers: built-in + from `index.analysis`.
 #[derive(Debug, Default)]
 pub struct Registry {
-    custom: cdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>,
+    custom: rdb_common::sync::RwLock<HashMap<String, Arc<Analyzer>>>,
     /// whether one of them may make far more than the text (see [`Analyzer::check`])
     grows: std::sync::atomic::AtomicBool,
     /// how many times the analyzers were replaced
@@ -4093,7 +4093,7 @@ impl Registry {
             }
         }
         Ok(Registry {
-            custom: cdb_common::sync::RwLock::new(analyzers),
+            custom: rdb_common::sync::RwLock::new(analyzers),
             grows: grows.into(),
             generation: Default::default(),
             version,
@@ -4164,8 +4164,8 @@ impl Registry {
 pub fn dictionary_words(run: &str) -> Vec<(usize, usize)> {
     use icu_segmenter::options::WordBreakInvariantOptions;
     use icu_segmenter::WordSegmenter;
-    static SEGMENTER: cdb_common::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
-        cdb_common::sync::LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+    static SEGMENTER: rdb_common::sync::LazyLock<icu_segmenter::WordSegmenterBorrowed<'static>> =
+        rdb_common::sync::LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
     let mut out = Vec::new();
     let mut prev = 0usize;
     let mut it = SEGMENTER.segment_str(run);

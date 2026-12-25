@@ -1,12 +1,12 @@
 [package]
 license.workspace = true
-name = "cdb-format"
+name = "rdb-format"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-cdb-common.workspace = true
-cdb-codec.workspace = true
+rdb-common.workspace = true
+rdb-codec.workspace = true
 crc32fast.workspace = true
 roaring.workspace = true
 libc.workspace = true

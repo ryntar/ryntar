@@ -8,9 +8,9 @@ use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::phrasematch::{Repeats, Sloppy};
 use crate::text::{idf, Bm25, TextField};
-use cdb_common::sync::Arc;
-use cdb_engine::scan::Pred;
-use cdb_engine::schema::Value;
+use rdb_common::sync::Arc;
+use rdb_engine::scan::Pred;
+use rdb_engine::schema::Value;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 use std::collections::HashMap;
@@ -1219,7 +1219,7 @@ impl IndexNames {
 
 /// What is found once for a shard, by the address of what in the query asked for it, which is kept with it: the same
 /// address is the same thing as long as this lives.
-type Once<K, A, T> = cdb_common::sync::Mutex<HashMap<K, (A, T)>>;
+type Once<K, A, T> = rdb_common::sync::Mutex<HashMap<K, (A, T)>>;
 type IndexPattern = Option<Arc<crate::multiterm::TermMatcher>>;
 type Fields = Arc<Vec<(String, f32)>>;
 
@@ -1275,7 +1275,7 @@ struct Meant {
 /// `collapse`): what a pattern means there is the same for each of them.
 #[derive(Default)]
 pub struct Names(
-    cdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>,
+    rdb_common::sync::Mutex<HashMap<usize, (Arc<Mapping>, String, Arc<Named>)>>,
     Arc<std::sync::atomic::AtomicUsize>,
 );
 
@@ -1307,7 +1307,7 @@ impl std::fmt::Debug for Names {
 }
 
 /// Queries that stand for others on a shard (`ShardCtx::expand_once`), by the address of their definitions.
-pub(crate) type Expanded = Arc<cdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
+pub(crate) type Expanded = Arc<rdb_common::sync::Mutex<HashMap<usize, Arc<Q>>>>;
 
 impl crate::querystring::Words for ShardCtx<'_> {
     fn graph(&self, f: &FieldDef, text: &str, analyzer: Option<&str>) -> EsResult<Vec<Vec<Vec<String>>>> {
@@ -2560,17 +2560,17 @@ pub struct ShardCtx<'a> {
     pub scores: bool,
     /// (column, value) → (doc frequency, docs with the field, values of the field) of a keyword term over
     /// the whole shard: computed once per request, not once per segment
-    kw_stats: cdb_common::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
+    kw_stats: rdb_common::sync::Mutex<HashMap<(u32, Box<str>), (u64, u64, u64)>>,
     /// (segment file id, column) → the segment's text index of the field, as the structure cache gave it:
     /// the BM25 statistics and the scorers of one request ask for it several times per segment, and the
     /// structure cache is shared by every thread of the server
-    text_fields: cdb_common::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
+    text_fields: rdb_common::sync::Mutex<HashMap<(u64, u32), Arc<TextField>>>,
     /// Expansions of fuzzy and prefix terms over the shard dictionary, by a key describing the expansion:
     /// (term, weight) list and the blended document frequency. Built once per request — every segment of the
     /// shard reuses it.
-    expansions: cdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
+    expansions: rdb_common::sync::Mutex<HashMap<String, Arc<Expansion>>>,
     /// patterns as the normalizers of the fields make them
-    patterns: cdb_common::sync::Mutex<HashMap<(String, crate::multiterm::Source), Arc<crate::multiterm::TermMatcher>>>,
+    patterns: rdb_common::sync::Mutex<HashMap<(String, crate::multiterm::Source), Arc<crate::multiterm::TermMatcher>>>,
     /// The queries this one stands for ([`ShardCtx::stands_for`]), by the address of its definition.
     expanded: Expanded,
     named: Arc<Named>,
@@ -2578,7 +2578,7 @@ pub struct ShardCtx<'a> {
     /// is left at the next segment.
     pub(crate) until: Option<std::time::Instant>,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
-    sparse_kept: cdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
+    sparse_kept: rdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
     pub knn: crate::vectors::KnnCtx,
     /// The segments term statistics are taken over when not those of the shard: all shards of the index
@@ -2587,11 +2587,11 @@ pub struct ShardCtx<'a> {
     /// statistics of all shards from a DFS phase between nodes (they win over `stat_segs`)
     pub dfs_stats: Option<Arc<DfsStats>>,
     /// the DFS phase itself: the statistics this shard looks up are recorded here
-    pub dfs_collect: Option<Arc<cdb_common::sync::Mutex<DfsStats>>>,
+    pub dfs_collect: Option<Arc<rdb_common::sync::Mutex<DfsStats>>>,
     /// set when the segments of the context are the tables of a nested path (see `nested`)
     pub(crate) scope: Option<crate::nested::Scope<'a>>,
     /// the contexts of the nested paths evaluated from this one
-    pub(crate) kids: cdb_common::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
+    pub(crate) kids: rdb_common::sync::Mutex<Vec<(String, Arc<ShardCtx<'a>>)>>,
     /// runtime fields of the request read by aggregations and sorting
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
     /// queries and filters run on the clause executor (`exec`), not on `eval`: fixed when the context is made
@@ -2602,10 +2602,10 @@ pub struct ShardCtx<'a> {
     pub(crate) term_lists: Arc<TermLists>,
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
-    pub(crate) range_preds: cdb_common::sync::Mutex<RangePreds>,
+    pub(crate) range_preds: rdb_common::sync::Mutex<RangePreds>,
     /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
     /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
-    pub(crate) agg_filters: cdb_common::sync::Mutex<Option<AggFilters>>,
+    pub(crate) agg_filters: rdb_common::sync::Mutex<Option<AggFilters>>,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -3096,9 +3096,9 @@ pub(crate) fn const_scores(docs: &RoaringBitmap, rows: u32, v: f32) -> Vec<f32> 
 /// address cannot be reused by another list while the entry exists. Each entry is converted once: a shard that
 /// asks while another converts it waits for that result.
 #[derive(Default)]
-pub struct TermLists(cdb_common::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
+pub struct TermLists(rdb_common::sync::Mutex<HashMap<(usize, String, u32), Arc<TermList>>>);
 
-pub(crate) type TermList = (Arc<Vec<J>>, cdb_common::sync::Mutex<Option<crate::exec::TermsPred>>);
+pub(crate) type TermList = (Arc<Vec<J>>, rdb_common::sync::Mutex<Option<crate::exec::TermsPred>>);
 
 impl TermLists {
     /// The entry of `values` in `index` over column `col` (made empty when new).
@@ -3106,7 +3106,7 @@ impl TermLists {
         let key = (Arc::as_ptr(values) as usize, index.to_string(), col);
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         m.entry(key)
-            .or_insert_with(|| Arc::new((values.clone(), cdb_common::sync::Mutex::new(None))))
+            .or_insert_with(|| Arc::new((values.clone(), rdb_common::sync::Mutex::new(None))))
             .clone()
     }
 }
@@ -3124,10 +3124,10 @@ impl<'a> ShardCtx<'a> {
             snap,
             mapping,
             scores,
-            kw_stats: cdb_common::sync::Mutex::new(HashMap::new()),
-            text_fields: cdb_common::sync::Mutex::new(HashMap::new()),
-            expansions: cdb_common::sync::Mutex::new(HashMap::new()),
-            patterns: cdb_common::sync::Mutex::new(HashMap::new()),
+            kw_stats: rdb_common::sync::Mutex::new(HashMap::new()),
+            text_fields: rdb_common::sync::Mutex::new(HashMap::new()),
+            expansions: rdb_common::sync::Mutex::new(HashMap::new()),
+            patterns: rdb_common::sync::Mutex::new(HashMap::new()),
             expanded: Default::default(),
             named: Default::default(),
             until: None,
@@ -3137,12 +3137,12 @@ impl<'a> ShardCtx<'a> {
             dfs_stats: None,
             dfs_collect: None,
             scope: None,
-            kids: cdb_common::sync::Mutex::new(Vec::new()),
+            kids: rdb_common::sync::Mutex::new(Vec::new()),
             runtime: Vec::new(),
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
-            range_preds: cdb_common::sync::Mutex::new(Vec::new()),
-            agg_filters: cdb_common::sync::Mutex::new(None),
+            range_preds: rdb_common::sync::Mutex::new(Vec::new()),
+            agg_filters: rdb_common::sync::Mutex::new(None),
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }
@@ -4201,7 +4201,7 @@ impl<'a> ShardCtx<'a> {
                     if let Some(f) = self.field(field).filter(|f| !st.seg.multi.contains_key(&f.col)) {
                         let date = query_dates()?;
                         let pred = range_pred(f, gt, gte, lt, lte, &date)?;
-                        let side = |b: &Option<cdb_engine::scan::Bound>| {
+                        let side = |b: &Option<rdb_engine::scan::Bound>| {
                             b.as_ref().and_then(|b| Some((b.value.as_f64()?, b.inclusive)))
                         };
                         let Some(Pred::Range { lo, hi, .. }) = &pred else {

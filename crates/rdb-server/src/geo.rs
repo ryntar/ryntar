@@ -534,7 +534,7 @@ struct Edge {
 /// The shape of a query, as Lucene takes it: its vertices on the lattice. All that search with it share one, and its
 /// outline, which is made when it is first asked for.
 #[derive(Clone)]
-pub struct QueryShape(std::sync::Arc<(Vec<Rings>, cdb_common::sync::OnceLock<std::sync::Arc<Outline>>)>);
+pub struct QueryShape(std::sync::Arc<(Vec<Rings>, rdb_common::sync::OnceLock<std::sync::Arc<Outline>>)>);
 
 impl QueryShape {
     pub fn new(mut shape: Vec<Rings>) -> QueryShape {
@@ -1067,7 +1067,7 @@ struct Sloppy {
 }
 
 fn sloppy_tables() -> &'static Sloppy {
-    static T: cdb_common::sync::OnceLock<Sloppy> = cdb_common::sync::OnceLock::new();
+    static T: rdb_common::sync::OnceLock<Sloppy> = rdb_common::sync::OnceLock::new();
     T.get_or_init(|| {
         let pio2_hi = f64::from_bits(4609753056924401664);
         let pio2_lo = f64::from_bits(4454258360616903473);

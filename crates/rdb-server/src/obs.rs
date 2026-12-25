@@ -1,12 +1,12 @@
 //! Server observability: Prometheus metrics with labels, slow log, OpenTelemetry tracing (OTLP/HTTP JSON).
 //!
-//! Core metrics without labels (`cdb_common::metrics::METRICS`) are emitted alongside; here — what needs labels:
+//! Core metrics without labels (`rdb_common::metrics::METRICS`) are emitted alongside; here — what needs labels:
 //! requests by kind/status, errors by type, stage latencies by index and shard, storage operations, etc.
 //! The number of series is bounded: request kinds — a fixed list, indices — names from the catalog, shards — numbers.
 
 use crate::btree::BTreeMap;
-use cdb_common::metrics::Histogram;
-use cdb_common::sync::{Arc, Mutex, OnceLock, RwLock};
+use rdb_common::metrics::Histogram;
+use rdb_common::sync::{Arc, Mutex, OnceLock, RwLock};
 use serde_json::{json, Value as J};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,7 +70,7 @@ pub struct Series(pub String);
 
 impl Drop for Series {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         forget_index(&self.0);
     }
 }
@@ -255,7 +255,7 @@ pub fn slowlog(
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
         return;
     }
-    cdb_common::metrics::METRICS.slow_queries_total.inc();
+    rdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
     // (only what a search asks for: other bodies are documents, credentials or the forms of the program around)
     const SEARCH: [&str; 15] = [
@@ -309,22 +309,22 @@ pub fn slowlog(
 /// it is written.
 enum LogMsg {
     Line(String),
-    Flush(cdb_common::sync::mpsc::Sender<()>),
+    Flush(rdb_common::sync::mpsc::Sender<()>),
 }
 
 /// The bytes of the lines that wait.
 static LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-static LOG_TX: OnceLock<Option<cdb_common::sync::mpsc::SyncSender<LogMsg>>> = OnceLock::new();
+static LOG_TX: OnceLock<Option<rdb_common::sync::mpsc::SyncSender<LogMsg>>> = OnceLock::new();
 
 /// Starts a writer thread that writes the queued lines to `out`, one per line, in order; `None` if the thread could
 /// not be started.
 fn log_writer<W: std::io::Write + Send + 'static>(
     mut out: W,
     cap: usize,
-) -> Option<cdb_common::sync::mpsc::SyncSender<LogMsg>> {
-    let (tx, rx) = cdb_common::sync::mpsc::sync_channel::<LogMsg>(cap);
-    cdb_common::thread::Builder::new()
+) -> Option<rdb_common::sync::mpsc::SyncSender<LogMsg>> {
+    let (tx, rx) = rdb_common::sync::mpsc::sync_channel::<LogMsg>(cap);
+    rdb_common::thread::Builder::new()
         .name("slowlog".into())
         .spawn(move || {
             for m in rx {
@@ -347,10 +347,10 @@ fn log_writer<W: std::io::Write + Send + 'static>(
 }
 
 /// Waits until every line queued to `tx` before the call is written, at most `timeout`. True if drained.
-fn log_drain(tx: &cdb_common::sync::mpsc::SyncSender<LogMsg>, timeout: Duration) -> bool {
-    use cdb_common::sync::mpsc::TrySendError;
+fn log_drain(tx: &rdb_common::sync::mpsc::SyncSender<LogMsg>, timeout: Duration) -> bool {
+    use rdb_common::sync::mpsc::TrySendError;
     let deadline = Instant::now() + timeout;
-    let (done_tx, done_rx) = cdb_common::sync::mpsc::channel();
+    let (done_tx, done_rx) = rdb_common::sync::mpsc::channel();
     let mut msg = LogMsg::Flush(done_tx);
     loop {
         match tx.try_send(msg) {
@@ -476,7 +476,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     if !wanted || EXPORTER.set(Mutex::default()).is_err() {
         return;
     }
-    cdb_common::thread::Builder::new()
+    rdb_common::thread::Builder::new()
         .name("otlp-export".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -752,7 +752,7 @@ pub fn timer<'a>(trace: &'a Option<Arc<Trace>>, level: u8, name: &'static str, a
 
 impl Drop for Timer<'_> {
     fn drop(&mut self) {
-        let _firm = cdb_common::sync::Firm::new();
+        let _firm = rdb_common::sync::Firm::new();
         if let Some((t, s)) = self.on {
             t.span_at(
                 self.level,
@@ -785,7 +785,7 @@ impl Acc {
     }
 }
 
-static NODE_ID: cdb_common::sync::OnceLock<String> = cdb_common::sync::OnceLock::new();
+static NODE_ID: rdb_common::sync::OnceLock<String> = rdb_common::sync::OnceLock::new();
 
 /// Identifier of this node as responses name it (`_node` of an explained hit, `_nodes`, `_cat/nodes`).
 pub fn node_id() -> &'static str {
@@ -816,7 +816,7 @@ mod tests {
     }
 
     /// A sink whose writes wait until the sender of `0` is dropped.
-    struct Stuck(cdb_common::sync::mpsc::Receiver<()>);
+    struct Stuck(rdb_common::sync::mpsc::Receiver<()>);
 
     impl std::io::Write for Stuck {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -844,7 +844,7 @@ mod tests {
 
         // a writer that is stuck (until `release` drops): the drain returns false after its timeout instead of
         // hanging, also when the queue is full
-        let (release, held) = cdb_common::sync::mpsc::channel::<()>();
+        let (release, held) = rdb_common::sync::mpsc::channel::<()>();
         let tx = log_writer(Stuck(held), 2).unwrap();
         for i in 0..3 {
             tx.send(LogMsg::Line(format!("{i}"))).unwrap();

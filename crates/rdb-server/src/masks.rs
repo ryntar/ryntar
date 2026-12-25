@@ -4,7 +4,7 @@
 //! the names are looked up, and the patterns are one automaton, made once for the request, that reads a path once
 //! whatever their number is: so does Elasticsearch, and like there a filter whose automaton gets too large is refused.
 use crate::error::{EsError, EsResult};
-use cdb_common::sync::Mutex;
+use rdb_common::sync::Mutex;
 use regex_automata::hybrid::dfa::{Cache, DFA};
 use regex_automata::{Anchored, Input};
 use std::sync::Arc;

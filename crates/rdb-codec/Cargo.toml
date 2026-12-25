@@ -1,11 +1,11 @@
 [package]
 license.workspace = true
-name = "cdb-codec"
+name = "rdb-codec"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-cdb-common.workspace = true
+rdb-common.workspace = true
 lz4_flex.workspace = true
 zstd.workspace = true
 

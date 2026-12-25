@@ -18,7 +18,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{ChildOf, Index, NestedDir, NestedDoc, NestedTable, PendingDoc, Seg, SegState, ShardSnapshot};
 use crate::mapping::{Mapping, Settings};
 use crate::query::{Res, ShardCtx, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::borrow::Cow;
@@ -34,7 +34,7 @@ fn limit_of(settings: &Settings, key: &str, default: u64) -> u64 {
 }
 
 /// `index.mapping.nested_objects.limit`: nested objects one document may hold, over all its nested fields.
-pub fn objects_limit(settings: &cdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
+pub fn objects_limit(settings: &rdb_common::sync::RwLock<std::sync::Arc<Settings>>) -> u64 {
     match settings.read() {
         Ok(s) => limit_of(&s, "index.mapping.nested_objects.limit", 10_000),
         Err(_) => 10_000,
@@ -1656,12 +1656,12 @@ pub(crate) fn top_hit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdb_format::storage::{LocalFs, Storage};
-    use cdb_format::BlockCache;
+    use rdb_format::storage::{LocalFs, Storage};
+    use rdb_format::BlockCache;
 
     fn index(dir: &std::path::Path) -> Index {
         let storage: Arc<dyn Storage> = Arc::new(LocalFs::new(dir).expect("fs"));
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(16 << 20, budget);
         let mapping = Mapping::from_json(&json!({"properties": {
             "t": {"type": "keyword"},
@@ -1787,7 +1787,7 @@ mod tests {
 
     #[test]
     fn tables_survive_flush_merge_and_reopen() {
-        let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
+        let dir = std::env::temp_dir().join(format!("rdb-nested-{}", crate::util::new_id()));
         let idx = index(&dir);
         let (ak, cz, pk) = {
             let m = idx.mapping();
@@ -1899,7 +1899,7 @@ mod tests {
 
     #[test]
     fn nested_objects_are_limited_per_document() {
-        let dir = std::env::temp_dir().join(format!("cdb-nested-{}", crate::util::new_id()));
+        let dir = std::env::temp_dir().join(format!("rdb-nested-{}", crate::util::new_id()));
         let idx = index(&dir);
         if let Ok(mut s) = idx.settings.write() {
             std::sync::Arc::make_mut(&mut s)

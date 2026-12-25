@@ -1,9 +1,9 @@
 disallowed-types = [
-    { path = "std::collections::BTreeMap", reason = "use cdb_common::btree::BTreeMap: a refused allocation inside the standard one ends the process", allow-invalid = true },
-    { path = "std::collections::BTreeSet", reason = "use cdb_common::btree::BTreeSet: a refused allocation inside the standard one ends the process", allow-invalid = true },
+    { path = "std::collections::BTreeMap", reason = "use rdb_common::btree::BTreeMap: a refused allocation inside the standard one ends the process", allow-invalid = true },
+    { path = "std::collections::BTreeSet", reason = "use rdb_common::btree::BTreeSet: a refused allocation inside the standard one ends the process", allow-invalid = true },
 ]
 disallowed-methods = [
-    { path = "std::thread::spawn", reason = "use cdb_common::thread::spawn: the stack of the standard one is too small" },
-    { path = "std::thread::scope", reason = "use cdb_common::thread::scope: the stack of the standard one is too small" },
-    { path = "std::thread::Builder::new", reason = "use cdb_common::thread::Builder: the stack of the standard one is too small" },
+    { path = "std::thread::spawn", reason = "use rdb_common::thread::spawn: the stack of the standard one is too small" },
+    { path = "std::thread::scope", reason = "use rdb_common::thread::scope: the stack of the standard one is too small" },
+    { path = "std::thread::Builder::new", reason = "use rdb_common::thread::Builder: the stack of the standard one is too small" },
 ]

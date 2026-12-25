@@ -1,6 +1,6 @@
 //! Dense packing of fixed-width integers (0..=64 bits), least significant bits first.
 //! After the data, 8 bytes of padding are written so that unpacking can read 8 bytes at a time without branches.
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 
 pub const PAD: usize = 8;
 
@@ -235,7 +235,7 @@ mod tests {
         for width in 0..=64u32 {
             let mask = if width == 64 { !0u64 } else { (1u64 << width) - 1 };
             let vals: Vec<u64> = (0..300u64)
-                .map(|i| cdb_common::hash::hash_u64(i * 31 + width as u64) & mask)
+                .map(|i| rdb_common::hash::hash_u64(i * 31 + width as u64) & mask)
                 .collect();
             let mut buf = Vec::new();
             pack(&vals, width, &mut buf);

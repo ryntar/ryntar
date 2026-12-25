@@ -12,7 +12,7 @@
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::index::Docs;
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

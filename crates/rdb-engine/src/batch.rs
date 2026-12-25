@@ -6,8 +6,8 @@
 //!
 //! This is enough to later hand buffers to the Arrow C Data Interface without copying.
 use crate::schema::Value;
-use cdb_codec::Bitmap;
-use cdb_format::StrVec;
+use rdb_codec::Bitmap;
+use rdb_format::StrVec;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]

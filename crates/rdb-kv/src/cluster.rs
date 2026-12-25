@@ -229,7 +229,7 @@ impl crate::Kv {
         if v.is_some() {
             let k = self.clone();
             self.pub_fwd.call_once(|| {
-                let _ = cdb_common::thread::Builder::new()
+                let _ = rdb_common::thread::Builder::new()
                     .name("kv-pubfwd".into())
                     .spawn(move || fanout::run(k));
             });
@@ -562,7 +562,7 @@ pub mod fanout {
         }
         // (replies are read and dropped by a thread of the connection)
         let mut r = s.try_clone().ok()?;
-        let _ = cdb_common::thread::Builder::new()
+        let _ = rdb_common::thread::Builder::new()
             .name("kv-pubfwd-r".into())
             .spawn(move || {
                 let mut b = [0u8; 4096];
@@ -625,7 +625,7 @@ pub mod fanout {
                 conns.entry(a).or_insert_with_key(|a| {
                     let line = Arc::new(Line::default());
                     let (kv, a, l) = (kv.clone(), a.clone(), line.clone());
-                    let _ = cdb_common::thread::Builder::new()
+                    let _ = rdb_common::thread::Builder::new()
                         .name("kv-pubfwd-w".into())
                         .spawn(move || sender(kv, a, l));
                     To(line)

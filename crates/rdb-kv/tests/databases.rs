@@ -1,12 +1,12 @@
 //! Numbered databases after a restart. A test binary of its own: whether a database other than 0 is in use is
 //! remembered for the process.
-use cdb_kv::aof::Fsync;
-use cdb_kv::{Config, Server};
+use rdb_kv::aof::Fsync;
+use rdb_kv::{Config, Server};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 
-const DIR: &str = "CDB_KV_DATABASES_DIR";
+const DIR: &str = "RDB_KV_DATABASES_DIR";
 
 fn start(dir: PathBuf) -> Server {
     Server::start(Config {
@@ -32,7 +32,7 @@ fn run(s: &Server, commands: &str) -> String {
 #[ignore]
 fn child_writes() {
     let s = start(std::env::var_os(DIR).unwrap().into());
-    let save = std::env::var_os("CDB_KV_SAVE").is_some();
+    let save = std::env::var_os("RDB_KV_SAVE").is_some();
     let r = run(
         &s,
         &format!(
@@ -58,13 +58,13 @@ fn child_flushes() {
 fn flushdb_of_database_0_leaves_the_others_after_a_restart() {
     // (from a snapshot and from the journal)
     for save in [true, false] {
-        let d = std::env::temp_dir().join(format!("cdb-kv-databases-{}-{save}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("rdb-kv-databases-{}-{save}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         for name in ["child_writes", "child_flushes"] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
             child.args(["--exact", name, "--ignored"]).env(DIR, &d);
             if save {
-                child.env("CDB_KV_SAVE", "1");
+                child.env("RDB_KV_SAVE", "1");
             }
             assert!(child.status().unwrap().success(), "{name}, save: {save}");
         }

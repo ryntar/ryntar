@@ -294,14 +294,14 @@ pub fn now_ms() -> u128 {
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    static NODE: cdb_common::sync::OnceLock<[u8; 5]> = cdb_common::sync::OnceLock::new();
+    static NODE: rdb_common::sync::OnceLock<[u8; 5]> = rdb_common::sync::OnceLock::new();
     let node = NODE.get_or_init(|| {
         let ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let here = &SEQ as *const AtomicU64 as u64;
-        let h = cdb_common::hash::hash_u64(ns ^ ((std::process::id() as u64) << 32) ^ here.rotate_left(17));
+        let h = rdb_common::hash::hash_u64(ns ^ ((std::process::id() as u64) << 32) ^ here.rotate_left(17));
         let mut b = [0u8; 5];
         b.copy_from_slice(&h.to_be_bytes()[..5]);
         b
@@ -550,7 +550,7 @@ pub struct Groups {
     /// the bytes of the tables of one thread
     table: usize,
     /// copies that are not in use, with large tables
-    spare: cdb_common::sync::Mutex<Vec<regex::Regex>>,
+    spare: rdb_common::sync::Mutex<Vec<regex::Regex>>,
 }
 
 /// Bytes of all the copies that are kept for the next search.
@@ -567,7 +567,7 @@ pub struct Borrowed<'a> {
 /// and it takes no more than the tables, which have a limit.
 fn search<T>(f: impl FnOnce() -> T) -> T {
     crate::memgov::tick("regex");
-    cdb_common::sync::firm(f)
+    rdb_common::sync::firm(f)
 }
 
 /// An iterator over the matches of an expression, each found by a [`search`].
@@ -589,7 +589,7 @@ impl<I: Iterator> Iterator for Searches<I> {
 impl<I> Drop for Searches<I> {
     fn drop(&mut self) {
         // SAFETY: it is dropped here only, and not used after
-        cdb_common::sync::firm(|| unsafe { std::mem::ManuallyDrop::drop(&mut self.0) });
+        rdb_common::sync::firm(|| unsafe { std::mem::ManuallyDrop::drop(&mut self.0) });
     }
 }
 
@@ -695,7 +695,7 @@ impl Groups {
                 crate::memgov::made(self.table, "regex");
                 crate::memgov::granted(self.table);
                 // (a clone has tables of its own)
-                cdb_common::sync::firm(|| self.re.clone())
+                rdb_common::sync::firm(|| self.re.clone())
             })
         });
         Borrowed { of: self, re }
@@ -787,8 +787,8 @@ pub fn too_many_contexts(kind: &str, max: usize) -> crate::error::EsError {
 /// `action.destructive_requires_name` (default true, as in Elasticsearch 8+): deleting indices by wildcard
 /// or `_all` is refused. Set RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false to allow it.
 pub fn destructive_requires_name() -> bool {
-    static V: cdb_common::sync::LazyLock<bool> =
-        cdb_common::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
+    static V: rdb_common::sync::LazyLock<bool> =
+        rdb_common::sync::LazyLock::new(|| std::env::var("RYNTAR_DESTRUCTIVE_REQUIRES_NAME").as_deref() != Ok("false"));
     *V
 }
 
@@ -817,7 +817,7 @@ pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
 /// characters it carries 128 random bits drawn at process start. It never leaves the process — serialization
 /// strips it — so a document cannot contain it, and a string that merely looks similar is serialized as a string.
 pub fn raw_mark() -> &'static str {
-    static MARK: cdb_common::sync::LazyLock<String> = cdb_common::sync::LazyLock::new(|| {
+    static MARK: rdb_common::sync::LazyLock<String> = rdb_common::sync::LazyLock::new(|| {
         use std::hash::{BuildHasher, Hasher};
         // RandomState is seeded from the OS entropy source; each instance yields independent keys
         let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
@@ -966,15 +966,15 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
 /// in flight. A request over the budget waits up to 30 s for room, then — 429 es_rejected_execution_exception.
 /// A single request larger than the budget is admitted if there are no others in flight.
 pub struct Pressure {
-    used: cdb_common::sync::Mutex<usize>,
-    cv: cdb_common::sync::Condvar,
+    used: rdb_common::sync::Mutex<usize>,
+    cv: rdb_common::sync::Condvar,
     pub limit: std::sync::atomic::AtomicUsize,
     pub rejected: std::sync::atomic::AtomicU64,
 }
 
-pub static PRESSURE: cdb_common::sync::LazyLock<Pressure> = cdb_common::sync::LazyLock::new(|| Pressure {
-    used: cdb_common::sync::Mutex::new(0),
-    cv: cdb_common::sync::Condvar::new(),
+pub static PRESSURE: rdb_common::sync::LazyLock<Pressure> = rdb_common::sync::LazyLock::new(|| Pressure {
+    used: rdb_common::sync::Mutex::new(0),
+    cv: rdb_common::sync::Condvar::new(),
     limit: std::sync::atomic::AtomicUsize::new(512 << 20),
     rejected: std::sync::atomic::AtomicU64::new(0),
 });
@@ -1273,7 +1273,7 @@ mod tests {
         count_names(true);
         let mode = Clock::current();
         let all = |n: usize| {
-            cdb_common::thread::scope(|s| {
+            rdb_common::thread::scope(|s| {
                 s.spawn(move || mode.run(|| names_of_all(|| try_name_steps(n)).is_ok()))
                     .join()
                     .unwrap()

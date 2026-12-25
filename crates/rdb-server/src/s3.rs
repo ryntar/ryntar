@@ -12,7 +12,7 @@
 //!   repository settings. They are not logged and not part of any error.
 use crate::error::{EsError, EsResult};
 use crate::objstore::{validate_name, validate_prefix, ObjectStore, STATS};
-use cdb_common::sync::{Arc, LazyLock, Mutex};
+use rdb_common::sync::{Arc, LazyLock, Mutex};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;

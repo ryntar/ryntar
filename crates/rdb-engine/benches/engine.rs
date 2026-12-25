@@ -1,16 +1,16 @@
-use cdb_codec::compress::Compression;
-use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
-use cdb_engine::datagen::{GenSpec, COL_GROUP, COL_OWNER};
-use cdb_engine::expr::{CmpOp, CompiledExpr};
-use cdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::Value;
-use cdb_engine::segbuild::write_segment;
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Expr, Pred, SegmentView};
-use cdb_format::segment::WriteOpts;
-use cdb_format::storage::MemStorage;
-use cdb_format::{BlockCache, SegmentReader};
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use rdb_codec::compress::Compression;
+use rdb_engine::agg::{AggArg, AggFunc, AggSpec};
+use rdb_engine::datagen::{GenSpec, COL_GROUP, COL_OWNER};
+use rdb_engine::expr::{CmpOp, CompiledExpr};
+use rdb_engine::query::{exec_agg, exec_topn, AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::Value;
+use rdb_engine::segbuild::write_segment;
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::{Expr, Pred, SegmentView};
+use rdb_format::segment::WriteOpts;
+use rdb_format::storage::MemStorage;
+use rdb_format::{BlockCache, SegmentReader};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,7 +44,7 @@ fn bench(c: &mut Criterion) {
     );
     let cache = BlockCache::unbounded(2 << 30);
     let segs = vec![SegmentView::new(SegmentReader::open(st.clone(), "seg", cache).unwrap())];
-    let ctx = ExecCtx::for_tests(cdb_common::sysinfo::available_cpus());
+    let ctx = ExecCtx::for_tests(rdb_common::sysinfo::available_cpus());
     let ctx1 = ExecCtx::for_tests(1);
     let d = |i| g.double_col(i);
     let owner = |i: u32| Value::Str(format!("DO_{i:04}").into_bytes());

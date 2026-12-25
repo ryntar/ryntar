@@ -6,8 +6,8 @@ use crate::{
     api, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
     tls, util, vectors, ES_VERSION,
 };
-use cdb_common::log::{Level, Module};
-use cdb_common::sync::{Arc, Condvar, Mutex};
+use rdb_common::log::{Level, Module};
+use rdb_common::sync::{Arc, Condvar, Mutex};
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,7 +27,7 @@ enum Slot {
 
 static SLOT: Mutex<Slot> = Mutex::new(Slot::Free);
 
-fn slot() -> cdb_common::sync::MutexGuard<'static, Slot> {
+fn slot() -> rdb_common::sync::MutexGuard<'static, Slot> {
     SLOT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -91,12 +91,12 @@ impl Core {
         &self.api
     }
 
-    pub(crate) fn set_kv(&self, kv: Arc<cdb_kv::Kv>) -> Result<(), Arc<cdb_kv::Kv>> {
+    pub(crate) fn set_kv(&self, kv: Arc<rdb_kv::Kv>) -> Result<(), Arc<rdb_kv::Kv>> {
         self.api.kv.set(kv)
     }
 
     /// The kv module, when it is on (`/_kv`, `/_queue`).
-    pub(crate) fn kv(&self) -> Option<Arc<cdb_kv::Kv>> {
+    pub(crate) fn kv(&self) -> Option<Arc<rdb_kv::Kv>> {
         self.api.kv.get().cloned()
     }
 
@@ -123,12 +123,12 @@ impl Core {
     /// Runs a request. If a mapped file could not be read meanwhile, by this request or another, its answer may be
     /// made of zeros: it is an error, and the index of the file is closed.
     fn sound(&self, f: impl FnOnce() -> http::Response) -> http::Response {
-        let unread = cdb_format::faults::count();
+        let unread = rdb_format::faults::count();
         let r = f();
-        if cdb_format::faults::count() == unread {
+        if rdb_format::faults::count() == unread {
             return r;
         }
-        let files = cdb_format::faults::files();
+        let files = rdb_format::faults::files();
         let list: Vec<Arc<index::Index>> = self.api.cat().indices.values().cloned().collect();
         for f in &files {
             let of = |i: &&Arc<index::Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
@@ -242,10 +242,10 @@ impl Core {
         }
         if req.path == "/_prometheus/metrics" {
             let mut out = String::new();
-            cdb_common::metrics::METRICS
+            rdb_common::metrics::METRICS
                 .memory_used_bytes
                 .set(self.api.budget.used() as i64);
-            cdb_common::metrics::METRICS.render_prometheus(&mut out);
+            rdb_common::metrics::METRICS.render_prometheus(&mut out);
             obs::render(&mut out, &self.api.metric_gauges());
             return http::Response::text(200, out);
         }
@@ -462,7 +462,7 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
         .map(|(h, _)| h.trim_matches(['[', ']']))
         .is_some_and(|h| h == "localhost" || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()));
     if open && !loopback {
-        cdb_common::log!(Module::Core, Level::Warn,
+        rdb_common::log!(Module::Core, Level::Warn,
             "client API is open without authentication on a non-loopback address: restrict network access or configure credentials (RYNTAR_AUTH_FILE / RYNTAR_PASSWORD)";
             addr = addr);
     }
@@ -483,7 +483,7 @@ pub(crate) fn unpanicked<T>(f: impl FnOnce() -> crate::error::EsResult<T>) -> cr
 }
 
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, Error> {
-    cdb_common::thread::Builder::new()
+    rdb_common::thread::Builder::new()
         .name(name.into())
         .spawn(f)
         .map_err(|e| Error::Start(format!("cannot start the thread [{name}]: {e}")))
@@ -511,7 +511,7 @@ const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
 /// processes over one directory lost acknowledged writes (prod-test kill_two_nodes). The new process waits for the
 /// old one to exit.
 fn lock_data_dir(
-    storage: &dyn cdb_format::storage::Storage,
+    storage: &dyn rdb_format::storage::Storage,
     data: &std::path::Path,
 ) -> Result<Box<dyn std::any::Any + Send + Sync>, Error> {
     let end = Instant::now() + NODE_LOCK_WAIT;
@@ -519,9 +519,9 @@ fn lock_data_dir(
     loop {
         match storage.lock_exclusive("node.lock") {
             Ok(l) => return Ok(l),
-            Err(cdb_common::Error::Unavailable(_)) if Instant::now() < end => {
+            Err(rdb_common::Error::Unavailable(_)) if Instant::now() < end => {
                 if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-                    cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "data directory is locked by another process, waiting"; dir = data.display().to_string().as_str());
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "data directory is locked by another process, waiting"; dir = data.display().to_string().as_str());
                     said = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(200));
@@ -548,23 +548,23 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
     // buffer sizes and parallelism for this much memory, before anything is opened or built
-    let sizes = memgov::init(memory.limit, cdb_common::sysinfo::total_memory() as usize);
+    let sizes = memgov::init(memory.limit, rdb_common::sysinfo::total_memory() as usize);
     // the cache pool holds the block cache and the structure cache (index::STRUCTS, capped below)
-    let budget = cdb_common::mem::MemoryBudget::new(
+    let budget = rdb_common::mem::MemoryBudget::new(
         memory.limit,
         memory.block_cache + memory.limit * 45 / 100,
         memory.query,
         memory.ingest,
     );
-    cdb_common::metrics::METRICS.memory_limit_bytes.set(memory.limit as i64);
+    rdb_common::metrics::METRICS.memory_limit_bytes.set(memory.limit as i64);
     let data = cfg.data_dir.join("server");
     obs::set_data_dir(cfg.data_dir.clone());
     obs::set_slowlog_ms(cfg.slowlog_ms.unwrap_or(u64::MAX));
     obs::init_tracing(cfg.otlp_endpoint.take(), cfg.trace_sample, cfg.service_name.clone());
     // data persists across restarts: catalog + shard manifests (ADR-0027)
-    // (the part files of a segment are packed in one file: `cdb_format::pack`)
-    let storage: Arc<dyn cdb_format::storage::Storage> = Arc::new(cdb_format::pack::PackFs::new(
-        cdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
+    // (the part files of a segment are packed in one file: `rdb_format::pack`)
+    let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::pack::PackFs::new(
+        rdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
     ));
     let node_lock = lock_data_dir(storage.as_ref(), &data)?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
@@ -573,7 +573,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     index::STRUCTS.set_budget(budget.clone());
     // indexing buffers of all shards: 10% of the memory limit
     index::PENDING_BUDGET.store(sizes.pending, Ordering::Relaxed);
-    let cache = cdb_format::BlockCache::new(memory.block_cache, budget.clone());
+    let cache = rdb_format::BlockCache::new(memory.block_cache, budget.clone());
     let threads = if cfg.threads == 0 {
         std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
     } else {
@@ -704,7 +704,7 @@ impl Server {
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
         // below `read` the endpoints decide, as for a client with such a role
-        static LOW: cdb_common::sync::LazyLock<[Credential; 2]> = cdb_common::sync::LazyLock::new(|| {
+        static LOW: rdb_common::sync::LazyLock<[Credential; 2]> = rdb_common::sync::LazyLock::new(|| {
             [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
         });
         let caller = LOW.iter().find(|c| c.role == role);
@@ -777,7 +777,7 @@ impl Server {
                 .api
                 .load_catalog()
                 .map_err(|e| Error::Start(format!("load catalog: {}", e.reason)))?;
-            cdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64);
+            rdb_common::log!(Module::Core, Level::Info, "catalog loaded"; indices = n as u64, ms = t0.elapsed().as_millis() as u64);
             // files of a restore that was cut short (before the first write of the catalog)
             if let Err(e) = snaprestore::sweep_local(&core.api) {
                 snapshot::warn("cleaning up broken-off restores failed", &e);
@@ -786,7 +786,7 @@ impl Server {
             self.threads.push(spawn("catalog-saver", move || {
                 while !nap(Duration::from_millis(500), &quit) {
                     if let Err(e) = core.api.save_catalog() {
-                        cdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                        rdb_common::log!(Module::Core, Level::Warn, "catalog save failed"; error = e.reason.as_str());
                     }
                 }
             })?);
@@ -817,7 +817,7 @@ impl Server {
                 let n = cluster::Node::start(conf, core.api.clone(), cfg.data_dir.join("cluster"), self.stop.clone())
                     .map_err(|e| Error::Start(format!("cluster: {}", e.reason)))?;
                 let _ = core.api.node.set(n.clone());
-                cdb_common::log!(Module::Core, Level::Info, "cluster node started"; id = c.node_id.as_str(), roles = c.roles.as_str());
+                rdb_common::log!(Module::Core, Level::Info, "cluster node started"; id = c.node_id.as_str(), roles = c.roles.as_str());
                 Some(n)
             }
         };
@@ -831,7 +831,7 @@ impl Server {
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads
             .push(spawn("snapshot-janitor", move || snapshot::janitor(&core.api, &stop))?);
-        cdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), tls = cfg.tls.is_some(), version = ES_VERSION);
+        rdb_common::log!(Module::Core, Level::Info, "ryntar-server listening"; addr = cfg.http_addr.as_str(), tls = cfg.tls.is_some(), version = ES_VERSION);
         let listen = |e: std::io::Error| Error::Listen(format!("listen {}: {e}", cfg.http_addr));
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
         listener.set_nonblocking(true).map_err(listen)?;
@@ -844,7 +844,7 @@ impl Server {
             term.wait();
             let _ = leaving.set(Instant::now());
             if let Some(n) = node {
-                cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
+                rdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
                 n.drain(grace, || {
                     if let Some(kv) = core.kv() {
                         crate::kvglue::leave(&kv, &n);
@@ -853,7 +853,7 @@ impl Server {
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
                 if let Err(e) = core.flush() {
-                    cdb_common::log!(Module::Core, Level::Warn, "flush on shutdown failed"; error = e.as_str());
+                    rdb_common::log!(Module::Core, Level::Warn, "flush on shutdown failed"; error = e.as_str());
                 }
             }
             stop.store(true, Ordering::Relaxed);
@@ -884,7 +884,7 @@ impl Server {
                 server.expire_contexts();
                 for i in server.indices() {
                     if let Err(e) = unpanicked(|| i.tend_journal()) {
-                        cdb_common::log!(Module::Ingest, Level::Warn, "the journal cannot be written"; index = i.name.as_str(), error = e.reason.as_str());
+                        rdb_common::log!(Module::Ingest, Level::Warn, "the journal cannot be written"; index = i.name.as_str(), error = e.reason.as_str());
                     }
                     // (without a refresh of its own an index is written out all the same: what is acknowledged is in the
                     // memory only until then)
@@ -894,7 +894,7 @@ impl Server {
                     if t.elapsed() >= iv {
                         *t = Instant::now();
                         if let Err(e) = unpanicked(|| i.refresh_scheduled()) {
-                            cdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
+                            rdb_common::log!(Module::Ingest, Level::Warn, "background refresh failed"; index = i.name.as_str(), error = e.reason.as_str());
                         }
                     }
                 }
@@ -934,12 +934,12 @@ impl Server {
                             Ok(m) => {
                                 merged.fetch_or(m, Ordering::Relaxed);
                             }
-                            Err(e) => cdb_common::log!(Module::Ingest, Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str()),
+                            Err(e) => rdb_common::log!(Module::Ingest, Level::Warn, "background merge failed"; index = i.name.as_str(), error = e.reason.as_str()),
                         }
                     }
                 };
                 if due.len() > 1 && memgov::sizes().merge_shards > 1 {
-                    cdb_common::thread::scope(|sc| {
+                    rdb_common::thread::scope(|sc| {
                         sc.spawn(work);
                         work();
                     });
@@ -1063,7 +1063,7 @@ impl Core {
 }
 
 /// What the memory governor may ask of the server.
-struct Relief(cdb_common::sync::Weak<Core>);
+struct Relief(rdb_common::sync::Weak<Core>);
 
 impl memgov::Relief for Relief {
     fn held(&self) -> usize {
@@ -1106,7 +1106,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         if self.open {
             if let Err(e) = self.end() {
-                cdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
+                rdb_common::log!(Module::Core, Level::Error, "shutdown is not clean"; error = e.to_string().as_str());
             }
         }
     }
@@ -1120,12 +1120,12 @@ mod node_lock_tests {
     fn a_second_server_waits_for_the_data_directory() {
         let dir = std::env::temp_dir().join(format!("ryntar-node-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let st = cdb_format::storage::LocalFs::new(&dir).unwrap();
+        let st = rdb_format::storage::LocalFs::new(&dir).unwrap();
         let first = lock_data_dir(&st, &dir).unwrap();
-        let (tx, rx) = cdb_common::sync::mpsc::channel();
+        let (tx, rx) = rdb_common::sync::mpsc::channel();
         let d = dir.clone();
-        let t = cdb_common::thread::spawn(move || {
-            let st = cdb_format::storage::LocalFs::new(&d).unwrap();
+        let t = rdb_common::thread::spawn(move || {
+            let st = rdb_format::storage::LocalFs::new(&d).unwrap();
             let l = lock_data_dir(&st, &d);
             tx.send(()).unwrap();
             l.map(|_| ())

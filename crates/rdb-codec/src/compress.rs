@@ -1,6 +1,6 @@
 //! Common compression on top of the codecs: none / lz4 / zstd.
-pub use cdb_common::config::Compression;
-use cdb_common::{Error, Result};
+pub use rdb_common::config::Compression;
+use rdb_common::{Error, Result};
 
 /// Maximum size of a decompressed block (protection against "bombs" in corrupted files).
 pub const MAX_RAW: usize = 256 << 20;

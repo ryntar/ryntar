@@ -3,7 +3,7 @@
 //!
 //! Local time is represented as "milliseconds since the epoch of the wall clock": the instant that would
 //! show the same date and time in UTC. Rounding to days, months and so on happens on that number.
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 
 const HOUR: i64 = 3_600_000;
 const MINUTE: i64 = 60_000;

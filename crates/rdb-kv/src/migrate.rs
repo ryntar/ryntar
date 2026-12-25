@@ -139,7 +139,7 @@ impl Kv {
                 Owner::Other if at.elapsed() > Duration::from_secs(10) => match delete(self, m.from, m.to) {
                     Ok(_) => self.unblock(m.from, m.to, &m.token),
                     // (tried again soon)
-                    Err(e) => crate::cdb_log(&format!("kv: keys of slots that moved away are not deleted yet: {e:?}")),
+                    Err(e) => crate::rdb_log(&format!("kv: keys of slots that moved away are not deleted yet: {e:?}")),
                 },
                 // (long after the leader may still give the slots away)
                 Owner::Me if at.elapsed() > Duration::from_secs(120) => self.unblock(m.from, m.to, &m.token),

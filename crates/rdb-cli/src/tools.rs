@@ -1,17 +1,17 @@
 //! Commands `gen` (generate and load a test table) and `bench` (end-to-end measurements on a table).
-use cdb_common::config::{Config, IoMode};
-use cdb_common::hash::hash_u64;
-use cdb_common::mem::MemoryBudget;
-use cdb_common::{Error, Result};
-use cdb_engine::agg::{AggArg, AggFunc, AggSpec};
-use cdb_engine::datagen::{GenSpec, COL_GROUP, COL_OWNER};
-use cdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
-use cdb_engine::schema::Value;
-use cdb_engine::table::{Table, TableOptions};
-use cdb_engine::topn::{SortBy, SortSpec};
-use cdb_engine::{Expr, Pred};
-use cdb_format::storage::{LocalFs, Storage};
-use cdb_format::BlockCache;
+use rdb_common::config::{Config, IoMode};
+use rdb_common::hash::hash_u64;
+use rdb_common::mem::MemoryBudget;
+use rdb_common::{Error, Result};
+use rdb_engine::agg::{AggArg, AggFunc, AggSpec};
+use rdb_engine::datagen::{GenSpec, COL_GROUP, COL_OWNER};
+use rdb_engine::query::{AggQuery, ExecCtx, TopNQuery};
+use rdb_engine::schema::Value;
+use rdb_engine::table::{Table, TableOptions};
+use rdb_engine::topn::{SortBy, SortSpec};
+use rdb_engine::{Expr, Pred};
+use rdb_format::storage::{LocalFs, Storage};
+use rdb_format::BlockCache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -148,7 +148,7 @@ pub fn gen(cfg: &Config, f: &Flags) -> Result<()> {
             .filter(|s| *s < rows)
             .map(|s| (s, batch_rows.min(rows - s) as usize))
             .collect();
-        let errs: Vec<Result<()>> = cdb_common::thread::scope(|sc| {
+        let errs: Vec<Result<()>> = rdb_common::thread::scope(|sc| {
             let hs: Vec<_> = ranges
                 .iter()
                 .map(|(s, n)| {
@@ -594,7 +594,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         // parallel clients
         let clients = cfg.threads.max(1);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let conc: Vec<Result<Vec<f64>>> = cdb_common::thread::scope(|s| {
+        let conc: Vec<Result<Vec<f64>>> = rdb_common::thread::scope(|s| {
             let hs: Vec<_> = (0..clients)
                 .map(|c| {
                     let (stop, table) = (&stop, &table);
@@ -644,7 +644,7 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
         "\nMemory: tracker accounts for {} MB of the {} MB limit (block cache {} MB); peak process RSS {:.0} MB.",
         eng.budget.used() >> 20,
         eng.budget.limit() >> 20,
-        eng.budget.pool_used(cdb_common::mem::Pool::Cache) >> 20,
+        eng.budget.pool_used(rdb_common::mem::Pool::Cache) >> 20,
         peak_rss_mb()
     );
     if let Some(path) = f.get("json") {

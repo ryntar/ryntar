@@ -9,7 +9,7 @@
 use crate::compress::{self, Compression};
 use crate::int::{self, IntView};
 use crate::Rd;
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 use std::cell::RefCell;
 
 pub const T_ALP: u8 = 10;
@@ -424,14 +424,14 @@ mod tests {
     #[test]
     fn auto_picks_expected() {
         let decimals: Vec<f64> = (0..4000u64)
-            .map(|i| (cdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
+            .map(|i| (rdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
             .collect();
         assert_eq!(rt(&decimals, F64Scheme::Auto), T_ALP);
         let consts = vec![3.25; 1000];
         let t = rt(&consts, F64Scheme::Auto);
         assert!(t == T_ALP || t == T_INTBITS);
         let noise: Vec<f64> = (0..4000u64)
-            .map(|i| f64::from_bits(cdb_common::hash::hash_u64(i) >> 2))
+            .map(|i| f64::from_bits(rdb_common::hash::hash_u64(i) >> 2))
             .collect();
         let t = rt(&noise, F64Scheme::Auto);
         assert!(t == T_RAW || t == T_BSS || t == T_XOR, "{t}");
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn alp_is_compact() {
         let decimals: Vec<f64> = (0..65536u64)
-            .map(|i| (cdb_common::hash::hash_u64(i) % 100_000) as f64 / 100.0)
+            .map(|i| (rdb_common::hash::hash_u64(i) % 100_000) as f64 / 100.0)
             .collect();
         let mut buf = Vec::new();
         encode(&decimals, F64Scheme::Auto, Compression::None, &mut buf);

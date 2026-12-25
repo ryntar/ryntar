@@ -2,8 +2,8 @@
 //! for the object stores), TLS 1.2 and 1.3, certificates from PEM files that are read again when they change.
 use crate::http::Sock;
 use crate::settings::{Error, TlsConfig};
-use cdb_common::log::{Level, Module};
-use cdb_common::sync::{Arc, RwLock};
+use rdb_common::log::{Level, Module};
+use rdb_common::sync::{Arc, RwLock};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -229,7 +229,7 @@ impl Tls {
             Err(e) => {
                 // (an empty `seen` differs from every readable state: the next good read is taken)
                 if *seen != Files::default() {
-                    cdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str());
+                    rdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str());
                     *seen = Files::default();
                 }
                 return;
@@ -238,10 +238,10 @@ impl Tls {
         match build(&self.conf, &files) {
             Ok(a) => {
                 *self.active.write().unwrap_or_else(|p| p.into_inner()) = a;
-                cdb_common::log!(Module::Core, Level::Info, "TLS files reloaded"; cert = self.conf.cert.display().to_string().as_str());
+                rdb_common::log!(Module::Core, Level::Info, "TLS files reloaded"; cert = self.conf.cert.display().to_string().as_str());
             }
             Err(e) => {
-                cdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str())
+                rdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str())
             }
         }
         *seen = files;
@@ -393,7 +393,7 @@ fn timed_out(e: &std::io::Error) -> bool {
 impl crate::http::Slim for Conn {
     fn slim(&mut self) {
         if self.at == self.end {
-            cdb_common::thread::shed(&mut self.buf);
+            rdb_common::thread::shed(&mut self.buf);
         }
     }
 
@@ -521,7 +521,7 @@ mod tests {
         let handler: Handler = Arc::new(|r: &Request| Response::text(200, format!("{} {}", r.path, r.body.len())));
         let (gate, stop) = (Gate::new(limits), Arc::new(AtomicBool::new(false)));
         let (g, s) = (gate.clone(), stop.clone());
-        cdb_common::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
+        rdb_common::thread::spawn(move || http::serve(l, Some(tls), handler, g, s));
         Srv { addr, stop, gate }
     }
 

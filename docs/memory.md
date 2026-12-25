@@ -79,18 +79,18 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   the ceiling is refused, wherever it is made: the request unwinds and is answered with 429
   `circuit_breaking_exception`. This is what an exception of ClickHouse's `operator new` or an error of PostgreSQL's
   `palloc` does. It needs the alloc-error hook of the standard library, which is not stable: the small crate
-  `cdb-alloc` uses it, and `.cargo/config.toml` sets `RUSTC_BOOTSTRAP` for that crate alone.
+  `rdb-alloc` uses it, and `.cargo/config.toml` sets `RUSTC_BOOTSTRAP` for that crate alone.
 * **A request can be ended until it commits.** `memgov::request` begins it. What changes something others see
   (indices, the catalog, the state of the cluster, a key of kv) calls `memgov::commit` first. From there on nothing
   is refused, so all that may take much has to come before it. A request that only reads never commits.
 * **Parts after a commit** that change nothing are `guarded` again (the next document of a bulk, the writing of an
   answer). A step that changes something within a larger reading piece of work stands in `memgov::apart`.
-* **Critical sections** (`cdb_common::sync::firm`, the locks of data) are never left half way. What only orders
+* **Critical sections** (`rdb_common::sync::firm`, the locks of data) are never left half way. What only orders
   requests is a `Turn`, not a lock of data: one may be ended while it is held.
 * **What a change needs is had before it.** `memgov::reserve` counts what the change will take (a copy of a shared
   value, the room of a table that grows, the records of the journal) and refuses it while that is still possible.
   Tests watch how much a request takes after its commit (`watch_unstoppable`), and fail over a tenth of the memory.
-  `crates/cdb-server/tests/accounted.rs` compares, for each command and each kind of write request, what was asked for with
+  `crates/rdb-server/tests/accounted.rs` compares, for each command and each kind of write request, what was asked for with
   what the allocator gave: a new command needs a case there. A compare-and-set that lost changed nothing, so what follows
   it may be refused again (`memgov::if_unchanged`).
 * **Lists that grow by doubling** take twice all they hold for one more entry. A list that all requests share is looked at
@@ -107,7 +107,7 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   and never into trees of JSON values, which take up to seventy times as much; never with their text beside them. A new kind of metadata must not take more to read than it takes to keep.
 * **Shared pools** do not mix pieces of work: a thread that waits for a part takes up whatever its pool has. Each
   merge and each request of another node has a pool of its own (`pools`).
-* **kv commands** are requests too (`cdb_kv::refuse`): one is refused before its first change of a key, or not at
+* **kv commands** are requests too (`rdb_kv::refuse`): one is refused before its first change of a key, or not at
   all. Commands that take less than 128 KB never are, so those that free memory work when it is short. A command
   first plans: it reads, makes its records and its reply, reserves the room; then it changes. Long replies go to the
   socket in pieces.
@@ -118,7 +118,7 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   one client that does not read may be a thousand. With every message all that waits is held against the memory there
   is, and where that is short the client goes for whom most waits (`refuse::clogged`). A connection gives back the
   buffers of a long pipeline as soon as it waits for its client.
-* **What connections hold is counted where it is taken** (`cdb_common::holders`), not declared where they wait: there are
+* **What connections hold is counted where it is taken** (`rdb_common::holders`), not declared where they wait: there are
   too many such places, and one was missing in each review. The allocator adds what the thread of a connection takes to
   the connection, of HTTP and of kv alike. A connection is looked at where it takes something in from its client: while
   memory is short and others hold much, one that would hold more than its share is refused. Those that hold the most are
@@ -131,9 +131,9 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   parameters and headers are counted before they are taken apart, for they take many times the bytes they came in.
 * **A thread keeps the pages of its stack.** What went deep once (a script, a nested query) would stay with an idle
   connection until it ends, counted nowhere: before it waits for its client it gives them back
-  (`cdb_common::thread::shed_stack`).
+  (`rdb_common::thread::shed_stack`).
 * **What the threads have not counted yet** is some 32 MB for all of them, whatever their number
-  (`cdb_common::thread::share`), and a thread that ends counts its rest.
+  (`rdb_common::thread::share`), and a thread that ends counts its rest.
 * **A search index that is built for a query** is memory of that command, not of a cache: it is not counted against
   `maxmemory` until it is kept, and is kept only where there is room.
 * **Work that grows with two lists at once** (index patterns against those of other templates, words against the
@@ -143,10 +143,10 @@ The rules, for whoever changes the code. The module `memgov` has the details.
   threads of the pool; whoever starts parallel work runs its parts in it.
 * **The state of the cluster has a limit,** of which the server's own documents may take all and those of clients seven
   eighths. A long phase of a lifecycle policy is there once for all indices that are in it, not in each of them.
-* **Ordered maps** are those of `cdb_common::btree`. One of the standard library that is left in the middle of an
+* **Ordered maps** are those of `rdb_common::btree`. One of the standard library that is left in the middle of an
   insertion ends the process; `clippy.toml` of the server and of the kv module keeps it out.
 
-`crates/cdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
+`crates/rdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
 size, and starts each again over its files. Whatever is added to the API and can be made long gets an attack there.
 
 ## At normal memory

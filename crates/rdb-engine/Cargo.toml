@@ -1,14 +1,14 @@
 [package]
 license.workspace = true
-name = "cdb-engine"
+name = "rdb-engine"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 libc.workspace = true
-cdb-common.workspace = true
-cdb-codec.workspace = true
-cdb-format.workspace = true
+rdb-common.workspace = true
+rdb-codec.workspace = true
+rdb-format.workspace = true
 roaring.workspace = true
 rayon.workspace = true
 serde.workspace = true

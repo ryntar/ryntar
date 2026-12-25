@@ -4,7 +4,7 @@
 //! look-arounds are dropped and atomic groups become plain groups, which only matters for rare inputs.
 //! A pattern that is not in the library is an error, as in Elasticsearch.
 
-use cdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
+use rdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::collections::HashMap;
 
 use regex::Regex;
@@ -305,7 +305,7 @@ mod tests {
         };
         let (first, second) = (make(), make());
         for (a, b) in first.iter().zip(&second) {
-            assert!(cdb_common::sync::Arc::ptr_eq(a, b));
+            assert!(rdb_common::sync::Arc::ptr_eq(a, b));
         }
     }
 

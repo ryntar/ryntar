@@ -3,7 +3,7 @@
 //! that program next to the Elasticsearch ones.
 //!
 //! ```no_run
-//! use cdb_server::{Config, Response, Server};
+//! use rdb_server::{Config, Response, Server};
 //!
 //! let server = Server::builder(Config {
 //!     data_dir: "./data".into(),
@@ -13,13 +13,13 @@
 //! .route("GET", "/shop/products/{id}", |req| {
 //!     // runs in this process, with the permissions of the client that called the route
 //!     let id = req.path_param("id").unwrap_or_default();
-//!     req.database().request("GET", &format!("/products/_doc/{}", cdb_server::encode_segment(id)), "")
+//!     req.database().request("GET", &format!("/products/_doc/{}", rdb_server::encode_segment(id)), "")
 //! })
 //! .start()?;
 //! println!("listening on {}", server.addr());
 //! // ... until the program wants to end:
 //! server.shutdown()?;
-//! # Ok::<(), cdb_server::Error>(())
+//! # Ok::<(), rdb_server::Error>(())
 //! ```
 //!
 //! # Routes
@@ -43,8 +43,8 @@
 //! pages off and gives [`Config::release_memory`], without which memory the program's allocator keeps after it was
 //! freed counts as used. So that a request which takes more memory than there is ends with an error, and not the whole
 //! program, two things are needed: the global allocator is an [`Allocator`] around the one of your choice, and the
-//! program is built with `RUSTC_BOOTSTRAP=cdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
-//! lets one small crate, `cdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
+//! program is built with `RUSTC_BOOTSTRAP=rdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
+//! lets one small crate, `rdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
 //! The library writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and

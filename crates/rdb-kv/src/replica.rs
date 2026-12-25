@@ -143,7 +143,7 @@ impl Kv {
                 Ok(()) => fails = 0,
                 Err(e) => {
                     if fails == 0 {
-                        crate::cdb_log(&format!("kv: replication from {primary}: {e}"));
+                        crate::rdb_log(&format!("kv: replication from {primary}: {e}"));
                     }
                     fails += 1;
                 }
@@ -264,7 +264,7 @@ impl Kv {
                         return Err(e);
                     }
                 }
-                crate::cdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
+                crate::rdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }
             _ => return Err(format!("RYNTAR.SYNC: {head_line}")),
@@ -471,7 +471,7 @@ impl Spool {
         let mut f = std::fs::File::create_new(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (kv, l, d) = (kv.clone(), len.clone(), done.clone());
-        let job = cdb_common::thread::Builder::new()
+        let job = rdb_common::thread::Builder::new()
             .name("kv-repl-spool".into())
             .spawn(move || {
                 let mut out = Vec::new();
@@ -484,7 +484,7 @@ impl Spool {
                     if off - checked >= 16 << 20 {
                         checked = off;
                         if nearly_full(&f) {
-                            crate::cdb_log("kv: the disk is nearly full: the records for a new replica are not kept");
+                            crate::rdb_log("kv: the disk is nearly full: the records for a new replica are not kept");
                             return l.store(u64::MAX, Relaxed);
                         }
                     }
@@ -581,7 +581,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         );
         return;
     }
-    cdb_common::holders::keep();
+    rdb_common::holders::keep();
     let mut spool = None;
     // (the replica is told the history once: when it gets another name, as after a promotion here, the replica has to
     // come again. With the old name it would not be taken for one that has the records of this node)
@@ -608,14 +608,14 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             let (dump, o, id) = match kv.begin_sync() {
                 Ok(s) => s,
                 Err(e) => {
-                    crate::cdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
+                    crate::rdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
                     return;
                 }
             };
             spool = match Spool::start(kv, o) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    crate::cdb_log(&format!("kv: the records for a new replica cannot be kept: {e}"));
+                    crate::rdb_log(&format!("kv: the records for a new replica cannot be kept: {e}"));
                     return;
                 }
             };
@@ -627,7 +627,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 Ok(n)
             };
             // (a replica waits 10 s for a sign of life)
-            let len = cdb_common::thread::scope(|sc| {
+            let len = rdb_common::thread::scope(|sc| {
                 let job = sc.spawn(write);
                 let mut t = Instant::now();
                 while !job.is_finished() {
@@ -643,7 +643,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             let len = match len {
                 Ok(n) => n,
                 Err(e) => {
-                    crate::cdb_log(&format!("kv: the dump for a replica cannot be written: {e}"));
+                    crate::rdb_log(&format!("kv: the dump for a replica cannot be written: {e}"));
                     return;
                 }
             };
@@ -679,7 +679,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             return;
         };
         let _ = r.set_read_timeout(Some(Duration::from_millis(250)));
-        cdb_common::thread::Builder::new()
+        rdb_common::thread::Builder::new()
             .name("kv-repl-acks".into())
             .spawn(move || {
                 let mut buf = Vec::new();
@@ -728,7 +728,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
         match s.send(kv, &mut w) {
             Ok(n) => off += n,
             Err(e) => {
-                crate::cdb_log(&format!("kv: a replica did not take its keys: {e}"));
+                crate::rdb_log(&format!("kv: a replica did not take its keys: {e}"));
                 ok = false;
             }
         }

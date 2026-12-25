@@ -5,7 +5,7 @@
 //! stay unparsed as [`RawValue`].
 //!
 //! ```no_run
-//! # async fn demo() -> Result<(), ryntar_client::Error> {
+//! # async fn demo() -> Result<(), rdb_client::Error> {
 //! use serde::Deserialize;
 //! use std::borrow::Cow;
 //!
@@ -16,7 +16,7 @@
 //!     population: u64,
 //! }
 //!
-//! let ryntar = ryntar_client::Client::new("http://127.0.0.1:9200")?;
+//! let ryntar = rdb_client::Client::new("http://127.0.0.1:9200")?;
 //! let resp = ryntar
 //!     .search("cities", &serde_json::json!({"size": 10, "_source": ["name", "population"]}))
 //!     .await?;

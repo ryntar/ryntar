@@ -216,7 +216,7 @@ fn privileges_to_check_are_counted() {
 }
 
 /// The files of a server that was killed: what was written, without the last save of the catalog.
-fn restarted(storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>) -> Server {
+fn restarted(storage: &rdb_common::sync::Arc<dyn rdb_format::storage::Storage>) -> Server {
     let s = crate::oracle::server_on(storage.clone());
     s.load_catalog().unwrap();
     s
@@ -226,8 +226,8 @@ fn restarted(storage: &cdb_common::sync::Arc<dyn cdb_format::storage::Storage>) 
 /// name, and the next new field got the column of the old one.
 #[test]
 fn a_crash_keeps_the_columns_of_new_fields() {
-    let storage: cdb_common::sync::Arc<dyn cdb_format::storage::Storage> =
-        cdb_common::sync::Arc::new(cdb_format::storage::MemStorage::default());
+    let storage: rdb_common::sync::Arc<dyn rdb_format::storage::Storage> =
+        rdb_common::sync::Arc::new(rdb_format::storage::MemStorage::default());
     let s = crate::oracle::server_on(storage.clone());
     good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
     good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);
@@ -1183,7 +1183,7 @@ fn one_of_two_changes_of_a_version_is_refused() {
     for round in 0..20 {
         let url = format!("PUT /_ingest/pipeline/p{round}");
         good(&s, &url, r#"{"version":1,"processors":[]}"#);
-        let done: Vec<u16> = cdb_common::thread::scope(|t| {
+        let done: Vec<u16> = rdb_common::thread::scope(|t| {
             let each: Vec<_> = (0..4)
                 .map(|i| {
                     let (s, url) = (&s, &url);
@@ -2410,8 +2410,8 @@ fn vectors_of_infinite_length_are_refused() {
 /// that had no time; the vectors were not looked at for the time at all, nor the filters for the limits of a query.
 #[test]
 fn a_knn_section_tells_of_the_shards_that_failed() {
-    let storage: std::sync::Arc<dyn cdb_format::storage::Storage> =
-        std::sync::Arc::new(cdb_format::storage::MemStorage::new());
+    let storage: std::sync::Arc<dyn rdb_format::storage::Storage> =
+        std::sync::Arc::new(rdb_format::storage::MemStorage::new());
     let s = crate::oracle::server_on(storage.clone());
     let map = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"v":{"type":"dense_vector","dims":2,
         "similarity":"l2_norm","index_options":{"type":"flat"}},"k":{"type":"keyword"}}}}"#;

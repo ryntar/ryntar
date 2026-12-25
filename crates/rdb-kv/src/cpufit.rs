@@ -63,7 +63,7 @@ pub fn start(kv: Arc<crate::Kv>) {
         cpus.len()
     );
     choose(chosen);
-    let _ = cdb_common::thread::Builder::new()
+    let _ = rdb_common::thread::Builder::new()
         .name("kv-cpufit".into())
         .spawn(move || {
             let mut mine = 0;
@@ -90,7 +90,7 @@ fn choose(set: Vec<usize>) {
 #[cfg(target_os = "linux")]
 fn quota() -> Option<usize> {
     // (cgroup v2, then v1)
-    let (q, p) = match cdb_common::sysinfo::cpu_quota() {
+    let (q, p) = match rdb_common::sysinfo::cpu_quota() {
         Some(q) => (q, 1.0),
         None => {
             let q = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").ok()?;

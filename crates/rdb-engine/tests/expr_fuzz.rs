@@ -1,8 +1,8 @@
 //! Deterministic fuzz of the expression engine on stable (a mirror of the `expr_eval` fuzz target): random trees,
 //! data with NaN, infinities, −0, denormals and null; the vector result is compared
-//! bit for bit with the row-by-row reference. Iteration count: `CDB_FUZZ_ITERS` (default 3000).
-use cdb_common::hash::hash_u64;
-use cdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
+//! bit for bit with the row-by-row reference. Iteration count: `RDB_FUZZ_ITERS` (default 3000).
+use rdb_common::hash::hash_u64;
+use rdb_engine::expr::{eval_scalar, CmpOp, CompiledExpr, Expr, ScalarVal, SliceSource};
 
 fn build(d: &mut &[u8], depth: u32) -> Expr {
     let Some((&b, rest)) = d.split_first() else {
@@ -35,7 +35,7 @@ fn build(d: &mut &[u8], depth: u32) -> Expr {
 
 #[test]
 fn random_expressions_with_special_values_match_scalar() {
-    let iters: u64 = std::env::var("CDB_FUZZ_ITERS")
+    let iters: u64 = std::env::var("RDB_FUZZ_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3000);
@@ -91,7 +91,7 @@ fn random_expressions_with_special_values_match_scalar() {
 fn very_deep_expression_does_not_overflow_the_stack() {
     let depth = 300_000u32;
     // run in a thread with a small stack: a recursive implementation would certainly fail here
-    cdb_common::thread::Builder::new()
+    rdb_common::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut e = Expr::col(0);

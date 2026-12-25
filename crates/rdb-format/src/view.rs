@@ -1,6 +1,6 @@
 //! Bounds-checked little-endian readers over a byte slice (typically `Storage::map` bytes).
 //! Every reader returns `Error::Corrupt` instead of panicking, including when `off + len` overflows.
-use cdb_common::{Error, Result};
+use rdb_common::{Error, Result};
 
 /// `buf[off..off + len]`, or a corruption error if the range does not lie within `buf`.
 #[inline]

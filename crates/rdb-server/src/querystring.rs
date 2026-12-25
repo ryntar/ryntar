@@ -15,7 +15,7 @@
 use crate::error::{EsError, EsResult};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::query::{Fuzz, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use serde_json::{json, Value as J};
 
 /// Fields a default-field pattern may expand to (the Elasticsearch limit derives from

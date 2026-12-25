@@ -1,8 +1,8 @@
 //! Text: UTF-8 validation on load, NFC normalization, interfaces for comparison rules and tokenizers.
 //! Language-specific tokenizers are not implemented here — only extension points.
-use cdb_codec::Bitmap;
-use cdb_common::{Error, Result};
-use cdb_format::StrVec;
+use rdb_codec::Bitmap;
+use rdb_common::{Error, Result};
+use rdb_format::StrVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;

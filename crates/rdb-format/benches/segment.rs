@@ -1,9 +1,9 @@
-use cdb_codec::compress::Compression;
-use cdb_common::hash::hash_u64;
-use cdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
-use cdb_format::storage::{LocalFs, MemStorage, Storage};
-use cdb_format::{BlockCache, StrVec};
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use rdb_codec::compress::Compression;
+use rdb_common::hash::hash_u64;
+use rdb_format::segment::{KeywordOpts, SegmentReader, SegmentWriter, WriteOpts};
+use rdb_format::storage::{LocalFs, MemStorage, Storage};
+use rdb_format::{BlockCache, StrVec};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,7 +53,7 @@ fn bench(c: &mut Criterion) {
     g.finish();
 
     // open a wide segment and access one column out of 2000
-    let dir = std::env::temp_dir().join(format!("cdb-bench-seg-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rdb-bench-seg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for (label, mmap) in [("pread", false), ("mmap", true)] {
         let fs = Arc::new(LocalFs::with_options(&dir, mmap, false).unwrap());

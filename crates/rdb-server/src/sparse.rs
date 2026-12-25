@@ -8,7 +8,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Seg, SegState};
 use crate::mapping::FieldDef;
 use crate::query::{feature_value, Res, ShardCtx, Q};
-use cdb_common::sync::Arc;
+use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;

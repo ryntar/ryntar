@@ -12,12 +12,12 @@
 use crate::cache::{BlockCache, CacheKey};
 use crate::storage::{Storage, StorageWrite};
 use crate::strvec::StrVec;
-use cdb_codec::compress::{self, Compression};
-use cdb_codec::{encode_block_f64, encode_block_i64, Bitmap, BlockStats, EncodedBlock, Kind, Rd};
-use cdb_common::hash::hash_bytes;
-use cdb_common::metrics::METRICS;
-use cdb_common::sync::Arc;
-use cdb_common::{Error, Result};
+use rdb_codec::compress::{self, Compression};
+use rdb_codec::{encode_block_f64, encode_block_i64, Bitmap, BlockStats, EncodedBlock, Kind, Rd};
+use rdb_common::hash::hash_bytes;
+use rdb_common::metrics::METRICS;
+use rdb_common::sync::Arc;
+use rdb_common::{Error, Result};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -902,7 +902,7 @@ pub struct ColumnMeta {
     pub blocks: Vec<BlockMeta>,
     pub kw: Option<KwMeta>,
     /// Dictionary index (first keys of chunks) — loaded once and lives together with the metadata.
-    dict_index: cdb_common::sync::OnceLock<Arc<DictIndex>>,
+    dict_index: rdb_common::sync::OnceLock<Arc<DictIndex>>,
 }
 
 #[derive(Debug)]
@@ -967,7 +967,7 @@ pub struct SegmentReader {
     /// Own file handle (if the storage provides one): reads without path lookup and shared locks.
     file: Option<Arc<dyn crate::storage::ReadAt>>,
     /// Column metadata: loaded on first access and read without locks afterwards.
-    metas: Vec<cdb_common::sync::OnceLock<Arc<ColumnMeta>>>,
+    metas: Vec<rdb_common::sync::OnceLock<Arc<ColumnMeta>>>,
     /// Metadata bytes accounted in the memory budget (returned when the segment is closed).
     pinned: std::sync::atomic::AtomicUsize,
 }
@@ -1080,7 +1080,7 @@ impl SegmentReader {
             prev = Some(ent.id);
             dir.push(ent);
         }
-        let file_id = hash_bytes(path.as_bytes()) ^ cdb_common::hash::hash_u64(size ^ ((dir_crc as u64) << 32));
+        let file_id = hash_bytes(path.as_bytes()) ^ rdb_common::hash::hash_u64(size ^ ((dir_crc as u64) << 32));
         Ok(Arc::new(SegmentReader {
             storage,
             path: path.to_string(),
@@ -1089,7 +1089,7 @@ impl SegmentReader {
             block_rows,
             num_rows,
             data_end: dir_off,
-            metas: (0..dir.len()).map(|_| cdb_common::sync::OnceLock::new()).collect(),
+            metas: (0..dir.len()).map(|_| rdb_common::sync::OnceLock::new()).collect(),
             pinned: std::sync::atomic::AtomicUsize::new(cache.pin(dir.len() * 40 + 256)),
             dir,
             file,
@@ -1165,7 +1165,7 @@ impl SegmentReader {
         }
         let t = Instant::now();
         let b = self.read_raw(off, len)?;
-        cdb_common::stage::add(cdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
+        rdb_common::stage::add(rdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         if crc(&b) != want_crc {
             METRICS.checksum_failures_total.inc();
             return Err(Error::corrupt(format!(
@@ -1244,7 +1244,7 @@ impl SegmentReader {
             ty: ent.ty,
             blocks,
             kw,
-            dict_index: cdb_common::sync::OnceLock::new(),
+            dict_index: rdb_common::sync::OnceLock::new(),
         });
         if self.metas[di].set(m).is_ok() {
             self.pin(96 + nblocks * std::mem::size_of::<BlockMeta>());
@@ -1266,7 +1266,7 @@ impl SegmentReader {
         METRICS.blocks_read_total.inc();
         let t = Instant::now();
         let blk = Arc::new(EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?);
-        cdb_common::stage::add(cdb_common::stage::Stage::Decode, t.elapsed().as_nanos() as u64);
+        rdb_common::stage::add(rdb_common::stage::Stage::Decode, t.elapsed().as_nanos() as u64);
         self.cache.insert(key, blk.clone(), blk.heap_bytes());
         Ok(blk)
     }
@@ -1347,7 +1347,7 @@ impl SegmentReader {
             return Ok(Some(h));
         }
         let all = self.dict_all(meta)?;
-        let h: Arc<Vec<u64>> = Arc::new(all.iter().map(cdb_common::hash::hash_bytes).collect());
+        let h: Arc<Vec<u64>> = Arc::new(all.iter().map(rdb_common::hash::hash_bytes).collect());
         self.cache.insert(key, h.clone(), 32 + n * 8);
         Ok(Some(h))
     }
@@ -1584,7 +1584,7 @@ impl SegmentReader {
         }
         let t = Instant::now();
         let o = self.read_raw(inv_off + code as u64 * 8, 16)?;
-        cdb_common::stage::add(cdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
+        rdb_common::stage::add(rdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         let mut r = Rd::new(&o);
         let (s, e) = (r.u64()?, r.u64()?);
         if s < (kw.dict_count as u64 + 1) * 8 || e < s + 4 || e > inv_len || e - s > (1 << 30) {

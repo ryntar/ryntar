@@ -21,8 +21,8 @@ use crate::index::{Index, ParsedDoc, SegState, Val};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{Res, ShardCtx, Q};
 use crate::search::{SearchReq, ShardExec, SourceFilter};
-use cdb_common::sync::{Arc, Mutex};
-use cdb_format::storage::Storage;
+use rdb_common::sync::{Arc, Mutex};
+use rdb_format::storage::Storage;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashMap;
@@ -1385,7 +1385,7 @@ struct VecWriter<'a> {
     storage: &'a dyn Storage,
     path: String,
     graphs_path: String,
-    w: Option<Box<dyn cdb_format::storage::StorageWrite>>,
+    w: Option<Box<dyn rdb_format::storage::StorageWrite>>,
     pos: u64,
     dirs: Vec<VecDir>,
     /// encoded graphs by column, written to `{base}.vgr`
@@ -1620,10 +1620,10 @@ pub fn queue_missing(seg: &crate::index::Seg, mapping: &crate::mapping::Mapping)
 /// when done: a flush (and a refresh waiting for it) does not wait for them, and until then the segment is
 /// scanned exactly. A segment merged away in the meantime is skipped (its vector file is gone). One that is refused for
 /// want of memory is tried again later.
-static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Sender<(GraphJob, Vec<VecDir>)>>> =
-    cdb_common::sync::LazyLock::new(|| {
-        let (tx, rx) = cdb_common::sync::mpsc::channel::<(GraphJob, Vec<VecDir>)>();
-        let _ = cdb_common::thread::Builder::new()
+static GRAPH_JOBS: rdb_common::sync::LazyLock<Mutex<rdb_common::sync::mpsc::Sender<(GraphJob, Vec<VecDir>)>>> =
+    rdb_common::sync::LazyLock::new(|| {
+        let (tx, rx) = rdb_common::sync::mpsc::channel::<(GraphJob, Vec<VecDir>)>();
+        let _ = rdb_common::thread::Builder::new()
             .name("vector-graphs".into())
             .spawn(move || {
                 let mut again: std::collections::VecDeque<(Instant, GraphJob, usize)> = Default::default();
@@ -1632,7 +1632,7 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
                     let server = || SERVERS.load(std::sync::atomic::Ordering::SeqCst);
                     let (mut job, dirs, of) = match rx.recv_timeout(wait.unwrap_or(Duration::from_secs(3600))) {
                         Ok((job, dirs)) => (job, Some(dirs), server()),
-                        Err(cdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(rdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                         Err(_) => match again.pop_front() {
                             Some((_, job, of)) => {
                                 // (counted before the look at the server: that waits for those that are counted)
@@ -1668,7 +1668,7 @@ static GRAPH_JOBS: cdb_common::sync::LazyLock<Mutex<cdb_common::sync::mpsc::Send
                         Err(e) => {
                             let _ = job.storage.delete(&format!("{}vgr.tmp", job.base));
                             if let Some(dirs) = &dirs {
-                                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "a segment has no graph of its vectors yet"; segment = job.base.as_str(), error = e.reason.as_str());
+                                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a segment has no graph of its vectors yet"; segment = job.base.as_str(), error = e.reason.as_str());
                                 job.without_vectors(dirs);
                             }
                             again.push_back((Instant::now() + GRAPH_AGAIN, job, of));
@@ -4897,7 +4897,7 @@ mod tests {
 
     /// A storage in memory, for the round trip of a `.vec` file.
     fn mem() -> Arc<dyn Storage> {
-        Arc::new(cdb_format::storage::MemStorage::default())
+        Arc::new(rdb_format::storage::MemStorage::default())
     }
 
     #[test]

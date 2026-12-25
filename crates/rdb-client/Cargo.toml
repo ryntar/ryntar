@@ -1,5 +1,5 @@
 [package]
-name = "ryntar-client"
+name = "rdb-client"
 description = "Small typed client for Ryntar search: responses are read straight into your structs"
 version.workspace = true
 edition.workspace = true

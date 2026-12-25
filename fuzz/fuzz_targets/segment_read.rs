@@ -1,6 +1,6 @@
 #![no_main]
-use cdb_format::storage::{MemStorage, Storage};
-use cdb_format::{BlockCache, SegmentReader};
+use rdb_format::storage::{MemStorage, Storage};
+use rdb_format::{BlockCache, SegmentReader};
 use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 

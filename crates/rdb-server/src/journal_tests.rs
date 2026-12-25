@@ -3,9 +3,9 @@
 use crate::api::{Server, ServerConf};
 use crate::btree::BTreeMap;
 use crate::http::Request;
-use cdb_common::sync::Arc;
-use cdb_format::cache::BlockCache;
-use cdb_format::storage::{FaultyStorage, LocalFs, Storage};
+use rdb_common::sync::Arc;
+use rdb_format::cache::BlockCache;
+use rdb_format::storage::{FaultyStorage, LocalFs, Storage};
 use serde_json::{json, Value as J};
 use std::path::{Path, PathBuf};
 
@@ -53,7 +53,7 @@ struct S(Server);
 
 impl S {
     fn on(storage: Arc<dyn Storage>, journaled: bool) -> S {
-        let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, 256 << 20);
         let cache = BlockCache::new(64 << 20, budget.clone());
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
         let conf = ServerConf {
@@ -476,7 +476,7 @@ fn clients_side_by_side() {
     s.ok("PUT", "/t", json!({"settings": {"number_of_shards": 3}}));
     let gate = std::sync::RwLock::new(());
     let done = std::sync::Mutex::new(BTreeMap::<String, u64>::new());
-    cdb_common::thread::scope(|sc| {
+    rdb_common::thread::scope(|sc| {
         for c in 0..6u64 {
             let (s, gate, done) = (&s, &gate, &done);
             sc.spawn(move || {

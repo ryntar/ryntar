@@ -46,7 +46,7 @@ use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
 use crate::vix::f64_key;
-use cdb_common::sync::{Arc, Mutex};
+use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
 

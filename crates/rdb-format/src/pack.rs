@@ -10,8 +10,8 @@
 //! `{base}` when the pack has it. Files written after the pack (a text index built on first use) stay files
 //! of their own; a member and a file of the same name do not occur together for long, and the file wins.
 use crate::storage::{Append, Mapped, ReadAt, Storage, StorageWrite};
-use cdb_common::sync::{Arc, RwLock};
-use cdb_common::{Error, Result};
+use rdb_common::sync::{Arc, RwLock};
+use rdb_common::{Error, Result};
 use std::collections::HashMap;
 
 const MAGIC: &[u8; 8] = b"RPCK0001";

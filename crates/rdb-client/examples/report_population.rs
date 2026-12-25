@@ -4,8 +4,8 @@
 //! a few hundred bytes whatever the size of the index. This is the first thing to reach for in a report —
 //! adding up thousands of documents in the site is the expensive way.
 //!
-//!     cargo run -p ryntar-client --example report_population -- http://127.0.0.1:9200
-use ryntar_client::{Buckets, Client, Error, Metric};
+//!     cargo run -p rdb-client --example report_population -- http://127.0.0.1:9200
+use rdb_client::{Buckets, Client, Error, Metric};
 use serde::Deserialize;
 use serde_json::json;
 use std::borrow::Cow;

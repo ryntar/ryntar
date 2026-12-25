@@ -1,8 +1,8 @@
 //! Streams: an ordered log of entries with ids `ms-seq`, and consumer groups that deliver each entry until it is
 //! acknowledged.
 use crate::types::Bytes;
-use cdb_common::btree::{BTreeMap, BTreeSet};
 use indexmap::IndexMap;
+use rdb_common::btree::{BTreeMap, BTreeSet};
 
 use std::ops::Bound;
 use std::sync::Arc;
