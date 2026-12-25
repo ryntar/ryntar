@@ -466,4 +466,69 @@ mod tests {
         assert!(r.blocks.len() < 3 && r.len() == N / 100);
         assert!(r.iter().cloned().eq((0..N).step_by(100).map(item)));
     }
+
+    /// Adding and removing in many blocks, at any place, at the ends and with few scores: as a sorted set has it.
+    #[test]
+    fn many_blocks_agree_with_a_sorted_set() {
+        for mode in 0..3u64 {
+            let (mut r, mut b) = (Ranked::default(), BTreeSet::new());
+            let mut x = 11 + mode;
+            let mut next = |n: u64| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (x >> 33) % n
+            };
+            const STEPS: u64 = 60_000;
+            for step in 0..STEPS {
+                let add = next(10) < if step < STEPS / 2 { 8 } else { 1 };
+                let score = match mode {
+                    0 => next(3) as f64,
+                    1 => next(1_000_000) as f64,
+                    _ => step as f64,
+                };
+                let (s, m) = (Score(score), next(200_000).to_string().into_bytes());
+                if add {
+                    b.insert((s, m.clone()));
+                    r.insert(s, m);
+                } else {
+                    // (one that is there: at a random place, or the first or the last)
+                    let there = match next(4) {
+                        0 => b.first().cloned(),
+                        1 => b.last().cloned(),
+                        _ => b.range((s, m.clone())..).next().cloned(),
+                    };
+                    match there {
+                        Some((s, m)) => {
+                            b.remove(&(s, m.clone()));
+                            assert!(r.remove(s, &m));
+                        }
+                        None => assert_eq!(r.remove(s, &m), b.remove(&(s, m))),
+                    }
+                }
+                assert_eq!(r.len(), b.len());
+                if step % 3000 != 0 {
+                    continue;
+                }
+                sound(&r);
+                let v: Vec<&Item> = b.iter().collect();
+                assert!(r.iter().eq(v.iter().copied()));
+                assert!(r.iter().rev().eq(v.iter().rev().copied()));
+                let places = r.places();
+                for _ in 0..50 {
+                    let i = next(v.len() as u64 + 3) as usize;
+                    assert_eq!(r.at(i), v.get(i).copied());
+                    assert_eq!(places.at(i), v.get(i).copied());
+                    if let Some(e) = v.get(i) {
+                        assert_eq!(r.rank(e.0, &e.1), i);
+                    }
+                    let j = next(v.len() as u64 + 3) as usize;
+                    let (from, to) = (i.min(v.len()), j.min(v.len()));
+                    let part = if from <= to { &v[from..to] } else { &[][..] };
+                    assert!(r.slice(i, j).eq(part.iter().copied()));
+                    assert!(r.slice(i, j).rev().eq(part.iter().rev().copied()));
+                    let s = Score(next(1_000_000) as f64);
+                    assert_eq!(r.count_while(|x, _| *x < s), v.partition_point(|e| e.0 < s));
+                }
+            }
+        }
+    }
 }
