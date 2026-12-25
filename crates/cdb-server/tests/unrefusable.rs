@@ -69,6 +69,13 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          of contexts",
     ),
     ("cdb-server/src/index.rs", "accepted(", 1, "a stored document"),
+    (
+        "cdb-server/src/index.rs",
+        "acknowledged(",
+        2,
+        "the journal of a single node at the start: batch by batch, and the buffers are written out as they fill",
+    ),
+    ("cdb-server/src/journal.rs", "step(", 1, "a sync of what is in the queue of the journal"),
     ("cdb-server/src/index.rs", "Firm::new(", 5, "a segment that is there, or one that failed: the names of its files"),
     ("cdb-server/src/util.rs", "firm(", 3, "the tables of one regular expression, which has a limit"),
     ("cdb-server/src/snapshot.rs", "step(", 4, "a marker or a description whose text was made and asked for before"),

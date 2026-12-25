@@ -2593,6 +2593,11 @@ impl ShardWrite {
             .map(|(start, b, _, _)| &b[(n - start) as usize])
     }
 
+    /// What [`Index::staged`] notes of the queued deletes until it is done.
+    fn staging(&self) -> usize {
+        250 * self.pending_deletes.len() + 350 * self.replaced_by.len()
+    }
+
     /// The first operation that is not in a segment yet.
     fn first_waiting(&self) -> u64 {
         let taken = self.inflight.iter().flat_map(|(_, b, _, _)| b.iter());
@@ -2621,7 +2626,7 @@ pub struct Shard {
 }
 
 /// The size of the journal from which unpublished segments get into the manifest ([`Index::keep_flushed`]).
-const KEEP_FROM: u64 = if cfg!(test) { 0 } else { 32 << 20 };
+const KEEP_FROM: u64 = if cfg!(test) { 1 } else { 32 << 20 };
 /// A merge that was refused for want of memory filled it before: it is not tried again at once.
 const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
 /// For how long merges are smaller after one there was no memory for: what took the memory may be gone.
@@ -6128,13 +6133,17 @@ impl Index {
         segs.extend(flushed);
         // Of a document whose last version is still buffered the last row stays until that is published: one, however many
         // versions there are, as the batches of a later one may have been written out before that of an earlier one.
-        let buffered: HashMap<u64, &str> = if w.replaced_by.is_empty() {
-            HashMap::new()
-        } else {
+        // (looked for by the rows that wait, which are asked for: the buffer may have many more documents)
+        let mut buffered: HashMap<u64, &str> = w.replaced_by.values().map(|by| (*by, "")).collect();
+        if !buffered.is_empty() {
             let taken = w.inflight.iter().flat_map(|(_, b, _, _)| b.iter());
-            let docs = taken.chain(w.pending.iter());
-            docs.map(|p| (p.seq_no, p.id.as_str())).collect()
-        };
+            for p in taken.chain(w.pending.iter()) {
+                if let Some(id) = buffered.get_mut(&p.seq_no) {
+                    *id = p.id.as_str();
+                }
+            }
+            buffered.retain(|_, id| !id.is_empty());
+        }
         let mut last: HashMap<&str, (u64, (u64, u32))> = HashMap::new();
         if !buffered.is_empty() {
             let at: HashMap<u64, &SegState> = segs.iter().map(|s| (s.seg.id, s)).collect();
@@ -6238,7 +6247,7 @@ impl Index {
         if w.flushed.is_empty() || next <= w.settled {
             return Ok(());
         }
-        crate::memgov::granted(250 * w.pending_deletes.len());
+        crate::memgov::granted(w.staging());
         let (segs, seq, _) = self.staged(shard, &w);
         self.write_local_manifest(shard.id, &segs, seq, next)?;
         w.settled = next;
@@ -6250,7 +6259,7 @@ impl Index {
     /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
     fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
         // (the rows that go are noted a few times until it is done, in a part of what the operations on them took)
-        crate::memgov::granted(250 * w.pending_deletes.len());
+        crate::memgov::granted(w.staging());
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
         let (segs, published, kept) = self.staged(shard, w);
         let version = shard.snapshot().version;
@@ -7275,7 +7284,7 @@ impl Index {
         let rows = w.pending_deletes.len() + sources.iter().map(rows).sum::<u64>() as usize;
         let listed = cur.segs.iter().filter_map(|s| s.deletes.as_deref());
         let listed: usize = listed.map(RoaringBitmap::serialized_size).sum();
-        let bytes = 250 * rows + 3 * listed;
+        let bytes = 250 * rows + 350 * w.replaced_by.len() + 3 * listed;
         crate::memgov::check_room(bytes, "<merge>")?;
         crate::memgov::granted(bytes);
         let source_ids: std::collections::HashSet<u64> = sources.iter().map(|s| s.seg.id).collect();
