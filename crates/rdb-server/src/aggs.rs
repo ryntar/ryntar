@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 mod autodate;
 mod block;
+mod comp;
 #[cfg(test)]
 pub(crate) use block::cov as block_cov;
 
@@ -1202,47 +1203,13 @@ impl CompSource {
                 Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
                 Dv::Missing => None,
             },
-            CompKind::Histogram { interval } => dv
-                .f64(row)
-                .map(|v| TKey::F(((v / interval).floor() * interval).to_bits())),
-            CompKind::Date {
-                interval,
-                offset,
-                months,
-                zone,
-                shift,
-                ..
-            } => dv.f64(row).map(|v| {
-                let v = v - shift;
-                let v = match zone {
-                    Some(z) => z.to_local(v as i64) as f64,
-                    None => v,
-                };
-                TKey::I(if *months > 0 {
-                    crate::util_fmt::month_floor(v as i64, *months)
-                } else {
-                    (((v - offset) / interval).floor() * interval + offset) as i64
-                })
-            }),
+            _ => dv.f64(row).and_then(|v| self.key_of(v)),
         }
     }
 
-    /// The key a further value of a multi-valued row contributes (`i` — its index in the values of `m`).
-    fn key_extra(&self, dv: &Dv, m: &crate::index::MultiCol, i: usize) -> Option<TKey> {
-        use crate::index::MvVals;
-        let v = match (&self.kind, m.vals()) {
-            (CompKind::Terms, MvVals::K(c)) => {
-                return match dv {
-                    Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
-                    _ => None,
-                }
-            }
-            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
-            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
-            (_, MvVals::K(_)) => return None,
-            (_, MvVals::I(v)) => v.get(i) as f64,
-            (_, MvVals::F(v)) => v.get(i),
-        };
+    /// The key of the value `v` of a histogram source.
+    #[inline]
+    fn key_of(&self, v: f64) -> Option<TKey> {
         Some(match &self.kind {
             CompKind::Histogram { interval } => TKey::F(((v / interval).floor() * interval).to_bits()),
             CompKind::Date {
@@ -1266,6 +1233,25 @@ impl CompSource {
             }
             CompKind::Terms => return None,
         })
+    }
+
+    /// The key a further value of a multi-valued row contributes (`i` — its index in the values of `m`).
+    fn key_extra(&self, dv: &Dv, m: &crate::index::MultiCol, i: usize) -> Option<TKey> {
+        use crate::index::MvVals;
+        let v = match (&self.kind, m.vals()) {
+            (CompKind::Terms, MvVals::K(c)) => {
+                return match dv {
+                    Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
+                    _ => None,
+                }
+            }
+            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
+            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
+            (_, MvVals::K(_)) => return None,
+            (_, MvVals::I(v)) => v.get(i) as f64,
+            (_, MvVals::F(v)) => v.get(i),
+        };
+        self.key_of(v)
     }
 
     /// The distinct keys of a row, ascending: of its value in the column and of its further values.
@@ -1321,6 +1307,32 @@ impl CompSource {
         self.directed(k.is_some(), !after.is_null(), || self.cmp_values(k, after))
     }
 
+    /// The integer key the `after` value of this source stands for.
+    fn after_int(&self, a: &J) -> i64 {
+        match &self.kind {
+            // the response key is an instant (or its formatted form): back to wall-clock time
+            CompKind::Date {
+                zone, format, shift, ..
+            } => {
+                let utc = crate::tz::Zone::UTC;
+                let zone = zone.as_ref().unwrap_or(&utc);
+                let opts = crate::datemath::DateOpts {
+                    format: format.clone(),
+                    zone: zone.clone(),
+                    now: 0,
+                    texts: format.is_some(),
+                };
+                crate::datemath::resolve(a, false, &opts)
+                    .map(|ms| zone.to_local(ms.saturating_sub(*shift as i64)))
+                    .unwrap_or(i64::MIN)
+            }
+            _ => a
+                .as_i64()
+                .or_else(|| a.as_f64().map(|f| f.floor() as i64))
+                .unwrap_or(i64::MIN),
+        }
+    }
+
     fn cmp_values(&self, k: &Option<TKey>, after: &J) -> std::cmp::Ordering {
         match (k, after) {
             (None, _) => std::cmp::Ordering::Equal,
@@ -1328,31 +1340,7 @@ impl CompSource {
                 Some(a) => s.as_bytes().cmp(a.as_bytes()),
                 None => s.as_bytes().cmp(a.to_string().as_bytes()),
             },
-            (Some(TKey::I(local)), a) => {
-                let want = match &self.kind {
-                    // the response key is an instant (or its formatted form): back to wall-clock time
-                    CompKind::Date {
-                        zone, format, shift, ..
-                    } => {
-                        let utc = crate::tz::Zone::UTC;
-                        let zone = zone.as_ref().unwrap_or(&utc);
-                        let opts = crate::datemath::DateOpts {
-                            format: format.clone(),
-                            zone: zone.clone(),
-                            now: 0,
-                            texts: format.is_some(),
-                        };
-                        crate::datemath::resolve(a, false, &opts)
-                            .map(|ms| zone.to_local(ms.saturating_sub(*shift as i64)))
-                            .unwrap_or(i64::MIN)
-                    }
-                    _ => a
-                        .as_i64()
-                        .or_else(|| a.as_f64().map(|f| f.floor() as i64))
-                        .unwrap_or(i64::MIN),
-                };
-                local.cmp(&want)
-            }
+            (Some(TKey::I(local)), a) => local.cmp(&self.after_int(a)),
             (Some(TKey::F(bits)), a) => f64::from_bits(*bits).total_cmp(&a.as_f64().unwrap_or(f64::NEG_INFINITY)),
         }
     }
@@ -6841,12 +6829,18 @@ impl ShardAggs {
                 false => None,
             });
         }
+        let mut paged = vec![false; self.defs.len()];
+        if ctx.new_exec && !self.wants_zero && !self.deferred {
+            for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
+                *p = comp::run(d, s, ctx, st, docs, scores)?;
+            }
+        }
         let mut preps: Vec<Prep> = self
             .defs
             .iter()
-            .zip(plans.iter().zip(&geo))
-            .map(|(d, (b, g))| {
-                if b.is_some() || g.is_some() {
+            .zip(plans.iter().zip(&geo).zip(&paged))
+            .map(|(d, ((b, g), paged))| {
+                if b.is_some() || g.is_some() || *paged {
                     Ok(Prep::idle())
                 } else {
                     prep(d, ctx, st)
