@@ -582,6 +582,33 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
     })
 }
 
+/// Results of a modifier for values seen shortly before: many documents share a few values (0 above all), and a logarithm
+/// takes ten times as long as a look here.
+struct Known([(u64, f64); 64]);
+
+impl Known {
+    fn new() -> Known {
+        // (these bits are a NaN, and every modifier makes a NaN of it)
+        Known([(u64::MAX, f64::NAN); 64])
+    }
+
+    #[inline]
+    fn of(&mut self, modifier: Modifier, v: f64) -> f64 {
+        if matches!(
+            modifier,
+            Modifier::None | Modifier::Square | Modifier::Sqrt | Modifier::Reciprocal
+        ) {
+            return modifier.of(v);
+        }
+        let bits = v.to_bits();
+        let at = &mut self.0[(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize];
+        if at.0 != bits {
+            *at = (bits, modifier.of(v));
+        }
+        at.1
+    }
+}
+
 impl Modifier {
     #[inline]
     fn of(self, v: f64) -> f64 {
@@ -859,6 +886,7 @@ fn arithmetic_only(
     let w = weight.unwrap_or(1.0) as f64;
     let mut scores = vec![0f32; rows];
     let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
+        let mut known = Known::new();
         for (i, out) in out.chunks_mut(512).enumerate() {
             let from = p * PART + i * 512;
             let of = |row: usize| base.map_or(1.0, |s| s[row]);
@@ -874,7 +902,7 @@ fn arithmetic_only(
                     missing,
                     ..
                 } => (from..from + out.len())
-                    .map(|r| dv.f64(r).or(*missing).map(|v| modifier.of(v * factor)))
+                    .map(|r| dv.f64(r).or(*missing).map(|v| known.of(*modifier, v * factor)))
                     .collect(),
                 _ => return None,
             };
