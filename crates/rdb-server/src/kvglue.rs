@@ -2712,6 +2712,17 @@ fn shared_api(
     }
 }
 
+/// The role that a request below `/_kv` or `/_queue` needs.
+pub(crate) fn required_role(m: &str, parts: &[&str]) -> Role {
+    match (m, parts.get(1)) {
+        (_, Some(&("_index" | "_sink" | "_shards"))) if m != "GET" => Role::Admin,
+        // (a writing command needs Write: checked with the command)
+        ("POST", Some(&"_command")) => Role::Read,
+        ("GET" | "HEAD", _) => Role::Read,
+        _ => Role::Write,
+    }
+}
+
 /// `/_kv` and `/_queue`; None when the path is neither.
 pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     let seg = req.segments();
@@ -2727,13 +2738,8 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
         ));
     };
     let m = req.method.as_str();
-    let need = match (m, seg.get(1).map(|s| s.as_str())) {
-        (_, Some("_index" | "_sink" | "_shards")) if m != "GET" => Role::Admin,
-        // (a writing command needs Write: checked with the command)
-        ("POST", Some("_command")) => Role::Read,
-        ("GET" | "HEAD", _) => Role::Read,
-        _ => Role::Write,
-    };
+    let parts: Vec<&str> = seg.iter().map(|s| s.as_str()).collect();
+    let need = required_role(m, &parts);
     if role < need {
         return Some(err(
             403,
@@ -2741,7 +2747,6 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
             format!("action [kv {m} {}] needs the role [{need:?}]", req.path),
         ));
     }
-    let parts: Vec<&str> = seg.iter().map(|s| s.as_str()).collect();
     // (with shards the cluster keeps the declarations, whatever node is asked)
     let node = core.api().node.get().filter(|n| layout(&n.sm.get()).0 > 1);
     if let (Some(node), ["_kv", what @ ("_index" | "_sink"), ..]) = (node, parts.as_slice()) {

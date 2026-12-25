@@ -3808,7 +3808,14 @@ impl Server {
                 let new = replaced.get(i).and_then(|r| r.as_ref());
                 let (idx, id) = new.map_or((idx, id), |(idx, id, _)| (idx, id));
                 if let (None, Some(id)) = (&ingest_errors[i], id) {
-                    let r = crate::scope::check_doc(self, idx, id, routings[i].as_deref(), &mut last);
+                    let r = crate::scope::check_doc(
+                        self,
+                        crate::auth::Role::Write,
+                        idx,
+                        id,
+                        routings[i].as_deref(),
+                        &mut last,
+                    );
                     ingest_errors[i] = r.err();
                 }
             }
@@ -4217,7 +4224,14 @@ impl Server {
         }
         // (the pipelines may have chosen a document that is not there for the one who asks)
         if let (true, Some(id)) = (rewritten.is_some(), &target.1) {
-            crate::scope::check_doc(self, &target.0, id, req.param("routing"), &mut None)?;
+            crate::scope::check_doc(
+                self,
+                crate::auth::Role::Write,
+                &target.0,
+                id,
+                req.param("routing"),
+                &mut None,
+            )?;
         }
         let index = self.write_target_op(
             &target.0,

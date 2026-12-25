@@ -6036,7 +6036,14 @@ fn parse_bulk(
             }
         }
         if let Some(i) = id.as_deref().filter(|_| crate::scope::is_limited()) {
-            if let Err(e) = crate::scope::check_doc(&n.server, &idx, i, given.as_deref(), &mut last_checked) {
+            if let Err(e) = crate::scope::check_doc(
+                &n.server,
+                crate::auth::Role::Write,
+                &idx,
+                i,
+                given.as_deref(),
+                &mut last_checked,
+            ) {
                 errs.push((pos, action.clone(), crate::api::Server::item_err(&idx, i, &e)));
                 pos += 1;
                 continue;
@@ -6169,7 +6176,14 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     }
     // (the pipelines may have chosen a document that is not there for the one who asks)
     if let (true, Some(id)) = (chosen, &target.1) {
-        crate::scope::check_doc(&n.server, &target.0, id, req.param("routing"), &mut None)?;
+        crate::scope::check_doc(
+            &n.server,
+            crate::auth::Role::Write,
+            &target.0,
+            id,
+            req.param("routing"),
+            &mut None,
+        )?;
     }
     let index = write_index(n, &target.0, create, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);

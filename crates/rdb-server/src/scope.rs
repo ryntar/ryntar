@@ -21,8 +21,9 @@ use crate::api::Server;
 use crate::auth::{required_role, Credential, Role};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
-use crate::index::Catalog;
+use crate::index::{Catalog, Index};
 use crate::util;
+use rdb_common::sync::Arc;
 use serde_json::Value as J;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -568,13 +569,13 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
     }
 }
 
-/// The indices that the caller reaches only through the filter of the alias `name`.
-fn hidden_behind(srv: &Server, cred: &Credential, name: &str) -> Vec<String> {
+/// The indices on which the caller has `need` only through the filter of the alias `name`.
+fn hidden_behind(srv: &Server, cred: &Credential, need: Role, name: &str) -> Vec<String> {
     let cat = srv.cat();
     if !cat.aliases.contains_key(name) {
         return Vec::new();
     }
-    let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
+    let hides = |i: &str| !permitted(&cat, cred, need, i);
     let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
     filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
 }
@@ -590,7 +591,10 @@ pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: b
     let asked: Vec<&str> = target.split(',').collect();
     let named = |a: &str| asked.iter().any(|p| matches!(*p, "" | "_all") || util::named(p, a));
     let aliases: Vec<String> = srv.cat().aliases.keys().filter(|a| named(a)).cloned().collect();
-    match aliases.iter().find(|a| !hidden_behind(srv, cred, a).is_empty()) {
+    match aliases
+        .iter()
+        .find(|a| !hidden_behind(srv, cred, Role::Read, a).is_empty())
+    {
         Some(a) => Err(denied(cred, action("GET", &["_search"]), &[a])),
         None if filtered => Err(denied(cred, action("GET", &["_search"]), &["_pit"])),
         None => Ok(()),
@@ -601,9 +605,13 @@ pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: b
 /// alias is not theirs, so the filter holds for reads and writes by id as well as for searches. (Elasticsearch
 /// ignores the filter here; it has document level security instead.) A document that does not exist is no secret.
 ///
+/// `need`: what the request does with it. Who may read the whole index, and write through the alias, writes only what the
+/// filter shows.
+///
 /// `last`: what is behind the name of the call before, for the many documents of one request.
 pub(crate) fn check_doc(
     srv: &Server,
+    need: Role,
     name: &str,
     id: &str,
     routing: Option<&str>,
@@ -611,7 +619,7 @@ pub(crate) fn check_doc(
 ) -> EsResult<()> {
     let Some(cred) = limited() else { return Ok(()) };
     if last.as_ref().is_none_or(|(n, _)| n != name) {
-        *last = Some((name.to_string(), hidden_behind(srv, cred, name)));
+        *last = Some((name.to_string(), hidden_behind(srv, cred, need, name)));
     }
     let behind = last.as_ref().map_or(&[][..], |(_, b)| b);
     if behind.is_empty() {
@@ -622,34 +630,73 @@ pub(crate) fn check_doc(
         .unwrap_or_else(|_| routing.map(String::from));
     for index in behind {
         let own = util::url_encode(index);
-        let seen = || {
+        let through = shown_through(srv, name, index);
+        // none: the searches do not see the document as it is now
+        let look = || {
             let mut query = vec![("_source".to_string(), "false".to_string())];
             query.extend(routing.iter().map(|r| ("routing".to_string(), r.clone())));
             let path = format!("/{own}/_doc/{}", util::url_encode(id));
-            let (status, doc) = with_names([index.clone()], || srv.call("GET", &path, query, &J::Null));
+            let (status, doc) = srv.call("GET", &path, query, &J::Null);
             if status == 404 {
                 return Some(true);
             }
+            // (one search tells both: another could be answered by a copy that is behind)
             let find = serde_json::json!({
                 "size": 1, "_source": false, "seq_no_primary_term": true,
-                "query": {"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": index}}]}},
+                "query": {"bool": {"filter": [{"ids": {"values": [id]}}], "should": [through.filter]}},
             });
-            let (_, found) = srv.call("POST", &format!("/{}/_search", util::url_encode(name)), vec![], &find);
-            let hit = &found["hits"]["hits"][0]["_seq_no"];
-            // (the search may still see an older version of the document)
-            (hit.is_u64() && *hit == doc["_seq_no"]).then_some(true)
+            let (_, found) = srv.call("POST", &format!("/{own}/_search"), vec![], &find);
+            let hit = &found["hits"]["hits"][0];
+            let now = hit["_seq_no"].is_u64() && hit["_seq_no"] == doc["_seq_no"];
+            let shown = || hit["matched_queries"][0] == SHOWN && through.routes(id, hit["_routing"].as_str());
+            now.then(shown)
         };
-        let shown = seen().is_some() || {
-            with_names([index.clone()], || {
-                srv.call("POST", &format!("/{own}/_refresh"), vec![], &J::Null)
-            });
-            seen().is_some()
-        };
-        if !shown {
+        let shown = with_names([index.clone()], || {
+            // (a document that is hidden, and that the searches know, costs no refresh however often it is asked for)
+            look().or_else(|| {
+                srv.call("POST", &format!("/{own}/_refresh"), vec![], &J::Null);
+                look()
+            })
+        });
+        if shown != Some(true) {
             return Err(denied(cred, action("GET", &["_doc"]), &[name]));
         }
     }
     Ok(())
+}
+
+/// The name of the filter of an alias in the search of [`check_doc`].
+const SHOWN: &str = "shown";
+
+/// What of an index an alias shows.
+struct Through {
+    filter: J,
+    index: Option<Arc<Index>>,
+    /// the shards it searches; none: all
+    routings: Option<Vec<String>>,
+}
+
+fn shown_through(srv: &Server, alias: &str, index: &str) -> Through {
+    let cat = srv.cat();
+    let filters = cat.alias_filters(alias).remove(index).flatten().unwrap_or_default();
+    Through {
+        filter: serde_json::json!({"bool": {"should": filters, "minimum_should_match": 1, "_name": SHOWN}}),
+        index: cat.indices.get(index).cloned(),
+        routings: cat.alias_routings(alias).remove(index).flatten(),
+    }
+}
+
+impl Through {
+    /// Whether the search routing of the alias leads to the shard of the document.
+    fn routes(&self, id: &str, routing: Option<&str>) -> bool {
+        let (Some(of), Some(index)) = (&self.routings, &self.index) else {
+            return true;
+        };
+        let at = index.shard_of(id, routing);
+        of.iter()
+            .flat_map(|r| r.split(','))
+            .any(|r| util::shard_for_id(r.trim(), index.shard_count()) == at)
+    }
 }
 
 /// Whether the caller may know of the index, alias or data stream `name`.
@@ -768,7 +815,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
                 return Err(denied(cred, STATE, &[]));
             }
             if let [name, "_doc" | "_source" | "_create" | "_update" | "_termvectors", id, ..] = parts.as_slice() {
-                check_doc(srv, name, id, req.param("routing"), &mut None)?;
+                check_doc(srv, need, name, id, req.param("routing"), &mut None)?;
             }
             if let (Place::Path([(i, _), (a, Names::Aliases)]), true) = (place, act.0 == "indices:admin/aliases") {
                 // a wildcard among aliases means those of the indices
@@ -1194,6 +1241,29 @@ mod tests {
         // (a document written a moment ago is judged as it is now)
         good(&s, w, "PUT /openalias/_doc/3", r#"{"k":"other"}"#);
         refused(&s, w, "GET /openalias/_doc/3", "");
+        // (one that is hidden is refused without a refresh of the index, as long as the searches know it)
+        let refreshes = || {
+            let v = good(&s, None, "GET /secret/_stats/refresh", "");
+            v["_all"]["primaries"]["refresh"]["total"].as_u64().unwrap()
+        };
+        let before = refreshes();
+        good(&s, None, "PUT /secret/_doc/7", r#"{"k":"waits"}"#);
+        for _ in 0..5 {
+            refused(&s, r, "GET /openalias/_doc/1", "");
+            good(&s, r, "GET /openalias/_doc/2", "");
+        }
+        assert_eq!(refreshes(), before);
+        // with a search routing the alias shows one shard
+        good(&s, None, "PUT /parts", r#"{"settings":{"number_of_shards":4}}"#);
+        good(&s, None, "PUT /parts/_doc/a?routing=x", r#"{"k":"shared"}"#);
+        let of = r#"{"filter":{"match_all":{}},"search_routing":"x,x"}"#;
+        good(&s, None, "PUT /parts/_alias/openpart", of);
+        good(&s, r, "GET /openpart/_doc/a?routing=x", "");
+        let other = (0..50).map(|i| format!("y{i}"));
+        let at = |r: &str| crate::util::shard_for_id(r, 4);
+        let other = other.into_iter().find(|r| at(r) != at("x")).unwrap();
+        good(&s, None, &format!("PUT /parts/_doc/b?routing={other}"), "{}");
+        refused(&s, r, &format!("GET /openpart/_doc/b?routing={other}"), "");
         good(&s, r, "POST /_query", r#"{"query":"FROM open1 | LIMIT 10"}"#);
         assert_eq!(
             good(&s, r, "GET /_data_stream", "")["data_streams"]
@@ -1220,6 +1290,19 @@ mod tests {
                 .on(Role::Write, ["open*"])
                 .on(Role::Read, ["secret"]),
         );
+        // who may read the index itself writes through the alias only what its filter shows
+        good(&s, w, "GET /openalias/_doc/1", "");
+        refused(&s, w, "PUT /openalias/_doc/1", r#"{"k":"x"}"#);
+        refused(&s, w, "DELETE /openalias/_doc/1", "");
+        refused(&s, w, "POST /openalias/_update/1", r#"{"doc":{"k":"x"}}"#);
+        let b = good(
+            &s,
+            w,
+            "POST /_bulk",
+            "{\"delete\":{\"_index\":\"openalias\",\"_id\":\"1\"}}\n",
+        );
+        assert_eq!(b["items"][0]["delete"]["status"], 403, "{b}");
+        good(&s, w, "POST /openalias/_update/2", r#"{"doc":{"n":3}}"#);
         // one item refused, the others done; the same after a pipeline sent the document elsewhere
         good(
             &s,
@@ -1525,58 +1608,215 @@ mod tests {
         good(&s, r, "DELETE /_pit", &close);
     }
 
-    /// Every path of the router has a place in the table, so that a new endpoint is classified when it is added.
-    #[test]
-    fn every_endpoint_is_classified() {
+    /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
+    const ODD_ROLES: &str = "Write DELETE /_kv/x
+        Read DELETE /_pit
+        Read DELETE /_search/scroll
+        Read DELETE /_search/scroll/x
+        Write DELETE /x/_doc/x
+        Write GET /_flush
+        Admin GET /_ingest/pipeline/_simulate
+        Admin GET /_ingest/pipeline/x/_simulate
+        Write GET /_refresh
+        Admin GET /_security
+        Admin GET /_security/role
+        Admin GET /_security/user
+        None GET /_security/user/_has_privileges
+        Write GET /x/_flush
+        Write GET /x/_refresh
+        Admin GET /x/_reload_search_analyzers
+        Admin HEAD /_security
+        Read POST /_analyze
+        Read POST /_application/search_application/x/_render_query
+        Read POST /_application/search_application/x/_search
+        Write POST /_bulk
+        Read POST /_count
+        Read POST /_field_caps
+        Write POST /_flush
+        Read POST /_kv/_command
+        Write POST /_kv/x
+        Read POST /_mget
+        Read POST /_msearch
+        Read POST /_query
+        Write POST /_queue/x
+        Write POST /_queue/x/_pop
+        Write POST /_refresh
+        Write POST /_reindex
+        Read POST /_render/template
+        Read POST /_render/template/x
+        Read POST /_search
+        Read POST /_search/scroll
+        Read POST /_search/scroll/x
+        Read POST /_search/template
+        Read POST /_search_shards
+        None POST /_security/user/_has_privileges
+        None POST /_security/user/_password
+        Read POST /_sql
+        Read POST /_sql/x
+        Read POST /_validate/query
+        Read POST /x/_analyze
+        Write POST /x/_bulk
+        Read POST /x/_count
+        Write POST /x/_create/x
+        Write POST /x/_delete_by_query
+        Write POST /x/_doc
+        Write POST /x/_doc/x
+        Write POST /x/_doc/x/_update
+        Read POST /x/_eql/search
+        Read POST /x/_explain/x
+        Read POST /x/_field_caps
+        Write POST /x/_flush
+        Read POST /x/_mget
+        Read POST /x/_msearch
+        Read POST /x/_pit
+        Write POST /x/_refresh
+        Read POST /x/_search
+        Read POST /x/_search/template
+        Read POST /x/_search_shards
+        Read POST /x/_terms_enum
+        Read POST /x/_termvectors
+        Read POST /x/_termvectors/x
+        Write POST /x/_update/x
+        Write POST /x/_update_by_query
+        Read POST /x/_validate/query
+        Write PUT /_bulk
+        Read PUT /_field_caps
+        Write PUT /_kv/x
+        Read PUT /_mget
+        Write PUT /_queue/x
+        None PUT /_security/user/_password
+        Read PUT /_sql/x
+        Read PUT /_validate/query
+        Write PUT /x/_bulk
+        Write PUT /x/_create/x
+        Write PUT /x/_doc/x
+        Read PUT /x/_explain/x
+        Read PUT /x/_field_caps
+        Read PUT /x/_mget
+        Read PUT /x/_terms_enum
+        Read PUT /x/_termvectors
+        Read PUT /x/_termvectors/x
+        Read PUT /x/_validate/query";
+
+    /// The routes of the server by its sources, as method and path; a name in a path is `x`.
+    fn routes() -> std::collections::BTreeSet<(String, Vec<String>)> {
         // arms of `match (method, parts)`: the method pattern, then the segments
         let arm =
             regex::Regex::new(r#"\(\s*(_|"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*)\s*,\s*((?:\[[^\]]*\]\s*\|?\s*)+)\)"#).unwrap();
         let list = regex::Regex::new(r"\[([^\]]*)\]").unwrap();
-        let mut seen = 0;
-        for source in [
-            include_str!("api.rs"),
-            include_str!("cluster.rs"),
-            include_str!("snapshot.rs"),
+        let word = regex::Regex::new(r#""([^"]+)""#).unwrap();
+        let mut all = std::collections::BTreeSet::new();
+        // (the arms of a part of the API begin after what leads to it)
+        for (front, source) in [
+            (&[][..], include_str!("api.rs")),
+            (&[], include_str!("cluster.rs")),
+            (&[], include_str!("snapshot.rs")),
+            (&[], include_str!("kvglue.rs")),
+            (&["_ingest", "pipeline"], include_str!("ingest.rs")),
+            (&["_query_rules"], include_str!("qrules.rs")),
+            (&["_application", "search_application"], include_str!("searchapp.rs")),
+            (&["_security"], include_str!("rights.rs")),
         ] {
             let source = source.split("\nmod tests").next().unwrap();
+            let before = all.len();
             for c in arm.captures_iter(source) {
-                let method = c[1]
-                    .split('|')
-                    .next()
-                    .unwrap()
-                    .trim()
-                    .trim_matches('"')
-                    .replace('_', "GET");
-                for l in list.captures_iter(&c[2]) {
-                    let mut variants: Vec<Vec<String>> = vec![vec![]];
+                let methods: Vec<&str> = match &c[1] {
+                    "_" => vec!["GET", "HEAD", "POST", "PUT", "DELETE"],
+                    some => word.captures_iter(some).map(|m| m.get(1).unwrap().as_str()).collect(),
+                };
+                // (`[p, ..]` answers for what no other arm took)
+                for l in list
+                    .captures_iter(&c[2])
+                    .filter(|l| !l[1].ends_with("..") || l[1].contains('"'))
+                {
+                    let mut variants: Vec<Vec<String>> = vec![front.iter().map(|f| f.to_string()).collect()];
                     for seg in l[1]
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty() && !s.ends_with(".."))
                     {
-                        let alts: Vec<String> = if seg.contains('"') {
-                            seg.split('|').map(|a| a.trim().trim_matches('"').to_string()).collect()
-                        } else {
-                            vec!["name".into()]
-                        };
+                        let mut alts: Vec<&str> = word.captures_iter(seg).map(|m| m.get(1).unwrap().as_str()).collect();
+                        if alts.is_empty() {
+                            alts.push("x");
+                        }
+                        let longer = |v: &Vec<String>, a: &str| v.iter().cloned().chain([a.to_string()]).collect();
                         variants = variants
                             .iter()
-                            .flat_map(|v| alts.iter().map(move |a| v.iter().cloned().chain([a.clone()]).collect()))
+                            .flat_map(|v| alts.iter().map(move |a| longer(v, a)))
                             .collect();
                     }
-                    for v in variants.iter().filter(|v| !v.first().is_some_and(|f| f == "_internal")) {
-                        let parts: Vec<&str> = v.iter().map(String::as_str).collect();
-                        seen += 1;
-                        assert!(
-                            place(&method, &parts).is_some(),
-                            "{method} /{}: say in `scope::place` which names it uses and test it",
-                            parts.join("/")
-                        );
+                    for (m, v) in methods.iter().flat_map(|m| variants.iter().map(move |v| (m, v))) {
+                        all.insert((m.to_string(), v.clone()));
                     }
                 }
             }
+            assert!(
+                all.len() > before + 5,
+                "the pattern does not find the routes of {front:?}"
+            );
         }
-        assert!(seen > 130, "{seen}: the pattern does not find the router");
+        all
+    }
+
+    /// Every path of the router has a place in the table, so that a new endpoint is classified when it is added; and the
+    /// role that it needs is the one that is written down here.
+    #[test]
+    fn every_endpoint_is_classified() {
+        let mut odd = String::new();
+        let routes = routes();
+        assert!(
+            routes.len() > 300,
+            "{}: the pattern does not find the router",
+            routes.len()
+        );
+        for (method, path) in &routes {
+            let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+            let line = format!("{method} /{}", path.join("/"));
+            let role = match parts[..] {
+                ["_internal", ..] => {
+                    // (no role opens it: it takes the secret of the cluster)
+                    let r = Request {
+                        method: method.clone(),
+                        path: format!("/{}", path.join("/")),
+                        query: vec![],
+                        headers: vec![],
+                        body: vec![],
+                    };
+                    let r = crate::auth::check_internal(&r, "admin", Role::Admin, false);
+                    assert_eq!(r.expect("refused").status, 403, "{line}");
+                    continue;
+                }
+                ["_kv" | "_queue", ..] => crate::kvglue::required_role(method, &parts),
+                _ => {
+                    assert!(
+                        place(method, &parts).is_some(),
+                        "{line}: say in `scope::place` which names it uses and test it"
+                    );
+                    required_role(method, &parts)
+                }
+            };
+            let usual = if matches!(method.as_str(), "GET" | "HEAD") {
+                Role::Read
+            } else {
+                Role::Admin
+            };
+            if role != usual {
+                odd.push_str(&format!("{role:?} {line}\n"));
+            }
+        }
+        // whoever adds a route here says that a reader may send it, or a writer
+        let want: String = ODD_ROLES.lines().map(|l| format!("{}\n", l.trim())).collect();
+        let differs = |a: &str, b: &str| -> Vec<String> {
+            a.lines()
+                .filter(|l| !b.lines().any(|x| x == *l))
+                .map(String::from)
+                .collect()
+        };
+        let (new, gone) = (differs(&odd, &want), differs(&want, &odd));
+        assert!(
+            new.is_empty() && gone.is_empty(),
+            "not in the table: {new:#?}, not so: {gone:#?}"
+        );
         assert_eq!(place("GET", &["_new"]), None);
         assert_eq!(place("GET", &["i", "_new"]), None);
         assert_eq!(place("POST", &["_search", "_bulk"]), None);
