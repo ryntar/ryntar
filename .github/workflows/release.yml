@@ -1,0 +1,169 @@
+name: release
+
+# A merge into main is a release: nothing runs for develop or for pull requests.
+#
+#   1. plan     the version of Cargo.toml. When its tag is there already, nothing else runs.
+#   2. tests    format, clippy and all tests; beside them the image and the programs are built, for both processors.
+#   3. publish  only when all of it passed: Docker Hub (:X.Y.Z, :X.Y, :latest), then the tag and the GitHub release.
+#
+# Before the merge: set the version in Cargo.toml and in the Helm chart, and write docs/releases/X.Y.Z.md.
+# A run that failed by accident is started again in the Actions tab ("Re-run failed jobs"). When the code has to change,
+# merge the change into main: the version has no tag yet, so it is released then.
+# Secrets: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (an access token of Docker Hub that may write).
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+      latest: ${{ steps.v.outputs.latest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The version in Cargo.toml is not X.Y.Z: $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$v" > /dev/null; then
+            echo "::notice::v$v is released already: nothing to do"
+            echo "new=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          for l in "version: $v" "appVersion: \"$v\""; do
+            grep -qx "$l" deploy/helm/ryntar/Chart.yaml || { echo "::error::The Helm chart has no line $l"; exit 1; }
+          done
+          [ -s "docs/releases/$v.md" ] || { echo "::error::docs/releases/$v.md is missing"; exit 1; }
+          # (a fix of an older line does not take :latest from a newer one)
+          top=$( (git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$'; echo "$v") | sort -V | tail -1)
+          echo "latest=$([ "$top" = "$v" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "new=true" >> "$GITHUB_OUTPUT"
+      - name: Check the Docker Hub secrets
+        if: steps.v.outputs.new == 'true'
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          [ -n "$U" ] && [ -n "$T" ] || { echo "::error::Set the secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN"; exit 1; }
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      # one compiler at a time: the server crate takes gigabytes of memory in each of its forms
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        env:
+          CARGO_BUILD_JOBS: 1
+      # (the attacks on the memory take hours here: the whole set runs before a release, see docs/memory.md)
+      - run: cargo test --locked --workspace --no-fail-fast -- --skip no_request_ends
+        env:
+          CARGO_BUILD_JOBS: 1
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ryntar/ryntar
+          tags: type=raw,value=${{ needs.plan.outputs.version }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.alpine
+          platforms: linux/amd64,linux/arm64
+          provenance: false
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: |
+            type=oci,dest=image.tar
+            type=local,dest=out
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # the program of the archive is the one of the image
+      - name: Pack the programs
+        run: |
+          mkdir dist
+          for p in amd64:x86_64 arm64:aarch64; do
+            n=ryntar-server-$VERSION-linux-${p#*:}-musl
+            mkdir "$n"
+            cp "out/linux_${p%:*}/usr/local/bin/ryntar-server" LICENSE NOTICE THIRD-PARTY.md "$n/"
+            tar --owner=0 --group=0 -czf "dist/$n.tar.gz" "$n"
+          done
+          cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
+      - name: Start the program once
+        run: |
+          s=ryntar-server-$VERSION-linux-x86_64-musl/ryntar-server
+          [ "$("$s" --version)" = "ryntar-server $VERSION" ]
+          "$s" --http-addr 127.0.0.1:9200 --data-dir "$RUNNER_TEMP/data" & pid=$!
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:9200/_cluster/health
+          curl -sf -XPUT 'http://127.0.0.1:9200/a/_doc/1?refresh=true' -H 'content-type: application/json' -d '{"t":"one word"}'
+          curl -sf 'http://127.0.0.1:9200/a/_count?q=t:word' | grep -q '"count":1'
+          kill $pid && wait $pid
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release
+          path: |
+            image.tar
+            dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the tag and the release
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release
+      - name: Docker Hub
+        env:
+          U: ${{ secrets.DOCKERHUB_USERNAME }}
+          T: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$T" | skopeo login docker.io -u "$U" --password-stdin
+          tags=("$VERSION" "${VERSION%.*}")
+          if [ "$LATEST" = true ]; then tags+=(latest); fi
+          for t in "${tags[@]}"; do
+            skopeo copy --all --retry-times 5 oci-archive:image.tar "docker://docker.io/ryntar/ryntar:$t"
+          done
+          skopeo logout docker.io
+      # last: whoever sees the release finds its image
+      - name: The tag and the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "ryntar $VERSION" --latest="$LATEST" \
+            --notes-file "docs/releases/$VERSION.md" dist/*.tar.gz dist/SHA256SUMS
