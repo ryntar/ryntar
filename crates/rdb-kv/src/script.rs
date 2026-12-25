@@ -146,7 +146,7 @@ fn s(x: &[u8]) -> String {
     String::from_utf8_lossy(x).into_owned()
 }
 
-fn lerr(e: impl std::fmt::Display) -> mlua::Error {
+pub(crate) fn lerr(e: impl std::fmt::Display) -> mlua::Error {
     mlua::Error::RuntimeError(e.to_string())
 }
 
@@ -247,6 +247,7 @@ fn to_lua(lua: &Lua, r: Reply, v3: bool) -> mlua::Result<Value> {
         Reply::Simple(x) => tbl("ok", Value::String(lua.create_string(x)?))?,
         Reply::Err(x) => tbl("err", Value::String(lua.create_string(x)?))?,
         Reply::Int(i) => Value::Number(i as f64),
+        Reply::Bool(b) => Value::Boolean(b),
         Reply::Bulk(b) => Value::String(lua.create_string(b)?),
         Reply::Nil | Reply::NilArray => {
             if v3 {
@@ -346,7 +347,6 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     if depth >= 200 {
         return Reply::err("ERR reached lua stack limit");
     }
-    let _ = v3;
     let size = match v {
         Value::String(x) => 32 + x.as_bytes().len(),
         // (what it takes, and for the time: a script holds every key)
@@ -366,6 +366,8 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     };
     match v {
         Value::Nil => Reply::Nil,
+        // (a script that asked for RESP3 has booleans)
+        Value::Boolean(b) if v3 => Reply::Bool(*b),
         Value::Boolean(false) => Reply::Nil,
         Value::Boolean(true) => Reply::Int(1),
         Value::Integer(i) => Reply::Int(*i),
@@ -468,7 +470,7 @@ struct JsonCfg {
 }
 
 /// Room for `n` more bytes in `out`, which a script makes outside of the memory the interpreter counts.
-fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
+pub(crate) fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
     let need = out.len() + n;
     if need <= out.capacity() {
         return Ok(());
@@ -658,93 +660,6 @@ fn array_len(t: &Table) -> Option<usize> {
         max = max.max(i);
     }
     (n == max).then_some(n)
-}
-
-/// Reads JSON straight into values of Lua: what they take counts against the memory of scripts as it is read.
-struct ToLua<'a> {
-    lua: &'a Lua,
-    /// levels that may still follow
-    left: usize,
-    max: usize,
-}
-
-impl ToLua<'_> {
-    fn deeper<E: serde::de::Error>(&self) -> Result<Self, E> {
-        match self.left.checked_sub(1) {
-            Some(left) => Ok(ToLua { left, ..*self }),
-            None => Err(E::custom(format!("{TOO_DEEP} ({})", self.max + 1))),
-        }
-    }
-}
-
-const TOO_DEEP: &str = "Found too many nested data structures";
-
-impl<'de> serde::de::DeserializeSeed<'de> for ToLua<'_> {
-    type Value = Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for ToLua<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a JSON value")
-    }
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())))
-    }
-    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-        Ok(Value::Boolean(b))
-    }
-    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(Value::Number(n as f64))
-    }
-    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(Value::Number(n as f64))
-    }
-    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
-        Ok(Value::Number(n))
-    }
-    fn visit_str<E: serde::de::Error>(self, x: &str) -> Result<Value, E> {
-        self.lua.create_string(x).map(Value::String).map_err(E::custom)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        use serde::de::Error;
-        self.deeper::<A::Error>()?;
-        let t = self.lua.create_table().map_err(A::Error::custom)?;
-        let mut i = 0;
-        while let Some(v) = a.next_element_seed(self.deeper()?)? {
-            i += 1;
-            t.raw_set(i, v).map_err(A::Error::custom)?;
-        }
-        Ok(Value::Table(t))
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        use serde::de::Error;
-        self.deeper::<A::Error>()?;
-        let t = self.lua.create_table().map_err(A::Error::custom)?;
-        while let Some(k) = a.next_key::<String>()? {
-            let v = a.next_value_seed(self.deeper()?)?;
-            t.raw_set(k, v).map_err(A::Error::custom)?;
-        }
-        Ok(Value::Table(t))
-    }
-}
-
-/// `cjson.decode`.
-fn json_dec(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
-    use serde::de::DeserializeSeed;
-    let mut d = serde_json::Deserializer::from_slice(b);
-    let r = ToLua { lua, left: max, max }.deserialize(&mut d);
-    r.and_then(|v| d.end().map(|()| v)).map_err(|e| {
-        let e = e.to_string();
-        lerr(match e.strip_prefix(TOO_DEEP) {
-            Some(_) => e.split(" at line").next().unwrap_or(&e).to_string(),
-            None => format!("Expected value but found invalid token: {e}"),
-        })
-    })
 }
 
 /// The most values a function may give a script: they go on the stack of Lua.
@@ -1395,7 +1310,7 @@ impl Engine {
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
-                json_dec(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
+                crate::cjson::decode(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
         )?;
         for name in ["encode_max_depth", "decode_max_depth"] {

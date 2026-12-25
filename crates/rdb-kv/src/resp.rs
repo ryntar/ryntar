@@ -9,6 +9,8 @@ pub enum Reply {
     /// The whole message with its code, e.g. `ERR syntax error`.
     Err(String),
     Int(i64),
+    /// `#t` or `#f` in RESP3, 1 or 0 in RESP2.
+    Bool(bool),
     Bulk(Vec<u8>),
     /// A missing value: `$-1` in RESP2.
     Nil,
@@ -123,6 +125,8 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
             out.extend_from_slice(b"\r\n");
         }
         Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
+        Reply::Bool(b) if v3 => line(out, b'#', if *b { b"t" } else { b"f" }),
+        Reply::Bool(b) => line(out, b':', if *b { b"1" } else { b"0" }),
         Reply::Bulk(b) => bulk(out, b),
         Reply::Nil => out.extend_from_slice(if v3 { b"_\r\n" } else { b"$-1\r\n" }),
         Reply::NilArray => out.extend_from_slice(if v3 { b"_\r\n" } else { b"*-1\r\n" }),

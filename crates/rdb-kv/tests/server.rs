@@ -52,6 +52,16 @@ impl Cli {
         }
         self.w.write_all(&o).unwrap();
     }
+    fn cmdb(&mut self, args: &[&[u8]]) -> V {
+        let mut o = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            o.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+            o.extend_from_slice(a);
+            o.extend_from_slice(b"\r\n");
+        }
+        self.raw(&o);
+        self.read()
+    }
     fn raw(&mut self, b: &[u8]) {
         self.w.write_all(b).unwrap();
     }
@@ -66,6 +76,7 @@ impl Cli {
             ":" => V::I(rest.parse().unwrap()),
             "," => V::D(rest.into()),
             "_" => V::Nil,
+            "#" => V::S(format!("#{rest}")),
             "$" | "=" => {
                 let n: i64 = rest.parse().unwrap();
                 if n < 0 {
@@ -1438,7 +1449,7 @@ fn hostile_scripts_get_errors() {
         ("local s = string.rep('x', 1048576) local t = {} for i = 1, 7000 do t[i] = s end return redis.call('MSET', unpack(t))", "too large"),
         ("return #{cmsgpack.unpack(string.rep('\\1', 100000))}", "too many results"),
         ("local s = string.rep('x', 1048576) local t = {} for i = 1, 600 do t[i] = {ok = s} end return t", "512MB"),
-        ("return cjson.decode(string.rep('[', 100) .. string.rep(']', 99))", "Expected value"),
+        ("return cjson.decode(string.rep('[', 100) .. string.rep(']', 99))", "Expected comma or array end"),
     ] {
         match c.cmd(&["EVAL", script, "0"]) {
             V::E(e) => assert!(e.contains(says), "{script}: {e}"),
@@ -3164,4 +3175,156 @@ fn small_findings_answer_as_redis() {
     };
     let list = String::from_utf8(list).unwrap();
     assert!(!list.contains("forged") && list.contains("cmd=unknown"), "{list}");
+}
+
+/// A write that finds nothing to change gives the key no new version: a transaction of a client that watches it runs.
+#[test]
+fn a_write_that_changes_nothing_is_no_write() {
+    let s = start(None);
+    let (mut c, mut w) = (Cli::new(s.addr), Cli::new(s.addr));
+    for x in [
+        &["SADD", "s", "m", "n"][..],
+        &["SET", "str", "x"],
+        &["HSET", "h", "f", "v"],
+        &["ZADD", "z", "1", "m", "inf", "top"],
+        &["PFADD", "p", "a", "b"],
+        &["JSON.SET", "j", "$", r#"{"a":1,"l":[],"b":true,"s":"x"}"#],
+    ] {
+        assert!(!matches!(c.cmd(x), V::E(_)), "{x:?}");
+    }
+    let offset = |c: &mut Cli| {
+        let V::B(i) = c.cmd(&["INFO", "replication"]) else {
+            panic!()
+        };
+        let i = String::from_utf8(i).unwrap();
+        i.lines()
+            .find_map(|l| l.strip_prefix("master_repl_offset:"))
+            .unwrap()
+            .to_string()
+    };
+    let nan = "ERR resulting score is not a number (NaN)";
+    for (cmd, want) in [
+        (&["SADD", "s", "m", "n", "m"][..], V::I(0)),
+        (&["SREM", "s", "x", "y"], V::I(0)),
+        (&["SPOP", "s", "0"], V::A(vec![])),
+        (&["HDEL", "h", "x", "y"], V::I(0)),
+        (&["ZADD", "z", "1", "m"], V::I(0)),
+        (&["ZADD", "z", "NX", "5", "m"], V::I(0)),
+        (&["ZADD", "z", "XX", "5", "new"], V::I(0)),
+        (&["ZADD", "z", "GT", "CH", "0", "m"], V::I(0)),
+        (&["ZADD", "z", "GT", "INCR", "-1", "m"], V::Nil),
+        (&["ZADD", "z", "INCR", "0", "m"], b("1")),
+        (&["ZINCRBY", "z", "0", "m"], b("1")),
+        (&["ZINCRBY", "z", "-inf", "top"], V::E(nan.into())),
+        (&["ZREM", "z", "x"], V::I(0)),
+        (&["PFADD", "p", "a", "b"], V::I(0)),
+        (&["JSON.ARRAPPEND", "j", "$.none", "1"], V::A(vec![])),
+        (&["JSON.ARRAPPEND", "j", "$.a", "1"], V::A(vec![V::Nil])),
+        (&["JSON.ARRPOP", "j", "$.l"], V::A(vec![V::Nil])),
+        (&["JSON.ARRINSERT", "j", "$.l", "3", "1"], V::A(vec![V::Nil])),
+        (&["JSON.NUMINCRBY", "j", "$.s", "1"], b("[null]")),
+        (&["JSON.STRAPPEND", "j", "$.a", "\"x\""], V::A(vec![V::Nil])),
+        (&["JSON.TOGGLE", "j", "$.a"], V::A(vec![V::Nil])),
+        (&["JSON.CLEAR", "j", "$.l"], V::I(0)),
+    ] {
+        w.cmd(&["WATCH", "s", "h", "z", "p", "j"]);
+        let before = offset(&mut c);
+        assert_eq!(c.cmd(cmd), want, "{cmd:?}");
+        assert_eq!(offset(&mut c), before, "{cmd:?} was journaled");
+        w.cmd(&["MULTI"]);
+        w.cmd(&["PING"]);
+        assert_eq!(w.cmd(&["EXEC"]), V::A(vec![V::S("PONG".into())]), "{cmd:?}");
+    }
+    // (and those that change something still do)
+    for (cmd, want) in [
+        (&["SADD", "s", "m", "o"][..], V::I(1)),
+        (&["SREM", "s", "x", "o"], V::I(1)),
+        (&["HDEL", "h", "x", "f"], V::I(1)),
+        (&["ZADD", "z", "CH", "1", "m", "2", "m", "3", "n"], V::I(2)),
+        (&["ZADD", "new", "INCR", "4", "m"], b("4")),
+        (&["ZINCRBY", "z", "2", "m"], b("4")),
+        (&["ZREM", "z", "x", "m"], V::I(1)),
+        (&["PFADD", "p", "a", "c"], V::I(1)),
+        (
+            &["JSON.ARRAPPEND", "j", "$.*", "1"],
+            V::A(vec![V::Nil, V::I(1), V::Nil, V::Nil]),
+        ),
+        (&["JSON.CLEAR", "j", "$.*"], V::I(2)),
+    ] {
+        w.cmd(&["WATCH", "s", "h", "z", "p", "j", "new"]);
+        assert_eq!(c.cmd(cmd), want, "{cmd:?}");
+        w.cmd(&["MULTI"]);
+        w.cmd(&["PING"]);
+        assert_eq!(w.cmd(&["EXEC"]), V::Nil, "{cmd:?}");
+    }
+    assert_eq!(c.cmd(&["SADD", "str", "m"]), c.cmd(&["HDEL", "str", "m"]));
+    s.stop();
+}
+
+/// A set named a thousand times is looked at once, and the results are those of all the names.
+#[test]
+fn keys_named_again_are_worth_one() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SADD", "a", "1", "2", "3"]);
+    c.cmd(&["SADD", "b", "2", "3", "4"]);
+    c.cmd(&["ZADD", "z", "2", "m", "5", "n"]);
+    assert_eq!(c.cmd(&["SINTER", "a", "b", "a", "b"]), arr(&["2", "3"]));
+    assert_eq!(c.cmd(&["SINTERCARD", "3", "a", "a", "b"]), V::I(2));
+    assert_eq!(c.cmd(&["SUNION", "a", "b", "a"]), arr(&["1", "2", "3", "4"]));
+    assert_eq!(c.cmd(&["SDIFF", "a", "b", "b"]), arr(&["1"]));
+    assert_eq!(c.cmd(&["SDIFF", "a", "b", "a"]), V::A(vec![]));
+    assert_eq!(c.cmd(&["ZDIFF", "3", "z", "b", "z"]), V::A(vec![]));
+    assert_eq!(c.cmd(&["ZINTERCARD", "3", "z", "z", "z"]), V::I(2));
+    let z = |c: &mut Cli, more: &[&str]| c.cmd(&[&["ZUNION", "3", "z", "z", "z"], more, &["WITHSCORES"]].concat());
+    assert_eq!(z(&mut c, &[]), arr(&["m", "6", "n", "15"]));
+    let most = ["WEIGHTS", "1", "3", "1", "AGGREGATE", "MAX"];
+    assert_eq!(z(&mut c, &most), arr(&["m", "6", "n", "15"]));
+    let least = ["WEIGHTS", "2", "3", "2", "AGGREGATE", "MIN"];
+    assert_eq!(z(&mut c, &least), arr(&["m", "4", "n", "10"]));
+    // (a hundred thousand names of a large set would hold its lock for minutes)
+    let members: Vec<String> = (0..20_000).map(|i| format!("m{i}")).collect();
+    let mut add = vec!["SADD", "large"];
+    add.extend(members.iter().map(String::as_str));
+    c.cmd(&add);
+    let names = vec!["large"; 100_000];
+    let t = Instant::now();
+    assert_eq!(c.cmd(&[&["SINTERCARD", "100000"], &names[..]].concat()), V::I(20_000));
+    assert_eq!(c.cmd(&[&["SUNIONSTORE", "to"], &names[..]].concat()), V::I(20_000));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    s.stop();
+}
+
+/// Scripts: JSON holds any bytes and as many levels as they set, and RESP3 has booleans.
+#[test]
+fn scripts_read_any_json_and_answer_booleans() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let back = b"return cjson.decode(cjson.encode(ARGV[1]))";
+    assert_eq!(
+        c.cmdb(&[b"EVAL", back, b"0", b"\xff\xfe a"]),
+        V::B(b"\xff\xfe a".to_vec())
+    );
+    let deep = "local n = 0 local t = cjson.decode(ARGV[1]) while t do n = n + 1 t = t[1] end return n";
+    let text = "[".repeat(900) + &"]".repeat(900);
+    assert_eq!(c.cmd(&["EVAL", deep, "0", &text]), V::I(900));
+    let short = "cjson.decode_max_depth(3) local ok = pcall(cjson.decode, ARGV[1]) cjson.decode_max_depth(1000) return ok and 1 or 0";
+    assert_eq!(c.cmd(&["EVAL", short, "0", "[[[1]]]"]), V::I(1));
+    assert_eq!(c.cmd(&["EVAL", short, "0", "[[[[1]]]]"]), V::I(0));
+    let both = "redis.setresp(3) return {true, false}";
+    assert_eq!(c.cmd(&["EVAL", both, "0"]), V::A(vec![V::I(1), V::I(0)]));
+    assert_eq!(
+        c.cmd(&["EVAL", "return {true, false}", "0"]),
+        V::A(vec![V::I(1), V::Nil])
+    );
+    c.cmd(&["HELLO", "3"]);
+    assert_eq!(
+        c.cmd(&["EVAL", both, "0"]),
+        V::A(vec![V::S("#t".into()), V::S("#f".into())])
+    );
+    assert_eq!(
+        c.cmd(&["EVAL", "return {true, false}", "0"]),
+        V::A(vec![V::I(1), V::Nil])
+    );
+    s.stop();
 }

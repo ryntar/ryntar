@@ -142,6 +142,8 @@ pub struct Ctx<'a> {
     pub alone: bool,
     /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
     pub db: u32,
+    /// What came out of the checksum of a RESTORE, when it was made before the locks were taken.
+    pub payload_whole: Option<bool>,
     pub fx: Effects,
     touched: Vec<Bytes>,
     touched_set: rustc_hash::FxHashSet<Bytes>,
@@ -178,6 +180,7 @@ impl<'a> Ctx<'a> {
             script: false,
             alone: false,
             db: 0,
+            payload_whole: None,
             fx: Effects::default(),
             touched: Vec::new(),
             touched_set: Default::default(),

@@ -4,7 +4,7 @@ use crate::ctx::{note, Ctx};
 use crate::glob;
 use crate::num::{fmt_f64, parse_f64};
 use crate::resp::Reply;
-use crate::types::{Bytes, ZSet};
+use crate::types::{Bytes, Value, ZSet};
 
 fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
     if !withscores {
@@ -24,6 +24,35 @@ fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
         v.push(Reply::Double(s));
     }
     Reply::Array(v)
+}
+
+/// The conditions of ZADD.
+#[derive(Clone, Copy, Default)]
+struct Cond {
+    nx: bool,
+    xx: bool,
+    gt: bool,
+    lt: bool,
+    incr: bool,
+}
+
+impl Cond {
+    /// The score of a member with the score `cur` once ZADD gives it `s`: None when it stays out or as it is, Err when
+    /// the sum is not a number.
+    fn score(self, cur: Option<f64>, s: f64) -> Result<Option<f64>, Reply> {
+        let Some(cur) = cur else {
+            return Ok((!self.xx).then_some(s));
+        };
+        if self.nx {
+            return Ok(None);
+        }
+        let new = if self.incr { cur + s } else { s };
+        if new.is_nan() {
+            return Err(Reply::err("ERR resulting score is not a number (NaN)"));
+        }
+        let kept = self.gt && new <= cur || self.lt && new >= cur;
+        Ok((!kept).then_some(new))
+    }
 }
 
 pub fn zadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -68,54 +97,49 @@ pub fn zadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
             None => return not_float(),
         }
     }
-    let exists = match c.zset_of(&a[1]) {
-        Ok(z) => z.is_some(),
-        Err(e) => return e,
-    };
-    if xx && !exists {
-        return if incr { Reply::Nil } else { Reply::Int(0) };
+    match put(c, &a[1], items, Cond { nx, xx, gt, lt, incr }) {
+        Ok((_, _, last)) if incr => last.map(Reply::Double).unwrap_or(Reply::Nil),
+        Ok((added, changed, _)) => Reply::Int(if ch { added + changed } else { added }),
+        Err(e) => e,
     }
-    let Ok(Some(z)) = c.zset_mut(&a[1], true) else {
-        return syntax();
+}
+
+/// ZADD and ZINCRBY: how many members are new and how many got another score, and the last score given.
+fn put(c: &mut Ctx, key: &Bytes, items: Vec<(f64, Bytes)>, on: Cond) -> Result<(i64, i64, Option<f64>), Reply> {
+    // (look first: with nothing to change nothing is taken for writing, and an error leaves no empty key)
+    let (mut writes, mut last) = (false, None);
+    let z = c.zset_of(key)?;
+    for (s, m) in &items {
+        let cur = z.and_then(|z| z.score(m));
+        let new = on.score(cur, *s)?;
+        if new.is_some() && new != cur {
+            writes = true;
+            break;
+        }
+        last = new.or(last);
+    }
+    if !writes {
+        return Ok((0, 0, last));
+    }
+    let Some(z) = c.zset_mut(key, true)? else {
+        return Ok((0, 0, None));
     };
     let (mut added, mut changed) = (0, 0);
-    let mut last: Option<f64> = None;
     for (s, m) in items {
-        match z.score(&m) {
-            Some(cur) => {
-                if nx {
-                    continue;
-                }
-                let new = if incr { cur + s } else { s };
-                if new.is_nan() {
-                    return Reply::err("ERR resulting score is not a number (NaN)");
-                }
-                if gt && new <= cur || lt && new >= cur {
-                    continue;
-                }
-                last = Some(new);
-                if new != cur {
-                    z.insert(m, new);
-                    changed += 1;
-                }
-            }
-            None => {
-                if xx {
-                    continue;
-                }
-                z.insert(m, s);
-                added += 1;
-                last = Some(s);
-            }
+        let cur = z.score(&m);
+        let Some(new) = on.score(cur, s)? else { continue };
+        last = Some(new);
+        if cur == last {
+            continue;
+        }
+        z.insert(m, new);
+        match cur {
+            None => added += 1,
+            Some(_) => changed += 1,
         }
     }
-    if added + changed > 0 {
-        c.notify(note::ZSET, if incr { "zincr" } else { "zadd" }, &a[1]);
-    }
-    if incr {
-        return last.map(Reply::Double).unwrap_or(Reply::Nil);
-    }
-    Reply::Int(if ch { added + changed } else { added })
+    c.notify(note::ZSET, if on.incr { "zincr" } else { "zadd" }, key);
+    Ok((added, changed, last))
 }
 
 pub fn zincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -123,22 +147,23 @@ pub fn zincrby(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Some(f) => f,
         None => return not_float(),
     };
-    match c.zset_mut(&a[1], true) {
-        Ok(Some(z)) => {
-            let n = z.score(&a[3]).unwrap_or(0.0) + by;
-            if n.is_nan() {
-                return Reply::err("ERR resulting score is not a number (NaN)");
-            }
-            z.insert(a[3].clone(), n);
-            c.notify(note::ZSET, "zincr", &a[1]);
-            Reply::Double(n)
-        }
-        Ok(None) => Reply::Nil,
+    let on = Cond {
+        incr: true,
+        ..Cond::default()
+    };
+    match put(c, &a[1], vec![(by, a[3].clone())], on) {
+        Ok((_, _, n)) => n.map_or(Reply::Nil, Reply::Double),
         Err(e) => e,
     }
 }
 
 pub fn zrem(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    // (none of them there: nothing is written)
+    if let Some(Value::ZSet(z)) = c.peek(&a[1]).map(|e| &*e.val) {
+        if !a[2..].iter().any(|m| z.score(m).is_some()) {
+            return Reply::Int(0);
+        }
+    }
     match c.zset_mut(&a[1], false) {
         Ok(Some(z)) => {
             let n = a[2..].iter().filter(|m| z.remove(m)).count();

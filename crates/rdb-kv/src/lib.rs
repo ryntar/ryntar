@@ -6,6 +6,7 @@
 //! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
 pub mod aof;
 pub mod block;
+mod cjson;
 pub mod clients;
 pub mod cluster;
 pub mod cmd;
@@ -867,6 +868,8 @@ impl Kv {
                 };
             }
         }
+        // (half a gigabyte of payload is read here, while nobody waits for its shard)
+        let payload_whole = (spec.name == "restore").then(|| cmd::dump::whole(&argv[3]));
         // (what was built for this command stays until it has run)
         let mut _built = None;
         let searches = rec.is_none() && !o.loading && spec.name.starts_with("ft.");
@@ -907,6 +910,7 @@ impl Kv {
         c.client = o.client;
         c.v3 = o.v3;
         c.db = o.db;
+        c.payload_whole = payload_whole;
         let reply = apply(&mut c, spec, argv);
         let noted = rec.is_none_or(|r| may_note(self, r));
         let firm = rdb_common::sync::Firm::new();
@@ -2166,6 +2170,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     // (what a command before left behind says nothing about this one)
     json::too_many();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
+    num::reads_records(c.loading);
     let mut r = if c.fed {
         fed(c, spec, argv)
     } else if c.loading {

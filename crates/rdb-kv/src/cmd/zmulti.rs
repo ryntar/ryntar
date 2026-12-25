@@ -146,6 +146,29 @@ fn parse(a: &[Bytes], at: usize, op: Op, store: bool, name: &str) -> Result<Pars
     Ok(p)
 }
 
+impl Parsed {
+    /// Leaves out the keys named again that cannot change the result: a million names of one large set are a million
+    /// times the work. (With SUM each of them counts, as in Redis.)
+    fn once(&mut self, op: Op) {
+        // (of a difference the first is another thing than the rest)
+        let from = usize::from(op == Op::Diff);
+        if op != Op::Diff && matches!(self.agg, Agg::Sum) || self.keys.len() < from + 2 {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let pairs = std::mem::take(&mut self.keys)
+            .into_iter()
+            .zip(std::mem::take(&mut self.weights))
+            .enumerate();
+        for (i, (k, w)) in pairs {
+            if i < from || seen.insert((k.clone(), w.to_bits())) {
+                self.keys.push(k);
+                self.weights.push(w);
+            }
+        }
+    }
+}
+
 /// `limit`: an intersection stops at that many members (0: none).
 fn compute(c: &mut Ctx, p: &Parsed, op: Op, limit: usize) -> Result<Vec<(Bytes, f64)>, Reply> {
     let mut inputs = Vec::with_capacity(p.keys.len());
@@ -246,7 +269,10 @@ fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
 
 fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
     let p = match parse(a, 1, op, false, name) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.once(op);
+            p
+        }
         Err(e) => return e,
     };
     let v3 = c.v3;
@@ -258,7 +284,10 @@ fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
 
 fn store_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str, event: &'static str) -> Reply {
     let p = match parse(a, 2, op, true, name) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.once(op);
+            p
+        }
         Err(e) => return e,
     };
     match compute(c, &p, op, 0) {
@@ -308,12 +337,14 @@ pub fn zintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return syntax();
         }
     }
-    let p = Parsed {
+    let mut p = Parsed {
         keys: a[2..2 + n].to_vec(),
         weights: vec![1.0; n],
-        agg: Agg::Sum,
+        // (no score is asked for)
+        agg: Agg::Max,
         withscores: false,
     };
+    p.once(Op::Inter);
     match compute(c, &p, Op::Inter, limit) {
         Ok(v) => Reply::Int(v.len() as i64),
         Err(e) => e,

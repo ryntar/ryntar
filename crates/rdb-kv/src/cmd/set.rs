@@ -5,7 +5,16 @@ use crate::glob;
 use crate::resp::Reply;
 use crate::types::{Bytes, Set, Value};
 
+/// Whether `test` holds for every member of `ms` against the set at `key`: a command that would change nothing takes no
+/// value for writing (it would get a new version for WATCH, and a record).
+fn all_of(c: &mut Ctx, key: &[u8], ms: &[Bytes], test: impl Fn(&Set, &Bytes) -> bool) -> bool {
+    matches!(c.peek(key).map(|e| &*e.val), Some(Value::Set(s)) if ms.iter().all(|m| test(s, m)))
+}
+
 pub fn sadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if all_of(c, &a[1], &a[2..], |s, m| s.contains(m)) {
+        return Reply::Int(0);
+    }
     match c.set_mut(&a[1], true) {
         Ok(Some(s)) => {
             let n = a[2..].iter().filter(|m| s.insert((*m).clone())).count();
@@ -20,6 +29,9 @@ pub fn sadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn srem(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if all_of(c, &a[1], &a[2..], |s, m| !s.contains(m)) {
+        return Reply::Int(0);
+    }
     match c.set_mut(&a[1], false) {
         Ok(Some(s)) => {
             let n = a[2..].iter().filter(|m| s.remove(m)).count();
@@ -206,8 +218,16 @@ fn sets(c: &mut Ctx, keys: &[Bytes]) -> Result<Vec<Option<SetRef>>, Reply> {
     Ok(v)
 }
 
+/// The names without those that came before: a set named again adds nothing to a union, an intersection or what a
+/// difference takes away, and a million names of one large set are a million times the work.
+pub(super) fn once(keys: &[Bytes]) -> Vec<Bytes> {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    keys.iter().filter(|k| seen.insert(*k)).cloned().collect()
+}
+
 /// `limit`: enough members (0: all).
 fn inter(c: &mut Ctx, keys: &[Bytes], limit: usize) -> Result<Set, Reply> {
+    let keys = &once(keys);
     // (a missing key: the result is empty, but the types of the other keys are still checked)
     let Some(mut v) = sets(c, keys)?.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(Set::new());
@@ -229,7 +249,7 @@ fn inter(c: &mut Ctx, keys: &[Bytes], limit: usize) -> Result<Set, Reply> {
 
 fn union(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
     let mut out = Set::new();
-    for s in sets(c, keys)?.into_iter().flatten() {
+    for s in sets(c, &once(keys))?.into_iter().flatten() {
         for m in s.members() {
             out.insert(m);
         }
@@ -238,7 +258,10 @@ fn union(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
 }
 
 fn diff(c: &mut Ctx, keys: &[Bytes]) -> Result<Set, Reply> {
-    let v = sets(c, keys)?;
+    // (the first may well be named again: then nothing is left)
+    let mut names = keys[..1].to_vec();
+    names.extend(once(&keys[1..]));
+    let v = sets(c, &names)?;
     let mut out = Set::new();
     if let Some(Some(first)) = v.first() {
         for m in first.members() {

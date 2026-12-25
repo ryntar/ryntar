@@ -2577,6 +2577,7 @@ pub fn reply_json(r: Reply) -> J {
         Reply::Simple(s) | Reply::Verbatim(s) => J::String(s),
         Reply::Err(e) => object([("error", J::String(e))]),
         Reply::Int(i) => json!(i),
+        Reply::Bool(b) => json!(b),
         Reply::Bulk(b) => J::String(own(b)),
         Reply::Nil | Reply::NilArray => J::Null,
         Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.into_iter().map(reply_json).collect()),

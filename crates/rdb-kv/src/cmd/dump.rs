@@ -12,16 +12,59 @@ const MAGIC: &[u8; 4] = b"RYKV";
 /// The RDB version of Redis 7.4, which the frame carries.
 const VERSION: u16 = 12;
 
-/// CRC64 with the Jones polynomial, reflected, as `crc64` of Redis.
-pub fn crc64(mut crc: u64, data: &[u8]) -> u64 {
+/// What a byte does to the CRC, with 0 to 7 bytes after it.
+static TABLE: [[u64; 256]; 8] = {
     const POLY: u64 = 0x95ac_9329_ac4b_c9b5;
-    for &b in data {
-        crc ^= b as u64;
-        for _ in 0..8 {
+    let mut t = [[0u64; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u64;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 != 0 { (crc >> 1) ^ POLY } else { crc >> 1 };
+            bit += 1;
+        }
+        t[0][i] = crc;
+        i += 1;
+    }
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = t[n - 1][i];
+            t[n][i] = (before >> 8) ^ t[0][(before & 0xff) as usize];
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+/// CRC64 with the Jones polynomial, reflected, as `crc64` of Redis: eight bytes at a time.
+pub fn crc64(mut crc: u64, data: &[u8]) -> u64 {
+    let (eights, rest) = data.as_chunks::<8>();
+    for x in eights {
+        let x = (crc ^ u64::from_le_bytes(*x)).to_le_bytes();
+        crc = 0;
+        for (i, b) in x.iter().enumerate() {
+            crc ^= TABLE[7 - i][*b as usize];
         }
     }
+    for b in rest {
+        crc = (crc >> 8) ^ TABLE[0][((crc ^ u64::from(*b)) & 0xff) as usize];
+    }
     crc
+}
+
+/// Whether the end of a payload tells a version known here and the checksum of the rest.
+pub(crate) fn whole(p: &[u8]) -> bool {
+    let Some((rest, crc)) = p.split_last_chunk::<8>() else {
+        return false;
+    };
+    let Some((_, ver)) = rest.split_last_chunk::<2>() else {
+        return false;
+    };
+    u16::from_le_bytes(*ver) <= VERSION && crc64(0, rest) == u64::from_le_bytes(*crc)
 }
 
 fn put(o: &mut Vec<u8>, b: &[u8]) {
@@ -116,18 +159,9 @@ fn payload(recs: &[Vec<Bytes>]) -> Bytes {
     o
 }
 
-/// The records of a payload, with `key` in them; Err with the reply when the payload is not good.
+/// The records of a payload that is [`whole`], with `key` in them; Err with the reply when it is not good.
 fn parse(p: &[u8], key: &[u8]) -> Result<Vec<Vec<Bytes>>, Reply> {
-    let bad = || Reply::err("ERR DUMP payload version or checksum are wrong");
-    if p.len() < 10 {
-        return Err(bad());
-    }
-    let (body, foot) = p.split_at(p.len() - 10);
-    let ver = u16::from_le_bytes([foot[0], foot[1]]);
-    let crc = u64::from_le_bytes(foot[2..10].try_into().unwrap());
-    if ver > VERSION || crc64(0, &p[..p.len() - 8]) != crc {
-        return Err(bad());
-    }
+    let body = &p[..p.len().saturating_sub(10)];
     let fmt = || Reply::err("ERR Bad data format");
     if body.len() < 8 || &body[..4] != MAGIC {
         return Err(fmt());
@@ -211,6 +245,9 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     if ttl < 0 {
         return Reply::err("ERR Invalid TTL value, must be >= 0");
+    }
+    if !c.payload_whole.unwrap_or_else(|| whole(&a[3])) {
+        return Reply::err("ERR DUMP payload version or checksum are wrong");
     }
     let recs = match parse(&a[3], key) {
         Ok(r) => r,
@@ -296,4 +333,27 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     c.notify(note::GENERIC, "restore", key);
     Reply::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_that_of_redis() {
+        assert_eq!(crc64(0, b"123456789"), 0xe9c6_d914_c4b8_d9ca);
+        // (whatever is left after the last eight bytes, and in however many pieces)
+        let x: Vec<u8> = (0..1000u32).map(|i| (i * 7919 >> 3) as u8).collect();
+        let slow = |d: &[u8]| {
+            d.iter().fold(0u64, |crc, b| {
+                (0..8).fold(crc ^ u64::from(*b), |c, _| {
+                    (c >> 1) ^ if c & 1 != 0 { 0x95ac_9329_ac4b_c9b5 } else { 0 }
+                })
+            })
+        };
+        for n in [0, 1, 7, 8, 9, 63, 64, 65, 1000] {
+            assert_eq!(crc64(0, &x[..n]), slow(&x[..n]), "{n}");
+            assert_eq!(crc64(crc64(0, &x[..n / 3]), &x[n / 3..n]), slow(&x[..n]), "{n}");
+        }
+    }
 }
