@@ -153,6 +153,8 @@ pub struct Ctx<'a> {
     items: usize,
     /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
     owed: usize,
+    /// Where the slots are for the scripts of a transaction, which has had its locks since; None: no transaction.
+    pub(crate) places: Option<crate::migrate::Places>,
     /// What is left of the time to build search indexes with all keys locked.
     pub(crate) ft_left: std::time::Duration,
 }
@@ -181,6 +183,7 @@ impl<'a> Ctx<'a> {
             alone: false,
             db: 0,
             payload_whole: None,
+            places: None,
             fx: Effects::default(),
             touched: Vec::new(),
             touched_set: Default::default(),

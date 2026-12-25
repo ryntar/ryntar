@@ -105,7 +105,7 @@ More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larg
 nodes that join, or a replica of the shard with the most nodes (it drops its keys first); then the leader moves
 slots to them a range of at most 256 at a time until the slots are split evenly. While a range is copied
 (`DUMP`/`RESTORE` with time to live, from primary to primary) writes to it answer `TRYAGAIN`, which Redis
-Cluster clients retry and the proxy retries itself; reads go on. Once the range is copied its new owner is
+Cluster clients retry and the proxy and the HTTP API retry themselves, for some seconds; reads go on. Once the range is copied its new owner is
 written to the cluster state, and the old shard deletes the keys when it knows. `GET /_kv/_shards` shows the
 shards, their nodes and slots, `target` and `balanced`.
 
@@ -120,7 +120,8 @@ client of their own, so blocking pops, `WATCH` and `MULTI` keep their meaning (a
 slot of its first key, and what it watches has to be in that slot too: `CROSSSLOT` otherwise. When the slot moved
 since `WATCH`, `EXEC` answers nil); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` with keys of several shards
 are split and their replies put together (not atomic, as in other Redis proxies); `FLUSHALL`, `FLUSHDB`,
-`SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `SCAN`,
+`SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `WAIT` asks the shards
+the client wrote to through this connection and answers with the fewest replicas any of them has. `SCAN`,
 `RANDOMKEY` and `FT.*` are refused there: use a cluster client or a node of a shard.
 `SORT` with `BY` or `GET` patterns that may lead to other slots is refused, as in Redis Cluster.
 
@@ -183,8 +184,10 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
   quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
-- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`.
-- An index of `FT.CREATE` has at most 1024 fields, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
+- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
+  transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
+  itself, after the shard ran the rest.
+- An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
   the like) has at most 200 of `? * + - ( )`.
@@ -195,11 +198,10 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
   whole sorted set at once, whatever `COUNT` says.
 - A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.
-- A transaction runs in one piece, except around `INFO`, `CONFIG`, `SCRIPT`, `FUNCTION`, `MEMORY` and `DBSIZE`: the
-  commands before and after one of these are two pieces.
 - When the journal cannot be written (a full disk), writes are answered with `MISCONF Errors writing to the AOF file`
   until it can be written again; reads go on.
-- `EXEC` runs its commands in one piece: no other client sees a part of them.
+- `EXEC` runs its commands in one piece, whatever they are: no other client sees a part of them, and the journal has all
+  of them or none. `BGSAVE` and `BGREWRITEAOF` in a transaction begin after it (`... scheduled`), as in Redis.
 
 ### The test suite of Redis
 

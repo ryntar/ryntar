@@ -94,7 +94,7 @@ struct Run<'a, 'k> {
     resp3: bool,
     /// The shards and the slots that move as they were when the script had its locks: what may be written does not
     /// change in the middle of it (a move that begins meanwhile waits for the locks).
-    slots: Option<(std::sync::Arc<crate::cluster::View>, Vec<crate::migrate::Move>)>,
+    slots: crate::migrate::Places,
 }
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
@@ -256,7 +256,7 @@ fn to_lua(lua: &Lua, r: Reply, v3: bool) -> mlua::Result<Value> {
                 Value::Boolean(false)
             }
         }
-        Reply::Array(a) | Reply::Push(a) => seq(lua, a, v3)?,
+        Reply::Array(a) | Reply::Push(a) | Reply::Several(a) => seq(lua, a, v3)?,
         Reply::Set(a) => {
             if v3 {
                 let t = lua.create_table()?;
@@ -2045,11 +2045,17 @@ impl Kv {
             unreachable!("the locks were taken above")
         };
         c.db = o.db;
-        // (a transaction was checked when it took the locks)
-        if alone && flags & NO_WRITES == 0 && self.slots_moved(o) {
-            return (crate::moved_since(), Some(c));
-        }
-        let slots = self.cluster().map(|v| (v, self.moves()));
+        // (a transaction was checked when it took the locks, and all of it sees the slots as they were then)
+        let slots = match &c.places {
+            Some(p) => p.clone(),
+            None => {
+                let (p, gen) = self.places();
+                if alone && flags & NO_WRITES == 0 && o.slots.is_some_and(|g| g != gen) {
+                    return (crate::moved_since(), Some(c));
+                }
+                p
+            }
+        };
         let run = RefCell::new(Run {
             c,
             kv: self,
@@ -2070,6 +2076,13 @@ impl Kv {
         .unwrap_or_else(|_| Reply::err("ERR the script failed inside the interpreter"));
         self.script_busy.store(false, Ordering::Relaxed);
         drop(g);
+        let reply = match reply {
+            // (a proxy would take it for this node's word, and send the script again)
+            Reply::Err(e) if o.marks && ["MOVED", "TRYAGAIN", crate::OF_SCRIPT].iter().any(|w| e.starts_with(w)) => {
+                Reply::Err(format!("{}{e}", crate::OF_SCRIPT))
+            }
+            r => r,
+        };
         self.stats.commands.fetch_add(1, Ordering::Relaxed);
         let mut c = run.into_inner().c;
         c.script = false;
@@ -2173,6 +2186,11 @@ impl Kv {
 
     /// `FUNCTION ...`; the record to wait for.
     pub fn function_cmd(&self, a: &[Bytes]) -> (Reply, u64) {
+        self.function_with(a, None)
+    }
+
+    /// [`Kv::function_cmd`]; `held`: in a transaction, which has every lock and journals the records with its own.
+    pub(crate) fn function_with(&self, a: &[Bytes], held: Option<&mut Ctx>) -> (Reply, u64) {
         // (the code of a library is kept and journaled, with copies of it on the way)
         // (and what its functions say of themselves)
         let bytes = a.iter().map(Vec::len).sum::<usize>();
@@ -2205,10 +2223,10 @@ impl Kv {
                 return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
             }
         }
-        refuse::whole(|| self.function_cmd_in(a))
+        refuse::whole(|| self.function_cmd_in(a, held))
     }
 
-    fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
+    fn function_cmd_in(&self, a: &[Bytes], held: Option<&mut Ctx>) -> (Reply, u64) {
         let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         if matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") {
             if let Some(e) = self.no_role() {
@@ -2228,7 +2246,7 @@ impl Kv {
                         );
                     }
                 }
-                return self.function_load(&a[a.len() - 1], replace);
+                return self.function_load(&a[a.len() - 1], replace, held);
             }
             "delete" if a.len() == 3 => {
                 let name = s(&a[2]).to_ascii_lowercase();
@@ -2236,7 +2254,7 @@ impl Kv {
                 if !self.has_meta(&format!("{LIB_PREFIX}{name}")) {
                     return (Reply::err("ERR Library not found"), 0);
                 }
-                return self.set_libs(vec![(name, None)], Reply::Ok);
+                return self.set_libs(vec![(name, None)], Reply::Ok, held);
             }
             "flush" if a.len() <= 3 => {
                 if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
@@ -2246,7 +2264,7 @@ impl Kv {
                 }
                 // (also those there is no memory to load)
                 let all = self.meta_of(LIB_PREFIX);
-                return self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect(), Reply::Ok);
+                return self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect(), Reply::Ok, held);
             }
             "list" => {
                 let mut pattern = None;
@@ -2363,7 +2381,7 @@ impl Kv {
                         0,
                     );
                 }
-                return self.function_restore(&a[2], &policy);
+                return self.function_restore(&a[2], &policy, held);
             }
             "help" => Reply::Array(
                 [
@@ -2392,7 +2410,7 @@ impl Kv {
         (r, 0)
     }
 
-    fn function_load(&self, code: &[u8], replace: bool) -> (Reply, u64) {
+    fn function_load(&self, code: &[u8], replace: bool, held: Option<&mut Ctx>) -> (Reply, u64) {
         let name = {
             let g = self.engine();
             let Some(e) = g.as_ref() else {
@@ -2416,10 +2434,10 @@ impl Kv {
             name
         };
         let done = Reply::Bulk(name.clone().into_bytes());
-        self.set_libs(vec![(name, Some(code.into()))], done)
+        self.set_libs(vec![(name, Some(code.into()))], done, held)
     }
 
-    fn function_restore(&self, payload: &[u8], policy: &str) -> (Reply, u64) {
+    fn function_restore(&self, payload: &[u8], policy: &str, held: Option<&mut Ctx>) -> (Reply, u64) {
         let bad = || (Reply::err("ERR payload version or checksum are wrong"), 0);
         let Some(mut body) = payload.strip_prefix(b"RYNTARFN1") else {
             return bad();
@@ -2500,16 +2518,16 @@ impl Kv {
         for (c, (n, _)) in codes.iter().zip(libs) {
             changes.push((n, Some(c.as_slice().into())));
         }
-        self.set_libs(changes, Reply::Ok)
+        self.set_libs(changes, Reply::Ok, held)
     }
 
     /// Changes libraries: their records go to the journal and to the replicas like data. Answers `done`.
-    fn set_libs(&self, changes: Vec<(String, Option<Arc<[u8]>>)>, done: Reply) -> (Reply, u64) {
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<[u8]>>)>, done: Reply, held: Option<&mut Ctx>) -> (Reply, u64) {
         if changes.is_empty() {
             return (done, 0);
         }
         refuse::commit();
-        let _lk = self.db.lock_all();
+        let _lk = held.is_none().then(|| self.db.lock_all());
         // (under the locks: it may have become a replica since)
         if let Some(e) = self.no_role() {
             return (e, 0);
@@ -2530,7 +2548,13 @@ impl Kv {
                 }
             }
         }
-        let seq = self.journal(&recs);
+        let seq = match held {
+            Some(c) => {
+                c.fx.journal.append(&mut recs);
+                0
+            }
+            None => self.journal(&recs),
+        };
         // (the interpreter takes the change itself when it had every earlier one: reloading every library for
         // each FUNCTION LOAD would be quadratic)
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());

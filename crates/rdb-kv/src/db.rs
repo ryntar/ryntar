@@ -386,6 +386,32 @@ impl Db {
             .get(slot as usize)
             .map_or(0, |n| n.load(Ordering::Relaxed) as usize)
     }
+    /// Every shard, one after another; `held`: they are locked already.
+    pub fn each(&self, held: Option<&mut Locked>, mut f: impl FnMut(&Shard)) {
+        match held {
+            Some(lk) => lk.shards().for_each(|g| f(g)),
+            None => (0..SHARDS).for_each(|i| f(&self.shard(i))),
+        }
+    }
+    /// [`Db::count_in_slot`] by one that has every lock: whoever counts anew waits for them with the counts locked, so
+    /// these are not. Those that are kept will do, else the keys are counted.
+    pub fn count_in_slot_held(&self, slot: u16, lk: &mut Locked) -> usize {
+        let kept = lk.shards().next().and_then(|g| g.slots.clone());
+        let kept = kept.filter(|c| {
+            let same = |g: &Shard| g.slots.as_ref().is_some_and(|x| Arc::ptr_eq(x, c));
+            !c.stale.load(Ordering::Acquire) && lk.shards().all(|g| same(g))
+        });
+        match kept {
+            Some(c) => c
+                .keys
+                .get(slot as usize)
+                .map_or(0, |n| n.load(Ordering::Relaxed) as usize),
+            None => {
+                let there = |e: &&Entry| crate::dbs::of(&e.key) == 0 && crate::cluster::slot(&e.key) == slot;
+                lk.shards().map(|g| g.all().filter(there).count()).sum()
+            }
+        }
+    }
     /// The hash of a key, never 0 (0 is the cursor that starts and ends a `SCAN`).
     pub fn hash(&self, key: &[u8]) -> u64 {
         self.hasher.hash_one(key) | 1
@@ -434,9 +460,7 @@ impl Db {
     pub fn len(&self) -> usize {
         (0..SHARDS).map(|i| self.shard(i).count).sum()
     }
-    pub fn volatile(&self) -> usize {
-        (0..SHARDS).map(|i| self.shard(i).volatile).sum()
-    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

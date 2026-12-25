@@ -355,16 +355,19 @@ pub struct PubSub {
     patterns: Mutex<Patterns>,
 }
 
+type Pattern = Arc<[u8]>;
+type Subscribers = Vec<Arc<Conn>>;
+
 /// The patterns with those that subscribed to them.
 #[derive(Default)]
 struct Patterns {
-    of: IndexMap<Arc<[u8]>, Vec<Arc<Conn>>>,
+    of: IndexMap<Pattern, Subscribers>,
     /// All of them, for the publications: they are matched outside of the lock. None: they changed since.
-    list: Option<Arc<Vec<Arc<[u8]>>>>,
+    list: Option<Arc<Vec<Pattern>>>,
 }
 
 impl Patterns {
-    fn list(&mut self) -> Arc<Vec<Arc<[u8]>>> {
+    fn list(&mut self) -> Arc<Vec<Pattern>> {
         if self.list.is_none() {
             self.list = Some(Arc::new(self.of.keys().cloned().collect()));
         }
@@ -427,7 +430,7 @@ impl PubSub {
     }
 
     /// The patterns that match `ch`, with their subscribers.
-    fn matching(&self, ch: &[u8]) -> Vec<(Arc<[u8]>, Vec<Arc<Conn>>)> {
+    fn matching(&self, ch: &[u8]) -> Vec<(Pattern, Subscribers)> {
         let lock = || self.patterns.lock().unwrap_or_else(|p| p.into_inner());
         // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
         let all = lock().list();

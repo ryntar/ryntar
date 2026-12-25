@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 /// Slots on their way to another shard. Each move has a token of the leader that asked for it: a call of a former
 /// leader that arrives late ends or drops nothing of a later move.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Move {
     from: u16,
     to: u16,
@@ -28,6 +28,12 @@ enum State {
     Off,
     Copied(Instant),
 }
+
+/// The shards, where there are any, and the slots that move.
+pub(crate) type Places = Option<(Arc<crate::cluster::View>, Vec<Move>)>;
+
+/// How long the leader has to say itself that the keys of a move go.
+const SETTLE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
 
 impl Move {
     pub fn has(&self, s: u16) -> bool {
@@ -99,8 +105,8 @@ impl Kv {
                 token: token.to_vec(),
                 state: State::Copying,
             });
+            self.slots_gen.fetch_add(1, AcqRel);
         }
-        self.slots_gen.fetch_add(1, AcqRel);
         // (writes that were let in before run to their end here; those that still wait for a lock see that the
         // slots changed: `Opts::slots`)
         drop(self.db.lock_all());
@@ -108,8 +114,18 @@ impl Kv {
     }
 
     fn unblock(&self, from: u16, to: u16, token: &[u8]) {
-        self.moves_mut().retain(|m| !m.is(from, to, token));
+        let mut m = self.moves_mut();
+        m.retain(|m| !m.is(from, to, token));
         self.slots_gen.fetch_add(1, AcqRel);
+    }
+
+    /// The shards and the moves as they are now, and the state of the slots ([`Kv::slots_gen`]) they are of: the moves
+    /// change together with it.
+    pub(crate) fn places(&self) -> (Places, u64) {
+        let v = self.cluster();
+        let m = self.moving.read().unwrap_or_else(|p| p.into_inner());
+        let gen = self.slots_gen.load(std::sync::atomic::Ordering::Acquire);
+        (v.map(|v| (v, m.clone())), gen)
     }
 
     /// Whether the copy of a move goes on.
@@ -144,9 +160,11 @@ impl Kv {
     pub fn settle_moves(self: &Arc<Self>) {
         for m in self.moves() {
             let State::Copied(at) = m.state else { continue };
-            // (only another shard that has them makes the keys here useless)
+            // (only another shard that has them makes the keys here useless, and only while it does not send them back:
+            // `import` ends the move)
+            let useless = || self.moves().contains(&m) && self.owner_of(m.from, m.to) == Owner::Other;
             match self.owner_of(m.from, m.to) {
-                Owner::Other if at.elapsed() > Duration::from_secs(10) => match delete(self, m.from, m.to) {
+                Owner::Other if at.elapsed() > SETTLE => match delete(self, m.from, m.to, &useless) {
                     Ok(_) => self.unblock(m.from, m.to, &m.token),
                     // (tried again soon)
                     Err(e) => crate::rdb_log(&format!("kv: keys of slots that moved away are not deleted yet: {e:?}")),
@@ -161,6 +179,20 @@ impl Kv {
     /// The copy `id` writes to the slots from now on, and none before it.
     fn import(&self, from: u16, to: u16, id: &[u8]) {
         {
+            // (keys of these slots that went away and were not deleted here yet: this copy deletes them first, and what
+            // comes with it is not to be taken for them. The rest of such a move is left to `settle_moves`)
+            let mut moves = self.moves_mut();
+            let (over, mut rest): (Vec<Move>, Vec<Move>) = moves.drain(..).partition(|m| m.from <= to && from <= m.to);
+            for m in over.into_iter().filter(|m| matches!(m.state, State::Copied(_))) {
+                let part = |from, to| Move { from, to, ..m.clone() };
+                if m.from < from {
+                    rest.push(part(m.from, from - 1));
+                }
+                if to < m.to {
+                    rest.push(part(to + 1, m.to));
+                }
+            }
+            *moves = rest;
             let mut all = self.imports.lock().unwrap_or_else(|p| p.into_inner());
             all.retain(|i| i.to < from || to < i.from);
             all.push(Import {
@@ -168,8 +200,8 @@ impl Kv {
                 to,
                 id: id.to_vec(),
             });
+            self.slots_gen.fetch_add(1, AcqRel);
         }
-        self.slots_gen.fetch_add(1, AcqRel);
         // (as in `block`: writes of another copy that were let in before end here, the others see the change)
         drop(self.db.lock_all());
     }
@@ -193,7 +225,8 @@ impl Kv {
 
     /// A node that is no primary moves nothing.
     pub fn forget_moves(&self) {
-        self.moves_mut().clear();
+        let mut m = self.moves_mut();
+        m.clear();
         self.imports.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.slots_gen.fetch_add(1, AcqRel);
     }
@@ -206,10 +239,6 @@ fn num(b: &[u8]) -> Option<u16> {
 fn range(a: &[Bytes]) -> Option<(u16, u16)> {
     let (f, t) = (num(a.get(1)?)?, num(a.get(2)?)?);
     (f <= t && t < crate::cluster::SLOTS).then_some((f, t))
-}
-
-fn run(kv: &Arc<Kv>, argv: Vec<Bytes>) -> Reply {
-    kv.run(&argv, &crate::Opts::default()).reply
 }
 
 /// The token of a move (none: a leader of a version without them).
@@ -376,17 +405,29 @@ fn entry(kv: &Arc<Kv>, k: &Bytes) -> Option<crate::db::Entry> {
     c.peek(k).filter(|e| e.exp == 0 || e.exp > now).cloned()
 }
 
-fn delete(kv: &Arc<Kv>, from: u16, to: u16) -> Result<i64, Reply> {
+/// Deletes the keys of slots while they are `useless` here, which is looked at again before each step whenever the slots
+/// changed: from then on newer ones may be under the same names.
+fn delete(kv: &Arc<Kv>, from: u16, to: u16, useless: &dyn Fn() -> bool) -> Result<i64, Reply> {
     let mut n = 0i64;
     let mut del = |keys: &[Bytes]| {
         let mut argv = vec![b"DEL".to_vec()];
         argv.extend(keys.iter().cloned());
-        match run(kv, argv) {
-            Reply::Int(d) => {
-                n += d;
-                Ok(())
+        loop {
+            let o = crate::Opts {
+                slots: Some(kv.slots_gen.load(std::sync::atomic::Ordering::Acquire)),
+                ..Default::default()
+            };
+            if !useless() {
+                return Err(Reply::err("ERR the slots changed meanwhile"));
             }
-            r => Err(r),
+            match kv.run(&argv, &o).reply {
+                Reply::Int(d) => {
+                    n += d;
+                    return Ok(());
+                }
+                Reply::Err(e) if e.starts_with("TRYAGAIN") => {}
+                r => return Err(r),
+            }
         }
     };
     for part in 0..crate::db::SHARDS {
@@ -411,8 +452,15 @@ pub fn clear_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("ERR this node has the slots");
     }
     kv.import_at.store(crate::now_ms(), Relaxed);
-    kv.import(from, to, token(a, 3));
-    delete(kv, from, to).map_or_else(|e| e, Reply::Int)
+    let id = token(a, 3);
+    kv.import(from, to, id);
+    let useless = || {
+        let all = kv.imports.lock().unwrap_or_else(|p| p.into_inner());
+        let last = all.iter().any(|i| (i.from, i.to) == (from, to) && i.id == id);
+        drop(all);
+        last && kv.owner_of(from, to) == Owner::Other
+    };
+    delete(kv, from, to, &useless).map_or_else(|e| e, Reply::Int)
 }
 
 /// `RYNTAR.DROPSLOTS <from> <to> [token]`: deletes the keys of the slots and ends their block; the number deleted.
@@ -433,12 +481,16 @@ pub fn drop_slots(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
         return Reply::err("READONLY this node is no longer the primary of the shard");
     }
     // (a node that restarted meanwhile knows no move, and drops what is left of it unless the slots come back)
-    let known = kv.moves().iter().any(|m| m.is(from, to, token));
-    let quiet = kv.moves().is_empty() && crate::now_ms() - kv.import_at.load(Relaxed) > 600_000;
-    if !known && !quiet {
+    let known = || {
+        let moves = kv.moves();
+        let quiet = || moves.is_empty() && crate::now_ms() - kv.import_at.load(Relaxed) > 600_000;
+        moves.iter().any(|m| m.is(from, to, token)) || quiet()
+    };
+    if !known() {
         return Reply::err("ERR no such move");
     }
-    let n = match delete(kv, from, to) {
+    let useless = || known() && (kv.cluster().is_none() || kv.owner_of(from, to) == Owner::Other);
+    let n = match delete(kv, from, to, &useless) {
         Ok(n) => n,
         // (the slots stay blocked: `settle_moves` tries again)
         Err(e) => return e,
@@ -461,4 +513,62 @@ pub fn unblock(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
     }
     kv.unblock(from, to, token);
     Reply::Ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::{Node, Shard, View};
+
+    /// Keys that went away and come back are not taken for those the first move left.
+    #[test]
+    fn a_move_back_ends_the_one_before() {
+        let s = crate::Server::start(crate::Config {
+            addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let kv = &s.kv;
+        let node = |id: &str| Node {
+            id: id.into(),
+            host: "h".into(),
+            port: 1,
+            offset: 0,
+        };
+        let shard = |slots, id| Shard {
+            slots: vec![slots],
+            primary: Some(node(id)),
+            replicas: vec![],
+        };
+        let view = |cut: u16| View {
+            shards: vec![shard((0, cut), "a"), shard((cut + 1, 16383), "b")],
+            me: "a".into(),
+            epoch: 1,
+            extra: vec![],
+        };
+        let v = |a: &[&str]| a.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+        kv.set_cluster(Some(view(8191)));
+        // ("bar" is in slot 5061)
+        let set = |k: &str| kv.run(&v(&["SET", k, "1"]), &crate::Opts::default());
+        set("bar");
+        assert!(kv.block(4000, 8000, b"t"));
+        kv.moves_mut()[0].state = State::Copied(Instant::now());
+        kv.set_cluster(Some(view(3999)));
+        assert!(matches!(
+            clear_slots(kv, &v(&["RYNTAR.CLEARSLOTS", "5000", "6000", "id"])),
+            Reply::Int(1)
+        ));
+        set("bar");
+        // (what is left of the first move goes on, beside the slots that come back)
+        let parts: Vec<_> = kv.moves().iter().map(|m| (m.from, m.to)).collect();
+        assert_eq!(parts, [(4000, 4999), (6001, 8000)]);
+        kv.settle_moves();
+        assert!(kv.moves().is_empty());
+        assert!(matches!(kv.call(v(&["GET", "bar"])), Reply::Bulk(_)));
+        // a deletion that is under way ends when the slots change
+        let r = delete(kv, 5000, 6000, &|| false);
+        assert!(r.is_err());
+        assert!(matches!(kv.call(v(&["GET", "bar"])), Reply::Bulk(_)));
+        s.stop();
+    }
 }

@@ -343,7 +343,7 @@ mod tests {
     fn the_checksum_is_that_of_redis() {
         assert_eq!(crc64(0, b"123456789"), 0xe9c6_d914_c4b8_d9ca);
         // (whatever is left after the last eight bytes, and in however many pieces)
-        let x: Vec<u8> = (0..1000u32).map(|i| (i * 7919 >> 3) as u8).collect();
+        let x: Vec<u8> = (0..1000u32).map(|i| ((i * 7919) >> 3) as u8).collect();
         let slow = |d: &[u8]| {
             d.iter().fold(0u64, |crc, b| {
                 (0..8).fold(crc ^ u64::from(*b), |c, _| {

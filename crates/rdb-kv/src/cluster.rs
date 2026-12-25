@@ -268,7 +268,8 @@ fn node_reply(n: &Node) -> Reply {
 }
 
 /// `CLUSTER ...` and the replies of a node without shards.
-pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
+/// `held`: in a transaction, which has every shard locked.
+pub(crate) fn command(kv: &crate::Kv, a: &[Vec<u8>], held: Option<&mut crate::db::Locked>) -> Reply {
     let sub = a
         .get(1)
         .map(|x| String::from_utf8_lossy(x).to_ascii_lowercase())
@@ -314,7 +315,11 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
         }
         "myid" => b(v.me.clone()),
         "myshardid" => match v.mine() {
-            Some(s) => b(node_id(&format!("shard-{}", s.slots.first().map_or(0, |x| x.0)))),
+            // (its place among the shards: that stays, while slots come and go)
+            Some(s) => {
+                let i = v.shards.iter().position(|x| std::ptr::eq(x, s)).unwrap_or(0);
+                b(node_id(&format!("shard-{i}")))
+            }
             None => Reply::err("ERR this node is in no shard"),
         },
         "slots" => {
@@ -394,7 +399,10 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
             Reply::Verbatim(lines.join("\n") + "\n")
         }
         "countkeysinslot" => match a.get(2).and_then(|x| crate::num::parse_i64(x)) {
-            Some(s) if a.len() == 3 && (0..SLOTS as i64).contains(&s) => Reply::Int(kv.count_in_slot(s as u16) as i64),
+            Some(s) if a.len() == 3 && (0..SLOTS as i64).contains(&s) => Reply::Int(match held {
+                Some(lk) => kv.db.count_in_slot_held(s as u16, lk),
+                None => kv.count_in_slot(s as u16),
+            } as i64),
             _ => Reply::err("ERR Invalid slot"),
         },
         "getkeysinslot" => {
@@ -402,7 +410,7 @@ pub fn command(kv: &crate::Kv, a: &[Vec<u8>]) -> Reply {
             let n = a.get(3).and_then(|x| crate::num::parse_i64(x));
             match (s, n) {
                 (Some(s), Some(n)) if a.len() == 4 && (0..SLOTS as i64).contains(&s) && n >= 0 => {
-                    Reply::bulks(kv.keys_in_slot(s as u16, n as usize))
+                    Reply::bulks(kv.keys_in_slot(s as u16, n as usize, held))
                 }
                 (Some(_), Some(_)) if a.len() == 4 => Reply::err("ERR Invalid slot or number of keys"),
                 _ => crate::cmd::wrong_args("cluster|getkeysinslot"),

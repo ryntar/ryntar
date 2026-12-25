@@ -206,6 +206,17 @@ pub struct ClientInfo {
     pub replica: bool,
 }
 
+impl ClientInfo {
+    /// Its type, as `CLIENT LIST TYPE` and `CLIENT KILL TYPE` name them.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            c if c.replica => "replica",
+            c if c.pubsub => "pubsub",
+            _ => "normal",
+        }
+    }
+}
+
 /// A rewrite of the journal that goes on.
 struct Rewriting(Arc<aof::Aof>);
 
@@ -403,7 +414,12 @@ pub struct Opts {
     /// The state of the slots ([`Kv::slots_gen`]) in which the command was found to belong here: a write is refused
     /// when they changed before it had its locks.
     pub slots: Option<u64>,
+    /// Errors of a script that read like those of the cluster are marked ([`OF_SCRIPT`]).
+    pub marks: bool,
 }
+
+/// Before the text of an error that a script made and that reads like one of the cluster, for who sends commands on.
+pub(crate) const OF_SCRIPT: &str = "RYNTAR.OFSCRIPT ";
 
 /// What running a command gave.
 pub struct Out {
@@ -424,6 +440,9 @@ pub enum Step {
     Data(Vec<Bytes>, u32),
     /// `EVAL`, `FCALL` and the like.
     Script(Vec<Bytes>, u32),
+    /// `INFO`, `FUNCTION` and others that look at the store from outside of the table: with the locks there are
+    /// ([`session::held`]).
+    Held(Vec<Bytes>),
     /// Already done: it needs no key.
     Done(Reply),
 }
@@ -1042,10 +1061,12 @@ impl Kv {
         c.client = o.client;
         c.v3 = o.v3;
         c.no_block = true;
-        if writes && self.slots_moved(o) {
+        let (places, gen) = self.places();
+        if writes && o.slots.is_some_and(|g| g != gen) {
             replies.extend((0..n).map(|_| moved_since()));
             return (true, 0);
         }
+        c.places = Some(places);
         for (k, ver) in watch {
             if c.watched(k) != *ver {
                 let fx = std::mem::take(&mut c.fx);
@@ -1071,6 +1092,15 @@ impl Kv {
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
                     // (what it did is noted: from here on only its reply may be refused)
+                    drop(held);
+                    replies.push(room.keep(r));
+                    continue;
+                }
+                Step::Held(argv) => {
+                    let r = session::held(&mut c, &argv);
+                    let held = rdb_common::sync::Firm::new();
+                    c.owe(0);
+                    recs.append(&mut c.fx.journal);
                     drop(held);
                     replies.push(room.keep(r));
                     continue;
@@ -1692,24 +1722,24 @@ impl Kv {
 
     /// Runs a command as a trusted internal client (the HTTP API, stream sinks): no blocking, no authentication.
     pub fn call(self: &Arc<Self>, argv: Vec<Bytes>) -> Reply {
-        self.call_as(argv, &Opts::default())
+        self.call_as(&argv, &Opts::default())
     }
 
-    fn call_as(self: &Arc<Self>, argv: Vec<Bytes>, o: &Opts) -> Reply {
+    fn call_as(self: &Arc<Self>, argv: &[Bytes], o: &Opts) -> Reply {
         if argv.is_empty() {
             return Reply::err("ERR empty command");
         }
-        if session::is_script_cmd(&argv) {
-            let r = self.script(&argv, o);
+        if session::is_script_cmd(argv) {
+            let r = self.script(argv, o);
             return self.durable(r.seq, r.reply);
         }
-        if let Some(r) = session::admin(self, &argv, false) {
+        if let Some(r) = session::admin(self, argv, false) {
             return r;
         }
         if cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::INTERNAL != 0) {
-            return unknown_command(&argv);
+            return unknown_command(argv);
         }
-        let out = self.run(&argv, o);
+        let out = self.run(argv, o);
         self.durable(out.seq, out.reply)
     }
 }
@@ -1726,32 +1756,52 @@ impl Kv {
         self.call_where(argv, false)
     }
 
+    /// While the slot of the keys moves this waits as a proxy does, for the caller knows nothing of slots: the shards say
+    /// TRYAGAIN for a moment, and MOVED when they know more than this node.
     fn call_where(self: &Arc<Self>, argv: Vec<Bytes>, forward: bool) -> Reply {
+        for _ in 1..if forward { 100 } else { 1 } {
+            let r = self.call_once(&argv, forward);
+            // (nothing ran. What a script says is marked)
+            let again = matches!(&r, Reply::Err(e) if e.starts_with("TRYAGAIN") || e.starts_with("MOVED "));
+            if !again || time_is_up() || self.stop.load(Ordering::Relaxed) {
+                return session::unmarked(r);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        session::unmarked(self.call_once(&argv, forward))
+    }
+
+    fn call_once(self: &Arc<Self>, argv: &Vec<Bytes>, forward: bool) -> Reply {
         use cluster::Route;
         // (before the view: a write is refused when the slots changed since)
         let slots_now = self.slots_gen.load(Ordering::Acquire);
-        let mut o = Opts::default();
-        let there = |a: &str, argv: Vec<Bytes>| {
+        let mut o = Opts {
+            marks: true,
+            ..Default::default()
+        };
+        let there = |a: &str| {
             // (nothing waits here for a key to be written; in a transaction no command does)
             let waits = argv
                 .first()
                 .and_then(|n| cmd::lookup(n))
                 .is_some_and(|s| s.flags & cmd::BLOCKING != 0);
+            let alone;
             let cmds = match waits {
-                true => vec![vec![b"MULTI".to_vec()], argv, vec![b"EXEC".to_vec()]],
-                false => vec![argv],
+                true => {
+                    alone = [vec![b"MULTI".to_vec()], argv.clone(), vec![b"EXEC".to_vec()]];
+                    &alone[..]
+                }
+                false => std::slice::from_ref(argv),
             };
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let gone = || time_is_up() || std::time::Instant::now() > until;
             // (what it changes there is changed whatever becomes of its reply here)
-            let writes = cmds[cmds.len() / 2]
-                .first()
-                .is_none_or(|n| cmd::lookup(n).is_none_or(|s| s.write()));
+            let writes = argv.first().is_none_or(|n| cmd::lookup(n).is_none_or(|s| s.write()));
             if writes {
                 refuse::commit();
             }
             let sent = refuse::run(
-                || match proxy::Upstreams::default().call_for(self, a, false, &cmds, &gone) {
+                || match proxy::Upstreams::default().call_for(self, a, false, cmds, &gone) {
                     Ok(r) => {
                         let last = r.last().and_then(|r| proxy::reply(r));
                         match last {
@@ -1760,7 +1810,6 @@ impl Kv {
                             Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
                             r => r,
                         }
-                        .map(session::unmarked)
                         .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
                     }
                     Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
@@ -1790,9 +1839,9 @@ impl Kv {
                 let mut last: Option<Reply> = None;
                 for a in proxy::primaries(&v) {
                     let r = if me.as_ref() == Some(&a) {
-                        self.call_as(argv.clone(), &o)
+                        self.call_as(argv, &o)
                     } else {
-                        there(&a, argv.clone())
+                        there(&a)
                     };
                     match &r {
                         Reply::Err(e) if e.starts_with("NOTBUSY") && last.is_some() => {}
@@ -1808,9 +1857,9 @@ impl Kv {
                 let mut first = None;
                 for a in proxy::primaries(&v) {
                     let r = if me.as_ref() == Some(&a) {
-                        self.call_as(argv.clone(), &o)
+                        self.call_as(argv, &o)
                     } else {
-                        there(&a, argv.clone())
+                        there(&a)
                     };
                     if r.is_err() {
                         return r;
@@ -1826,8 +1875,8 @@ impl Kv {
                 let (mut told, mut n, mut left): (Option<Reply>, i64, _) = (None, 0, cmd::max_reply());
                 for a in proxy::primaries(&v) {
                     let r = match me.as_ref() == Some(&a) {
-                        true => self.call_as(argv.clone(), &o),
-                        false => there(&a, argv.clone()),
+                        true => self.call_as(argv, &o),
+                        false => there(&a),
                     };
                     left = match left.checked_sub(r.mem()) {
                         Some(l) => l,
@@ -1853,22 +1902,20 @@ impl Kv {
                     "ERR '{name}' is not served over HTTP where kv has shards: use a Redis Cluster client, or a node of a shard"
                 ));
             }
-            let (keys, write) = match (session::script_keys(&name, &argv), cmd::lookup(first)) {
-                (Some(k), _) => (k, !name.ends_with("_ro")),
-                (None, Some(spec)) => (spec.keys(&argv).collect(), spec.write()),
-                (None, None) => (Vec::new(), false),
+            let write = match cmd::lookup(first) {
+                Some(spec) => spec.write(),
+                None => session::is_script_cmd(argv) && !name.ends_with("_ro"),
             };
-            let slots: Vec<u16> = keys
+            let slots: Vec<u16> = session::key_places(argv)
                 .into_iter()
                 .filter_map(|i| argv.get(i))
                 .map(|k| cluster::slot(k))
                 .collect();
             // (what no key gives a shard goes where scripts are loaded: to a primary)
-            let of_scripts =
-                matches!(name.as_str(), "script" | "function") || session::script_keys(&name, &argv).is_some();
+            let of_scripts = matches!(name.as_str(), "script" | "function") || session::is_script_cmd(argv);
             if slots.is_empty() && forward && of_scripts && !v.am_primary() {
                 return match proxy::primaries(&v).first() {
-                    Some(a) => there(a, argv),
+                    Some(a) => there(a),
                     None => Reply::err("CLUSTERDOWN no shard has a primary"),
                 };
             }
@@ -1876,7 +1923,7 @@ impl Kv {
                 match v.route(&slots, write, false) {
                     Route::Here if write && slots.iter().any(|&s| self.slot_moving(s)) => return moved_since(),
                     Route::Here => {}
-                    Route::Moved(_, a) if forward => return there(&a, argv),
+                    Route::Moved(_, a) if forward => return there(&a),
                     Route::Moved(s, a) => return Reply::err(format!("MOVED {s} {a}")),
                     Route::Cross => return Reply::err("CROSSSLOT Keys in request don't hash to the same slot"),
                     Route::Down => return Reply::err("CLUSTERDOWN Hash slot not served"),
@@ -1996,24 +2043,31 @@ impl Kv {
     }
 
     /// Up to `max` keys of database 0 in hash slot `s`.
-    pub fn keys_in_slot(&self, s: u16, max: usize) -> Vec<Bytes> {
+    /// `held`: every shard is locked already.
+    pub(crate) fn keys_in_slot(&self, s: u16, max: usize, mut held: Option<&mut db::Locked>) -> Vec<Bytes> {
         let now = now_ms();
         // (it ends with the last key there is: an empty slot costs nothing)
-        let mut left = self.count_in_slot(s);
+        let mut left = match held.as_deref_mut() {
+            Some(lk) => self.db.count_in_slot_held(s, lk),
+            None => self.count_in_slot(s),
+        };
         let mut out = Vec::new();
-        for i in 0..db::SHARDS {
-            for e in self.db.shard(i).all() {
-                if left == 0 || out.len() >= max {
-                    return out;
-                }
+        self.db.each(held, |sh| {
+            if left == 0 || out.len() >= max {
+                return;
+            }
+            for e in sh.all() {
                 if dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
-                    left -= 1;
+                    left = left.saturating_sub(1);
                     if !e.expired(now) {
                         out.push(e.key.clone());
                     }
                 }
+                if left == 0 || out.len() >= max {
+                    return;
+                }
             }
-        }
+        });
         out
     }
 }
