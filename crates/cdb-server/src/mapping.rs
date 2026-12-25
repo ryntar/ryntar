@@ -1291,6 +1291,20 @@ impl Mapping {
                     if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
                         for (sub, sv) in fs {
                             let sp = format!("{path}.{sub}");
+                            match sv.get("type").and_then(|t| t.as_str()) {
+                                _ if crate::memgov::is_acknowledged() => {}
+                                Some(t @ ("object" | "nested" | "alias")) => {
+                                    return Err(EsError::mapper_parsing(format!(
+                                        "Type [{t}] cannot be used in multi field"
+                                    )))
+                                }
+                                None => {
+                                    return Err(EsError::mapper_parsing(format!(
+                                        "no type specified for property [{sub}]"
+                                    )))
+                                }
+                                _ => {}
+                            }
                             if let Some(st) = Self::parse_type(&sp, sv)? {
                                 if matches!(st, FType::DenseVector(_)) {
                                     return Err(crate::vectors::no_multifield(sub));

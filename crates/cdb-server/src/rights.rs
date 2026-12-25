@@ -623,6 +623,21 @@ fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
     }) {
         return Err(EsError::unsupported(format!("[{k}] of a user")));
     }
+    let wrong = |k: &str, want: &str| EsError::parsing(format!("failed to parse user: field [{k}] must be {want}"));
+    for (k, v) in o {
+        match (k.as_str(), v) {
+            ("password" | "full_name" | "email" | "username", J::String(_))
+            | ("full_name" | "email", J::Null)
+            | ("roles", J::String(_))
+            | ("metadata", J::Object(_) | J::Null)
+            | ("enabled", J::Bool(_)) => {}
+            ("roles", J::Array(a)) if a.iter().all(J::is_string) => {}
+            ("enabled", _) => return Err(wrong(k, "a boolean")),
+            ("roles", _) => return Err(wrong(k, "an array of strings")),
+            ("metadata", _) => return Err(wrong(k, "an object")),
+            _ => return Err(wrong(k, "a string")),
+        }
+    }
     // (the key is made once and before the record is read: it takes long)
     let key = match o.get("password").and_then(|p| p.as_str()) {
         Some(p) => Some(new_key(p)?),

@@ -236,6 +236,7 @@ pub(crate) fn scan(
     search["size"] = json!(size);
     search["sort"] = json!(["_doc"]);
     search["seq_no_primary_term"] = json!(true);
+    search["version"] = json!(true);
     search["track_total_hits"] = json!(true);
     // (nobody else knows this scroll: that it goes on changes nothing for the request)
     let ask = |method: &str, path: &str, query: Vec<(String, String)>, body: &J| {

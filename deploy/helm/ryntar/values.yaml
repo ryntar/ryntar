@@ -44,7 +44,7 @@ kv:
   port: 6379
   # always: a write is acknowledged once it is on disk on the primary and on a replica
   appendfsync: always
-  # memory for keys, off the server's memory limit (default: a quarter of it)
+  # memory for keys, off the server's memory limit (default: they share it with the search, docs/kv.md)
   maxmemory: ""
   # shards by hash slot (docs/kv.md): each data node holds the keys of one shard; Redis Cluster clients follow
   # MOVED. Give each shard two data nodes or more. Dedicated coordinators then run kv as a proxy to the shards,

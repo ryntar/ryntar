@@ -152,7 +152,7 @@ impl Mlt {
                     *freq.entry(t).or_default() += 1;
                 }
             } else {
-                *freq.entry(text.to_string()).or_default() += 1;
+                *freq.entry(f.normalize(text).into_owned()).or_default() += 1;
             }
             Ok(())
         };

@@ -962,8 +962,11 @@ fn a_primary_without_a_lease_takes_no_writes() {
     let mut c = Cli::new(s.addr);
     let ms = || std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
     let t = Duration::from_millis(400);
-    s.kv.grant(Instant::now(), ms(), t);
+    // (long enough for a slow machine; what comes next ends it)
+    let long = Duration::from_secs(60);
+    s.kv.grant(Instant::now(), ms(), long);
     assert_eq!(c.cmd(&["SET", "a", "1"]), V::S("OK".into()));
+    s.kv.grant(Instant::now(), ms(), t);
     std::thread::sleep(t);
     assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(e) if e.starts_with("CLUSTERDOWN")));
     assert!(matches!(
@@ -974,7 +977,7 @@ fn a_primary_without_a_lease_takes_no_writes() {
     // (an answer that comes long after the question gives nothing)
     s.kv.grant(Instant::now() - t, ms() - 400, t);
     assert!(matches!(c.cmd(&["SET", "a", "2"]), V::E(_)));
-    s.kv.grant(Instant::now(), ms(), t);
+    s.kv.grant(Instant::now(), ms(), long);
     assert_eq!(c.cmd(&["SET", "a", "2"]), V::S("OK".into()));
 }
 
@@ -3091,4 +3094,55 @@ fn commands_over_all_keys_and_roles() {
     for s in [sa, sb, p] {
         s.stop();
     }
+}
+
+/// Small differences from Redis 7.4 that an audit found.
+#[test]
+fn small_findings_answer_as_redis() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "s", "abc"]);
+    assert_eq!(
+        c.cmd(&["SCAN", "0", "TYPE", "STRING"]),
+        V::A(vec![b("0"), V::A(vec![b("s")])])
+    );
+    assert_eq!(c.cmd(&["SETRANGE", "s", "1", ""]), V::I(3));
+    assert_eq!(c.cmd(&["SETRANGE", "s", "1", "XY"]), V::I(3));
+    assert_eq!(c.cmd(&["GET", "s"]), b("aXY"));
+    c.cmd(&["PEXPIRE", "s", "9900"]);
+    assert_eq!(c.cmd(&["TTL", "s"]), V::I(10));
+    let sha = b("7b52009b64fd0a2a49e6d8a939753077792b0554");
+    assert_eq!(c.cmd(&["EVAL", "return redis.sha1hex(12)", "0"]), sha);
+    assert!(matches!(c.cmd(&["COMMAND", "GETKEYS", "GET"]), V::E(e) if e.contains("Invalid number of arguments")));
+    // the entries of one consumer
+    for i in 1..=6 {
+        c.cmd(&["XADD", "x", &format!("{i}-0"), "f", "v"]);
+    }
+    c.cmd(&["XGROUP", "CREATE", "x", "g", "0"]);
+    for who in ["a", "b", "a"] {
+        c.cmd(&["XREADGROUP", "GROUP", "g", who, "COUNT", "2", "STREAMS", "x", ">"]);
+    }
+    let mut ids = |more: &[&str]| match c.cmd(&[&["XPENDING", "x", "g"], more].concat()) {
+        V::A(l) => l
+            .into_iter()
+            .map(|e| match e {
+                V::A(e) => format!("{:?}", e[0]),
+                e => panic!("{e:?}"),
+            })
+            .collect::<Vec<_>>(),
+        e => panic!("{e:?}"),
+    };
+    let of = |l: &[&str]| l.iter().map(|i| format!("{:?}", b(i))).collect::<Vec<_>>();
+    assert_eq!(ids(&["-", "+", "10", "a"]), of(&["1-0", "2-0", "5-0", "6-0"]));
+    assert_eq!(ids(&["2-0", "5-0", "10", "a"]), of(&["2-0", "5-0"]));
+    assert_eq!(ids(&["-", "+", "3"]), of(&["1-0", "2-0", "3-0"]));
+    assert_eq!(ids(&["-", "+", "3", "nobody"]), of(&[]));
+    // the name of a command makes no lines of its own
+    let mut other = Cli::new(s.addr);
+    other.cmd(&["x\nid=7 name=forged"]);
+    let V::B(list) = c.cmd(&["CLIENT", "LIST"]) else {
+        panic!()
+    };
+    let list = String::from_utf8(list).unwrap();
+    assert!(!list.contains("forged") && list.contains("cmd=unknown"), "{list}");
 }

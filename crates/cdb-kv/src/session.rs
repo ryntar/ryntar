@@ -78,6 +78,17 @@ enum Flow {
 /// Before the text of an error that a script made and that reads like one of the cluster, for the proxies.
 const OF_SCRIPT: &str = "RYNTAR.OFSCRIPT ";
 
+/// A reply of another shard as a client is to see it: without the mark of an error that a script made.
+pub(crate) fn unmarked(r: Reply) -> Reply {
+    match r {
+        Reply::Err(e) => match e.strip_prefix(OF_SCRIPT) {
+            Some(own) => Reply::Err(own.to_string()),
+            None => Reply::Err(e),
+        },
+        r => r,
+    }
+}
+
 /// What a client of a proxy watches: on one shard, which the connection to it knows.
 struct Watched {
     slot: u16,
@@ -1134,6 +1145,13 @@ impl Session {
         let slot = |i: usize| argv.get(i).map(|k| crate::cluster::slot(k));
         let (mut slots, write): (Vec<u16>, bool) = match script_keys(name, argv) {
             Some(k) => (k.into_iter().filter_map(slot).collect(), !name.ends_with("_ro")),
+            // (commands of the session: a proxy runs them itself)
+            None if name == "watch" && !self.kv.proxy.load(Ordering::Relaxed) => {
+                ((1..argv.len()).filter_map(slot).collect(), false)
+            }
+            None if name == "memory" && argv.get(1).is_some_and(|s| cmd::eq(s, "usage")) => {
+                (slot(2).into_iter().collect(), false)
+            }
             None => {
                 let spec = cmd::lookup(&argv[0])?;
                 (spec.keys(argv).filter_map(slot).collect(), spec.write())
@@ -1191,7 +1209,12 @@ impl Session {
         // (the client's own slot: the registry of all clients is not locked for every command)
         {
             let mut l = self.last_cmd.lock().unwrap_or_else(|p| p.into_inner());
-            name.clone_into(&mut l);
+            // (one word of one line of CLIENT LIST, whatever a client that is not signed in sends)
+            let shown = |w: &str| w.len() <= 64 && w.bytes().all(|b| b.is_ascii_graphic());
+            match shown(&name) {
+                true => name.clone_into(&mut l),
+                false => "unknown".clone_into(&mut l),
+            }
             // (container commands show their subcommand: client|list)
             if matches!(
                 name.as_str(),
@@ -1211,9 +1234,9 @@ impl Session {
                     | "slowlog"
                     | "module"
             ) {
-                if let Some(sub) = argv.get(1) {
+                if let Some(sub) = argv.get(1).map(|x| cmd::word(x)).filter(|s| shown(s)) {
                     l.push('|');
-                    l.push_str(&cmd::word(sub));
+                    l.push_str(&sub);
                 }
             }
         }
@@ -2215,7 +2238,16 @@ impl Session {
             (s("version"), s(REDIS_VERSION)),
             (s("proto"), Reply::Int(proto)),
             (s("id"), Reply::Int(self.id as i64)),
-            (s("mode"), s("standalone")),
+            (
+                s("mode"),
+                // (the clients of a proxy need not know the shards)
+                s(
+                    match self.kv.cluster().is_some() && !self.kv.proxy.load(Ordering::Relaxed) {
+                        true => "cluster",
+                        false => "standalone",
+                    },
+                ),
+            ),
             (
                 s("role"),
                 s(if self.kv.repl.replica.load(Ordering::Relaxed) {
@@ -2628,7 +2660,7 @@ impl Session {
 /// The wait of a blocking command in ms (0: forever); None when it will not block (XREAD without BLOCK) or its
 /// timeout is wrong (the command itself then answers with the error).
 fn block_timeout(name: &str, a: &[Bytes]) -> Option<u64> {
-    let secs = |b: &[u8]| crate::cmd::list::timeout(b).ok().map(|t| (t * 1000.0) as u64);
+    let secs = |b: &[u8]| crate::cmd::list::timeout(b).ok().map(|t| (t * 1000.0).ceil() as u64);
     match name {
         "blpop" | "brpop" => secs(&a[a.len() - 1]),
         "blmove" => secs(&a[5]),
@@ -3379,6 +3411,9 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                 ),
                 "docs" => Reply::Map(vec![]),
                 "getkeys" if a.len() >= 3 => match cmd::lookup(&a[2]) {
+                    Some(sp) if !crate::arity_ok(sp, a.len() - 2) => {
+                        Reply::err("ERR Invalid number of arguments specified for command")
+                    }
                     Some(sp) => {
                         let mut ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
                         // (the STORE key of SORT is an option)

@@ -235,6 +235,12 @@ impl BoolClause {
         // (many clauses of which many must match: rows are counted, instead of a step per clause and level)
         if self.msm > 8 {
             // (a counter for each row that may match: those of the window, or of the set)
+            let most = match base {
+                Some(Within::Set(s)) => 6 * s.len() as usize,
+                Some(Within::Rows(w)) => 2 * w.len(),
+                None => 2 * self.rows as usize,
+            };
+            crate::memgov::check_room(most, "minimum_should_match")?;
             let set: Option<Vec<u32>> = match base {
                 Some(Within::Set(s)) => Some(s.iter().take_while(|&r| r < self.rows).collect()),
                 _ => None,

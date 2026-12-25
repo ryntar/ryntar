@@ -117,7 +117,7 @@ pub fn expiretime(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Int(match ttl_of(c, &a[1]) {
         None => -2,
         Some(0) => -1,
-        Some(t) => t / 1000,
+        Some(t) => (t + 500) / 1000,
     })
 }
 

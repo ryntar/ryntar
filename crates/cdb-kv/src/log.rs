@@ -446,6 +446,8 @@ pub struct Log {
     hot_bytes: usize,
     /// Memory of the blocks but the last, which is still growing.
     hot_mem: usize,
+    /// After a file could not be written: the size in memory from which it is tried again.
+    again_at: usize,
 }
 
 impl PartialEq for Log {
@@ -740,9 +742,11 @@ impl Log {
         // (an entry has an id and a place beside its fields, which may be shorter than those)
         let cost = |bytes: usize, n: usize| bytes + n * ENTRY;
         let all = cost(self.hot_bytes, self.hot_len);
-        if max == 0 || all <= max || self.hot_len < 2 {
+        if max == 0 || all <= max.max(self.again_at) || self.hot_len < 2 {
             return;
         }
+        // (until it is done: a full disk is not written to again for every new entry)
+        self.again_at = all + max / 8;
         // (a growing block that holds it all is closed, so that it can go)
         if self.hot.len() < 2 {
             if let Some(b) = self.hot.last_mut() {
@@ -795,6 +799,7 @@ impl Log {
         if blocks == 0 {
             return;
         }
+        self.again_at = 0;
         for b in self.hot.drain(..blocks) {
             self.hot_mem -= b.mem();
         }

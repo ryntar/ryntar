@@ -1453,8 +1453,9 @@ fn keys(p: &mut Parser) -> EsResult<Vec<Key>> {
             false
         };
         let at = p.pos;
-        match p.bump() {
+        match p.peek().clone() {
             Tok::Word(w) => {
+                p.bump();
                 let (name, known) = match p.fields.get(&w) {
                     Some(_) => match p.field(&w, at)? {
                         Ex::Field(f, _) => (f, true),
@@ -1465,10 +1466,7 @@ fn keys(p: &mut Parser) -> EsResult<Vec<Key>> {
                 };
                 out.push(Key { name, optional, known });
             }
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
-            }
+            _ => return Err(p.fail("mismatched input")),
         }
         if p.peek() != &Tok::Sym(",") {
             return Ok(out);
@@ -1524,16 +1522,16 @@ fn sequence(
             return Err(p.fail("mismatched input"));
         }
         p.bump();
-        if p.bump() != Tok::Sym("=") {
-            p.pos -= 1;
+        if *p.peek() != Tok::Sym("=") {
             return Err(p.fail("mismatched input"));
         }
-        let n: i64 = match p.bump() {
-            Tok::Num(n) => n.parse().map_err(|_| p.fail("mismatched input"))?,
-            _ => {
-                p.pos -= 1;
-                return Err(p.fail("mismatched input"));
+        p.bump();
+        let n: i64 = match p.peek().clone() {
+            Tok::Num(n) => {
+                p.bump();
+                n.parse().map_err(|_| p.fail("mismatched input"))?
             }
+            _ => return Err(p.fail("mismatched input")),
         };
         let unit = match p.peek() {
             Tok::Word(w) => w.clone(),

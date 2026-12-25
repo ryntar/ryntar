@@ -39,7 +39,8 @@ async fn main() -> Result<(), Error> {
     while let Some(resp) = pages.next().await? {
         let page: Page<City> = resp.hits()?;
         if rows == 0 {
-            println!("Cities of {country}: {} in total", page.total.unwrap_or(0));
+            let more = if page.total_is_exact { "" } else { " or more" };
+            println!("Cities of {country}: {}{more} in total", page.total.unwrap_or(0));
         }
         for hit in &page.hits {
             rows += 1;

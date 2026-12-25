@@ -222,7 +222,9 @@ impl DecFmt {
                     exp,
                 });
             } else if let Some(f) = out.as_mut() {
-                f.neg_prefix = prefix;
+                // (the same as for the positive numbers: the sign tells them apart)
+                let same = prefix == f.pos_prefix && suffix == f.pos_suffix;
+                f.neg_prefix = if same { format!("-{prefix}") } else { prefix };
                 f.neg_suffix = suffix;
             }
         }

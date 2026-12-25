@@ -220,6 +220,7 @@ fn map_order(names: &[&str], from: &[usize], many: bool) -> Vec<usize> {
         let h = super::xstats::java_string_hash(names[i]) as u32;
         (h ^ (h >> 16)) as usize
     };
+    // (each slot from its last entry to its first: a new one comes in front)
     // (twice the slots, the entries of each in the order they had)
     let grow = |slots: &mut Vec<Vec<usize>>| {
         let mut wide = vec![Vec::new(); slots.len() * 2];
@@ -237,7 +238,7 @@ fn map_order(names: &[&str], from: &[usize], many: bool) -> Vec<usize> {
         let at = hash(i) & (slots.len() - 1);
         // (a slot that reaches eight entries makes a small table grow instead of becoming a tree)
         let crowded = slots[at].len() >= 7 && slots.len() < 64;
-        slots[at].insert(0, i);
+        slots[at].push(i);
         if crowded {
             grow(&mut slots);
         }
@@ -245,7 +246,7 @@ fn map_order(names: &[&str], from: &[usize], many: bool) -> Vec<usize> {
     if many && from.len() > slots.len() * 3 / 4 {
         grow(&mut slots);
     }
-    slots.into_iter().flatten().collect()
+    slots.into_iter().flat_map(|s| s.into_iter().rev()).collect()
 }
 
 /// Whether the buckets of an aggregation are fixed by the request.

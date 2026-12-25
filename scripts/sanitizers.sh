@@ -5,6 +5,8 @@
 set -u
 cd "$(dirname "$0")/.."
 WHAT="${1:-all}"
+# (the toolchain with the components: CI installs one of a fixed date)
+NIGHTLY="${NIGHTLY:-nightly}"
 LOG="${SAN_LOG_DIR:-target/san-logs}"
 mkdir -p "$LOG"
 HOST=$(rustc -vV | sed -n 's/host: //p')
@@ -28,15 +30,15 @@ run() { # name, command...
 if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
   # miri does not run external functions (zstd, sysctl, mmap, flock), so such tests are skipped.
   # miri: all unsafe code reachable by the interpreter (codecs, bitmaps, memory accounting, logger, cache, expressions)
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo +nightly miri test -p cdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
-  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo +nightly miri test -p cdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
-  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo +nightly miri test -p cdb-format --lib -- --skip all_backends --skip concurrent
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo "+$NIGHTLY" miri test -p cdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
+  MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo "+$NIGHTLY" miri test -p cdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
+  MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo "+$NIGHTLY" miri test -p cdb-format --lib -- --skip all_backends --skip concurrent
 fi
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-codec -p cdb-format -p cdb-engine --lib --tests
+  RUSTFLAGS="-Zsanitizer=address" CARGO_TARGET_DIR=target/asan run asan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p cdb-codec -p cdb-format -p cdb-engine -p cdb-kv --lib --tests
 fi
 if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
-  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo +nightly test -Zbuild-std --target "$HOST" -p cdb-common -p cdb-format -p cdb-engine --lib --tests
+  RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p cdb-common -p cdb-format -p cdb-engine -p cdb-kv --lib --tests
 fi
 case "$WHAT" in
   miri | asan | tsan | all) ;;

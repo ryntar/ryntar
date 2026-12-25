@@ -799,15 +799,21 @@ fn dense_group(
                 let full = cnt as usize == n;
                 let gblk = reader.block(gm, b)?;
                 stage::timed(Stage::Decode, || gblk.decode_u32(&mut gid))?;
-                if let Some(v) = gblk.validity() {
-                    for (i, g) in gid.iter_mut().enumerate() {
-                        if !v.get(i) {
-                            *g = null_g;
+                // codes are taken from the file: guard against values outside the dictionary so indexing does not panic
+                let mut outside = false;
+                match gblk.validity() {
+                    Some(v) => {
+                        for (i, g) in gid.iter_mut().enumerate() {
+                            if v.get(i) {
+                                outside |= *g >= null_g;
+                            } else {
+                                *g = null_g;
+                            }
                         }
                     }
+                    None => outside = gid.iter().any(|g| *g >= null_g),
                 }
-                // codes are taken from the file: guard against values outside the dictionary so indexing does not panic
-                if gid.iter().any(|g| *g as usize >= card) {
+                if outside {
                     return Err(Error::corrupt("dictionary code out of range in group column"));
                 }
                 hist.clear();

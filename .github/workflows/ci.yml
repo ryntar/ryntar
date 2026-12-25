@@ -15,6 +15,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
+  NIGHTLY: nightly-2026-12-15 # (scripts/sanitizers.sh)
 
 jobs:
   check:
@@ -93,6 +94,30 @@ jobs:
         env:
           CDB_SOAK_CYCLES: 3000
           CDB_STRESS_ROUNDS: 200
+
+  oracle:
+    # Random requests answered by two executors and compared: other seeds each time, printed for a repetition
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo test --release -p cdb-server --lib oracle_ -- --ignored --nocapture --test-threads 1
+        env:
+          CARGO_BUILD_JOBS: 1
+
+  audit:
+    # Known advisories of the dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit
+      - run: cargo audit -f fuzz/Cargo.lock
 
   bench-regression:
     # Comparison with the base branch on the same runner: absolute numbers on shared machines are noisy,

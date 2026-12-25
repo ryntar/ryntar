@@ -314,16 +314,30 @@ impl Digest {
         Some(avg(c[n - 1].0, z1, self.max, z2))
     }
 
-    /// The fraction of values below `x` (values equal to `x` count half); `None` for an empty sketch.
+    /// The fraction of values below `x`, interpolated between the values as Elasticsearch does (those equal to the
+    /// smallest or the largest count half); `None` for an empty sketch.
     pub fn cdf(&mut self, x: f64) -> Option<f64> {
         if self.centroids.is_empty() {
             if self.vals.is_empty() {
                 return None;
             }
             self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
-            let below = self.vals.partition_point(|v| *v < x);
-            let not_above = self.vals.partition_point(|v| *v <= x);
-            return Some((below as f64 + (not_above - below) as f64 / 2.0) / self.vals.len() as f64);
+            let v = &self.vals;
+            let below = v.partition_point(|v| *v < x);
+            let not_above = v.partition_point(|v| *v <= x);
+            if below == 0 || not_above == v.len() {
+                return Some((below as f64 + (not_above - below) as f64 / 2.0) / v.len() as f64);
+            }
+            // each value weighs 1, spread evenly from halfway to the one before it to halfway to the one after it
+            let half = |i: usize| (v[i + 1] - v[i]) / 2.0;
+            let i = match not_above - 1 {
+                i if x < v[i] + half(i) => i,
+                i => i + 1,
+            };
+            let right = half(i.min(v.len() - 2));
+            let left = if i == 0 { right } else { half(i - 1) };
+            let part = (x - (v[i] - left)) / (v[i] + right - (v[i] - left));
+            return Some(((i as f64 + part) / v.len() as f64).max(0.0));
         }
         if self.is_loose() {
             self.compress();

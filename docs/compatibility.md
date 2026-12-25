@@ -83,7 +83,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=` (names, short names, patterns), `v`, `s=`, `bytes=`, `help` | yes; every column of ES that this server does not know is left out of the answer, and refused in `s=` |
-| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
@@ -122,7 +122,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
-  like are kept and printed but do not change behaviour;
+  like are kept and printed but do not change behaviour. So are `norms`, `similarity` and `index_options` of `text`
+  fields: they always have norms, frequencies and positions, and are scored with BM25;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
   milliseconds);
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
@@ -630,7 +631,7 @@ literals and methods, `ctx._source`, `ctx.op`, `params`; the module comment of `
 ## Ingest pipelines
 
 `PUT` / `GET` / `DELETE _ingest/pipeline/{id}` (wildcards, `if_version`, creation and modification times; a pipeline
-that an index names as its default or final pipeline cannot be deleted), `_simulate` with an inline or a stored
+that an index names as its default or final pipeline cannot be deleted), `_simulate` (also `verbose`) with an inline or a stored
 pipeline. Pipelines run on `_bulk` (request-level and per-action `pipeline`) and on single-document indexing:
 `?pipeline=`, `index.default_pipeline`, `index.final_pipeline`, `_none`; a pipeline may change `_index` and `_id`
 or drop the document. Stored in the cluster state in cluster mode.

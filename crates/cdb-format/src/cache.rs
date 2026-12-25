@@ -64,6 +64,26 @@ struct Shard {
     bytes: usize,
 }
 
+impl Shard {
+    /// Moves the entries together once most slots are empty: whoever looks for one to evict goes over all slots.
+    fn close_up(&mut self) {
+        if self.map.len() > self.slots.len() / 4 {
+            return;
+        }
+        let mut to = 0;
+        for from in 0..self.slots.len() {
+            if let Some(e) = &self.slots[from] {
+                self.map.insert(e.key, to);
+                self.slots.swap(to, from);
+                to += 1;
+            }
+        }
+        self.slots.truncate(to);
+        self.free.clear();
+        self.hand = 0;
+    }
+}
+
 const SHARDS: usize = 16;
 
 pub struct BlockCache {
@@ -114,6 +134,9 @@ impl BlockCache {
     }
 
     fn evict_one(&self, s: &mut Shard) -> bool {
+        if s.map.is_empty() {
+            return false;
+        }
         let n = s.slots.len();
         for _ in 0..2 * n + 1 {
             if n == 0 {
@@ -234,6 +257,7 @@ impl BlockCache {
             let Ok(mut s) = sh.lock() else { continue };
             let keep = s.bytes.saturating_sub(per_shard);
             while s.bytes > keep && self.evict_one(&mut s) {}
+            s.close_up();
         }
         before.saturating_sub(self.bytes())
     }

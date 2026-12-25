@@ -925,7 +925,7 @@ pub(crate) fn check_read_block(settings: &J) -> EsResult<()> {
     {
         return Err(EsError::unsupported("the index read block (index.blocks.read)"));
     }
-    Ok(())
+    flat.get("index.analysis").map_or(Ok(()), crate::analysis::check_new)
 }
 
 pub fn valid_index_name(n: &str) -> EsResult<()> {
@@ -1358,6 +1358,8 @@ impl Server {
         self.write_catalog(&mut w).map_err(failed)?;
         let done = w.into_inner().map_err(|e| failed(e.into_error()))?;
         done.file.finish()?;
+        // (a rename that fails may have taken place: what is on disk is not known then, and the next save writes)
+        *last = Saved::default();
         self.storage.rename("catalog.json.tmp", "catalog.json")?;
         // (of what was written: it may have changed since it was looked at)
         *last = Saved {
@@ -2233,7 +2235,8 @@ impl Server {
         // (the indices go first, whatever the order: an alias may take the name of one)
         let mut going: std::collections::HashSet<String> = Default::default();
         for p in actions.iter().filter_map(|a| a.get("remove_index")) {
-            for k in ["index", "indices"] {
+            // (the names the action below takes)
+            for k in ["index", "indices"].into_iter().filter(|k| p.get(*k).is_some()).take(1) {
                 let names = match p.get(k) {
                     Some(J::Array(l)) => l.iter().filter_map(|x| x.as_str()).collect(),
                     Some(J::String(s)) => vec![s.as_str()],
@@ -2488,13 +2491,15 @@ impl Server {
         })?;
         let aliases = body.get("aliases").and_then(|x| x.as_object());
         check_read_block(&body["settings"])?;
-        let settings_probe = body.get("settings").and_then(|s| {
-            s.get("number_of_shards")
-                .or_else(|| s.get("index.number_of_shards"))
-                .or_else(|| s.get("index").and_then(|i| i.get("number_of_shards")))
-        });
-        let add = settings_probe
-            .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+        // (as many as the settings mean, however they are spelled)
+        let add = body
+            .get("settings")
+            .and_then(|s| {
+                let mut flat = Default::default();
+                crate::mapping::flatten_settings("", s, &mut flat);
+                flat.get("index.number_of_shards")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+            })
             .unwrap_or(1);
         let free = |cat: &Catalog| {
             if let Some(i) = cat.indices.get(name) {
@@ -5060,6 +5065,12 @@ impl Server {
         let field = req.param("field").unwrap_or("");
         let term = req.param("term").unwrap_or("");
         let mut out = Vec::new();
+        // (the numbers are those of whole segments)
+        if self.cat().alias_filters(idx).values().any(Option::is_some) {
+            return Err(EsError::illegal(format!(
+                "[{idx}] has a filter: term statistics are of a whole index"
+            )));
+        }
         for i in self.cat().resolve(idx, false)? {
             let fd = i
                 .mapping()

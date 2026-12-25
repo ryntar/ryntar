@@ -289,7 +289,10 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
             crate::util::url_encode(index),
             crate::util::url_encode(id)
         ),
-        place.clone(),
+        // (a write that no search sees yet is not there for this one)
+        std::iter::once(("realtime".to_string(), "false".to_string()))
+            .chain(place.iter().filter(|(k, _)| k != "realtime").cloned())
+            .collect(),
         &J::Null,
     );
     if status == 404 && doc.get("found").is_some() {
@@ -520,6 +523,13 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         return Err(bad_method(req));
     }
     let body = body_json(req)?;
+    if body
+        .get("runtime_mappings")
+        .and_then(J::as_object)
+        .is_some_and(|m| !m.is_empty())
+    {
+        return Err(EsError::unsupported("[runtime_mappings] of a _field_caps request"));
+    }
     let patterns: Vec<String> = match (req.param("fields"), body.get("fields")) {
         (Some(f), _) => f.split(',').map(String::from).collect(),
         (None, Some(J::Array(a))) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),

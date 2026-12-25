@@ -3109,6 +3109,9 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
     };
     let poly = |p: &J| -> Option<Vec<Rings>> {
         let rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
+        if rings.is_empty() || rings.iter().any(Vec::is_empty) {
+            return None;
+        }
         Some(crate::geo::polygon(rings, left))
     };
     let c = v.get("coordinates");
@@ -3122,7 +3125,7 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
             crate::geo::envelope(p1.0, p1.1, p2.0, p2.1)
         }
         "geometrycollection" => all(v.get("geometries")?)?,
-        "linestring" => vec![crate::geo::line_part(ring(c?)?)],
+        "linestring" => vec![crate::geo::line_part(ring(c?).filter(|l| !l.is_empty())?)],
         "multipoint" => c?
             .as_array()?
             .iter()
@@ -3579,7 +3582,7 @@ impl Index {
             generation: u64,
             mapping: M,
         }
-        if storage.size(&path).is_err() {
+        if !storage.exists(&path)? {
             return Ok(catalog);
         }
         // (twice: the two mappings are not there at once)
@@ -4892,7 +4895,7 @@ impl Index {
                                 J::Number(n) => n.to_string(),
                                 _ => return Err(bad("keyword")),
                             };
-                            if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                            if ignore_above.is_some_and(|n| s.len() > n && s.encode_utf16().count() > n) {
                                 ignored_above = true;
                                 return Ok(None);
                             }
@@ -5103,7 +5106,8 @@ impl Index {
                     }
                     Ok(Some(Val::F(x))) => got.push(Val::F(match def.scaling {
                         // a scaled_float keeps what its scaling factor can represent
-                        Some(factor) => crate::present::java_round(x * factor) / factor,
+                        // (as `Math.round`: within the range of a long)
+                        Some(factor) => crate::present::java_round(x * factor) as i64 as f64 / factor,
                         None => x,
                     })),
                     Ok(Some(val)) => got.push(val),
@@ -5390,10 +5394,9 @@ impl Index {
             }
             _ => {
                 let version = version_of(prev.as_ref(), if_seq);
-                // (a write of the client with an older version may still be on its way)
-                if matches!(if_seq, Some((_, EXTERNAL | EXTERNAL_GTE))) {
-                    w.bury(id, version, seq_no);
-                }
+                // (a write of the client with an older version may still be on its way, and the next write goes on
+                // from this version)
+                w.bury(id, version, seq_no);
                 Ok(OpOutcome {
                     result: OpResult::NotFound,
                     version,
@@ -9712,6 +9715,15 @@ fn histogram_check(def: &FieldDef, values: &[&J]) -> EsResult<()> {
         e
     };
     let parse = |why: String| EsError::document_parsing(format!("[{pos}] error parsing field [{field}], {why}"));
+    if values.len() > 1 {
+        return Err(fail_at(
+            EsError::illegal(format!(
+                "Field [{field}] of type [histogram] doesn't support indexing multiple values for the same field in the same document"
+            )),
+            field,
+            values[1],
+        ));
+    }
     for v in values {
         let fail = |cause: EsError| fail_at(cause, field, v);
         let Some(o) = v.as_object() else {

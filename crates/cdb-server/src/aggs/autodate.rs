@@ -572,7 +572,7 @@ impl AutoSt {
             out
         };
         let merge_if_needed = |mut list: Vec<(i64, Bucket)>, mut idx: usize| {
-            while list.len() as i64 > target * LADDER[idx].max_inner() && idx < LAST {
+            while list.len() as i64 > target.saturating_mul(LADDER[idx].max_inner()) && idx < LAST {
                 idx += 1;
                 list = merge_by(list, idx);
             }

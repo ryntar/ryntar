@@ -193,7 +193,8 @@ Mark a field that may be absent in a document as `Option<T>` or `#[serde(default
 
 Limits of a call: 10 s to connect, 120 s for the whole request; `Client::with_http` takes a `reqwest::Client` with others.
 `scan` fails with `Server` (503, `partial_result`) when a page lacks shards or timed out, instead of leaving documents
-out; `Page::failed_shards` tells the same of a search. An index expression with `/`, `?`, `#`, `%` or a space is `Usage`.
+out; `Page::failed_shards` tells the same of a search. An empty index expression, `.` and
+`..` are `Usage`; `/`, `?`, `#`, `%` and spaces in one are escaped.
 
 ## What the client does not do
 

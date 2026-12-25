@@ -623,6 +623,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         quit: Arc::new(AtomicBool::new(false)),
         threads: Vec::new(),
         grace: cfg.drain_timeout,
+        leaving: Default::default(),
         clustered: cfg.cluster.is_some(),
         open: true,
         kv: None,
@@ -657,6 +658,8 @@ pub struct Server {
     quit: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
     grace: Duration,
+    /// When it was asked to stop.
+    leaving: Arc<std::sync::OnceLock<Instant>>,
     clustered: bool,
     open: bool,
     /// the kv module (stopped first when the server closes)
@@ -835,8 +838,10 @@ impl Server {
 
         // once asked to stop, the server goes on serving until the node has left the cluster
         let (core, term, stop, grace) = (self.core.clone(), self.term.clone(), self.stop.clone(), self.grace);
+        let leaving = self.leaving.clone();
         self.threads.push(spawn("stopper", move || {
             term.wait();
+            let _ = leaving.set(Instant::now());
             if let Some(n) = node {
                 cdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
                 n.drain(grace, || {
@@ -955,7 +960,11 @@ impl Server {
         if let Some(k) = self.kv.take() {
             k.stop();
         }
-        let deadline = Instant::now() + self.grace;
+        // (what leaving the cluster took is off the same time: a container is killed when it is over)
+        let deadline = (self.leaving.get()).map_or_else(
+            || Instant::now() + self.grace,
+            |t| (*t + self.grace).max(Instant::now() + self.grace.min(Duration::from_secs(10))),
+        );
         let mut left: Vec<String> = Vec::new();
         let mut settle = |what: &str, running: &dyn Fn() -> usize| {
             while running() > 0 {

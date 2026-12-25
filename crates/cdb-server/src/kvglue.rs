@@ -2527,10 +2527,12 @@ pub fn reply_json(r: Reply) -> J {
                 })
                 .collect(),
         ),
+        // (JSON has no infinity: as RESP writes it)
+        Reply::Double(d) if !d.is_finite() => json!(d.to_string().to_ascii_lowercase()),
         Reply::Double(d) => json!(d),
         Reply::DoubleText(t) => match t.parse::<f64>() {
-            Ok(d) => json!(d),
-            Err(_) => J::String(t),
+            Ok(d) if d.is_finite() => json!(d),
+            _ => J::String(t),
         },
     }
 }

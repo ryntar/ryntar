@@ -2896,7 +2896,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             Some(_) => Err(EsError::parsing(format!("[{key}] must be an array in [{name}]"))),
                         }
                     };
-                    let points = if ranks {
+                    let mut points = if ranks {
                         list("values")?
                             .filter(|p| !p.is_empty())
                             .ok_or_else(|| EsError::illegal(format!("[values] must not be an empty array: [{name}]")))?
@@ -2915,6 +2915,7 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         }
                         p
                     };
+                    points.sort_by(f64::total_cmp);
                     if points.len() > limits::max_buckets() {
                         return Err(EsError::illegal(format!(
                             "[{name}] asks for [{}] values: the most is [{}]",
@@ -8060,7 +8061,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             };
             let some = m.count > 0;
             match kind {
-                MetricKind::Sum if date => json!({"value": m.sum.value, "value_as_string": fmt_date(m.sum.value)}),
+                MetricKind::Sum if date => {
+                    json!({"value": num_json(m.sum.value), "value_as_string": fmt_date(m.sum.value)})
+                }
                 MetricKind::Avg if date && some => {
                     let avg = m.sum.value / m.count as f64;
                     json!({"value": avg, "value_as_string": fmt_date(avg)})
@@ -8074,7 +8077,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                         "sum_as_string": fmt_date(m.sum.value)
                     })
                 }
-                MetricKind::Sum => json!({"value": m.sum.value}),
+                MetricKind::Sum => json!({"value": num_json(m.sum.value)}),
                 MetricKind::ValueCount => json!({"value": m.count}),
                 MetricKind::Min | MetricKind::Max => {
                     let v = if *kind == MetricKind::Min { m.min } else { m.max };

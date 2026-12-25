@@ -3642,6 +3642,7 @@ mod tests {
             stats.nonzero_total * 100 >= stats.ok * 40,
             "too many zero totals\n{report}"
         );
+        assert!(stats.lenient.is_empty(), "invalid requests were answered\n{report}");
         let unexpected: Vec<&String> = stats.errors.keys().filter(|k| k.starts_with('5')).collect();
         assert!(unexpected.is_empty(), "server errors\n{report}");
     }

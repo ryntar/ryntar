@@ -197,13 +197,13 @@ fn compute(c: &mut Ctx, p: &Parsed, op: Op, limit: usize) -> Result<Vec<(Bytes, 
         }
     }
     let mut v: Vec<(Bytes, f64)> = out.into_iter().collect();
-    v.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     // (-0 and 0 are one score)
     for x in v.iter_mut() {
         if x.1 == 0.0 {
             x.1 = 0.0;
         }
     }
+    v.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(v)
 }
 

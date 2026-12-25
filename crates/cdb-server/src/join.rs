@@ -776,8 +776,28 @@ pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
             "No score mode for child query [{mode}] found"
         )));
     }
-    let min = o.get("min_children").and_then(|m| m.as_u64()).unwrap_or(1);
-    let max = o.get("max_children").and_then(|m| m.as_u64()).unwrap_or(u64::MAX);
+    let count = |key: &str| -> EsResult<Option<i64>> {
+        let n = match o.get(key) {
+            None | Some(J::Null) => return Ok(None),
+            Some(J::Number(n)) => n.as_i64().or(n.as_f64().map(|x| x as i64)),
+            Some(J::String(s)) => Some(
+                s.parse()
+                    .map_err(|_| EsError::new(400, "number_format_exception", format!("For input string: \"{s}\"")))?,
+            ),
+            Some(_) => None,
+        };
+        match n {
+            Some(n) if n > 0 => Ok(Some(n)),
+            _ => Err(EsError::illegal(format!("[has_child] requires positive '{key}' field"))),
+        }
+    };
+    let min = count("min_children")?.unwrap_or(1) as u64;
+    let max = count("max_children")?.map_or(u64::MAX, |n| n as u64);
+    if max < min {
+        return Err(EsError::illegal(
+            "[has_child] 'max_children' is less than 'min_children'",
+        ));
+    }
     let ignore = o.get("ignore_unmapped").and_then(|b| b.as_bool()).unwrap_or(false);
     let (fields, n) = fitting(srv, target, "has_child", ignore, (typ, "child"), |j| {
         j.parent_of(typ).is_some()

@@ -86,7 +86,10 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
             while i < chars.len()
                 && (chars[i].is_ascii_digit() || chars[i] == '.' || chars[i] == 'e' || chars[i] == 'E')
             {
-                i += 1;
+                let signed = matches!(chars[i], 'e' | 'E')
+                    && matches!(chars.get(i + 1), Some('+' | '-'))
+                    && chars.get(i + 2).is_some_and(|d| d.is_ascii_digit());
+                i += if signed { 2 } else { 1 };
             }
             push(&mut out, Tok::Num(chars[s..i].iter().collect()));
             continue;

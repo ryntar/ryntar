@@ -154,16 +154,16 @@ pub fn xadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
     rec.extend(a[i + 1..].iter().cloned());
     st.add(id, fields);
     st.entries.spill(&kv.spill);
-    if let Some(t) = &trim {
-        st.trim(t.maxlen, t.minid, t.approx, t.limit);
-    }
+    let trimmed = trim
+        .as_ref()
+        .is_some_and(|t| st.trim(t.maxlen, t.minid, t.approx, t.limit) > 0);
     let cut = trim_record(&a[1], st);
     c.journal(rec);
-    if trim.is_some() {
+    if trimmed {
         c.fx.journal.push(cut);
     }
     c.notify(note::STREAM, "xadd", &a[1]);
-    if trim.is_some() {
+    if trimmed {
         c.notify(note::STREAM, "xtrim", &a[1]);
     }
     Reply::Bulk(id.fmt())
@@ -1007,10 +1007,14 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::Array(vec![]);
     }
     let mut room = super::Room::new();
+    // (those of one consumer are in a list of its own)
+    let own = who.map(|w| g.consumers.get(w).into_iter().flat_map(|c| c.pel.range(s..=e)));
+    let own = own.map(|ids| ids.filter_map(|id| g.pel.get_key_value(id)));
+    let all = who.is_none().then(|| g.pel.range(s..=e));
     super::array(
-        g.pel
-            .range(s..=e)
-            .filter(|(_, p)| who.map(|w| *p.consumer == **w).unwrap_or(true))
+        own.into_iter()
+            .flatten()
+            .chain(all.into_iter().flatten())
             .filter(|(_, p)| now - p.time >= idle)
             .take(n)
             .map(|(id, p)| {
@@ -1059,7 +1063,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             };
             if eq(o, "idle") {
-                time = Some(now - v);
+                time = Some(now.saturating_sub(v));
             } else if eq(o, "time") {
                 time = Some(v);
             } else {
@@ -1080,7 +1084,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         i += 1;
     }
-    let time = time.map(|t| t.min(now)).unwrap_or(now);
+    let time = time.filter(|t| (0..=now).contains(t)).unwrap_or(now);
     let mut room = super::Room::of_write(c);
     let mut takes = ids.len() * (PENDING + 4 * (key.len() + gname.len() + cons.len()) + 2000);
     match c.stream_of(key) {

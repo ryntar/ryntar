@@ -265,8 +265,9 @@ pub fn value(f: &FieldDef, v: &J, format: Option<&str>, doc_values: bool) -> Opt
         },
         FType::Double => f64_json(match f.scaling {
             // (doc values are multiplied by the reciprocal of the factor, as Elasticsearch does)
-            Some(k) if doc_values => java_round(number(v)? * k) * (1.0 / k),
-            Some(k) => java_round(number(v)? * k) / k,
+            // (within the range of a long, as it is stored)
+            Some(k) if doc_values => java_round(number(v)? * k) as i64 as f64 * (1.0 / k),
+            Some(k) => java_round(number(v)? * k) as i64 as f64 / k,
             None => number(v)?,
         }),
         FType::Float | FType::HalfFloat => {

@@ -1757,6 +1757,7 @@ impl Kv {
                             Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
                             r => r,
                         }
+                        .map(session::unmarked)
                         .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
                     }
                     Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),

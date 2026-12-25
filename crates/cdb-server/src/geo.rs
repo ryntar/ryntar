@@ -1232,6 +1232,11 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
         J::String(s) => {
             let s = s.trim();
             if let Some((a, b)) = s.split_once(',') {
+                // (a third number is the altitude, which is not kept)
+                let (b, alt) = b.split_once(',').map_or((b, None), |(b, alt)| (b, Some(alt)));
+                if let Some(alt) = alt {
+                    alt.trim().parse::<f64>().ok()?;
+                }
                 return Some((a.trim().parse().ok()?, b.trim().parse().ok()?));
             }
             let upper = s.to_ascii_uppercase();

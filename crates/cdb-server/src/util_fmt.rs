@@ -52,14 +52,14 @@ pub fn month_floor(ms: i64, months: u32) -> i64 {
     let (y, m, _) = civil_from_days(ms.div_euclid(86_400_000));
     let idx = y * 12 + (m - 1);
     let idx = idx - idx.rem_euclid(months as i64);
-    days_from_civil(idx.div_euclid(12), idx.rem_euclid(12) + 1, 1) * 86_400_000
+    days_from_civil(idx.div_euclid(12), idx.rem_euclid(12) + 1, 1).saturating_mul(86_400_000)
 }
 
 /// Shift by `months` months from the period start.
 pub fn add_months(ms: i64, months: u32) -> i64 {
     let (y, m, _) = civil_from_days(ms.div_euclid(86_400_000));
     let idx = y * 12 + (m - 1) + months as i64;
-    days_from_civil(idx.div_euclid(12), idx.rem_euclid(12) + 1, 1) * 86_400_000
+    days_from_civil(idx.div_euclid(12), idx.rem_euclid(12) + 1, 1).saturating_mul(86_400_000)
 }
 
 /// A double the way Elasticsearch writes it in a response. Its JSON generator (Jackson) prints a `double` with

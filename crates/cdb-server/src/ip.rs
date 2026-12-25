@@ -91,6 +91,9 @@ pub fn parse(s: &str) -> Option<Addr> {
         return if dot { parse_quad(b).map(v4_mapped) } else { None };
     }
     // the groups, with a trailing dotted quad standing for the last two
+    if b.iter().filter(|c| **c == b':').count() > 9 {
+        return None;
+    }
     let mut groups: Vec<&[u8]> = b.split(|c| *c == b':').collect();
     let mut tail: Option<[u8; 4]> = None;
     if dot {
@@ -242,11 +245,8 @@ pub fn value_addr(v: &J) -> Result<Addr, String> {
 /// the family the address is written in; an IPv4-mapped IPv6 literal is refused as ambiguous.
 pub fn cidr(mask: &str) -> Result<(Addr, Addr), String> {
     // trailing empty fields do not count (`1.2.3.4/` has one field)
-    let mut fields: Vec<&str> = mask.split('/').collect();
-    while fields.last().is_some_and(|f| f.is_empty()) {
-        fields.pop();
-    }
-    let [address, prefix] = fields[..] else {
+    let fields = mask.trim_end_matches('/').split_once('/');
+    let Some((address, prefix)) = fields.filter(|(_, p)| !p.contains('/')) else {
         return Err(format!("Expected [ip/prefix] but was [{mask}]"));
     };
     let a = parse(address).ok_or_else(|| not_literal(address))?;

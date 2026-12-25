@@ -1930,6 +1930,11 @@ fn a_kv_primary_that_leaves_loses_no_writes() {
     std::thread::sleep(Duration::from_secs(1));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
+    // (without writes there is nothing to lose)
+    assert!(
+        results.iter().all(|(n, ids)| *n > 0 && !ids.is_empty()),
+        "the writers wrote nothing"
+    );
     check_writes("after it left", c.kv[q], &results);
 }
 
