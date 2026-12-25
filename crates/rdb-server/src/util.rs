@@ -208,13 +208,16 @@ pub fn murmur3_x86_32(data: &[u8], seed: u32) -> i32 {
         k = k.wrapping_mul(c1).rotate_left(15).wrapping_mul(c2);
         h ^= k;
     }
-    h ^= data.len() as u32;
+    murmur3_mix(h ^ data.len() as u32) as i32
+}
+
+/// The last step of MurmurHash3.
+pub fn murmur3_mix(mut h: u32) -> u32 {
     h ^= h >> 16;
     h = h.wrapping_mul(0x85ebca6b);
     h ^= h >> 13;
     h = h.wrapping_mul(0xc2b2ae35);
-    h ^= h >> 16;
-    h as i32
+    h ^ h >> 16
 }
 
 /// MurmurHash3 x64 128-bit: both halves.

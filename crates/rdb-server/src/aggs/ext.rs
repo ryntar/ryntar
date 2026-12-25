@@ -1052,10 +1052,10 @@ pub(super) fn prep(
                     column(&mut p, f)?;
                     // the term that has the number 0 when terms are numbered by their ordinals: the smallest
                     // term of the shard
-                    if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
+                    if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref().map(Dv::whole), hint) {
                         let mut least: Option<Arc<str>> = None;
                         for s in &ctx.snap.segs {
-                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f, &mut None)?.0 {
+                            if let Dv::K { dict, .. } = column_of(ctx, s, f, &mut None)?.0.whole() {
                                 if let Some(m) = dict.iter().min() {
                                     if least.as_ref().is_none_or(|l| m < l) {
                                         least = Some(m.clone());
@@ -1084,12 +1084,14 @@ fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<Term
 /// The terms of a row, ascending: the distinct terms of a keyword column, every value of a number column.
 pub(super) fn row_terms(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<TKey> {
     use crate::index::MvVals;
-    let r = row as usize;
+    let Some((dv, r)) = dv.place(row as usize) else {
+        return Vec::new();
+    };
     let mut keys: Vec<TKey> = match dv {
         Dv::K { .. } => dv.str_arc(r).map(TKey::S),
         Dv::I { .. } => dv.i64(r).map(TKey::I),
         Dv::F { .. } => dv.f64(r).map(|f| TKey::F(f.to_bits())),
-        Dv::Missing => None,
+        Dv::Part { .. } | Dv::Missing => None,
     }
     .into_iter()
     .collect();
@@ -1847,7 +1849,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         match &f.nested {
             None => {
                 let (dv, multi) = column_of(ctx, st, f, &mut None)?;
-                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
+                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
                 for row in &counted {
@@ -1863,7 +1865,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                     continue;
                 };
                 let (dv, multi) = column_of(ctx, &level.st, f, &mut None)?;
-                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, &*dv) {
+                if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
                 for row in &counted {

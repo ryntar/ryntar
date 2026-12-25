@@ -1,11 +1,11 @@
 //! Queries that compute or reshape scores: `function_score`, `script_score`, `script`, `distance_feature`,
 //! `boosting`, `pinned`, `terms_set`.
 use crate::error::{EsError, EsResult};
-use crate::hitfields::SegBinding;
 use crate::index::{Dv, SegState};
 use crate::mapping::FType;
+use crate::painless::context;
 use crate::query::{Res, ShardCtx, Q};
-use crate::script::{Script, Val};
+use crate::rowscript::{RowScript, SegScript};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -39,6 +39,8 @@ pub struct Func {
     pub kind: FuncKind,
 }
 
+// (one a query has, not one a document)
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum FuncKind {
     /// only a `weight`
@@ -49,7 +51,7 @@ pub enum FuncKind {
         modifier: Modifier,
         missing: Option<f64>,
     },
-    Script(Script),
+    Script(Arc<RowScript>),
     Random {
         seed: u32,
     },
@@ -200,7 +202,7 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
             }
             "script_score" => {
                 let script = v.get("script").ok_or_else(|| bad("[script_score] requires [script]"))?;
-                set(FuncKind::Script(Script::parse(script)?), k)?;
+                set(FuncKind::Script(RowScript::of_query(script, &context::SCORES)?), k)?;
             }
             "random_score" => {
                 let seed = match v.get("seed") {
@@ -374,8 +376,7 @@ enum Bound<'a> {
         modifier: Modifier,
         missing: Option<f64>,
     },
-    /// the binding, the script compiled for the segment when it can be, the script
-    Script(SegBinding, Option<crate::script::Fast>, &'a Script),
+    Script(SegScript),
     Random(u32),
     /// decay over a number or a date: |value - origin| in the units of the column
     DecayNum {
@@ -503,11 +504,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
                 }
             },
         },
-        FuncKind::Script(s) => {
-            let b = SegBinding::new(&s.prog, ctx, st)?;
-            let fast = b.prog.fast(&s.params, &|f| b.fast_col(f));
-            Bound::Script(b, fast, s)
-        }
+        FuncKind::Script(s) => Bound::Script(s.bind(ctx, st)?),
         FuncKind::Random { seed } => Bound::Random(*seed),
         FuncKind::Decay {
             shape,
@@ -638,30 +635,20 @@ impl Bound<'_> {
                 }
                 got
             }
-            Bound::Script(binding, fast, s) => match quick
-                .or_else(|| fast.as_ref().and_then(|f| f.eval(row, query_score as f64)))
-                .map_or_else(
-                    || binding.prog.eval(&s.params, &binding.row(row, query_score)),
-                    |x| Ok(Val::Num(x)),
-                )? {
-                Val::Num(x) if x < 0.0 => {
+            Bound::Script(s) => {
+                let quick = quick.or_else(|| s.fast.as_ref().and_then(|f| f.eval(row, query_score as f64)));
+                let x = match quick {
+                    Some(x) => x,
+                    None => s.on(|b| s.number(b, row, query_score))?,
+                };
+                if x < 0.0 {
                     return Err(EsError::illegal(format!(
                         "script score function must not produce negative scores, but got: [{}]",
                         crate::util_fmt::java_double_string(x)
-                    )))
+                    )));
                 }
-                Val::Num(x) => x,
-                other => {
-                    return Err(EsError::new(
-                        400,
-                        "script_exception",
-                        format!(
-                            "runtime error: a score script must return a number, got [{}]",
-                            other.to_json()
-                        ),
-                    ))
-                }
-            },
+                x
+            }
             Bound::Random(seed) => {
                 let h = crate::util::murmur3_x86_32(st.seg.idt.id(row).as_bytes(), *seed) as u32;
                 h as f64 / (u32::MAX as f64 + 1.0)
@@ -773,7 +760,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         let pre: Vec<Vec<Option<f64>>> = bound
             .iter()
             .map(|(_, _, b)| match b {
-                Bound::Script(_, Some(f), _) => {
+                Bound::Script(SegScript { fast: Some(f), .. }) => {
                     let qs: Vec<f64> = chunk
                         .iter()
                         .map(|r| base.scores.as_ref().map_or(1.0, |s| s[*r as usize]) as f64)
@@ -850,7 +837,10 @@ fn arithmetic_only(
     let [(None, weight, one)] = bound else {
         return None;
     };
-    if !matches!(one, Bound::Script(_, Some(_), _) | Bound::Field { .. }) {
+    if !matches!(
+        one,
+        Bound::Script(SegScript { fast: Some(_), .. }) | Bound::Field { .. }
+    ) {
         return None;
     }
     if fs.min_score.is_some() || docs.len() != rows as u64 || rows < 4 * PART {
@@ -864,7 +854,7 @@ fn arithmetic_only(
             let of = |row: usize| base.map_or(1.0, |s| s[row]);
             let qs: Vec<f64> = (from..from + out.len()).map(|r| of(r) as f64).collect();
             let vals: Vec<Option<f64>> = match one {
-                Bound::Script(_, Some(f), _) => {
+                Bound::Script(SegScript { fast: Some(f), .. }) => {
                     f.eval_many(&(from as u32..(from + out.len()) as u32).collect::<Vec<u32>>(), &qs)
                 }
                 Bound::Field {
@@ -977,7 +967,7 @@ fn geo_decay_only(
 pub fn eval_script_score(
     ctx: &ShardCtx<'_>,
     query: &Q,
-    script: &Script,
+    script: &Arc<RowScript>,
     min_score: Option<f32>,
     boost: f32,
     st: &SegState,
@@ -990,14 +980,14 @@ pub fn eval_script_score(
             scores: None,
         });
     }
-    let binding = SegBinding::new(&script.prog, ctx, st)?;
-    let fast = binding.prog.fast(&script.params, &|f| binding.fast_col(f));
+    let script = script.bind(ctx, st)?;
+    let fast = &script.fast;
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
     // a compiled script over many documents: computed for all of them by the pool's threads first
     const PAR_ROWS: u64 = 1 << 15;
-    let (all, all_pre): (Vec<u32>, Vec<Option<f64>>) = match &fast {
+    let (all, all_pre): (Vec<u32>, Vec<Option<f64>>) = match fast {
         Some(f) if docs.len() >= PAR_ROWS => {
             use rayon::prelude::*;
             let all: Vec<u32> = docs.iter().collect();
@@ -1031,7 +1021,7 @@ pub fn eval_script_score(
             pre.clear();
             pre.extend_from_slice(&all_pre[done..done + chunk.len()]);
             done += chunk.len();
-        } else if let Some(f) = &fast {
+        } else if let Some(f) = fast {
             let qs: Vec<f64> = chunk
                 .iter()
                 .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
@@ -1041,26 +1031,15 @@ pub fn eval_script_score(
         for (j, &row) in chunk.iter().enumerate() {
             let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
             let quick = pre.get(j).copied().flatten();
-            let v = match quick.map_or_else(
-                || binding.prog.eval(&script.params, &binding.row(row, qs)),
-                |x| Ok(Val::Num(x)),
-            )? {
-                Val::Num(x) => x,
-                other => {
-                    return Err(EsError::new(
-                        400,
-                        "script_exception",
-                        format!(
-                            "runtime error: a score script must return a number, got [{}]",
-                            other.to_json()
-                        ),
-                    ))
-                }
+            let v = match quick {
+                Some(x) => x,
+                None => script.on(|b| script.number(b, row, qs))?,
             };
             if v < 0.0 || v.is_nan() {
                 return Err(EsError::illegal(format!(
-                "script_score script returned an invalid score [{v}] for doc [{row}]. Must be a non-negative score!"
-            )));
+                    "script_score script returned an invalid score [{}] for doc [{row}]. Must be a non-negative score!",
+                    crate::painless::float_text(v as f32)
+                )));
             }
             let score = v as f32 * boost;
             if min_score.is_some_and(|m| score < m) {
@@ -1115,37 +1094,23 @@ pub fn only_among(st: &SegState, mut all: RoaringBitmap) -> RoaringBitmap {
 }
 
 /// `script` query: documents for which the script returns `true`.
-pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Script, st: &SegState) -> EsResult<RoaringBitmap> {
-    let binding = SegBinding::new(&script.prog, ctx, st)?;
+pub fn eval_script_filter(ctx: &ShardCtx<'_>, script: &Arc<RowScript>, st: &SegState) -> EsResult<RoaringBitmap> {
+    let script = script.bind(ctx, st)?;
     let mut docs = RoaringBitmap::new();
     let mut all = RoaringBitmap::new();
     all.insert_range(0..st.seg.rows);
     let all = only_among(st, all);
-    for (i, row) in all.iter().enumerate() {
-        if i % 64 == 0 {
-            crate::util::in_time();
-        }
-        if !st.live(row) {
-            continue;
-        }
-        match binding.prog.eval(&script.params, &binding.row(row, 0.0)) {
-            Ok(Val::Bool(true)) => {
+    script.on(|b| {
+        for (i, row) in all.iter().enumerate() {
+            if i % 64 == 0 {
+                crate::util::in_time();
+            }
+            if st.live(row) && script.truth(b, row)? {
                 docs.insert(row);
             }
-            Ok(Val::Bool(false)) => {}
-            Ok(other) => {
-                return Err(EsError::new(
-                    400,
-                    "script_exception",
-                    format!(
-                        "runtime error: a filter script must return a boolean, got [{}]",
-                        other.to_json()
-                    ),
-                ))
-            }
-            Err(e) => return Err(e),
         }
-    }
+        Ok(())
+    })?;
     Ok(docs)
 }
 
@@ -1318,7 +1283,7 @@ pub enum Required {
     /// `minimum_should_match_field`: a numeric field of the document
     Field(String),
     /// `minimum_should_match_script`: `params.num_terms` is the number of terms
-    Script(Script),
+    Script(Arc<RowScript>),
     /// `minimum_should_match`: a number or a percentage of the terms
     Fixed(J),
 }
@@ -1370,26 +1335,21 @@ pub fn eval_terms_set(
             Box::new(move |row| Ok(dv.f64(row as usize).map_or(i64::MAX, |x| x as i64)))
         }
         Required::Script(s) => {
-            let mut prog = s.prog.clone();
-            prog.integers(std::iter::once("num_terms".to_string()));
-            let binding = SegBinding::new(&prog, ctx, st)?;
-            let mut params = s.params.clone();
-            params.insert("num_terms".into(), Val::Num(n as f64));
-            Box::new(move |row| match binding.prog.eval(&params, &binding.row(row, 0.0))? {
-                Val::Num(x) => Ok(x as i64),
-                other => Err(EsError::new(
-                    400,
-                    "script_exception",
-                    format!(
-                        "runtime error: minimum_should_match_script must return a number, got [{}]",
-                        other.to_json()
-                    ),
-                )),
-            })
+            let s = s.bind_with(ctx, st, &[("num_terms", n)])?;
+            Box::new(move |row| Ok(s.on(|b| s.number(b, row, 0.0))? as i64))
         }
     };
+    // (a script runs on every document: it may fail on one without a term)
+    let asked = match required {
+        Required::Script(_) => {
+            let mut all = RoaringBitmap::new();
+            all.insert_range(0..st.seg.rows);
+            only_among(st, all).iter().filter(|r| st.live(*r)).collect()
+        }
+        _ => any.clone(),
+    };
     let mut docs = RoaringBitmap::new();
-    for (i, row) in any.iter().enumerate() {
+    for (i, row) in asked.iter().enumerate() {
         if i % 64 == 63 {
             crate::util::in_time();
         }

@@ -355,6 +355,153 @@ fn long_work_over_buckets_ends_in_time() {
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
 }
 
+/// The columns of scripts have some rows of a segment at a time (in the tests few of them): the answers are those of the
+/// columns of the index.
+#[test]
+fn scripts_over_rows_in_pieces() {
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"n":{"type":"integer"},"i":{"type":"integer"},"k":{"type":"keyword"},"f":{"type":"double"},"d":{"type":"date"},"is":{"type":"integer"},"ks":{"type":"keyword"},"ip":{"type":"ip"}}}}"#;
+    good(&s, "PUT /p", map);
+    let mut bulk = String::new();
+    for n in 0..700u32 {
+        let r = n.wrapping_mul(2654435761) >> 7;
+        let mut doc = json!({"n": n, "i": r % 50, "is": [r % 7, r % 11], "ks": [format!("k{}", r % 5), format!("k{}", r % 3)],
+            "ip": format!("10.0.{}.{}", r % 3, r % 200)});
+        if n % 5 > 0 {
+            doc["k"] = format!("w{}", r % 40).into();
+            doc["d"] = json!(1_577_836_800_000u64 + (r % 5000) as u64 * 3_600_000);
+        }
+        // (none for whole pieces)
+        if n / 100 != 3 {
+            doc["f"] = json!((r % 1000) as f64 / 4.0);
+        }
+        bulk += &format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{doc}\n");
+    }
+    good(&s, "POST /p/_bulk?refresh=true", &bulk);
+    good(&s, "POST /p/_forcemerge?max_num_segments=1", "");
+    let v = |f: &str| json!({"field": f});
+    // (a script that gives the values of the field)
+    let of = |f: &str| match f {
+        "is" | "ks" => format!("doc['{f}']"),
+        _ => format!("if (doc['{f}'].size() == 0) {{ return null }} return doc['{f}'].value"),
+    };
+    let sums =
+        json!({"a": {"sum": v("i")}, "b": {"avg": v("f")}, "c": {"cardinality": v("k")}, "e": {"stats": v("is")}});
+    let with = |mut a: J, subs: &J| {
+        a["aggs"] = subs.clone();
+        a
+    };
+    let cases = [
+        json!({"stats": v("f")}),
+        json!({"extended_stats": v("i")}),
+        json!({"sum": v("is")}),
+        json!({"min": {"field": "f", "missing": -3}}),
+        json!({"percentiles": {"field": "i", "percents": [1, 50, 99]}}),
+        json!({"cardinality": v("k")}),
+        json!({"cardinality": v("i")}),
+        json!({"cardinality": v("ks")}),
+        json!({"missing": v("k")}),
+        json!({"value_count": v("ks")}),
+        json!({"terms": {"field": "k", "size": 100}}),
+        json!({"terms": {"field": "k", "size": 7, "missing": "none"}}),
+        json!({"terms": {"field": "k", "size": 100, "min_doc_count": 0}}),
+        with(json!({"terms": {"field": "i", "size": 100}}), &sums),
+        with(json!({"terms": {"field": "ks", "size": 100}}), &sums),
+        with(json!({"terms": {"field": "k", "size": 100}}), &sums),
+        with(json!({"histogram": {"field": "f", "interval": 20}}), &sums),
+        with(
+            json!({"histogram": {"field": "f", "interval": 20, "missing": 5}}),
+            &sums,
+        ),
+        json!({"histogram": {"field": "is", "interval": 2}}),
+        with(
+            json!({"range": {"field": "f", "ranges": [{"to": 50}, {"from": 50, "to": 100}, {"from": 90}]}}),
+            &sums,
+        ),
+        json!({"range": {"field": "is", "ranges": [{"to": 3}, {"from": 2}]}}),
+        with(
+            json!({"filters": {"filters": {"x": {"range": {"i": {"lt": 20}}}, "y": {"exists": v("k")}}}}),
+            &sums,
+        ),
+        with(json!({"filter": {"range": {"i": {"gte": 45}}}}), &sums),
+        with(
+            json!({"composite": {"size": 1000, "sources": [{"i": {"terms": v("i")}}, {"k": {"terms": {"field": "k", "missing_bucket": true}}}]}}),
+            &sums,
+        ),
+        with(json!({"global": {}}), &sums),
+    ];
+    fn scripted(a: &J, of: &dyn Fn(&str) -> String) -> J {
+        match a {
+            J::Object(o) => J::Object(
+                o.iter()
+                    .map(|(k, v)| match (k.as_str(), v) {
+                        ("field", J::String(f)) => ("script".to_string(), json!(of(f))),
+                        ("exists", v) => (k.clone(), v.clone()),
+                        _ => (k.clone(), scripted(v, of)),
+                    })
+                    .collect(),
+            ),
+            J::Array(l) => l.iter().map(|x| scripted(x, of)).collect(),
+            x => x.clone(),
+        }
+    }
+    // (the values of a script are not typed: numbers of doubles, keys of texts)
+    fn plain(a: &J) -> J {
+        match a {
+            J::Object(o) => o
+                .iter()
+                .map(|(k, v)| (k.clone(), if k == "key" { json!(plain_key(v)) } else { plain(v) }))
+                .collect(),
+            J::Array(l) => l.iter().map(plain).collect(),
+            J::Number(n) => json!(n.as_f64()),
+            x => x.clone(),
+        }
+    }
+    fn plain_key(v: &J) -> J {
+        match v {
+            J::String(s) => s.parse::<f64>().map_or(v.clone(), |x| json!(x)),
+            v => plain(v),
+        }
+    }
+    for query in [
+        json!({"match_all": {}}),
+        json!({"range": {"i": {"lt": 9}}}),
+        json!({"ids": {"values": ["130", "131", "400", "699"]}}),
+        json!({"bool": {"must_not": {"exists": {"field": "f"}}}}),
+    ] {
+        for a in &cases {
+            let ask = |a: &J| {
+                let body = json!({"size": 0, "query": query, "aggs": {"r": a}});
+                plain(&good(&s, "POST /p/_search", &body.to_string())["aggregations"]["r"])
+            };
+            let mut by_script = scripted(a, &of);
+            // (the keys of a composite are texts unless it is told what they are)
+            if let Some(t) = by_script.pointer_mut("/composite/sources/0/i/terms") {
+                t["value_type"] = json!("long");
+            }
+            let (mut want, mut is) = (ask(a), ask(&by_script));
+            // (of buckets with one count the order is that of their keys, as numbers or as texts)
+            for r in [&mut want, &mut is] {
+                if let (true, Some(b)) = (
+                    a.get("terms").is_some_and(|t| t["size"] == 100),
+                    r["buckets"].as_array_mut(),
+                ) {
+                    b.sort_by_key(|b| b["key"].to_string());
+                }
+            }
+            assert_eq!(is, want, "{query} {a}");
+        }
+    }
+    // a script that fails for one row far in the segment
+    let body =
+        json!({"size": 0, "aggs": {"r": {"sum": {"script": "doc['i'].value / (doc['n'].value == 650 ? 0 : 1)"}}}});
+    let (status, r) = call(&s, "POST /p/_search", &body.to_string());
+    assert_eq!(status, 400, "{r}");
+    assert!(r.to_string().contains("/ by zero"), "{r}");
+    let body = json!({"size": 0, "aggs": {"f": {"filter": {"bool": {"must_not": {"ids": {"values": ["650"]}}}}, "aggs": body["aggs"]}}});
+    good(&s, "POST /p/_search", &body.to_string());
+}
+
 /// The requests of `testdata/es_recorded_agg_scripts.jsonl` (body, status, answer) get the recorded answers of
 /// Elasticsearch 9.5.7. Of an error: what a shard said, without its script and positions.
 #[test]

@@ -4197,6 +4197,19 @@ impl ScriptVec {
         self.col.clone()
     }
 
+    /// The vector of a row as a script has it, and whether its elements are floats (0), bytes (1) or bits (2).
+    pub fn values(&self, row: u32) -> Option<(Vec<f32>, u8)> {
+        let c = self.col.as_ref()?;
+        let o = c.ord(row)?;
+        let at = o * c.width..(o + 1) * c.width;
+        Some(match &c.data {
+            // the stored vector times its length is the vector the document gave
+            VecData::F32(v) => (v[at].iter().map(|x| x * c.mag(o)).collect(), 0),
+            VecData::I8(v) => (v[at].iter().map(|x| *x as f32).collect(), 1),
+            VecData::Bits(v) => (v[at].iter().map(|x| *x as i8 as f32).collect(), 2),
+        })
+    }
+
     fn at(&self, row: u32) -> EsResult<(&VecCol, usize)> {
         self.col
             .as_deref()
@@ -4275,13 +4288,13 @@ impl ScriptVec {
                 Ok(match func {
                     VecFn::Dot => pairs.fold(0f32, |s, (a, b)| s + a * b) as f64,
                     VecFn::Cosine => {
-                        let (mut ab, mut aa, mut bb) = (0f32, 0f32, 0f32);
-                        for (a, b) in pairs {
+                        let q = unit(&q.iter().map(|x| *x as f32).collect::<Vec<_>>());
+                        let (mut ab, mut bb) = (0f32, 0f32);
+                        for (a, (_, b)) in q.iter().zip(pairs) {
                             ab += a * b;
-                            aa += a * a;
                             bb += b * b;
                         }
-                        (ab as f64) / ((aa as f64).sqrt() * (bb as f64).sqrt())
+                        ab as f64 / ((bb as f64).sqrt() as f32) as f64
                     }
                     VecFn::L1 => pairs.fold(0f64, |s, (a, b)| s + (a - b).abs() as f64),
                     VecFn::L2 => (pairs.fold(0f32, |s, (a, b)| s + (a - b) * (a - b)) as f64).sqrt(),
@@ -4356,14 +4369,18 @@ impl ScriptVec {
     }
 }
 
+/// A query vector of `cosineSimilarity` with the length 1, in the single precision Elasticsearch computes it in.
+pub fn unit(q: &[f32]) -> Vec<f32> {
+    let len = q.iter().map(|x| *x as f64 * *x as f64).sum::<f64>().sqrt() as f32;
+    q.iter().map(|x| x / len).collect()
+}
+
 /// A vector function of a constant query vector over the float vectors of a segment, for a compiled script:
 /// the numbers of [`ScriptVec::call`] — the same single-precision sums in the same order — computed for a batch
 /// of rows at once (several rows interleaved, so that the sums of different rows proceed side by side).
 pub struct FastVec {
     func: VecFn,
     q: Vec<f32>,
-    /// the query's own sum of squares (`cosineSimilarity`), summed as `call` sums it
-    qq: f32,
     col: Arc<VecCol>,
 }
 
@@ -4375,11 +4392,8 @@ impl FastVec {
             return None;
         }
         let q: Vec<f32> = q.iter().map(|x| *x as f32).collect();
-        let mut qq = 0f32;
-        for a in &q {
-            qq += a * a;
-        }
-        Some(FastVec { func, q, qq, col })
+        let q = if func == VecFn::Cosine { unit(&q) } else { q };
+        Some(FastVec { func, q, col })
     }
 
     /// The function for one row; `None` — the row has no vector.
@@ -4460,7 +4474,7 @@ impl FastVec {
                         }
                     }
                     for j in 0..n {
-                        outs[j] = (ab[j] as f64) / ((self.qq as f64).sqrt() * (bb[j] as f64).sqrt());
+                        outs[j] = ab[j] as f64 / ((bb[j] as f64).sqrt() as f32) as f64;
                     }
                 }
                 VecFn::L1 => {
@@ -4992,7 +5006,7 @@ mod tests {
                     let mut ok = vec![true; rows.len()];
                     let got = f.many(&rows, &mut ok);
                     let qf: Vec<f32> = q.iter().map(|v| *v as f32).collect();
-                    let qq = qf.iter().fold(0f32, |s, a| s + a * a);
+                    let of = unit(&qf);
                     for (row, g) in rows.iter().zip(&got) {
                         let o = *row as usize;
                         let el = |i: usize| match scaled {
@@ -5002,9 +5016,9 @@ mod tests {
                         let want = match func {
                             VecFn::Dot => (0..w).fold(0f32, |s, i| s + qf[i] * el(i)) as f64,
                             VecFn::Cosine => {
-                                let ab = (0..w).fold(0f32, |s, i| s + qf[i] * el(i));
+                                let ab = (0..w).fold(0f32, |s, i| s + of[i] * el(i));
                                 let bb = (0..w).fold(0f32, |s, i| s + el(i) * el(i));
-                                (ab as f64) / ((qq as f64).sqrt() * (bb as f64).sqrt())
+                                ab as f64 / ((bb as f64).sqrt() as f32) as f64
                             }
                             VecFn::L1 => (0..w).fold(0f64, |s, i| s + (qf[i] - el(i)).abs() as f64),
                             _ => ((0..w).fold(0f32, |s, i| {

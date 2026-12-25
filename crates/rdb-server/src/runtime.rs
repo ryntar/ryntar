@@ -8,13 +8,19 @@
 //! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
 
 use rdb_common::sync::Arc;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use serde_json::{json, Map, Value as J};
 
 use crate::error::{EsError, EsResult};
+use crate::index::SegState;
 use crate::mapping::Mapping;
+use crate::painless::context::emits;
 use crate::painless::{Program, V};
+use crate::query::ShardCtx;
+use crate::scriptdoc::{Bound, Names, Record};
 
 const TYPES: &[&str] = &["keyword", "long", "double", "boolean"];
 const LEAVES: &[&str] = &["term", "terms", "range", "exists", "prefix", "wildcard", "match"];
@@ -28,12 +34,38 @@ pub struct RuntimeField {
     pub typ: String,
     /// the script definition (compiled where it runs: a compiled script stays on its thread)
     script: Option<J>,
-    /// see [`reads`]
-    reads: (Option<Vec<String>>, bool),
 }
 
-/// A compiled runtime field script and its `params`.
-pub type Compiled = Option<(Program, J)>;
+/// A compiled runtime field script, its `params` and the fields it reads.
+pub struct Compiled(Option<(Rc<Program>, J, Names)>);
+
+thread_local! {
+    /// The runtime fields whose scripts are being bound: one may read another.
+    static UNDER_WAY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A runtime field over the rows of a segment.
+pub struct Rows<'a> {
+    of: &'a RuntimeField,
+    st: &'a SegState,
+    bound: Option<Bound>,
+}
+
+impl Rows<'_> {
+    /// The values of the field in a row, converted to its type.
+    pub fn values(&mut self, row: u32) -> EsResult<Vec<J>> {
+        let Some(bound) = &mut self.bound else {
+            let src: J = serde_json::from_slice(&self.st.seg.source(row)?).unwrap_or(J::Null);
+            return self.of.read_from(&src);
+        };
+        crate::painless::of_field(&self.of.name, None);
+        let raw = crate::api::guarded_reading(|| {
+            bound.go(row, 0.0)?;
+            bound.emitted()
+        })?;
+        self.of.converted(raw)
+    }
+}
 
 impl RuntimeField {
     pub fn parse(name: &str, def: &J) -> EsResult<RuntimeField> {
@@ -62,45 +94,84 @@ impl RuntimeField {
         }
         let script = o.get("script").cloned();
         if let Some(s) = &script {
-            crate::painless::parse(s)?;
+            crate::painless::parsed_for(s, emits(typ))?;
         }
         Ok(RuntimeField {
             name: name.to_string(),
             typ: typ.to_string(),
-            reads: script.as_ref().map(reads).unwrap_or((None, true)),
             script,
         })
     }
 
     pub fn compile(&self) -> EsResult<Compiled> {
-        self.script.as_ref().map(crate::painless::parse).transpose()
+        let Some(def) = &self.script else {
+            return Ok(Compiled(None));
+        };
+        let (prog, params) = crate::painless::parsed_for(def, emits(&self.typ))?;
+        let names = Names::of(prog.doc_reads(), &[&params]);
+        Ok(Compiled(Some((prog, params, names))))
     }
 
-    /// The values of the field in a document, converted to its type.
-    pub fn values(&self, compiled: &Compiled, source: &J, mapping: &Mapping) -> EsResult<Vec<J>> {
-        let raw = match compiled {
-            None => {
-                let mut out = Vec::new();
-                collect(source, &self.name, &mut out);
-                out
+    /// The field over the rows of a segment.
+    pub fn bind<'a>(&'a self, ctx: &ShardCtx<'_>, st: &'a SegState) -> EsResult<Rows<'a>> {
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                UNDER_WAY.with_borrow_mut(Vec::pop);
             }
-            Some((prog, params)) => {
-                let emitted = V::list(vec![]);
-                let params = V::from_json(params);
-                if let (V::Map(p), true) = (&params, self.reads.1) {
-                    p.borrow_mut().insert("_source", V::from_json(source));
-                }
-                prog.run(vec![
-                    ("doc", doc_values(source, mapping, self.reads.0.as_deref())),
-                    ("params", params),
-                    (crate::painless::EMITTED, emitted.clone()),
-                ])?;
-                match emitted.to_json() {
-                    J::Array(a) => a,
-                    _ => vec![],
-                }
+        }
+        let path = UNDER_WAY.with_borrow_mut(|l| {
+            l.push(self.name.clone());
+            l[..l.len() - 1].contains(&self.name).then(|| l.join(" -> "))
+        });
+        let _out = Out;
+        if let Some(path) = path {
+            return Err(EsError::illegal(format!(
+                "Cyclic dependency detected while resolving runtime fields: {path}"
+            )));
+        }
+        let bound = match self.compile()?.0 {
+            None => None,
+            Some((prog, params, names)) => {
+                let params = V::params(&params);
+                Some(Bound::new(prog, params, &names, ctx, st, false)?)
             }
         };
+        Ok(Rows { of: self, st, bound })
+    }
+
+    /// The values of the field in a document of an index, converted to its type.
+    pub fn values(&self, compiled: &Compiled, source: &J, mapping: &Mapping, index: &str) -> EsResult<Vec<J>> {
+        let Some((prog, params, names)) = &compiled.0 else {
+            return self.read_from(source);
+        };
+        let emitted = V::list(vec![]);
+        let params = V::params(params);
+        if let (V::Map(p), true) = (&params, prog.source().contains("_source")) {
+            p.borrow_mut().insert("_source", V::from_json(source));
+        }
+        crate::painless::of_field(&self.name, None);
+        prog.run(vec![
+            ("doc", V::doc(Record::read(names, source, mapping, index))),
+            ("params", params),
+            (crate::painless::EMITTED, emitted.clone()),
+        ])?;
+        match emitted {
+            V::List(l) => self.converted(l.take()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn converted(&self, raw: Vec<V>) -> EsResult<Vec<J>> {
+        let raw = raw.iter().map(V::json).filter(|v| !v.is_null());
+        Ok(self.sorted(raw.map(|v| self.convert(&v)).collect::<EsResult<_>>()?))
+    }
+
+    /// The values of a field without a script: those of the document. (What it has there need not be of the type: such a
+    /// value is passed over.)
+    fn read_from(&self, source: &J) -> EsResult<Vec<J>> {
+        let mut raw = Vec::new();
+        collect(source, &self.name, &mut raw);
         if raw.len() > MAX_VALUES {
             return Err(EsError::illegal(format!(
                 "Runtime field [{}] is emitting [{}] values while the maximum number of values allowed is [{MAX_VALUES}]",
@@ -109,11 +180,10 @@ impl RuntimeField {
             )));
         }
         let given = raw.iter().filter(|v| !v.is_null());
-        let mut out: Vec<J> = match compiled {
-            // (what a document has there need not be of the type: such a value is passed over)
-            None => given.filter_map(|v| self.read(v)).collect(),
-            Some(_) => given.map(|v| self.convert(v)).collect::<EsResult<_>>()?,
-        };
+        Ok(self.sorted(given.filter_map(|v| self.read(v)).collect()))
+    }
+
+    fn sorted(&self, mut out: Vec<J>) -> Vec<J> {
         out.sort_by(|a, b| match (a, b) {
             (J::String(a), J::String(b)) => a.cmp(b),
             (J::Bool(a), J::Bool(b)) => a.cmp(b),
@@ -122,7 +192,7 @@ impl RuntimeField {
                 _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
             },
         });
-        Ok(out)
+        out
     }
 
     /// A value of a document as a mapped field of the type takes it.
@@ -161,11 +231,11 @@ impl RuntimeField {
     /// value, the further ones (ascending) in the multi-value structure.
     pub fn column(
         &self,
-        st: &crate::index::SegState,
-        mapping: &Mapping,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
     ) -> EsResult<(Arc<crate::index::Dv>, Arc<crate::index::MultiCol>)> {
         use crate::index::{Dv, MultiCol, MvData};
-        let compiled = self.compile()?;
+        let mut of = self.bind(ctx, st)?;
         let rows = st.seg.rows as usize;
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
         for row in 0..st.seg.rows {
@@ -176,8 +246,7 @@ impl RuntimeField {
             if !st.live(row) {
                 continue;
             }
-            let src: J = serde_json::from_slice(&st.seg.source(row)?).unwrap_or(J::Null);
-            per[row as usize] = self.values(&compiled, &src, mapping)?;
+            per[row as usize] = of.values(row)?;
         }
         let has: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
         let valid = Some(rdb_codec::Bitmap::from_fn(rows, |i| has[i]));
@@ -315,7 +384,7 @@ impl RuntimeField {
 }
 
 /// Values at a dotted path of a source document, arrays flattened.
-fn collect(v: &J, path: &str, out: &mut Vec<J>) {
+pub fn collect(v: &J, path: &str, out: &mut Vec<J>) {
     match v {
         J::Array(a) => a.iter().for_each(|x| collect(x, path, out)),
         J::Object(o) => {
@@ -334,27 +403,6 @@ fn collect(v: &J, path: &str, out: &mut Vec<J>) {
         other if path.is_empty() => out.push(other.clone()),
         _ => {}
     }
-}
-
-/// `doc`: every mapped field (multi-fields too) with its sorted values from the source.
-/// `only`: the fields the script reads, when they are known.
-fn doc_values(source: &J, mapping: &Mapping, only: Option<&[String]>) -> V {
-    let mut doc = Map::new();
-    let fields: Vec<_> = match only {
-        Some(l) => l.iter().filter_map(|f| mapping.get(f)).collect(),
-        None => mapping.fields.values().collect(),
-    };
-    for f in fields {
-        let mut vals = Vec::new();
-        collect(source, &f.source_path, &mut vals);
-        vals.retain(|v| !v.is_null());
-        vals.sort_by(|a, b| match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            _ => a.to_string().cmp(&b.to_string()),
-        });
-        doc.insert(f.path.clone(), J::Array(vals));
-    }
-    V::from_json(&J::Object(doc))
 }
 
 /// What a query asks of the values of a runtime field.
@@ -667,11 +715,12 @@ pub fn fill_hits(
             Some(v) => v.clone(),
             None => J::Null,
         };
-        let mapping = h["_index"].as_str().and_then(mapping_of);
+        let index = h["_index"].as_str().unwrap_or_default().to_string();
+        let mapping = mapping_of(&index);
         let empty = Mapping::default();
         let mapping = mapping.as_deref().unwrap_or(&empty);
         for (rf, c) in req.fields.iter().zip(&compiled) {
-            let vals = rf.values(c, &src, mapping)?;
+            let vals = rf.values(c, &src, mapping, &index)?;
             if crate::painless::statements() - before > MAX_STATEMENTS {
                 return Err(EsError::illegal(format!(
                     "the scripts of the runtime fields of the hits take more than [{MAX_STATEMENTS}] statements: ask for fewer hits or fields"
@@ -702,49 +751,4 @@ pub fn drop_sources(out: &mut J) {
     for o in hits.into_iter().flatten().filter_map(|h| h.as_object_mut()) {
         o.remove("_source");
     }
-}
-
-/// What a script takes of a document: the fields it reads as `doc['f']` (`None`: it may read any), and whether it can
-/// see `_source`.
-fn reads(script: &J) -> (Option<Vec<String>>, bool) {
-    let src = script.as_str().or_else(|| script["source"].as_str());
-    let Some(src) = src else { return (None, true) };
-    let mut out = Vec::new();
-    let mut rest = src;
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut all = false;
-    while let Some(at) = rest.find("doc") {
-        let before = rest[..at].chars().next_back();
-        rest = &rest[at + 3..];
-        if before.is_some_and(word) || rest.chars().next().is_some_and(word) {
-            continue;
-        }
-        let name = rest.trim_start().strip_prefix('[').and_then(|r| {
-            let r = r.trim_start();
-            let q = r.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
-            let (name, after) = r[1..].split_once(q)?;
-            (!name.contains('\\') && after.trim_start().starts_with(']')).then(|| name.to_string())
-        });
-        match name {
-            Some(n) => out.push(n),
-            None => all = true,
-        }
-    }
-    (
-        (!all).then_some(out),
-        src.contains("source") || src.replace("params.", "").replace("params[", "").contains("params"),
-    )
-}
-
-#[test]
-fn a_script_gets_what_it_reads() {
-    let r = |s: &str| reads(&J::String(s.into()));
-    assert_eq!(
-        r("emit(doc['a.b'].value + doc[\"c\"].value)"),
-        (Some(vec!["a.b".into(), "c".into()]), false)
-    );
-    assert_eq!(r("emit(doc[params.f].value)"), (None, false));
-    assert_eq!(r("def d = doc; emit(d['a'].value)").0, None);
-    assert_eq!(r("emit(params._source.a)"), (Some(vec![]), true));
-    assert!(r("def p = params; emit(p.x)").1);
 }

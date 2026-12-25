@@ -7,6 +7,7 @@ use crate::highlight::Highlight;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::masks::Masks;
+use crate::painless::V;
 use crate::query::{self, ShardCtx, Q};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
@@ -49,22 +50,16 @@ pub struct GeoSort {
 
 #[derive(Debug)]
 pub struct ScriptSort {
-    pub prog: crate::script::Program,
-    pub params: std::collections::HashMap<String, crate::script::Val>,
-    /// `type: string` (otherwise the script yields a number)
-    pub string: bool,
-    /// of a script field: whether its numbers are doubles
-    pub doubles: Option<crate::script::Doubles>,
+    pub script: Arc<crate::rowscript::RowScript>,
+    pub kind: ScriptKey,
 }
 
-impl ScriptSort {
-    /// The value of a script field, as a hit shows it.
-    pub fn field_value(&self, v: &crate::script::Val, mapping: &crate::mapping::Mapping) -> J {
-        match &self.doubles {
-            Some(d) => d.json(v, &|f| mapping.get(f).is_some_and(|f| f.ty.is_float())),
-            None => v.to_json(),
-        }
-    }
+/// `type` of a script sort: what its keys are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScriptKey {
+    Number,
+    Text,
+    Version,
 }
 
 /// Which value of a multi-valued field is the sort key.
@@ -191,7 +186,8 @@ pub struct SearchReq {
     pub fields: Vec<crate::hitfields::FieldReq>,
     pub docvalue_fields: Vec<crate::hitfields::FieldReq>,
     /// `script_fields`: (name, script)
-    pub script_fields: Vec<(String, Arc<ScriptSort>)>,
+    /// (`true`: its errors leave the field out)
+    pub script_fields: Vec<(String, (Arc<crate::rowscript::RowScript>, bool))>,
     pub collapse: Option<Collapse>,
     pub rescore: Vec<Rescore>,
     /// `indices_boost`: (index name or pattern, boost); the first match applies
@@ -434,28 +430,22 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
     if m.contains_key("nested") {
         return Err(EsError::unsupported("sort option [nested] of a [_script] sort"));
     }
-    let script = m
-        .get("script")
-        .ok_or_else(|| EsError::parsing("[_script] requires [script]"))?;
-    let string = match m.get("type").and_then(|x| x.as_str()) {
-        Some("number") => false,
-        Some("string") => true,
-        Some(other) => {
-            return Err(EsError::illegal(format!(
-                "script sort of type [{other}] is not supported: use [number] or [string]"
-            )))
-        }
-        None => return Err(EsError::parsing("[_script] requires [type]")),
+    let script = m.get("script").ok_or_else(|| EsError::illegal("Required [script]"))?;
+    let kind = match m.get("type").and_then(|x| x.as_str()) {
+        Some(t) if t.eq_ignore_ascii_case("number") => ScriptKey::Number,
+        Some(t) if t.eq_ignore_ascii_case("string") => ScriptKey::Text,
+        Some(t) if t.eq_ignore_ascii_case("version") => ScriptKey::Version,
+        Some(other) => return Err(EsError::illegal(format!("Unknown ScriptSortType [{other}]"))),
+        None => return Err(EsError::illegal("Required [type]")),
     };
-    let (prog, params) = crate::script::parse_script(script)?;
-    let prog = prog.without_vector_functions()?;
+    let context = match kind {
+        ScriptKey::Number => &crate::painless::context::NUMBER_SORT,
+        ScriptKey::Text => &crate::painless::context::STRING_SORT,
+        ScriptKey::Version => &crate::painless::context::VERSION_SORT,
+    };
+    let script = crate::rowscript::RowScript::of(script, context)?;
     Ok(SortSpec {
-        field: SortField::Script(Arc::new(ScriptSort {
-            prog,
-            params,
-            string,
-            doubles: None,
-        })),
+        field: SortField::Script(Arc::new(ScriptSort { script, kind })),
         desc: parse_order(m, false)?,
         missing_first: false,
         missing_value: None,
@@ -804,17 +794,9 @@ impl SearchReq {
             let script = def
                 .get("script")
                 .ok_or_else(|| EsError::parsing(format!("[script_fields] [{name}] requires [script]")))?;
-            let (prog, params) = crate::script::parse_script(script)?;
-            let prog = prog.without_vector_functions()?;
-            script_fields.push((
-                name.clone(),
-                Arc::new(ScriptSort {
-                    prog,
-                    params,
-                    string: false,
-                    doubles: Some(crate::script::Doubles::of(script)?),
-                }),
-            ));
+            let script = crate::rowscript::RowScript::of(script, &crate::painless::context::SCRIPT_FIELD)?;
+            let quiet = def.get("ignore_failure").and_then(|x| x.as_bool()) == Some(true);
+            script_fields.push((name.clone(), (script, quiet)));
         }
         let collapse = match o.get("collapse") {
             None | Some(J::Null) => None,
@@ -1059,10 +1041,10 @@ impl SearchReq {
                 && (!self.explicit_sort
                     || self.track_scores
                     || !self.rescore.is_empty()
-                    || self.script_fields.iter().any(|(_, f)| f.prog.uses_score())
+                    || self.script_fields.iter().any(|(_, f)| f.0.scores)
                     || self.sort.iter().any(|s| match &s.field {
                         SortField::Score => true,
-                        SortField::Script(sc) => sc.prog.uses_score(),
+                        SortField::Script(sc) => sc.script.scores,
                         _ => false,
                     })))
     }
@@ -1281,8 +1263,8 @@ pub(crate) enum KeySrc {
     /// A script per row. The first runtime error is kept aside and raised once the segment is done, so the
     /// key functions of ordinary sorts stay infallible.
     Script(
-        crate::hitfields::SegBinding,
-        Arc<ScriptSort>,
+        Box<crate::rowscript::SegScript>,
+        ScriptKey,
         rdb_common::sync::Mutex<Option<EsError>>,
     ),
     Missing(SK),
@@ -1352,7 +1334,7 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
         Dv::I { vals, .. } => vals.len(),
         Dv::F { vals, .. } => vals.len(),
         Dv::K { codes, .. } => codes.len(),
-        Dv::Missing => return None,
+        Dv::Part { .. } | Dv::Missing => return None,
     };
     let enc = |r: usize| -> u64 {
         match dv {
@@ -1374,7 +1356,7 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
                 }
             }
             Dv::K { codes, .. } => codes[r] as u64,
-            Dv::Missing => 0,
+            Dv::Part { .. } | Dv::Missing => 0,
         }
     };
     let mut out = Vec::with_capacity(n.div_ceil(BLK as usize));
@@ -1669,8 +1651,8 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             None => return Err(no_geo_sort_field(&g.field)),
         },
         SortField::Script(sc) => KeySrc::Script(
-            crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?,
-            sc.clone(),
+            Box::new(sc.script.bind(ctx, st)?),
+            sc.kind,
             rdb_common::sync::Mutex::new(None),
         ),
         SortField::Nested(ns) => {
@@ -1681,7 +1663,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
         SortField::Field(name) if name == "_index" => KeySrc::Missing(SK::S(Some(Arc::from(ctx.index.name.as_str())))),
         SortField::Field(name) if ctx.runtime_field(name).is_some() => {
             let rf = ctx.runtime_field(name).cloned().unwrap_or_else(|| unreachable!());
-            let (dv, mv) = rf.column(st, ctx.mapping)?;
+            let (dv, mv) = rf.column(ctx, st)?;
             let largest = match s.mode {
                 Some(SortMode::Max) => true,
                 Some(_) => false,
@@ -1921,29 +1903,31 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
             };
             SK::F(d)
         }
-        KeySrc::Script(bind, sc, err) => {
-            let fail = |e: EsError| {
+        KeySrc::Script(script, kind, err) => {
+            let key = match kind {
+                ScriptKey::Number => match script.fast.as_ref().and_then(|f| f.eval(row, score as f64)) {
+                    Some(x) => Ok(SK::F(x)),
+                    None => script.on(|b| script.number(b, row, score)).map(SK::F),
+                },
+                _ => script.on(|b| script.value(b, row, score)).and_then(|v| match v {
+                    V::Null => Err(EsError::new(
+                        500,
+                        "null_pointer_exception",
+                        "Cannot invoke \"java.lang.CharSequence.length()\" because \"text\" is null",
+                    )),
+                    v if *kind == ScriptKey::Version => Ok(SK::S(Some(Arc::from(crate::version::key(&v.said()?))))),
+                    v => Ok(SK::S(Some(Arc::from(v.said()?)))),
+                }),
+            };
+            key.unwrap_or_else(|e| {
                 if let Ok(mut slot) = err.lock() {
                     slot.get_or_insert(e);
                 }
-                if sc.string {
-                    SK::S(None)
-                } else {
-                    SK::F(f64::NAN)
+                match kind {
+                    ScriptKey::Number => SK::F(f64::NAN),
+                    _ => SK::S(None),
                 }
-            };
-            match bind.prog.eval(&sc.params, &bind.row(row, score)) {
-                Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
-                Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
-                Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),
-                Ok(v) if sc.string => SK::S(Some(Arc::from(v.to_json().to_string().as_str()))),
-                Ok(_) => fail(EsError::new(
-                    400,
-                    "script_exception",
-                    "runtime error: a script sort of type [number] must return a number",
-                )),
-                Err(e) => fail(e),
-            }
+            })
         }
         _ => SK::S(None),
     }
@@ -2005,7 +1989,8 @@ pub(crate) fn src_like(src: &KeySrc) -> (SK, Option<SK>) {
         KeySrc::S(_, m) | KeySrc::SMax(_, _, m) => (SK::S(None), Some(SK::S(m.clone()))),
         KeySrc::Agg(_, _, _, int, m) => (if *int { SK::I(0) } else { SK::F(0.0) }, Some(m.clone())),
         KeySrc::Geo(..) => (SK::F(0.0), Some(SK::F(f64::INFINITY))),
-        KeySrc::Script(_, sc, _) => (if sc.string { SK::S(None) } else { SK::F(0.0) }, None),
+        KeySrc::Script(_, ScriptKey::Number, _) => (SK::F(0.0), None),
+        KeySrc::Script(..) => (SK::S(None), None),
         KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
         KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
     }
@@ -3665,6 +3650,9 @@ fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u128 {
                 _ => {}
             }
         }
+        if matches!(&s.field, SortField::Script(s) if s.kind == ScriptKey::Version) {
+            mask |= 1 << (64 + i);
+        }
     }
     mask
 }
@@ -3739,7 +3727,7 @@ pub fn score_json(s: f32) -> J {
         return J::String(if s > 0.0 { "Infinity" } else { "-Infinity" }.into());
     }
     // a float prints with its fraction, as Java does: `1.0`, not `1`
-    if s.fract() == 0.0 && s.abs() < 1e15 {
+    if s.fract() == 0.0 && s.abs() < 1e7 {
         return serde_json::Number::from_f64(s as f64).map_or(J::Null, J::Number);
     }
     // Java writes at least two significant digits: a subnormal score is 8.4E-45, not 8E-45
@@ -4829,7 +4817,10 @@ fn fetch_part(
         std::collections::HashMap::new();
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
     // by a field can)
-    let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
+    let field_sorts = req.explicit_sort
+        && specs
+            .iter()
+            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
     let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     // spans of level 1 (obs), summed over the hits of this part: the clock is read between the parts of a hit
     // only when the request is traced (and not for the hits of `inner_hits`, fetched per hit)
@@ -5035,9 +5026,7 @@ fn fetch_part(
             if !req.script_fields.is_empty() {
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                     for (name, sc) in &req.script_fields {
-                        let bind = crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?;
-                        let v = bind.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
-                        out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
+                        out.scripted(name, &sc.0, sc.1, |s| s.field(ctx, st, c.row, c.score))?;
                     }
                     Ok(())
                 };
@@ -5310,7 +5299,10 @@ fn serialized_part(
     let mut src_memo: ((usize, usize), Option<(usize, Arc<crate::index::SrcBlock>)>) = ((usize::MAX, 0), None);
     let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
     let source = matches!(req.source, SourceFilter::All);
-    let field_sorts = req.explicit_sort && specs.iter().any(|s| matches!(s.field, SortField::Field(_)));
+    let field_sorts = req.explicit_sort
+        && specs
+            .iter()
+            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
     let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     let mut last_score: Option<(u32, String)> = None;
     // (the level-1 spans of `fetch_part`, for the stages this hit has)
@@ -6346,7 +6338,7 @@ thread_local! {
 
 /// Whether there is a highest score: negative infinity is that of no hits. (An infinite one is written, see `score_json`.)
 fn has_max(max_score: f32) -> bool {
-    max_score > f32::NEG_INFINITY
+    max_score > f32::NEG_INFINITY && max_score < f32::INFINITY
 }
 
 /// Runs `f`: the searches it makes on this thread stop at `end`, or before it where the work around this one ends.

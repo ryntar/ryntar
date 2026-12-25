@@ -64,12 +64,63 @@ pub struct Rewritten {
     pub slots: crate::percolate::Slots,
 }
 
+/// `{"script": {"id": "..."}}` somewhere in a part of a search.
+fn is_stored(k: &str, v: &J) -> bool {
+    k == "script" && v.get("id").is_some_and(J::is_string) && v.get("source").is_none()
+}
+
+fn has_stored(v: &J) -> bool {
+    match v {
+        J::Object(o) => o.iter().any(|(k, v)| is_stored(k, v) || k != "params" && has_stored(v)),
+        J::Array(a) => a.iter().any(has_stored),
+        _ => false,
+    }
+}
+
+/// Puts the stored scripts where their names are.
+fn stored(v: &mut J, srv: &Server) -> EsResult<()> {
+    match v {
+        J::Object(o) => o.iter_mut().try_for_each(|(k, v)| match is_stored(k, v) {
+            true => {
+                *v = srv.script_def(v)?;
+                Ok(())
+            }
+            false if k == "params" => Ok(()),
+            false => stored(v, srv),
+        }),
+        J::Array(a) => a.iter_mut().try_for_each(|v| stored(v, srv)),
+        _ => Ok(()),
+    }
+}
+
 pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<Rewritten> {
     let mut out = Rewritten::default();
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             crate::aggs::scripts::stored(a, &|def| srv.script_def(def))
                 .map_err(|e| EsError::shard_failure(e, default_index.unwrap_or_default()))?;
+        }
+    }
+    for key in [
+        "query",
+        "post_filter",
+        "rescore",
+        "sort",
+        "script_fields",
+        "runtime_mappings",
+        "knn",
+        "retriever",
+        "aggs",
+        "aggregations",
+    ] {
+        if let Some(v) = body.get_mut(key).filter(|v| has_stored(v)) {
+            stored(v, srv).map_err(|e| {
+                let e = match key {
+                    "query" | "post_filter" => crate::rowscript::no_query(e),
+                    _ => e,
+                };
+                EsError::shard_failure(e, default_index.unwrap_or_default())
+            })?;
         }
     }
     if !mentions(body) {

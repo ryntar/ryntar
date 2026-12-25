@@ -174,7 +174,7 @@ fn settle(e: &mut E, param: &dyn Fn(&str) -> bool, field: &dyn Fn(&str) -> bool,
             args.iter_mut().for_each(|a| {
                 of(a);
             });
-            f == "__trunc" || f == "round"
+            f == "__trunc" || f == "round" || f == MILLIS
         }
         E::VecFn(_, x, _) | E::VecElem(_, x) => {
             of(x);
@@ -194,6 +194,9 @@ fn settle(e: &mut E, param: &dyn Fn(&str) -> bool, field: &dyn Fn(&str) -> bool,
 
 /// The name of the call around a division of two integers.
 const INTEGER: &str = "__integer";
+
+/// That of the call around a date whose milliseconds are asked for.
+const MILLIS: &str = "__millis";
 
 /// Before the name of a function of `InternalQlScriptUtils` in a call.
 const QL: &str = "ql:";
@@ -699,6 +702,7 @@ impl Parser {
                         _ => return Err(unsupported("doc[...] methods other than .value, .size() and .empty")),
                     }
                     // a date value is its epoch milliseconds: the accessors that say so are accepted
+                    let mut millis = false;
                     loop {
                         match (self.t.get(self.i), self.t.get(self.i + 1)) {
                             (Some(T::Op(d)), Some(T::Id(m))) if d == "." => match m.as_str() {
@@ -708,6 +712,7 @@ impl Parser {
                                 }
                                 "millis" => self.i += 2,
                                 "getMillis" | "toInstant" | "toEpochMilli" => {
+                                    millis = m == "toEpochMilli";
                                     self.i += 2;
                                     call(self)?;
                                 }
@@ -716,7 +721,11 @@ impl Parser {
                             _ => break,
                         }
                     }
-                    Ok(self.doc_value(f))
+                    let value = self.doc_value(f);
+                    if millis {
+                        return node(E::Call(MILLIS.to_string(), vec![value]), 2);
+                    }
+                    Ok(value)
                 }
                 "_score" => Ok(E::Score),
                 "Math" => {
@@ -875,7 +884,7 @@ impl Doubles {
             }
             E::Tern(_, a, b) => self.is(a, field) || self.is(b, field),
             // (the functions of `Math` take and return doubles, `round` returns a long)
-            E::Call(f, _) => f != "__trunc" && f != "round",
+            E::Call(f, _) => f != "__trunc" && f != "round" && f != MILLIS,
         }
     }
 }
@@ -945,9 +954,22 @@ impl Program {
     }
 
     /// The script as arithmetic over the columns of one segment, when it is only arithmetic over numbers,
-    /// numeric fields, points and the score; `cols` gives the column of a field.
-    pub fn fast(&self, params: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>) -> Option<Fast> {
-        fast_node(&self.e, params, cols, 0).map(Fast)
+    /// numeric fields, points and the score; `cols` gives the column of a field. `exact`: whole numbers are what they are
+    /// in Painless, and what is no longer exact in an `f64`, or goes over the end of an `int`, is left to it.
+    pub fn fast(
+        &self,
+        params: &HashMap<String, Val>,
+        cols: &dyn Fn(&str) -> Option<FastCol>,
+        exact: bool,
+    ) -> Option<Fast> {
+        let whole = |p: &str| self.whole.iter().any(|w| w == p);
+        let made = Quick {
+            params,
+            cols,
+            exact,
+            whole: &whole,
+        };
+        made.node(&self.e, 0).map(|(f, _)| Fast(f))
     }
 
     /// Fields of the document the script reads.
@@ -1442,6 +1464,8 @@ fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) ->
 /// A column a [`Fast`] script reads.
 pub enum FastCol {
     Num(rdb_common::sync::Arc<crate::index::Dv>),
+    /// dates: numbers only where the script asks for their milliseconds
+    Date(rdb_common::sync::Arc<crate::index::Dv>),
     /// latitudes and longitudes
     Geo(
         rdb_common::sync::Arc<crate::index::Dv>,
@@ -1459,6 +1483,8 @@ pub struct Fast(F);
 enum F {
     C(f64),
     Score,
+    /// a whole number, which is left to the interpreter where it is larger than this
+    Within(f64, Box<F>),
     /// a column; `true`: 0 for a document without a value (the `expression` language)
     Col(rdb_common::sync::Arc<crate::index::Dv>, bool),
     /// a point's latitude (`true`) or longitude, then the same flag
@@ -1515,61 +1541,138 @@ pub(crate) fn unary_math(name: &str) -> Option<fn(f64) -> f64> {
     })
 }
 
-fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>, depth: usize) -> Option<F> {
-    if depth > 64 {
-        return None;
+/// What a node of a [`Fast`] script is in Painless.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Whole {
+    Int,
+    Long,
+    /// a fraction
+    No,
+}
+
+impl Whole {
+    /// A result of this type: what a wrap or a rounding would change is not `ok`.
+    fn held(self, f: F) -> F {
+        match self {
+            Whole::Int => F::Within(i32::MAX as f64, Box::new(f)),
+            Whole::Long => F::Within((1u64 << 53) as f64, Box::new(f)),
+            Whole::No => f,
+        }
     }
-    let sub = |x: &E| fast_node(x, p, cols, depth + 1).map(Box::new);
-    Some(match e {
-        E::Num(n, _) => F::C(*n),
-        E::Param(n) => match p.get(n) {
-            Some(Val::Num(x)) => F::C(*x),
-            _ => return None,
-        },
-        E::Doc(f) | E::DocOr0(f) => match cols(f)? {
-            FastCol::Num(dv) => F::Col(dv, matches!(e, E::DocOr0(_))),
-            FastCol::Geo(..) | FastCol::Vector(_) => return None,
-        },
-        E::DocGeo(f, lat, or_zero) => match cols(f)? {
-            FastCol::Geo(la, lo) => F::Geo(la, lo, *lat, *or_zero),
-            FastCol::Num(_) | FastCol::Vector(_) => return None,
-        },
-        E::VecFn(func, q, f) => match (&**q, cols(f)?) {
-            (E::Param(n), FastCol::Vector(col)) => match p.get(n) {
-                Some(Val::List(q)) => F::Vec(Box::new(crate::vectors::FastVec::new(*func, q, col)?)),
+}
+
+/// Makes a [`Fast`] script.
+struct Quick<'a> {
+    params: &'a HashMap<String, Val>,
+    cols: &'a dyn Fn(&str) -> Option<FastCol>,
+    exact: bool,
+    /// which parameters are whole numbers
+    whole: &'a dyn Fn(&str) -> bool,
+}
+
+impl Quick<'_> {
+    fn held(&self, w: Whole, f: F) -> (F, Whole) {
+        match self.exact {
+            true => (w.held(f), w),
+            false => (f, Whole::No),
+        }
+    }
+
+    fn node(&self, e: &E, depth: usize) -> Option<(F, Whole)> {
+        use crate::index::Dv;
+        if depth > 64 {
+            return None;
+        }
+        let sub = |x: &E| self.node(x, depth + 1);
+        let sized = |x: f64| {
+            if x.abs() <= i32::MAX as f64 {
+                Whole::Int
+            } else {
+                Whole::Long
+            }
+        };
+        let col = |dv: rdb_common::sync::Arc<Dv>, zero: bool| match (&*dv, self.exact) {
+            (Dv::I { .. }, true) => self.held(Whole::Long, F::Col(dv, zero)),
+            _ => (F::Col(dv, zero), Whole::No),
+        };
+        Some(match e {
+            E::Num(n, true) => (F::C(*n), sized(*n)),
+            E::Num(n, false) => (F::C(*n), Whole::No),
+            E::Param(n) => match self.params.get(n) {
+                Some(Val::Num(x)) if (self.whole)(n) => (F::C(*x), sized(*x)),
+                Some(Val::Num(x)) => (F::C(*x), Whole::No),
                 _ => return None,
             },
+            E::Doc(f) | E::DocOr0(f) => match (self.cols)(f)? {
+                FastCol::Num(dv) => col(dv, matches!(e, E::DocOr0(_))),
+                FastCol::Date(dv) if !self.exact => col(dv, matches!(e, E::DocOr0(_))),
+                _ => return None,
+            },
+            E::Call(name, a) if name == MILLIS => match &a[..] {
+                [E::Doc(f) | E::DocOr0(f)] => match (self.cols)(f)? {
+                    FastCol::Date(dv) => col(dv, false),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            E::DocGeo(f, lat, or_zero) => match (self.cols)(f)? {
+                FastCol::Geo(la, lo) => (F::Geo(la, lo, *lat, *or_zero), Whole::No),
+                _ => return None,
+            },
+            E::VecFn(func, q, f) => match (&**q, (self.cols)(f)?) {
+                (E::Param(n), FastCol::Vector(col)) => match self.params.get(n) {
+                    Some(Val::List(q)) => (
+                        F::Vec(Box::new(crate::vectors::FastVec::new(*func, q, col)?)),
+                        Whole::No,
+                    ),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            E::Score => (F::Score, Whole::No),
+            E::Un('-', x) => {
+                let (f, w) = sub(x)?;
+                (F::Neg(Box::new(f)), w)
+            }
+            E::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem), a, b) => {
+                let ((a, x), (b, y)) = (sub(a)?, sub(b)?);
+                let w = if x > y { x } else { y };
+                let f = F::Bin(*op, Box::new(a), Box::new(b));
+                match op {
+                    Op::Add | Op::Sub | Op::Mul => self.held(w, f),
+                    _ => (f, w),
+                }
+            }
+            E::Call(f, args) => {
+                let (m, w) = match f.as_str() {
+                    "max" => (Math::Max, Whole::No),
+                    "min" => (Math::Min, Whole::No),
+                    "abs" => (Math::Abs, Whole::No),
+                    "sqrt" => (Math::Sqrt, Whole::No),
+                    "log" => (Math::Ln, Whole::No),
+                    "log10" => (Math::Log10, Whole::No),
+                    "exp" => (Math::Exp, Whole::No),
+                    "pow" => (Math::Pow, Whole::No),
+                    "round" => (Math::Round, Whole::Long),
+                    "floor" => (Math::Floor, Whole::No),
+                    "ceil" => (Math::Ceil, Whole::No),
+                    // (a cast to a type of whole numbers: any of them holds what an `int` does)
+                    "__trunc" => (Math::Trunc, Whole::Int),
+                    INTEGER => (Math::Integer, Whole::Long),
+                    "__double" => return sub(args.first()?).map(|(f, _)| (f, Whole::No)),
+                    other => (Math::Unary(unary_math(other)?), Whole::No),
+                };
+                let a = args.iter().map(sub).collect::<Option<Vec<(F, Whole)>>>()?;
+                let w = match m {
+                    Math::Integer => a.first().map_or(w, |a| a.1),
+                    _ => w,
+                };
+                let f = F::Call(m, a.into_iter().map(|a| a.0).collect());
+                self.held(w, f)
+            }
             _ => return None,
-        },
-        E::Score => F::Score,
-        E::Un('-', x) => F::Neg(sub(x)?),
-        E::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem), a, b) => F::Bin(*op, sub(a)?, sub(b)?),
-        E::Call(f, args) => {
-            let m = match f.as_str() {
-                "max" => Math::Max,
-                "min" => Math::Min,
-                "abs" => Math::Abs,
-                "sqrt" => Math::Sqrt,
-                "log" => Math::Ln,
-                "log10" => Math::Log10,
-                "exp" => Math::Exp,
-                "pow" => Math::Pow,
-                "round" => Math::Round,
-                "floor" => Math::Floor,
-                "ceil" => Math::Ceil,
-                "__trunc" => Math::Trunc,
-                INTEGER => Math::Integer,
-                "__double" => return fast_node(args.first()?, p, cols, depth + 1),
-                other => Math::Unary(unary_math(other)?),
-            };
-            let a = args
-                .iter()
-                .map(|x| fast_node(x, p, cols, depth + 1))
-                .collect::<Option<Vec<F>>>()?;
-            F::Call(m, a)
-        }
-        _ => return None,
-    })
+        })
+    }
 }
 
 impl Fast {
@@ -1611,6 +1714,16 @@ fn vec_col(dv: &crate::index::Dv, rows: &[u32], or_zero: bool, ok: &mut [bool]) 
     out
 }
 
+/// `Math.max`: no number is none here either.
+#[inline]
+fn larger(a: f64, b: f64) -> f64 {
+    if a > b || a.is_nan() {
+        a
+    } else {
+        b
+    }
+}
+
 fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
     match f {
         F::Vec(v) => v.many(rows, ok),
@@ -1622,6 +1735,7 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
             .enumerate()
             .map(|(i, r)| match (la.f64(*r as usize), lo.f64(*r as usize)) {
                 (Some(a), Some(o)) => {
+                    let (a, o) = crate::geo::quantize(a, o);
                     if *lat {
                         a
                     } else {
@@ -1634,6 +1748,12 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
                 }
             })
             .collect(),
+        F::Within(most, x) => {
+            let v = vec_ev(x, rows, score, ok);
+            // (no number is not within either)
+            v.iter().zip(ok).for_each(|(x, ok)| *ok &= x.abs() <= *most);
+            v
+        }
         F::Neg(x) => {
             let mut v = vec_ev(x, rows, score, ok);
             v.iter_mut().for_each(|a| *a = -*a);
@@ -1660,15 +1780,15 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
             let y = |i: usize| second.as_ref().map_or(f64::NAN, |s| s[i]);
             for (i, v) in x.iter_mut().enumerate() {
                 *v = match name {
-                    Math::Max => v.max(y(i)),
-                    Math::Min => v.min(y(i)),
+                    Math::Max => larger(*v, y(i)),
+                    Math::Min => -larger(-*v, -y(i)),
                     Math::Abs => v.abs(),
                     Math::Sqrt => v.sqrt(),
                     Math::Ln => v.ln(),
                     Math::Log10 => v.log10(),
                     Math::Exp => v.exp(),
                     Math::Pow => v.powf(y(i)),
-                    Math::Round => (*v + 0.5).floor(),
+                    Math::Round => crate::present::java_round(*v),
                     Math::Floor => v.floor(),
                     Math::Ceil => v.ceil(),
                     Math::Trunc => v.trunc(),
@@ -1696,6 +1816,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
         },
         F::Geo(la, lo, lat, or_zero) => match (la.f64(r), lo.f64(r)) {
             (Some(a), Some(o)) => {
+                let (a, o) = crate::geo::quantize(a, o);
                 if *lat {
                     a
                 } else {
@@ -1705,6 +1826,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
             _ if *or_zero => 0.0,
             _ => return None,
         },
+        F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)?,
         F::Neg(x) => -fast_ev(x, r, score)?,
         F::Bin(op, a, b) => {
             let (x, y) = (fast_ev(a, r, score)?, fast_ev(b, r, score)?);
@@ -1725,15 +1847,15 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
                 }
             }
             match name {
-                Math::Max => a[0].max(a[1]),
-                Math::Min => a[0].min(a[1]),
+                Math::Max => larger(a[0], a[1]),
+                Math::Min => -larger(-a[0], -a[1]),
                 Math::Abs => a[0].abs(),
                 Math::Sqrt => a[0].sqrt(),
                 Math::Ln => a[0].ln(),
                 Math::Log10 => a[0].log10(),
                 Math::Exp => a[0].exp(),
                 Math::Pow => a[0].powf(a[1]),
-                Math::Round => (a[0] + 0.5).floor(),
+                Math::Round => crate::present::java_round(a[0]),
                 Math::Floor => a[0].floor(),
                 Math::Ceil => a[0].ceil(),
                 Math::Trunc => a[0].trunc(),
@@ -1837,7 +1959,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
                 "__trunc" => g(0).trunc(),
-                "__double" => g(0),
+                "__double" | MILLIS => g(0),
                 INTEGER if !g(0).is_finite() => {
                     return Err(EsError::new(400, "script_exception", "runtime error: / by zero"))
                 }

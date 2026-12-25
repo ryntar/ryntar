@@ -321,20 +321,30 @@ fn deep_names_scripts_and_bodies_are_refused() {
 
 #[test]
 fn scripts_free_what_they_nest() {
-    let run = |s: &str| crate::painless::compile(s).and_then(|p| p.run(vec![]));
-    assert!(run("def l=[]; while(true){l=[[[[l]]]]}").is_err());
-    assert!(run("def l=[]; def t=l; while(true){def n=[]; l.add(n); l=n}").is_err());
-    let e = run("def m=[:]; for(int i=0;i<100000;i++){def n=[:]; n.put('a',m); m=n} return 1").unwrap_err();
-    assert!(e.reason.contains("nested deeper"), "{}", e.reason);
-    let e = run("def l=[]; l.add([l]); return 1").unwrap_err();
-    assert!(e.reason.contains("self-referencing"), "{}", e.reason);
+    let run = |s: &str| crate::painless::tried(s).and_then(|p| p.run(vec![]));
+    assert!(run("def l=[]; while(l != null){l=[[[[l]]]]}").is_err());
+    assert!(run("def l=[]; def t=l; while(l != null){def n=[]; l.add(n); l=n}").is_err());
+    // (as in Elasticsearch such values may be made; they are refused where one leaves the script)
+    let deep = "def m=[:]; for(int i=0;i<100000;i++){def n=[:]; n.put('a',m); m=n} return ";
+    assert_eq!(run(&format!("{deep} 1")).unwrap().to_json(), json!(1));
+    let v = run(&format!("{deep} m")).and_then(|v| v.checked_json());
+    assert!(v.unwrap_err().reason.contains("nested deeper"));
+    let e = run("def l=[]; l.add([l]); return l")
+        .and_then(|v| v.checked_json())
+        .unwrap_err();
+    assert!(
+        crate::painless::said(&e).contains("self-referencing"),
+        "{}",
+        crate::painless::said(&e)
+    );
     assert!(run("def l=[1]; l.addAll(l); return l.size()").is_ok());
     let chain = format!("def n=null; return {}1", "n?:".repeat(20_000));
-    assert!(crate::painless::compile(&chain).is_err());
+    assert!(crate::painless::tried(&chain).is_err());
     // (what a list literal takes counts)
-    let zeros = vec!["0"; 30_000].join(",");
-    let e = run(&format!("def l=[]; while(true){{l.add([{zeros}])}}")).unwrap_err();
-    assert!(e.reason.contains("bytes of values"), "{}", e.reason);
+    let zeros = vec!["0"; 5_000].join(",");
+    let e = run(&format!("def l=[]; while(l != null){{l.add([{zeros}])}}")).unwrap_err();
+    let e = crate::painless::said(&e);
+    assert!(e.contains("bytes of values"), "{e}");
 }
 
 /// Requests of some bytes that asked for gigabytes or never ended (fourth audit): each has a limit of its own, also
@@ -1213,8 +1223,9 @@ fn a_failure_is_told_to_its_handlers_only() {
     assert!(r.is_string(), "{r}");
     // and must not change the document; what one processor changed the next condition sees
     let set = json!({"set": {"field": "x", "value": 1, "if": "ctx.y = 1; return true"}});
-    let r = ingested(&s, json!([set]), json!({}));
-    assert!(r.as_str().is_some_and(|r| r.contains("Mutating")), "{r}");
+    let body = json!({"pipeline": {"processors": [set]}, "docs": [{"_source": {}}]});
+    let r = good(&s, "POST /_ingest/pipeline/_simulate", &body.to_string());
+    assert!(r.to_string().contains("Mutating"), "{r}");
     let set = |f: &str, c: &str| json!({"set": {"field": f, "value": 1, "if": c}});
     let list = json!([
         set("a", "ctx.a == null"),
@@ -2707,11 +2718,11 @@ fn a_map_script_names_its_fields_as_it_runs() {
 /// A map script that adds to a list looks at what it adds, not at the whole list each time.
 #[test]
 fn a_map_script_does_not_walk_its_state_for_every_row() {
-    let p = crate::painless::compile("state.l.add(1)").unwrap();
+    let p = crate::painless::tried("state.l.add(1)").unwrap();
     let state = crate::painless::V::from_json(&json!({"l": vec![0; 300_000]}));
     let t = std::time::Instant::now();
     for _ in 0..20_000 {
-        p.run_on(vec![("state", state.clone())], &Vec::new().into()).unwrap();
+        p.run_on(vec![("state", state.clone())]).unwrap();
     }
     assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
 }
@@ -2844,7 +2855,7 @@ fn scripts_count_as_in_elasticsearch() {
         let (status, r) = call(&s, "POST /x/_search", &q.to_string());
         match status {
             200 => r["hits"]["hits"][0]["fields"]["x"][0].clone(),
-            _ => json!(r["error"]["failed_shards"][0]["reason"]["reason"]),
+            _ => r["error"]["failed_shards"][0]["reason"]["caused_by"]["reason"].clone(),
         }
     };
     for (src, want) in [
@@ -2854,7 +2865,7 @@ fn scripts_count_as_in_elasticsearch() {
         ("doc['d'].value / 2", json!(1.25)),
         ("doc['d'].value / 0", json!("Infinity")),
         ("doc['n'].value % 4", json!(3)),
-        ("doc['n'].value / (params.i - 2)", json!("runtime error: / by zero")),
+        ("doc['n'].value / (params.i - 2)", json!("/ by zero")),
     ] {
         assert_eq!(field(src, json!({"i": 2, "f": 2.0})), want, "{src}");
     }
@@ -3414,9 +3425,10 @@ fn comparisons_and_lookups_are_counted() {
         assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
         r
     };
-    let many = "l == k, ".repeat(400);
     let lists = "def l = []; def k = []; for (int i = 0; i < 100000; i++) { l.add(1); k.add(1) }";
-    let (st, r) = script(format!("{lists} def r = [{many} true]; emit(r.size())"));
+    let (st, r) = script(format!(
+        "{lists} int n = 0; for (int i = 0; i < 2000; i++) {{ if (l == k) {{ n++ }} }} emit(n)"
+    ));
     assert!(
         st == 400 && r.to_string().contains("maximum number of statements"),
         "{st} {r}"

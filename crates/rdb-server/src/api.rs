@@ -700,9 +700,16 @@ pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
         })
 }
 
-/// Elasticsearch parses some queries on the shards (`query_string`): their syntax errors fail the shards.
+/// Elasticsearch parses some queries (`query_string`) and compiles scripts on the shards: their errors fail the shards.
 fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
-    if e.typ == "query_shard_exception" && e.reason.starts_with("Failed to parse query [") {
+    let query = ["Failed to parse query [", crate::rowscript::NO_QUERY];
+    let on_shard = match e.typ.as_str() {
+        "query_shard_exception" => query.iter().any(|q| e.reason.starts_with(q)),
+        "script_exception" => e.reason == "compile error",
+        "illegal_argument_exception" => e.reason.starts_with("script_lang not supported"),
+        _ => false,
+    };
+    if on_shard {
         shard_error(e, targets)
     } else {
         e
@@ -1627,7 +1634,11 @@ impl Server {
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
             ("POST", [idx, "_update_by_query"]) => crate::byquery::update_by_query(self, req, idx),
             ("POST", ["_reindex"]) => crate::byquery::reindex(self, req),
-            (_, ["_scripts", id]) | (_, ["_scripts", id, _]) => self.stored_script(req, id),
+            ("GET" | "POST", ["_scripts", "painless", "_execute"]) => {
+                crate::painless::execute::run(self, &body_json(req)?)
+            }
+            (_, ["_scripts", id]) => self.stored_script(req, id, req.param("context")),
+            (_, ["_scripts", id, context]) => self.stored_script(req, id, Some(context)),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate(name)),
             ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
@@ -3030,7 +3041,11 @@ impl Server {
         if forced_refresh {
             v["forced_refresh"] = J::Bool(true);
         }
-        v["_shards"] = json!({"total": 1 + reps, "successful": 1, "failed": 0});
+        // (what changes nothing goes to no shard)
+        v["_shards"] = match o.result {
+            crate::index::OpResult::Noop => json!({"total": 0, "successful": 0, "failed": 0}),
+            _ => json!({"total": 1 + reps, "successful": 1, "failed": 0}),
+        };
         v["_seq_no"] = json!(o.seq_no);
         v["_primary_term"] = json!(crate::index::PRIMARY_TERM);
         v["status"] = json!(status);
@@ -3065,10 +3080,12 @@ impl Server {
         if forced_refresh {
             out.extend_from_slice(b",\"forced_refresh\":true");
         }
+        let noop = matches!(o.result, crate::index::OpResult::Noop);
         let _ = write!(
             out,
-            ",\"_shards\":{{\"total\":{},\"successful\":1,\"failed\":0}},\"_seq_no\":{},\"_primary_term\":{},\"status\":{status}}}}}",
-            1 + reps,
+            ",\"_shards\":{{\"total\":{},\"successful\":{},\"failed\":0}},\"_seq_no\":{},\"_primary_term\":{},\"status\":{status}}}}}",
+            if noop { 0 } else { 1 + reps },
+            !noop as u8,
             o.seq_no,
             crate::index::PRIMARY_TERM
         );
@@ -3278,6 +3295,7 @@ impl Server {
             )
         })?;
         let mut out = (*stored).clone();
+        out[crate::painless::STORED] = J::Bool(true);
         if let Some(p) = def.get("params") {
             out["params"] = p.clone();
         }
@@ -3331,16 +3349,33 @@ impl Server {
                 }
             },
         };
-        let meta = [
+        let known = version > 0;
+        let kept = if known { index.get_routing(id, routing) } else { None };
+        let mut meta = vec![
             ("_index", J::String(index.name.clone())),
             ("_id", J::String(id.to_string())),
-            ("_version", json!(version)),
         ];
-        let (outcome, _) = crate::painless::run_update(&def, source, &meta, op)?;
+        if known {
+            meta.push(("_routing", kept.map_or(J::Null, |r| J::String(r.to_string()))));
+            meta.push(("_type", json!("_doc")));
+            meta.push(("_version", json!(version)));
+        }
+        let (outcome, _) = crate::painless::run_update(&def, &crate::painless::context::UPDATE, source, &meta, op)
+            .map_err(|e| match e.typ == "script_exception" {
+                true => {
+                    let mut out = EsError::illegal("failed to execute script");
+                    out.extra.push(("caused_by".into(), J::Object(e.cause())));
+                    out
+                }
+                false => e,
+            })?;
         match outcome {
             crate::painless::Outcome::Index(src) => {
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                let mut parsed = index.parse_doc(&src)?;
+                let mut parsed = index.parse_doc(&src).map_err(|mut e| {
+                    e.fill_doc(Some(&bytes), id);
+                    e
+                })?;
                 // (an update keeps the routing of the document)
                 match index.get_routing(id, routing) {
                     Some(r) => parsed.routing = Some(r.to_string()),
@@ -3370,7 +3405,7 @@ impl Server {
     }
 
     /// `PUT|POST|GET|DELETE /_scripts/{id}`: stored scripts.
-    fn stored_script(&self, req: &Request, id: &str) -> EsResult<Response> {
+    fn stored_script(&self, req: &Request, id: &str, context: Option<&str>) -> EsResult<Response> {
         match req.method.as_str() {
             "PUT" | "POST" => {
                 let body = body_json(req)?;
@@ -3388,9 +3423,17 @@ impl Server {
                     .or_else(|| script.get("source").and_then(|x| x.as_str()))
                     .ok_or_else(|| EsError::illegal("must specify source for stored script"))?;
                 match lang {
-                    // compile now: a script that cannot be compiled is not stored
+                    // (only one that is said to be for a context is compiled)
                     "painless" => {
-                        crate::painless::compile(source)?;
+                        if let Some(name) = context {
+                            let Some(context) = crate::painless::context::named(name) else {
+                                let why = EsError::illegal(format!("Unknown context [{name}]"));
+                                let mut e = EsError::illegal(format!("failed to parse/compile stored script [{id}]"));
+                                e.extra.push(("caused_by".into(), J::Object(why.cause())));
+                                return Err(e);
+                            };
+                            crate::painless::compile(source, context)?;
+                        }
                     }
                     "mustache" => crate::mustache::check(source)?,
                     other => return Err(EsError::illegal(format!("script_lang not supported [{other}]"))),
@@ -3538,12 +3581,26 @@ impl Server {
             }
             None => (body.get("upsert").cloned().unwrap_or_else(|| json!({})), "create", 0),
         };
-        let meta = [
+        let known = version > 0;
+        let kept = if known { index.get_routing(id, routing) } else { None };
+        let mut meta = vec![
             ("_index", J::String(index.name.clone())),
             ("_id", J::String(id.to_string())),
-            ("_version", json!(version)),
         ];
-        match crate::painless::run_update(&self.script_def(script)?, source, &meta, op)?.0 {
+        if known {
+            meta.push(("_routing", kept.map_or(J::Null, |r| J::String(r.to_string()))));
+            meta.push(("_type", json!("_doc")));
+            meta.push(("_version", json!(version)));
+        }
+        match crate::painless::run_update(
+            &self.script_def(script)?,
+            &crate::painless::context::UPDATE,
+            source,
+            &meta,
+            op,
+        )?
+        .0
+        {
             crate::painless::Outcome::Index(doc) => Ok(Some(doc)),
             _ => Ok(None),
         }
@@ -10818,10 +10875,17 @@ mod server_tests {
         // errors
         assert_eq!(update("404", json!({"script": "ctx._source.n = 1"})).0, 404);
         let (st, e) = update("2", json!({"script": "ctx._source.n +="}));
-        assert_eq!((st, &e["error"]["type"]), (400, &json!("script_exception")));
+        assert_eq!((st, &e["error"]["type"]), (400, &json!("illegal_argument_exception")));
+        assert_eq!(e["error"]["caused_by"]["reason"], json!("compile error"));
         let (st, e) = update("2", json!({"script": "ctx._source.nope.deep = 1"}));
-        assert_eq!((st, &e["error"]["type"]), (400, &json!("script_exception")));
-        assert_eq!(update("2", json!({"script": "ctx.op = 'explode'"})).0, 400);
+        assert_eq!((st, &e["error"]["type"]), (400, &json!("illegal_argument_exception")));
+        assert_eq!(e["error"]["reason"], json!("failed to execute script"));
+        assert_eq!(e["error"]["caused_by"]["type"], json!("script_exception"));
+        // (an `op` an update does not know leaves the document as it is)
+        assert_eq!(
+            update("2", json!({"script": "ctx.op = 'explode'"})).1["result"],
+            json!("noop")
+        );
         assert_eq!(source("2"), json!({"n": 11}));
         // stored scripts
         let put = call(
@@ -10840,16 +10904,10 @@ mod server_tests {
             json!("updated")
         );
         assert_eq!(source("2"), json!({"n": 20}));
-        assert_eq!(
-            call(
-                &s,
-                "PUT",
-                "/_scripts/bad",
-                r#"{"script":{"lang":"painless","source":"1 +"}}"#
-            )
-            .0,
-            400
-        );
+        // (it is compiled where it is said what for, as in Elasticsearch)
+        let bad = r#"{"script":{"lang":"painless","source":"1 +"}}"#;
+        assert_eq!(call(&s, "PUT", "/_scripts/bad/update", bad).0, 400);
+        assert_eq!(call(&s, "PUT", "/_scripts/bad", bad).0, 200);
         assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 200);
         assert_eq!(call(&s, "GET", "/_scripts/inc", "").0, 404);
         assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 404);

@@ -3,12 +3,19 @@ use super::time::Time;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-/// A key of a map or an element of a set. An `Integer` and a `Long` of the same value are one here, two in Java.
+/// A key of a map or an element of a set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
     Null,
     Bool(bool),
+    /// a `Long`
     Int(i64),
+    I32(i32),
+    I16(i16),
+    I8(i8),
+    Char(u16),
+    /// the bits of a float
+    F32(u32),
     Big(u64),
     /// the bits of a double, as `Double.equals` compares them
     Num(u64),
@@ -16,6 +23,10 @@ pub enum Key {
     Time(Rc<Time>),
     /// a list as it was when it came in
     List(Rc<[Key]>),
+    Map(Rc<indexmap::IndexMap<Key, Key>>),
+    Set(Rc<indexmap::IndexSet<Key>>),
+    /// what else is compared by what it is
+    Obj(super::Shared<super::misc::Obj>),
 }
 
 impl Hash for Key {
@@ -26,6 +37,12 @@ impl Hash for Key {
             Key::Null => h.write_u8(0),
             Key::Bool(b) => h.write_u8(1 + *b as u8),
             Key::Int(i) => h.write_i64(*i),
+            Key::I32(i) => h.write_i32(*i),
+            Key::I16(i) => h.write_i16(*i),
+            Key::I8(i) => h.write_i8(*i),
+            Key::Char(c) => h.write_u16(*c),
+            Key::F32(b) => h.write_u32(*b),
+            Key::Map(_) | Key::Set(_) | Key::Obj(_) => h.write_i32(self.java_hash()),
             Key::Big(u) | Key::Num(u) => h.write_u64(*u),
             Key::Time(t) => t.java_hash().hash(h),
             Key::List(l) => l.iter().for_each(|k| k.hash(h)),
@@ -72,6 +89,16 @@ impl Key {
                 }
             }
             Key::Int(i) => long_hash(*i as u64),
+            Key::I32(i) => *i,
+            Key::I16(i) => *i as i32,
+            Key::I8(i) => *i as i32,
+            Key::Char(c) => *c as i32,
+            Key::F32(b) => *b as i32,
+            Key::Map(m) => m
+                .iter()
+                .fold(0i32, |h, (k, v)| h.wrapping_add(k.java_hash() ^ v.java_hash())),
+            Key::Set(s) => s.iter().fold(0i32, |h, k| h.wrapping_add(k.java_hash())),
+            Key::Obj(o) => o.borrow().java_hash(),
             // (a BigInteger of two words)
             Key::Big(u) => (((u >> 32) as i32).wrapping_mul(31)).wrapping_add(*u as i32),
             Key::Num(bits) => long_hash(*bits),
@@ -90,6 +117,14 @@ impl Key {
             Key::Null => out.push_str("null"),
             Key::Bool(b) => drop(write!(out, "{b}")),
             Key::Int(i) => drop(write!(out, "{i}")),
+            Key::I32(i) => drop(write!(out, "{i}")),
+            Key::I16(i) => drop(write!(out, "{i}")),
+            Key::I8(i) => drop(write!(out, "{i}")),
+            Key::Char(c) => out.push_str(&String::from_utf16_lossy(&[*c])),
+            Key::F32(b) => out.push_str(&super::num::float_text(f32::from_bits(*b))),
+            Key::Map(_) | Key::Set(_) | Key::Obj(_) => {
+                out.push_str(&super::V::from_key(self).text().unwrap_or_default())
+            }
             Key::Big(u) => drop(write!(out, "{u}")),
             Key::Num(bits) => out.push_str(&crate::util_fmt::java_double_string(f64::from_bits(*bits))),
             Key::Str(s) => out.push_str(s),
@@ -112,22 +147,33 @@ impl Key {
         match self {
             Key::Str(s) => s.len(),
             Key::List(l) => l.iter().map(|k| std::mem::size_of::<Key>() + k.text_len()).sum(),
+            Key::Set(l) => l.iter().map(|k| std::mem::size_of::<Key>() + k.text_len()).sum(),
+            Key::Map(l) => l
+                .iter()
+                .map(|(k, v)| 2 * std::mem::size_of::<Key>() + k.text_len() + v.text_len())
+                .sum(),
             _ => 0,
         }
     }
 
     /// The order of a `TreeMap`. (Keys of different types cannot be together in one: here they go by type.)
-    fn natural(&self, other: &Key) -> std::cmp::Ordering {
+    pub fn natural(&self, other: &Key) -> std::cmp::Ordering {
         let rank = |k: &Key| match k {
             Key::Null => 0,
             Key::Bool(_) => 1,
-            Key::Int(_) | Key::Big(_) | Key::Num(_) => 2,
+            Key::Int(_) | Key::Big(_) | Key::Num(_) | Key::I32(_) | Key::I16(_) | Key::I8(_) | Key::F32(_) => 2,
+            Key::Char(_) => 6,
+            Key::Map(_) | Key::Set(_) | Key::Obj(_) => 7,
             Key::Str(_) => 3,
             Key::Time(_) => 4,
             Key::List(_) => 5,
         };
         let num = |k: &Key| match k {
             Key::Int(i) => *i as f64,
+            Key::I32(i) => *i as f64,
+            Key::I16(i) => *i as f64,
+            Key::I8(i) => *i as f64,
+            Key::F32(b) => f32::from_bits(*b) as f64,
             Key::Big(u) => *u as f64,
             Key::Num(b) => f64::from_bits(*b),
             _ => 0.0,
@@ -135,7 +181,10 @@ impl Key {
         match (self, other) {
             (Key::Bool(a), Key::Bool(b)) => a.cmp(b),
             (Key::Int(a), Key::Int(b)) => a.cmp(b),
-            (Key::Str(a), Key::Str(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+            (Key::I32(a), Key::I32(b)) => a.cmp(b),
+            (Key::Char(a), Key::Char(b)) => a.cmp(b),
+            (Key::Obj(a), Key::Obj(b)) => a.borrow().order(&b.borrow()).unwrap_or(std::cmp::Ordering::Equal),
+            (Key::Str(a), Key::Str(b)) => super::text::order(a, b),
             (Key::Time(a), Key::Time(b)) => a.order(b),
             (a, b) if rank(a) == 2 && rank(b) == 2 => num(a).total_cmp(&num(b)),
             (a, b) => rank(a).cmp(&rank(b)),

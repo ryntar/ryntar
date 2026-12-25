@@ -1,10 +1,15 @@
 //! `java.time` in a script: the values of date fields (`ZonedDateTime`) and what is made of them.
-use super::{err, V};
+use super::fault::{thrown, NO_REASON};
+use super::V;
 use crate::error::{EsError, EsResult};
 use crate::tz::Zone;
 use crate::util_fmt::{civil_from_days, days_from_civil};
 use std::cmp::Ordering;
 use std::rc::Rc;
+
+fn err(reason: impl Into<String>) -> EsError {
+    thrown("date_time_exception", reason)
+}
 
 const DAY: i64 = 86_400;
 const NANOS: i64 = 1_000_000_000;
@@ -52,14 +57,42 @@ pub enum Time {
     Zone(Zone, bool),
     /// `DateTimeFormatter`; `None`: `ISO_INSTANT` and the like, which print a value as its text is
     Format(Option<Rc<str>>),
-    /// a constant of `ChronoUnit`, `ChronoField` and the other enums, by its name
-    Name(&'static str),
+    /// a constant of `ChronoUnit`, `ChronoField` and the other enums: the class and its name
+    Name(&'static str, &'static str),
+    /// `Duration`: seconds, and nanoseconds in the last one
+    Span(i64, u32),
+    /// `Period`: years, months, days
+    Period(i64, i64, i64),
+    /// `YearMonth`: months since the year 0
+    YearMonth(i64),
+    Year(i64),
+    /// `OffsetDateTime`: as `Zoned`, with the offset in milliseconds
+    Offset(i64, u32, i64),
+    /// a `TemporalAdjuster`: its name, the day of the week and the number it is of
+    Adjust(&'static str, u8, i64),
 }
 
 impl Eq for Time {}
 
+const UNIT: &str = "java.time.temporal.ChronoUnit";
+const FIELD: &str = "java.time.temporal.ChronoField";
+const STYLE: &str = "java.time.format.TextStyle";
+const LOCALE: &str = "java.util.Locale";
+/// The formats of `DateTimeFormatter` that print more than a pattern can say: by their names here (see `Time::format`).
+const ISO: [(&str, &str); 9] = [
+    ("ISO_LOCAL_TIME", "\u{1}local_time"),
+    ("ISO_TIME", "\u{1}local_time"),
+    ("ISO_LOCAL_DATE_TIME", "\u{1}local_date_time"),
+    ("ISO_OFFSET_DATE_TIME", "\u{1}offset_date_time"),
+    ("ISO_ZONED_DATE_TIME", "\u{1}zoned_date_time"),
+    ("ISO_DATE_TIME", "\u{1}zoned_date_time"),
+    ("ISO_OFFSET_DATE", "uuuu-MM-ddXXX"),
+    ("ISO_ORDINAL_DATE", "uuuu-DDDXXX"),
+    ("ISO_WEEK_DATE", "\u{1}week_date"),
+];
+
 /// Units of `ChronoUnit` of a fixed length, in seconds, and those of months (negative: the months).
-const UNITS: [(&str, i64); 13] = [
+const UNITS: [(&str, i64); 17] = [
     ("NANOS", 0),
     ("MICROS", 0),
     ("MILLIS", 0),
@@ -73,7 +106,28 @@ const UNITS: [(&str, i64); 13] = [
     ("YEARS", -12),
     ("DECADES", -120),
     ("CENTURIES", -1200),
+    ("MILLENNIA", -12_000),
+    ("QUARTER_YEARS", -3),
+    ("ERAS", 0),
+    ("FOREVER", 0),
 ];
+
+/// `ChronoUnit.toString`: `HalfDays`.
+fn said_unit(name: &str) -> String {
+    let word = |w: &str| w[..1].to_string() + &w[1..].to_lowercase();
+    match name {
+        "QUARTER_YEARS" => "QuarterYears".into(),
+        n => n.split('_').map(word).collect(),
+    }
+}
+
+/// `ChronoField.toString`: `DayOfMonth`.
+fn said_field(name: &str) -> String {
+    match name {
+        "WEEK_OF_WEEK_BASED_YEAR" => "WeekOfWeekBasedYear".into(),
+        n => said_unit(n),
+    }
+}
 
 fn unit(name: &str) -> EsResult<(i64, i64)> {
     let part = match name {
@@ -82,12 +136,22 @@ fn unit(name: &str) -> EsResult<(i64, i64)> {
         "MILLIS" => 1_000_000,
         _ => 0,
     };
+    if matches!(name, "ERAS" | "FOREVER") {
+        return Err(thrown(
+            "unsupported_temporal_type_exception",
+            format!("Unsupported unit: {}", said_unit(name)),
+        ));
+    }
     let long = UNITS.iter().find(|u| u.0 == name).map(|u| u.1);
-    long.map(|l| (l, part))
-        .ok_or_else(|| err(format!("Unsupported unit: {name}")))
+    long.map(|l| (l, part)).ok_or_else(|| {
+        thrown(
+            "unsupported_temporal_type_exception",
+            format!("Unsupported unit: {}", said_unit(name)),
+        )
+    })
 }
 
-const FIELDS: [&str; 19] = [
+const FIELDS: [&str; 34] = [
     "NANO_OF_SECOND",
     "MILLI_OF_SECOND",
     "SECOND_OF_MINUTE",
@@ -105,8 +169,23 @@ const FIELDS: [&str; 19] = [
     "MONTH_OF_YEAR",
     "YEAR",
     "INSTANT_SECONDS",
+    "NANO_OF_DAY",
+    "MICRO_OF_SECOND",
+    "MICRO_OF_DAY",
+    "MILLI_OF_DAY",
+    "CLOCK_HOUR_OF_AMPM",
+    "ALIGNED_DAY_OF_WEEK_IN_MONTH",
+    "ALIGNED_DAY_OF_WEEK_IN_YEAR",
+    "ALIGNED_WEEK_OF_MONTH",
+    "ALIGNED_WEEK_OF_YEAR",
+    "PROLEPTIC_MONTH",
+    "YEAR_OF_ERA",
+    "ERA",
+    "OFFSET_SECONDS",
     "WEEK_OF_WEEK_BASED_YEAR",
     "QUARTER_OF_YEAR",
+    "DAY_OF_QUARTER",
+    "WEEK_BASED_YEAR",
 ];
 
 /// Day of the week of a day since 1970, from 0 for Monday.
@@ -163,6 +242,26 @@ impl Wall {
             "EPOCH_DAY" => self.day(),
             "MONTH_OF_YEAR" => m,
             "YEAR" => y,
+            "NANO_OF_DAY" => s * NANOS + self.1 as i64,
+            "MICRO_OF_SECOND" => self.1 as i64 / 1000,
+            "MICRO_OF_DAY" => s * 1_000_000 + self.1 as i64 / 1000,
+            "MILLI_OF_DAY" => s * 1000 + self.1 as i64 / 1_000_000,
+            "CLOCK_HOUR_OF_AMPM" => (s / 3600 + 11) % 12 + 1,
+            "ALIGNED_DAY_OF_WEEK_IN_MONTH" => (d - 1) % 7 + 1,
+            "ALIGNED_WEEK_OF_MONTH" => (d - 1) / 7 + 1,
+            "ALIGNED_DAY_OF_WEEK_IN_YEAR" => (self.day() - days_from_civil(y, 1, 1)) % 7 + 1,
+            "ALIGNED_WEEK_OF_YEAR" => (self.day() - days_from_civil(y, 1, 1)) / 7 + 1,
+            "PROLEPTIC_MONTH" => y * 12 + m - 1,
+            "YEAR_OF_ERA" => {
+                if y > 0 {
+                    y
+                } else {
+                    1 - y
+                }
+            }
+            "ERA" => (y > 0) as i64,
+            "DAY_OF_QUARTER" => self.day() - days_from_civil(y, (m - 1) / 3 * 3 + 1, 1) + 1,
+            "WEEK_BASED_YEAR" => civil_from_days(self.day() - weekday(self.day()) + 3).0,
             "WEEK_OF_WEEK_BASED_YEAR" => {
                 // (the week of its Thursday)
                 let thursday = self.day() - weekday(self.day()) + 3;
@@ -245,15 +344,343 @@ fn fraction(n: i64) -> String {
     }
 }
 
+/// The nanoseconds as `ISO_LOCAL_TIME` prints them: as many digits as there are.
+fn plain_fraction(n: u32) -> String {
+    match n {
+        0 => String::new(),
+        n => format!(".{n:09}").trim_end_matches('0').to_string(),
+    }
+}
+
 /// `CONSTANT_CASE` of a name.
 fn shout(name: &str) -> String {
     name.to_uppercase()
 }
 
+/// The numbers among the arguments of a call as `long`.
+fn numbers(a: &[V]) -> Vec<V> {
+    let of = |v: &V| match (v, super::num::int(v)) {
+        (V::Str(_) | V::Obj(_), _) | (_, None) => v.clone(),
+        (_, Some(n)) => V::Int(n),
+    };
+    a.iter().map(of).collect()
+}
+
+fn leap(y: i64) -> bool {
+    month_len(y, 2) == 29
+}
+
+/// A `Duration` of so many nanoseconds. (What does not fit Java refuses as well.)
+fn span_of(nanos: i128) -> Time {
+    let one = NANOS as i128;
+    let secs = nanos.div_euclid(one).clamp(i64::MIN as i128, i64::MAX as i128);
+    Time::Span(secs as i64, nanos.rem_euclid(one) as u32)
+}
+
+/// `Duration.toString`
+fn span_text(s: i64, n: u32) -> String {
+    if (s, n) == (0, 0) {
+        return "PT0S".into();
+    }
+    // (counted towards zero)
+    let up = if s < 0 && n > 0 { s + 1 } else { s };
+    let (h, m, sec) = (up / 3600, up % 3600 / 60, up % 60);
+    let mut out = String::from("PT");
+    if h != 0 {
+        out += &format!("{h}H");
+    }
+    if m != 0 {
+        out += &format!("{m}M");
+    }
+    if sec == 0 && n == 0 {
+        return out;
+    }
+    let part = if s < 0 && n > 0 { NANOS as u32 - n } else { n };
+    match s < 0 && n > 0 && sec == 0 {
+        true => out += "-0",
+        false => out += &sec.to_string(),
+    }
+    out + &plain_fraction(part) + "S"
+}
+
+/// `P1DT2H3M4.5S`; `None`: it is none.
+fn read_span(s: &str) -> Option<EsResult<Time>> {
+    let up = s.to_ascii_uppercase();
+    let (minus, rest) = signed(&up);
+    let rest = rest.strip_prefix('P')?;
+    let (day, clock) = match rest.split_once('T') {
+        Some((_, "")) => return None,
+        Some((d, c)) => (d, c),
+        None => (rest, ""),
+    };
+    if day.is_empty() && clock.is_empty() {
+        return None;
+    }
+    let mut sum = 0i128;
+    for (text, units) in [(day, "D"), (clock, "HMS")] {
+        let (mut rest, mut units) = (text, units);
+        while !rest.is_empty() {
+            let i = rest.find(|c: char| c.is_ascii_alphabetic())?;
+            let (n, u) = (&rest[..i], rest.as_bytes()[i] as char);
+            units = &units[units.find(u)? + 1..];
+            rest = &rest[i + 1..];
+            let (neg, digits) = signed(n);
+            let (whole, part) = match digits.split_once(['.', ',']) {
+                Some((w, p)) if u == 'S' && p.len() <= 9 => (w, p),
+                Some(_) => return None,
+                None => (digits, ""),
+            };
+            if whole.is_empty() || !whole.bytes().chain(part.bytes()).all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let long = match u {
+                'D' => DAY,
+                'H' => 3600,
+                'M' => 60,
+                _ => 1,
+            };
+            let part: i128 = format!("{part:0<9}").parse().ok()?;
+            let Ok(n) = whole.parse::<i64>() else {
+                return Some(Err(too_far()));
+            };
+            let n = n as i128 * long as i128 * NANOS as i128 + part;
+            sum += if neg { -n } else { n };
+        }
+    }
+    Some(Ok(span_of(if minus { -sum } else { sum })))
+}
+
+fn signed(s: &str) -> (bool, &str) {
+    match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    }
+}
+
+/// `P1Y2M3W4D`
+fn read_period(s: &str) -> Option<Time> {
+    let up = s.to_ascii_uppercase();
+    let (minus, rest) = signed(&up);
+    let mut rest = rest.strip_prefix('P').filter(|r| !r.is_empty())?;
+    let (mut units, mut of) = ("YMWD", [0i64; 4]);
+    while !rest.is_empty() {
+        let i = rest.find(|c: char| c.is_ascii_alphabetic())?;
+        let u = rest.as_bytes()[i] as char;
+        units = &units[units.find(u)? + 1..];
+        let n = rest[..i].parse::<i32>().ok()? as i64;
+        of["YMWD".find(u)?] = if minus { -n } else { n };
+        rest = &rest[i + 1..];
+    }
+    Some(Time::Period(of[0], of[1], of[2] * 7 + of[3]))
+}
+
+/// `Period.between`
+fn period(x: i64, y: i64) -> Time {
+    let ((ay, am, ad), (by, bm, bd)) = (civil_from_days(x), civil_from_days(y));
+    let mut months = by * 12 + bm - ay * 12 - am;
+    let mut days = bd - ad;
+    if months > 0 && days < 0 {
+        months -= 1;
+        let from = Wall(x * DAY, 0).plus_months(months).map_or(x, |w| w.day());
+        days = y - from;
+    } else if months < 0 && days > 0 {
+        months += 1;
+        days -= month_len(by, bm);
+    }
+    Time::Period(months / 12, months % 12, days)
+}
+
+/// The nanoseconds from one point in time to another.
+fn apart(x: &Time, y: &Time) -> EsResult<i128> {
+    let at = |t: &Time| match t {
+        Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Offset(s, n, _) | Time::Local(s, n) => Some((*s, *n)),
+        Time::Clock(n) => Some((n / NANOS, (n % NANOS) as u32)),
+        _ => None,
+    };
+    match (at(x), at(y)) {
+        (Some(x), Some(y)) => Ok((y.0 - x.0) as i128 * NANOS as i128 + y.1 as i128 - x.1 as i128),
+        _ => Err(thrown(
+            "unsupported_temporal_type_exception",
+            "Unsupported unit: Seconds",
+        )),
+    }
+}
+
+/// Reads a text as a value of `class`, by a pattern or the way ISO 8601 writes one.
+fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
+    let bad = |at: usize| {
+        thrown(
+            "date_time_parse_exception",
+            format!("Text '{s}' could not be parsed at index {at}"),
+        )
+    };
+    let of = |ms: i64, zone: Option<Zone>, nanos: Option<u32>| -> EsResult<Time> {
+        let n = nanos.unwrap_or((ms.rem_euclid(1000) * 1_000_000) as u32);
+        let w = Wall(ms.div_euclid(1000), n);
+        Ok(match (class, zone) {
+            ("LocalDate", _) => Time::Date(w.day()),
+            ("LocalTime", _) => Time::Clock(w.in_day() * NANOS + w.1 as i64),
+            ("LocalDateTime", _) => Time::Local(w.0, w.1),
+            ("YearMonth", _) => Time::YearMonth(w.civil().0 * 12 + w.civil().1 - 1),
+            ("Year", _) => Time::Year(w.civil().0),
+            ("OffsetDateTime", Some(Zone::Fixed(o))) => Time::Offset(0, 0, o).moved(w),
+            ("ZonedDateTime", Some(z)) => {
+                let offset = matches!(z, Zone::Fixed(_));
+                Time::Zoned(0, 0, z, offset).moved(w)
+            }
+            _ => {
+                return Err(thrown(
+                    "date_time_parse_exception",
+                    format!(
+                        "Text '{s}' could not be parsed: Unable to obtain {class} from TemporalAccessor: {{}},ISO \
+                         resolved to {}{}{} of type java.time.format.Parsed",
+                        w.date_text(),
+                        if w.in_day() == 0 && w.1 == 0 { "" } else { "T" },
+                        if w.in_day() == 0 && w.1 == 0 {
+                            String::new()
+                        } else {
+                            w.clock_text()
+                        },
+                    ),
+                ))
+            }
+        })
+    };
+    if let Some(p) = pattern {
+        let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
+        let m = crate::datefmt::parse(&items, s, crate::datefmt::Widths::Exact, 1970).ok_or_else(|| bad(0))?;
+        return of(m.local, m.zone, None);
+    }
+    match class {
+        "YearMonth" => {
+            let (y, m) = s.rsplit_once('-').ok_or_else(|| bad(s.len()))?;
+            return match (y.parse::<i64>(), m.parse::<i64>()) {
+                (Ok(y), Ok(m)) if (1..=12).contains(&m) && s.len() >= 7 => Ok(Time::YearMonth(y * 12 + m - 1)),
+                _ => Err(bad(0)),
+            };
+        }
+        "Year" => return s.parse().map(Time::Year).map_err(|_| bad(0)),
+        _ => {}
+    }
+    // `2020-01-02T03:04:05.123456789+02:00[Europe/Paris]`
+    let (body, region) = match s.strip_suffix(']').and_then(|b| b.split_once('[')) {
+        Some((b, z)) if class == "ZonedDateTime" => (b, Some(z)),
+        Some((b, _)) => {
+            return Err(thrown(
+                "date_time_parse_exception",
+                format!(
+                    "Text '{s}' could not be parsed, unparsed text found at index {}",
+                    b.len()
+                ),
+            ))
+        }
+        None => (s, None),
+    };
+    let (date, clock) = match class {
+        "LocalTime" => ("1970-01-01", Some(body)),
+        "LocalDate" => (body, None),
+        _ => match body.split_once('T') {
+            Some((d, c)) => (d, Some(c)),
+            None => return Err(bad(body.len().min(10))),
+        },
+    };
+    let part = |t: &str, len: usize| match t.len() == len && t.bytes().all(|c| c.is_ascii_digit()) {
+        true => t.parse::<i64>().ok(),
+        false => None,
+    };
+    let mut fields = date.rsplitn(3, '-');
+    let (d, m, y) = (fields.next(), fields.next(), fields.next());
+    let (Some(d), Some(m), Some(y)) = (
+        d.and_then(|d| part(d, 2)),
+        m.and_then(|m| part(m, 2)),
+        y.and_then(|y| part(y, 4)),
+    ) else {
+        return Err(bad(0));
+    };
+    let not = |what: String| {
+        thrown(
+            "date_time_parse_exception",
+            format!("Text '{s}' could not be parsed: {what}"),
+        )
+    };
+    if !(1..=12).contains(&m) {
+        return Err(not(format!("Invalid value for MonthOfYear (valid values 1 - 12): {m}")));
+    }
+    if !(1..=31).contains(&d) {
+        return Err(not(format!(
+            "Invalid value for DayOfMonth (valid values 1 - 28/31): {d}"
+        )));
+    }
+    if d > month_len(y, m) {
+        return Err(not(match d {
+            29 => format!("Invalid date 'February 29' as '{y}' is not a leap year"),
+            _ => format!("Invalid date '{} {d}'", MONTHS[m as usize - 1].to_uppercase()),
+        }));
+    }
+    let day = days_from_civil(y, m, d);
+    let Some(clock) = clock else {
+        return of(day * DAY * 1000, None, Some(0));
+    };
+    let zone_at = clock.find(['Z', '+', '-']).unwrap_or(clock.len());
+    let (time, zone) = clock.split_at(zone_at);
+    let start = s.len() - clock.len();
+    let wants_zone = matches!(class, "ZonedDateTime" | "OffsetDateTime" | "Instant");
+    if !zone.is_empty() && !wants_zone {
+        return Err(thrown(
+            "date_time_parse_exception",
+            format!(
+                "Text '{s}' could not be parsed, unparsed text found at index {}",
+                start + zone_at
+            ),
+        ));
+    }
+    let (time, nanos) = match time.split_once('.') {
+        Some((t, n)) if n.len() <= 9 && n.bytes().all(|c| c.is_ascii_digit()) => {
+            (t, format!("{n:0<9}").parse::<u32>().unwrap_or(0))
+        }
+        Some((t, _)) => return Err(bad(start + t.len())),
+        None => (time, 0),
+    };
+    let hms: Vec<Option<i64>> = time.split(':').map(|p| part(p, 2)).collect();
+    let (h, mi, sec) = match hms[..] {
+        [Some(h), Some(m)] => (h, m, 0),
+        [Some(h), Some(m), Some(s)] => (h, m, s),
+        _ => return Err(bad(start)),
+    };
+    for (name, n, most) in [
+        ("HourOfDay", h, 23),
+        ("MinuteOfHour", mi, 59),
+        ("SecondOfMinute", sec, 59),
+    ] {
+        if n > most {
+            return Err(not(format!("Invalid value for {name} (valid values 0 - {most}): {n}")));
+        }
+    }
+    let w = Wall(day * DAY + h * 3600 + mi * 60 + sec, nanos);
+    let zone = match zone {
+        "" if wants_zone => return Err(bad(s.len())),
+        "" => None,
+        z => Some(Zone::written(z).ok_or_else(|| bad(start + zone_at))?),
+    };
+    if class == "Instant" {
+        let o = zone.map_or(0, |z| z.offset_at(0));
+        return Ok(Time::Instant(w.0 - o / 1000, w.1));
+    }
+    if let Some(r) = region {
+        let (z, offset) = self::zone(r)?;
+        return Ok(Time::Zoned(0, 0, z, offset).moved(w));
+    }
+    of(w.0 * 1000, zone, Some(nanos))
+}
+
 /// A zone by its name, and whether that is an offset (`ZoneOffset`).
 pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
-    let bad = || err(format!("Unknown time-zone ID: {name}"));
-    let z = Zone::parse(name).ok_or_else(bad)?;
+    let z = Zone::parse(name).or_else(|| Zone::written(name)).ok_or_else(|| {
+        match name.contains(|c: char| !c.is_ascii_alphanumeric() && !"/_+-:~.".contains(c)) {
+            true => err(format!("Invalid ID for region-based ZoneId, invalid format: {name}")),
+            false => thrown("zone_rules_exception", format!("Unknown time-zone ID: {name}")),
+        }
+    })?;
     Ok((z, name == "Z" || name.starts_with(['+', '-'])))
 }
 
@@ -268,20 +695,53 @@ impl Time {
         )
     }
 
-    fn name(name: &str, of: &[&'static str]) -> Option<V> {
+    fn name(class: &'static str, name: &str, of: &[&'static str]) -> Option<V> {
         let n = of.iter().find(|n| **n == name)?;
-        Some(V::time(Time::Name(n)))
+        Some(V::time(Time::Name(class, n)))
     }
 
     /// `ChronoUnit.DAYS` and the like; `None`: there is no such constant.
     pub fn constant(class: &str, name: &str) -> Option<V> {
         let places = |of: &[&str]| of.iter().position(|d| shout(d) == name).map(|i| i as u8);
         match class {
-            "ChronoUnit" => Time::name(name, &UNITS.map(|u| u.0)),
-            "ChronoField" => Time::name(name, &FIELDS[..17]),
-            "IsoFields" => Time::name(name, &FIELDS[17..]),
-            "TextStyle" => Time::name(name, &["FULL", "SHORT", "NARROW"]),
-            "Locale" => Time::name(name, &["ROOT", "ENGLISH", "US", "UK"]),
+            "ChronoUnit" => Time::name(
+                UNIT,
+                name,
+                &UNITS.map(|u| u.0).as_slice()[..16]
+                    .iter()
+                    .copied()
+                    .filter(|u| *u != "QUARTER_YEARS")
+                    .chain(["FOREVER"])
+                    .collect::<Vec<_>>(),
+            ),
+            "ChronoField" => Time::name(FIELD, name, &FIELDS[..30]),
+            "IsoFields" => match name {
+                "QUARTER_YEARS" => Some(V::time(Time::Name(UNIT, "QUARTER_YEARS"))),
+                "WEEK_BASED_YEARS" => Some(V::time(Time::Name(UNIT, "YEARS"))),
+                _ => Time::name(FIELD, name, &FIELDS[30..]),
+            },
+            "TextStyle" => Time::name(
+                STYLE,
+                name,
+                &[
+                    "FULL",
+                    "FULL_STANDALONE",
+                    "SHORT",
+                    "SHORT_STANDALONE",
+                    "NARROW",
+                    "NARROW_STANDALONE",
+                ],
+            ),
+            "Locale" => Time::name(LOCALE, name, &["ROOT", "ENGLISH", "US", "UK"]),
+            "Duration" if name == "ZERO" => Some(V::time(Time::Span(0, 0))),
+            "Period" if name == "ZERO" => Some(V::time(Time::Period(0, 0, 0))),
+            "Instant" if name == "EPOCH" => Some(V::time(Time::Instant(0, 0))),
+            "LocalTime" => match name {
+                "MIDNIGHT" | "MIN" => Some(V::time(Time::Clock(0))),
+                "NOON" => Some(V::time(Time::Clock(DAY / 2 * NANOS))),
+                "MAX" => Some(V::time(Time::Clock(DAY * NANOS - 1))),
+                _ => None,
+            },
             "DayOfWeek" => places(&DAYS).map(|i| V::time(Time::Weekday(i))),
             "Month" => places(&MONTHS).map(|i| V::time(Time::Month(i))),
             "ZoneOffset" if name == "UTC" => Some(V::time(Time::Zone(Zone::UTC, true))),
@@ -291,7 +751,7 @@ impl Time {
                     "ISO_LOCAL_DATE" => Some("uuuu-MM-dd"),
                     "ISO_DATE" => Some("uuuu-MM-ddXXX"),
                     "BASIC_ISO_DATE" => Some("uuuuMMdd"),
-                    _ => return None,
+                    n => Some(ISO.iter().find(|i| i.0 == n)?.1),
                 };
                 Some(V::time(Time::Format(f.map(Rc::from))))
             }
@@ -301,64 +761,346 @@ impl Time {
 
     /// The static methods of the classes; `None`: there is no such one.
     pub fn made(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
+        let whole = numbers(a);
+        let a = &whole[..];
         let int = |i: usize| match a.get(i) {
-            Some(V::Int(n)) => Ok(*n),
-            _ => Err(err(format!("{class}.{name} takes numbers"))),
+            Some(V::Int(n)) => *n,
+            _ => 0,
         };
+        if a.iter().any(|v| matches!(v, V::Null)) {
+            return Err(thrown("null_pointer_exception", NO_REASON));
+        }
+        let within = |what: &str, n: i64, lo: i64, hi: i64| match (lo..=hi).contains(&n) {
+            true => Ok(n),
+            false => Err(err(format!("Invalid value for {what} (valid values {lo} - {hi}): {n}"))),
+        };
+        let day = |y: i64, m: i64, d: i64| -> EsResult<i64> {
+            within("Year", y, -999_999_999, 999_999_999)?;
+            within("MonthOfYear", m, 1, 12)?;
+            if !(1..=31).contains(&d) {
+                return Err(err(format!(
+                    "Invalid value for DayOfMonth (valid values 1 - 28/31): {d}"
+                )));
+            }
+            if d > month_len(y, m) {
+                return Err(err(match d {
+                    29 => format!("Invalid date 'February 29' as '{y}' is not a leap year"),
+                    d => format!("Invalid date '{} {d}'", MONTHS[m as usize - 1].to_uppercase()),
+                }));
+            }
+            if y.abs() > 999_999 {
+                return Err(too_far());
+            }
+            Ok(days_from_civil(y, m, d))
+        };
+        let clock = |h: i64, m: i64, s: i64, n: i64| -> EsResult<i64> {
+            within("HourOfDay", h, 0, 23)?;
+            within("MinuteOfHour", m, 0, 59)?;
+            within("SecondOfMinute", s, 0, 59)?;
+            within("NanoOfSecond", n, 0, NANOS - 1)?;
+            Ok((h * 3600 + m * 60 + s) * NANOS + n)
+        };
+        let joined = |day: i64, nanos: i64| Wall(day * DAY + nanos / NANOS, (nanos % NANOS) as u32);
+        let at = |w: Wall, z: &Zone, o: bool| Time::Zoned(0, 0, z.clone(), o).moved(w);
+        let offset = |z: &Time| match z {
+            Time::Zone(Zone::Fixed(ms), _) => *ms,
+            _ => 0,
+        };
+        let span = |secs: i128, nanos: i128| span_of(secs * NANOS as i128 + nanos);
         Ok(Some(V::time(match (class, name, a) {
-            ("ZoneId" | "ZoneOffset", "of", [V::Str(s)]) => {
+            ("ZoneId" | "ZoneOffset", "of", [V::Str(s), ..]) => {
+                if class == "ZoneOffset" && !(s.starts_with(['+', '-']) || &**s == "Z") {
+                    return Err(err(format!("Invalid ID for ZoneOffset, invalid format: {s}")));
+                }
                 let (z, offset) = zone(s)?;
                 Time::Zone(z, offset)
             }
+            ("ZoneId", "systemDefault", []) => Time::Zone(Zone::UTC, false),
+            ("ZoneOffset", _, [V::Int(h), ..]) if name.starts_with("of") => {
+                let secs = match name {
+                    "ofTotalSeconds" => *h,
+                    _ => h * 3600 + int(1) * 60 + int(2),
+                };
+                if secs.abs() > 18 * 3600 {
+                    return Err(err("Zone offset not in valid range: -18:00 to +18:00"));
+                }
+                Time::Zone(Zone::Fixed(secs * 1000), true)
+            }
             ("Instant", "ofEpochMilli", [_]) => {
-                let ms = int(0)?;
+                let ms = int(0);
                 Time::Instant(ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as u32)
             }
-            ("Instant", "ofEpochSecond", [_]) => Time::Instant(int(0)?, 0),
-            ("ZonedDateTime", "ofInstant", [V::Time(t), V::Time(z)]) => match (&**t, &**z) {
-                (Time::Instant(s, n), Time::Zone(z, o)) => Time::Zoned(*s, *n, z.clone(), *o),
-                _ => return Ok(None),
-            },
-            ("DateTimeFormatter", "ofPattern", [V::Str(p), ..]) => {
-                crate::datefmt::parts(p).map_err(err)?;
-                Time::Format(Some(p.clone()))
+            ("Instant", "ofEpochSecond", _) => {
+                let w = Wall(int(0), 0).plus(0, int(1))?;
+                Time::Instant(w.0, w.1)
             }
-            ("ZonedDateTime" | "Instant", "parse", [V::Str(s), rest @ ..]) => {
-                let format = match rest {
-                    [] => "strict_date_optional_time",
-                    [V::Time(f)] => match &**f {
-                        Time::Format(Some(p)) => p,
+            ("ZonedDateTime", "of", [.., V::Time(z)]) => {
+                let Time::Zone(z, o) = &**z else { return Ok(None) };
+                let w = match a {
+                    [V::Time(l), _] => l.wall().ok_or_else(too_far)?,
+                    [V::Time(d), V::Time(t), _] => match (&**d, &**t) {
+                        (Time::Date(d), Time::Clock(n)) => joined(*d, *n),
                         _ => return Ok(None),
                     },
-                    _ => return Ok(None),
+                    _ => joined(day(int(0), int(1), int(2))?, clock(int(3), int(4), int(5), int(6))?),
                 };
-                let ms = crate::datemath::parse_date(s, format, &Zone::UTC)
-                    .ok_or_else(|| err(format!("Text '{s}' could not be parsed at index 0")))?;
+                at(w, z, *o)
+            }
+            ("ZonedDateTime", "ofLocal" | "ofStrict", [V::Time(l), ..]) => {
+                let z = a.iter().find_map(|v| match v {
+                    V::Time(t) => match &**t {
+                        Time::Zone(z, o) if !*o || name == "ofLocal" => Some((z.clone(), *o)),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let (Some((z, o)), Some(w)) = (z, l.wall()) else {
+                    return Ok(None);
+                };
+                at(w, &z, o)
+            }
+            ("ZonedDateTime" | "LocalDateTime" | "OffsetDateTime", "ofInstant", [V::Time(t), .., V::Time(z)]) => {
+                let (Time::Zone(z, o), Some(w)) = (
+                    &**z,
+                    t.wall().or(match &**t {
+                        Time::Instant(s, n) => Some(Wall(*s, *n)),
+                        _ => None,
+                    }),
+                ) else {
+                    return Ok(None);
+                };
+                let zoned = match a {
+                    [_, V::Time(by), _] => Time::Zoned(w.0 - offset(by) / 1000, w.1, z.clone(), *o),
+                    _ => Time::Zoned(w.0, w.1, z.clone(), *o),
+                };
                 match class {
-                    "Instant" => Time::Instant(ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as u32),
-                    _ => Time::of_millis(ms),
+                    "ZonedDateTime" => zoned,
+                    "LocalDateTime" => zoned.wall().map_or(Time::Local(0, 0), |w| Time::Local(w.0, w.1)),
+                    _ => Time::Offset(w.0, w.1, z.offset_at(w.0 * 1000)),
                 }
             }
-            ("LocalDate", "of", [_, _, _]) => {
-                let (y, m, d) = (int(0)?, int(1)?, int(2)?);
-                if !(1..=12).contains(&m) || d < 1 || y.abs() > 999_999 || d > month_len(y, m) {
-                    return Err(err(format!("Invalid date '{y}-{m}-{d}'")));
-                }
-                Time::Date(days_from_civil(y, m, d))
+            ("OffsetDateTime", "of", [.., V::Time(z)]) => {
+                let w = match a {
+                    [V::Time(l), _] => l.wall().ok_or_else(too_far)?,
+                    [V::Time(d), V::Time(t), _] => match (&**d, &**t) {
+                        (Time::Date(d), Time::Clock(n)) => joined(*d, *n),
+                        _ => return Ok(None),
+                    },
+                    _ => joined(day(int(0), int(1), int(2))?, clock(int(3), int(4), int(5), int(6))?),
+                };
+                Time::Offset(0, 0, offset(z)).moved(w)
             }
-            ("LocalDate", "ofEpochDay", [_]) => Time::Date(int(0)?),
+            ("DateTimeFormatter", "ofPattern", [V::Str(p), ..]) => {
+                crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
+                Time::Format(Some(p.clone()))
+            }
+            ("Duration" | "Period", "parse", [V::Str(s)]) => {
+                let bad = || {
+                    let what = if class == "Period" { "Period" } else { "Duration" };
+                    thrown(
+                        "date_time_parse_exception",
+                        format!("Text cannot be parsed to a {what}"),
+                    )
+                };
+                match class {
+                    "Period" => read_period(s).ok_or_else(bad)?,
+                    _ => read_span(s).ok_or_else(bad)??,
+                }
+            }
+            (_, "parse", [V::Str(s), rest @ ..]) => {
+                let format = match rest {
+                    [V::Time(f)] => match &**f {
+                        Time::Format(Some(p)) if !p.starts_with('\u{1}') => Some(p.clone()),
+                        Time::Format(_) => None,
+                        _ => return Ok(None),
+                    },
+                    _ => None,
+                };
+                read(class, s, format.as_deref())?
+            }
+            ("LocalDate", "of", [y, V::Time(m), d]) => match (&**m, y, d) {
+                (Time::Month(m), V::Int(y), V::Int(d)) => Time::Date(day(*y, *m as i64 + 1, *d)?),
+                _ => return Ok(None),
+            },
+            ("LocalDate", "of", [_, _, _]) => Time::Date(day(int(0), int(1), int(2))?),
+            ("LocalDate", "ofEpochDay", [_]) => Time::Date(int(0)),
+            ("LocalDate", "ofYearDay", [_, _]) => {
+                within("DayOfYear", int(1), 1, 366)?;
+                let first = day(int(0), 1, 1)?;
+                if int(1) > days_from_civil(int(0) + 1, 1, 1) - first {
+                    return Err(err(format!(
+                        "Invalid date 'DayOfYear 366' as '{}' is not a leap year",
+                        int(0)
+                    )));
+                }
+                Time::Date(first + int(1) - 1)
+            }
+            ("LocalDateTime", "of", [V::Time(d), V::Time(t)]) => match (&**d, &**t) {
+                (Time::Date(d), Time::Clock(n)) => {
+                    let w = joined(*d, *n);
+                    Time::Local(w.0, w.1)
+                }
+                _ => return Ok(None),
+            },
+            ("LocalDateTime", "of", [_, _, _, _, _, ..]) => {
+                let w = joined(day(int(0), int(1), int(2))?, clock(int(3), int(4), int(5), int(6))?);
+                Time::Local(w.0, w.1)
+            }
+            ("LocalDateTime", "ofEpochSecond", [_, _, V::Time(z)]) => Time::Local(
+                int(0) + offset(z) / 1000,
+                within("NanoOfSecond", int(1), 0, NANOS - 1)? as u32,
+            ),
+            ("LocalTime", "of", [_, _, ..]) => Time::Clock(clock(int(0), int(1), int(2), int(3))?),
+            ("LocalTime", "ofSecondOfDay", [_]) => Time::Clock(within("SecondOfDay", int(0), 0, DAY - 1)? * NANOS),
+            ("LocalTime", "ofNanoOfDay", [_]) => Time::Clock(within("NanoOfDay", int(0), 0, DAY * NANOS - 1)?),
             ("DayOfWeek" | "Month", "of", [_]) => {
-                let (n, of) = (int(0)?, if class == "Month" { 12 } else { 7 });
+                let (n, of) = (int(0), if class == "Month" { 12 } else { 7 });
                 if n < 1 || n > of {
-                    return Err(err(format!("Invalid value for {class}: {n}")));
+                    let what = if class == "Month" { "MonthOfYear" } else { "DayOfWeek" };
+                    return Err(err(format!("Invalid value for {what}: {n}")));
                 }
                 match class {
                     "Month" => Time::Month(n as u8 - 1),
                     _ => Time::Weekday(n as u8 - 1),
                 }
             }
+            (_, "valueOf", [V::Str(s)]) => match Time::constant(class, s) {
+                Some(v) => return Ok(Some(v)),
+                None => {
+                    let of = match class {
+                        "ChronoUnit" => UNIT.to_string(),
+                        "ChronoField" => FIELD.to_string(),
+                        c => format!("java.time.{c}"),
+                    };
+                    return Err(thrown(
+                        "illegal_argument_exception",
+                        format!("No enum constant {of}.{s}"),
+                    ));
+                }
+            },
+            ("DayOfWeek" | "Month", "values", []) => {
+                let l = match class {
+                    "Month" => (0..12).map(|i| V::time(Time::Month(i))).collect(),
+                    _ => (0..7).map(|i| V::time(Time::Weekday(i))).collect(),
+                };
+                return Ok(Some(super::lib::array_of(&format!("java.time.{class}"), l)));
+            }
+            (_, "from", [V::Time(t)]) => match t.converted(class)? {
+                Some(t) => t,
+                None => {
+                    return Err(err(format!(
+                        "Unable to obtain {class} from TemporalAccessor: {} of type {}",
+                        t.text(),
+                        t.type_name()
+                    )))
+                }
+            },
+            ("Duration", "between", [V::Time(x), V::Time(y)]) => span_of(apart(x, y)?),
+            ("Duration", "of", [_, V::Time(u)]) => match &**u {
+                Time::Name(UNIT, u) => {
+                    let (len, part) = unit(u)?;
+                    if !(0..=DAY).contains(&len) {
+                        return Err(thrown(
+                            "unsupported_temporal_type_exception",
+                            "Unit must not have an estimated duration",
+                        ));
+                    }
+                    span(int(0) as i128 * len as i128, int(0) as i128 * part as i128)
+                }
+                _ => return Ok(None),
+            },
+            ("Duration", "ofSeconds", _) => span(int(0) as i128, int(1) as i128),
+            ("Duration", _, [_]) if name.starts_with("of") => {
+                let n = int(0) as i128;
+                match name {
+                    "ofDays" => span(n * DAY as i128, 0),
+                    "ofHours" => span(n * 3600, 0),
+                    "ofMinutes" => span(n * 60, 0),
+                    "ofMillis" => span(0, n * 1_000_000),
+                    _ => span(0, n),
+                }
+            }
+            ("Period", "of", _) => Time::Period(int(0), int(1), int(2)),
+            ("Period", "ofYears", _) => Time::Period(int(0), 0, 0),
+            ("Period", "ofMonths", _) => Time::Period(0, int(0), 0),
+            ("Period", "ofWeeks", _) => Time::Period(0, 0, int(0) * 7),
+            ("Period", "ofDays", _) => Time::Period(0, 0, int(0)),
+            ("Period", "between", [V::Time(x), V::Time(y)]) => match (&**x, &**y) {
+                (Time::Date(x), Time::Date(y)) => period(*x, *y),
+                _ => return Ok(None),
+            },
+            ("YearMonth", "of", [V::Int(y), m]) => match m {
+                V::Time(m) => match &**m {
+                    Time::Month(m) => Time::YearMonth(y * 12 + *m as i64),
+                    _ => return Ok(None),
+                },
+                _ => Time::YearMonth(y * 12 + within("MonthOfYear", int(1), 1, 12)? - 1),
+            },
+            ("Year", "of", [V::Int(y)]) => Time::Year(within("Year", *y, -999_999_999, 999_999_999)?),
+            ("Year", "isLeap", [V::Int(y)]) => return Ok(Some(V::Bool(leap(*y)))),
+            ("TemporalAdjusters", _, _) => {
+                let of = |i: usize| match a.get(i) {
+                    Some(V::Time(d)) => match &**d {
+                        Time::Weekday(d) => *d,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                const NAMES: [&str; 13] = [
+                    "firstDayOfMonth",
+                    "firstDayOfNextMonth",
+                    "firstDayOfNextYear",
+                    "firstDayOfYear",
+                    "lastDayOfMonth",
+                    "lastDayOfYear",
+                    "next",
+                    "nextOrSame",
+                    "previous",
+                    "previousOrSame",
+                    "firstInMonth",
+                    "lastInMonth",
+                    "dayOfWeekInMonth",
+                ];
+                match NAMES.iter().find(|n| **n == name) {
+                    Some(n @ &"dayOfWeekInMonth") => Time::Adjust(n, of(1), int(0)),
+                    Some(n) => Time::Adjust(n, of(0), 0),
+                    None => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         })))
+    }
+
+    /// `Month.from(date)` and the like: what this has of `class`.
+    fn converted(&self, class: &str) -> EsResult<Option<Time>> {
+        let w = match self {
+            Time::Instant(s, n) => (class == "Instant" || class == "ZonedDateTime").then_some(Wall(*s, *n)),
+            t => t.wall(),
+        };
+        let day = !matches!(self, Time::Clock(_) | Time::Instant(..));
+        let clock = !matches!(self, Time::Date(_) | Time::Instant(..));
+        Ok(match (class, self, w) {
+            (_, t, _) if t.type_name().ends_with(&format!(".{class}")) => Some(t.clone()),
+            ("Month", Time::YearMonth(m), _) => Some(Time::Month(m.rem_euclid(12) as u8)),
+            ("Year", Time::YearMonth(m), _) => Some(Time::Year(m.div_euclid(12))),
+            ("ZoneId" | "ZoneOffset", Time::Zoned(s, _, z, o), _) => Some(match class {
+                "ZoneId" => Time::Zone(z.clone(), *o),
+                _ => Time::Zone(Zone::Fixed(z.offset_at(s * 1000)), true),
+            }),
+            ("ZoneId" | "ZoneOffset", Time::Offset(_, _, o), _) => Some(Time::Zone(Zone::Fixed(*o), true)),
+            ("ZoneId", Time::Zone(z, o), _) => Some(Time::Zone(z.clone(), *o)),
+            ("Instant", Time::Zoned(s, n, ..) | Time::Offset(s, n, _), _) => Some(Time::Instant(*s, *n)),
+            ("ZonedDateTime", Time::Offset(s, n, o), _) => Some(Time::Zoned(*s, *n, Zone::Fixed(*o), true)),
+            ("OffsetDateTime", Time::Zoned(s, n, z, _), _) => Some(Time::Offset(*s, *n, z.offset_at(s * 1000))),
+            ("LocalDate", _, Some(w)) if day => Some(Time::Date(w.day())),
+            ("LocalTime", _, Some(w)) if clock => Some(Time::Clock(w.in_day() * NANOS + w.1 as i64)),
+            ("LocalDateTime", _, Some(w)) if day && clock => Some(Time::Local(w.0, w.1)),
+            ("Month", _, Some(w)) if day => Some(Time::Month(w.civil().1 as u8 - 1)),
+            ("DayOfWeek", _, Some(w)) if day => Some(Time::Weekday(weekday(w.day()) as u8)),
+            ("YearMonth", _, Some(w)) if day => Some(Time::YearMonth(w.civil().0 * 12 + w.civil().1 - 1)),
+            ("Year", _, Some(w)) if day => Some(Time::Year(w.civil().0)),
+            _ => None,
+        })
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -370,9 +1112,16 @@ impl Time {
             Time::Clock(_) => "java.time.LocalTime",
             Time::Weekday(_) => "java.time.DayOfWeek",
             Time::Month(_) => "java.time.Month",
+            Time::Zone(_, true) => "java.time.ZoneOffset",
             Time::Zone(..) => "java.time.ZoneId",
             Time::Format(_) => "java.time.format.DateTimeFormatter",
-            Time::Name(_) => "java.lang.Enum",
+            Time::Name(class, _) => class,
+            Time::Span(..) => "java.time.Duration",
+            Time::Period(..) => "java.time.Period",
+            Time::YearMonth(_) => "java.time.YearMonth",
+            Time::Year(_) => "java.time.Year",
+            Time::Offset(..) => "java.time.OffsetDateTime",
+            Time::Adjust(..) => "java.time.temporal.TemporalAdjuster",
         }
     }
 
@@ -382,6 +1131,7 @@ impl Time {
             Time::Local(s, n) => Wall(*s, *n),
             Time::Date(d) => Wall(d * DAY, 0),
             Time::Clock(n) => Wall(n / NANOS, (n % NANOS) as u32),
+            Time::Offset(s, n, o) => Wall(s + o / 1000, *n),
             _ => return None,
         })
     }
@@ -390,6 +1140,7 @@ impl Time {
     fn moved(&self, w: Wall) -> Time {
         match self {
             Time::Zoned(_, _, z, o) => Time::Zoned(z.to_utc(w.0 * 1000).div_euclid(1000), w.1, z.clone(), *o),
+            Time::Offset(_, _, o) => Time::Offset(w.0 - o / 1000, w.1, *o),
             Time::Date(_) => Time::Date(w.day()),
             Time::Clock(_) => Time::Clock(w.in_day() * NANOS + w.1 as i64),
             _ => Time::Local(w.0, w.1),
@@ -399,7 +1150,20 @@ impl Time {
     /// Milliseconds since 1970.
     pub fn millis(&self) -> Option<i64> {
         match self {
-            Time::Zoned(s, n, ..) | Time::Instant(s, n) => Some(s * 1000 + *n as i64 / 1_000_000),
+            Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Offset(s, n, _) => {
+                Some(s * 1000 + *n as i64 / 1_000_000)
+            }
+            _ => None,
+        }
+    }
+
+    /// The milliseconds and the zone it is printed in.
+    pub fn moment(&self) -> Option<(i64, Zone)> {
+        match (self, self.millis(), self.wall()) {
+            (Time::Zoned(_, _, z, _), Some(ms), _) => Some((ms, z.clone())),
+            (Time::Offset(_, _, o), Some(ms), _) => Some((ms, Zone::Fixed(*o))),
+            (_, Some(ms), _) => Some((ms, Zone::UTC)),
+            (_, _, Some(w)) => Some((w.0 * 1000 + w.1 as i64 / 1_000_000, Zone::UTC)),
             _ => None,
         }
     }
@@ -433,7 +1197,31 @@ impl Time {
                 _ => z.offset_text(0),
             },
             Time::Format(f) => f.as_deref().unwrap_or("ISO").to_string(),
-            Time::Name(n) => n.to_string(),
+            Time::Name(UNIT, n) => said_unit(n),
+            Time::Name(FIELD, n) => said_field(n),
+            Time::Name(LOCALE, n) => match *n {
+                "US" => "en_US".into(),
+                "UK" => "en_GB".into(),
+                "ENGLISH" => "en".into(),
+                _ => String::new(),
+            },
+            Time::Name(_, n) => n.to_string(),
+            Time::Span(s, n) => span_text(*s, *n),
+            Time::Period(0, 0, 0) => "P0D".into(),
+            Time::Period(y, m, d) => {
+                let one = |n: &i64, c: char| if *n == 0 { String::new() } else { format!("{n}{c}") };
+                format!("P{}{}{}", one(y, 'Y'), one(m, 'M'), one(d, 'D'))
+            }
+            Time::YearMonth(m) => {
+                let date = date_text(days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1));
+                date[..date.len() - 3].to_string()
+            }
+            Time::Year(y) => y.to_string(),
+            Time::Offset(s, _, o) => {
+                let w = self.wall().unwrap_or(Wall(*s, 0));
+                format!("{}T{}{}", w.date_text(), w.clock_text(), Zone::Fixed(*o).offset_text(0))
+            }
+            Time::Adjust(name, ..) => format!("java.time.temporal.TemporalAdjusters$$Lambda/{name}"),
         }
     }
 
@@ -441,6 +1229,9 @@ impl Time {
     pub fn printed(&self) -> String {
         match self {
             Time::Zoned(s, _, z, _) => crate::datemath::format_date(None, self.millis().unwrap_or(s * 1000), z),
+            Time::Instant(s, _) => {
+                crate::datemath::format_date(None, self.millis().unwrap_or(s * 1000), &crate::tz::Zone::UTC)
+            }
             t => t.text(),
         }
     }
@@ -466,6 +1257,13 @@ impl Time {
             Time::Local(s, n) => local(Wall(*s, *n)),
             Time::Date(d) => date(*d),
             Time::Clock(n) => long(*n),
+            Time::Span(s, n) => long(*s).wrapping_add((*n as i32).wrapping_mul(51)),
+            Time::Period(y, m, d) => (*y as i32)
+                .wrapping_add((*m as i32).rotate_left(8))
+                .wrapping_add((*d as i32).rotate_left(16)),
+            Time::YearMonth(m) => (m.div_euclid(12) as i32) ^ ((m.rem_euclid(12) as i32 + 1) << 27),
+            Time::Year(y) => *y as i32,
+            Time::Offset(_, _, o) => self.wall().map_or(0, local) ^ (o / 1000) as i32,
             t => super::table::text_hash(&t.text()),
         }
     }
@@ -475,6 +1273,9 @@ impl Time {
             Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Local(s, n) => (*s, *n as i64),
             Time::Date(n) | Time::Clock(n) => (*n, 0),
             Time::Weekday(n) | Time::Month(n) => (*n as i64, 0),
+            Time::Span(s, n) | Time::Offset(s, n, _) => (*s, *n as i64),
+            Time::YearMonth(n) | Time::Year(n) => (*n, 0),
+            Time::Name(UNIT, n) => (UNITS.iter().position(|u| u.0 == *n).unwrap_or(0) as i64, 0),
             _ => (0, 0),
         };
         key(self).cmp(&key(other))
@@ -492,8 +1293,18 @@ impl Time {
                 t => t.text(),
             }));
         };
-        let items = crate::datefmt::parts(p).map_err(err)?;
+        if let Some(iso) = p.strip_prefix('\u{1}') {
+            return Ok(V::str(self.iso(iso)?));
+        }
+        if let Time::YearMonth(m) = self {
+            return Time::Date(days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1)).format(pattern);
+        }
+        if let Time::Year(y) = self {
+            return Time::Date(days_from_civil(*y, 1, 1)).format(pattern);
+        }
+        let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
         let (ms, zone) = match (self, self.wall()) {
+            (Time::Offset(s, n, o), _) => (s * 1000 + *n as i64 / 1_000_000, Zone::Fixed(*o)),
             (Time::Zoned(s, n, z, _), _) => (s * 1000 + *n as i64 / 1_000_000, z.clone()),
             (_, Some(w)) => (w.0 * 1000 + w.1 as i64 / 1_000_000, Zone::UTC),
             _ => return Err(err(format!("cannot format a [{}] by a pattern", self.type_name()))),
@@ -501,18 +1312,67 @@ impl Time {
         Ok(V::str(crate::datefmt::print(&items, ms, &zone)))
     }
 
-    /// The property `name` (`date.year`): its getter.
-    pub fn property(self: &Rc<Time>, name: &str) -> EsResult<V> {
-        let mut c = name.chars();
-        let getter = c.next().map(|f| format!("get{}{}", f.to_ascii_uppercase(), c.as_str()));
-        match getter.map(|g| self.call(&g, &[])).transpose()?.flatten() {
-            Some(v) => Ok(v),
-            None => Err(err(format!("dynamic getter [{}, {name}] not found", self.type_name()))),
-        }
+    /// The formats of ISO 8601 by their names.
+    fn iso(&self, name: &str) -> EsResult<String> {
+        let without = |what: &str| {
+            thrown(
+                "unsupported_temporal_type_exception",
+                format!("Unsupported field: {what}"),
+            )
+        };
+        let w = match self {
+            Time::Instant(..) => return Err(without(if name == "local_time" { "HourOfDay" } else { "Year" })),
+            t => t.wall().ok_or_else(|| without("Year"))?,
+        };
+        let seconds = |w: Wall| {
+            let t = w.in_day();
+            format!(
+                "{:02}:{:02}:{:02}{}",
+                t / 3600,
+                t / 60 % 60,
+                t % 60,
+                plain_fraction(w.1)
+            )
+        };
+        Ok(match (name, self) {
+            ("local_time", Time::Date(_)) => return Err(without("HourOfDay")),
+            ("local_time", _) => seconds(w),
+            (_, Time::Clock(_)) => return Err(without("Year")),
+            ("week_date", _) => {
+                let of = |f: &str| w.field(f).unwrap_or(0);
+                format!(
+                    "{:04}-W{:02}-{}",
+                    of("WEEK_BASED_YEAR"),
+                    of("WEEK_OF_WEEK_BASED_YEAR"),
+                    of("DAY_OF_WEEK")
+                )
+            }
+            (_, Time::Date(_)) => return Err(without("HourOfDay")),
+            _ => {
+                let at = format!("{}T{}", w.date_text(), seconds(w));
+                match (name, self) {
+                    ("local_date_time", _) => at,
+                    ("offset_date_time", Time::Local(..)) => return Err(without("OffsetSeconds")),
+                    (_, Time::Local(..)) => at,
+                    (_, Time::Zoned(s, _, z, offset)) => {
+                        let at = at + &z.offset_text(s * 1000);
+                        match (name, z, offset) {
+                            ("offset_date_time", ..) | (_, _, true) => at,
+                            (_, Zone::Named(id, _), _) => format!("{at}[{id}]"),
+                            _ => format!("{at}[UTC]"),
+                        }
+                    }
+                    (_, Time::Offset(_, _, o)) => at + &Zone::Fixed(*o).offset_text(0),
+                    _ => at,
+                }
+            }
+        })
     }
 
     /// A method; `None`: there is no such one.
     pub fn call(self: &Rc<Time>, name: &str, a: &[V]) -> EsResult<Option<V>> {
+        let whole = numbers(a);
+        let a = &whole[..];
         let int = |n: i64| Ok(Some(V::Int(n)));
         let time = |t: Time| Ok(Some(V::time(t)));
         let arg = || match a {
@@ -543,6 +1403,9 @@ impl Time {
             }
             _ => {}
         }
+        if let Some(v) = self.more(name, a)? {
+            return Ok(Some(v));
+        }
         match &**self {
             Time::Weekday(d) => match (name, a) {
                 ("getValue", []) => return int(*d as i64 + 1),
@@ -564,7 +1427,7 @@ impl Time {
                 ("ordinal", []) => return int(*m as i64),
                 _ => return Ok(None),
             },
-            Time::Name(u) => match (name, a) {
+            Time::Name(_, u) => match (name, a) {
                 ("between", [V::Time(x), V::Time(y)]) => return between(u, x, y).map(|n| Some(V::Int(n))),
                 ("name", []) => return Ok(Some(V::str(self.text()))),
                 _ => return Ok(None),
@@ -586,7 +1449,7 @@ impl Time {
                     let Time::Zone(z, o) = &**to else { return Ok(None) };
                     return time(Time::Zoned(*s, *n, z.clone(), *o));
                 }
-                ("get" | "getLong", [V::Time(f)]) if **f == Time::Name("INSTANT_SECONDS") => return int(*s),
+                ("get" | "getLong", [V::Time(f)]) if **f == Time::Name(FIELD, "INSTANT_SECONDS") => return int(*s),
                 _ => {}
             }
         }
@@ -644,7 +1507,7 @@ impl Time {
             return match (units(rest), a) {
                 (Some(u), _) => shift(u, arg()?.checked_mul(sign).ok_or_else(too_far)?),
                 (None, [V::Int(n), V::Time(u)]) if rest.is_empty() => match &**u {
-                    Time::Name(u) => shift(u, n.checked_mul(sign).ok_or_else(too_far)?),
+                    Time::Name(_, u) => shift(u, n.checked_mul(sign).ok_or_else(too_far)?),
                     _ => Ok(None),
                 },
                 _ => Ok(None),
@@ -652,7 +1515,7 @@ impl Time {
         }
         if let ("truncatedTo", [V::Time(u)]) = (name, a) {
             return match &**u {
-                Time::Name(u) => moved(w.truncated(u)?),
+                Time::Name(_, u) => moved(w.truncated(u)?),
                 _ => Ok(None),
             };
         }
@@ -661,9 +1524,12 @@ impl Time {
         }
         if let ("get" | "getLong", [V::Time(f)]) = (name, a) {
             return match &**f {
-                Time::Name(f) => match w.field(f) {
+                Time::Name(_, f) => match self.field(w, f) {
                     Some(n) => int(n),
-                    None => Err(err(format!("Unsupported field: {f}"))),
+                    None => Err(thrown(
+                        "unsupported_temporal_type_exception",
+                        format!("Unsupported field: {}", said_field(f)),
+                    )),
                 },
                 _ => Ok(None),
             };
@@ -672,7 +1538,24 @@ impl Time {
             let (n, (y, m, d), s) = (arg()?, w.civil(), w.in_day());
             let within = |lo: i64, hi: i64| match (lo..=hi).contains(&n) {
                 true => Ok(()),
-                false => Err(err(format!("Invalid value (valid values {lo} - {hi}): {n}"))),
+                false => {
+                    let field = match of {
+                        "Month" => "MonthOfYear",
+                        "Hour" => "HourOfDay",
+                        "Minute" => "MinuteOfHour",
+                        "Second" => "SecondOfMinute",
+                        "Nano" => "NanoOfSecond",
+                        f => f,
+                    };
+                    let hi = if of == "DayOfMonth" {
+                        "28/31".to_string()
+                    } else {
+                        hi.to_string()
+                    };
+                    Err(err(format!(
+                        "Invalid value for {field} (valid values {lo} - {hi}): {n}"
+                    )))
+                }
             };
             return moved(match of {
                 "Year" => {
@@ -684,7 +1567,13 @@ impl Time {
                     w.on(y, n, d.min(month_len(y, n)))
                 }
                 "DayOfMonth" => {
-                    within(1, month_len(y, m))?;
+                    within(1, 31)?;
+                    if n > month_len(y, m) {
+                        return Err(err(match n {
+                            29 => format!("Invalid date 'February 29' as '{y}' is not a leap year"),
+                            _ => format!("Invalid date '{} {n}'", MONTHS[m as usize - 1].to_uppercase()),
+                        }));
+                    }
                     w.on(y, m, n)
                 }
                 "DayOfYear" => {
@@ -728,11 +1617,541 @@ impl Time {
             "getNano" if clock => V::Int(w.1 as i64),
             "toLocalDate" if day && clock => V::time(Time::Date(w.day())),
             "toLocalTime" if day && clock => V::time(Time::Clock(w.in_day() * NANOS + w.1 as i64)),
-            "toLocalDateTime" if matches!(**self, Time::Zoned(..)) => V::time(Time::Local(w.0, w.1)),
+            "toLocalDateTime" if matches!(**self, Time::Zoned(..) | Time::Offset(..)) => V::time(Time::Local(w.0, w.1)),
             "toEpochDay" if !clock => V::Int(w.day()),
             "toSecondOfDay" if !day => V::Int(w.in_day()),
+            "toNanoOfDay" if !day => V::Int(w.in_day() * NANOS + w.1 as i64),
+            // (the getters of Joda's dates, which ES keeps)
+            "getMonthOfYear" => V::Int(w.civil().1),
+            "getHourOfDay" => V::Int(w.in_day() / 3600),
+            "getMinuteOfHour" => V::Int(w.in_day() / 60 % 60),
+            "getMinuteOfDay" => V::Int(w.in_day() / 60),
+            "getSecondOfMinute" => V::Int(w.in_day() % 60),
+            "getSecondOfDay" => V::Int(w.in_day()),
+            "getMillisOfSecond" => V::Int(w.1 as i64 / 1_000_000),
+            "getMillisOfDay" => V::Int(w.in_day() * 1000 + w.1 as i64 / 1_000_000),
+            "getYearOfEra" => V::Int(w.field("YEAR_OF_ERA").unwrap_or(0)),
+            "getYearOfCentury" => V::Int(w.civil().0 % 100),
+            "getCenturyOfEra" => V::Int(w.civil().0 / 100),
+            "getEra" => V::Int((w.civil().0 > 0) as i64),
+            "getWeekyear" => V::Int(w.field("WEEK_BASED_YEAR").unwrap_or(0)),
+            "getWeekOfWeekyear" => V::Int(w.field("WEEK_OF_WEEK_BASED_YEAR").unwrap_or(0)),
+            "isLeapYear" => V::Bool(leap(w.civil().0)),
+            "lengthOfMonth" => V::Int(month_len(w.civil().0, w.civil().1)),
+            "lengthOfYear" => V::Int(365 + leap(w.civil().0) as i64),
             _ => return Ok(None),
         }))
+    }
+
+    /// A field of a value, of those its class has.
+    fn field(&self, w: Wall, f: &str) -> Option<i64> {
+        const CLOCK: [&str; 14] = [
+            "NANO_OF_SECOND",
+            "NANO_OF_DAY",
+            "MICRO_OF_SECOND",
+            "MICRO_OF_DAY",
+            "MILLI_OF_SECOND",
+            "MILLI_OF_DAY",
+            "SECOND_OF_MINUTE",
+            "SECOND_OF_DAY",
+            "MINUTE_OF_HOUR",
+            "MINUTE_OF_DAY",
+            "HOUR_OF_DAY",
+            "HOUR_OF_AMPM",
+            "AMPM_OF_DAY",
+            "CLOCK_HOUR_OF_DAY",
+        ];
+        let clock = CLOCK.contains(&f) || f == "CLOCK_HOUR_OF_AMPM";
+        match (self, f) {
+            (Time::Offset(_, _, o), "OFFSET_SECONDS") => Some(o / 1000),
+            (Time::Zoned(s, _, z, _), "OFFSET_SECONDS") => Some(z.offset_at(s * 1000) / 1000),
+            (Time::Offset(s, ..), "INSTANT_SECONDS") => Some(*s),
+            (Time::Date(_), _) if clock => None,
+            (Time::Clock(_), _) if !clock => None,
+            _ => w.field(f),
+        }
+    }
+
+    /// `with(field, n)`
+    fn set(&self, w: Wall, f: &str, n: i64) -> EsResult<Wall> {
+        let Some(now) = self.field(w, f) else {
+            return Err(thrown(
+                "unsupported_temporal_type_exception",
+                format!("Unsupported field: {}", said_field(f)),
+            ));
+        };
+        let within = |lo: i64, hi: i64| match (lo..=hi).contains(&n) {
+            true => Ok(()),
+            false => Err(err(format!(
+                "Invalid value for {} (valid values {lo} - {hi}): {n}",
+                said_field(f)
+            ))),
+        };
+        let secs = |len: i64, most: i64| -> EsResult<Wall> {
+            within(0, most)?;
+            Ok(Wall(w.0 + (n - now) * len, w.1))
+        };
+        let (y, m, d) = w.civil();
+        match f {
+            "NANO_OF_SECOND" => within(0, NANOS - 1).map(|_| Wall(w.0, n as u32)),
+            "MICRO_OF_SECOND" => within(0, 999_999).map(|_| Wall(w.0, n as u32 * 1000)),
+            "MILLI_OF_SECOND" => within(0, 999).map(|_| Wall(w.0, n as u32 * 1_000_000)),
+            "NANO_OF_DAY" => {
+                within(0, DAY * NANOS - 1)?;
+                Ok(Wall(w.day() * DAY + n / NANOS, (n % NANOS) as u32))
+            }
+            "SECOND_OF_MINUTE" => secs(1, 59),
+            "SECOND_OF_DAY" => secs(1, DAY - 1),
+            "MINUTE_OF_HOUR" => secs(60, 59),
+            "MINUTE_OF_DAY" => secs(60, 1439),
+            "HOUR_OF_DAY" => secs(3600, 23),
+            "HOUR_OF_AMPM" => secs(3600, 11),
+            "AMPM_OF_DAY" => secs(DAY / 2, 1),
+            "DAY_OF_WEEK" => within(1, 7).map(|_| Wall(w.0 + (n - now) * DAY, w.1)),
+            "DAY_OF_YEAR" => within(1, 365 + leap(y) as i64).map(|_| Wall(w.0 + (n - now) * DAY, w.1)),
+            "EPOCH_DAY" => Wall(w.0 - w.day() * DAY, w.1).plus(n.checked_mul(DAY).ok_or_else(too_far)?, 0),
+            "DAY_OF_MONTH" => within(1, month_len(y, m)).map(|_| w.on(y, m, n)),
+            "MONTH_OF_YEAR" => within(1, 12).map(|_| w.on(y, n, d.min(month_len(y, n)))),
+            "YEAR" | "YEAR_OF_ERA" => within(-999_999, 999_999).map(|_| w.on(n, m, d.min(month_len(n, m)))),
+            "PROLEPTIC_MONTH" => w.plus_months(n.checked_sub(now).ok_or_else(too_far)?),
+            "QUARTER_OF_YEAR" => {
+                within(1, 4)?;
+                w.plus_months((n - now) * 3)
+            }
+            "WEEK_OF_WEEK_BASED_YEAR" | "ALIGNED_WEEK_OF_YEAR" | "ALIGNED_WEEK_OF_MONTH" => {
+                within(1, 53)?;
+                Ok(Wall(w.0 + (n - now) * 7 * DAY, w.1))
+            }
+            _ => Err(EsError::unsupported(format!("[with({f}, ..)] in a script"))),
+        }
+    }
+
+    /// `with(adjuster)`
+    fn adjusted(&self, w: Wall, by: &Time) -> EsResult<Wall> {
+        let (y, m, _) = w.civil();
+        let day = |d: i64| Wall(d * DAY + w.in_day(), w.1);
+        let first = days_from_civil(y, m, 1);
+        let last = first + month_len(y, m) - 1;
+        Ok(match by {
+            Time::Date(d) => day(*d),
+            Time::Clock(n) => Wall(w.day() * DAY + n / NANOS, (n % NANOS) as u32),
+            Time::Local(s, n) => Wall(*s, *n),
+            Time::Month(m) => return self.set(w, "MONTH_OF_YEAR", *m as i64 + 1),
+            Time::Weekday(d) => day(w.day() - weekday(w.day()) + *d as i64),
+            Time::Year(n) => return self.set(w, "YEAR", *n),
+            Time::YearMonth(n) => return self.set(w, "PROLEPTIC_MONTH", *n),
+            Time::Adjust(name, of, n) => {
+                let of = *of as i64;
+                let since = |d: i64| (weekday(d) - of).rem_euclid(7);
+                let until = |d: i64| (of - weekday(d)).rem_euclid(7);
+                let d = w.day();
+                day(match *name {
+                    "firstDayOfMonth" => first,
+                    "firstDayOfNextMonth" => last + 1,
+                    "firstDayOfYear" => days_from_civil(y, 1, 1),
+                    "firstDayOfNextYear" => days_from_civil(y + 1, 1, 1),
+                    "lastDayOfMonth" => last,
+                    "lastDayOfYear" => days_from_civil(y + 1, 1, 1) - 1,
+                    "next" => d + 1 + until(d + 1),
+                    "nextOrSame" => d + until(d),
+                    "previous" => d - 1 - since(d - 1),
+                    "previousOrSame" => d - since(d),
+                    "firstInMonth" => first + until(first),
+                    "lastInMonth" => last - since(last),
+                    _ if *n >= 0 => first + until(first) + (n.max(&1) - 1) * 7,
+                    _ => last - since(last) + (n + 1) * 7,
+                })
+            }
+            t => {
+                return Err(super::call::class_cast_name(
+                    t.type_name(),
+                    "java.time.temporal.TemporalAdjuster",
+                ))
+            }
+        })
+    }
+
+    /// The methods that take or give lengths of time, fields, adjusters and other classes of dates.
+    fn more(self: &Rc<Time>, name: &str, a: &[V]) -> EsResult<Option<V>> {
+        let time = |t: Time| Ok(Some(V::time(t)));
+        let int = |n: i64| Ok(Some(V::Int(n)));
+        let sign = if name.starts_with("minus") { -1 } else { 1 };
+        // (the unit a method names, and its number)
+        let part = |word: &str| name.strip_prefix(word).filter(|r| !r.is_empty());
+        let nanos = |s: i64, n: u32| s as i128 * NANOS as i128 + n as i128;
+        match (&**self, name, a) {
+            (Time::Span(s, n), ..) => {
+                let all = nanos(*s, *n);
+                let by = |v: &V| -> EsResult<Option<i128>> {
+                    let V::Time(t) = v else { return Ok(None) };
+                    Ok(match &**t {
+                        Time::Span(s, n) => Some(nanos(*s, *n)),
+                        _ => None,
+                    })
+                };
+                let of = |t: &str| match t {
+                    "Days" => Some(DAY as i128 * NANOS as i128),
+                    "Hours" => Some(3600 * NANOS as i128),
+                    "Minutes" => Some(60 * NANOS as i128),
+                    "Seconds" => Some(NANOS as i128),
+                    "Millis" => Some(1_000_000),
+                    "Nanos" => Some(1),
+                    _ => None,
+                };
+                if let Some(u) = part("to").and_then(of) {
+                    // (towards negative infinity for days and the like: they come of the seconds)
+                    let n = match u >= NANOS as i128 {
+                        true => (*s as i128) / (u / NANOS as i128),
+                        false => all / u,
+                    };
+                    let n = i64::try_from(n).map_err(|_| thrown("arithmetic_exception", "long overflow"))?;
+                    return int(n);
+                }
+                if let (Some(u), [V::Int(n)]) = (part("plus").or(part("minus")).and_then(of), a) {
+                    return time(span_of(all + sign as i128 * *n as i128 * u));
+                }
+                match (name, a) {
+                    ("getSeconds", []) => int(*s),
+                    ("getNano", []) => int(*n as i64),
+                    ("isZero", []) => Ok(Some(V::Bool(all == 0))),
+                    ("isNegative", []) => Ok(Some(V::Bool(all < 0))),
+                    ("abs", []) => time(span_of(all.abs())),
+                    ("negated", []) => time(span_of(-all)),
+                    ("multipliedBy", [V::Int(n)]) => time(span_of(all.saturating_mul(*n as i128))),
+                    ("dividedBy", [V::Int(0)]) => Err(thrown("arithmetic_exception", "Cannot divide by zero")),
+                    ("dividedBy", [V::Int(n)]) => time(span_of(all / *n as i128)),
+                    ("plus" | "minus", [v]) => match by(v)? {
+                        Some(n) => time(span_of(all + sign as i128 * n)),
+                        None => Ok(None),
+                    },
+                    ("plus" | "minus", [V::Int(n), V::Time(u)]) => match &**u {
+                        Time::Name(_, u) => {
+                            let (len, part) = unit(u)?;
+                            if !(0..=DAY).contains(&len) {
+                                return Err(thrown(
+                                    "unsupported_temporal_type_exception",
+                                    "Unit must not have an estimated duration",
+                                ));
+                            }
+                            let one = len as i128 * NANOS as i128 + part as i128;
+                            time(span_of(all + sign as i128 * *n as i128 * one))
+                        }
+                        _ => Ok(None),
+                    },
+                    ("withSeconds", [V::Int(s)]) => time(Time::Span(*s, *n)),
+                    ("withNanos", [V::Int(n)]) => time(Time::Span(*s, *n as u32)),
+                    ("get", [V::Time(u)]) => match &**u {
+                        Time::Name(_, "SECONDS") => int(*s),
+                        Time::Name(_, "NANOS") => int(*n as i64),
+                        u => Err(thrown(
+                            "unsupported_temporal_type_exception",
+                            format!("Unsupported unit: {}", u.text()),
+                        )),
+                    },
+                    ("addTo" | "subtractFrom", [V::Time(t)]) => {
+                        t.call(if name == "addTo" { "plus" } else { "minus" }, &[V::Time(self.clone())])
+                    }
+                    ("getUnits", []) => Ok(Some(V::list(
+                        ["SECONDS", "NANOS"].map(|n| V::time(Time::Name(UNIT, n))).to_vec(),
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+            (Time::Period(y, m, d), ..) => {
+                let fits = |n: i64| {
+                    i32::try_from(n).map_err(|_| thrown("arithmetic_exception", "integer overflow"))?;
+                    Ok::<i64, EsError>(n)
+                };
+                let of = |y: Option<i64>, m: Option<i64>, d: Option<i64>| -> EsResult<Option<V>> {
+                    let f = |n: Option<i64>| n.map_or(Err(thrown("arithmetic_exception", "long overflow")), fits);
+                    time(Time::Period(f(y)?, f(m)?, f(d)?))
+                };
+                let some = |n: i64| Some(n);
+                match (name, a) {
+                    ("getYears", []) => int(*y),
+                    ("getMonths", []) => int(*m),
+                    ("getDays", []) => int(*d),
+                    ("isZero", []) => Ok(Some(V::Bool((*y, *m, *d) == (0, 0, 0)))),
+                    ("isNegative", []) => Ok(Some(V::Bool(*y < 0 || *m < 0 || *d < 0))),
+                    ("toTotalMonths", []) => int(y * 12 + m),
+                    ("negated", []) => of(some(-y), some(-m), some(-d)),
+                    ("normalized", []) => time(Time::Period((y * 12 + m) / 12, (y * 12 + m) % 12, *d)),
+                    ("multipliedBy", [V::Int(n)]) => of(y.checked_mul(*n), m.checked_mul(*n), d.checked_mul(*n)),
+                    ("withYears", [V::Int(n)]) => of(some(*n), some(*m), some(*d)),
+                    ("withMonths", [V::Int(n)]) => of(some(*y), some(*n), some(*d)),
+                    ("withDays", [V::Int(n)]) => of(some(*y), some(*m), some(*n)),
+                    ("plusYears" | "minusYears", [V::Int(n)]) => {
+                        of(n.checked_mul(sign).and_then(|n| y.checked_add(n)), some(*m), some(*d))
+                    }
+                    ("plusMonths" | "minusMonths", [V::Int(n)]) => {
+                        of(some(*y), n.checked_mul(sign).and_then(|n| m.checked_add(n)), some(*d))
+                    }
+                    ("plusDays" | "minusDays", [V::Int(n)]) => {
+                        of(some(*y), some(*m), n.checked_mul(sign).and_then(|n| d.checked_add(n)))
+                    }
+                    ("plus" | "minus", [V::Time(p)]) => match &**p {
+                        Time::Period(a, b, c) => of(some(y + sign * a), some(m + sign * b), some(d + sign * c)),
+                        t => Err(err(format!("Unit must be Years, Months or Days, but was {}", t.text()))),
+                    },
+                    ("get", [V::Time(u)]) => match &**u {
+                        Time::Name(_, "YEARS") => int(*y),
+                        Time::Name(_, "MONTHS") => int(*m),
+                        Time::Name(_, "DAYS") => int(*d),
+                        u => Err(thrown(
+                            "unsupported_temporal_type_exception",
+                            format!("Unsupported unit: {}", u.text()),
+                        )),
+                    },
+                    ("addTo" | "subtractFrom", [V::Time(t)]) => {
+                        t.call(if name == "addTo" { "plus" } else { "minus" }, &[V::Time(self.clone())])
+                    }
+                    ("getUnits", []) => Ok(Some(V::list(
+                        ["YEARS", "MONTHS", "DAYS"]
+                            .map(|n| V::time(Time::Name(UNIT, n)))
+                            .to_vec(),
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+            // a point in time, or a day, with a length of time or an adjuster
+            (t, "plus" | "minus", [V::Time(by)]) => {
+                let step = |t: &Rc<Time>, n: i64, u: &'static str| -> EsResult<Rc<Time>> {
+                    if n == 0 {
+                        return Ok(t.clone());
+                    }
+                    match t.call(name, &[V::Int(n), V::time(Time::Name(UNIT, u))])? {
+                        Some(V::Time(t)) => Ok(t),
+                        _ => Err(too_far()),
+                    }
+                };
+                let _ = t;
+                Ok(Some(V::Time(match &**by {
+                    Time::Span(s, n) => step(&step(self, *s, "SECONDS")?, *n as i64, "NANOS")?,
+                    Time::Period(y, m, d) => step(&step(self, y * 12 + m, "MONTHS")?, *d, "DAYS")?,
+                    t => {
+                        return Err(super::call::class_cast_name(
+                            t.type_name(),
+                            "java.time.temporal.TemporalAmount",
+                        ))
+                    }
+                })))
+            }
+            (Time::YearMonth(m), ..) => {
+                let day = || days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1);
+                match (name, a) {
+                    ("plus" | "minus", [V::Int(n), V::Time(u)]) => match &**u {
+                        Time::Name(_, u) => match unit(u)? {
+                            (len, _) if len < 0 => time(Time::YearMonth(m + sign * n * -len)),
+                            _ => Err(thrown(
+                                "unsupported_temporal_type_exception",
+                                format!("Unsupported unit: {}", said_unit(u)),
+                            )),
+                        },
+                        _ => Ok(None),
+                    },
+                    ("plusMonths" | "minusMonths", [V::Int(n)]) => time(Time::YearMonth(m + sign * n)),
+                    ("plusYears" | "minusYears", [V::Int(n)]) => time(Time::YearMonth(m + sign * n * 12)),
+                    ("atDay", [V::Int(d)]) => Rc::new(Time::Date(day())).call("withDayOfMonth", &[V::Int(*d)]),
+                    ("atEndOfMonth", []) => time(Time::Date(
+                        day() + month_len(m.div_euclid(12), m.rem_euclid(12) + 1) - 1,
+                    )),
+                    ("isValidDay", [V::Int(d)]) => Ok(Some(V::Bool(
+                        *d > 0 && *d <= month_len(m.div_euclid(12), m.rem_euclid(12) + 1),
+                    ))),
+                    ("withMonth", [V::Int(n)]) if (1..=12).contains(n) => {
+                        time(Time::YearMonth(m.div_euclid(12) * 12 + n - 1))
+                    }
+                    ("withYear", [V::Int(n)]) => time(Time::YearMonth(n * 12 + m.rem_euclid(12))),
+                    (
+                        "getYear" | "getMonthValue" | "getMonth" | "isLeapYear" | "lengthOfMonth" | "lengthOfYear"
+                        | "get" | "getLong",
+                        _,
+                    ) => Rc::new(Time::Date(day())).call(name, a),
+                    _ => Ok(None),
+                }
+            }
+            (Time::Year(y), ..) => match (name, a) {
+                ("getValue", []) => int(*y),
+                ("isLeap", []) => Ok(Some(V::Bool(leap(*y)))),
+                ("length", []) => int(365 + leap(*y) as i64),
+                ("plusYears" | "minusYears", [V::Int(n)]) => time(Time::Year(y + sign * n)),
+                ("atDay", [V::Int(_)]) => Time::made("LocalDate", "ofYearDay", &[V::Int(*y), a[0].clone()]),
+                ("atMonth", [_]) => Time::made("YearMonth", "of", &[V::Int(*y), a[0].clone()]),
+                ("plus" | "minus", [V::Int(n), V::Time(u)]) => match &**u {
+                    Time::Name(_, u) => match unit(u)? {
+                        (len, _) if len <= -12 => time(Time::Year(y + sign * n * (-len / 12))),
+                        _ => Err(thrown(
+                            "unsupported_temporal_type_exception",
+                            format!("Unsupported unit: {}", said_unit(u)),
+                        )),
+                    },
+                    _ => Ok(None),
+                },
+                _ => Ok(None),
+            },
+            (Time::Month(m), ..) => match (name, a) {
+                ("minus", [V::Int(n)]) => time(Time::Month((*m as i64 - n % 12).rem_euclid(12) as u8)),
+                ("length", [V::Bool(l)]) => int(month_len(if *l { 2000 } else { 2001 }, *m as i64 + 1)),
+                ("minLength", []) => int(month_len(2001, *m as i64 + 1)),
+                ("maxLength", []) => int(month_len(2000, *m as i64 + 1)),
+                ("firstMonthOfQuarter", []) => time(Time::Month(m / 3 * 3)),
+                ("firstDayOfYear", [V::Bool(l)]) => {
+                    let y = if *l { 2000 } else { 2001 };
+                    int(days_from_civil(y, *m as i64 + 1, 1) - days_from_civil(y, 1, 1) + 1)
+                }
+                ("name", []) => Ok(Some(V::str(self.text()))),
+                ("adjustInto", [V::Time(t)]) => t.call("with", &[V::Time(self.clone())]),
+                _ => Ok(None),
+            },
+            (Time::Weekday(d), "minus", [V::Int(n)]) => time(Time::Weekday((*d as i64 - n % 7).rem_euclid(7) as u8)),
+            (Time::Weekday(_) | Time::Name(..), "name", []) => Ok(Some(V::str(match &**self {
+                Time::Name(_, n) => n.to_string(),
+                t => t.text(),
+            }))),
+            (Time::Name(UNIT, u), _, _) => {
+                let long = |u: &str| UNITS.iter().position(|x| x.0 == u).unwrap_or(0);
+                match (name, a) {
+                    ("isDateBased", []) => Ok(Some(V::Bool(long(u) > 7))),
+                    ("isTimeBased", []) => Ok(Some(V::Bool(long(u) <= 7))),
+                    ("isDurationEstimated", []) => Ok(Some(V::Bool(long(u) > 6))),
+                    ("addTo", [V::Time(t), V::Int(n)]) => t.call("plus", &[V::Int(*n), V::Time(self.clone())]),
+                    ("getDuration", []) => {
+                        let (len, part) = unit(u)?;
+                        time(match len < 0 {
+                            // (a year is 365.2425 days)
+                            true => Time::Span(31_556_952 / 12 * -len, 0),
+                            false => Time::Span(len, part as u32),
+                        })
+                    }
+                    ("ordinal", []) => int(long(u) as i64),
+                    _ => Ok(None),
+                }
+            }
+            (Time::Name(FIELD, _), "getFrom", [V::Time(t)]) => t.call("getLong", &[V::Time(self.clone())]),
+            (Time::Name(FIELD, _), "adjustInto", [V::Time(t), n]) => {
+                t.call("with", &[V::Time(self.clone()), n.clone()])
+            }
+            (Time::Name(FIELD, _), "isSupportedBy", [V::Time(t)]) => t.call("isSupported", &[V::Time(self.clone())]),
+            (Time::Zone(z, _), ..) => match (name, a) {
+                ("getTotalSeconds", []) => int(z.offset_at(0) / 1000),
+                ("normalized", []) => time(match z {
+                    Zone::Fixed(_) => Time::Zone(z.clone(), true),
+                    z => Time::Zone(z.clone(), false),
+                }),
+                _ => Ok(None),
+            },
+            (Time::Offset(s, n, o), "toInstant", []) => {
+                let _ = o;
+                time(Time::Instant(*s, *n))
+            }
+            (Time::Offset(s, ..), "toEpochSecond", []) => int(*s),
+            (Time::Offset(_, _, o), "getOffset", []) => time(Time::Zone(Zone::Fixed(*o), true)),
+            (Time::Offset(s, n, o), "toZonedDateTime", []) => time(Time::Zoned(*s, *n, Zone::Fixed(*o), true)),
+            (Time::Offset(s, n, _), "withOffsetSameInstant" | "atZoneSameInstant", [V::Time(z)]) => match &**z {
+                Time::Zone(z, f) if name == "atZoneSameInstant" => time(Time::Zoned(*s, *n, z.clone(), *f)),
+                Time::Zone(z, _) => time(Time::Offset(*s, *n, z.offset_at(0))),
+                _ => Ok(None),
+            },
+            (Time::Offset(..), "withOffsetSameLocal" | "atZoneSimilarLocal", [V::Time(z)]) => {
+                let w = self.wall().ok_or_else(too_far)?;
+                match &**z {
+                    Time::Zone(z, f) if name == "atZoneSimilarLocal" => time(Time::Zoned(0, 0, z.clone(), *f).moved(w)),
+                    Time::Zone(z, _) => time(Time::Offset(0, 0, z.offset_at(0)).moved(w)),
+                    _ => Ok(None),
+                }
+            }
+            (Time::Zoned(s, n, z, _), "toOffsetDateTime", []) => time(Time::Offset(*s, *n, z.offset_at(s * 1000))),
+            (Time::Zoned(..), "withZoneSameLocal", [V::Time(to)]) => match (&**to, self.wall()) {
+                (Time::Zone(z, o), Some(w)) => time(Time::Zoned(0, 0, z.clone(), *o).moved(w)),
+                _ => Ok(None),
+            },
+            (Time::Zoned(s, n, z, _), "withFixedOffsetZone", []) => {
+                time(Time::Zoned(*s, *n, Zone::Fixed(z.offset_at(s * 1000)), true))
+            }
+            (Time::Zoned(..), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
+                Ok(Some(V::Time(self.clone())))
+            }
+            (Time::Instant(s, n), "atOffset", [V::Time(z)]) => match &**z {
+                Time::Zone(z, _) => time(Time::Offset(*s, *n, z.offset_at(0))),
+                _ => Ok(None),
+            },
+            (Time::Local(s, n), "atZone" | "atOffset" | "toInstant" | "toEpochSecond", [V::Time(z)]) => {
+                let Time::Zone(z, o) = &**z else { return Ok(None) };
+                let at = Time::Zoned(0, 0, z.clone(), *o).moved(Wall(*s, *n));
+                match (name, &at) {
+                    ("atZone", _) => time(at),
+                    ("atOffset", _) => time(Time::Offset(0, 0, z.offset_at(0)).moved(Wall(*s, *n))),
+                    ("toInstant", Time::Zoned(s, n, ..)) => time(Time::Instant(*s, *n)),
+                    (_, Time::Zoned(s, ..)) => int(*s),
+                    _ => Ok(None),
+                }
+            }
+            (Time::Date(d), "atStartOfDay", []) => time(Time::Local(d * DAY, 0)),
+            (Time::Date(d), "atStartOfDay", [V::Time(z)]) => match &**z {
+                Time::Zone(z, o) => time(Time::Zoned(0, 0, z.clone(), *o).moved(Wall(d * DAY, 0))),
+                _ => Ok(None),
+            },
+            (Time::Date(_), "atTime", [V::Time(_)]) => {
+                Time::made("LocalDateTime", "of", &[V::Time(self.clone()), a[0].clone()])
+            }
+            (Time::Date(_), "atTime", [_, _, ..]) => {
+                let t = Time::made("LocalTime", "of", a)?.unwrap_or(V::Null);
+                Time::made("LocalDateTime", "of", &[V::Time(self.clone()), t])
+            }
+            (Time::Clock(_), "atDate", [V::Time(d)]) => {
+                Time::made("LocalDateTime", "of", &[V::Time(d.clone()), V::Time(self.clone())])
+            }
+            (Time::Date(d), "until", [V::Time(to)]) => match &**to {
+                Time::Date(e) => time(period(*d, *e)),
+                _ => Ok(None),
+            },
+            (t, "until", [V::Time(to), V::Time(u)]) => match &**u {
+                Time::Name(_, u) => between(u, t, to).map(|n| Some(V::Int(n))),
+                _ => Ok(None),
+            },
+            (t, "isSupported", [V::Time(f)]) => Ok(Some(V::Bool(match (&**f, t) {
+                (Time::Name(FIELD, "INSTANT_SECONDS"), Time::Instant(..) | Time::Zoned(..)) => true,
+                (Time::Name(FIELD, f), Time::Instant(..)) => {
+                    matches!(*f, "NANO_OF_SECOND" | "MICRO_OF_SECOND" | "MILLI_OF_SECOND")
+                }
+                (Time::Name(FIELD, f), t) => t.wall().is_some_and(|w| t.field(w, f).is_some()),
+                (Time::Name(UNIT, u), Time::Date(_)) => UNITS.iter().position(|x| x.0 == *u).unwrap_or(0) > 7,
+                (Time::Name(UNIT, u), Time::Clock(_)) => UNITS.iter().position(|x| x.0 == *u).unwrap_or(0) <= 7,
+                (Time::Name(UNIT, u), _) => *u != "FOREVER",
+                _ => return Ok(None),
+            }))),
+            (Time::Instant(_, n), "getNano", []) => int(*n as i64),
+            (Time::Instant(_, n), "get" | "getLong", [V::Time(f)]) => match &**f {
+                Time::Name(_, "NANO_OF_SECOND") => int(*n as i64),
+                Time::Name(_, "MICRO_OF_SECOND") => int(*n as i64 / 1000),
+                Time::Name(_, "MILLI_OF_SECOND") => int(*n as i64 / 1_000_000),
+                Time::Name(_, "INSTANT_SECONDS") => Ok(None),
+                f => Err(thrown(
+                    "unsupported_temporal_type_exception",
+                    format!("Unsupported field: {}", f.text()),
+                )),
+            },
+            (t, "with", [V::Time(f), V::Int(n)]) => match (&**f, t.wall()) {
+                (Time::Name(_, f), Some(w)) => time(t.moved(t.set(w, f, *n)?)),
+                _ => Ok(None),
+            },
+            (t, "with", [V::Time(by)]) => match t.wall() {
+                Some(w) => time(t.moved(t.adjusted(w, by)?)),
+                None => Ok(None),
+            },
+            (Time::Adjust(..), "adjustInto", [V::Time(t)]) => t.call("with", &[V::Time(self.clone())]),
+            (Time::Weekday(_) | Time::Date(_) | Time::Clock(_), "adjustInto", [V::Time(t)]) => {
+                t.call("with", &[V::Time(self.clone())])
+            }
+            (Time::Format(Some(p)), "parse", [V::Str(s)]) => {
+                read("ZonedDateTime", s, Some(p)).map(|t| Some(V::time(t)))
+            }
+            (Time::Format(_), "withLocale" | "withZone", _) => match name {
+                "withLocale" => Ok(Some(V::Time(self.clone()))),
+                _ => Err(EsError::unsupported("[DateTimeFormatter.withZone] in a script")),
+            },
+            _ => Ok(None),
+        }
     }
 
     /// `InternalSqlScriptUtils.dateTimeExtract`; `None`: there is no such field.
@@ -810,8 +2229,8 @@ impl Time {
 /// `getDisplayName`. (The root locale has no names in full.)
 fn named(name: &str, style: &Time, locale: &Time) -> V {
     V::str(match (style, locale) {
-        (Time::Name("NARROW"), _) => &name[..1],
-        (Time::Name("FULL"), l) if *l != Time::Name("ROOT") => name,
+        (Time::Name(_, "NARROW" | "NARROW_STANDALONE"), _) => &name[..1],
+        (Time::Name(_, "FULL" | "FULL_STANDALONE"), l) if *l != Time::Name(LOCALE, "ROOT") => name,
         _ => &name[..3],
     })
 }

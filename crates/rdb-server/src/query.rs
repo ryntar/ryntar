@@ -332,7 +332,7 @@ pub enum Q {
     FunctionScore(Arc<crate::scorefn::FunctionScore>),
     ScriptScore {
         query: Box<Q>,
-        script: Arc<crate::script::Script>,
+        script: Arc<crate::rowscript::RowScript>,
         min_score: Option<f32>,
         boost: f32,
     },
@@ -340,7 +340,7 @@ pub enum Q {
     /// a condition of the functions of EQL
     Eql(Arc<crate::eql::Filter>),
     Script {
-        script: Arc<crate::script::Script>,
+        script: Arc<crate::rowscript::RowScript>,
         boost: f32,
     },
     /// `distance_feature`: closeness of a date or a point to an origin as the score
@@ -2343,7 +2343,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 m.get("minimum_should_match"),
             ) {
                 (Some(f), None, None) => crate::scorefn::Required::Field(f.to_string()),
-                (None, Some(s), None) => crate::scorefn::Required::Script(crate::script::Script::parse_plain(s)?),
+                (None, Some(s), None) => crate::scorefn::Required::Script(crate::rowscript::RowScript::of_query(
+                    s,
+                    &crate::painless::context::TERMS_SET,
+                )?),
                 (None, None, Some(v)) => crate::scorefn::Required::Fixed(v.clone()),
                 (None, None, None) => {
                     return Err(EsError::parsing(
@@ -2373,10 +2376,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 query: Box::new(parse_q(o.get("query").ok_or_else(|| {
                     EsError::illegal("[script_score] requires [query]: script_score: query must not be null")
                 })?)?),
-                script: Arc::new(crate::script::Script::parse(
+                script: crate::rowscript::RowScript::of_query(
                     o.get("script")
                         .ok_or_else(|| EsError::illegal("script_score: script must not be null"))?,
-                )?),
+                    &crate::painless::context::SCORES,
+                )?,
                 min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
                 boost: boost_of(body)?,
             }
@@ -2387,10 +2391,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .ok_or_else(|| EsError::parsing("[script] query malformed"))?;
             only(name, o, &["script", "boost", "_name"])?;
             Q::Script {
-                script: Arc::new(crate::script::Script::parse_plain(
+                script: crate::rowscript::RowScript::of_query(
                     o.get("script")
                         .ok_or_else(|| EsError::illegal("script cannot be null"))?,
-                )?),
+                    &crate::painless::context::FILTER,
+                )?,
                 boost: boost_of(body)?,
             }
         }
@@ -3258,7 +3263,7 @@ impl<'a> ShardCtx<'a> {
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
-                let compiled = field.compile()?;
+                let mut of = field.bind(self, st)?;
                 for row in 0..st.seg.rows {
                     if row % 64 == 0 {
                         crate::util::in_time();
@@ -3266,8 +3271,7 @@ impl<'a> ShardCtx<'a> {
                     if !st.live(row) {
                         continue;
                     }
-                    let src: J = serde_json::from_slice(&st.seg.source(row)?).unwrap_or(J::Null);
-                    if pred.test(field, &field.values(&compiled, &src, self.mapping)?) {
+                    if pred.test(field, &of.values(row)?) {
                         docs.insert(row);
                     }
                 }

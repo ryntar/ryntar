@@ -2,7 +2,7 @@
 //! (`StringStatsAggregator`, `RunningStats` / `MatrixStatsResults`, `NumericRateAggregator`).
 use super::*;
 use crate::painless::{Frozen, V};
-use crate::scriptdoc::{explained, Bound, Names};
+use crate::scriptdoc::{Bound, Names, Record};
 use rdb_common::sync::Mutex;
 
 #[derive(Debug)]
@@ -47,6 +47,18 @@ enum Which {
     Map,
     Combine,
     Reduce,
+}
+
+impl Which {
+    fn context(self) -> &'static crate::painless::Context {
+        use crate::painless::context::{AGGS_COMBINE, AGGS_INIT, AGGS_MAP, AGGS_REDUCE};
+        match self {
+            Which::Init => &AGGS_INIT,
+            Which::Map => &AGGS_MAP,
+            Which::Combine => &AGGS_COMBINE,
+            Which::Reduce => &AGGS_REDUCE,
+        }
+    }
 }
 
 /// A script ready to run: compiled, and its parameters, as long as no run changed them.
@@ -196,7 +208,7 @@ pub(super) fn settle(defs: &[AggDef]) -> EsResult<()> {
                     if matches!(l.of, V::Null) {
                         continue;
                     }
-                    let v = l.of.freeze(WIDE_BYTES).map_err(|e| def.explain(Which::Map, e))?;
+                    let v = l.of.freeze(WIDE_BYTES)?;
                     if let Ok(mut to) = l.to.lock() {
                         *to = Some(v);
                     }
@@ -212,16 +224,10 @@ pub(super) fn settle(defs: &[AggDef]) -> EsResult<()> {
 const WIDE_BYTES: usize = 4 << 30;
 
 impl ScriptDef {
-    fn explain(&self, which: Which, e: EsError) -> EsError {
-        let s = self.script(which);
-        explained(e, s["source"].as_str().or(s.as_str()).unwrap_or_default(), "painless")
-    }
-
     /// The init script on a new state.
     fn init(&self, state: &V) -> EsResult<()> {
         if self.init.is_some() {
-            let out = self.run(Which::Init, "state", state.clone());
-            out.map_err(|e| self.explain(Which::Init, e))?;
+            self.run(Which::Init, "state", state.clone())?;
         }
         Ok(())
     }
@@ -233,11 +239,9 @@ impl ScriptDef {
     /// The map script over a segment.
     pub(super) fn bind(&self, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound> {
         let ready = self.ready(Which::Map)?;
-        let text = self.map["source"].as_str().or(self.map.as_str()).unwrap_or_default();
         // (the documents of a segment share the parameters, as in Elasticsearch)
         let params = V::from_json(&self.params_of(Which::Map));
-        Bound::new((ready.prog.clone(), text), params, &self.names, ctx, st, false)
-            .map_err(|e| self.explain(Which::Map, e))
+        Bound::new(ready.prog.clone(), params, &self.names, ctx, st, false)
     }
 
     fn script(&self, which: Which) -> &J {
@@ -256,7 +260,7 @@ impl ScriptDef {
             return Ok(r);
         }
         let r = std::rc::Rc::new(Ready {
-            prog: crate::painless::parse(self.script(which))?.0.into(),
+            prog: crate::painless::parsed_for(self.script(which), which.context())?.0,
             params: std::cell::RefCell::new(None),
         });
         if KEEPERS.get() > 0 {
@@ -309,7 +313,7 @@ fn run_map(def: &ScriptDef, state: &V, waiting: &mut Vec<MapRow>) -> EsResult<()
                 crate::memgov::check_search("scripted_metric")?;
                 crate::util::in_time();
             }
-            let mut doc = crate::painless::Table::hashed();
+            let mut doc = Vec::new();
             for (i, vals) in vals {
                 let vals = vals.into_iter().map(|c| match c {
                     Cell::B(b) => V::Bool(b),
@@ -318,16 +322,16 @@ fn run_map(def: &ScriptDef, state: &V, waiting: &mut Vec<MapRow>) -> EsResult<()
                     Cell::S(s) => V::Str(std::rc::Rc::from(s.as_str())),
                 });
                 if let Some(name) = def.fields.get(i as usize) {
-                    doc.insert(name.as_str(), V::list(vals.collect()));
+                    doc.push((name.clone(), vals.collect()));
                 }
             }
             let vars = vec![
                 ("state", state.clone()),
-                ("doc", V::map(doc)),
+                ("doc", V::doc(Record::of(doc, def.fields.clone()))),
                 ("_score", V::Num(score as f64)),
                 ("params", params.clone()),
             ];
-            prog.run_on(vars, &def.fields)?;
+            prog.run_on(vars)?;
         }
         Ok(())
     })
@@ -614,17 +618,17 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 return Err(EsError::x_content(format!("[{{pos}}] [{kind}] unknown field [{k}]")).at_key(k));
             }
             no_subs()?;
-            let script = |key: &str, java: &str| -> EsResult<J> {
+            let script = |key: &str, java: &str, which: Which| -> EsResult<J> {
                 match v.get(key) {
                     Some(x) if !x.is_null() => {
-                        crate::painless::parse(x)?;
+                        crate::painless::parsed_for(x, which.context())?;
                         Ok(x.clone())
                     }
                     _ => Err(EsError::illegal(format!("[{java}] must not be null: [{name}]"))),
                 }
             };
             let init = match v.get("init_script") {
-                Some(x) if !x.is_null() => Some(script("init_script", "initScript")?),
+                Some(x) if !x.is_null() => Some(script("init_script", "initScript", Which::Init)?),
                 _ => None,
             };
             // (`map_script` is an argument of the constructing parser; the other two are checked when the
@@ -632,21 +636,21 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             if v.get("map_script").is_none_or(|x| x.is_null()) {
                 return Err(EsError::request("Required [map_script]"));
             }
-            let map = script("map_script", "mapScript")?;
-            let optional = |key: &str, java: &str| -> EsResult<J> {
+            let map = script("map_script", "mapScript", Which::Map)?;
+            let optional = |key: &str, java: &str, which: Which| -> EsResult<J> {
                 match v.get(key) {
-                    Some(x) if !x.is_null() => script(key, java),
+                    Some(x) if !x.is_null() => script(key, java, which),
                     _ => Ok(J::Null),
                 }
             };
-            let combine = optional("combine_script", "combineScript")?;
-            let reduce = optional("reduce_script", "reduceScript")?;
+            let combine = optional("combine_script", "combineScript", Which::Combine)?;
+            let reduce = optional("reduce_script", "reduceScript", Which::Reduce)?;
             let params = match v.get("params") {
                 None | Some(J::Null) => J::Object(Map::new()),
                 Some(p @ J::Object(_)) => p.clone(),
                 Some(_) => return Err(EsError::parsing(format!("[{name}] params must be an object"))),
             };
-            let (prog, own) = crate::painless::parse(&map)?;
+            let (prog, own) = crate::painless::parsed_for(&map, Which::Map.context())?;
             let names = Names::of(prog.doc_reads(), &[&own, &params]);
             static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             SDef::Scripted(ScriptDef {
@@ -741,12 +745,31 @@ pub(super) fn new_state(x: &SDef) -> SSt {
     }
 }
 
+/// An error of a script that goes with the values of a shard, and back. (A node of version 1.3 sends its reason only.)
+fn told(e: EsError) -> String {
+    json!({"__script": e.typ, "reason": e.reason, "extra": Map::from_iter(e.extra)}).to_string()
+}
+
+fn failure(s: &str) -> EsError {
+    match serde_json::from_str::<J>(s) {
+        Ok(mut j) if j["__script"].is_string() => {
+            let text = |v: &J| v.as_str().unwrap_or_default().to_string();
+            let mut e = EsError::new(400, &text(&j["__script"]), text(&j["reason"]));
+            if let J::Object(o) = j["extra"].take() {
+                e.extra = o.into_iter().collect();
+            }
+            e
+        }
+        _ => EsError::new(400, "script_exception", s),
+    }
+}
+
 /// The combine script of a root aggregation, on the state where it is: only its result leaves the thread.
 pub(super) fn combine_here(x: &SDef, s: &mut SSt) -> EsResult<()> {
     if let (SDef::Scripted(def), SSt::Scripted { state, init, parts, .. }) = (x, s) {
         let v = state.begin(def)?;
         *init = true;
-        parts.push(def.combine(v).map_err(|e| def.explain(Which::Combine, e))?);
+        parts.push(def.combine(v)?);
         *state = State::default();
     }
     Ok(())
@@ -794,7 +817,7 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
     match out {
         Ok(v) => parts.push(v),
         Err(e) if busy(&e) => *error = Some(format!("{BUSY}{}", e.reason)),
-        Err(e) => *error = Some(e.reason),
+        Err(e) => *error = Some(told(e)),
     }
 }
 
@@ -809,7 +832,7 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
     if let Some(e) = error {
         return Err(match e.strip_prefix(BUSY) {
             Some(e) => EsError::new(429, "circuit_breaking_exception", e),
-            None => def.explain(Which::Combine, EsError::new(400, "script_exception", e)),
+            None => failure(&e),
         });
     }
     let states = V::list(parts.into_iter().map(Frozen::thaw).collect());
@@ -818,7 +841,7 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
         .and_then(|v| v.checked_json())
         .map_err(|e| match e.status {
             429 => e,
-            _ => EsError::reduce_failure(def.explain(Which::Reduce, e)),
+            _ => EsError::reduce_failure(e),
         })?;
     Ok(json!({ "value": v }))
 }
@@ -948,7 +971,7 @@ pub(super) fn collect(
             map.go(row, score)?;
             map.step()
         });
-        out.map_err(|e| def.explain(Which::Map, e))?;
+        out?;
         return Ok(());
     }
     collect_plain(x, s, cols, row);

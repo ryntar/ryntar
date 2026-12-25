@@ -170,6 +170,7 @@ mod retrievers;
 mod rewrite;
 mod rights;
 mod routes;
+mod rowscript;
 mod runtime;
 mod s3;
 mod scope;
