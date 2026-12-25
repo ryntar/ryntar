@@ -2714,6 +2714,9 @@ impl Clause for TextClause {
                 common = Some(cs.swap_remove(i));
             }
         }
+        if common.is_none() && terms.iter().map(|t| t.df()).sum::<u64>() > u64::from(self.rows) / 16 {
+            return count_any(cs, deletes, self.rows).map(Some);
+        }
         // (the parts without a row of any term are passed over)
         while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < self.rows) {
             crate::util::paced(1024);
@@ -2806,6 +2809,36 @@ impl Ord for Entry {
     fn cmp(&self, o: &Self) -> std::cmp::Ordering {
         o.score.total_cmp(&self.score).then(self.doc.cmp(&o.doc))
     }
+}
+
+/// How many rows that are not in `deletes` one of the cursors has, where they have many: with a byte per row.
+fn count_any(
+    mut cs: Vec<crate::textfmt::PostingsCursor<'_>>,
+    deletes: Option<&RoaringBitmap>,
+    rows: u32,
+) -> EsResult<u64> {
+    const ROWS: usize = 1 << 16;
+    let mut has = Box::new([0u8; ROWS]);
+    let mut n = 0u64;
+    while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < rows) {
+        crate::util::paced(1024);
+        let lo = at - at % ROWS as u32;
+        let hi = lo.saturating_add(ROWS as u32).min(rows);
+        for c in &mut cs {
+            c.set_bytes(hi, &mut has);
+        }
+        for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
+            has[(d - lo) as usize] = 0;
+        }
+        // (at most 128 ones fit a byte)
+        n += has
+            .chunks(128)
+            .map(|c| u64::from(c.iter().fold(0u8, |n, x| n + x)))
+            .sum::<u64>();
+        has.fill(0);
+    }
+    cs.iter().try_for_each(|c| c.status())?;
+    Ok(n)
 }
 
 /// The exact live rows of one term's postings: its document frequency less the deleted rows holding it.

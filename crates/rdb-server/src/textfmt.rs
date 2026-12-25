@@ -1450,17 +1450,10 @@ impl<'a> PostingsCursor<'a> {
     /// Sets bit `d - base` of `words` for the current document and the later ones before `hi`, where the cursor then is.
     /// (It is good for nothing else after that: the frequencies are not read.)
     pub fn set_bits(&mut self, base: u32, hi: u32, words: &mut [u64]) {
-        while self.doc < hi {
-            let docs = &self.docs[self.i..self.n];
-            let whole = docs[docs.len() - 1] < hi;
-            let k = if whole {
-                docs.len()
-            } else {
-                docs.partition_point(|&d| d < hi)
-            };
+        self.runs_before(hi, |docs| {
             // (a word is written once for all its neighbours: of a frequent term several are in one)
             let (mut at, mut bits) = (0, 0u64);
-            for &d in &docs[..k] {
+            for &d in docs {
                 let d = d - base;
                 if (d / 64) as usize != at {
                     words[at] |= bits;
@@ -1469,6 +1462,28 @@ impl<'a> PostingsCursor<'a> {
                 bits |= 1 << (d % 64);
             }
             words[at] |= bits;
+        });
+    }
+
+    /// Sets the byte `row % ROWS` of every document before `hi` from the current one on, the end of the part of `ROWS`
+    /// rows it is in, and moves to the first after it. Where the documents are close to each other this is faster than
+    /// bits, of which each waits for the one before it.
+    pub fn set_bytes<const ROWS: usize>(&mut self, hi: u32, bytes: &mut [u8; ROWS]) {
+        self.runs_before(hi, |docs| docs.iter().for_each(|&d| bytes[d as usize % ROWS] = 1));
+    }
+
+    /// Gives `f` the documents before `hi` from the current one on, a block at a time, without their frequencies.
+    #[inline]
+    fn runs_before(&mut self, hi: u32, mut f: impl FnMut(&[u32])) {
+        while self.doc < hi {
+            let docs = &self.docs[self.i..self.n];
+            let whole = docs[docs.len() - 1] < hi;
+            let k = if whole {
+                docs.len()
+            } else {
+                docs.partition_point(|&d| d < hi)
+            };
+            f(&docs[..k]);
             if !whole {
                 self.i += k;
                 self.doc = self.docs[self.i];
