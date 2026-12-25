@@ -312,6 +312,13 @@ fn index_mut<'a>(s: &'a mut CState, name: &str) -> Option<&'a mut IndexMeta> {
     s.indices.get_mut(name).map(Arc::make_mut)
 }
 
+/// The settings that a change of settings names, as [`Settings::update`] reads them.
+fn names_of(update: &J) -> BTreeMap<String, J> {
+    let mut flat = BTreeMap::new();
+    crate::mapping::flatten_settings("", update.get("settings").unwrap_or(update), &mut flat);
+    flat
+}
+
 /// What stands at `key` of a command, taken out of it: a command may be large, and nobody can refuse it here.
 fn take(c: &mut J, key: &str) -> J {
     c.get_mut(key).map_or(J::Null, J::take)
@@ -400,6 +407,14 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             }
             J::Bool(!other)
         }
+        // (`uuid`: an index made with the name since is another one)
+        "mapping_merge"
+            if c["uuid"]
+                .as_str()
+                .is_some_and(|u| s.indices.get(&name).is_none_or(|im| im.uuid != u)) =>
+        {
+            json!({"error": "no index", "index": name})
+        }
         // (`over`: a mapping made of the one that was seen there; another one meanwhile, and nothing changes)
         "mapping_merge"
             if c["over"]
@@ -433,7 +448,7 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                 }
                 J::Bool(true)
             }
-            _ => json!({"error": "no index"}),
+            _ => json!({"error": "no index", "index": name}),
         },
         "settings_update" => {
             let u = take(&mut c, "update");
@@ -442,6 +457,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             // (one index, from a node that does not know that all masters are of form 2: the limit is not looked at, as one
             // of them might not)
             let several = serde_json::from_value::<Vec<String>>(take(&mut c, "names")).ok();
+            // (`uuids`: those of `names`, of masters of form 4)
+            let uuids = serde_json::from_value::<Vec<String>>(take(&mut c, "uuids")).ok();
+            for (name, uuid) in several.iter().flatten().zip(uuids.iter().flatten()) {
+                if s.indices.get(name).is_none_or(|im| im.uuid != *uuid) {
+                    return json!({"error": "no index", "index": name});
+                }
+            }
             if let Some(names) = &several {
                 let more = replicas.map_or(0, |r| more_copies(s, names, r));
                 if let Some(reason) = (more > 0).then(|| over_shard_limit(s, more)).flatten() {
@@ -453,6 +475,12 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                 if let Some(im) = index_mut(s, name) {
                     if let Some(r) = replicas {
                         im.replicas = r as u32;
+                    }
+                    if uuids.is_some() {
+                        // (a setting that is changed all the time would make the index longer for ever)
+                        let new = names_of(&u);
+                        im.settings_updates
+                            .retain(|was| !names_of(was).keys().all(|k| new.contains_key(k)));
                     }
                     im.settings_updates.push(u.clone());
                 }
@@ -476,10 +504,14 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                 im.analysis_files = files;
                 J::Bool(true)
             }
-            _ => json!({"error": "no index"}),
+            _ => json!({"error": "no index", "index": name}),
         },
         "alias_changes" => {
             let gone = take(&mut c, "delete");
+            // (`unique`: from masters that all look at it)
+            if let Some(a) = (c["unique"] == true).then(|| alias_taken(s, &c, &gone)).flatten() {
+                return json!({"error": "taken", "alias": a});
+            }
             change_aliases_in(s, c);
             for i in gone.as_array().into_iter().flatten() {
                 // (names alone from nodes of an older version; an index made with the name since stays)
@@ -2911,8 +2943,9 @@ const WIRE: u64 = 2;
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
 /// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
 /// fields without a column, one more index for a stream as it is by then. 3: mappings that expect the one they were made
-/// of (1.3.2).
-const STATE_FORM: u64 = 3;
+/// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, and changes of aliases that look
+/// for an index of the name (1.4).
+const STATE_FORM: u64 = 4;
 
 fn other_wire(node: &str) -> EsError {
     EsError::new(
@@ -4294,6 +4327,20 @@ fn name_taken(s: &CState, index: &str, changes: &J) -> Option<String> {
         .next()
 }
 
+/// The first alias that `alias_changes` would make with the name of an index or a data stream; `gone`: the indices that go
+/// with the same command.
+fn alias_taken(s: &CState, changes: &J, gone: &J) -> Option<String> {
+    let goes = |a: &str| gone.as_array().into_iter().flatten().any(|i| i[0] == a);
+    let index = |a: &str| s.indices.contains_key(a) && !goes(a);
+    let made = changes["set"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x[0].as_str());
+    let mut taken = made.filter(|a| index(a) || crate::datastream::is_in(&s.meta, a));
+    taken.next().map(String::from)
+}
+
 fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
     // (a bulk may have written into other indices before this one: what is made of the templates may end even then)
     let (meta, moves) = crate::api::guarded_reading(|| {
@@ -4530,9 +4577,12 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
         all: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         over: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuid: Option<&'a str>,
     }
     let all = n.masters_know(2);
     let compared = n.masters_know(3);
+    let named = n.masters_know(4);
     let seen = n.sm.get();
     // (every index takes it, and there is memory for all of them, before the first is changed. The columns are those of
     // the masters: this node may have the state that comes before)
@@ -4557,6 +4607,7 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
             replace: copy,
             all,
             over: over.as_deref(),
+            uuid: named.then_some(i.uuid.as_str()),
         })
         .collect();
     // (in memory, and as text)
@@ -4597,6 +4648,8 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
     }
     drop(state);
     let end = Instant::now() + Duration::from_secs(30);
+    // (an index that is gone does not hold back the others)
+    let mut gone = Ok(());
     for (k, part) in parts.iter().enumerate() {
         loop {
             // (the masters merge it into what they have by then)
@@ -4610,11 +4663,11 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
                     std::thread::sleep(Duration::from_millis(250))
                 }
                 Ok(r) if r["error"] == "changed" => return Ok(false),
-                r => break r.map(|_| ())?,
+                r => break gone = gone.and(applied(&r?)),
             }
         }
     }
-    Ok(true)
+    gone.map(|()| true)
 }
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
@@ -4639,7 +4692,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     }
     crate::api::check_copies(&b, list.len())?;
     // (the nodes are waited for once, not for each index)
-    let done = propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), &b);
+    let done = propose_settings(n, &list, &b);
     n.catch_up();
     done?;
     ok(json!({"acknowledged": true}))
@@ -4654,7 +4707,7 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(update)?;
     }
-    propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), update)?;
+    propose_settings(n, list, update)?;
     n.catch_up();
     Ok(())
 }
@@ -4663,7 +4716,8 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
 /// other as long as a master may be of a version that knows only that). More replicas count against the limit of shards,
 /// as in Elasticsearch: here, and in the one change where it is applied (two at once cannot pass it then). The caller
 /// waits for the nodes ([`Node::catch_up`]).
-fn propose_settings(n: &Node, names: Vec<String>, update: &J) -> EsResult<()> {
+fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
+    let names: Vec<String> = list.iter().map(|i| i.name.clone()).collect();
     #[derive(Serialize)]
     struct Update<'a> {
         op: &'static str,
@@ -4671,6 +4725,8 @@ fn propose_settings(n: &Node, names: Vec<String>, update: &J) -> EsResult<()> {
         name: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         names: Option<&'a [String]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uuids: Option<Vec<&'a str>>,
         update: &'a J,
     }
     if let Some(r) = replicas_of(update) {
@@ -4680,25 +4736,29 @@ fn propose_settings(n: &Node, names: Vec<String>, update: &J) -> EsResult<()> {
             return Err(shard_limit_error(&reason));
         }
     }
-    let send = |name: Option<&str>, names: Option<&[String]>| {
+    let uuids = n
+        .masters_know(4)
+        .then(|| list.iter().map(|i| i.uuid.as_str()).collect());
+    let send = |name: Option<&str>, names: Option<&[String]>, uuids: Option<Vec<&str>>| {
         let r = n.propose(Update {
             op: "settings_update",
             name,
             names,
+            uuids,
             update,
         })?;
         match r["error"].as_str() {
             Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
-            _ => Ok(()),
+            _ => applied(&r),
         }
     };
     if names.is_empty() {
         return Ok(());
     }
     if n.masters_know(2) {
-        return send(None, Some(&names));
+        return send(None, Some(&names), uuids);
     }
-    names.iter().try_for_each(|name| send(Some(name), None))
+    names.iter().try_for_each(|name| send(Some(name), None, None))
 }
 
 fn shard_limit_error(reason: &str) -> EsError {
@@ -4729,7 +4789,7 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     let list = n.server.cat().resolve(expr, false)?;
     let told = |i: &Arc<Index>| json!({"name": i.name, (if on { "blocked" } else { "unblocked" }): true});
     let out: Vec<J> = list.iter().map(told).collect();
-    propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), &update)?;
+    propose_settings(n, &list, &update)?;
     n.catch_up();
     if on {
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
@@ -4744,7 +4804,7 @@ fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
     for i in n.server.cat().resolve(expr, false)? {
         let (names, files) = i.reread_analysis_files()?;
         if !names.is_empty() {
-            n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?;
+            applied(&n.propose_sync(json!({"op": "analysis_files", "name": i.name, "uuid": i.uuid, "files": files}))?)?;
         }
         let state = n.sm.get();
         let routing = state.indices.get(&i.name).into_iter().flat_map(|m| &m.routing);
@@ -4757,6 +4817,9 @@ fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
 /// A change of the state that the leader did not make is an error.
 fn applied(r: &J) -> EsResult<()> {
     match r["error"].as_str() {
+        // (an index that was deleted meanwhile, or made anew)
+        Some("no index") => Err(EsError::index_not_found(r["index"].as_str().unwrap_or("_unknown"))),
+        Some("taken") if r["alias"].is_string() => Err(crate::api::alias_name_taken(r["alias"].as_str().unwrap_or(""))),
         Some(e) => Err(EsError::new(
             503,
             "process_cluster_event_exception",
@@ -4798,7 +4861,11 @@ pub(crate) fn change_aliases(
         applied(&n.propose_sync(json!({"op": "set_aliases", "aliases": after}))?)?;
         return delete_these(n, gone.iter().map(|i| &**i));
     }
-    applied(&n.propose_sync(json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete}))?)?;
+    let mut c = json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete});
+    if n.masters_know(4) {
+        c["unique"] = true.into();
+    }
+    applied(&n.propose_sync(c)?)?;
     for i in gone {
         drop_objects(n, &i.uuid);
     }
@@ -5636,6 +5703,8 @@ struct MappingMerge<'a> {
     /// with the fields that have no column: masters before form 2 ([`STATE_FORM`]) would leave them out, and the states
     /// of the masters would differ
     all: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uuid: Option<&'a str>,
 }
 
 /// The fields that documents add to the mapping of an index, found on a copy of it.
@@ -5734,12 +5803,13 @@ impl NewFields {
             // (see `mapping::fix_columns` for those without columns)
             if all || learned.columns_over(&self.known) {
                 drop(self);
-                n.propose_sync(MappingMerge {
+                applied(&n.propose_sync(MappingMerge {
                     op: "mapping_merge",
                     name,
                     mapping: &learned,
                     all,
-                })?;
+                    uuid: n.masters_know(4).then_some(index.uuid.as_str()),
+                })?)?;
             }
         }
         Ok(())
@@ -7308,6 +7378,82 @@ mod tests {
         assert!(!is_own(&json!({"error": "exists", "uuid": "u"}), "v"));
     }
 
+    /// An index that was deleted and made again is not the one that a change of a mapping or of settings meant.
+    #[test]
+    fn changes_know_the_index_they_were_made_for() {
+        let mut s = state_with_shard();
+        let mut other = IndexMeta::clone(&s.indices["x"]);
+        other.uuid = "w".into();
+        s.indices.insert("y".into(), Arc::new(other));
+        let m = json!({"properties": {"a": {"type": "keyword"}}});
+        let m = serde_json::to_value(Mapping::from_json(&m).unwrap()).unwrap();
+        let merge = |u: &str| json!({"op": "mapping_merge", "name": "x", "uuid": u, "mapping": m, "all": true});
+        let set = |u: &str, update: J| json!({"op": "settings_update", "names": ["y", "x"], "uuids": ["w", u], "update": update});
+        let no = json!({"error": "no index", "index": "x"});
+        assert_eq!(apply_cmd(&mut s, &merge("another")), no);
+        assert_eq!(
+            apply_cmd(&mut s, &set("another", json!({"index.number_of_replicas": 0}))),
+            no
+        );
+        let gone = json!({"op": "mapping_merge", "name": "z", "uuid": "u", "mapping": m});
+        assert_eq!(apply_cmd(&mut s, &gone)["index"], "z");
+        for i in s.indices.values() {
+            assert!(i.mapping.fields.is_empty() && i.settings_updates.is_empty() && i.replicas == 1);
+        }
+        assert_eq!(apply_cmd(&mut s, &merge("u")), true);
+        assert_eq!(s.indices["x"].mapping.fields.len(), 1);
+
+        // a change takes the place of those it covers, and the settings are what they would be with all of them
+        let changes = [
+            json!({"index": {"refresh_interval": "5s", "number_of_replicas": 0}}),
+            json!({"settings": {"index.refresh_interval": "-1"}}),
+            json!({"refresh_interval": null}),
+            json!({"index.max_result_window": 7, "index.blocks.write": true}),
+            json!({"index.blocks.*": null}),
+            json!({"index.blocks.write": true}),
+            json!({"index": {"refresh_interval": "2s"}}),
+        ];
+        let mut all = IndexMeta::clone(&s.indices["x"]);
+        for c in &changes {
+            assert_eq!(apply_cmd(&mut s, &set("u", c.clone())), true);
+            all.settings_updates.push(c.clone());
+            all.replicas = 0;
+            let (now, whole) = (settings_for(&s.indices["x"]).unwrap(), settings_for(&all).unwrap());
+            assert_eq!((&now.raw, &now.refresh_interval), (&whole.raw, &whole.refresh_interval));
+            assert_eq!(
+                (now.max_result_window, now.replicas),
+                (whole.max_result_window, whole.replicas)
+            );
+        }
+        assert_eq!(s.indices["x"].settings_updates.len(), 5);
+        // (of a node that does not know that all masters do so)
+        let old = json!({"op": "settings_update", "names": ["x"], "update": changes[6]});
+        apply_cmd(&mut s, &old);
+        assert_eq!(s.indices["x"].settings_updates.len(), 6);
+    }
+
+    /// An alias does not get the name of an index that came between the look at the catalog and the command.
+    #[test]
+    fn an_alias_and_an_index_do_not_share_a_name() {
+        let mut s = state_with_shard();
+        let mut other = IndexMeta::clone(&s.indices["x"]);
+        other.uuid = "w".into();
+        s.indices.insert("y".into(), Arc::new(other));
+        let set = |a: &str| json!([a, "x", AliasMeta::default()]);
+        let c = |a: &str, gone: J| json!({"op": "alias_changes", "unique": true, "set": [set("free"), set(a)], "remove": [], "delete": gone});
+        assert_eq!(
+            apply_cmd(&mut s, &c("y", json!([]))),
+            json!({"error": "taken", "alias": "y"})
+        );
+        assert!(s.aliases.is_empty());
+        let stream = json!({"op": "meta_put", "section": crate::datastream::SECTION, "name": "ds", "body": {}});
+        apply_cmd(&mut s, &stream);
+        assert_eq!(apply_cmd(&mut s, &c("ds", json!([])))["error"], "taken");
+        // (the index goes with the same command, as `remove_index` of `_aliases` asks)
+        assert_eq!(apply_cmd(&mut s, &c("y", json!([["y", "w"]]))), true);
+        assert!(s.aliases["y"].contains_key("x") && !s.indices.contains_key("y"));
+    }
+
     #[test]
     fn analysis_files_travel_with_the_index_and_are_not_shown() {
         let mut s = state_with_shard();
@@ -7494,7 +7640,7 @@ mod tests {
             json!({"op": "mapping_merge", "name": name, "mapping": m})
         };
         let many = json!({"op": "many", "cmds": [merge("gone", "a"), merge("x", "b")]});
-        assert_eq!(apply_cmd(&mut s, &many)["error"], "no index");
+        assert_eq!(apply_cmd(&mut s, &many), json!({"error": "no index", "index": "gone"}));
         assert!(serde_json::to_string(&s.indices["x"].mapping)
             .unwrap()
             .contains("\"b\""));
