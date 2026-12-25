@@ -35,3 +35,16 @@ loses something.
 **Consequences.** What a client is told is written outlives a crash. Writes of single documents wait for the disk, as they do
 in Elasticsearch; see `scripts/journal/speed.py`. `scripts/journal/kill.py` kills a server under load and compares every
 acknowledged document. In cluster mode nothing changes.
+
+**Measured** 2026-12-25 on `hp` (4 cores of 2012, a SATA SSD), documents of geonames, medians, `speed.py`:
+
+| Documents a second | without a journal (1.3.2) | journal | Elasticsearch 9.5.7 |
+|---|---|---|---|
+| one document, 1 client | 4763 | 722 | 168 |
+| one document, 16 clients | 5561 | 3567 | 1232 |
+| bulk of 100, 4 clients | 86177 | 32108 | 22148 |
+| bulk of 5000, 4 clients | 87938 | 82537 | 51704 |
+
+The first two columns are from one run in turns, 3 rounds; Elasticsearch ran in turns with the journal in another one, 4
+rounds, where the journal had 681, 2301, 30626 and 93720. Without the compression of the batches (lz4) the journal was
+slower in each of the four loads.

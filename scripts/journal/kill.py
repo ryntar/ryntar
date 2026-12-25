@@ -15,7 +15,7 @@ CLIENTS = 8
 
 def start():
     log = open(data + ".log", "ab")
-    p = subprocess.Popen([binary, "--data-dir", data, "--http-addr", f"127.0.0.1:{port}", "--memory-limit", "1GB"], stdout=log, stderr=log)
+    p = subprocess.Popen([binary, "--data-dir", data, "--http-addr", f"127.0.0.1:{port}", "--memory-limit", os.environ.get("MEMORY", "1GB")], stdout=log, stderr=log)
     t = time.time()
     while True:
         try:
