@@ -39,6 +39,7 @@ impl Op {
         64 + self.id.len() + doc.map_or(0, |(s, r)| s.len() + r.as_ref().map_or(0, |r| r.len()))
     }
 
+    /// Everything but the source, which is written behind it.
     fn put(&self, out: &mut Vec<u8>) {
         let text = |out: &mut Vec<u8>, b: &[u8]| {
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
@@ -57,8 +58,12 @@ impl Op {
             if let Some(r) = routing {
                 text(out, r.as_bytes());
             }
-            text(out, source);
+            out.extend_from_slice(&(source.len() as u32).to_le_bytes());
         }
+    }
+
+    fn source(&self) -> &[u8] {
+        self.doc.as_ref().map_or(&[], |d| &d.0)
     }
 
     /// The operation `b` begins with, which goes on behind it.
@@ -393,6 +398,11 @@ impl Journal {
         q.added += 1;
     }
 
+    /// Whether there is nothing to look after.
+    pub fn is_empty(&self) -> bool {
+        self.size().0 == 0 && !self.has_failed() && lock(&self.queue).ops.is_empty()
+    }
+
     /// Whether so much waits that it should be written, synced or not.
     pub fn is_much(&self) -> bool {
         lock(&self.queue).bytes >= PIECE
@@ -475,16 +485,21 @@ impl Journal {
             return Ok(());
         };
         let mut buf: Vec<u8> = Vec::new();
-        let put = |open: &mut Open, buf: &mut Vec<u8>| -> EsResult<()> {
-            let n = u32::try_from(buf.len() - BATCH)
+        // (`large`: a source that is written from where it is, behind the others: a copy of it may be more than the memory
+        // has left)
+        let put = |open: &mut Open, buf: &mut Vec<u8>, large: &[u8]| -> EsResult<()> {
+            let n = u32::try_from(buf.len() - BATCH + large.len())
                 .map_err(|_| EsError::new(413, "content_too_long_exception", "an operation of more than 4 GB"))?;
             buf[..8].copy_from_slice(&open.mark);
             buf[8..12].copy_from_slice(&n.to_le_bytes());
             buf[16..24].copy_from_slice(&open.synced.to_le_bytes());
-            let sum = crc32fast::hash(&buf[16..]);
-            buf[12..16].copy_from_slice(&sum.to_le_bytes());
+            let mut sum = crc32fast::Hasher::new();
+            sum.update(&buf[16..]);
+            sum.update(large);
+            buf[12..16].copy_from_slice(&sum.finalize().to_le_bytes());
             open.file.write_all(buf)?;
-            open.len += buf.len() as u64;
+            open.file.write_all(large)?;
+            open.len += (buf.len() + large.len()) as u64;
             buf.clear();
             Ok(())
         };
@@ -494,12 +509,18 @@ impl Journal {
             }
             op.put(&mut buf);
             open.upto.note(op);
+            let source = op.source();
+            if source.len() >= PIECE / 4 {
+                put(open, &mut buf, source)?;
+                continue;
+            }
+            buf.extend_from_slice(source);
             if buf.len() >= PIECE {
-                put(open, &mut buf)?;
+                put(open, &mut buf, &[])?;
             }
         }
         if !buf.is_empty() {
-            put(open, &mut buf)?;
+            put(open, &mut buf, &[])?;
         }
         if sync && open.synced < open.len {
             open.file.sync()?;
@@ -688,7 +709,7 @@ mod tests {
             seq_no,
             version: seq_no + 1,
             id: id.into(),
-            doc: text.map(|t| (Arc::from(t.as_bytes()), (seq_no % 2 == 0).then(|| "r".into()))),
+            doc: text.map(|t| (Arc::from(t.as_bytes()), seq_no.is_multiple_of(2).then(|| "r".into()))),
         }
     }
 
@@ -798,6 +819,23 @@ mod tests {
         assert!(open(&st).is_err());
     }
 
+    /// A large source is not copied on its way; it is read as any other, also from between small ones.
+    #[test]
+    fn large_documents() {
+        let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+        let text = "x".repeat(3 * PIECE);
+        let ops: Vec<Op> = [&text[..], "small", &text[..PIECE / 4], "small", &text[..PIECE / 4 - 1]]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| op(0, i as u64, "a", Some(t)))
+            .collect();
+        let (j, _) = open(&st).unwrap();
+        put(&j, &ops);
+        j.keep_files();
+        drop(j);
+        assert!(open(&st).unwrap().1 == ops);
+    }
+
     #[test]
     fn requests_that_wait_are_synced_together() {
         struct Slow(MemStorage, Arc<AtomicU64>);
@@ -841,7 +879,7 @@ mod tests {
         let syncs = Arc::new(AtomicU64::new(0));
         let st: Arc<dyn Storage> = Arc::new(Slow(MemStorage::new(), syncs.clone()));
         let (j, _) = open(&st).unwrap();
-        std::thread::scope(|s| {
+        cdb_common::thread::scope(|s| {
             for t in 0..16u64 {
                 let j = &j;
                 s.spawn(move || {

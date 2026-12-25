@@ -5211,7 +5211,9 @@ impl Index {
     /// What the journal needs now and then: a sync of asynchronous writes, a refresh where it has grown too large or
     /// could not be written, and an end of the files nobody needs.
     pub fn tend_journal(&self) -> EsResult<()> {
-        let Some(j) = self.journal.get() else { return Ok(()) };
+        let Some(j) = self.journal.get().filter(|j| !j.is_empty()) else {
+            return Ok(());
+        };
         let (wait_for, every, most) = {
             let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
             (s.synced_writes(), s.sync_interval(), s.journal_most())

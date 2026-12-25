@@ -2543,7 +2543,7 @@ impl Settings {
     }
 
     fn journal_setting(&self, name: &str) -> Option<&str> {
-        self.raw.get(&format!("index.translog.{name}")).and_then(J::as_str)
+        self.raw.get(format!("index.translog.{name}")).and_then(J::as_str)
     }
 
     /// `index.translog.durability`: a write is on the disk before it is acknowledged.

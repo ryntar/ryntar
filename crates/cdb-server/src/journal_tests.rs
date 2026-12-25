@@ -1,12 +1,12 @@
 //! Crashes of a single node: a copy of the data directory as it is at one moment is what a server that ends there leaves.
 //! A new server on the copy has every write that was acknowledged.
 use crate::api::{Server, ServerConf};
+use crate::btree::BTreeMap;
 use crate::http::Request;
 use cdb_common::sync::Arc;
 use cdb_format::cache::BlockCache;
 use cdb_format::storage::{FaultyStorage, LocalFs, Storage};
 use serde_json::{json, Value as J};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 struct Dir(PathBuf);
@@ -409,7 +409,7 @@ fn clients_side_by_side() {
     s.ok("PUT", "/t", json!({"settings": {"number_of_shards": 3}}));
     let gate = std::sync::RwLock::new(());
     let done = std::sync::Mutex::new(BTreeMap::<String, u64>::new());
-    std::thread::scope(|sc| {
+    cdb_common::thread::scope(|sc| {
         for c in 0..6u64 {
             let (s, gate, done) = (&s, &gate, &done);
             sc.spawn(move || {
