@@ -105,8 +105,10 @@ impl Pred {
                     && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
             Pred::Shape(o) => {
-                let (y, x) = geo::quantize(y, x);
-                o.holds(y, x)
+                !o.is_far(y, x) && {
+                    let (y, x) = geo::quantize(y, x);
+                    o.holds(y, x)
+                }
             }
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
             Pred::Hex(cell) => {

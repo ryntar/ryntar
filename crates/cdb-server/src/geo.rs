@@ -273,9 +273,59 @@ fn on_edge(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> bool {
     on_seg(a, b, p) && orient(a, b, p) == 0.0
 }
 
+/// What an edge is to a point.
+#[derive(PartialEq)]
+enum Beside {
+    /// the point is on it
+    On,
+    /// it is passed on the way from the point to the east
+    East,
+    Not,
+}
+
+/// Most edges are told apart by their bounds alone.
+#[inline]
+fn passed(a: (f64, f64), b: (f64, f64), x: f64, y: f64) -> Beside {
+    let (above_a, above_b) = (a.1 > y, b.1 > y);
+    if above_a && above_b || a.1 < y && b.1 < y || x > a.0.max(b.0) {
+        return Beside::Not;
+    }
+    let passes = above_a != above_b;
+    if x >= a.0.min(b.0) {
+        if orient(a, b, (x, y)) == 0.0 {
+            return Beside::On;
+        }
+        // (as `point_in_ring` has it)
+        if !passes || x >= (a.0 - b.0) * (y - b.1) / (a.1 - b.1) + b.0 {
+            return Beside::Not;
+        }
+    }
+    if passes {
+        Beside::East
+    } else {
+        Beside::Not
+    }
+}
+
+/// [`on_ring`] or [`point_in_ring`], in one go.
+fn on_or_in_ring(x: f64, y: f64, ring: &[(f64, f64)]) -> bool {
+    if let [q] = ring {
+        return (x, y) == *q;
+    }
+    let mut inside = false;
+    for w in ring.windows(2) {
+        match passed(w[0], w[1], x, y) {
+            Beside::On => return true,
+            Beside::East => inside = !inside,
+            Beside::Not => {}
+        }
+    }
+    inside && ring.len() >= 3 && ring.first() == ring.last()
+}
+
 /// Whether a part of a shape holds a point: with its border, and without that of its holes, as in Lucene.
 fn point_in_poly(x: f64, y: f64, poly: &Rings) -> bool {
-    let holds = |r: &Vec<(f64, f64)>| on_ring(x, y, r) || point_in_ring(x, y, r);
+    let holds = |r: &Vec<(f64, f64)>| on_or_in_ring(x, y, r);
     match poly.split_first() {
         Some((outer, _)) if is_line(poly) => on_ring(x, y, outer),
         Some((outer, holes)) => holds(outer) && !holes.iter().any(holds),
@@ -586,6 +636,14 @@ impl Outline {
         self.near(south, north).any(|e| f(e.a, e.b))
     }
 
+    /// Whether a point is so far from the shape that it is outside also when it is moved to the lattice ([`quantize`]).
+    #[inline]
+    pub fn is_far(&self, lat: f64, lon: f64) -> bool {
+        const MOVED: f64 = 1e-6;
+        let (a, b, c, d) = self.bbox;
+        lat < a - MOVED || lat > b + MOVED || lon < c - MOVED || lon > d + MOVED
+    }
+
     /// [`point_in_shape`].
     pub fn holds(&self, lat: f64, lon: f64) -> bool {
         let (a, b, c, d) = self.bbox;
@@ -599,14 +657,11 @@ impl Outline {
         let mut odd: Vec<u32> = Vec::new();
         let mut on: Vec<u32> = Vec::new();
         for e in self.near(lat, lat) {
-            let ((xj, yj), (xi, yi)) = (e.a, e.b);
-            if on_edge(e.a, e.b, (lon, lat)) {
+            let side = passed(e.a, e.b, lon, lat);
+            if side == Beside::On {
                 on.push(e.ring);
             }
-            if (yi > lat) != (yj > lat)
-                && self.rings[e.ring as usize].2
-                && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi
-            {
+            if side == Beside::East && self.rings[e.ring as usize].2 {
                 match odd.iter().position(|r| *r == e.ring) {
                     Some(at) => {
                         odd.swap_remove(at);
@@ -1177,6 +1232,12 @@ mod distance_tests {
                 for lon in -32..=32 {
                     let (lat, lon) = (f64::from(lat) / 2.0, f64::from(lon) / 2.0);
                     let is = point_in_shape(lat, lon, &shape);
+                    let ring = |r: &Vec<(f64, f64)>| on_ring(lon, lat, r) || point_in_ring(lon, lat, r);
+                    let plain = shape.iter().any(|p| match is_line(p) {
+                        true => on_ring(lon, lat, &p[0]),
+                        false => ring(&p[0]) && !p[1..].iter().any(ring),
+                    });
+                    assert_eq!(is, plain, "{n}: {lat} {lon}");
                     assert_eq!(o.holds(lat, lon), is, "{n}: {lat} {lon}");
                     assert_eq!(all.holds(lat, lon), is, "{n}: {lat} {lon}");
                 }
