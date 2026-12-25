@@ -69,7 +69,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          of contexts",
     ),
     ("cdb-server/src/index.rs", "accepted(", 1, "a stored document"),
-    ("cdb-server/src/index.rs", "Firm::new(", 4, "a segment that is there: its struct, and the names of its files"),
+    ("cdb-server/src/index.rs", "Firm::new(", 5, "a segment that is there, or one that failed: the names of its files"),
     ("cdb-server/src/util.rs", "firm(", 3, "the tables of one regular expression, which has a limit"),
     ("cdb-server/src/snapshot.rs", "step(", 4, "a marker or a description whose text was made and asked for before"),
     ("cdb-server/src/snaprepo.rs", "step(", 4, "a marker is written or removed"),
@@ -80,8 +80,9 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "what is left of a restore is removed; the state of a snapshot is read outside, and each part of it is put in its \
          place by a request",
     ),
-    ("cdb-server/src/obs.rs", "Firm::new(", 1, "one span of a trace"),
+    ("cdb-server/src/obs.rs", "Firm::new(", 2, "one span of a trace; the series of an index are dropped"),
     ("cdb-server/src/painless.rs", "Firm::new(", 1, "values are freed"),
+    ("cdb-server/src/textfmt.rs", "Firm::new(", 1, "up to three scratch files of one text index are deleted"),
     ("cdb-server/src/percolate.rs", "Firm::new(", 1, "a temporary index is deleted"),
 ];
 

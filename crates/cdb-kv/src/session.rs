@@ -630,7 +630,7 @@ impl Session {
             }
         };
         if let Some(e) = raw.first().and_then(|r| r.strip_prefix(b"-")) {
-            count_error(String::from_utf8_lossy(e).trim_end());
+            count_error(text(e).trim_end());
         }
         if self.is_silent() {
             return Some(true);
