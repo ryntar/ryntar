@@ -33,6 +33,8 @@ const PROTOCOL: &str = "2025-06-18";
 const VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LOG_LINES: usize = 100;
 const MAX_RESULT: usize = 4 << 20;
+/// The longest text of an error.
+const MAX_ERROR: usize = 64 << 10;
 const MAX_BATCH: usize = 100;
 /// Bytes of a program.
 const MAX_CODE: usize = 1 << 20;
@@ -543,6 +545,14 @@ fn run(
             }
             Err(e) => Err(e.to_string()),
         }
+    });
+    // (the program chose its text)
+    let result = result.map_err(|mut e: String| {
+        if e.len() > MAX_ERROR {
+            e.truncate(e.floor_char_boundary(MAX_ERROR));
+            e.push_str("... (cut)");
+        }
+        e
     });
     let log = std::mem::take(&mut *call.log.lock().unwrap_or_else(|p| p.into_inner()));
     let text = match result {

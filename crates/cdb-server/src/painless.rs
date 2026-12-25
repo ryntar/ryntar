@@ -373,7 +373,10 @@ impl V {
             V::Bool(b) => J::Bool(*b),
             V::Int(i) => J::from(*i),
             V::Big(u) => J::from(*u),
-            V::Num(x) => serde_json::Number::from_f64(*x).map(J::Number).unwrap_or(J::Null),
+            // (a number JSON has not is written as a text)
+            V::Num(x) => serde_json::Number::from_f64(*x)
+                .map(J::Number)
+                .unwrap_or_else(|| J::String(crate::util_fmt::java_double_string(*x))),
             V::Str(s) => J::String(s.to_string()),
             V::List(l) => J::Array(l.borrow().iter().map(V::json).collect()),
             V::Map(m) => J::Object(m.borrow().iter().map(|(k, v)| (k.clone(), v.json())).collect()),
@@ -1845,7 +1848,8 @@ impl Run {
                     V::Map(m) => {
                         let alone = matches!(**obj, Expr::Var(_)) && Rc::strong_count(&m) == 2;
                         v.not_in(Rc::as_ptr(&m) as *const (), alone)?;
-                        m.borrow_mut().insert(key.text()?, v);
+                        let key = key.text()?;
+                        m.borrow_mut().insert(key, v);
                         Ok(())
                     }
                     V::List(l) => {
@@ -2287,10 +2291,10 @@ impl Run {
                     .get(arg(0)?.text()?.as_str())
                     .cloned()
                     .unwrap_or_else(|| a.get(1).cloned().unwrap_or(V::Null)),
-                "put" => m
-                    .borrow_mut()
-                    .insert(arg(0)?.text()?, arg(1)?.clone())
-                    .unwrap_or(V::Null),
+                "put" => {
+                    let (key, v) = (arg(0)?.text()?, arg(1)?.clone());
+                    m.borrow_mut().insert(key, v).unwrap_or(V::Null)
+                }
                 "putAll" => match arg(0)? {
                     V::Map(other) => {
                         copied_map(&other.borrow())?;
@@ -2300,7 +2304,11 @@ impl Run {
                     }
                     _ => return Err(err("[putAll] takes a map")),
                 },
-                "remove" => m.borrow_mut().shift_remove(arg(0)?.text()?.as_str()).unwrap_or(V::Null),
+                "remove" => {
+                    let key = arg(0)?.text()?;
+                    let old = m.borrow_mut().shift_remove(key.as_str());
+                    old.unwrap_or(V::Null)
+                }
                 "containsKey" => {
                     let k = arg(0)?.text()?;
                     let there = m.borrow().contains_key(k.as_str());
@@ -2482,19 +2490,14 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
             .and_then(as_f64)
             .ok_or_else(|| err(format!("{class}.{name} takes numbers")))
     };
-    let both_int = matches!((a.first(), a.get(1)), (Some(V::Int(_)), Some(V::Int(_))));
     if let ("Math", Some(f)) = (class, crate::script::unary_math(name)) {
         return Ok(V::Num(f(num(0)?)));
     }
     Ok(match (class, name) {
-        ("Math", "max") if both_int => V::Int(num(0)?.max(num(1)?) as i64),
-        ("Math", "min") if both_int => V::Int(num(0)?.min(num(1)?) as i64),
+        // (Painless allows the forms of doubles only)
         ("Math", "max") => V::Num(num(0)?.max(num(1)?)),
         ("Math", "min") => V::Num(num(0)?.min(num(1)?)),
-        ("Math", "abs") => match a.first() {
-            Some(V::Int(i)) => V::Int(i.abs()),
-            _ => V::Num(num(0)?.abs()),
-        },
+        ("Math", "abs") => V::Num(num(0)?.abs()),
         ("Math", "round") => V::Int((num(0)? + 0.5).floor() as i64),
         ("Math", "floor") => V::Num(num(0)?.floor()),
         ("Math", "ceil") => V::Num(num(0)?.ceil()),
@@ -2873,7 +2876,7 @@ mod tests {
         );
         assert_eq!(value("'a,b,c'.split(',').size()"), json!(3));
         assert_eq!(value("'Hello'.substring(1, 3) + 'Hello'.indexOf('l')"), json!("el2"));
-        assert_eq!(value("Math.max(2, 7) + Integer.parseInt('3')"), json!(10));
+        assert_eq!(value("Math.max(2, 7) + Integer.parseInt('3')"), json!(10.0));
         assert_eq!(value("(int) 3.9 + (double) 1"), json!(4.0));
         assert_eq!(value("def x = null; x == null ? 1 : 2"), json!(1));
         assert_eq!(value("[1, 2] == [1, 2] && 'a' != 'b' && 2 == 2.0"), json!(true));

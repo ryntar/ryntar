@@ -589,7 +589,8 @@ fn commit(
     let mut parts = 0;
     while pos > committed {
         let mut arc = arcs[pos][best];
-        if o.mode != Mode::Normal && compound.is_none() {
+        // (a word of the user dictionary stays whole)
+        if o.mode != Mode::Normal && compound.is_none() && arc.pos != USER_POS {
             let extra = penalty(d, &text[arc.from as usize..pos]);
             if extra > 0 {
                 let join = |a: &Arc| next_left.map_or(0, |l| d.connection(a.right, l));

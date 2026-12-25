@@ -280,6 +280,9 @@ pub fn fmt_float(x: f64) -> String {
     let s = format!("{x:?}");
     // (the shortest form that reads back, as serde_json prints it: 3.0, 1e16, 1.5e-7)
     if let Some((m, e)) = s.split_once('e') {
+        if e == "-5" {
+            return format!("{x}");
+        }
         let m = m.strip_suffix(".0").unwrap_or(m);
         return format!("{m}e{e}");
     }
@@ -584,6 +587,7 @@ impl P<'_> {
             .ok_or_else(|| self.err("EOF while parsing a string"))?;
         let v = std::str::from_utf8(h)
             .ok()
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|h| u32::from_str_radix(h, 16).ok())
             .ok_or_else(|| self.err("invalid escape"))?;
         self.i += 4;

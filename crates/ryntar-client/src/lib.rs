@@ -254,6 +254,10 @@ impl Client {
         body: Option<Vec<u8>>,
         content_type: &str,
     ) -> Result<Bytes> {
+        // (anything else could name another host, which would get the password)
+        if !path.starts_with('/') {
+            return Err(Error::Usage("send: the path must start with `/`"));
+        }
         let mut req = self.http.request(method, format!("{}{}", self.base, path));
         if let Some(auth) = &self.auth {
             req = req.basic_auth(&auth.0, Some(&auth.1));
@@ -277,12 +281,16 @@ impl Client {
     /// pages may skip or repeat documents. `size` in `body` is replaced by `page_size`, which a `before` function may
     /// lower. The `before` functions run once, here; the `after` functions run on every page.
     pub fn scan(&self, index: &str, mut body: serde_json::Value, page_size: usize) -> Result<Scan<'_>> {
+        const NO_SIZE: Error = Error::Usage("scan: the page size must be at least 1");
         const NOT_AN_OBJECT: Error = Error::Usage("scan: the request body must be an object");
         body.as_object_mut()
             .ok_or(NOT_AN_OBJECT)?
             .insert("size".into(), page_size.into());
         self.run_before(index, &mut body)?;
         let obj = body.as_object_mut().ok_or(NOT_AN_OBJECT)?;
+        if obj.get("terminate_after").is_some_and(|t| t.as_u64() != Some(0)) {
+            return Err(Error::Usage("scan: [terminate_after] would leave documents out"));
+        }
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
                 "scan: the request body needs a [sort] with a unique last field",
@@ -293,6 +301,9 @@ impl Client {
             .and_then(|s| s.as_u64())
             .and_then(|s| usize::try_from(s).ok())
             .ok_or(Error::Usage("scan: a [before] function made [size] no number"))?;
+        if page_size == 0 {
+            return Err(NO_SIZE);
+        }
         Ok(Scan {
             client: self,
             index: index.to_string(),
@@ -358,6 +369,9 @@ pub struct Page<'a, T> {
     pub timed_out: bool,
     /// Shards that failed: the page lacks their documents.
     pub failed_shards: u64,
+    /// Whether [`Page::total`] is the number of all matches. Counting stops at 10,000 unless the request has
+    /// `"track_total_hits": true`: `total` is then only what there is at least.
+    pub total_is_exact: bool,
     /// `hits.total.value`; `None` when the request turned total counting off.
     pub total: Option<u64>,
     pub hits: Vec<Hit<'a, T>>,
@@ -417,6 +431,8 @@ impl<T> WireHits<'_, T> {
 #[derive(Deserialize)]
 struct WireTotal {
     value: u64,
+    #[serde(default)]
+    relation: String,
 }
 
 #[derive(Deserialize)]
@@ -444,6 +460,7 @@ impl Response {
             took_ms: w.took,
             timed_out: w.timed_out,
             failed_shards: w.shards.failed,
+            total_is_exact: w.hits.total.as_ref().is_some_and(|t| t.relation != "gte"),
             total: w.hits.total.map(|t| t.value),
             hits: w.hits.hits,
         })

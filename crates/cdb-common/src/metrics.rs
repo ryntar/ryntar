@@ -86,12 +86,11 @@ impl Histogram {
     pub fn observe(&self, d: Duration) {
         let ns = d.as_nanos() as u64;
         let us = ns / 1000;
-        let idx = if us == 0 {
-            0
-        } else {
-            (64 - us.leading_zeros() as usize).min(NB - 1)
-        };
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        let idx = if us == 0 { 0 } else { 64 - us.leading_zeros() as usize };
+        // (what is longer than the last bound is in the count alone)
+        if let Some(b) = self.buckets.get(idx) {
+            b.fetch_add(1, Ordering::Relaxed);
+        }
         self.sum_ns.fetch_add(ns, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
     }
@@ -104,7 +103,9 @@ impl Histogram {
         for (i, x) in self.buckets.iter().enumerate() {
             b[i] = x.load(Ordering::Relaxed);
         }
-        (b, self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, self.count())
+        // (never less than the buckets hold: an observation may be between the two)
+        let count = self.count().max(b.iter().sum());
+        (b, self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9, count)
     }
     /// Quantile estimate by the bucket's upper bound, seconds.
     pub fn quantile(&self, q: f64) -> f64 {
@@ -124,14 +125,15 @@ impl Histogram {
     }
     fn render(&self, name: &str, help: &str, out: &mut String) {
         let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} histogram");
+        let (buckets, sum, count) = self.snapshot();
         let mut acc = 0;
-        for (i, b) in self.buckets.iter().enumerate() {
-            acc += b.load(Ordering::Relaxed);
+        for (i, b) in buckets.iter().enumerate() {
+            acc += b;
             let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {acc}", (1u64 << i) as f64 / 1e6);
         }
-        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", self.count());
-        let _ = writeln!(out, "{name}_sum {}", self.sum_ns.load(Ordering::Relaxed) as f64 / 1e9);
-        let _ = writeln!(out, "{name}_count {}", self.count());
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(out, "{name}_sum {sum}");
+        let _ = writeln!(out, "{name}_count {count}");
     }
 }
 

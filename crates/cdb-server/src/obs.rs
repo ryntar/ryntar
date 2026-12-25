@@ -218,7 +218,9 @@ pub fn disk_used() -> Option<u64> {
 pub fn process_rss() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096)
+    // SAFETY: a question to the system without a pointer.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(page).unwrap_or(4096))
 }
 
 /// Open file descriptors (Linux: /proc/self/fd).
@@ -256,7 +258,8 @@ pub fn slowlog(
     cdb_common::metrics::METRICS.slow_queries_total.inc();
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
     // (only what a search asks for: other bodies are documents, credentials or the forms of the program around)
-    const SEARCH: [&str; 14] = [
+    const SEARCH: [&str; 15] = [
+        "_eql",
         "_search",
         "_msearch",
         "_async_search",

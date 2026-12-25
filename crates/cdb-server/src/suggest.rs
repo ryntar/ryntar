@@ -45,7 +45,13 @@ pub fn inputs(v: &J) -> Result<Vec<(String, i64)>, String> {
                     }
                     w
                 }
-                Some(J::String(s)) => s.parse().map_err(|_| "weight must be an integer")?,
+                Some(J::String(s)) => {
+                    let w: i64 = s.parse().map_err(|_| "weight must be an integer")?;
+                    if !(0..=i32::MAX as i64).contains(&w) {
+                        return Err(format!("weight must be in the interval [0..2147483647], but was [{w}]"));
+                    }
+                    w
+                }
                 Some(_) => return Err("weight must be a number or a string".into()),
             };
             let mut out = Vec::new();

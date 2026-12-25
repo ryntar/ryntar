@@ -353,6 +353,12 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> &Lx {
         &self.toks[self.i]
     }
+    /// Back to the token that starts at `at`, which `next` gave (and stayed there when it was the end).
+    fn back(&mut self, at: usize) {
+        if self.toks[self.i].at != at {
+            self.i -= 1;
+        }
+    }
     fn next(&mut self) -> Lx {
         let l = self.toks[self.i].clone();
         if self.i + 1 < self.toks.len() {
@@ -458,7 +464,7 @@ impl<'a> Parser<'a> {
                         names.push(name);
                     }
                     _ => {
-                        self.i -= 1;
+                        self.back(l.at);
                         return Err(self.unexpected("{QUOTED_STRING, UNQUOTED_SOURCE}"));
                     }
                 }
@@ -562,7 +568,7 @@ impl<'a> Parser<'a> {
                         Ok(Cmd::LimitBy(v, keys))
                     }
                     _ => {
-                        self.i -= 1;
+                        self.back(n.at);
                         Err(self.unexpected("{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'null', '?', 'true', '+', '-', NAMED_OR_POSITIONAL_PARAM}"))
                     }
                 }
@@ -577,7 +583,7 @@ impl<'a> Parser<'a> {
                         Tok::Ident(s) | Tok::Quoted(s) => names.push((s, l.at)),
                         Tok::Sym("*") => names.push(("*".into(), l.at)),
                         _ => {
-                            self.i -= 1;
+                            self.back(l.at);
                             return Err(self.unexpected("{ID_PATTERN}"));
                         }
                     }
@@ -802,7 +808,7 @@ impl<'a> Parser<'a> {
             self.chain()?;
             let l = self.next();
             let Tok::Ident(t) = l.t else {
-                self.i -= 1;
+                self.back(l.at);
                 return Err(self.unexpected("{UNQUOTED_IDENTIFIER, QUOTED_IDENTIFIER}"));
             };
             let at = e.at;
@@ -861,7 +867,7 @@ impl<'a> Parser<'a> {
                 }
             }
             _ => {
-                self.i -= 1;
+                self.back(at);
                 return Err(self.unexpected("{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'not', 'null', '?', 'true', '+', '-', NAMED_OR_POSITIONAL_PARAM, '(', UNQUOTED_IDENTIFIER, QUOTED_IDENTIFIER}"));
             }
         };
@@ -2320,9 +2326,9 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
                             let rings: Rings = p.iter().map(|r| douglas_peucker(r, tol)).collect();
                             // a polygon whose outer ring collapses is dropped
                             let keep = if lines {
-                                rings[0].len() >= 2
+                                rings.first().is_some_and(|r| r.len() >= 2)
                             } else {
-                                rings[0].len() >= 4
+                                rings.first().is_some_and(|r| r.len() >= 4)
                             };
                             keep.then(|| {
                                 if lines {
@@ -2875,7 +2881,7 @@ fn cmp_v(a: &V, b: &V) -> std::cmp::Ordering {
             (p.1, p.0).partial_cmp(&(q.1, q.0)).unwrap_or(Equal)
         }
         _ => match (a.f64(), b.f64()) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Equal),
+            (Some(x), Some(y)) => x.total_cmp(&y),
             _ => Equal,
         },
     }
@@ -2910,7 +2916,8 @@ fn group_keys(values: &[V]) -> String {
         }
         match v {
             V::S(s) => {
-                out.push('s');
+                // (with its length: a text may hold the separator)
+                out.push_str(&format!("s{}:", s.len()));
                 out.push_str(s);
             }
             v => out.push_str(&group_key(v)),

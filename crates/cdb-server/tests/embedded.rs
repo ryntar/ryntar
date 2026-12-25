@@ -882,6 +882,11 @@ fn bulks_and_refreshes_side_by_side() {
             eprintln!("STUCK {method} {path} {}: {e}", body.lines().next().unwrap_or(""));
             panic!("stuck");
         }
+        // (a refresh may come before its indices)
+        let missing = path.ends_with("_refresh") && out.starts_with("HTTP/1.1 404");
+        assert!(out.starts_with("HTTP/1.1 200") || missing, "{method} {path}: {out}");
+        assert!(!out.contains("\"errors\":true"), "{method} {path}: {out}");
+        out
     };
     let t0 = Instant::now();
     cdb_common::thread::scope(|s| {
@@ -904,6 +909,9 @@ fn bulks_and_refreshes_side_by_side() {
         });
     });
     assert!(t0.elapsed() < Duration::from_secs(60));
+    req("POST", "/i0-*,i1-*/_refresh", "", "application/json");
+    let all = req("GET", "/i0-*,i1-*/_count", "", "application/json");
+    assert!(all.contains("\"count\":600"), "{all}");
     server.shutdown().unwrap();
 }
 

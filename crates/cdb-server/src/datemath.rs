@@ -34,6 +34,7 @@ pub struct DateOpts {
 
 impl DateOpts {
     pub fn new(format: Option<&str>, time_zone: Option<&str>) -> Result<DateOpts, String> {
+        format.map_or(Ok(()), format_length)?;
         let zone = match time_zone {
             None => crate::tz::Zone::UTC,
             Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| format!("unknown time-zone ID: {z}"))?,
@@ -432,8 +433,11 @@ fn parse_pattern_before(pattern: &str, s: &str) -> Option<Parsed> {
                 unit = finer(unit, Unit::Second);
             }
             'S' => {
-                let v = int(s, &mut at, run)?;
-                ms = format!("{:0<3}", &format!("{v:0run$}")[..run.min(3)]).parse().ok()?;
+                let from = at;
+                int(s, &mut at, run)?;
+                // (the first three digits)
+                let mut digits = s.get(from..at)?.bytes().filter(u8::is_ascii_digit);
+                ms = (0..3).fold(0, |ms, _| 10 * ms + digits.next().map_or(0, |b| i64::from(b - b'0')));
                 unit = Unit::Milli;
             }
             'X' | 'Z' | 'x' => {

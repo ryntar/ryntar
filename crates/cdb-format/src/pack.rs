@@ -314,6 +314,10 @@ impl<S: Storage> Storage for PackFs<S> {
         if self.member(path)?.is_some() {
             return Ok(());
         }
+        // (nothing is kept of a base whose files go: its pack may have gone before them)
+        if let Some((base, _)) = split(path) {
+            self.packs.write().unwrap_or_else(|p| p.into_inner()).remove(base);
+        }
         self.inner.delete(path)
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {

@@ -111,10 +111,32 @@ pub(super) fn check_shard(defs: &[AggDef], ctx: &ShardCtx<'_>, parent: bool) -> 
                 XDef::Random(_) => rsampler::check(d, parent)?,
                 XDef::Vwh(def) => def.check(ctx)?,
                 XDef::Stats(def) => xstats::check_scripted(def, &d.name)?,
+                XDef::TopMetrics { size, .. } => top_metrics_size(*size)?,
+                XDef::AutoDate(def) => auto_date_target(def.target())?,
                 _ => {}
             }
         }
         check_shard(&d.subs, ctx, true)?;
+    }
+    Ok(())
+}
+
+fn top_metrics_size(size: usize) -> EsResult<()> {
+    if size > 10 {
+        return Err(EsError::illegal(format!(
+            "[top_metrics.size] must not be more than [10] but was [{size}]. This limit can be set by \
+             changing the [index.top_metrics_max_size] index level setting."
+        )));
+    }
+    Ok(())
+}
+
+fn auto_date_target(target: i64) -> EsResult<()> {
+    if target > autodate::MAX_TARGET {
+        return Err(EsError::illegal(format!(
+            "buckets must be less than {}",
+            autodate::MAX_TARGET
+        )));
     }
     Ok(())
 }
@@ -847,12 +869,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             p.filter = filter.as_ref().map(typed).transpose()?;
         }
         XDef::TopMetrics { metrics, sort, size } => {
-            if *size > 10 {
-                return Err(EsError::illegal(format!(
-                    "[top_metrics.size] must not be more than [10] but was [{size}]. This limit can be set by \
-                     changing the [index.top_metrics_max_size] index level setting."
-                )));
-            }
+            top_metrics_size(*size)?;
             match &sort[0].field {
                 SortField::Doc | SortField::ShardDoc => {
                     return Err(EsError::illegal("sorting by _doc is not supported"))
@@ -938,12 +955,7 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
             }
         }
         XDef::AutoDate(def) => {
-            if def.target() > autodate::MAX_TARGET {
-                return Err(EsError::illegal(format!(
-                    "buckets must be less than {}",
-                    autodate::MAX_TARGET
-                )));
-            }
+            auto_date_target(def.target())?;
             p.unmapped = true;
             if let Some(f) = ctx.mapping.get(&def.field) {
                 if f.ty.is_text() {

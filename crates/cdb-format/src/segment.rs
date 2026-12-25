@@ -1047,7 +1047,11 @@ impl SegmentReader {
             let s = (dir_off - tail_off) as usize;
             std::borrow::Cow::Borrowed(&tail[s..s + dir_len])
         } else {
-            std::borrow::Cow::Owned(storage.read_at(path, dir_off, dir_len)?)
+            // (through the same handle: another one would stay open)
+            std::borrow::Cow::Owned(match &file {
+                Some(f) => f.read_at(dir_off, dir_len)?,
+                None => storage.read_at(path, dir_off, dir_len)?,
+            })
         };
         if crc(&dir_bytes) != dir_crc {
             METRICS.checksum_failures_total.inc();
@@ -1243,7 +1247,7 @@ impl SegmentReader {
             dict_index: cdb_common::sync::OnceLock::new(),
         });
         if self.metas[di].set(m).is_ok() {
-            self.pin(96 + nblocks * 40);
+            self.pin(96 + nblocks * std::mem::size_of::<BlockMeta>());
         }
         Ok(self.metas[di].get().cloned())
     }
@@ -1479,6 +1483,9 @@ impl SegmentReader {
         let idx = self.dict_index(meta)?;
         let n = idx.first.len();
         let mut out = Vec::new();
+        if n == 0 {
+            return Ok(out);
+        }
         // key i < value e
         let key_lt = |i: usize, e: &[u8], ep: u64| {
             let (k, kp) = key(i);

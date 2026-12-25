@@ -712,11 +712,12 @@ fn a_scripted_metric_sees_every_row_once_and_in_order() {
     let b: String = (0..3000)
         .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
         .collect();
-    s.call("POST", "/sm/_bulk?refresh=true", &b);
+    let (st, bulk) = s.call("POST", "/sm/_bulk?refresh=true", &b);
+    assert!(st == 200 && bulk["errors"] == json!(false), "{st}");
     let q = |map: &str| {
         json!({"size": 0, "aggs": {"m": {"scripted_metric": {
             "init_script": "state.l = []", "map_script": map, "params": {"f": 2},
-            "combine_script": "def s = 0; for (x in state.l) { s += x } return [s, state.l.size()]",
+            "combine_script": "def s = 0; def last = -1; for (x in state.l) { if (x <= last) { return 'out of order' } last = x; s += x } return [s, state.l.size()]",
             "reduce_script": "return states"}}}})
     };
     let t = std::time::Instant::now();
@@ -761,4 +762,243 @@ fn a_sampler_takes_an_int() {
         "/sa/_search",
         serde_json::from_str(&q(i32::MAX as u64)).unwrap(),
     );
+}
+
+/// Requests whose answers were wrong in small ways: status, a part of the answer; as Elasticsearch 9.5.7 has them.
+#[test]
+fn small_findings_answer_as_elasticsearch() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/t",
+        json!({"mappings": {"properties": {
+            "k": {"type": "keyword"}, "n": {"type": "long"}, "h": {"type": "histogram"},
+            "sf": {"type": "scaled_float", "scaling_factor": 100}, "ig": {"type": "keyword", "ignore_above": 3}
+        }}}),
+    );
+    s.ok("PUT", "/t/_doc/1", json!({"n": 9007199254740993i64, "k": "a"}));
+    s.ok("PUT", "/t/_doc/2", json!({"n": [-3, -2], "k": "b", "sf": 1e308}));
+    s.ok("PUT", "/t/_doc/3?refresh=true", json!({"k": "c", "ig": "😀😀"}));
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| (format!("s{i}"), json!({"script": "1"})))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let field = |n: usize| (0..n).map(|i| json!(format!("f{i}"))).collect::<Vec<_>>();
+    let of = |name: &str, d: J| json!({"settings": {"analysis": {name: {"x": d}}}});
+    let sigma = |v: J| {
+        json!({"size": 0, "aggs": {"h": {"histogram": {"field": "n", "interval": 1e16}, "aggs": {"m": {"max": {"field": "n"}}}},
+            "e": {"extended_stats_bucket": {"buckets_path": "h>m", "sigma": v}}}})
+    };
+    let sub = |d: J| json!({"mappings": {"properties": {"a": {"type": "keyword", "fields": {"b": d}}}}});
+    let cases: Vec<(&str, &str, J, u16, &str)> = vec![
+        ("POST", "/t/_search", json!({"script_fields": many(32)}), 200, "hits"),
+        (
+            "POST",
+            "/t/_search",
+            json!({"script_fields": many(33)}),
+            400,
+            "Must be less than or equal to: [32] but was [33]",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"docvalue_fields": field(101)}),
+            400,
+            "too many docvalue_fields",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"docvalue_fields": vec!["n"; 200]}),
+            200,
+            "hits",
+        ),
+        (
+            "PUT",
+            "/x",
+            of("analyzer", json!({"type": "custom"})),
+            400,
+            "Custom Analyzer [x] must be configured with a tokenizer",
+        ),
+        (
+            "PUT",
+            "/x",
+            of("analyzer", json!({"filter": ["lowercase"]})),
+            400,
+            "analyzer [x] must specify either an analyzer type, or a tokenizer",
+        ),
+        (
+            "PUT",
+            "/x",
+            of("filter", json!({"type": "shingle", "output_unigrams": "yes"})),
+            400,
+            "Failed to parse value [yes] as only [true] or [false] are allowed.",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"size": 0, "track_total_hits": "2"}),
+            200,
+            "\"relation\":\"gte\"",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"size": 0, "track_total_hits": "x"}),
+            400,
+            "For input string: \\\"x\\\"",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"query": {"exists": {"field": "ig"}}}),
+            200,
+            "\"value\":0",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            sigma(json!(-1)),
+            400,
+            "sigma must be a non-negative double",
+        ),
+        ("POST", "/t/_search", sigma(json!("x")), 400, "parsing_exception"),
+        (
+            "PUT",
+            "/x",
+            sub(json!({"type": "object"})),
+            400,
+            "Type [object] cannot be used in multi field",
+        ),
+        (
+            "PUT",
+            "/x",
+            sub(json!({"ignore_above": 3})),
+            400,
+            "no type specified for property [b]",
+        ),
+        (
+            "PUT",
+            "/t/_doc/h",
+            json!({"h": [{"values": [1], "counts": [1]}, {"values": [2], "counts": [1]}]}),
+            400,
+            "failed to parse field [h] of type [histogram]",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"docvalue_fields": ["sf"], "query": {"exists": {"field": "sf"}}}),
+            200,
+            "[9.223372036854776e+16]",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"sort": [{"n": {"order": "desc", "missing": 9007199254740993i64}}]}),
+            200,
+            "[9007199254740993]",
+        ),
+        (
+            "POST",
+            "/t/_search",
+            json!({"rescore": {"query": {"rescore_query": {"match_all": {}}, "rescore_query_weight": 1e39}}}),
+            400,
+            "must be a finite float",
+        ),
+        (
+            "POST",
+            "/t/_field_caps?fields=*",
+            json!({"runtime_mappings": {"r": {"type": "long"}}}),
+            400,
+            "runtime_mappings",
+        ),
+    ];
+    for (method, path, body, status, part) in cases {
+        let (st, r) = s.call(method, path, &body.to_string());
+        let r = r.to_string();
+        assert!(
+            st == status && r.contains(part),
+            "{method} {path} {body}: {st} {r}, expected {part}"
+        );
+    }
+    // ranks between the values are interpolated
+    for (i, n) in [1, 1, 2, 5].iter().enumerate() {
+        s.ok("PUT", &format!("/pr/_doc/{i}?refresh=true"), json!({ "n": n }));
+    }
+    let ranks = json!({"size": 0, "aggs": {"a": {"percentile_ranks": {"field": "n", "values": [0, 1, 1.5, 2, 4, 6]}}}});
+    let r = s.ok("POST", "/pr/_search", ranks);
+    let want = json!({"0.0": 0.0, "1.0": 25.0, "1.5": 50.0, "2.0": 56.25, "4.0": 79.16666666666666, "6.0": 100.0});
+    assert_eq!(r["aggregations"]["a"]["values"], want);
+    // the versions of a document that is not there go on
+    for want in [1, 2] {
+        assert_eq!(s.call("DELETE", "/t/_doc/zz", "").1["_version"], want);
+    }
+    assert_eq!(s.ok("PUT", "/t/_doc/zz", json!({"k": "x"}))["_version"], 3);
+    // a write that no search sees is not there for _explain
+    let (st, r) = s.call("POST", "/t/_explain/zz", r#"{"query":{"match_all":{}}}"#);
+    assert!(st == 404 && r["matched"] == false, "{st} {r}");
+    // a filtered alias tells nothing of the documents it hides
+    s.ok(
+        "POST",
+        "/_aliases",
+        json!({"actions": [{"add": {"index": "t", "alias": "f", "filter": {"term": {"k": "a"}}}}]}),
+    );
+    assert_eq!(s.call("GET", "/f/_ryntar/termstats?field=k&term=b", "").0, 400);
+}
+
+#[test]
+fn a_verbose_simulation_tells_of_each_processor() {
+    let s = S::new();
+    s.ok(
+        "PUT",
+        "/_ingest/pipeline/in1",
+        json!({"processors": [{"set": {"field": "i", "value": 1}}]}),
+    );
+    let run = |processors: J| {
+        let body = json!({"pipeline": {"processors": processors}, "docs": [{"_source": {"n": 5}}]});
+        let r = s.ok("POST", "/_ingest/pipeline/_simulate?verbose=true", body);
+        r["docs"][0]["processor_results"].as_array().unwrap().clone()
+    };
+    let of = |r: &[J]| {
+        let one = |x: &J| {
+            format!(
+                "{} {}",
+                x["processor_type"].as_str().unwrap(),
+                x["status"].as_str().unwrap()
+            )
+        };
+        r.iter().map(one).collect::<Vec<_>>()
+    };
+    let r = run(json!([
+        {"set": {"field": "a", "value": 1, "tag": "t1"}},
+        {"set": {"if": "false", "field": "b", "value": 2}},
+        {"rename": {"field": "zz", "target_field": "y", "ignore_failure": true}},
+        {"pipeline": {"name": "in1"}},
+        {"uppercase": {"field": "n", "on_failure": [{"set": {"field": "err", "value": "{{_ingest.on_failure_message}}"}}]}},
+        {"fail": {"message": "boom"}}, {"set": {"field": "c", "value": 3}}
+    ]));
+    let want = [
+        "set success",
+        "set skipped",
+        "rename error_ignored",
+        "pipeline success",
+        "set success",
+        "uppercase error",
+        "set success",
+        "fail error",
+    ];
+    assert_eq!(of(&r), want, "{r:?}");
+    assert_eq!(
+        (&r[0]["tag"], &r[0]["doc"]["_source"]),
+        (&json!("t1"), &json!({"a": 1, "n": 5}))
+    );
+    assert_eq!(r[1]["if"], json!({"condition": "false", "result": false}));
+    assert_eq!(r[2]["ignored_error"]["error"]["type"], "illegal_argument_exception");
+    assert_eq!(r[4]["doc"]["_ingest"]["pipeline"], "in1");
+    assert_eq!(r[7]["error"]["reason"], "boom");
+    let r = run(json!([{"pipeline": {"name": "nope"}}]));
+    assert_eq!(of(&r), ["pipeline error"], "{r:?}");
+    let r = run(json!([{"drop": {}}, {"set": {"field": "c", "value": 3}}]));
+    assert_eq!(of(&r), ["drop dropped"], "{r:?}");
 }

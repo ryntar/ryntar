@@ -9,7 +9,9 @@ use crate::json::{self, Path, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
 use cdb_common::btree::{BTreeMap, BTreeSet};
-use rustc_hash::{FxHashMap, FxHashSet};
+/// (words of the documents are chosen by clients: the hash has a seed)
+type Words<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+type WordSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -207,7 +209,7 @@ impl Ids {
 /// a query rebuilds only documents whose key changed since; and the counts queries score with.
 #[derive(Default)]
 struct Cache {
-    keys: FxHashMap<Bytes, Cached>,
+    keys: Words<Bytes, Cached>,
     by_id: BTreeMap<u64, Arc<Doc>>,
     st: Stats,
     /// The keys in [`Ft::recent`] up to this id are looked at.
@@ -743,7 +745,7 @@ struct Doc {
     id: u64,
     score: f64,
     max_freq: u32,
-    terms: FxHashMap<String, TermEnt>,
+    terms: Words<String, TermEnt>,
     /// Per field of the schema: tag values, numbers, the value as text (for sorting, RETURN, LOAD).
     tags: Vec<Vec<String>>,
     nums: Vec<Vec<f64>>,
@@ -871,7 +873,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
         id,
         score: ix.score,
         max_freq: 0,
-        terms: FxHashMap::default(),
+        terms: Words::default(),
         tags: vec![Vec::new(); ix.fields.len()],
         nums: vec![Vec::new(); ix.fields.len()],
         text: vec![None; ix.fields.len()],
@@ -947,7 +949,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             }
             Kind::Tag { sep, case } => {
                 // (a document may have a hundred thousand of them)
-                let mut seen: FxHashSet<String> = FxHashSet::default();
+                let mut seen: WordSet<String> = WordSet::default();
                 for s in &vals {
                     let parts: Vec<&str> = if ix.json {
                         vec![s.as_str()]
@@ -2222,10 +2224,10 @@ struct Stats {
     n: usize,
     /// Documents of each term, in the order of the terms (prefix and fuzzy queries go through them).
     df: BTreeMap<String, usize>,
-    tag_df: FxHashMap<(usize, String), usize>,
+    tag_df: Words<(usize, String), usize>,
     /// The documents of each term and tag value, ids in rising order: what a query has to look at.
-    post: FxHashMap<String, Post>,
-    tag_post: FxHashMap<(usize, String), Post>,
+    post: Words<String, Post>,
+    tag_post: Words<(usize, String), Post>,
     /// Per NUMERIC field: the documents of each value, in the order of the values.
     num_post: HashMap<usize, BTreeMap<i64, Post>>,
 }
@@ -2394,9 +2396,9 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
         Node::Tag { field, vals } => {
             let have = &d.tags[*field];
             let mut m = Vec::new();
-            let mut seen: FxHashSet<&String> = FxHashSet::default();
+            let mut seen: WordSet<&String> = WordSet::default();
             // (many values asked for, or there: each is looked up)
-            let set: Option<FxHashSet<&String>> = (have.len() > 16 && vals.len() > 4).then(|| have.iter().collect());
+            let set: Option<WordSet<&String>> = (have.len() > 16 && vals.len() > 4).then(|| have.iter().collect());
             for (v, prefix) in vals {
                 let of: &[String] = match &set {
                     Some(set) if !*prefix => match set.get(v) {
@@ -2634,7 +2636,7 @@ type Hit = (Arc<Doc>, f64);
 fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats, cost: &Until) -> Result<Vec<Hit>, Reply> {
     let mut out = Vec::new();
     let some: Vec<&Arc<Doc>>;
-    let node = &resolve(node, st, cost, &mut FxHashMap::default())?;
+    let node = &resolve(node, st, cost, &mut Words::default())?;
     let docs: Box<dyn Iterator<Item = &Arc<Doc>>> = match candidates(node, st, cost)? {
         // (most of the documents: going through all of them is cheaper than looking each up)
         Some(ids) if ids.len() < ds.len() / 4 => {
@@ -2665,7 +2667,7 @@ fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Arc<Index>, Reply> {
 
 /// The query with the terms of the index in the place of prefixes, suffixes and words with typos: they are looked for
 /// once, not once a document.
-fn resolve<'a>(n: &Node, st: &'a Stats, cost: &Until, known: &mut FxHashMap<&'a str, Arc<str>>) -> Result<Node, Reply> {
+fn resolve<'a>(n: &Node, st: &'a Stats, cost: &Until, known: &mut Words<&'a str, Arc<str>>) -> Result<Node, Reply> {
     let mut all = |v: &[Node]| -> Result<Vec<Node>, Reply> { v.iter().map(|k| resolve(k, st, cost, known)).collect() };
     Ok(match n {
         Node::Affix {

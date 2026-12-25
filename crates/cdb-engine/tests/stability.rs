@@ -286,6 +286,14 @@ fn disk_full_fails_cleanly_and_recovers() {
     check(&t, &model, "after space was freed");
 }
 
+/// Ends the threads that run until then, also when an assertion fails: their scope waits for them.
+struct Stop<'a>(&'a AtomicBool);
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Memory budget: the tracker never exceeds the limit in any scenario; on shortage — a MemoryExceeded error.
 #[test]
 fn memory_budget_is_never_exceeded() {
@@ -311,6 +319,7 @@ fn memory_budget_is_never_exceeded() {
     let peak = AtomicUsize::new(0);
     let (mut ok, mut rejected) = (0, 0);
     cdb_common::thread::scope(|s| {
+        let _stop = Stop(&stop);
         s.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 peak.fetch_max(budget.used(), Ordering::Relaxed);
@@ -513,6 +522,7 @@ fn concurrent_load_query_merge_delete() {
     let stop = AtomicBool::new(false);
     let merger = t.spawn_merger(Duration::from_millis(3));
     let loaded: Vec<Vec<Vec<Value>>> = cdb_common::thread::scope(|s| {
+        let _stop = Stop(&stop);
         let loaders: Vec<_> = (0..3u64)
             .map(|l| {
                 let t = &t;

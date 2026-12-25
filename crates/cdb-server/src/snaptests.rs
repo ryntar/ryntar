@@ -831,7 +831,9 @@ fn a_snapshot_is_one_moment_of_the_shard() {
             }
         }
         let _stop = Stop(&stop);
+        let begun = std::time::Instant::now();
         while acked.load(Ordering::SeqCst) < 100 {
+            assert!(begun.elapsed().as_secs() < 120, "the writer does not get on");
             std::thread::sleep(Duration::from_millis(1));
         }
         for n in 0..25 {
@@ -1069,6 +1071,7 @@ fn a_restore_is_all_or_nothing() {
         assert!(s.cat().indices.is_empty(), "{n}: {v}");
         assert_eq!(files(), before, "{n}");
         n += 1;
+        assert!(n < 10_000, "it fails without a failure of the repository: {v}");
     }
     assert!(n > 5, "{n}");
     assert_eq!((contents(&s, "a").len(), contents(&s, "b").len()), (50, 50));

@@ -147,7 +147,8 @@ impl Default for McpConfig {
 pub struct KvConfig {
     /// `host:port` of the Redis protocol (`--kv-addr`, `RYNTAR_KV_ADDR`).
     pub addr: String,
-    /// Memory for keys in bytes; it comes off `memory_limit`. Default: a quarter of `memory_limit`.
+    /// Memory for keys in bytes; it comes off `memory_limit`. Default: the keys share
+    /// `memory_limit` with the search (docs/kv.md).
     pub maxmemory: Option<usize>,
     /// `noeviction` (default), `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`,
     /// `volatile-random`, `volatile-ttl`.
@@ -475,11 +476,15 @@ fn credentials(rest: &[String]) -> Result<Vec<Credential>, String> {
     Ok(credentials)
 }
 
-fn tls_config(get: &dyn Fn(&str, &str, &str) -> String) -> Result<Option<TlsConfig>, Error> {
-    let path = |name: &str, env: &str| Some(get(name, env, "")).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let (cert, key) = (path("tls-cert", "RYNTAR_TLS_CERT"), path("tls-key", "RYNTAR_TLS_KEY"));
-    let client_ca = path("tls-client-ca", "RYNTAR_TLS_CLIENT_CA");
-    let ca = path("tls-ca", "RYNTAR_TLS_CA");
+fn tls_config(rest: &[String]) -> Result<Option<TlsConfig>, Error> {
+    // (given but empty: the server was meant to speak TLS, and must not start without)
+    let path = |name: &str, env: &str| match path_flag(rest, name, env) {
+        Ok(v) => Ok(Some(v).filter(|v| !v.is_empty()).map(PathBuf::from)),
+        Err(e) => Err(Error::Config(e)),
+    };
+    let (cert, key) = (path("tls-cert", "RYNTAR_TLS_CERT")?, path("tls-key", "RYNTAR_TLS_KEY")?);
+    let client_ca = path("tls-client-ca", "RYNTAR_TLS_CLIENT_CA")?;
+    let ca = path("tls-ca", "RYNTAR_TLS_CA")?;
     match (cert, key) {
         (Some(cert), Some(key)) => Ok(Some(TlsConfig {
             cert,
@@ -577,9 +582,14 @@ impl Config {
             Some(ClusterConfig {
                 masters: masters
                     .split(',')
-                    .filter_map(|m| m.split_once('='))
-                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-                    .collect(),
+                    .filter(|m| !m.trim().is_empty())
+                    .map(|m| match m.split_once('=') {
+                        Some((a, b)) => Ok((a.trim().to_string(), b.trim().to_string())),
+                        None => Err(Error::Config(format!(
+                            "--masters / RYNTAR_MASTERS: [{m}] is not of the form name=host:port"
+                        ))),
+                    })
+                    .collect::<Result<_, _>>()?,
                 node_id: get("node-id", "RYNTAR_NODE_ID", &c.node_id),
                 advertise: given("advertise", "RYNTAR_ADVERTISE"),
                 zone: get("zone", "RYNTAR_ZONE", &c.zone),
@@ -598,7 +608,7 @@ impl Config {
         let otel_ratio = std::env::var("OTEL_TRACES_SAMPLER_ARG").unwrap_or_else(|_| "0".into());
         let config = Config {
             http_addr: get("http-addr", "RYNTAR_HTTP_ADDR", &d.http_addr),
-            tls: tls_config(&get)?,
+            tls: tls_config(args)?,
             data_dir: core.data_dir,
             memory_limit: Some(core.memory_limit),
             release_memory: None,

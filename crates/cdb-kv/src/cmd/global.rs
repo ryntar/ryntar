@@ -70,7 +70,7 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             if let Some(t) = &o.type_ {
-                if e.val.type_name() != t {
+                if !e.val.type_name().eq_ignore_ascii_case(t) {
                     continue;
                 }
             }

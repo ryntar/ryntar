@@ -94,6 +94,14 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|e| cdb_common::Error::io("mkdir", e))?;
     let path = dir.join("hwprobe.bin");
     let io = |e| cdb_common::Error::io("hwprobe file", e);
+    // (whatever fails below, the file goes)
+    struct Gone<'a>(&'a std::path::Path);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _gone = Gone(&path);
     let t = Instant::now();
     {
         let mut f = std::fs::File::create(&path).map_err(io)?;
@@ -149,6 +157,5 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
             16.0 / 1024.0 / 1024.0 / per
         );
     }
-    let _ = std::fs::remove_file(&path);
     Ok(())
 }

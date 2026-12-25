@@ -225,6 +225,9 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
                 let w = w
                     .filter(|w| *w >= 0.0)
                     .ok_or_else(|| EsError::illegal("[weight] must be non-negative"))?;
+                if (w as f32).is_infinite() {
+                    return Err(EsError::illegal("[weight] must be a finite float"));
+                }
                 weights.push(w as f32);
                 retrievers.push(r.clone());
             }

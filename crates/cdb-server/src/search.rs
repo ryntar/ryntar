@@ -777,6 +777,26 @@ impl SearchReq {
                 (None, None) => Ok(vec![]),
             }
         };
+        // (`index.max_script_fields`, `index.max_docvalue_fields_search`)
+        let count = |key: &str, most: usize, setting: &str| {
+            let n = match o.get(key) {
+                Some(J::Object(m)) => m.len(),
+                Some(J::Array(a)) => a
+                    .iter()
+                    .filter_map(|f| f.as_str().or_else(|| f.get("field")?.as_str()))
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                _ => 0,
+            };
+            match n > most {
+                true => Err(EsError::illegal(format!(
+                    "Trying to retrieve too many {key}. Must be less than or equal to: [{most}] but was [{n}]. This limit can be set by changing the [{setting}] index level setting."
+                ))),
+                false => Ok(()),
+            }
+        };
+        count("script_fields", 32, "index.max_script_fields")?;
+        count("docvalue_fields", 100, "index.max_docvalue_fields_search")?;
         let mut script_fields = Vec::new();
         for (name, def) in o.get("script_fields").and_then(|x| x.as_object()).into_iter().flatten() {
             let script = def
@@ -808,15 +828,18 @@ impl SearchReq {
             let qd = d
                 .get("query")
                 .ok_or_else(|| EsError::parsing("[rescore] requires [query]: other rescorers are not supported"))?;
-            let weight = |k: &str| qd.get(k).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+            let weight = |k: &str| match qd.get(k).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32 {
+                w if w.is_finite() => Ok(w),
+                w => Err(EsError::illegal(format!("[{k}] must be a finite float, got {w}"))),
+            };
             rescore.push(Rescore {
                 window: d.get("window_size").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
                 query: query::parse(
                     qd.get("rescore_query")
                         .ok_or_else(|| EsError::parsing("[rescore] [query] requires [rescore_query]"))?,
                 )?,
-                query_weight: weight("query_weight"),
-                rescore_weight: weight("rescore_query_weight"),
+                query_weight: weight("query_weight")?,
+                rescore_weight: weight("rescore_query_weight")?,
                 mode: match qd.get("score_mode").and_then(|x| x.as_str()) {
                     None | Some("total") => RescoreMode::Total,
                     Some("multiply") => RescoreMode::Multiply,
@@ -898,7 +921,18 @@ impl SearchReq {
             }
             (None, None) => crate::query::limits::default_search_timeout().map(|d| Instant::now() + d),
         };
-        let track_total = match o.get("track_total_hits") {
+        // (a number or a boolean may be a text)
+        let texts = match o.get("track_total_hits") {
+            Some(J::String(s)) => Some(match s.as_str() {
+                "true" => J::Bool(true),
+                "false" => J::Bool(false),
+                s => json!(s.parse::<i32>().map_err(|_| {
+                    EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+                })?),
+            }),
+            _ => None,
+        };
+        let track_total = match texts.as_ref().or_else(|| o.get("track_total_hits")) {
             Some(J::Bool(true)) => Some(u64::MAX),
             Some(J::Bool(false)) => None,
             Some(J::Number(n)) => match n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)) {
@@ -934,7 +968,7 @@ impl SearchReq {
             search_after: o.get("search_after").and_then(|x| x.as_array()).cloned(),
             highlight,
             aggs: o.get("aggs").or(o.get("aggregations")).cloned(),
-            track_scores: o.get("track_scores").and_then(|x| x.as_bool()).unwrap_or(false),
+            track_scores: flag("track_scores")?,
             post_filter,
             cursor: None,
             version: flag("version")?,
@@ -1078,6 +1112,11 @@ fn key_rank(k: &SK) -> u8 {
 /// The "missing" value for numeric fields, as in ES.
 pub(crate) fn missing_num(s: &SortSpec, is_long: bool) -> EsResult<SK> {
     if let Some(v) = &s.missing_value {
+        // (a whole number as it is: a double holds 53 bits)
+        let whole = v.as_i64().or_else(|| v.as_str()?.parse().ok());
+        if let (true, Some(n)) = (is_long, whole) {
+            return Ok(SK::I(n));
+        }
         let f = match v {
             J::Number(n) => n.as_f64(),
             J::String(x) => x.parse().ok(),
@@ -1830,7 +1869,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                 _ => (get(n / 2 - 1) + get(n / 2)) / 2.0,
             };
             if *int {
-                SK::I(x.round() as i64)
+                SK::I(crate::present::java_round(x) as i64)
             } else {
                 SK::F(x)
             }

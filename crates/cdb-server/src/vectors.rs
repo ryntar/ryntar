@@ -3129,8 +3129,9 @@ fn check_candidates(k: Option<usize>, candidates: Option<usize>) -> EsResult<()>
             "[num_candidates] cannot exceed [{MAX_CANDIDATES}]"
         )));
     }
-    if let (Some(k), Some(c)) = (k, candidates) {
-        if c < k {
+    // (without a number: half as many again as `k`, and no more than the limit)
+    if let Some(k) = k {
+        if candidates.unwrap_or(MAX_CANDIDATES) < k {
             return Err(EsError::illegal("[num_candidates] cannot be less than [k]"));
         }
     }

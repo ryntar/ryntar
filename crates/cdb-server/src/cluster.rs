@@ -1431,7 +1431,9 @@ impl Node {
                 let mut last = None;
                 let mut out = None;
                 let again = may_come_twice(&cmd);
-                for _ in 0..50 {
+                // (a master without a leader looks for one for a while before it answers)
+                let end = Instant::now() + Duration::from_secs(30);
+                while last.is_none() || Instant::now() < end {
                     for (_, addr) in &self.conf.masters {
                         let r = self
                             .req(addr, "/_internal/raft/propose")
@@ -4117,7 +4119,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("PUT", [idx, "_block", block]) => set_block(n, idx, block, true),
         ("DELETE", [idx, "_block", block]) => set_block(n, idx, block, false),
         ("PUT", [idx]) if !idx.starts_with('_') => create_index(n, idx, req),
-        ("DELETE", [idx]) if !idx.starts_with('_') || idx.split(',').any(|i| i == "_all") => {
+        ("DELETE", [idx]) if !idx.starts_with('_') || idx.contains(',') || *idx == "_all" => {
             match crate::datastream::deletable(&n.server, idx) {
                 Ok(Some(list)) => delete_index(n, &list),
                 Ok(None) => ok(json!({"acknowledged": true})),
@@ -4843,7 +4845,7 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
                 "cluster_name": n.server.conf.cluster_name, "status": status, "timed_out": timed_out,
                 "number_of_nodes": nodes, "number_of_data_nodes": data,
                 "active_primary_shards": ap, "active_shards": a,
-                "relocating_shards": 0, "initializing_shards": init, "unassigned_shards": un, "unassigned_primary_shards": s.indices.values().flat_map(|im| im.routing.iter()).filter(|r| r.primary.is_none()).count(),
+                "relocating_shards": 0, "initializing_shards": init, "unassigned_shards": un, "unassigned_primary_shards": s.indices.iter().filter(|(name, _)| only.as_ref().is_none_or(|o| o.contains(name))).map(|x| x.1).flat_map(|im| im.routing.iter()).filter(|r| r.primary.is_none()).count(),
                 "delayed_unassigned_shards": 0, "number_of_pending_tasks": 0, "number_of_in_flight_fetch": 0,
                 "task_max_waiting_in_queue_millis": 0,
                 "active_shards_percent_as_number": if total == 0 { 100.0 } else { a as f64 * 100.0 / total as f64 }

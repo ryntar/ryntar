@@ -412,7 +412,12 @@ fn remove_own_dead(srv: &Server, stop: &AtomicBool) -> EsResult<()> {
     }
     let mut collect = BTreeMap::new();
     for (name, st, key, bytes) in seen {
-        if repo::remove_dead(&*st, &key, &bytes)? {
+        let removed = repo::remove_dead(&*st, &key, &bytes).unwrap_or_else(|e| {
+            // (the other repositories do not wait for this one)
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "what an earlier run left in a snapshot repository could not be removed"; repository = &name, error = &e.reason);
+            false
+        });
+        if removed {
             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "removed what an earlier run left in a snapshot repository"; repository = name.as_str(), file = key.as_str());
             collect.insert(name, st);
         }
@@ -1280,7 +1285,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                 } else {
                     Default::default()
                 };
-                let path = format!("/{}/_refresh", i.name);
+                let path = format!("/{}/_refresh", crate::util::url_encode(&i.name));
                 let fake = Request {
                     method: "POST".into(),
                     path,

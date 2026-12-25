@@ -1251,7 +1251,7 @@ impl Filter {
             }),
             Filter::IcuFolding => map(toks, &icu_fold),
             Filter::CjkWidth => map(toks, &crate::kuromoji::cjk_width),
-            Filter::CjkBigram => cjk_bigram(toks),
+            Filter::CjkBigram => cjk_bigram(toks, text),
             Filter::KatakanaStem(minimum) => stem(toks, &|s| crate::kuromoji::katakana_stem(s, *minimum)),
             Filter::KanaUppercase(katakana) => map(toks, &|s| crate::kuromoji::kana_uppercase(s, *katakana)),
             Filter::Dictionary(step) => step.apply(toks),
@@ -1491,7 +1491,7 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
             out.push(slots[i].clone());
         }
         for n in o.min.max(2)..=o.max {
-            if i + n > slots.len() {
+            if n > slots.len() - i {
                 break;
             }
             let w = &slots[i..i + n];
@@ -1727,7 +1727,7 @@ fn cjk_token(t: &str) -> bool {
 
 /// Lucene's `CJKBigramFilter` (no unigrams): the characters of adjacent CJK tokens form overlapping bigrams;
 /// a lone character stays a unigram. Positions follow the increments, as Lucene counts them.
-fn cjk_bigram(toks: Vec<Token>) -> Vec<Token> {
+fn cjk_bigram(toks: Vec<Token>, text: &str) -> Vec<Token> {
     // (term, position increment, start, end, type)
     let mut out: Vec<(String, u32, usize, usize, Kind)> = Vec::new();
     let mut prev_pos: i64 = -1;
@@ -1752,15 +1752,23 @@ fn cjk_bigram(toks: Vec<Token>) -> Vec<Token> {
         while j < toks.len() && cjk_token(&toks[j].term) && (j == i || toks[j].start == toks[j - 1].end) {
             let t = &toks[j];
             let n = t.term.chars().count();
-            let same_len = t.end - t.start == t.term.len() as u32;
+            // (as long as its text, in the units of Java: a char filter may have made it of something else, and the
+            // characters of the source may take other numbers of bytes)
+            let of = text.get(t.start as usize..t.end as usize).unwrap_or("");
+            let same_len = of.chars().count() == n && of.encode_utf16().count() == t.term.encode_utf16().count();
             let mut at = t.start;
             for c in t.term.chars() {
+                let bytes = if same_len {
+                    of[(at - t.start) as usize..].chars().next().map_or(0, char::len_utf8)
+                } else {
+                    0
+                };
                 // (offsets per character when the token covers its text as is; else the token's own)
                 let (s, e) = match same_len {
-                    true => (at, at + c.len_utf8() as u32),
+                    true => (at, at + bytes as u32),
                     false => (t.start, t.end),
                 };
-                at += c.len_utf8() as u32;
+                at += bytes as u32;
                 chars.push((c, s as usize, e as usize));
             }
             // (per character: itself, and its bigram twice, as a tuple and as a token)
@@ -3381,6 +3389,81 @@ fn reject_settings(d: &J, what: &str, names: &[&str]) -> EsResult<()> {
     }
 }
 
+/// What a request must not define, though an index that has it is opened.
+pub(crate) fn check_new(analysis: &J) -> EsResult<()> {
+    const FLAGS: [&str; 23] = [
+        "adjust_offsets",
+        "catenate_all",
+        "catenate_numbers",
+        "catenate_words",
+        "discard_compound_token",
+        "discard_punctuation",
+        "expand",
+        "generate_number_parts",
+        "generate_word_parts",
+        "ignore_case",
+        "ignore_keywords",
+        "keywords_case",
+        "lenient",
+        "normalize_kana",
+        "normalize_kanji",
+        "output_unigrams",
+        "output_unigrams_if_no_shingles",
+        "preserve_original",
+        "remove_trailing",
+        "split_on_case_change",
+        "split_on_numerics",
+        "stem_english_possessive",
+        "stopwords_case",
+    ];
+    for (kind, defs) in analysis.as_object().into_iter().flatten() {
+        for (name, d) in defs.as_object().into_iter().flatten() {
+            if kind == "analyzer" && d.get("tokenizer").is_none() {
+                match d.get("type").map(|t| t.as_str()) {
+                    None => {
+                        return Err(EsError::illegal(format!(
+                            "analyzer [{name}] must specify either an analyzer type, or a tokenizer"
+                        )))
+                    }
+                    Some(Some("custom")) => {
+                        return Err(EsError::illegal(format!(
+                            "Custom Analyzer [{name}] must be configured with a tokenizer"
+                        )))
+                    }
+                    _ => {}
+                }
+            }
+            for (k, v) in d.as_object().into_iter().flatten() {
+                let fits = match v {
+                    J::Bool(_) | J::Null => true,
+                    J::String(s) => s == "true" || s == "false",
+                    _ => false,
+                };
+                if !fits && FLAGS.contains(&k.as_str()) {
+                    let shown = v.as_str().map_or_else(|| v.to_string(), String::from);
+                    return Err(EsError::illegal(format!(
+                        "Failed to parse value [{shown}] as only [true] or [false] are allowed."
+                    )));
+                }
+                let size = k == "min_shingle_size" || k == "max_shingle_size";
+                if size
+                    && v.as_u64()
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .is_some_and(|n| n > i32::MAX as u64)
+                {
+                    let shown = v.as_str().map_or_else(|| v.to_string(), String::from);
+                    return Err(EsError::new(
+                        500,
+                        "settings_exception",
+                        format!("Failed to parse int setting [{k}] with value [{shown}]"),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn flag(d: &J, name: &str, default: bool) -> bool {
     match d.get(name) {
         Some(J::Bool(b)) => *b,
@@ -3858,6 +3941,7 @@ pub fn shared(name: &str) -> Option<Arc<Analyzer>> {
 fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     let empty = J::Object(Default::default());
     let defs = |kind: &str| analysis.get(kind).unwrap_or(&empty);
+    // (new settings must name one: `check_new`)
     let standard = J::String("standard".into());
     let mut tokenizer = parse_tokenizer(d.get("tokenizer").unwrap_or(&standard), defs("tokenizer"), cx)?;
     // a list, or one name

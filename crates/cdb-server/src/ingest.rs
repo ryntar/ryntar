@@ -299,9 +299,45 @@ struct Run {
     seen: std::cell::RefCell<Option<crate::painless::V>>,
     /// where the error that is on its way came from
     origin: std::cell::RefCell<Option<Origin>>,
+    /// what each processor did, for a simulation that asks for it
+    told: std::cell::RefCell<Option<Vec<J>>>,
 }
 
 impl Run {
+    /// Notes what became of a processor (`_simulate?verbose=true`): with the document after it, or the error.
+    fn tell(&self, kind: &str, cfg: &J, status: &str, doc: Option<&J>, error: Option<&EsError>) {
+        let mut told = self.told.borrow_mut();
+        let Some(list) = told.as_mut() else { return };
+        let text = |s: &str| J::String(s.to_string());
+        let mut o = Map::new();
+        o.insert("processor_type".into(), text(kind));
+        o.insert("status".into(), text(status));
+        for k in ["description", "tag"] {
+            if let Some(s) = opt_str(cfg, k) {
+                o.insert(k.into(), text(s));
+            }
+        }
+        if let Some(c) = cfg.get("if").filter(|c| !c.is_null()) {
+            let of = match c.get("source").and_then(J::as_str) {
+                Some(s) => text(s),
+                None => c.clone(),
+            };
+            o.insert("if".into(), json!({"condition": of, "result": status != "skipped"}));
+        }
+        if let Some(e) = error {
+            let e = e.to_json()["error"].take();
+            match status {
+                "error" => o.insert("error".into(), e),
+                _ => o.insert("ignored_error".into(), json!({ "error": e })),
+            };
+        }
+        if let Some(doc) = doc {
+            crate::memgov::made(crate::util::json_heap(doc), "<ingest>");
+            o.insert("doc".into(), doc.clone());
+        }
+        list.push(J::Object(o));
+    }
+
     fn new() -> Run {
         Run {
             nested: Default::default(),
@@ -309,6 +345,7 @@ impl Run {
             until: std::time::Instant::now() + MAX_TIME,
             seen: Default::default(),
             origin: Default::default(),
+            told: Default::default(),
         }
     }
 }
@@ -546,6 +583,16 @@ fn java_split<'t>(re: &crate::util::Groups, text: &'t str, limit: usize) -> Vec<
 }
 
 fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
+    // (a `float` holds what a float can; what JSON has no number for is a text)
+    let as_kept = |x: f64| {
+        let x = match to {
+            "float" => format!("{:?}", x as f32).parse().unwrap_or(x),
+            _ => x,
+        };
+        serde_json::Number::from_f64(x)
+            .map(J::Number)
+            .unwrap_or_else(|| J::String(crate::util_fmt::java_double_string(x)))
+    };
     let fail = || failed(format!("unable to convert [{}] to {to}", text(v)));
     let s = text(v);
     Ok(match to {
@@ -566,12 +613,8 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
             J::from(n)
         }
         "float" | "double" => match v {
-            J::Number(n) => serde_json::Number::from_f64(n.as_f64().unwrap_or(0.0))
-                .map(J::Number)
-                .unwrap_or(J::Null),
-            _ => serde_json::Number::from_f64(s.trim().parse::<f64>().map_err(|_| fail())?)
-                .map(J::Number)
-                .ok_or_else(fail)?,
+            J::Number(n) => as_kept(n.as_f64().unwrap_or(0.0)),
+            _ => as_kept(s.trim().parse::<f64>().map_err(|_| fail())?),
         },
         "boolean" => match s.to_ascii_lowercase().as_str() {
             "true" => J::Bool(true),
@@ -964,18 +1007,55 @@ fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             // (a condition that fails is no failure of its processor: nothing of that one handles it)
             let holds = crate::api::guarded_reading(|| condition(cond, doc, cx));
             if !holds.inspect_err(|_| cx.failed_in("conditional", cfg))? {
+                cx.run.tell(kind, cfg, "skipped", None, None);
                 continue;
             }
         }
         cx.run.seen.take();
-        match crate::api::guarded_reading(|| run_one(kind, cfg, doc, cx)) {
-            Ok(Step::Drop) => return Ok(Step::Drop),
-            Ok(Step::Terminate) => return Ok(Step::Terminate),
-            Ok(Step::Reroute) => return Ok(Step::Reroute),
-            Ok(Step::Next) => {}
+        // (a called pipeline comes before its processors, whose results say the rest)
+        let calls = kind == "pipeline";
+        let before = cx.run.told.borrow().as_ref().map_or(0, Vec::len);
+        if calls {
+            cx.run.tell(kind, cfg, "success", None, None);
+        }
+        // (of a loop only itself is told, not each round)
+        let quiet = (kind == "foreach").then(|| cx.run.told.take());
+        let done = crate::api::guarded_reading(|| run_one(kind, cfg, doc, cx));
+        if let Some(told) = quiet {
+            *cx.run.told.borrow_mut() = told;
+        }
+        match done {
+            Ok(step) => {
+                if !calls {
+                    match step {
+                        Step::Drop => cx.run.tell(kind, cfg, "dropped", None, None),
+                        _ => cx.run.tell(kind, cfg, "success", Some(doc), None),
+                    }
+                }
+                if !matches!(step, Step::Next) {
+                    return Ok(step);
+                }
+            }
             Err(e) if ends_all(&e) => return Err(e),
             Err(e) => {
-                if flag(cfg, "ignore_failure", false) {
+                let ignored = flag(cfg, "ignore_failure", false);
+                // (of a called pipeline only when it failed itself, not a processor of it)
+                let own = cx
+                    .run
+                    .told
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| t.len() == before + calls as usize);
+                if own {
+                    if calls {
+                        cx.run.told.borrow_mut().as_mut().and_then(Vec::pop);
+                    }
+                    match ignored {
+                        true => cx.run.tell(kind, cfg, "error_ignored", Some(doc), Some(&e)),
+                        false => cx.run.tell(kind, cfg, "error", None, Some(&e)),
+                    }
+                }
+                if ignored {
                     cx.run.origin.take();
                     continue;
                 }
@@ -1377,7 +1457,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 J::Object(o) => o.iter().map(|(k, x)| (Some(k.clone()), x.clone())).collect(),
                 other => {
                     return Err(failed(format!(
-                        "field [{field}] of type [{}] cannot be cast to [java.util.List]",
+                        "field [{field}] of type [{}] cannot be cast to a list or map",
                         type_name(other)
                     )))
                 }
@@ -3135,6 +3215,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         .and_then(|x| x.as_array())
         .ok_or_else(|| bad("[docs] required property is missing"))?;
     let run = Run::new();
+    let verbose = req.flag("verbose");
     let cx = Cx {
         srv,
         depth: 0,
@@ -3155,6 +3236,17 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         doc["_version"] = json!("-3");
         run.seen.take();
         run.origin.take();
+        if verbose {
+            *run.told.borrow_mut() = Some(Vec::new());
+            // (a failure is the result of its processor)
+            match run_pipeline(&pipeline, &mut doc, &cx) {
+                Err(e) if ends_all(&e) => return Err(e),
+                _ => {}
+            }
+            let told = run.told.take().unwrap_or_default();
+            out.push(crate::util::object([("processor_results", told.into())]));
+            continue;
+        }
         out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
             Ok(Step::Drop) => J::Null,
             Ok(Step::Next | Step::Terminate | Step::Reroute) => crate::util::object([("doc", doc)]),

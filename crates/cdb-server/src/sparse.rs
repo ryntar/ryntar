@@ -158,9 +158,11 @@ pub fn parse(body: &J) -> EsResult<Q> {
             false => Prune::Off,
         },
     };
+    let tokens = token_list(vector).ok_or_else(|| field_error(TYPE, "query_vector"))?;
+    crate::query::limits::check_clauses(tokens.len())?;
     Ok(Q::Sparse(Arc::new(SparseQ {
         field: field.to_string(),
-        tokens: token_list(vector).ok_or_else(|| field_error(TYPE, "query_vector"))?,
+        tokens,
         prune,
         boost: boost_of(o)?,
     })))

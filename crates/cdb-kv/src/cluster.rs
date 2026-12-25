@@ -578,7 +578,7 @@ pub mod fanout {
             let Some(m) = line.next(Duration::ZERO).or_else(|| {
                 // (nothing waits: what is collected goes)
                 if conn.as_mut().is_some_and(|s| s.flush().is_err()) {
-                    conn = None;
+                    close(&mut conn);
                 }
                 line.next(Duration::from_millis(500))
             }) else {
@@ -589,8 +589,16 @@ pub mod fanout {
                 conn = connect(&a, auth.as_ref()).map(|s| BufWriter::with_capacity(64 << 10, s));
             }
             if conn.as_mut().is_some_and(|s| s.write_all(&m).is_err()) {
-                conn = None;
+                close(&mut conn);
             }
+        }
+        close(&mut conn);
+    }
+
+    /// Ends a connection for its thread that reads, too.
+    fn close(conn: &mut Option<BufWriter<TcpStream>>) {
+        if let Some(c) = conn.take() {
+            let _ = c.get_ref().shutdown(std::net::Shutdown::Both);
         }
     }
 

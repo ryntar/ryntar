@@ -482,11 +482,11 @@ pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
     if !excluded.is_empty() {
         let not: Vec<J> = excluded
             .iter()
-            .filter(|d| d.get("_index").is_some())
+            .filter(|d| d.get("_index").is_some_and(|i| !i.is_null()))
             .map(|d| json!({"bool": {"filter": [{"term": {"_index": d["_index"]}}, {"ids": {"values": [d["_id"]]}}]}}))
             .chain(std::iter::once(json!({"ids": {"values": excluded
                 .iter()
-                .filter(|d| d.get("_index").is_none())
+                .filter(|d| d.get("_index").is_none_or(J::is_null))
                 .map(|d| d["_id"].clone())
                 .collect::<Vec<_>>()}})))
             .collect();

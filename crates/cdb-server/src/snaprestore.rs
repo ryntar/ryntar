@@ -239,11 +239,41 @@ fn compile(p: &str) -> EsResult<crate::util::Groups> {
         }
         return Err(EsError::new(400, "pattern_syntax_exception", text));
     }
-    crate::util::Groups::new(p).map_err(|_| {
+    let refused = || {
         EsError::unsupported(format!(
             "[rename_pattern] [{p}]: not a regular expression, or one with look-around, backreferences or possessive quantifiers"
         ))
-    })
+    };
+    if possessive(&chars) {
+        return Err(refused());
+    }
+    crate::util::Groups::new(p).map_err(|_| refused())
+}
+
+/// Whether a quantifier has a `+` after it, which the `regex` crate reads as one more repetition.
+fn possessive(p: &[char]) -> bool {
+    let (mut i, mut class, mut quantified) = (0, 0usize, false);
+    while i < p.len() {
+        let was = std::mem::take(&mut quantified);
+        match p[i] {
+            '\\' if p.get(i + 1) == Some(&'Q') => {
+                while i < p.len() && !(p[i] == '\\' && p.get(i + 1) == Some(&'E')) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' => i += 1,
+            '[' => class += 1,
+            ']' => class = class.saturating_sub(1),
+            _ if class > 0 => {}
+            '+' if was => return true,
+            '*' | '+' | '?' => quantified = !was,
+            '}' => quantified = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// No name is this long; it is not made any longer.
@@ -456,7 +486,7 @@ impl Changes {
                 return Err(restore_err(format!("{at} cannot modify setting [{k}] on restore")));
             }
             // the segments are written for the old values
-            if k == "index.analysis" || k.starts_with("index.sort.") {
+            if k == "index.analysis" || k.starts_with("index.analysis.") || k.starts_with("index.sort.") {
                 return Err(EsError::unsupported(format!("changing the setting [{k}] on restore")));
             }
             if v.is_null() {
@@ -482,6 +512,14 @@ fn select(have: &[&str], pats: Option<&[String]>, ignore: bool) -> EsResult<Hash
     let Some(pats) = pats else {
         return Ok(have.iter().map(|s| s.to_string()).collect());
     };
+    // (each is held against every name)
+    const MOST: usize = 65_536;
+    if pats.len() > MOST {
+        return Err(EsError::illegal(format!(
+            "[indices] has {} entries, more than {MOST}",
+            pats.len()
+        )));
+    }
     let mut out: HashSet<String> = HashSet::new();
     for (at, p) in pats.iter().enumerate() {
         match p.strip_prefix('-') {
@@ -707,6 +745,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         let backing = crate::datastream::indices_of(def);
         picked.extend(backing.iter().filter(|i| payload.contains_key(i.as_str())).cloned());
         let name = renamed(s)?;
+        crate::api::valid_index_name(&name)?;
         let mut new = def.clone();
         new["indices"] = json!(backing
             .iter()
@@ -1281,7 +1320,11 @@ fn run_cluster(
             claim.abandon();
             return Err(e);
         }
-        remove_unused(n, &uuids)?;
+        if let Err(why) = remove_unused(n, &uuids) {
+            // (the note stays with the files, for the sweep; the client learns why the restore failed)
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "files of a failed restore could not be removed yet"; error = &why.reason);
+            claim.abandon();
+        }
         Err(e)
     })
 }

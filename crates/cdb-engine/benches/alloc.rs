@@ -13,7 +13,7 @@ fn pattern(a: &(dyn GlobalAlloc + Sync), small: usize, big: usize) -> usize {
     unsafe {
         let bufs: Vec<*mut u8> = (0..4).map(|_| a.alloc(lb)).collect();
         for b in &bufs {
-            b.write_bytes(1, big.min(4096));
+            b.write_bytes(1, big); // (every page of it: a page that is not touched costs nothing)
             acc += **b as usize;
         }
         let smalls: Vec<*mut u8> = (0..small).map(|_| a.alloc(ls)).collect();

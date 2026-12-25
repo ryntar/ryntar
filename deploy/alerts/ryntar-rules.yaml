@@ -48,7 +48,7 @@ groups:
   - name: ryntar.resources
     rules:
       - alert: RyntarMemoryHigh
-        expr: max by (pod) (ryntar_process_resident_bytes / on(pod) group_left ryntar_memory_limit_bytes) > 0.9
+        expr: max by (namespace, pod, instance) (ryntar_process_resident_bytes / ryntar_memory_limit_bytes) > 0.9
         for: 5m
         labels: {severity: warning}
         annotations:
@@ -120,7 +120,10 @@ groups:
         annotations:
           summary: "ryntar {{ $labels.index }}: replicas apply manifests with a delay > 30 s (p95)"
       - alert: RyntarReplicationFailures
-        expr: sum by (index) (increase(ryntar_replication_failures_total[10m])) > 0
+        # (a counter is there from the first failure on, which `increase` does not see)
+        expr: |
+          sum by (index) (increase(ryntar_replication_failures_total[10m])) > 0
+          or sum by (index) (ryntar_replication_failures_total unless ryntar_replication_failures_total offset 10m) > 0
         labels: {severity: warning}
         annotations:
           summary: "ryntar {{ $labels.index }}: replicas were dropped due to replication errors"

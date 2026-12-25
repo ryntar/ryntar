@@ -279,7 +279,14 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
         "sum_bucket" => Op::Sibling(Sibling::Sum),
         "stats_bucket" => Op::Sibling(Sibling::Stats),
         "extended_stats_bucket" => Op::Sibling(Sibling::ExtStats {
-            sigma: v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(2.0),
+            sigma: match v.get("sigma") {
+                None => 2.0,
+                Some(J::Number(n)) => match n.as_f64() {
+                    Some(x) if x >= 0.0 => x,
+                    _ => return Err(EsError::illegal("sigma must be a non-negative double")),
+                },
+                Some(_) => return Err(EsError::parsing("Unexpected value of [sigma] in [extended_stats_bucket]")),
+            },
         }),
         "percentiles_bucket" => {
             let percents = match v.get("percents") {

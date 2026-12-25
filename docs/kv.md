@@ -129,7 +129,7 @@ other user may take the keys that way.
 
 ## Users
 
-When the server has users (`RYNTAR_USERS_FILE` and the like), kv asks for them: `AUTH user password`, or
+When the server has users (`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), kv asks for them: `AUTH user password`, or
 `AUTH password` for the users `default` and then `elastic`. A user needs a role everywhere: roles on some indices alone
 say nothing about keys, so such a user cannot log in to kv. Users with the role `read` or `monitor` may run only
 commands that do not write; `CONFIG SET`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `CLIENT KILL`, `SCRIPT FLUSH`, `FUNCTION

@@ -1299,9 +1299,12 @@ impl Engine {
         let redis = lua.create_table()?;
         redis.raw_set(
             "sha1hex",
-            lua.create_function(|_, x: Variadic<Value>| match (x.len(), x.first()) {
+            lua.create_function(|lua, x: Variadic<Value>| match (x.len(), x.first()) {
                 (1, Some(Value::String(x))) => Ok(sha1_hex(&x.as_bytes())),
-                (1, Some(Value::Number(_) | Value::Integer(_))) => Ok(sha1_hex(format!("{:?}", x[0]).as_bytes())),
+                (1, Some(Value::Number(_) | Value::Integer(_))) => {
+                    let text = lua.coerce_string(x[0].clone())?;
+                    Ok(sha1_hex(&text.map(|t| t.as_bytes().to_vec()).unwrap_or_default()))
+                }
                 _ => Err(lerr("wrong number of arguments")),
             })?,
         )?;
@@ -2697,7 +2700,11 @@ impl Engine {
         } else {
             let _ = g.raw_set("KEYS", kt);
             let _ = g.raw_set("ARGV", at);
-            self.run.call::<(bool, Value)>(f.clone())
+            let res = self.run.call::<(bool, Value)>(f.clone());
+            // (a function called later must not see them, nor the interpreter keep them)
+            let _ = g.raw_set("KEYS", Value::Nil);
+            let _ = g.raw_set("ARGV", Value::Nil);
+            res
         };
         drop(_clear);
         if run.borrow().kv.script_kill.load(Ordering::Relaxed) || crate::time_is_up() {

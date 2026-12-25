@@ -17,9 +17,9 @@ kubectl apply -f $D/jaeger.yaml
 # the chart expects the rule file as a YAML object: wrap deploy/alerts/ryntar-rules.yaml into a values file
 RULES=$(mktemp -t ryntar-rules); trap 'rm -f $RULES' EXIT
 { echo "serverFiles:"; echo "  alerting_rules.yml:"; sed 's/^/    /' $R/deploy/alerts/ryntar-rules.yaml; } > $RULES
-helm upgrade --install prometheus prometheus-community/prometheus -n monitoring -f $D/prometheus-values.yaml -f $RULES \
+helm upgrade --install prometheus prometheus-community/prometheus --version 31.3.1 -n monitoring -f $D/prometheus-values.yaml -f $RULES \
   --wait --timeout 10m
-helm upgrade --install grafana grafana/grafana -n monitoring -f $D/grafana-values.yaml --wait --timeout 10m
+helm upgrade --install grafana grafana/grafana --version 10.5.15 -n monitoring -f $D/grafana-values.yaml --wait --timeout 10m
 cat <<END
 Open a service with a port-forward:
   kubectl -n monitoring port-forward svc/prometheus-server 9090:80    # http://localhost:9090

@@ -1123,6 +1123,29 @@ fn parse_rank_feature(body: &J) -> EsResult<Q> {
         Some(_) => RankFn::Saturation(o["saturation"].get("pivot").and_then(|x| x.as_f64()).map(|x| x as f32)),
         None => RankFn::Saturation(None),
     };
+    let check = |ok: bool, what: &str, x: f32| match ok && x.is_finite() {
+        true => Ok(()),
+        false => Err(EsError::new(
+            400,
+            "query_shard_exception",
+            format!(
+                "failed to create query: {what}, got: {}",
+                match x.is_infinite() {
+                    true => "Infinity".into(),
+                    false => format!("{x:?}"),
+                }
+            ),
+        )),
+    };
+    match func {
+        RankFn::Saturation(Some(p)) => check(p > 0.0, "pivot must be > 0", p)?,
+        RankFn::Log(sf) => check(sf >= 1.0, "scalingFactor must be >= 1", sf)?,
+        RankFn::Sigmoid(p, a) => {
+            check(p > 0.0, "pivot must be > 0", p)?;
+            check(a > 0.0, "exp must be > 0", a)?;
+        }
+        RankFn::Saturation(None) | RankFn::Linear => {}
+    }
     Ok(Q::RankFeature {
         field,
         func,
@@ -4065,8 +4088,8 @@ impl<'a> ShardCtx<'a> {
                 field, query, boost, ..
             } if field == IGNORED => scored(query.clone(), *boost),
             Q::Terms { field, values, boost } if field == IGNORED => {
-                let wanted: Vec<String> = values.iter().map(value_text).collect();
-                constant(select(&|f| wanted.iter().any(|w| w == f)), *boost)
+                let wanted: std::collections::HashSet<String> = values.iter().map(value_text).collect();
+                constant(select(&|f| wanted.contains(f)), *boost)
             }
             Q::Exists { field, boost } if field == IGNORED => constant(select(&|_| true), *boost),
             Q::Prefix { field, value, boost } if field == IGNORED => {
@@ -5140,7 +5163,12 @@ impl<'a> ShardCtx<'a> {
         let mut known: std::collections::HashMap<String, usize> = Default::default();
         // (named by several patterns: once, with the boosts multiplied)
         let mut add = |path: &str, boost: f32| match known.get(path) {
-            Some(&i) => resolved[i].1 *= boost,
+            Some(&i) => {
+                resolved[i].1 *= boost;
+                if let Err(e) = valid_boost(resolved[i].1, path) {
+                    crate::memgov::raise(e);
+                }
+            }
             None => {
                 known.insert(path.to_string(), resolved.len());
                 resolved.push((path.to_string(), boost));

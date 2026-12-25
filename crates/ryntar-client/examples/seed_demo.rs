@@ -57,7 +57,7 @@ async fn main() -> Result<(), Error> {
         serde_json::to_writer(&mut bulk, &doc)?;
         bulk.push(b'\n');
     }
-    ryntar
+    let answer = ryntar
         .send(
             Method::POST,
             "/demo-cities/_bulk?refresh=true",
@@ -65,6 +65,17 @@ async fn main() -> Result<(), Error> {
             "application/x-ndjson",
         )
         .await?;
+    // (the status is 200 also when documents were refused)
+    let answer: serde_json::Value = serde_json::from_slice(&answer)?;
+    if answer["errors"] != false {
+        let failed = answer["items"].as_array().into_iter().flatten();
+        let first = failed.map(|i| &i["index"]["error"]).find(|e| !e.is_null());
+        return Err(Error::Server {
+            status: 200,
+            kind: "bulk_errors".into(),
+            reason: first.unwrap_or(&answer).to_string(),
+        });
+    }
     println!("demo-cities: {} documents", CITIES.len());
     Ok(())
 }

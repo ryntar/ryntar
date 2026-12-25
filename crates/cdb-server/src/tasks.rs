@@ -40,6 +40,15 @@ pub fn spawn(
     description: String,
     work: impl FnOnce() -> EsResult<J> + Send + 'static,
 ) -> EsResult<String> {
+    // (each has a thread, and who started it does not wait)
+    const MOST: usize = 256;
+    if running() >= MOST {
+        return Err(EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!("rejected execution of [{action}]: {MOST} tasks are running"),
+        ));
+    }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     crate::memgov::commit();
     lock()?.insert(

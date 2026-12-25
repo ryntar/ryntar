@@ -307,7 +307,7 @@ fn scenarios<'a>(spec: &'a GenSpec, rows: u64, ncols: usize, all_cols: &'a [u32]
     };
     let agg = |func, arg| AggSpec { func, arg };
     let pairs = (spec.doubles / 2).max(1);
-    let mut e = Expr::col(spec.double_col(0)).div(Expr::col(spec.double_col(1)));
+    let mut e = Expr::col(spec.double_col(0)).div(Expr::col(spec.double_col(1.min(spec.doubles - 1))));
     for p in 1..pairs {
         e = e.add(
             Expr::col(spec.double_col(2 * p))
@@ -532,7 +532,10 @@ pub fn bench(cfg: &Config, f: &Flags) -> Result<()> {
     let iters = f.num("iters", 2000)? as usize;
     let cold_iters = f.num("cold-iters", 100)? as usize;
     let params = f.num("params", 200)?; // how many distinct parameter sets cycle in warm mode
-    let conc_secs = f.num("conc-secs", 2)?;
+    let conc_secs = match f.num("conc-secs", 2)? {
+        0 => return Err(Error::invalid("--conc-secs: expected at least 1")),
+        n => n,
+    };
     let only = f.get("only");
     let t_open = Instant::now();
     let table = Table::open(eng.storage.clone(), name, eng.cache(), eng.ctx.clone())?;
@@ -710,13 +713,18 @@ pub fn e2e(cfg: &Config, f: &Flags) -> Result<()> {
             Value::Str(format!("DO_{:04}", hash_u64(i) % 200).into_bytes()),
         ),
         sort: SortSpec {
-            by: SortBy::Col(spec.double_col((i % 10) as u32)),
+            by: SortBy::Col(spec.double_col((i % spec.doubles.min(10) as u64) as u32)),
             desc: true,
             nulls_first: false,
         },
         offset: 0,
         limit: 50,
-        columns: vec![COL_GROUP, COL_OWNER, spec.double_col(0), spec.double_col(1)],
+        columns: vec![
+            COL_GROUP,
+            COL_OWNER,
+            spec.double_col(0),
+            spec.double_col(1.min(spec.doubles - 1)),
+        ],
     };
     drop(table);
     // first query after publishing: a new process is modeled by a freshly opened table

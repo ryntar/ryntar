@@ -1226,9 +1226,8 @@ impl Txn<'_> {
                             }
                             let in_values: Vec<Value> = codes
                                 .iter()
-                                .filter_map(|c| d.view.reader.dict_get(&meta, *c as u32).ok())
-                                .map(Value::Str)
-                                .collect();
+                                .map(|c| d.view.reader.dict_get(&meta, *c as u32).map(Value::Str))
+                                .collect::<Result<_>>()?;
                             let mut view = d.view.clone();
                             view.deletes = None;
                             Ok(Some(view.filter(&Pred::In(dk, in_values))?))

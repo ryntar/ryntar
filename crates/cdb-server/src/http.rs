@@ -844,6 +844,9 @@ fn body_deadline(start: Instant, received: usize, limits: &Limits) -> Instant {
 
 /// Parses the size line of a chunk: 1–16 hex digits, optionally followed by `;extension`.
 fn chunk_size(line: &[u8]) -> Option<usize> {
+    if line.iter().any(|c| c.is_ascii_control() && *c != b'\t') {
+        return None;
+    }
     let hex = line.split(|&c| c == b';').next().unwrap_or_default();
     let hex = std::str::from_utf8(hex).ok()?.trim_matches([' ', '\t']);
     if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -930,6 +933,10 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
         };
         if k.is_empty() || k.bytes().any(|c| c.is_ascii_whitespace() || c.is_ascii_control()) {
             return Err(bad("malformed header name"));
+        }
+        // (a bare CR ends the line for some who read it later)
+        if v.bytes().any(|c| c.is_ascii_control() && c != b'\t') {
+            return Err(bad("malformed header value"));
         }
         headers.push((k.to_string(), v.trim_matches([' ', '\t']).to_string()));
     }
@@ -1097,7 +1104,7 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
                 drop(std::mem::take(&mut body));
                 let (start, mut got) = (Instant::now(), 0);
                 while got < left {
-                    r.get_mut().deadline = Some(body_deadline(start, got as usize, limits));
+                    r.get_mut().deadline = Some(piece_deadline(start, got as usize, limits));
                     let piece = (left - got).min(BODY_PIECE as u64);
                     match std::io::copy(&mut r.by_ref().take(piece), &mut std::io::sink()) {
                         Ok(n) if n > 0 => got += n,
@@ -1734,7 +1741,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             false if matches!(place, Some(None)) => Admit::Rejected,
             false => Admit::Ok,
         };
-        let resp = match admit {
+        let mut resp = match admit {
             Admit::Rejected => {
                 let reason = format!(
                     "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
@@ -1759,6 +1766,10 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                 resp
             }
         };
+        // (such a client keeps the connection only when it is told so)
+        if http10 && keep_alive {
+            resp.headers.push(("connection".into(), "keep-alive".into()));
+        }
         // (the client may take the answer as slowly as it likes: only that is held meanwhile)
         let method = req.method;
         drop((req.path, req.query, req.headers, req.body, _room));

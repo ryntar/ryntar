@@ -13,7 +13,7 @@ fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
         steps += 1;
-        if pi < p.len() && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] != b'*' && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {

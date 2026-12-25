@@ -134,11 +134,18 @@ async fn cities(
         "query": {"term": {"country": country}},
         "_source": ["name", "population"],
         "sort": [{"population": "desc"}],
-        "size": 100
+        "size": 100,
+        // (of all of them, not only of those on the page)
+        "aggs": {"people": {"sum": {"field": "population"}}}
     });
     let resp = ryntar.search("demo-cities", &request).await?;
     // 2. the response, read straight into rows
     let page: Page<City> = resp.hits()?;
+    #[derive(Deserialize)]
+    struct Sums {
+        people: Metric,
+    }
+    let sums: Sums = resp.aggs()?;
     // 3. the answer: business logic goes here (this one adds a total)
     #[derive(Serialize)]
     struct Answer<'a> {
@@ -148,7 +155,7 @@ async fn cities(
     }
     let answer = Answer {
         country: &country,
-        people: page.hits.iter().map(|h| h.source.population).sum(),
+        people: sums.people.value.unwrap_or(0.0) as u64,
         cities: page.hits.iter().map(|h| &h.source).collect(),
     };
     Ok(json_response(&answer))

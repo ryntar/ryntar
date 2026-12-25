@@ -388,12 +388,12 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(o) => o as usize,
         Err(e) => return e,
     };
-    let cur = match get_str(c, &a[1]) {
-        Ok(v) => v,
+    let cur = match c.str_of(&a[1]) {
+        Ok(v) => v.map(|v| v.len()),
         Err(e) => return e,
     };
     if a[3].is_empty() {
-        return Reply::Int(cur.map(|v| v.len()).unwrap_or(0) as i64);
+        return Reply::Int(cur.unwrap_or(0) as i64);
     }
     if off + a[3].len() > MAX_BULK {
         return Reply::err("ERR string exceeds maximum allowed size (proto-max-bulk-len)");
