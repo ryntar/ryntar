@@ -116,7 +116,27 @@ impl Core {
                 http::error_body(503, "node_closed_exception", "the server has shut down"),
             );
         }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.api.handle(req))).unwrap_or_else(http::panicked)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sound(|| self.api.handle(req))))
+            .unwrap_or_else(http::panicked)
+    }
+
+    /// Runs a request. If a mapped file could not be read meanwhile, by this request or another, its answer may be
+    /// made of zeros: it is an error, and the index of the file is closed.
+    fn sound(&self, f: impl FnOnce() -> http::Response) -> http::Response {
+        let unread = cdb_format::faults::count();
+        let r = f();
+        if cdb_format::faults::count() == unread {
+            return r;
+        }
+        let files = cdb_format::faults::files();
+        let list: Vec<Arc<index::Index>> = self.api.cat().indices.values().cloned().collect();
+        for f in &files {
+            let of = |i: &&Arc<index::Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
+            if let Some(i) = list.iter().find(of) {
+                i.damaged(&f.to_string_lossy());
+            }
+        }
+        http::refusal(&index::unreadable())
     }
 
     /// A request that came over HTTP.
@@ -135,12 +155,48 @@ impl Core {
         }
         // (a message of another node may be a part of a write that has begun: its handler says itself what may end)
         if req.path.starts_with("/_internal") {
-            return self.answer(req);
+            return self.sound(|| self.answer(req));
         }
         // whatever a client asks for may end at any allocation, until it changes something: also what is done around
         // the handler, and endpoints that have never heard of it
         let _one = crate::rewrite::OneRequest::new();
-        crate::memgov::guarded(|| Ok(crate::memgov::request(|| self.answer(req)))).unwrap_or_else(|e| http::refusal(&e))
+        crate::memgov::guarded(|| Ok(crate::memgov::request(|| self.sound(|| self.answer(req)))))
+            .unwrap_or_else(|e| http::refusal(&e))
+    }
+
+    /// Who asks, where that has to be known; the refusal of who may not.
+    fn caller(
+        &self,
+        req: &http::Request,
+        own: &Found<'_>,
+        mcp: bool,
+    ) -> Result<Option<&'static Credential>, http::Response> {
+        let need = match own {
+            Found::Route(r, _) => Some(r.role),
+            // (the kv module checks the role of each operation itself)
+            Found::Nothing if crate::kvglue::is_kv_path(&req.path) => Some(Role::None),
+            // (each operation of a script is checked with the caller's permissions)
+            Found::Nothing if mcp => Some(Role::None),
+            _ => None,
+        };
+        auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)).inspect_err(|denied| {
+            obs::count(
+                "http_requests_total",
+                &[("endpoint", "denied"), ("status", &denied.status.to_string())],
+                1,
+            );
+        })
+    }
+
+    /// The refusal of a request whose body has not come yet.
+    fn denied(&self, req: &http::Request) -> Option<http::Response> {
+        let own = if self.routes.is_empty() {
+            Found::Nothing
+        } else {
+            self.routes.find(req)
+        };
+        let mcp = matches!(own, Found::Nothing) && crate::mcp::is_mcp_path(&req.path);
+        self.caller(req, &own, mcp).err()
     }
 
     fn answer(self: &Arc<Self>, req: &http::Request) -> http::Response {
@@ -172,24 +228,9 @@ impl Core {
                 return http::Response::json(415, http::error_body(415, "media_type_header_exception", why));
             }
         }
-        let need = match &own {
-            Found::Route(r, _) => Some(r.role),
-            // (the kv module checks the role of each operation itself)
-            Found::Nothing if crate::kvglue::is_kv_path(&req.path) => Some(Role::None),
-            // (each operation of a script is checked with the caller's permissions)
-            Found::Nothing if mcp => Some(Role::None),
-            _ => None,
-        };
-        let caller = match auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)) {
+        let caller = match self.caller(req, &own, mcp) {
             Ok(c) => c,
-            Err(denied) => {
-                obs::count(
-                    "http_requests_total",
-                    &[("endpoint", "denied"), ("status", &denied.status.to_string())],
-                    1,
-                );
-                return denied;
-            }
+            Err(denied) => return denied,
         };
         if matches!(own, Found::Nothing) {
             if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
@@ -812,6 +853,9 @@ impl Server {
             stop.store(true, Ordering::Relaxed);
         })?);
         let core = self.core.clone();
+        let door = core.clone();
+        self.gate
+            .set_door(Box::new(move |req: &http::Request| door.denied(req)));
         let handler: http::Handler = Arc::new(move |req: &http::Request| core.respond(req));
         let (gate, stop, served) = (self.gate.clone(), self.stop.clone(), self.served.clone());
         self.threads.push(spawn("http-accept", move || {
@@ -833,7 +877,10 @@ impl Server {
                 // expired scrolls and points in time release the segments they pin
                 server.expire_contexts();
                 for i in server.indices() {
-                    let Some(iv) = i.settings.read().ok().map(|s| s.refresh_interval.clone().unwrap_or_else(|| "1s".into())).and_then(|x| util::parse_duration(&x)) else { continue };
+                    // (without a refresh of its own an index is written out all the same: what is acknowledged is in the
+                    // memory only until then)
+                    let every = i.settings.read().ok().and_then(|s| s.refresh_every());
+                    let iv = every.unwrap_or(index::WRITTEN_OUT).min(index::WRITTEN_OUT);
                     let t = last.entry(i.name.clone()).or_insert_with(Instant::now);
                     if t.elapsed() >= iv {
                         *t = Instant::now();
@@ -931,6 +978,9 @@ impl Server {
         settle("snapshots and restores", &|| snapshot::in_flight(&self.core.api));
         self.quit.store(true, Ordering::Relaxed);
         if self.clustered {
+            if let Some(r) = self.core.api.node.get().and_then(|n| n.raft.as_ref()) {
+                r.close();
+            }
             // (the threads of a cluster node are not joined: the process does not start another server)
             return self.unfinished(left, None);
         }
@@ -1003,6 +1053,11 @@ impl Core {
 struct Relief(cdb_common::sync::Weak<Core>);
 
 impl memgov::Relief for Relief {
+    fn held(&self) -> usize {
+        let Some(core) = self.0.upgrade() else { return 0 };
+        core.api.cache.bytes() + index::STRUCTS.held() + index::PENDING_TOTAL.load(Ordering::Relaxed)
+    }
+
     fn evict(&self, bytes: usize) -> usize {
         let Some(core) = self.0.upgrade() else { return 0 };
         // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when

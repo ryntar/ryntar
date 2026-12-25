@@ -110,6 +110,8 @@ pub trait Storage: Send + Sync + 'static {
 struct Mapping {
     ptr: *mut libc::c_void,
     len: usize,
+    /// where the handler of unreadable pages finds it
+    slot: Option<&'static crate::faults::Slot>,
 }
 // SAFETY: the mapping is read-only (PROT_READ), the pointer does not change after creation,
 // access from different threads is read-only.
@@ -123,6 +125,7 @@ impl Mapping {
             return Ok(Mapping {
                 ptr: std::ptr::null_mut(),
                 len: 0,
+                slot: None,
             });
         }
         use std::os::fd::AsRawFd;
@@ -135,7 +138,8 @@ impl Mapping {
                 std::io::Error::last_os_error(),
             ));
         }
-        Ok(Mapping { ptr, len })
+        let slot = Some(crate::faults::Slot::take(ptr as usize, len, what));
+        Ok(Mapping { ptr, len, slot })
     }
     fn advise(&self, advice: Advice) {
         if self.len == 0 {
@@ -181,6 +185,9 @@ impl Mapped for Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         if self.len > 0 {
+            if let Some(s) = self.slot.take() {
+                s.release();
+            }
             // SAFETY: ptr/len come from a successful mmap and are not freed anywhere else.
             unsafe { libc::munmap(self.ptr, self.len) };
         }
@@ -239,6 +246,7 @@ impl LocalFs {
             path: full,
             written: 0,
             durable,
+            done: false,
         }))
     }
     fn full(&self, path: &str) -> Result<PathBuf> {
@@ -330,6 +338,15 @@ struct LocalWriter {
     path: PathBuf,
     written: u64,
     durable: bool,
+    done: bool,
+}
+/// A file that was not finished is of no use to anyone, and takes the room the next attempt needs.
+impl Drop for LocalWriter {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 impl StorageWrite for LocalWriter {
     fn write_all(&mut self, buf: &[u8]) -> Result<()> {
@@ -343,6 +360,7 @@ impl StorageWrite for LocalWriter {
         if self.durable {
             io_ctx!(self.file.get_ref().sync_all(), "fsync {}", self.path.display())?;
         }
+        self.done = true;
         Ok(self.written)
     }
 }
@@ -372,6 +390,11 @@ impl LocalFile {
                     return Err(Error::corrupt(format!("{path}: read past end ({offset}+{len})")));
                 };
                 buf.copy_from_slice(&m.bytes()[offset as usize..end]);
+                if m.slot.is_some_and(|s| s.failed()) {
+                    return Err(Error::corrupt(format!(
+                        "{path}: a part of it cannot be read from the disk"
+                    )));
+                }
             }
         }
         METRICS.bytes_read_total.add(len as u64);
@@ -434,7 +457,9 @@ impl Storage for LocalFs {
         }
     }
     fn exists(&self, path: &str) -> Result<bool> {
-        Ok(self.full(path)?.exists())
+        // (a disk that cannot be read is not one without the file)
+        let p = self.full(path)?;
+        io_ctx!(p.try_exists(), "look for {}", p.display())
     }
     fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
         self.create_with(path, self.durable)
@@ -880,6 +905,53 @@ mod tests {
         let d = std::env::temp_dir().join(format!("cdb-st-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// A page of a mapped file that the disk does not give is zeros and a mark, not the end of the process.
+    #[test]
+    fn a_page_that_cannot_be_read_is_reported() {
+        let d = tmp("bus");
+        let page = 1 << 16;
+        for mmap in [false, true] {
+            let fs = LocalFs::with_options(&d, mmap, false).unwrap();
+            fs.put("a/good", &vec![7u8; 2 * page]).unwrap();
+            fs.put("a/bad", &vec![7u8; 4 * page]).unwrap();
+            let (good, bad) = (fs.map("a/good").unwrap(), fs.map("a/bad").unwrap());
+            if mmap {
+                assert_eq!(fs.read_at("a/bad", 0, 3).unwrap(), [7; 3]);
+            }
+            let cut = File::options().write(true).open(d.join("a/bad")).unwrap();
+            cut.set_len(page as u64).unwrap();
+            let before = crate::faults::count();
+            assert_eq!((bad.bytes()[page - 1], good.bytes()[page]), (7, 7));
+            assert!(!crate::faults::files().contains(&d.join("a/bad")));
+            assert_eq!(bad.bytes()[3 * page], 0);
+            assert!(crate::faults::count() > before);
+            let failed = crate::faults::files();
+            assert!(failed.contains(&d.join("a/bad")) && !failed.contains(&d.join("a/good")));
+            if mmap {
+                // (a page this mapping still has is as it was)
+                let r = fs.read_at("a/bad", 2 * page as u64, 10);
+                assert!(r.is_err() || r.unwrap() == [7; 10]);
+            }
+            assert_eq!(good.bytes()[page], 7);
+            drop((bad, fs));
+            assert!(!crate::faults::files().contains(&d.join("a/bad")));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_unfinished_file_is_removed() {
+        let d = tmp("unfinished");
+        let fs = LocalFs::with_options(&d, false, false).unwrap();
+        let mut w = fs.create("x/f").unwrap();
+        w.write_all(&[1; 10]).unwrap();
+        drop(w);
+        assert!(!fs.exists("x/f").unwrap());
+        fs.put("x/f", b"whole").unwrap();
+        assert_eq!(fs.size("x/f").unwrap(), 5);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

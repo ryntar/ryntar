@@ -528,11 +528,23 @@ impl Raw {
     /// The first elements, the way Elasticsearch previews an invalid vector.
     fn preview(&self) -> String {
         let items: Vec<String> = match self {
-            Raw::F(v) => v.iter().take(5).map(|x| format!("{x:?}")).collect(),
+            Raw::F(v) => v.iter().take(5).map(|x| float_text(*x)).collect(),
             Raw::B(v) => v.iter().take(5).map(|x| (*x as i8).to_string()).collect(),
         };
         let more = if self.len() > 5 { ", ..." } else { "" };
         format!("[{}{more}]", items.join(", "))
+    }
+}
+
+/// A number as `Float.toString` of Java prints it: from 10^7 on and below 10^-3 with an exponent.
+fn float_text(x: f32) -> String {
+    if x == 0.0 || !x.is_finite() || (1e-3..1e7).contains(&x.abs()) {
+        return format!("{x:?}");
+    }
+    let s = format!("{x:E}");
+    match s.split_once('E') {
+        Some((digits, exp)) if !digits.contains('.') => format!("{digits}.0E{exp}"),
+        _ => s,
     }
 }
 
@@ -735,6 +747,14 @@ fn stored_form(spec: &VecSpec, raw: Raw, dims_error: impl Fn(usize) -> String) -
     match raw {
         Raw::F(mut v) => {
             let sq = squared_length(&v);
+            // (the length of a vector whose elements are finite may not be: its distances would be no numbers)
+            if !sq.is_finite() && !crate::memgov::is_acknowledged() {
+                return Err(format!(
+                    "NaN or Infinite magnitude detected, this usually means the vector values are too extreme to fit \
+                     within a float. Preview of invalid vector: {}",
+                    Raw::F(v).preview()
+                ));
+            }
             let mut mag = 1.0;
             match spec.sim {
                 Some(Sim::Cosine) if sq == 0.0 => {
@@ -1510,6 +1530,17 @@ struct GraphJob {
     storage: Arc<dyn Storage>,
     base: String,
     fields: Vec<(Source, Option<hnsw::Params>, Option<Sim>)>,
+    /// of [`VECTORS_HELD`]
+    held: usize,
+}
+
+/// Bytes of vectors in the jobs of [`GRAPH_JOBS`].
+static VECTORS_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for GraphJob {
+    fn drop(&mut self) {
+        VECTORS_HELD.fetch_sub(self.held, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl GraphJob {
@@ -1518,8 +1549,17 @@ impl GraphJob {
         (Arc::as_ptr(&self.storage).cast::<()>() as usize, self.base.clone())
     }
 
+    fn vectors_held(&self) -> usize {
+        let of = |s: &Source| match s {
+            Source::Buf(b) => b.floats.len() * 4 + b.bytes.len() + (b.rows.len() + b.mags.len()) * 4,
+            Source::File(_) => 0,
+        };
+        self.fields.iter().map(|(s, ..)| of(s)).sum()
+    }
+
     /// Keeps where the vectors are, and not the vectors.
     fn without_vectors(&mut self, dirs: &[VecDir]) {
+        VECTORS_HELD.fetch_sub(std::mem::take(&mut self.held), std::sync::atomic::Ordering::Relaxed);
         for (source, ..) in &mut self.fields {
             if let Source::Buf(b) = source {
                 if let Some(d) = dirs.iter().find(|d| d.col == b.col) {
@@ -1571,6 +1611,7 @@ pub fn queue_missing(seg: &crate::index::Seg, mapping: &crate::mapping::Mapping)
         storage: seg.storage().clone(),
         base,
         fields,
+        held: 0,
     };
     queue_graphs(job, seg.vectors.clone());
 }
@@ -1835,11 +1876,20 @@ pub fn write_built(
     }
     let dirs = w.finish()?;
     if !later.is_empty() {
-        let job = GraphJob {
+        let mut job = GraphJob {
             storage: storage.clone(),
             base: base.to_string(),
             fields: later,
+            held: 0,
         };
+        // (the writes go on faster than graphs are built: what waits long is read from the file again)
+        let held = job.vectors_held();
+        if VECTORS_HELD.load(std::sync::atomic::Ordering::Relaxed) + held > crate::memgov::sizes().fresh_graphs {
+            job.without_vectors(&dirs);
+        } else {
+            VECTORS_HELD.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
+            job.held = held;
+        }
         queue_graphs(job, dirs.clone());
     }
     Ok(dirs)
@@ -2094,18 +2144,22 @@ impl VecGraph {
 }
 
 /// Bound of the int8 form of float vectors: the quantile of the magnitudes of their elements at the confidence
-/// interval Elasticsearch uses for `int8_hnsw` (`1 - 1/(dims + 1)`), over a sample of at most 20000 vectors.
+/// interval Elasticsearch uses for `int8_hnsw` (`1 - 1/(dims + 1)`), over a sample of at most 20000 vectors and 16 MB.
 fn quant_scale(floats: &[f32], width: usize) -> f32 {
     let count = floats.len() / width.max(1);
     if count == 0 {
         return 1.0;
     }
-    let step = count.div_ceil(20_000);
-    let mut mags: Vec<f32> = (0..count)
-        .step_by(step)
-        .flat_map(|i| floats[i * width..(i + 1) * width].iter().map(|x| x.abs()))
-        .filter(|x| x.is_finite())
-        .collect();
+    let step = count.div_ceil(20_000.min(((4 << 20) / width).max(1)));
+    let sample = count.div_ceil(step) * width;
+    crate::memgov::take(sample * 4, "<vectors>");
+    let mut mags: Vec<f32> = Vec::with_capacity(sample);
+    mags.extend(
+        (0..count)
+            .step_by(step)
+            .flat_map(|i| floats[i * width..(i + 1) * width].iter().map(|x| x.abs()))
+            .filter(|x| x.is_finite()),
+    );
     if mags.is_empty() {
         return 1.0;
     }
@@ -2129,6 +2183,7 @@ fn quantize_with(floats: &[f32], scale: f32) -> Vec<i8> {
 /// The int8 form of float vectors: (scale, values).
 fn quantize(floats: &[f32], width: usize) -> (f32, Vec<i8>) {
     let scale = quant_scale(floats, width);
+    crate::memgov::take(floats.len(), "<vectors>");
     (scale, quantize_with(floats, scale))
 }
 
@@ -2190,7 +2245,10 @@ pub fn read_graph(storage: &dyn Storage, base: &str, col: u32, vecs: Option<&Vec
             let scale = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             let graph = hnsw::Graph::decode(&bytes[4..]).ok_or_else(corrupt)?;
             let quant = match vecs.filter(|v| v.width >= QUANT_WIDTH).map(|v| &v.data) {
-                Some(VecData::F32(f)) if scale > 0.0 => Some((scale, quantize_with(f, scale))),
+                Some(VecData::F32(f)) if scale > 0.0 => {
+                    crate::memgov::check_room(f.len(), "<vectors>")?;
+                    Some((scale, quantize_with(f, scale)))
+                }
                 _ => None,
             };
             return Ok(VecGraph {
@@ -2521,6 +2579,14 @@ impl Ord for Worst {
 }
 
 impl TopK {
+    fn new(k: usize) -> TopK {
+        TopK {
+            k,
+            heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 10)),
+            worst: f32::NEG_INFINITY,
+        }
+    }
+
     #[inline]
     fn offer(&mut self, score: f32, doc: i64, seg: usize, row: u32) {
         if self.heap.len() >= self.k && score.total_cmp(&self.worst).is_lt() {
@@ -2528,6 +2594,8 @@ impl TopK {
         }
         let cand = Worst { score, doc, seg, row };
         if self.heap.len() < self.k {
+            // (every document of a shard, where the field has no graph)
+            crate::memgov::made(std::mem::size_of::<Worst>(), "<knn>");
             self.heap.push(cand);
         } else if let Some(mut top) = self.heap.peek_mut() {
             if cand < *top {
@@ -2542,6 +2610,14 @@ impl TopK {
     }
 }
 
+/// Looks at the clock of the search once in a while ([`crate::util::in_time`]): `i` - the number of the vector.
+#[inline]
+fn look(i: usize) {
+    if i.is_multiple_of(1024) {
+        crate::util::in_time();
+    }
+}
+
 /// Scores the vectors of a segment against the query. `allowed` — the rows that may be returned (`None` —
 /// all). A filter that leaves few rows is followed row by row; otherwise the array is scanned in order.
 fn scan(
@@ -2552,7 +2628,8 @@ fn scan(
 ) {
     match allowed {
         Some(rows) if (rows.len() as usize) < col.count / 8 => {
-            for row in rows {
+            for (i, row) in rows.iter().enumerate() {
+                look(i);
                 if let Some(ord) = col.ord(row) {
                     emit(row, score(ord));
                 }
@@ -2560,6 +2637,7 @@ fn scan(
         }
         Some(rows) => {
             for ord in 0..col.count {
+                look(ord);
                 let row = col.row(ord);
                 if rows.contains(row) {
                     emit(row, score(ord));
@@ -2568,6 +2646,7 @@ fn scan(
         }
         None => {
             for ord in 0..col.count {
+                look(ord);
                 emit(col.row(ord), score(ord));
             }
         }
@@ -2691,6 +2770,7 @@ fn exact_scores(col: &VecCol, spec: &VecSpec, sim: Sim, q: &QueryVec, cands: &[(
         .iter()
         .enumerate()
         .map(|(j, &(_, ord))| {
+            look(j);
             ahead(j + AHEAD);
             score(ord as usize)
         })
@@ -2743,6 +2823,7 @@ fn quant_scan(
     // the score of the worst kept once `ef` are kept: most vectors are turned away by one comparison
     let mut worst = f32::NEG_INFINITY;
     for o in (0..count as u32).filter(|&o| ok(o)) {
+        look(*scored);
         *scored += 1;
         let x = sim(o);
         if x < worst {
@@ -3152,17 +3233,27 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     };
     let t_load = crate::obs::clock(&trace);
     // (vectors still to be read from their files — the first search of the segments — are read side by side)
-    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> =
-        match segs.len() > 1 && !segs.iter().all(|st| st.seg.vector_col_cached(f.col)) {
-            true => {
-                use rayon::prelude::*;
-                let mode = crate::exec::Mode::current();
-                segs.par_iter()
-                    .map(|st| mode.run(|| load(st)))
-                    .collect::<EsResult<_>>()?
-            }
-            false => segs.iter().map(load).collect::<EsResult<_>>()?,
-        };
+    // (unless they do not fit all together: each looks for room only for itself)
+    let unread: usize = match segs.len() {
+        1 => 0,
+        _ => segs
+            .iter()
+            .filter(|st| !st.seg.vector_col_cached(f.col))
+            .filter_map(|st| st.seg.vectors.iter().find(|d| d.col == f.col))
+            .map(|d| d.len as usize / 4 * 5)
+            .sum(),
+    };
+    let loaded: Vec<(Option<Arc<VecCol>>, Option<Arc<VecGraph>>)> = match unread > 0 && crate::memgov::has_room(unread)
+    {
+        true => {
+            use rayon::prelude::*;
+            let mode = crate::exec::Mode::current();
+            segs.par_iter()
+                .map(|st| mode.run(|| load(st)))
+                .collect::<EsResult<_>>()?
+        }
+        false => segs.iter().map(load).collect::<EsResult<_>>()?,
+    };
     crate::obs::stage(&trace, 2, "knn.load", t_load, || json!({"segments": segs.len()}));
     // one segment searched for `ef` candidates: its best scored exactly, or — searched on int8 vectors — its
     // candidates by their approximate similarities (comparable across segments), scored after all segments
@@ -3198,11 +3289,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
             crate::obs::stage(&trace, 2, "knn.filter", t_filter, || json!({"seg": si}));
         }
         let t_search = crate::obs::clock(&trace);
-        let mut top = TopK {
-            k,
-            heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
-            worst: f32::NEG_INFINITY,
-        };
+        let mut top = TopK::new(k);
         let base = bases[si];
         let mut scored = 0u64;
         let mut offer = |row: u32, score: f32| {
@@ -3355,11 +3442,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     }
     let t_select = crate::obs::clock(&trace);
     parts.sort_by_key(|p| p.0);
-    let mut top = TopK {
-        k,
-        heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
-        worst: f32::NEG_INFINITY,
-    };
+    let mut top = TopK::new(k);
     // the candidates found on int8 vectors: the shard's best `rescore` of them by similarity count, with the
     // exact scores their segments' jobs gave them
     let mut approx: Vec<(f32, usize, u32, f32)> = Vec::new();
@@ -3388,6 +3471,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
     }
     let mut found = top.heap.into_vec();
     found.sort_unstable_by_key(|w| (w.seg, w.row));
+    crate::memgov::take(found.len() * 8, "<knn>");
     for w in found {
         out.segs[w.seg].0.push(w.row);
         out.segs[w.seg].1.push(w.score);
@@ -3518,11 +3602,7 @@ fn nearest_objects(
             );
         }
         let passes = |score: f32| threshold.is_none_or(|t| score >= t);
-        let mut top = TopK {
-            k,
-            heap: std::collections::BinaryHeap::with_capacity(k.min(1 << 16) + 1),
-            worst: f32::NEG_INFINITY,
-        };
+        let mut top = TopK::new(k);
         if q.exact {
             scan_scores(&col, spec, sim, &qv, allowed.as_ref(), |row, score| {
                 if passes(score) {
@@ -3599,16 +3679,13 @@ fn nearest_objects(
         let mode = crate::exec::Mode::current();
         jobs.par_iter().map(|j| mode.run(|| one(j))).collect::<EsResult<_>>()?
     };
-    let mut top = TopK {
-        k,
-        heap: std::collections::BinaryHeap::new(),
-        worst: f32::NEG_INFINITY,
-    };
+    let mut top = TopK::new(k);
     for w in parts.into_iter().flatten() {
         top.offer(w.score, w.doc, w.seg, w.row);
     }
     let mut found = top.heap.into_vec();
     found.sort_unstable_by_key(|w| (w.seg, w.row));
+    crate::memgov::take(found.len() * 8, "<knn>");
     for w in found {
         out.segs[w.seg].0.push(w.row);
         out.segs[w.seg].1.push(w.score);
@@ -3713,6 +3790,7 @@ pub(crate) fn knn_topk(
     segs: &[SegState],
     shard_idx: usize,
     req: &SearchReq,
+    k: usize,
 ) -> EsResult<Option<crate::exec::wand::TopScored>> {
     if req.knn.is_some() || req.rank.is_some() || req.dfs_collect.is_some() {
         return Ok(None);
@@ -3744,7 +3822,8 @@ pub(crate) fn knn_topk(
         }
         _ => return Ok(None),
     };
-    let mut cands = Vec::new();
+    let mut top = TopK::new(k);
+    let mut found_n = 0u64;
     let mut max_score = f32::NEG_INFINITY;
     let mut doc_base = 0i64;
     for (si, (st, found)) in segs.iter().zip(per_seg).enumerate() {
@@ -3754,21 +3833,27 @@ pub(crate) fn knn_topk(
             }
             let score = score * boost;
             max_score = max_score.max(score);
-            cands.push(crate::search::Cand {
-                keys: vec![crate::search::SK::Score(score)],
-                shard_idx,
-                seg: si,
-                row,
-                score,
-                doc: doc_base + row as i64,
-            });
+            found_n += 1;
+            top.offer(score, doc_base + row as i64, si, row);
         }
         doc_base += st.seg.rows as i64;
     }
     let total = match req.track_total {
-        Some(cap) => (cands.len() as u64).min(cap.saturating_add(1)),
+        Some(cap) => found_n.min(cap.saturating_add(1)),
         None => 0,
     };
+    let cands = top
+        .heap
+        .into_iter()
+        .map(|w| crate::search::Cand {
+            keys: vec![crate::search::SK::Score(w.score)],
+            shard_idx,
+            seg: w.seg,
+            row: w.row,
+            score: w.score,
+            doc: w.doc,
+        })
+        .collect();
     Ok(Some(crate::exec::wand::TopScored {
         total,
         cands,
@@ -3793,6 +3878,7 @@ pub fn parse_section(v: &J, size: usize, with_query: bool) -> EsResult<Option<Ar
         one => vec![one],
     };
     let mut clauses = Vec::with_capacity(items.len());
+    let mut counted = 0;
     for item in items {
         let (mut q, name) = parse_knn(item, true)?;
         let k = q.k.unwrap_or(size);
@@ -3801,7 +3887,10 @@ pub fn parse_section(v: &J, size: usize, with_query: bool) -> EsResult<Option<Ar
         }
         check_candidates(Some(k), q.num_candidates)?;
         q.k = Some(k);
-        clauses.push((Arc::new(q), name));
+        let q = Arc::new(q);
+        // (the filters, as those of a `knn` query)
+        crate::query::check_limits(&Q::Knn(q.clone()), 0, &mut counted)?;
+        clauses.push((q, name));
     }
     Ok((!clauses.is_empty()).then(|| Arc::new(KnnSearch { clauses, with_query })))
 }
@@ -3849,6 +3938,7 @@ pub fn search(
         return Err(unsupported());
     }
     let mut should = Vec::with_capacity(knn.clauses.len() + 1);
+    let passes = Some(req.passes.clone().unwrap_or_default());
     // of a profiled search: per clause, the first pass's answer and the vectors it scored by segment
     let mut profiles = Vec::new();
     for (clause, name) in &knn.clauses {
@@ -3870,6 +3960,7 @@ pub fn search(
         first.page_only = !req.profile;
         first.deadline = req.deadline;
         first.until = req.until;
+        first.passes = passes.clone();
         first.indices_boost = req.indices_boost.clone();
         let trace = crate::obs::current();
         let t_first = crate::obs::clock(&trace);
@@ -3893,6 +3984,7 @@ pub fn search(
     }
     let mut second = req.clone();
     second.knn = None;
+    second.passes = passes;
     for inner in knn.clauses.iter().filter_map(|(c, _)| c.inner.as_ref()) {
         second.inner.push(inner.clone());
         second.has_nested = true;
@@ -4705,6 +4797,20 @@ mod tests {
     }
 
     #[test]
+    fn floats_are_printed_as_java_prints_them() {
+        for (x, want) in [
+            (0.0, "0.0"),
+            (1.5, "1.5"),
+            (1e20, "1.0E20"),
+            (-2.5e-7, "-2.5E-7"),
+            (1e7, "1.0E7"),
+            (9999999.0, "9999999.0"),
+        ] {
+            assert_eq!(float_text(x), want);
+        }
+    }
+
+    #[test]
     fn similarities_constrain_the_length() {
         let stored = |s: &VecSpec, v: J| stored_form(s, parse_raw(s.elem, None, &v).unwrap(), |n| format!("dims {n}"));
         let cos = spec(3, Elem::Float, Some(Sim::Cosine));
@@ -4849,11 +4955,7 @@ mod tests {
 
     #[test]
     fn top_k_keeps_the_best_and_the_earliest_of_equals() {
-        let mut top = TopK {
-            k: 2,
-            heap: Default::default(),
-            worst: f32::NEG_INFINITY,
-        };
+        let mut top = TopK::new(2);
         for (score, doc) in [(0.5, 0), (0.9, 1), (0.9, 2), (0.7, 3), (0.9, 4)] {
             top.offer(score, doc, 0, doc as u32);
         }

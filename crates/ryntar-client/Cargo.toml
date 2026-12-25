@@ -11,7 +11,7 @@ license.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["http2"] }
 bytes = "1"
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true, features = ["raw_value", "float_roundtrip"] }
 
 [features]
 # HTTPS to the server (for a server behind TLS).

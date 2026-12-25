@@ -34,7 +34,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::phrasematch::Repeats;
-use crate::query::{fuzz_edits, parse_msm, value_text, Fuzz, ShardCtx, Q};
+use crate::query::{fuzz_edits, value_text, Fuzz, ShardCtx, Q};
 use crate::scoreform::both;
 use crate::search::{Cand, SearchReq, SK};
 use crate::text::{idf, Bm25, TextField};
@@ -227,6 +227,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             fuzz,
             prefix_length,
             max_expansions,
+            transpositions,
             msm,
             boost,
             analyzer,
@@ -245,14 +246,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             }
             let n = graph.len();
-            let min = if *and {
-                n
-            } else {
-                match msm {
-                    Some(v) => parse_msm(v, n as i64)?.max(1) as usize,
-                    None => 1,
-                }
-            };
+            let min = crate::query::words_least(msm.as_ref(), *and, n)? as usize;
+            if min > n {
+                return Ok(Some(Node::Nothing));
+            }
             let need = scored && ctx.scores;
             let mut parts = Vec::with_capacity(n);
             for alts in &graph {
@@ -263,7 +260,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                     fuzz_edits(fuzz, t),
                     *prefix_length,
                     *max_expansions,
-                    true,
+                    *transpositions,
                     *boost,
                     need,
                 )?;
@@ -304,14 +301,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             }
             let n = graph.len();
-            let min = if *and {
-                n
-            } else {
-                match msm {
-                    Some(v) => parse_msm(v, n as i64)?.max(1) as usize,
-                    None => 1,
-                }
-            };
+            let min = crate::query::words_least(msm.as_ref(), *and, n)? as usize;
+            if min > n {
+                return Ok(Some(Node::Nothing));
+            }
             let mut parts = Vec::with_capacity(n);
             for mut alts in graph {
                 parts.push(term_node(ctx, f, alts.remove(0).remove(0), *boost, scored)?);
@@ -498,6 +491,9 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(parts.pop());
             }
             let min = more.min(parts.len())?.max(1) as usize;
+            if min > parts.len() {
+                return Ok(Some(Node::Nothing));
+            }
             Node::Sum { parts, min }
         }
         Q::MultiMatch { .. } => match ctx.multi_match_expand(q) {
@@ -554,14 +550,10 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 s.push(p);
             }
             let required = !must.is_empty() || !filter.is_empty();
-            let n = should.len() as i64;
-            let min_should = match msm {
-                // without required clauses one optional clause must match whatever the minimum says (Lucene)
-                Some(v) if !required => parse_msm(v, n)?.max(1.min(n)),
-                Some(v) => parse_msm(v, n)?,
-                None if !required => 1.min(n),
-                None => 0,
-            };
+            let min_should = crate::scoreform::least(msm.as_ref(), should.len(), required)?;
+            if min_should > should.len() as i64 {
+                return Ok(Some(Node::Nothing));
+            }
             Node::Bool {
                 must: m,
                 should: s,
@@ -851,6 +843,12 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
 
 /// The scorer of a bound plan.
 pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
+    scorer_from(b, 0)
+}
+
+/// The scorer of the rows from `from` on: its first match is not looked for before (it may stand on a row before that
+/// one all the same).
+fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
     Ok(match b {
         Bound::Nothing
         | Bound::Term { t: None, .. }
@@ -861,28 +859,30 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
         Bound::Sparse { docs, scores } => Box::new(SparseScorer::new(docs, scores)),
         Bound::Const(c, v) => Box::new(ConstScorer::new(c.bitmap(None)?, *v)),
         Bound::DisMax { parts, tie, boost } => {
-            let ps: Vec<Box<dyn DocScorer + '_>> = parts.iter().map(scorer).collect::<EsResult<_>>()?;
-            Box::new(DisMaxScorer::new(ps, *tie, *boost))
+            let ps: Vec<Box<dyn DocScorer + '_>> =
+                parts.iter().map(|p| scorer_from(p, from)).collect::<EsResult<_>>()?;
+            Box::new(DisMaxScorer::new(ps, *tie, *boost, from))
         }
         Bound::Phrase {
             terms: Some(ts),
             offs,
             slop,
             sim,
-        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.start()),
+        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.start(from)),
         Bound::PhrasePrefix {
             terms: Some((lead, last)),
             offs,
             slop,
             repeats,
             sim,
-        } => Box::new(PhraseScorer::with_prefix(lead, last, offs, *slop, repeats.clone(), sim)?.start()),
+        } => Box::new(PhraseScorer::with_prefix(lead, last, offs, *slop, repeats.clone(), sim)?.start(from)),
         Bound::Sum { parts, min } => {
-            let ps: Vec<Box<dyn DocScorer + '_>> = parts.iter().map(scorer).collect::<EsResult<_>>()?;
+            let ps: Vec<Box<dyn DocScorer + '_>> =
+                parts.iter().map(|p| scorer_from(p, from)).collect::<EsResult<_>>()?;
             if *min >= ps.len() {
-                Box::new(ConjScorer::new(ps))
+                Box::new(ConjScorer::new(ps, from))
             } else {
-                Box::new(SumScorer::new(ps, *min))
+                Box::new(SumScorer::new(ps, *min, from))
             }
         }
         Bound::Bool {
@@ -1192,7 +1192,7 @@ struct DisMaxScorer<'a> {
 }
 
 impl<'a> DisMaxScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, tie: f32, boost: f32) -> DisMaxScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, tie: f32, boost: f32, from: u32) -> DisMaxScorer<'a> {
         let (mut m, mut sum) = (0f64, 0f64);
         let mut safe = (0.0..=1.0).contains(&tie) && boost >= 0.0;
         for p in &ps {
@@ -1219,7 +1219,7 @@ impl<'a> DisMaxScorer<'a> {
             bound,
             done: false,
         };
-        s.doc = s.find(0);
+        s.doc = s.find(from);
         s
     }
 
@@ -1318,7 +1318,7 @@ struct ConjScorer<'a> {
 }
 
 impl<'a> ConjScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>) -> ConjScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
         let mut order: Vec<usize> = (0..ps.len()).collect();
         order.sort_by_key(|&i| (ps[i].cost(), i));
         let n = ps.len();
@@ -1329,7 +1329,7 @@ impl<'a> ConjScorer<'a> {
             on: vec![true; n],
             scores: vec![0.0; n],
         };
-        s.doc = s.find(0);
+        s.doc = s.find(from);
         s
     }
 
@@ -1406,7 +1406,7 @@ struct SumScorer<'a> {
 }
 
 impl<'a> SumScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, min: usize) -> SumScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, min: usize, from: u32) -> SumScorer<'a> {
         let n = ps.len();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by(|&a, &b| ps[a].max_score().total_cmp(&ps[b].max_score()).then(a.cmp(&b)));
@@ -1426,7 +1426,7 @@ impl<'a> SumScorer<'a> {
             ess: 0,
             thr: None,
         };
-        s.doc = s.find(0);
+        s.doc = s.find(from);
         s
     }
 
@@ -1875,6 +1875,7 @@ pub(crate) fn text_clause(ctx: &ShardCtx, q: &Q, st: &SegState) -> EsResult<Opti
         rows: st.seg.rows,
         est,
         all: Default::default(),
+        bare: Default::default(),
     })))
 }
 
@@ -1922,19 +1923,29 @@ struct TextClause {
     est: super::clause::Est,
     /// every match, once something asked for all of them
     all: cdb_common::sync::OnceLock<RoaringBitmap>,
+    /// rows without a match, as (from, to) in one number: a window that finds none may have looked far beyond its end
+    bare: std::sync::atomic::AtomicU64,
 }
 
 impl TextClause {
     /// The rows in `lo..hi`.
     fn rows_in(&self, lo: u32, hi: u32) -> EsResult<Vec<u32>> {
-        let mut s = scorer(&self.b)?;
+        use std::sync::atomic::Ordering::Relaxed;
+        let bare = self.bare.load(Relaxed);
+        let (from, to) = ((bare >> 32) as u32, bare as u32);
+        let start = if from <= lo { lo.max(to) } else { lo };
         let mut out = Vec::new();
-        let mut d = s.advance(lo);
+        if start >= hi {
+            return Ok(out);
+        }
+        let mut s = scorer_from(&self.b, start)?;
+        let mut d = s.advance(start);
         while d < hi {
             out.push(d);
             d = s.next();
         }
         s.status()?;
+        self.bare.store(u64::from(hi) << 32 | u64::from(d), Relaxed);
         Ok(out)
     }
 
@@ -2403,7 +2414,11 @@ pub(crate) fn scored_topk(
     req: &SearchReq,
     k: usize,
 ) -> EsResult<Option<TopScored>> {
-    Ok(scored_topk_run(ctx, segs, shard_idx, req, k).unwrap_or(None))
+    match scored_topk_run(ctx, segs, shard_idx, req, k) {
+        // (where there is no memory for this, there is none for the other path, which takes more)
+        Err(e) if e.status == 429 => Err(e),
+        r => Ok(r.unwrap_or(None)),
+    }
 }
 
 fn scored_topk_run(

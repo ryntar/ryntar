@@ -5,7 +5,7 @@
 //! an async runtime would only add context switches here. One thread per connection, bounded by `max_connections`.
 use crate::tls::{self, Tls};
 use cdb_common::log::{Level, Module};
-use cdb_common::sync::{Arc, Condvar, Mutex, RwLock};
+use cdb_common::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -217,6 +217,40 @@ pub struct Gate {
     closed: AtomicBool,
     /// requests read whose response is not written yet
     busy: AtomicUsize,
+    /// open connections
+    conns: AtomicUsize,
+    /// requests that wait for the health of the cluster
+    waits: AtomicUsize,
+    /// refuses a request by its headers, before a long body is read
+    door: OnceLock<Door>,
+}
+
+/// The refusal of a request that has no body yet.
+pub type Door = Box<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+
+/// Connections over `max_connections` that are still served, each for a request at a time that has to come soon: those of
+/// probes and of other nodes. A server whose clients have taken all others is not dead.
+const SPARE: usize = 64;
+
+/// How long a connection of those may wait for its request.
+const SPARE_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a connection may stand idle where most of `max_connections` are taken.
+const CROWDED_IDLE: Duration = Duration::from_secs(5);
+
+/// Requests that may wait for the health of the cluster at a time: they hold a connection each and no place of the gate.
+const MOST_WAITS: usize = 256;
+
+/// Bodies up to this are read before the credentials of the request are looked at.
+const SMALL_BODY: usize = 64 << 10;
+
+/// One of [`MOST_WAITS`].
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A request between its reading and the end of the write of its response, counted in [`Gate::busy`].
@@ -250,7 +284,30 @@ impl Gate {
             limits,
             closed: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
+            conns: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
+            door: OnceLock::new(),
         })
+    }
+    /// Sets what looks at the headers of a request before a long body is read.
+    pub fn set_door(&self, door: Door) {
+        let _ = self.door.set(door);
+    }
+    /// Whether so many connections are open that the idle ones have to make room.
+    fn crowded(&self) -> bool {
+        self.conns.load(Ordering::Relaxed) >= self.limits.max_connections.div_ceil(4) * 3
+    }
+    /// What a full server still answers.
+    fn vital(req: &Request) -> bool {
+        let path = req.segments();
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        match path[..] {
+            ["_health", "live" | "ready"] => true,
+            ["_internal", ..] => req
+                .header(crate::auth::CLUSTER_HEADER)
+                .is_some_and(crate::auth::is_cluster_secret),
+            _ => false,
+        }
     }
     /// Admits no request from here on: those waiting and those to come are answered with 503 and their connections
     /// closed, idle connections are closed within [`TICK`]. Those executing go on (see [`Gate::busy`]).
@@ -271,9 +328,19 @@ impl Gate {
     /// requests would wait for each other. The places of the clients bound them.
     /// A request that waits for the health of the cluster does nothing meanwhile: 64 of them would shut out all others.
     fn counts(req: &Request) -> bool {
-        let path = req.path.as_str();
-        let waits = path.starts_with("/_cluster/health") && req.query.iter().any(|(k, _)| k == "wait_for_status");
-        !(waits || path.starts_with("/_internal/") || matches!(path, "/_health/live" | "/_health/ready"))
+        // (as the routes see it: `//_cluster/health` is the same request)
+        let path = req.segments();
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        match path[..] {
+            ["_cluster", "health", ..] => !req.query.iter().any(|(k, _)| k == "wait_for_status"),
+            ["_internal", ..] | ["_health", "live" | "ready"] => false,
+            _ => true,
+        }
+    }
+    /// A place among the requests that wait for the health of the cluster.
+    fn wait(&self) -> Option<Waiting<'_>> {
+        let w = Waiting(&self.waits);
+        (self.waits.fetch_add(1, Ordering::SeqCst) < MOST_WAITS).then_some(w)
     }
     fn enter(&self) -> Admit {
         let Ok(mut s) = self.state.lock() else {
@@ -407,6 +474,8 @@ enum ReadErr {
     Bad(u16, String),
     /// No memory for the body: answered with the error (429); the body was read and dropped.
     Busy(Box<crate::error::EsError>),
+    /// Refused by its headers, before the body was read.
+    Refused(Box<Response>),
 }
 
 /// Socket reader with deadlines. The socket itself has a short read timeout (`tick`); every wake-up and every
@@ -416,6 +485,8 @@ struct Timed<S> {
     s: S,
     gate: Arc<Gate>,
     idle_until: Instant,
+    /// the time it may be idle, which ends then
+    idle: Duration,
     deadline: Option<Instant>,
     /// The request deadline passed (as opposed to the connection being idle or broken).
     expired: bool,
@@ -576,7 +647,11 @@ impl<S: Read + Slim> Read for Timed<S> {
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     let closing = self.deadline.is_none() && self.gate.is_closed();
-                    if closing || Instant::now() >= self.deadline.unwrap_or(self.idle_until) {
+                    let idle_until = match self.gate.crowded() {
+                        false => self.idle_until,
+                        true => self.idle_until - self.idle.saturating_sub(CROWDED_IDLE),
+                    };
+                    if closing || Instant::now() >= self.deadline.unwrap_or(idle_until) {
                         self.expired = self.deadline.is_some();
                         return Err(e);
                     }
@@ -898,6 +973,24 @@ fn read_request<S: Read + Write + Slim>(r: &mut Reader<S>, limits: &Limits) -> R
     }
     if chunked && content_length.is_some() {
         return Err(bad("both Transfer-Encoding and Content-Length are present"));
+    }
+
+    // (who may not ask at all is told so before a long body is read, and unpacked)
+    if !node && (chunked || content_length.is_some_and(|n| n > SMALL_BODY) || all("content-encoding").next().is_some())
+    {
+        if let Some(door) = r.get_ref().gate.clone().door.get() {
+            let (path, query) = parse_target(&target);
+            let head = Request {
+                method: method.clone(),
+                path,
+                query,
+                headers: headers.clone(),
+                body: Vec::new(),
+            };
+            if let Some(refusal) = door(&head) {
+                return Err(ReadErr::Refused(Box::new(refusal)));
+            }
+        }
     }
 
     // a client that asks first (libcurl does for bodies over 1 MiB) waits up to a second for the answer
@@ -1521,7 +1614,7 @@ fn connection_has(req: &Request, option: &str) -> bool {
 /// How long a connection sleeps in a read at most before it looks at the clock and at [`Gate::close`].
 const TICK: Duration = Duration::from_secs(5);
 
-fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate>, limits: Limits, spare: bool) {
     let _ = stream.set_nodelay(true);
     // deadlines are enforced by `Timed` on every wake-up; the socket timeout is only its clock granularity
     let tick = limits
@@ -1532,11 +1625,11 @@ fn handle_conn(stream: Sock, tls: Option<&Tls>, handler: Handler, gate: Arc<Gate
     let _ = stream.set_read_timeout(Some(tick));
     let _ = stream.set_write_timeout(Some(limits.write_timeout));
     let Some(tls) = tls else {
-        return talk(stream, handler, gate, limits);
+        return talk(stream, handler, gate, limits, spare);
     };
     let deadline = Instant::now() + limits.header_timeout.min(tls::HANDSHAKE);
     match tls::Conn::accept(stream, tls, deadline, &|| gate.is_closed()) {
-        Ok(c) => talk(c, handler, gate, limits),
+        Ok(c) => talk(c, handler, gate, limits, spare),
         Err(e) => {
             crate::obs::count("tls_handshake_failures_total", &[], 1);
             cdb_common::log!(Module::Core, Level::Debug, "TLS handshake failed"; error = e.to_string().as_str());
@@ -1555,13 +1648,15 @@ fn linger<S: Read + Slim>(r: &mut Reader<S>) {
 }
 
 /// Serves the requests of a connection until it ends.
-fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits) {
+/// `spare`: the server has more connections than it should, and only what it cannot do without is answered.
+fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, limits: Limits, spare: bool) {
     let mut r = BufReader::with_capacity(
         BUFFER,
         Timed {
             s: stream,
             gate: gate.clone(),
             idle_until: Instant::now() + limits.idle_timeout,
+            idle: limits.idle_timeout,
             deadline: None,
             expired: false,
             taken: None,
@@ -1579,16 +1674,13 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                 q
             }
             Err(ReadErr::Closed) => return,
-            Err(ReadErr::Busy(e)) => {
-                let body = serde_json::to_vec(&e.to_json()).unwrap_or_default();
-                let _ = write_response(
-                    &mut r.get_mut().s,
-                    "GET",
-                    false,
-                    None,
-                    Response::json(e.status, body),
-                    false,
-                );
+            Err(e @ (ReadErr::Busy(_) | ReadErr::Refused(_))) => {
+                let answer = match e {
+                    ReadErr::Refused(r) => *r,
+                    ReadErr::Busy(e) => Response::json(e.status, serde_json::to_vec(&e.to_json()).unwrap_or_default()),
+                    _ => return,
+                };
+                let _ = write_response(&mut r.get_mut().s, "GET", false, None, answer, false);
                 linger(&mut r);
                 return;
             }
@@ -1601,7 +1693,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                     ),
                     ReadErr::Bad(413, msg) => (413, "content_too_long_exception", msg),
                     ReadErr::Bad(code, msg) => (code, "illegal_argument_exception", msg),
-                    ReadErr::Closed | ReadErr::Busy(_) => return,
+                    ReadErr::Closed | ReadErr::Busy(_) | ReadErr::Refused(_) => return,
                 };
                 let _ = write_response(
                     &mut r.get_mut().s,
@@ -1629,9 +1721,17 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
         let counted = Gate::counts(&req);
+        if spare && !Gate::vital(&req) {
+            let _ = write_response(&mut r.get_mut().s, "GET", false, None, too_many_connections(), false);
+            linger(&mut r);
+            return;
+        }
+        let waits = !counted && req.query.iter().any(|(k, _)| k == "wait_for_status") && !Gate::vital(&req);
+        let place = waits.then(|| gate.wait());
         let admit = match counted {
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
+            false if matches!(place, Some(None)) => Admit::Rejected,
             false => Admit::Ok,
         };
         let resp = match admit {
@@ -1670,19 +1770,24 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
     }
 }
 
+fn too_many_connections() -> Response {
+    let why = "too many open connections";
+    Response::json(429, error_body(429, "es_rejected_execution_exception", why))
+}
+
 /// One of `max_connections` slots, held for the lifetime of a connection thread.
-struct ConnSlot(Arc<AtomicUsize>);
+struct ConnSlot(Arc<Gate>);
 
 impl ConnSlot {
-    fn take(conns: &Arc<AtomicUsize>) -> Self {
-        conns.fetch_add(1, Ordering::Relaxed);
-        ConnSlot(conns.clone())
+    fn take(gate: &Arc<Gate>) -> Self {
+        gate.conns.fetch_add(1, Ordering::Relaxed);
+        ConnSlot(gate.clone())
     }
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.conns.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1691,7 +1796,6 @@ impl Drop for ConnSlot {
 /// thread of the connection, which holds its slot from the accept on.
 pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gate: Arc<Gate>, stop: Arc<AtomicBool>) {
     let limits = gate.limits.clone();
-    let conns = Arc::new(AtomicUsize::new(0));
     let mut new = cdb_common::holders::Newcomers::default();
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -1703,37 +1807,35 @@ pub fn serve(listener: TcpListener, tls: Option<Arc<Tls>>, handler: Handler, gat
                     let _ = s.shutdown(std::net::Shutdown::Both);
                 };
                 let holder = cdb_common::holders::Holder::of(end, move || peer.is_closed());
-                let open = conns.load(Ordering::Relaxed);
-                if open >= limits.max_connections || !new.let_in(&holder, open, crate::memgov::is_short) {
+                let open = gate.conns.load(Ordering::Relaxed);
+                let spare = open >= limits.max_connections;
+                if open >= limits.max_connections.saturating_add(SPARE)
+                    || !new.let_in(&holder, open, crate::memgov::is_short)
+                {
                     if tls.is_some() {
                         // (an answer would need a handshake, which is what there is no room for)
                         continue;
                     }
                     let mut s = stream;
-                    let _ = write_response(
-                        &mut s,
-                        "GET",
-                        false,
-                        None,
-                        Response::json(
-                            429,
-                            error_body(429, "es_rejected_execution_exception", "too many open connections"),
-                        ),
-                        false,
-                    );
+                    let _ = write_response(&mut s, "GET", false, None, too_many_connections(), false);
                     continue;
                 }
                 // the slot is released when the guard drops: on normal exit, on a panic in the connection thread,
                 // and when the thread could not be spawned (the closure, with the guard in it, is dropped)
-                let slot = ConnSlot::take(&conns);
-                let (h, g, l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
+                let slot = ConnSlot::take(&gate);
+                let (h, g, mut l, t) = (handler.clone(), gate.clone(), limits.clone(), tls.clone());
+                if spare {
+                    l.idle_timeout = l.idle_timeout.min(SPARE_WAIT);
+                    l.header_timeout = l.header_timeout.min(SPARE_WAIT);
+                    l.max_body = l.max_body.min(SMALL_BODY);
+                }
                 let _ = cdb_common::thread::Builder::new()
                     .name("http-conn".into())
                     .stack_size(8 << 20)
                     .spawn(move || {
                         let _slot = slot;
                         let _holds = holder.serve();
-                        handle_conn(stream, t.as_deref(), h, g, l);
+                        handle_conn(stream, t.as_deref(), h, g, l, spare);
                     });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => cdb_common::thread::wait_to_accept(&listener, 100),
@@ -1817,6 +1919,118 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// A whole server with `limits`; its address, and what stops it.
+    fn listening(limits: Limits, door: Option<Door>) -> (std::net::SocketAddr, Arc<Gate>, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler: Handler = Arc::new(|req: &Request| Response::text(200, format!("got {}", req.body.len())));
+        let (gate, stop) = (Gate::new(limits), Arc::new(AtomicBool::new(false)));
+        if let Some(d) = door {
+            gate.set_door(d);
+        }
+        let (g, s) = (gate.clone(), stop.clone());
+        cdb_common::thread::spawn(move || serve(listener, None, handler, g, s));
+        (addr, gate, stop)
+    }
+
+    fn ask(addr: std::net::SocketAddr, raw: &[u8]) -> String {
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let _ = c.write_all(raw);
+        let mut out = String::new();
+        let _ = c.read_to_string(&mut out);
+        out
+    }
+
+    /// Clients that hold all connections do not make the server look dead, and idle ones make room.
+    #[test]
+    fn probes_are_answered_when_all_connections_are_taken() {
+        let limits = Limits {
+            max_connections: 2,
+            ..Limits::default()
+        };
+        let (addr, gate, stop) = listening(limits, None);
+        let held: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        while gate.conns.load(Ordering::Relaxed) < 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let get = |path: &str| {
+            ask(
+                addr,
+                format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+        };
+        assert_eq!(status(&get("/_health/live")), "200");
+        assert_eq!(status(&get("/_health/ready")), "200");
+        assert_eq!(status(&get("/a/_search")), "429");
+        assert_eq!(status(&get("/_internal/raft/status")), "429");
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(10);
+        while status(&get("/a/_search")) != "200" {
+            assert!(Instant::now() < until);
+        }
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn idle_connections_make_room_when_most_are_taken() {
+        let limits = Limits {
+            max_connections: 4,
+            ..Limits::default()
+        };
+        let (addr, _gate, stop) = listening(limits, None);
+        let mut held: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let began = Instant::now();
+        for c in &held {
+            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        }
+        // (any of them: once one is gone there is room, and the others may stay)
+        let mut b = [0u8; 1];
+        while !held.iter_mut().any(|c| matches!(c.read(&mut b), Ok(0))) {
+            assert!(began.elapsed() < Duration::from_secs(30));
+        }
+        assert!((3..25).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Who may not ask is told so before the body is read; a small body is read first.
+    #[test]
+    fn a_long_body_waits_for_the_credentials() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let n = asked.clone();
+        let door: Door = Box::new(move |req: &Request| {
+            n.fetch_add(1, Ordering::Relaxed);
+            assert!(req.body.is_empty());
+            (req.header("authorization").is_none())
+                .then(|| Response::json(401, error_body(401, "security_exception", "who")))
+        });
+        let (addr, _gate, stop) = listening(Limits::default(), Some(door));
+        let head = "PUT /a/_doc/1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n";
+        let big = format!("{head}Expect: 100-continue\r\nContent-Length: 50000000\r\n\r\n");
+        let r = ask(addr, big.as_bytes());
+        assert!(status(&r) == "401" && !r.contains("100 Continue"), "{r}");
+        let chunked = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
+        assert_eq!(status(&ask(addr, chunked.as_bytes())), "401");
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        let small = format!("{head}Content-Length: 3\r\n\r\nabc");
+        assert!(ask(addr, small.as_bytes()).ends_with("got 3"));
+        assert_eq!(asked.load(Ordering::Relaxed), 2);
+        let body = "x".repeat(SMALL_BODY + 1);
+        let known = format!("{head}Authorization: y\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert!(ask(addr, known.as_bytes()).ends_with(&format!("got {}", body.len())));
+        assert_eq!(asked.load(Ordering::Relaxed), 3);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn few_requests_wait_for_the_health() {
+        let gate = Gate::new(Limits::default());
+        let all: Vec<_> = (0..MOST_WAITS).map(|_| gate.wait().expect("room")).collect();
+        assert!(gate.wait().is_none());
+        drop(all);
+        assert!(gate.wait().is_some());
+    }
+
     #[test]
     fn probes_and_nodes_do_not_wait_for_clients() {
         let counts = |path: &str, query: &[(&str, &str)]| {
@@ -1830,7 +2044,9 @@ mod tests {
         };
         assert!(counts("/idx/_search", &[]) && counts("/_internals", &[]) && counts("/_cluster/health", &[]));
         assert!(!counts("/_health/live", &[]) && !counts("/_internal/raft/vote", &[]));
-        assert!(!counts("/_cluster/health/i", &[("wait_for_status", "green")]));
+        for p in ["/_cluster/health/i", "//_cluster/health", "/_cluster//health/"] {
+            assert!(!counts(p, &[("wait_for_status", "green")]), "{p}");
+        }
     }
 
     /// Starts one connection handler on a loopback socket and returns the client end.
@@ -1842,7 +2058,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits, false);
         });
         let c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -1892,7 +2108,7 @@ mod tests {
         let gate = Gate::new(limits.clone());
         cdb_common::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
-            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits);
+            handle_conn(Sock(Arc::new(s)), None, handler, gate, limits, false);
         });
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -2117,15 +2333,15 @@ mod tests {
 
     #[test]
     fn connection_slot_is_released_on_panic() {
-        let conns = Arc::new(AtomicUsize::new(0));
-        let slot = ConnSlot::take(&conns);
-        assert_eq!(conns.load(Ordering::Relaxed), 1);
+        let gate = Gate::new(fast());
+        let slot = ConnSlot::take(&gate);
+        assert_eq!(gate.conns.load(Ordering::Relaxed), 1);
         let _ = cdb_common::thread::spawn(move || {
             let _slot = slot;
             panic!("connection thread died");
         })
         .join();
-        assert_eq!(conns.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.conns.load(Ordering::Relaxed), 0);
     }
 }
 

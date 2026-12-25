@@ -253,7 +253,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 return legacy();
             }
             let pred = term_pred(f, value)?;
-            let score = if need && matches!(f.ty, FType::Keyword { .. } | FType::Version) {
+            let score = if need && crate::query::scores_as_term(f) {
                 // term over keyword in query context: BM25 without norms (a version by its key)
                 let key;
                 let value = if matches!(f.ty, FType::Version) {
@@ -297,7 +297,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let Some(f) = ctx.mapping.get(field) else {
                 return Ok(Box::new(MatchNone::new(score_of(need, *boost))));
             };
-            if matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
+            if f.ty.is_text() || matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
                 return legacy();
             }
             let pred = range_pred_cached(ctx, f, [gt, gte, lt, lte], date)?;
@@ -320,11 +320,12 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let cols: Vec<u32> = fields.iter().map(|f| f.col).collect();
             Box::new(ExistsLeaf::new(st, &cols, score_of(need, *boost))?)
         }
-        Q::Ids(ids) => Box::new(IdsLeaf::new(st, ids.iter().cloned(), score_of(need, 1.0))),
+        Q::Ids(ids, boost) => Box::new(IdsLeaf::new(st, ids.iter().cloned(), score_of(need, *boost))),
         Q::ConstantScore { filter, boost } => {
             let inner = compile(ctx, filter, st, false)?;
             Box::new(ConstScore::new(inner, score_of(need, *boost)))
         }
+        Q::Bool { .. } if q.has_script() => return legacy(),
         Q::Bool {
             must,
             filter,
@@ -489,10 +490,12 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
         Pred::range(f.col, Some((str_value(p), true)), hi)
     };
     match q {
-        Q::Prefix { value, .. } => leaf(Some(prefix(value.as_bytes()))),
+        Q::Prefix { value, .. } => leaf(Some(prefix(f.normalize(value).as_bytes()))),
         // the keyword analyzer (and the field's normalizer) gives one token: a prefix query (`eval_bool_prefix`)
         Q::BoolPrefix { query, .. } => leaf(Some(prefix(f.normalize(query).as_bytes()))),
         Q::MultiTerm { matcher, .. } => {
+            let own = ctx.normalized(f, matcher)?;
+            let matcher = own.as_ref().unwrap_or(matcher);
             let reader = &st.seg.reader;
             let Some(meta) = reader.column(f.col)? else {
                 return leaf(None);
@@ -644,7 +647,7 @@ pub fn compile_pure(ctx: &ShardCtx, q: &Q) -> bool {
     };
     match q {
         Q::Named { query, .. } => compile_pure(ctx, query),
-        Q::MatchAll(_) | Q::MatchNone | Q::Ids(_) => true,
+        Q::MatchAll(_) | Q::MatchNone | Q::Ids(..) => true,
         Q::ConstantScore { filter, .. } => compile_pure(ctx, filter),
         Q::Term { field, .. } | Q::Terms { field, .. } | Q::Range { field, .. } => native(field),
         Q::Match { field, fuzz, .. } => {
@@ -714,7 +717,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
     };
     match q {
         Q::Named { query, .. } => const_shape(ctx, query),
-        Q::MatchAll(_) | Q::MatchNone | Q::IndexName { .. } | Q::ConstantScore { .. } | Q::Ids(_) => true,
+        Q::MatchAll(_) | Q::MatchNone | Q::IndexName { .. } | Q::ConstantScore { .. } | Q::Ids(..) => true,
         Q::Term { field, .. } | Q::Terms { field, .. } => field == "_id" || native(field),
         Q::Range { field, .. } => field != "_id" && native(field),
         Q::Exists { field, .. } => {
@@ -755,10 +758,12 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
             ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
                 && (matches!(cell, crate::geo::GridCell::Hex(_)) || cell.encoded().is_ok())
         }
-        Q::GeoShape { field, rings, relation } => {
+        Q::GeoShape {
+            field, rings, relation, ..
+        } => {
             ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
-                && !(relation == "contains"
-                    && matches!(rings.as_slice(), [poly] if poly.len() == 1 && poly[0].len() == 1))
+                && !rings.is_unsupported(relation)
+                && !(relation == "contains" && rings.point().is_some())
         }
         Q::Nested(n) => super::leaf_nested::nested_const(ctx, n),
         _ => false,

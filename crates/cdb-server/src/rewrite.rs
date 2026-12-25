@@ -10,7 +10,7 @@ use crate::api::Server;
 use crate::error::{EsError, EsResult};
 use serde_json::{json, Value as J};
 
-/// `_source` of a document, or `None` when the document (or its index) does not exist.
+/// `_source` of a document, or `None` when there is none; an index that does not exist is an error.
 fn fetch(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<Option<J>> {
     let query = routing
         .map(|r| vec![("routing".to_string(), r.to_string())])
@@ -27,7 +27,7 @@ fn fetch(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult
     );
     match status {
         200 => Ok(Some(v["_source"].clone())),
-        404 => Ok(None),
+        404 if v.get("error").is_none() => Ok(None),
         _ => Err(crate::docapi::error_of(status, &v)),
     }
 }
@@ -47,6 +47,7 @@ fn mentions(body: &J) -> bool {
                         | "percolate"
                         | "rule"
                         | "rule_query"
+                        | "random_sampler"
                 ) || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
                     || walk(x)
             }),
@@ -84,28 +85,119 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
             query(srv, q, default_index, 0)?;
         }
     }
+    for knn in each(body.get_mut("knn")) {
+        if let Some(q) = knn.get_mut("filter") {
+            query(srv, q, default_index, 0)?;
+        }
+    }
+    beside(srv, body, default_index)?;
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             aggs(srv, a, default_index, 0)?;
         }
     }
     // the second query of a rescorer
-    match body.get_mut("rescore") {
-        Some(J::Array(list)) => {
-            for r in list {
-                if let Some(q) = r.pointer_mut("/query/rescore_query") {
+    for r in each(body.get_mut("rescore")) {
+        if let Some(q) = r.pointer_mut("/query/rescore_query") {
+            query(srv, q, default_index, 0)?;
+        }
+    }
+    Ok(out)
+}
+
+/// The elements of a list, or the one that stands for a list.
+fn each(v: Option<&mut J>) -> &mut [J] {
+    match v {
+        Some(J::Array(a)) => a,
+        Some(v) => std::slice::from_mut(v),
+        None => &mut [],
+    }
+}
+
+/// The queries of what a search and a `top_hits` aggregation have beside their query: of the highlighter and of a sort
+/// by nested objects.
+fn beside(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<()> {
+    if let Some(h) = body.get_mut("highlight") {
+        if let Some(q) = h.get_mut("highlight_query") {
+            query(srv, q, default_index, 0)?;
+        }
+        for f in each(h.get_mut("fields")) {
+            for options in f.as_object_mut().into_iter().flat_map(|f| f.values_mut()) {
+                if let Some(q) = options.get_mut("highlight_query") {
                     query(srv, q, default_index, 0)?;
                 }
             }
         }
-        Some(r) => {
-            if let Some(q) = r.pointer_mut("/query/rescore_query") {
-                query(srv, q, default_index, 0)?;
+    }
+    for s in each(body.get_mut("sort")) {
+        for (name, by) in s.as_object_mut().into_iter().flatten() {
+            // (the fields of `_geo_distance` stand beside its options)
+            let mut nested = match name.as_str() {
+                "nested" => Some(by),
+                _ => by.get_mut("nested"),
+            };
+            let mut depth = 0;
+            while let Some(n) = nested {
+                deeper(&mut depth)?;
+                if let Some(q) = n.get_mut("filter") {
+                    query(srv, q, default_index, 0)?;
+                }
+                nested = n.get_mut("nested");
             }
         }
-        None => {}
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Counts a level more: a body nested deeper than any that is read is refused, not left half done.
+fn deeper(depth: &mut usize) -> EsResult<()> {
+    const DEEPEST: usize = 256;
+    *depth += 1;
+    if *depth > DEEPEST {
+        return Err(EsError::illegal(
+            "The nested depth of the query exceeds the maximum nested depth for queries",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a query of this name holds fields, texts or parameters and no queries: what is in it may be called as a query
+/// is (`{"term": {"parent_id": "a"}}`).
+fn is_leaf(query: &str) -> bool {
+    matches!(
+        query,
+        "term"
+            | "terms_set"
+            | "range"
+            | "prefix"
+            | "wildcard"
+            | "regexp"
+            | "fuzzy"
+            | "exists"
+            | "ids"
+            | "match"
+            | "match_phrase"
+            | "match_phrase_prefix"
+            | "match_bool_prefix"
+            | "match_all"
+            | "match_none"
+            | "multi_match"
+            | "combined_fields"
+            | "query_string"
+            | "simple_query_string"
+            | "intervals"
+            | "span_term"
+            | "geo_distance"
+            | "geo_bounding_box"
+            | "geo_polygon"
+            | "geo_grid"
+            | "shape"
+            | "distance_feature"
+            | "rank_feature"
+            | "sparse_vector"
+            | "semantic"
+            | "script"
+    )
 }
 
 /// `percolate` queries anywhere in a query tree.
@@ -114,24 +206,24 @@ fn percolate(
     v: &mut J,
     default_index: Option<&str>,
     slots: &mut crate::percolate::Slots,
-    depth: usize,
+    mut depth: usize,
 ) -> EsResult<()> {
-    if depth > 64 {
-        return Ok(());
-    }
+    deeper(&mut depth)?;
     match v {
         J::Object(o) if o.len() == 1 && o.contains_key("percolate") => {
             let x = o["percolate"].clone();
             *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &x, slots)?;
         }
         J::Object(o) => {
-            for x in o.values_mut() {
-                percolate(srv, x, default_index, slots, depth + 1)?;
+            for (k, x) in o.iter_mut() {
+                if !is_leaf(k) && k != "terms" && k != "geo_shape" {
+                    percolate(srv, x, default_index, slots, depth)?;
+                }
             }
         }
         J::Array(a) => {
             for x in a {
-                percolate(srv, x, default_index, slots, depth + 1)?;
+                percolate(srv, x, default_index, slots, depth)?;
             }
         }
         _ => {}
@@ -139,28 +231,45 @@ fn percolate(
     Ok(())
 }
 
-/// Aggregations hold queries in `filter` and `filters`; everything else in them is left alone (an
+/// Aggregations hold queries in `filter`, `filters` and some options; everything else in them is left alone (an
 /// aggregation is called `terms` too).
-fn aggs(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> EsResult<()> {
+fn aggs(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize) -> EsResult<()> {
     let Some(named) = v.as_object_mut() else { return Ok(()) };
-    if depth > 64 {
-        return Ok(());
-    }
+    deeper(&mut depth)?;
     for def in named.values_mut() {
         let Some(o) = def.as_object_mut() else { continue };
         for (k, x) in o.iter_mut() {
             match k.as_str() {
-                "aggs" | "aggregations" => aggs(srv, x, default_index, depth + 1)?,
-                "filter" => query(srv, x, default_index, depth + 1)?,
-                "filters" => match x.get_mut("filters") {
+                "aggs" | "aggregations" => aggs(srv, x, default_index, depth)?,
+                "filter" => query(srv, x, default_index, depth)?,
+                "significant_terms" | "significant_text" => {
+                    if let Some(q) = x.get_mut("background_filter") {
+                        query(srv, q, default_index, depth)?;
+                    }
+                }
+                "t_test" => {
+                    for side in ["a", "b"] {
+                        if let Some(q) = x.get_mut(side).and_then(|s| s.get_mut("filter")) {
+                            query(srv, q, default_index, depth)?;
+                        }
+                    }
+                }
+                "top_hits" => beside(srv, x, default_index)?,
+                // (one seed for all shards, and the one that is shown)
+                "random_sampler" => {
+                    if let Some(o) = x.as_object_mut().filter(|o| !o.contains_key("seed")) {
+                        o.insert("seed".into(), crate::aggs::random_seed().into());
+                    }
+                }
+                "filters" | "adjacency_matrix" => match x.get_mut("filters") {
                     Some(J::Object(m)) => {
                         for q in m.values_mut() {
-                            query(srv, q, default_index, depth + 1)?;
+                            query(srv, q, default_index, depth)?;
                         }
                     }
                     Some(J::Array(a)) => {
                         for q in a {
-                            query(srv, q, default_index, depth + 1)?;
+                            query(srv, q, default_index, depth)?;
                         }
                     }
                     _ => {}
@@ -173,14 +282,12 @@ fn aggs(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> E
 }
 
 /// A query and the queries inside it.
-fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> EsResult<()> {
-    if depth > 64 {
-        return Ok(());
-    }
+fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize) -> EsResult<()> {
+    deeper(&mut depth)?;
     match v {
         J::Array(a) => {
             for x in a {
-                query(srv, x, default_index, depth + 1)?;
+                query(srv, x, default_index, depth)?;
             }
         }
         J::Object(o)
@@ -206,7 +313,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
         {
             let x = o.values().next().cloned().unwrap_or(J::Null);
             *v = RULES.with(|w| crate::qrules::rewrite(srv, &x, &mut w.borrow_mut()))?;
-            query(srv, v, default_index, depth + 1)?;
+            query(srv, v, default_index, depth)?;
         }
         J::Object(o) => {
             for (k, x) in o.iter_mut() {
@@ -220,7 +327,8 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
                         }
                     }
                     "geo_shape" => indexed_shape(srv, x)?,
-                    _ => query(srv, x, default_index, depth + 1)?,
+                    k if is_leaf(k) => {}
+                    _ => query(srv, x, default_index, depth)?,
                 }
             }
         }
@@ -230,26 +338,55 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, depth: usize) -> 
 }
 
 thread_local! {
-    /// The last document [`fetched`]: a request may name one any number of times.
-    static LAST: std::cell::RefCell<Option<(String, std::rc::Rc<Option<J>>)>> = const { std::cell::RefCell::new(None) };
+    /// The documents [`fetched`] so far: a request may name one any number of times.
+    static FETCHED: std::cell::RefCell<Fetched> = Default::default();
     /// What the `rule` queries of the request may still take, all together.
     static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
 }
 
+#[derive(Default)]
+struct Fetched {
+    docs: std::collections::HashMap<String, std::rc::Rc<Looked>>,
+    bytes: usize,
+    lookups: usize,
+}
+
+/// A document of a lookup (`None`: there is none), and about the memory it takes.
+struct Looked {
+    doc: Option<J>,
+    bytes: usize,
+}
+
 /// [`fetch`] for one of many lookups of a request ([`forget`] ends it).
-fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<std::rc::Rc<Option<J>>> {
+fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResult<std::rc::Rc<Looked>> {
+    /// Documents kept for the lookups that follow.
+    const KEPT: usize = 32 << 20;
     let key = json!([index, id, routing]).to_string();
-    let last = LAST.with(|l| l.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, d)| d.clone()));
-    if let Some(d) = last {
+    let (known, lookups) = FETCHED.with_borrow_mut(|f| {
+        f.lookups += 1;
+        (f.docs.get(&key).cloned(), f.lookups)
+    });
+    // (each is a clause at least)
+    crate::query::limits::check_clauses(lookups)?;
+    if let Some(d) = known {
         return Ok(d);
     }
-    let d = std::rc::Rc::new(fetch(srv, index, id, routing)?);
-    LAST.with(|l| *l.borrow_mut() = Some((key, d.clone())));
+    let doc = fetch(srv, index, id, routing)?;
+    let bytes = doc.as_ref().map_or(0, crate::util::json_heap);
+    let d = std::rc::Rc::new(Looked { doc, bytes });
+    FETCHED.with_borrow_mut(|f| {
+        if f.bytes + bytes > KEPT {
+            f.docs.clear();
+            f.bytes = 0;
+        }
+        f.bytes += bytes + key.len() + 128;
+        f.docs.insert(key, d.clone());
+    });
     Ok(d)
 }
 
 fn forget() {
-    LAST.with(|l| *l.borrow_mut() = None);
+    FETCHED.take();
 }
 
 /// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a
@@ -295,17 +432,24 @@ fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {
         if matches!(field.as_str(), "boost" | "_name") {
             continue;
         }
-        let get = |k: &str| -> EsResult<&str> {
-            s.get(k)
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| EsError::illegal(format!("[terms] query lookup element requires specifying the {k}")))
+        if let Some(k) = s
+            .keys()
+            .find(|k| !matches!(k.as_str(), "index" | "id" | "path" | "routing"))
+        {
+            return Err(EsError::x_content(format!("[{{pos}}] [terms_lookup] unknown field [{k}]")).at_key(k));
+        }
+        let text = |k: &str| match s.get(k) {
+            Some(J::String(t)) => Some(t.clone()),
+            Some(n @ J::Number(_)) => Some(n.to_string()),
+            _ => None,
         };
+        let get = |k: &str| text(k).ok_or_else(|| EsError::illegal(format!("Required [{k}]")));
         let (index, id, path) = (get("index")?, get("id")?, get("path")?);
-        let routing = s.get("routing").and_then(|x| x.as_str());
-        let values = match &*fetched(srv, index, id, routing)? {
+        let found = fetched(srv, &index, &id, text("routing").as_deref())?;
+        let values = match &found.doc {
             Some(src) => {
-                crate::memgov::take(crate::util::json_heap(src), "terms");
-                values_at(src, path)
+                crate::memgov::take(found.bytes, "terms");
+                values_at(src, &path)
             }
             None => vec![],
         };
@@ -343,13 +487,13 @@ fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResu
             .map(String::from);
         match fetched(srv, &index, &id, routing.as_deref()) {
             Ok(doc) => {
-                if let Some(src) = &*doc {
-                    crate::memgov::take(crate::util::json_heap(src), "more_like_this");
+                if let Some(src) = &doc.doc {
+                    crate::memgov::take(doc.bytes, "more_like_this");
                     o.insert("doc".into(), src.clone());
                 }
             }
-            // (a document the caller may not read is as one that is not there)
-            Err(e) if e.status != 403 => return Err(e),
+            // (an index that is not there, or that the caller may not read, is as a document that is not there)
+            Err(e) if !matches!(e.status, 403 | 404) => return Err(e),
             _ => {}
         }
         Ok(())
@@ -378,9 +522,12 @@ fn indexed_shape(srv: &Server, geo_shape: &mut J) -> EsResult<()> {
             ));
         };
         let path = get("path").unwrap_or("shape");
-        let src = fetch(srv, index, id, get("routing"))?
+        let found = fetched(srv, index, id, get("routing"))?;
+        let mut cur = found
+            .doc
+            .as_ref()
             .ok_or_else(|| EsError::illegal(format!("Shape with ID [{id}] not found")))?;
-        let mut cur = &src;
+        crate::memgov::take(found.bytes, "geo_shape");
         for part in path.split('.') {
             cur = cur.get(part).unwrap_or(&J::Null);
         }

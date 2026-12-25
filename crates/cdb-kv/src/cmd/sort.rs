@@ -16,8 +16,16 @@ pub fn sort_ro(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// The value a pattern names for an element: None when the key or field is not there (or holds another type).
 fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
+    lookup_ref(c, pat, elem).map(<[u8]>::to_vec)
+}
+
+/// The longest text of a number to sort by.
+const MAX_NUMBER: usize = 1024;
+
+/// [`lookup`], where it is.
+fn lookup_ref<'x>(c: &'x mut Ctx, pat: &[u8], elem: &'x [u8]) -> Option<&'x [u8]> {
     if pat == b"#" {
-        return Some(elem.to_vec());
+        return Some(elem);
     }
     let star = pat.iter().position(|&b| b == b'*')?;
     let rest = &pat[star + 1..];
@@ -30,8 +38,8 @@ fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
     key.extend_from_slice(mid);
     let key = crate::dbs::key(c.db, &key);
     match (c.get(&key), field) {
-        (Some(Value::Str(s)), None) => Some(s.clone()),
-        (Some(Value::Hash(h)), Some(f)) => h.map().get(f).cloned(),
+        (Some(Value::Str(s)), None) => Some(s),
+        (Some(Value::Hash(h)), Some(f)) => h.map().get(f).map(|v| v.as_slice()),
         _ => None,
     }
 }
@@ -125,13 +133,14 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
             let mut keyed = Vec::with_capacity(elems.len());
             for e in elems {
                 let v = match by {
-                    Some(p) => lookup(c, p, &e),
-                    None => Some(e.clone()),
+                    Some(p) => lookup_ref(c, p, &e),
+                    None => Some(e.as_slice()),
                 };
                 let score = match v {
                     None => 0.0,
-                    Some(v) => match std::str::from_utf8(&v)
-                        .ok()
+                    Some(v) => match Some(v)
+                        .filter(|v| v.len() <= MAX_NUMBER)
+                        .and_then(|v| std::str::from_utf8(v).ok())
                         .and_then(|s| parse_f64(s.trim_end().as_bytes()))
                     {
                         Some(x) if !x.is_nan() => x,

@@ -173,6 +173,42 @@ fn heap(argv: &[Bytes]) -> usize {
     argv.iter().map(|a| a.capacity() + 40).sum()
 }
 
+/// Whether the other side has closed `s`, though something it sent is still to be read.
+fn has_ended(s: &TcpStream) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut p = libc::pollfd {
+            fd: s.as_raw_fd(),
+            events: libc::POLLRDHUP,
+            revents: 0,
+        };
+        // SAFETY: one descriptor, open as long as `s`; it does not wait.
+        let n = unsafe { libc::poll(&mut p, 1, 0) };
+        n > 0 && p.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = s;
+        false
+    }
+}
+
+/// Commands to one shard at once, one for each slot of a command with many keys.
+const TOGETHER_SLOTS: usize = 64;
+
+/// Commands over all keys: a transaction runs on one shard, which has a part of them.
+fn is_of_all_keys(name: &str) -> bool {
+    matches!(name, "dbsize" | "keys" | "flushall" | "flushdb" | "scan" | "randomkey") || name.starts_with("ft.")
+}
+
+fn runs_scripts(name: &str) -> bool {
+    matches!(
+        name,
+        "eval" | "evalsha" | "eval_ro" | "evalsha_ro" | "fcall" | "fcall_ro"
+    )
+}
+
 /// Before the client is waited for: gives back what `v` took beyond a [`BUFFER`], if it may be a while or memory is short.
 fn slim(v: &mut Vec<u8>, idle: bool) {
     let cap = v.capacity();
@@ -338,6 +374,7 @@ impl Session {
             let mut at = 0;
             loop {
                 // (a command that does not fit in the memory there is, or a client that broke the protocol)
+                reader.large = self.importing;
                 let read = match reader.is_long() || buf.len() - at > LONG {
                     false => Ok(reader.next(&buf[at..], self.authed)),
                     true => crate::refuse::run(|| reader.next(&buf[at..], self.authed)),
@@ -451,15 +488,20 @@ impl Session {
         }
     }
 
+    /// Whether the client wants no reply to this command (`CLIENT REPLY`). Asked once for each.
+    fn is_silent(&self) -> bool {
+        if self.reply_skip.get() > 0 {
+            self.reply_skip.set(self.reply_skip.get() - 1);
+            return true;
+        }
+        self.reply_off.get()
+    }
+
     fn reply(&mut self, out: &mut Vec<u8>, r: &Reply) {
         if let Reply::Err(e) = r {
             count_error(e);
         }
-        if self.reply_skip.get() > 0 {
-            self.reply_skip.set(self.reply_skip.get() - 1);
-            return;
-        }
-        if self.reply_off.get() {
+        if self.is_silent() {
             return;
         }
         // (a long one as text beside the reply it is made of would take the memory twice)
@@ -587,6 +629,12 @@ impl Session {
                 return Some(true);
             }
         };
+        if let Some(e) = raw.first().and_then(|r| r.strip_prefix(b"-")) {
+            count_error(text(e).trim_end());
+        }
+        if self.is_silent() {
+            return Some(true);
+        }
         if raw.iter().map(Vec::len).sum::<usize>() < LONG {
             raw.iter().for_each(|r| out.extend_from_slice(r));
             return Some(true);
@@ -716,14 +764,46 @@ impl Session {
         // (what there is while the next shard is waited for)
         let mut held = Vec::new();
         let mut sum = 0i64;
-        for (a, idx) in groups.values() {
-            let mut c = vec![argv[0].clone()];
-            for &i in idx {
-                c.extend_from_slice(&argv[1 + i * per..1 + (i + 1) * per]);
+        let mut groups: Vec<(String, Vec<usize>)> = groups.into_values().collect();
+        groups.sort_by(|x, y| x.0.cmp(&y.0));
+        let mut there: std::collections::VecDeque<Vec<u8>> = Default::default();
+        for (g, (a, idx)) in groups.iter().enumerate() {
+            let command = |idx: &[usize]| {
+                let mut c = vec![argv[0].clone()];
+                for &i in idx {
+                    c.extend_from_slice(&argv[1 + i * per..1 + (i + 1) * per]);
+                }
+                c
+            };
+            // (those of one shard go together, not a round trip for each slot)
+            if there.is_empty() {
+                let (mut cmds, mut bytes) = (Vec::new(), 0);
+                for (_, idx) in groups[g..].iter().take_while(|x| x.0 == *a).take(TOGETHER_SLOTS) {
+                    let c = command(idx);
+                    bytes += heap(&c);
+                    cmds.push(c);
+                    if bytes > LONG {
+                        break;
+                    }
+                }
+                let _held = self.holds(bytes);
+                match self.upstream(a, &cmds) {
+                    Ok(r) => there = r.into(),
+                    Err(e) => {
+                        return Err(crate::proxy::err(format!(
+                            "CLUSTERDOWN the primary {a} cannot be reached: {e}"
+                        )))
+                    }
+                }
             }
-            let r = {
-                let _held = self.holds(heap(&c));
-                self.forward(a, &c)
+            let r = match there.pop_front().unwrap_or_default() {
+                // (a slot that moves: asked for by itself)
+                r if r.starts_with(b"-MOVED ") || r.starts_with(b"-TRYAGAIN") => {
+                    let c = command(idx);
+                    let _held = self.holds(heap(&c));
+                    self.forward(a, &c)
+                }
+                r => r,
             };
             if r.first() == Some(&b'-') {
                 return Err(r);
@@ -947,7 +1027,7 @@ impl Session {
                     crate::cluster::Route::Moved(slot, a) => {
                         let (r, addr) = self.forward_to(&a, argv);
                         if r.first() != Some(&b'-') {
-                            let conn = self.ups.conn_id(&addr);
+                            let conn = self.ups.conn_id(&addr, self.v3);
                             let same = self.watched.as_ref().is_none_or(|w| w.conn == conn);
                             // (what was watched on a connection that is gone may have changed)
                             let conn = conn.filter(|_| same);
@@ -993,14 +1073,20 @@ impl Session {
                         return true;
                     }
                     (w, slot) => match slot.or(w.as_ref().map(|w| w.slot)) {
-                        // (no keys: it runs here)
-                        None => return false,
+                        // (no keys: it runs here, but where the scripts are)
+                        None => match self.multi.iter().flatten().any(|c| runs_scripts(&cmd::word(&c[0]))) {
+                            false => return false,
+                            true => crate::proxy::primaries(&v).into_iter().next(),
+                        },
                         Some(s) => v.owner(s).and_then(|o| o.primary.as_ref()).map(|p| p.addr()),
                     },
                 };
                 if let Some(w) = watched {
                     // (another node, or a new connection, does not know what was watched)
-                    if addr.as_ref() != Some(&w.addr) || w.conn.is_none() || self.ups.conn_id(&w.addr) != w.conn {
+                    if addr.as_ref() != Some(&w.addr)
+                        || w.conn.is_none()
+                        || self.ups.conn_id(&w.addr, self.v3) != w.conn
+                    {
                         self.drop_multi();
                         out.push(self.raw(&Reply::NilArray));
                         return true;
@@ -1203,6 +1289,7 @@ impl Session {
             }
             // (resharding: from the cluster's own user only)
             "ryntar.migrate" | "ryntar.dropslots" | "ryntar.clearslots" | "ryntar.unblock" | "ryntar.importing"
+            | "ryntar.settle"
                 if self.cluster_peer || self.kv.cfg.auth.is_none() =>
             {
                 let r = match name.as_str() {
@@ -1211,6 +1298,7 @@ impl Session {
                         Reply::Ok
                     }
                     "ryntar.migrate" => crate::migrate::migrate(&self.kv, &argv),
+                    "ryntar.settle" => crate::migrate::settle(&self.kv),
                     "ryntar.dropslots" => crate::migrate::drop_slots(&self.kv, &argv),
                     "ryntar.clearslots" => crate::migrate::clear_slots(&self.kv, &argv),
                     _ => crate::migrate::unblock(&self.kv, &argv),
@@ -1319,6 +1407,10 @@ impl Session {
             argv
         };
         if self.kv.proxy.load(Ordering::Relaxed) && arity_ok(spec, argv.len()) {
+            // (the shard may take long: the replies before this one do not wait for it)
+            if spec.flags & cmd::BLOCKING != 0 && block_timeout(&name, &argv).is_some() && !self.flush(out) {
+                return Flow::Close;
+            }
             match self.of_shards(&argv, out, |s, out| s.proxied(spec, &name, &argv, out)) {
                 Some(true) => return Flow::Go,
                 Some(false) => {}
@@ -1516,7 +1608,8 @@ impl Session {
         let _ = self.sock.set_nonblocking(false);
         match r {
             Ok(0) => true,
-            Ok(_) => false,
+            // (what it sent before it went stands before the end)
+            Ok(_) => has_ended(&self.sock),
             Err(e) => e.kind() != ErrorKind::WouldBlock,
         }
     }
@@ -1559,6 +1652,9 @@ impl Session {
             {
                 Some(Reply::err("READONLY You can't write against a read only replica."))
             }
+            Some(spec) if self.kv.proxy.load(Ordering::Relaxed) && is_of_all_keys(spec.name) => Some(Reply::err(
+                format!("ERR '{}' is not served by the kv proxy inside a transaction", spec.name),
+            )),
             Some(_) => None,
             None if is_other_command(&argv[0]) => None,
             None => Some(unknown_command(&argv)),
@@ -1765,13 +1861,16 @@ impl Session {
             }
             let n = (self.subs.len() + self.psubs.len()) as i64;
             self.push(out, vec![Reply::str(name), Reply::Bulk(t.clone()), Reply::Int(n)]);
-            // the confirmation goes out before any message of the channel can
-            self.flush(out);
-            if pattern {
-                self.kv.ps.psubscribe(&t, &self.conn);
-            } else {
-                self.kv.ps.subscribe(&t, &self.conn);
+            // (who has the confirmation gets every message from then on, and none before it)
+            let told = std::mem::take(out);
+            if !self.flush(out) {
+                return;
             }
+            let _waits = self.waits(told.len());
+            self.conn.send_then(&told, || match pattern {
+                true => self.kv.ps.psubscribe(&t, &self.conn),
+                false => self.kv.ps.subscribe(&t, &self.conn),
+            });
         }
     }
 
@@ -2266,6 +2365,10 @@ impl Session {
             i += 1;
         }
         match cmd::word(&a[2]).as_str() {
+            // (the shards change the keys, and tell nobody here)
+            "on" if self.kv.proxy.load(Ordering::Relaxed) => {
+                Reply::err("ERR CLIENT TRACKING is not served by the kv proxy: use a node of a shard")
+            }
             "on" => {
                 if !t.bcast && !prefixes.is_empty() {
                     return Reply::err("ERR PREFIX option requires BCAST mode to be enabled");

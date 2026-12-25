@@ -3,6 +3,7 @@
 use crate::aggs;
 use crate::error::{EsError, EsResult};
 use crate::exec;
+use crate::highlight::Highlight;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
 use crate::masks::Masks;
@@ -127,15 +128,6 @@ pub enum SourceFilter {
     Filter { includes: Masks, excludes: Masks },
 }
 
-#[derive(Clone, Debug)]
-pub struct Highlight {
-    pub fields: Vec<(String, J)>,
-    pub pre: String,
-    pub post: String,
-    pub fragment_size: usize,
-    pub fragments: usize,
-}
-
 /// Position of the last hit of a scroll page in the total hit order (sort keys, then shard, then document).
 /// The next page is "everything after it": each page costs a top-`size` selection, however deep the scroll is,
 /// instead of re-selecting `offset + size` hits and throwing the first `offset` away.
@@ -227,6 +219,8 @@ pub struct SearchReq {
     /// only the ranked page is wanted (the first pass of a `knn` section): [`search_with`] returns it without
     /// fetching the hits or building a response (never set from a request body)
     pub page_only: bool,
+    /// what the passes of a search of several (a `knn` section, a compound retriever) share
+    pub passes: Option<Arc<Passes>>,
     /// the nested queries of `query` and `post_filter` that ask for `inner_hits` (empty for most requests)
     pub inner: Vec<Arc<crate::nested::NestedQ>>,
     /// `query` or `post_filter` has a nested query: its paths are checked on every shard, with or without
@@ -265,6 +259,76 @@ pub struct Collapse {
     pub field: String,
     /// `inner_hits` definitions (name, request body)
     pub inner_hits: Vec<(String, J)>,
+}
+
+const INNER_HITS: &[&str] = &[
+    "name",
+    "from",
+    "size",
+    "sort",
+    "_source",
+    "highlight",
+    "version",
+    "seq_no_primary_term",
+    "explain",
+    "track_scores",
+    "fields",
+    "docvalue_fields",
+    "script_fields",
+    "stored_fields",
+    "collapse",
+    "ignore_unmapped",
+];
+
+impl Collapse {
+    fn parse(c: &J) -> EsResult<Collapse> {
+        let known = ["field", "inner_hits", "max_concurrent_group_searches"];
+        if let Some(k) = c
+            .as_object()
+            .into_iter()
+            .flat_map(|c| c.keys())
+            .find(|k| !known.contains(&k.as_str()))
+        {
+            let hint = query::did_you_mean(k, &known);
+            let e = EsError::x_content(format!("[{{pos}}] [collapse] unknown field [{k}]{hint}"));
+            return Err(e.at_key(&format!("collapse\0{k}")));
+        }
+        let field = c
+            .get("field")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| EsError::parsing("[collapse] requires [field]"))?
+            .to_string();
+        let defs: Vec<&J> = match c.get("inner_hits") {
+            None | Some(J::Null) => vec![],
+            Some(J::Array(a)) => a.iter().collect(),
+            Some(one) => vec![one],
+        };
+        let refused = |e: EsError| EsError::wrapped(e, "[collapse] failed to parse field [inner_hits]");
+        let mut inner_hits: Vec<(String, J)> = Vec::new();
+        for d in defs {
+            let at = "collapse\0inner_hits";
+            let keys = d.as_object().into_iter().flat_map(|d| d.keys());
+            if let Some(k) = keys.into_iter().find(|k| !INNER_HITS.contains(&k.as_str())) {
+                let hint = query::did_you_mean(k, INNER_HITS);
+                let e = EsError::x_content(format!("[{{pos}}] [inner_hits] unknown field [{k}]{hint}"));
+                let place = format!("{at}\0{k}");
+                return Err(refused(e.at_key(&place)).at_value(&place));
+            }
+            if d.get("collapse").is_some_and(|c| c.get("inner_hits").is_some()) {
+                let e = EsError::parsing("Invalid token in the inner collapse");
+                return Err(refused(e).at_key(&format!("{at}\0collapse\0inner_hits")));
+            }
+            let Some(name) = d.get("name").and_then(|x| x.as_str()) else {
+                let why = "inner_hits must have a [name]; set the [name] field in the inner_hits definition";
+                let e = EsError::illegal(why).at_end(&["collapse", "inner_hits"]);
+                return Err(refused(e).at_end(&["collapse", "inner_hits"]));
+            };
+            // (the last one of a name counts)
+            inner_hits.retain(|(n, _)| n != name);
+            inner_hits.push((name.to_string(), d.clone()));
+        }
+        Ok(Collapse { field, inner_hits })
+    }
 }
 
 /// `rescore`: the top documents of each shard are scored again by a second query.
@@ -494,26 +558,6 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         }
         _ => Err(EsError::parsing("[sort] malformed")),
     }
-}
-
-/// The first of the `pre_tags` or `post_tags` of a highlighter or of one of its fields: a string or a list.
-fn highlight_tag<'a>(opts: &'a J, key: &str) -> Option<&'a str> {
-    match opts.get(key)? {
-        J::Array(a) => a.first()?.as_str(),
-        x => x.as_str(),
-    }
-}
-
-/// `AbstractHighlighterBuilder.setupParser`: what it refuses once the options at `path` are read.
-fn check_tags(opts: &J, path: &[&str]) -> EsResult<()> {
-    let (pre, post) = (opts.get("pre_tags"), opts.get("post_tags"));
-    let empty = |x: Option<&J>| x.and_then(|x| x.as_array()).is_some_and(|a| a.is_empty());
-    let what = match (pre, post) {
-        (Some(_), None) => "pre_tags are set but post_tags are not set",
-        (Some(_), Some(_)) if empty(pre) || empty(post) => "pre_tags or post_tags must not be empty",
-        _ => return Ok(()),
-    };
-    Err(EsError::parsing(what).at_end(path))
 }
 
 impl SourceFilter {
@@ -752,29 +796,7 @@ impl SearchReq {
         }
         let collapse = match o.get("collapse") {
             None | Some(J::Null) => None,
-            Some(c) => {
-                let field = c
-                    .get("field")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| EsError::parsing("[collapse] requires [field]"))?
-                    .to_string();
-                let mut inner_hits = Vec::new();
-                let defs: Vec<&J> = match c.get("inner_hits") {
-                    None | Some(J::Null) => vec![],
-                    Some(J::Array(a)) => a.iter().collect(),
-                    Some(one) => vec![one],
-                };
-                for d in defs {
-                    let name = d.get("name").and_then(|x| x.as_str()).unwrap_or(&field).to_string();
-                    if inner_hits.iter().any(|(n, _)| *n == name) {
-                        return Err(EsError::illegal(format!(
-                            "[inner_hits] already contains an entry for key [{name}]"
-                        )));
-                    }
-                    inner_hits.push((name, d.clone()));
-                }
-                Some(Collapse { field, inner_hits })
-            }
+            Some(c) => Some(Collapse::parse(c)?),
         };
         let mut rescore = Vec::new();
         let rescore_defs: Vec<&J> = match o.get("rescore") {
@@ -890,40 +912,7 @@ impl SearchReq {
             },
             _ => Some(10_000),
         };
-        let highlight = match o.get("highlight") {
-            None => None,
-            Some(h) => {
-                let fields: Vec<(String, J)> = match h.get("fields") {
-                    Some(J::Object(m)) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                    Some(J::Array(a)) => a
-                        .iter()
-                        .filter_map(|x| x.as_object())
-                        .flat_map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())))
-                        .collect(),
-                    _ => vec![],
-                };
-                // (the options of a field are checked as they are read, before the global ones)
-                for (name, opts) in &fields {
-                    check_tags(opts, &["highlight", "fields", name]).map_err(|e| {
-                        let e = EsError::wrapped(e, &format!("[fields] failed to parse field [{name}]"));
-                        EsError::wrapped(e, "[highlight] failed to parse field [fields]")
-                    })?;
-                }
-                check_tags(h, &["highlight"])?;
-                if let Some(t) = h.get("type").and_then(|x| x.as_str()) {
-                    if t != "unified" {
-                        return Err(EsError::unsupported(format!("highlighter type [{t}]")));
-                    }
-                }
-                Some(Highlight {
-                    fields,
-                    pre: highlight_tag(h, "pre_tags").unwrap_or("<em>").to_string(),
-                    post: highlight_tag(h, "post_tags").unwrap_or("</em>").to_string(),
-                    fragment_size: h.get("fragment_size").and_then(|x| x.as_u64()).unwrap_or(100) as usize,
-                    fragments: h.get("number_of_fragments").and_then(|x| x.as_u64()).unwrap_or(5) as usize,
-                })
-            }
-        };
+        let highlight = o.get("highlight").map(Highlight::parse).transpose()?;
         let post_filter = o.get("post_filter").map(query::parse).transpose()?;
         let mut inner = Vec::new();
         let mut has_nested = crate::nested::collect_inner(&query, &mut inner);
@@ -983,6 +972,7 @@ impl SearchReq {
             dfs_stats: None,
             dfs_collect: None,
             page_only: false,
+            passes: None,
         })
     }
 
@@ -995,7 +985,7 @@ impl SearchReq {
     }
 
     /// When the shards stop: at the `timeout`, or with the work the search is a part of.
-    fn end(&self) -> Option<Instant> {
+    pub(crate) fn end(&self) -> Option<Instant> {
         self.deadline.into_iter().chain(self.until).min()
     }
 
@@ -1148,6 +1138,12 @@ pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
     }
 }
 
+fn no_geo_sort_field(field: &str) -> EsError {
+    EsError::illegal(format!(
+        "failed to find mapper for [{field}] for geo distance based sort"
+    ))
+}
+
 /// Every shard builds the sort of a request before it searches, an empty one too: a field its index does not
 /// map is an error, unless the sort has an `unmapped_type` (`FieldSortBuilder.build`).
 pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()> {
@@ -1155,6 +1151,9 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
         let name = match &s.field {
             SortField::Field(name) => name,
             SortField::Nested(n) => &n.field,
+            SortField::Geo(g) if !g.ignore_unmapped && ctx.mapping.get(&g.field).is_none() => {
+                return Err(no_geo_sort_field(&g.field))
+            }
             _ => continue,
         };
         // (a key of a `flattened` field is mapped whether a document has it or not)
@@ -1203,6 +1202,12 @@ const META_FIELDS: &[&str] = &[
 /// Whether the error is that of [`check_sorts`], which another index of the same request may not have.
 fn is_unmapped_sort(e: &EsError) -> bool {
     e.typ == "query_shard_exception" && e.reason.starts_with(NO_SORT_FIELD) && e.reason.ends_with(IN_ORDER)
+}
+
+/// The same for the reason of a failed shard of an answer.
+pub(crate) fn is_unmapped_reason(reason: &J) -> bool {
+    let why = reason["reason"].as_str().unwrap_or("");
+    reason["type"] == "query_shard_exception" && why.starts_with(NO_SORT_FIELD) && why.ends_with(IN_ORDER)
 }
 
 /// Source of a sort key on a segment.
@@ -1612,16 +1617,10 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                 )))
             }
             None if g.ignore_unmapped => KeySrc::Missing(SK::F(f64::INFINITY)),
-            None => {
-                return Err(EsError::new(
-                    400,
-                    "query_shard_exception",
-                    format!("failed to find mapper for [{}] for geo distance based sort", g.field),
-                ))
-            }
+            None => return Err(no_geo_sort_field(&g.field)),
         },
         SortField::Script(sc) => KeySrc::Script(
-            crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?,
+            crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?,
             sc.clone(),
             cdb_common::sync::Mutex::new(None),
         ),
@@ -1884,7 +1883,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                     SK::F(f64::NAN)
                 }
             };
-            match sc.prog.eval(&sc.params, &bind.row(row, score)) {
+            match bind.prog.eval(&sc.params, &bind.row(row, score)) {
                 Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
                 Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
                 Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),
@@ -2052,24 +2051,30 @@ impl GroupKey {
     }
 }
 
-/// Key source of the `collapse` field on a segment: the value itself, `null` for documents without one.
-fn collapse_source(c: &Collapse, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<KeySrc> {
-    let f = ctx
-        .mapping
+/// The `collapse` field: a keyword or a number.
+fn collapse_field<'m>(c: &Collapse, mapping: &'m crate::mapping::Mapping) -> EsResult<&'m FieldDef> {
+    let f = mapping
         .get(&c.field)
         .ok_or_else(|| EsError::illegal(format!("no mapping found for `{}` in order to collapse on", c.field)))?;
+    let fits = matches!(f.ty, FType::Keyword { .. }) || f.ty.is_float() || f.ty.is_integer();
+    if !fits || mapping.flattened.contains(&c.field) {
+        return Err(EsError::illegal(format!(
+            "collapse is not supported for the field [{}] of the type [{}]",
+            c.field,
+            if fits { "flattened" } else { f.ty.name() }
+        )));
+    }
+    Ok(f)
+}
+
+/// Key source of the `collapse` field on a segment: the value itself, `null` for documents without one.
+fn collapse_source(c: &Collapse, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<KeySrc> {
+    let f = collapse_field(c, ctx.mapping)?;
     let dv = st.seg.dv(f.col)?;
     Ok(match &f.ty {
         FType::Keyword { .. } => KeySrc::S(dv, None),
         t if t.is_float() => KeySrc::F(dv, SK::S(None)),
-        t if t.is_integer() => KeySrc::I(dv, SK::S(None)),
-        t => {
-            return Err(EsError::illegal(format!(
-                "collapse is not supported for the field [{}] of the type [{}]",
-                c.field,
-                t.name()
-            )))
-        }
+        _ => KeySrc::I(dv, SK::S(None)),
     })
 }
 
@@ -2082,7 +2087,9 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
         segs.sort_unstable();
         segs.dedup();
         for si in segs {
-            let res = ctx.eval(&r.query, &t.snap.segs[si], true)?;
+            let st = &t.snap.segs[si];
+            let rows = window.iter().filter(|c| c.seg == si).map(|c| c.row).collect();
+            let res = crate::scorefn::among(st, &rows, || ctx.eval(&r.query, st, true))?;
             for c in window.iter_mut().filter(|c| c.seg == si) {
                 let first = c.score * r.query_weight;
                 c.score = if res.docs.contains(c.row) {
@@ -2227,7 +2234,8 @@ pub(crate) static PAR_COUNTS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(crate) static WINDOW_STOPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Execute the query on a single shard. The deadline of the request is looked at between segments, and in what takes
-/// long for each row (scripts, shapes): a shard whose time ends there has found nothing.
+/// long for each row (scripts, shapes): a shard whose time ends there has found nothing. Aggregations keep the rows they
+/// had by then (`ShardAggs::collect_in_time`).
 pub fn run_shard(
     t: &Target,
     shard_idx: usize,
@@ -2281,6 +2289,9 @@ fn search_shard(
         ctx.build_check(&req.query)?;
     }
     check_sorts(&ctx, specs)?;
+    if let Some(c) = &req.collapse {
+        collapse_field(c, &mapping)?;
+    }
     for n in &req.inner {
         crate::nested::check_inner_sorts(&ctx, n)?;
     }
@@ -2337,7 +2348,7 @@ fn search_shard(
     {
         let knn = {
             let _t = crate::obs::timer(&trace, 2, "shard.knn", || json!({"shard": t.shard}));
-            crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req)?
+            crate::vectors::knn_topk(&ctx, &t.snap.segs, shard_idx, req, k)?
         };
         let ranked = match knn {
             Some(r) => Some(r),
@@ -2373,7 +2384,8 @@ fn search_shard(
                 ..
             }),
             Some((sf, sdesc)),
-        ) => *f == sf && *desc == sdesc && !*missing_first,
+            // (a runtime field of the name has values of its own)
+        ) => *f == sf && *desc == sdesc && !*missing_first && ctx.runtime_field(f).is_none(),
         _ => false,
     };
     // the score of every matching row, when it is the same for all and the sort is by score alone (a
@@ -2603,7 +2615,7 @@ fn search_shard(
                         None => compile_seg(st).unwrap_or_else(|| exec::compile(&ctx, &req.query, st, true))?,
                     };
                     let pf = match &req.post_filter {
-                        Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                        Some(q) => Some(exec::compile_after(&ctx, q, st, &*c)?),
                         None => None,
                     };
                     if k > 0 {
@@ -2651,7 +2663,7 @@ fn search_shard(
                 None => exec::compile(&ctx, &req.query, st, true)?,
             };
             let pf = match &req.post_filter {
-                Some(q) => Some(exec::compile(&ctx, q, st, false)?),
+                Some(q) => Some(exec::compile_after(&ctx, q, st, &*c)?),
                 None => None,
             };
             let srcs = if k > 0 {
@@ -2917,7 +2929,7 @@ fn search_shard(
                 false => None,
             };
             let _t = crate::obs::timer(&trace, 2, "seg.aggs", || seg_attrs(st));
-            a.collect(&ctx, st, &docs, res.scores.as_deref(), kr)?;
+            timed_out |= !a.collect_in_time(&ctx, st, &docs, res.scores.as_deref(), kr)?;
         }
         if let Some(pf) = &req.post_filter {
             let _t = crate::obs::timer(&trace, 2, "seg.post_filter", || seg_attrs(st));
@@ -3238,7 +3250,10 @@ fn legacy_rank(
     if done {
         return Ok(());
     }
-    if after.is_none() && req.cursor.is_none() && !presorted {
+    // (a key that a script or a distance gives is made once for a row, and kept with it)
+    let costly = |s: &KeySrc| matches!(s, KeySrc::Script(..) | KeySrc::Geo(..));
+    let any_costly = srcs.iter().any(costly);
+    if after.is_none() && req.cursor.is_none() && !presorted && !any_costly {
         // top-k selection by rows: compare directly by columns (key by key, without a key vector
         // per row); keys are created only for the k selected segment rows
         let sd = |row: u32| ((shard_idx as i64) << 32) | (doc_base + row as i64);
@@ -3297,13 +3312,16 @@ fn legacy_rank(
         if presorted && taken >= k {
             break;
         }
+        if any_costly {
+            crate::util::in_time();
+        }
         let score = scores.map_or(f32::NAN, |s| s[row as usize]);
         if score > *max_score {
             *max_score = score;
         }
         let doc = doc_base + row as i64;
         // cheap rejection: the first key is strictly worse than the worst of the best k — the row is not needed, keys are not built
-        if let (Some(w), None) = (&lr.worst, after) {
+        if let (Some(w), None, false) = (&lr.worst, after, costly(&srcs[0])) {
             let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
             if cmp_keys(&specs[..1], std::slice::from_ref(&k0), &w[..1]) == Ordering::Greater {
                 continue;
@@ -3404,17 +3422,7 @@ fn filter_member(x: &J, path: &mut String, inc: &Masks, exc: &Masks) -> Option<J
         return Some(match x {
             _ if exc.is_empty() => x.clone(),
             J::Object(_) => filter_obj(x, path, &Masks::default(), exc),
-            J::Array(a) => J::Array(
-                a.iter()
-                    .map(|e| {
-                        if e.is_object() {
-                            filter_obj(e, path, &Masks::default(), exc)
-                        } else {
-                            e.clone()
-                        }
-                    })
-                    .collect(),
-            ),
+            J::Array(a) => J::Array(a.iter().map(|e| without(e, path, exc)).collect()),
             _ => x.clone(),
         });
     }
@@ -3432,17 +3440,32 @@ fn filter_member(x: &J, path: &mut String, inc: &Masks, exc: &Masks) -> Option<J
     match x {
         J::Object(_) => Some(filter_obj(x, path, inc, exc)).filter(|y| y.as_object().is_some_and(|o| !o.is_empty())),
         // objects in an array are filtered one by one; those left empty are dropped
-        J::Array(a) => {
-            let items: Vec<J> = a
-                .iter()
-                .filter(|e| e.is_object())
-                .map(|e| filter_obj(e, path, inc, exc))
-                .filter(|y| y.as_object().is_some_and(|o| !o.is_empty()))
-                .collect();
-            (!items.is_empty()).then_some(J::Array(items))
-        }
+        J::Array(a) => only(a, path, inc, exc),
         _ => None,
     }
+}
+
+/// An element of an array at `path` without what `exc` names below it. (An array in an array is at the same path.)
+fn without(e: &J, path: &mut String, exc: &Masks) -> J {
+    match e {
+        J::Object(_) => filter_obj(e, path, &Masks::default(), exc),
+        J::Array(a) => J::Array(a.iter().map(|e| without(e, path, exc)).collect()),
+        _ => e.clone(),
+    }
+}
+
+/// The objects of an array at `path`, and of the arrays in it, with what `inc` names below them.
+fn only(a: &[J], path: &mut String, inc: &Masks, exc: &Masks) -> Option<J> {
+    let mut items = Vec::new();
+    for e in a {
+        match e {
+            J::Object(_) => items
+                .extend(Some(filter_obj(e, path, inc, exc)).filter(|y| y.as_object().is_some_and(|o| !o.is_empty()))),
+            J::Array(a) => items.extend(only(a, path, inc, exc)),
+            _ => {}
+        }
+    }
+    (!items.is_empty()).then_some(J::Array(items))
 }
 
 #[cfg(test)]
@@ -3718,6 +3741,11 @@ pub trait ShardExec: Sync {
     fn seg_key(&self, _shard: usize, _seg: usize) -> Option<usize> {
         None
     }
+    /// The uuid of the index of a shard.
+    fn index_uuid(&self, i: usize) -> String;
+    /// The executor of a search for the hits of one group of this one, on the same documents: `group` is what they have
+    /// in common, `page` the options of the page.
+    fn of_group<'b>(&'b self, group: &J, page: &Map<String, J>, end: Option<Instant>) -> Box<dyn ShardExec + 'b>;
     /// Whether [`ShardExec::seg_key`] is available.
     fn pins_segments(&self) -> bool {
         false
@@ -3776,7 +3804,7 @@ impl ReqCache {
         self.cap / 8
     }
     pub fn put(&mut self, k: String, v: Vec<u8>) {
-        if v.len() > self.largest() {
+        if v.len() + k.len() > self.largest() {
             return;
         }
         self.tick += 1;
@@ -3785,15 +3813,27 @@ impl ReqCache {
         if let Some(old) = self.map.insert(k, (Arc::new(v), self.tick)) {
             self.bytes -= old.0.len() + kl;
         }
-        while self.bytes > self.cap {
-            let Some(victim) = self.map.iter().min_by_key(|e| e.1 .1).map(|e| e.0.clone()) else {
-                break;
-            };
-            if let Some((v, _)) = self.map.remove(&victim) {
-                self.bytes -= v.len() + victim.len();
-                self.evictions += 1;
-            }
+        if self.bytes > self.cap {
+            self.make_room();
         }
+    }
+    /// Drops the entries used the longest ago until an eighth of the cache is free: they are all looked at for that,
+    /// and with room for many the next look is as many entries away.
+    fn make_room(&mut self) {
+        let mut ages: Vec<(u64, usize)> = self.map.iter().map(|(k, (v, at))| (*at, k.len() + v.len())).collect();
+        ages.sort_unstable();
+        let (room, mut left, mut oldest) = (self.cap - self.cap / 8, self.bytes, 0);
+        for (at, n) in ages {
+            if left <= room {
+                break;
+            }
+            left -= n;
+            oldest = at;
+        }
+        let before = self.map.len();
+        self.map.retain(|_, (_, at)| *at > oldest);
+        self.evictions += (before - self.map.len()) as u64;
+        self.bytes = left;
     }
     /// Drops all entries: their keys name shard snapshots, which are unique within one run of a server only.
     pub fn clear(&mut self) {
@@ -3893,6 +3933,13 @@ impl ShardExec for Local<'_> {
     fn pins_segments(&self) -> bool {
         true
     }
+    fn index_uuid(&self, i: usize) -> String {
+        self.0[i].index.uuid.clone()
+    }
+    // (without a cache: its key is the text of the request)
+    fn of_group<'b>(&'b self, _: &J, _: &Map<String, J>, _: Option<Instant>) -> Box<dyn ShardExec + 'b> {
+        Box::new(Local(self.0, None))
+    }
     fn all_segments(&self) -> Option<AllSegments> {
         let mut by_index: std::collections::HashMap<String, Vec<SegState>> = Default::default();
         for t in self.0 {
@@ -3931,8 +3978,9 @@ pub fn search_cached(
     req: &SearchReq,
     pool: &rayon::ThreadPool,
     cache_key: Option<String>,
+    allow_partial: bool,
 ) -> EsResult<(J, Vec<Cand>)> {
-    search_with(&Local(targets, cache_key), req, pool, true)
+    search_with(&Local(targets, cache_key), req, pool, allow_partial)
 }
 
 /// The shards of a request, taken one at a time by the threads that work for it ([`search_with`]). The pool
@@ -3992,6 +4040,20 @@ impl<'a> ShardClaim<'a> {
 
 /// Search via an executor. `allow_partial` — like allow_partial_search_results in ES: if some shards fail,
 /// a response with `_shards.failed` and `failures`, otherwise an error.
+/// Shards that failed in one pass of a search, or had no time: the answer, which the last pass gives, tells of them.
+/// A shard that failed is not asked again, as in Elasticsearch.
+#[derive(Debug, Default)]
+pub struct Passes {
+    failed: cdb_common::sync::Mutex<std::collections::HashMap<usize, EsError>>,
+    timed_out: std::sync::atomic::AtomicBool,
+}
+
+impl Passes {
+    fn failed(&self) -> cdb_common::sync::MutexGuard<'_, std::collections::HashMap<usize, EsError>> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
 pub fn search_with(
     exec: &dyn ShardExec,
     req: &SearchReq,
@@ -4028,6 +4090,9 @@ pub fn search_with(
     // the executor choice travels with the shard tasks
     let mode = crate::exec::Mode::current();
     let timed_shard = |i: usize, specs: &[SortSpec], after: Option<&Vec<SK>>| -> EsResult<ShardResult> {
+        if let Some(e) = req.passes.as_ref().and_then(|p| p.failed().get(&i).cloned()) {
+            return Err(e);
+        }
         let t0 = Instant::now();
         // the trace is visible in the pool thread (the remote executor passes traceparent to the shard's node)
         crate::memgov::begin_other();
@@ -4035,11 +4100,14 @@ pub fn search_with(
         let r = crate::memgov::guarded(|| crate::obs::with_current(&trace, || exec.query(i, req, specs, k, after)));
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
-        crate::obs::observe(
-            "search_shard_seconds",
-            &[("stage", "query"), ("index", &index), ("shard", &sh)],
-            t0.elapsed(),
-        );
+        // (an index of one request would leave a series of its own)
+        if !index.starts_with(crate::percolate::TEMP_PREFIX) {
+            crate::obs::observe(
+                "search_shard_seconds",
+                &[("stage", "query"), ("index", &index), ("shard", &sh)],
+                t0.elapsed(),
+            );
+        }
         shard_nanos[i].store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = &trace {
             t.span_at(
@@ -4092,6 +4160,23 @@ pub fn search_with(
         })
         .collect();
     crate::obs::stage(&trace, 0, "query", t_query, || json!({"shards": n}));
+    // (an error says in which index it is)
+    let mut results = results;
+    for (i, r) in results.iter_mut().enumerate() {
+        if let Err(e) = r {
+            if e.at_request || e.status == 403 {
+                return Err(e.clone());
+            }
+            if e.status == 400 {
+                *e = crate::api::in_index(e.clone(), &exec.describe(i).0, &exec.index_uuid(i));
+                // (a pass of a larger search: what it leaves out would be missed without a word)
+                if req.page_only && !is_unmapped_sort(e) {
+                    return Err(e.clone());
+                }
+            }
+        }
+    }
+    unfit_indices(exec, &mut results);
     // stage `merge`: the shard results into one ranked page
     let t_merge = crate::obs::clock(&trace);
     let mut total = 0u64;
@@ -4101,37 +4186,19 @@ pub fn search_with(
     let mut failures: Vec<J> = Vec::new();
     let mut failed = 0usize;
     let mut first_err: Option<EsError> = None;
-    // (a sort on a field some of the indices do not map fails their shards only)
-    let mut only_unmapped = true;
+    let mut only_400 = true;
     let (mut terminated, mut timed_out) = (false, false);
     for (i, r) in results.into_iter().enumerate() {
         let r = match r {
             Ok(r) => r,
             Err(e) => {
+                if let Some(p) = &req.passes {
+                    p.failed().entry(i).or_insert_with(|| e.clone());
+                }
                 let (index, shard, node) = exec.describe(i);
                 failed += 1;
-                if is_unmapped_sort(&e) {
-                    // the shards of one index are one entry
-                    let reason = J::Object(e.cause());
-                    if !failures.iter().any(|f| f["index"] == index && f["reason"] == reason) {
-                        failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
-                    }
-                    first_err.get_or_insert(e);
-                    continue;
-                }
-                only_unmapped = false;
-                // (the request breaker's error keeps its details: `bytes_wanted`, `bytes_limit`, `durability`)
-                let reason = if e.typ == "circuit_breaking_exception" {
-                    J::Object(e.cause())
-                } else {
-                    json!({"type": e.typ, "reason": e.reason})
-                };
-                failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
-                // query errors (an invalid query, a feature the licence does not cover) are the same on all
-                // shards — returned immediately; so are the errors of the request's parser (`at_request`)
-                if e.status == 400 || e.status == 403 || e.at_request {
-                    return Err(e);
-                }
+                add_failure(&mut failures, &e, &index, shard, &node);
+                only_400 &= e.status == 400;
                 first_err.get_or_insert(e);
                 continue;
             }
@@ -4144,6 +4211,9 @@ pub fn search_with(
         if let Some(a) = r.aggs {
             shard_aggs.push(a);
         }
+    }
+    if let Some(p) = &req.passes {
+        timed_out |= p.timed_out.fetch_or(timed_out, std::sync::atomic::Ordering::Relaxed);
     }
     let mut all: Vec<Cand> = if new_exec && req.collapse.is_none() {
         // the lists are sorted: a k-way merge of the page (exec::reduce)
@@ -4163,8 +4233,20 @@ pub fn search_with(
         if !allow_partial || failed == n {
             // (shards over the query memory: 429, the status of their error, with it as the cause)
             let breaker = e.typ == "circuit_breaking_exception";
+            if only_400 && failed == n {
+                // (one reason: the caller says what failed)
+                if failures.len() == 1 && !is_unmapped_sort(&e) {
+                    return Err(e);
+                }
+                let mut err = EsError::shard_failure(e, "");
+                err.extra
+                    .iter_mut()
+                    .filter(|x| x.0 == "failed_shards")
+                    .for_each(|x| x.1 = J::Array(failures.clone()));
+                return Err(err);
+            }
             let mut err = EsError::new(
-                match (breaker, only_unmapped) {
+                match (breaker, only_400) {
                     (true, _) => 429,
                     (_, true) => 400,
                     _ => 503,
@@ -4173,7 +4255,7 @@ pub fn search_with(
                 "all shards failed",
             );
             if failed < n {
-                err.reason = match only_unmapped {
+                err.reason = match only_400 {
                     true => "Partial shards failure".into(),
                     false => "Search rejected due to missing shards".into(),
                 };
@@ -4197,15 +4279,42 @@ pub fn search_with(
     let t_fetch = Instant::now();
     // a large page on the pool, where it is fetched in parallel parts (a small one stays on this thread: the
     // hand-over to the pool costs more than its fetch)
-    let fetch = || match serialized.then(|| exec.fetch_serialized(&page, req, &specs)).flatten() {
+    let fetch = |page: &[Cand]| match serialized.then(|| exec.fetch_serialized(page, req, &specs)).flatten() {
         Some(r) => r,
-        None => exec.fetch(&page, req, &specs),
+        None => exec.fetch(page, req, &specs),
     };
     exec.warm(&page, req, pool);
-    let mut hits = if page.len() >= PAR_FETCH {
-        pool.install(|| crate::obs::with_current(&trace, || mode.run(fetch)))?
+    let fetched = if page.len() >= PAR_FETCH {
+        pool.install(|| crate::obs::with_current(&trace, || mode.run(|| fetch(&page))))
     } else {
-        fetch()?
+        fetch(&page)
+    };
+    let (mut hits, page) = match fetched {
+        Ok(hits) => (hits, page),
+        Err(e) if e.status != 400 || e.at_request || !allow_partial || n == 1 => return Err(e),
+        // a shard that cannot give its hits is a failed one: the page has those of the others
+        Err(_) => {
+            let mut by_shard: crate::btree::BTreeMap<usize, Vec<(usize, Cand)>> = Default::default();
+            for (at, c) in page.iter().enumerate() {
+                by_shard.entry(c.shard_idx).or_default().push((at, c.clone()));
+            }
+            let mut there: Vec<(usize, J, Cand)> = Vec::new();
+            for (i, of) in by_shard {
+                let (at, cands): (Vec<usize>, Vec<Cand>) = of.into_iter().unzip();
+                match fetch(&cands) {
+                    Ok(hits) => there.extend(at.into_iter().zip(hits).zip(cands).map(|((a, h), c)| (a, h, c))),
+                    Err(e) if e.status == 400 && failed + 1 < n => {
+                        let (index, shard, node) = exec.describe(i);
+                        failed += 1;
+                        let e = crate::api::in_index(e, &index, &exec.index_uuid(i));
+                        add_failure(&mut failures, &e, &index, shard, &node);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            there.sort_by_key(|x| x.0);
+            there.into_iter().map(|(_, h, c)| (h, c)).unzip()
+        }
     };
     if let Some(col) = req.collapse.as_ref().filter(|c| !c.inner_hits.is_empty()) {
         for (hit, cand) in hits.iter_mut().zip(&page) {
@@ -4213,7 +4322,11 @@ pub fn search_with(
             for (name, def) in &col.inner_hits {
                 inner.insert(name.clone(), collapse_inner_hits(exec, req, col, cand, def, pool)?);
             }
-            hit["inner_hits"] = J::Object(inner);
+            // (beside those of the nested queries)
+            match hit.get_mut("inner_hits").and_then(|h| h.as_object_mut()) {
+                Some(there) => there.extend(inner),
+                None => hit["inner_hits"] = J::Object(inner),
+            }
         }
     }
     crate::obs::observe("search_stage_seconds", &[("stage", "fetch")], t_fetch.elapsed());
@@ -4343,7 +4456,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::MatchPhrasePrefix { .. } => "MultiPhraseQuery",
         Q::MultiTerm { .. } | Q::Prefix { .. } => "MultiTermQueryConstantScoreBlendedWrapper",
         Q::Fuzzy { .. } => "FuzzyQuery",
-        Q::Ids(_) => "TermInSetQuery",
+        Q::Ids(..) | Q::Listed(_) => "TermInSetQuery",
         Q::GeoBox { .. } | Q::GeoShape { .. } | Q::GeoDistance { .. } | Q::GeoGrid { .. } | Q::GeoCircle { .. } => {
             "IndexOrDocValuesQuery"
         }
@@ -4352,13 +4465,44 @@ fn query_type(q: &Q) -> &'static str {
         Q::TermsSet { .. } => "CoveringQuery",
         Q::FunctionScore(_) => "FunctionScoreQuery",
         Q::ScriptScore { .. } => "ScriptScoreQuery",
-        Q::Script { .. } => "ScriptQuery",
+        Q::Script { .. } | Q::Eql(_) => "ScriptQuery",
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
         Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",
         Q::Nested(_) => "ESToParentBlockJoinQuery",
         Q::MoreLikeThis(_) => "BooleanQuery",
         Q::Positional(..) => "SpanNearQuery",
+    }
+}
+
+/// Notes a failed shard. The shards of one index that fail the same way are one entry, as in Elasticsearch.
+fn add_failure(failures: &mut Vec<J>, e: &EsError, index: &str, shard: u32, node: &str) {
+    let reason = J::Object(e.cause());
+    if !failures.iter().any(|f| f["index"] == index && f["reason"] == reason) {
+        failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
+    }
+}
+
+/// What an index cannot be asked (a field it does not have, or has with another type) fails on all of its shards, in
+/// Elasticsearch before a document is looked at. Here a shard without documents may not notice: it fails with the others.
+/// (A script fails on a document: the other shards have what they have.)
+fn unfit_indices(exec: &dyn ShardExec, results: &mut [EsResult<ShardResult>]) {
+    let of_document = |e: &EsError| e.typ == "script_exception" && e.reason.starts_with("runtime error");
+    let mut unfit: std::collections::HashMap<String, EsError> = Default::default();
+    for (i, r) in results.iter().enumerate() {
+        if let Err(e) = r {
+            if e.status == 400 && !of_document(e) {
+                unfit.entry(exec.index_uuid(i)).or_insert_with(|| e.clone());
+            }
+        }
+    }
+    if unfit.is_empty() {
+        return;
+    }
+    for (i, r) in results.iter_mut().enumerate().filter(|(_, r)| r.is_ok()) {
+        if let Some(e) = unfit.get(&exec.index_uuid(i)) {
+            *r = Err(e.clone());
+        }
     }
 }
 
@@ -4375,32 +4519,13 @@ fn collapse_inner_hits(
     def: &J,
     pool: &rayon::ThreadPool,
 ) -> EsResult<J> {
-    let mut body = Map::new();
-    for (k, v) in def.as_object().into_iter().flatten() {
-        if matches!(
-            k.as_str(),
-            "from"
-                | "size"
-                | "sort"
-                | "_source"
-                | "highlight"
-                | "version"
-                | "seq_no_primary_term"
-                | "explain"
-                | "track_scores"
-                | "fields"
-                | "docvalue_fields"
-                | "script_fields"
-                | "stored_fields"
-        ) {
-            body.insert(k.clone(), v.clone());
-        } else if !matches!(k.as_str(), "name" | "collapse") {
-            return Err(EsError::parsing(format!("[inner_hits] unknown field [{k}]")));
-        }
-    }
+    let mut body: Map<String, J> = def.as_object().cloned().unwrap_or_default();
+    body.shift_remove("name");
+    body.shift_remove("ignore_unmapped");
     body.entry("size").or_insert(json!(3));
     crate::memgov::check_search("<inner_hits>")?;
-    let mut inner = SearchReq::parse(&J::Object(body), &[])?;
+    let body = J::Object(body);
+    let mut inner = SearchReq::parse(&body, &[])?;
     let window = inner.from.saturating_add(inner.size);
     if window > MAX_EXPANDED_WINDOW {
         return Err(EsError::illegal(format!(
@@ -4408,35 +4533,30 @@ fn collapse_inner_hits(
         )));
     }
     let group = match cand.keys.last() {
-        Some(SK::S(None)) | None => Q::Bool {
-            must: vec![],
-            filter: vec![],
-            should: vec![],
-            must_not: vec![Q::Exists {
-                field: col.field.clone(),
-                boost: 1.0,
-            }],
-            msm: None,
-            boost: 1.0,
-        },
-        Some(k) => Q::Term {
-            field: col.field.clone(),
-            value: sort_value_json(k),
-            boost: 1.0,
-        },
+        Some(SK::S(None)) | None => json!({"bool": {"must_not": [{"exists": {"field": col.field}}]}}),
+        Some(k) => json!({"term": {&col.field: {"value": sort_value_json(k)}}}),
     };
     inner.query = Q::Bool {
         must: vec![req.query.clone()],
-        filter: vec![group],
+        filter: vec![query::parse(&group)?],
         should: vec![],
         must_not: vec![],
         msm: None,
         boost: 1.0,
     };
+    // (the nested queries of the request with the `inner_hits` they ask for)
+    inner.inner = req.inner.clone();
+    inner.has_nested = req.has_nested;
+    inner.post_filter = req.post_filter.clone();
+    inner.runtime = req.runtime.clone();
+    inner.deadline = req.deadline;
+    inner.until = req.until;
     inner.names = req.names.clone();
     inner.min_score = req.min_score;
     inner.indices_boost = req.indices_boost.clone();
-    let (out, _) = search_with(exec, &inner, pool, true)?;
+    let page = body.as_object().unwrap_or(&Map::new()).clone();
+    let exec = exec.of_group(&group, &page, req.deadline);
+    let (out, _) = search_with(&*exec, &inner, pool, true)?;
     Ok(json!({"hits": out["hits"]}))
 }
 
@@ -4621,6 +4741,9 @@ fn fetch_part(
     legacy: bool,
     reads: IdReads<'_>,
 ) -> EsResult<Vec<J>> {
+    /// The highlights of a page may take this long after the time of the search is over.
+    const HIGHLIGHT: Duration = Duration::from_secs(10);
+    let began = Instant::now();
     let mut hits = Vec::with_capacity(page.len());
     let IdReads { ids, vers } = reads;
     // the decoded `_source` block last used, and the segment it belongs to
@@ -4659,6 +4782,36 @@ fn fetch_part(
     let trace = if nest.is_none() { crate::obs::current() } else { None };
     let mut lap_at = crate::obs::clock(&trace);
     let mut acc: [crate::obs::Acc; 5] = Default::default();
+    // (a segment after another: its part of the query is evaluated for all its hits at once)
+    let mut explained: Vec<J> = Vec::new();
+    if req.explain {
+        explained.resize(page.len(), J::Null);
+        let mut order: Vec<usize> = (0..page.len()).collect();
+        order.sort_by_key(|i| (page[*i].shard_idx, page[*i].seg));
+        for hits in order.chunk_by(|a, b| (page[*a].shard_idx, page[*a].seg) == (page[*b].shard_idx, page[*b].seg)) {
+            let c = &page[hits[0]];
+            let t = &targets[c.shard_idx];
+            let st = &t.snap.segs[c.seg];
+            let mapping = t.index.mapping();
+            let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
+                let mut done = Default::default();
+                let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
+                let rows = hits.iter().map(|i| page[*i].row).collect();
+                crate::scorefn::among(st, &rows, || {
+                    for i in hits {
+                        explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
+                    }
+                    Ok(())
+                })
+            };
+            match nest {
+                Some(level) => at(level.ctx)?,
+                None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
+                    .with_names(&found[c.shard_idx])
+                    .with_expanded(&likes[c.shard_idx]))?,
+            }
+        }
+    }
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -4798,7 +4951,12 @@ fn fetch_part(
             let mapping = t.index.mapping();
             if let Some(src) = &parsed {
                 let scope = nest.map(|level| level.path);
-                out.read(&mapping, src, &req.docvalue_fields, &req.fields, scope)?;
+                let reader = crate::present::Reader {
+                    mapping: &mapping,
+                    analyzers: &t.index.analyzers,
+                    index: &t.index.name,
+                };
+                out.read(&reader, src, &req.docvalue_fields, &req.fields, scope)?;
                 if nest.is_none() {
                     if let Some(names) = st.seg.ignored.get(&c.row) {
                         out.read_ignored(&mapping, src, names, &req.fields);
@@ -4807,25 +4965,25 @@ fn fetch_part(
             }
             if let (Some(col), Some(group)) = (&req.collapse, c.keys.get(specs.len())) {
                 let v = match (group, mapping.get(&col.field).map(|f| &f.ty)) {
-                    (SK::S(None), _) => J::Null,
-                    (SK::I(x), Some(FType::Boolean)) => J::Bool(*x != 0),
-                    (k, _) => sort_value_json(k),
+                    (SK::S(None), _) => None,
+                    (SK::I(x), Some(FType::Boolean)) => Some(J::Bool(*x != 0)),
+                    (k, _) => Some(sort_value_json(k)),
                 };
                 // (a field of nested objects has no value in the document, and no entry here)
-                if !mapping.get(&col.field).is_some_and(|f| !f.in_scope(None)) {
+                let v = v.filter(|_| !mapping.get(&col.field).is_some_and(|f| !f.in_scope(None)));
+                if let Some(v) = v {
                     out.direct(&col.field, J::Array(vec![v]));
                 }
             }
-            if !req.script_fields.is_empty() || req.explain {
+            if let Some(e) = explained.get_mut(hi) {
+                h.insert("_explanation".into(), e.take());
+            }
+            if !req.script_fields.is_empty() {
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                     for (name, sc) in &req.script_fields {
-                        let bind = crate::hitfields::SegBinding::new(&sc.prog.fields(), ctx, st)?;
-                        let v = sc.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
+                        let bind = crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?;
+                        let v = bind.prog.eval(&sc.params, &bind.row(c.row, c.score))?;
                         out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
-                    }
-                    if req.explain {
-                        let mut ex = crate::hitfields::Explainer::new(ctx);
-                        h.insert("_explanation".into(), ex.explain(&req.query, c.seg, st, c.row)?);
                     }
                     Ok(())
                 };
@@ -4850,7 +5008,12 @@ fn fetch_part(
                     let key = (i, c.shard_idx, c.seg);
                     let rows = match named_rows.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => e.insert(ctx.eval(q, st, false)?.docs),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            // (asked of the hits only)
+                            let hits = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
+                            let hits = hits.map(|o| o.row).collect();
+                            e.insert(crate::scorefn::among(st, &hits, || ctx.eval(q, st, false))?.docs)
+                        }
                     };
                     if rows.contains(c.row) {
                         matched.push(J::String(name.to_string()));
@@ -4875,18 +5038,30 @@ fn fetch_part(
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (pat, opts) in &hl.fields {
                     for f in mapping.matching(pat) {
-                        if let Some(frags) = highlight_field(ctx, st, c.row, f, req, hl, opts)? {
+                        crate::util::in_time();
+                        if let Some(frags) = crate::highlight::fragments(ctx, st, c.row, f, &req.query, opts)? {
                             hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));
                         }
                     }
                 }
                 Ok(())
             };
-            match nest {
-                Some(level) => at(level.ctx)?,
+            let mut all = || match nest {
+                Some(level) => at(level.ctx),
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
-                    .with_expanded(&likes[c.shard_idx]))?,
+                    .with_expanded(&likes[c.shard_idx])),
+            };
+            // (the shards may have used all of the time: the page has its fragments, which take a moment as a rule)
+            match req.end().map(|end| end.max(began + HIGHLIGHT)) {
+                None => all()?,
+                Some(end) => crate::util::finished_by(end, all).unwrap_or_else(|| {
+                    Err(EsError::new(
+                        429,
+                        "timeout_exception",
+                        "the highlights of the hits took longer than the [timeout] of the search",
+                    ))
+                })?,
             }
             if !hm.is_empty() {
                 let order = hm.keys().collect();
@@ -5247,383 +5422,33 @@ pub(crate) fn nested_page(
     Ok(crate::util::object([("hits", hits)]))
 }
 
-fn highlight_field(
-    ctx: &ShardCtx<'_>,
-    st: &SegState,
-    row: u32,
-    f: &FieldDef,
-    req: &SearchReq,
-    hl: &Highlight,
-    opts: &J,
-) -> EsResult<Option<Vec<String>>> {
-    if !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
-        return Ok(None);
-    }
-    if !crate::marks::touches(ctx, &req.query, &f.path) {
-        return Ok(None);
-    }
-    let Some(vals) = st.seg.text_values(&f.source_path, row)? else {
-        return Ok(None);
-    };
-    let an = match &f.ty {
-        FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => ctx.index.analyzers.get(analyzer)?,
-        _ => ctx.index.analyzers.get("keyword")?,
-    };
-    let frag_size = opts
-        .get("fragment_size")
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .unwrap_or(hl.fragment_size);
-    let nfrags = opts
-        .get("number_of_fragments")
-        .and_then(|x| x.as_u64())
-        .map(|x| x as usize)
-        .unwrap_or(hl.fragments);
-    // content: values joined via U+2029 (like MULTIVAL_SEP_CHAR in ES), matches in byte offsets
-    let mut content = String::new();
-    let mut values: Vec<crate::marks::Value> = Vec::new();
-    let mut value_bounds: Vec<(usize, usize)> = Vec::new();
-    for (vi, v) in vals.iter().enumerate() {
-        if vi > 0 {
-            content.push(MULTIVAL_SEP);
-        }
-        let base = content.len();
-        content.push_str(v);
-        value_bounds.push((base, content.len()));
-        // index.highlight.max_analyzed_offset (ES default 1,000,000): longer values are rejected unless the
-        // request's max_analyzed_offset asks to analyze only a prefix
-        const MAX_ANALYZED_OFFSET: usize = 1_000_000;
-        let v: &str = match opts.get("max_analyzed_offset").and_then(|x| x.as_u64()) {
-            Some(m) => match v.char_indices().nth(m.min(MAX_ANALYZED_OFFSET as u64) as usize) {
-                Some((cut, _)) => &v[..cut],
-                None => v,
-            },
-            None if v.len() > MAX_ANALYZED_OFFSET && v.chars().count() > MAX_ANALYZED_OFFSET => {
-                return Err(EsError::illegal(format!(
-                    "The length [{}] of field [{}] in doc[{row}]/index[{}] exceeds the [index.highlight.max_analyzed_offset] limit [{MAX_ANALYZED_OFFSET}]. To avoid this error, set the query parameter [max_analyzed_offset] to a value less than index setting [{MAX_ANALYZED_OFFSET}] and this will tolerate long field values by truncating them.",
-                    v.chars().count(),
-                    f.path,
-                    ctx.index.name
-                )));
-            }
-            None => v,
-        };
-        values.push((base, crate::text::shingle_for(f.shingle, an.analyze(v))));
-    }
-    let mut matches = crate::marks::marks(ctx, st, row, &req.query, f, &values)?;
-    if matches.is_empty() {
-        return Ok(None);
-    }
-    // overlapping matches merge into one (weight matches)
-    matches.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    let mut merged: Vec<crate::marks::Mark> = Vec::new();
-    for m in matches {
-        match merged.last_mut() {
-            Some(l) if m.0 < l.1 => l.1 = l.1.max(m.1),
-            _ => merged.push(m),
-        }
-    }
-    let passages: Vec<(usize, usize, Vec<(usize, usize)>)> = if nfrags == 0 {
-        // without fragmentation: each value whole
-        value_bounds
-            .iter()
-            .filter_map(|&(s0, e0)| {
-                let ms: Vec<(usize, usize)> = merged[merged.partition_point(|m| m.0 < s0)..]
-                    .iter()
-                    .take_while(|m| m.0 <= e0)
-                    .filter(|m| m.1 <= e0)
-                    .map(|m| (m.0, m.1))
-                    .collect();
-                (!ms.is_empty()).then_some((s0, e0, ms))
-            })
-            .collect()
-    } else {
-        unified_passages(&content, &merged, frag_size, nfrags)
-    };
-    let pre = highlight_tag(opts, "pre_tags").unwrap_or(&hl.pre);
-    let post = highlight_tag(opts, "post_tags").unwrap_or(&hl.post);
-    let mut out = Vec::new();
-    for (ps, pe, ms) in passages {
-        // (the tags come from the request, and stand around every match)
-        crate::memgov::made(
-            (pe - ps) + ms.len().saturating_mul(pre.len() + post.len()),
-            "<highlight>",
-        );
-        let mut sn = String::new();
-        let mut pos = ps;
-        for (a, b) in ms {
-            let (a, b) = (a.max(pos), b.min(pe));
-            if a >= b {
-                continue;
-            }
-            sn.push_str(&content[pos..a]);
-            sn.push_str(pre);
-            sn.push_str(&content[a..b]);
-            sn.push_str(post);
-            pos = b;
-        }
-        if pos < pe {
-            sn.push_str(&content[pos..pe]);
-        }
-        // String.trim() in Java: characters <= U+0020 are removed
-        let t = sn.trim_matches(|c: char| c <= ' ' || c == MULTIVAL_SEP);
-        if !t.is_empty() {
-            out.push(t.to_string());
-        }
-    }
-    Ok((!out.is_empty()).then_some(out))
-}
-
-const MULTIVAL_SEP: char = '\u{2029}';
-
-/// Boundaries for BreakIterator: positions in UTF-16 units (as in Java), converted back to bytes.
-struct Units {
-    /// byte offset of each character and its class
-    chars: Vec<(usize, char)>,
-    /// utf16 position of the start of each character (+ the end)
-    u16pos: Vec<usize>,
-    len_bytes: usize,
-}
-
-impl Units {
-    fn new(s: &str) -> Units {
-        let chars: Vec<(usize, char)> = s.char_indices().collect();
-        let mut u16pos = Vec::with_capacity(chars.len() + 1);
-        let mut p = 0;
-        for (_, c) in &chars {
-            u16pos.push(p);
-            p += c.len_utf16();
-        }
-        u16pos.push(p);
-        Units {
-            chars,
-            u16pos,
-            len_bytes: s.len(),
-        }
-    }
-    fn len(&self) -> usize {
-        *self.u16pos.last().unwrap_or(&0)
-    }
-    fn to_u16(&self, byte: usize) -> usize {
-        let i = self.chars.partition_point(|(b, _)| *b < byte);
-        self.u16pos[i]
-    }
-    fn to_byte(&self, u: usize) -> usize {
-        let i = self.u16pos.partition_point(|p| *p < u);
-        self.chars.get(i).map_or(self.len_bytes, |c| c.0)
-    }
-}
-
-/// Sentence boundaries (approximation of java.text.BreakIterator.getSentenceInstance for ROOT):
-/// after [.!?。！？] and the following spaces, and also around the value separator.
-fn sentence_bounds(u: &Units) -> Vec<usize> {
-    let mut b = vec![0];
-    let n = u.chars.len();
-    let mut i = 0;
-    while i < n {
-        let c = u.chars[i].1;
-        if c == MULTIVAL_SEP {
-            b.push(u.u16pos[i]);
-            b.push(u.u16pos[i + 1]);
-        } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
-            let mut j = i + 1;
-            while j < n && matches!(u.chars[j].1, '"' | '\'' | ')' | ']' | '”' | '’') {
-                j += 1;
-            }
-            if j == n || u.chars[j].1.is_whitespace() {
-                while j < n && u.chars[j].1.is_whitespace() && u.chars[j].1 != MULTIVAL_SEP {
-                    j += 1;
-                }
-                b.push(u.u16pos[j]);
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    b.push(u.len());
-    b.sort_unstable();
-    b.dedup();
-    b
-}
-
-/// Word boundaries (approximation of getWordInstance): change of the class "letters/digits", "spaces", other characters — one at a time.
-fn word_bounds(u: &Units) -> Vec<usize> {
-    let class = |c: char| -> u8 {
-        use unicode_general_category::{get_general_category as gc, GeneralCategory as G};
-        if c.is_alphanumeric() || matches!(gc(c), G::NonspacingMark | G::SpacingMark | G::EnclosingMark) {
-            0
-        } else if c.is_whitespace() && c != MULTIVAL_SEP {
-            1
-        } else {
-            2
-        }
-    };
-    let mut b = vec![0];
-    for i in 1..u.chars.len() {
-        let (a, c) = (class(u.chars[i - 1].1), class(u.chars[i].1));
-        if a != c || a == 2 {
-            b.push(u.u16pos[i]);
-        }
-    }
-    b.push(u.len());
-    b.dedup();
-    b
-}
-
-fn preceding(b: &[usize], off: usize) -> usize {
-    let i = b.partition_point(|x| *x < off);
-    if i == 0 {
-        0
-    } else {
-        b[i - 1]
-    }
-}
-fn following(b: &[usize], off: usize, len: usize) -> usize {
-    let i = b.partition_point(|x| *x <= off);
-    b.get(i).copied().unwrap_or(len)
-}
-
-/// ES BoundedBreakIteratorScanner (boundary_scanner = sentence): sentence window trimmed by words to fragment_size.
-struct Bounded<'a> {
-    sent: &'a [usize],
-    word: &'a [usize],
-    len: usize,
-    max: usize,
-    win_start: usize,
-    win_end: usize,
-    inner_start: usize,
-    inner_end: usize,
-    started: bool,
-}
-
-impl Bounded<'_> {
-    fn preceding(&mut self, offset: usize) -> usize {
-        if self.started && offset > self.win_start && offset < self.win_end {
-            self.inner_start = self.inner_end;
-            self.inner_end = self.win_end;
-        } else {
-            self.win_start = preceding(self.sent, offset);
-            self.inner_start = self.win_start;
-            self.win_end = following(self.sent, offset.saturating_sub(1), self.len);
-            self.inner_end = self.win_end;
-            self.started = true;
-        }
-        if self.inner_end - self.inner_start > self.max {
-            if offset > self.inner_start + self.max {
-                self.inner_start = self.inner_start.max(preceding(self.word, offset - self.max));
-            }
-            let remaining = self.max.saturating_sub(offset - self.inner_start);
-            if offset + remaining < self.win_end {
-                self.inner_end = following(self.word, offset + remaining, self.len);
-            }
-        }
-        self.inner_start
-    }
-    fn following(&self) -> usize {
-        self.inner_end
-    }
-}
-
-/// UnifiedHighlighter passages (Lucene FieldHighlighter + PassageScorer, k1 = 1.2, b = 0.75, pivot = 87):
-/// best `n` by score, then by order in the text. Returns (start, end, matches) in bytes.
-fn unified_passages(
-    content: &str,
-    matches: &[crate::marks::Mark],
-    max_len: usize,
-    n: usize,
-) -> Vec<(usize, usize, Vec<(usize, usize)>)> {
-    let u = Units::new(content);
-    let len = u.len();
-    let sent = sentence_bounds(&u);
-    let word = word_bounds(&u);
-    let mut sc = Bounded {
-        sent: &sent,
-        word: &word,
-        len,
-        max: max_len,
-        win_start: 0,
-        win_end: 0,
-        inner_start: 0,
-        inner_end: 0,
-        started: false,
-    };
-    let (k1, b, pivot) = (1.2f32, 0.75f32, 87f32);
-    let score = |ps: usize, pe: usize, ms: &[(usize, usize, &str)]| -> f32 {
-        let mut freq: Vec<(&str, u32)> = Vec::new();
-        for m in ms {
-            match freq.iter_mut().find(|x| x.0 == m.2) {
-                Some(x) => x.1 += 1,
-                None => freq.push((m.2, 1)),
-            }
-        }
-        let plen = (pe - ps) as f32;
-        let num_docs = 1.0 + len as f32 / pivot;
-        let mut s = 0f32;
-        for (_, f) in &freq {
-            let norm = k1 * ((1.0 - b) + b * (plen / pivot));
-            let tf = *f as f32 / (*f as f32 + norm);
-            // freq in the document = 1 (OffsetsEnum.OfMatchesIterator)
-            let w = (k1 + 1.0) * ((1.0 + (num_docs as f64 + 0.5) / 1.5).ln() as f32);
-            s += tf * w;
-        }
-        s * (1.0 + 1.0 / ((pivot + ps as f32) as f64).ln() as f32)
-    };
-    // (score, start, end, matches)
-    let mut done: Vec<(f32, usize, usize, Vec<(usize, usize, &str)>)> = Vec::new();
-    let mut cur: Option<(usize, usize, Vec<(usize, usize, &str)>)> = None;
-    let mut last_end = 0usize;
-    macro_rules! finish {
-        () => {
-            if let Some((ps, pe, ms)) = cur.take() {
-                let s = score(ps, pe, &ms);
-                done.push((s, ps, pe, ms));
-            }
-        };
-    }
-    for (bs, be, term) in matches {
-        let (start, end) = (u.to_u16(*bs), u.to_u16(*be));
-        if start < len && end > len {
-            continue;
-        }
-        let need_new = cur.as_ref().is_none_or(|c| start >= c.1);
-        if need_new {
-            finish!();
-            if start >= len {
-                break;
-            }
-            let center = start + (end - start) / 2;
-            let ps = start.min(sc.preceding((start + 1).max(center)).max(last_end));
-            last_end = end.max(sc.following().min(len));
-            cur = Some((ps, last_end, Vec::new()));
-        }
-        if let Some(c) = cur.as_mut() {
-            c.2.push((start, end, term));
-        }
-    }
-    finish!();
-    // Lucene queue: with an equal score the earlier passage is evicted
-    done.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(b.1.cmp(&a.1))
-    });
-    done.truncate(n);
-    done.sort_by_key(|p| p.1);
-    done.into_iter()
-        .map(|(_, ps, pe, ms)| {
-            (
-                u.to_byte(ps),
-                u.to_byte(pe),
-                ms.into_iter().map(|(a, b, _)| (u.to_byte(a), u.to_byte(b))).collect(),
-            )
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod request_limit_tests {
     use super::*;
+
+    #[test]
+    fn a_full_request_cache_makes_room_for_many() {
+        let mut c = ReqCache {
+            map: Default::default(),
+            bytes: 0,
+            cap: 8000,
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        };
+        c.put("k".repeat(900), vec![0; 200]);
+        assert!(c.map.is_empty(), "a key counts, too");
+        for i in 0..80 {
+            c.put(format!("{i:03}"), vec![0; 97]);
+        }
+        assert_eq!((c.bytes, c.evictions), (8000, 0));
+        c.get("000");
+        c.put("new".into(), vec![0; 97]);
+        assert_eq!((c.bytes, c.evictions), (7000, 11));
+        assert!(c.get("000").is_some() && c.get("001").is_none() && c.get("new").is_some());
+        assert_eq!(c.bytes, c.map.iter().map(|(k, v)| k.len() + v.0.len()).sum::<usize>());
+    }
     use crate::api::{Server, ServerConf};
     use crate::http::Request;
     use crate::index::Dv;

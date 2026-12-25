@@ -116,6 +116,8 @@ What a credential without its role everywhere may do, as in Elasticsearch:
 * **Names in bodies** are checked the same way: `_msearch`, `_mget`, `_reindex`, the actions of `_aliases`, aliases of
   a new index, `terms` lookup, `more_like_this`, `percolate`, `indexed_shape`, ES|QL, SQL, EQL. In `_bulk` each item is
   checked by the index it goes to after the pipelines, and refused alone.
+* The `term` and `phrase` suggesters read the words of whole indices: through an alias with a filter they are refused to
+  a client without a right on the index behind it.
 * For ES|QL and SQL an index that may not be read does not exist (400 `Unknown index`); a `more_like_this` document
   that may not be read is ignored.
 * `_cat/indices`, `_cat/shards` and `_cat/segments` need `monitor` as well. They, `_stats`, `_mapping`, `_resolve/index`, `_data_stream`, `_alias` and the like list
@@ -244,3 +246,6 @@ before it has sent a body that is too large.
 The HTTP parser is strict where leniency enables request smuggling behind a proxy: a header name followed by
 whitespace, folded header lines, header and chunk lines that end with a bare LF, `Transfer-Encoding` other than
 `chunked`, in HTTP/1.0 or together with `Content-Length`, and conflicting `Content-Length` values are rejected with 400 / 501.
+
+A request with a long, chunked or compressed body is refused by its credentials before the body is read. At most 256
+requests wait for the health of the cluster (`wait_for_status`) at a time; others get 429.

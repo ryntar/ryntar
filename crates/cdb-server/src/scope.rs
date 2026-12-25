@@ -192,6 +192,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_application", ..] | ["_query_rules", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
+        ["_security", "user", "_password"] if matches!(method, "PUT" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),
@@ -576,6 +577,24 @@ fn hidden_behind(srv: &Server, cred: &Credential, name: &str) -> Vec<String> {
     let hides = |i: &str| !permitted(&cat, cred, Role::Read, i);
     let filtered = cat.alias_filters(name).into_iter().filter(|(_, f)| f.is_some());
     filtered.map(|(i, _)| i).filter(|i| hides(i)).collect()
+}
+
+/// Refuses the suggesters that read the dictionaries of whole indices to a caller who reaches an index only through the
+/// filter of an alias: they would show the words of the documents it hides. `filtered`: the filter of a point in time.
+/// (The completion suggester finds documents and obeys the filter.)
+pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: bool) -> EsResult<()> {
+    let Some(cred) = limited() else { return Ok(()) };
+    if crate::suggest::split_by_shard(suggest).0.is_none() {
+        return Ok(());
+    }
+    let asked: Vec<&str> = target.split(',').collect();
+    let named = |a: &str| asked.iter().any(|p| matches!(*p, "" | "_all") || util::named(p, a));
+    let aliases: Vec<String> = srv.cat().aliases.keys().filter(|a| named(a)).cloned().collect();
+    match aliases.iter().find(|a| !hidden_behind(srv, cred, a).is_empty()) {
+        Some(a) => Err(denied(cred, action("GET", &["_search"]), &[a])),
+        None if filtered => Err(denied(cred, action("GET", &["_search"]), &["_pit"])),
+        None => Ok(()),
+    }
 }
 
 /// Refuses a caller who reaches the document `id` only through an alias whose filter hides it. The index behind the
@@ -1047,6 +1066,9 @@ mod tests {
             ("GET /openalias/_source/1", ""),
             ("GET /openalias/_termvectors/1?fields=t", ""),
             ("POST /openalias/_mget", r#"{"ids":["1"]}"#),
+            ("POST /openalias/_search", r#"{"suggest":{"s":{"text":"TOPSECRE","term":{"field":"t"}}}}"#),
+            ("POST /open*/_search", r#"{"suggest":{"s":{"text":"TOPSECRE","term":{"field":"t"}}}}"#),
+            ("POST /_search", r#"{"suggest":{"s":{"text":"TOPSECRE","phrase":{"field":"t"}}}}"#),
             ("GET /secret/_explain/1", r#"{"query":{"match_all":{}}}"#),
             ("GET /open1,secret/_termvectors/1?fields=t", ""),
             ("POST /secret/_terms_enum", r#"{"field":"k","string":"T"}"#),
@@ -1102,6 +1124,16 @@ mod tests {
         )
         .1
         .contains("TOPSECRET"));
+        // words of dictionaries: only where no filter hides documents
+        let suggest = r#"{"suggest":{"s":{"text":"wordz","term":{"field":"t"}}}}"#;
+        refused(&s, r, "POST /openalias/_search", suggest);
+        let pit = good(&s, r, "POST /openalias/_pit?keep_alive=1m", "")["id"].clone();
+        let mut on_pit: J = serde_json::from_str(suggest).unwrap();
+        on_pit["pit"] = json!({"id": pit});
+        refused(&s, r, "POST /_search", &on_pit.to_string());
+        let own = good(&s, r, "POST /open1/_search", suggest);
+        assert_eq!(own["suggest"]["s"][0]["options"][0]["text"], "words");
+        good(&s, None, "POST /openalias/_search", suggest);
         assert_eq!(names(&good(&s, r, "POST /open1/_search", mlt)), [""; 0]);
         refused(&s, r, "POST /open1/_search", terms);
         good(&s, None, "POST /open1/_search", terms);
@@ -1140,6 +1172,11 @@ mod tests {
         let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
         refused(&s, w, "PUT /openalias/_doc/1", r#"{"k":"x"}"#);
         refused(&s, w, "DELETE /openalias/_doc/1", "");
+        // nor by an id that a pipeline makes
+        let p = r#"{"processors":[{"set":{"field":"_id","value":"{{id}}"}}]}"#;
+        good(&s, None, "PUT /_ingest/pipeline/ids", p);
+        refused(&s, w, "POST /openalias/_doc?pipeline=ids", r#"{"k":"shared","id":"1"}"#);
+        good(&s, w, "POST /openalias/_doc?pipeline=ids", r#"{"k":"shared","id":"2"}"#);
         refused(&s, w, "POST /openalias/_update/1", r#"{"doc":{"k":"shared"}}"#);
         let b = good(
             &s,

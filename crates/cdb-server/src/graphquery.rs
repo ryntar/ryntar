@@ -220,16 +220,29 @@ impl Graph {
 
     /// The token rows between two states.
     pub fn strings(&self, from: usize, to: usize) -> EsResult<Vec<Vec<Tok>>> {
-        fn walk(g: &Graph, s: usize, to: usize, way: &mut Vec<usize>, out: &mut Vec<Vec<Tok>>) -> EsResult<()> {
-            if s == to {
-                out.push(way.iter().map(|i| g.toks[*i].clone()).collect());
-                return limits::check_clauses(out.len());
+        struct Walk<'g> {
+            g: &'g Graph,
+            to: usize,
+            way: Vec<usize>,
+            out: Vec<Vec<Tok>>,
+            /// tokens in `out`: each is a clause (as Lucene counts the terms of phrases)
+            toks: usize,
+        }
+        fn walk(w: &mut Walk<'_>, s: usize) -> EsResult<()> {
+            crate::memgov::tick("<query>");
+            crate::util::in_time();
+            if s == w.to {
+                // (the last one may go over the limit)
+                limits::check_clauses(w.toks)?;
+                w.toks += w.way.len();
+                w.out.push(w.way.iter().map(|i| w.g.toks[*i].clone()).collect());
+                return limits::check_clauses(w.out.len());
             }
-            for &(id, next) in &g.next[s] {
-                if next <= to {
-                    way.push(id);
-                    walk(g, next, to, way, out)?;
-                    way.pop();
+            for &(id, next) in &w.g.next[s] {
+                if next <= w.to {
+                    w.way.push(id);
+                    walk(w, next)?;
+                    w.way.pop();
                 }
             }
             Ok(())
@@ -240,9 +253,15 @@ impl Graph {
                 "Exceeded maximum recursion level during graph analysis",
             ));
         }
-        let mut out = Vec::new();
-        walk(self, from, to, &mut Vec::new(), &mut out)?;
-        Ok(out)
+        let mut w = Walk {
+            g: self,
+            to,
+            way: Vec::new(),
+            out: Vec::new(),
+            toks: 0,
+        };
+        walk(&mut w, from)?;
+        Ok(w.out)
     }
 }
 
@@ -261,6 +280,7 @@ struct Builder<'a, 'b> {
     fuzz: Fuzz,
     prefix_length: usize,
     max_expansions: usize,
+    transpositions: bool,
     /// multi-word alternatives are phrases (`auto_generate_synonyms_phrase_query`)
     phrases: bool,
 }
@@ -297,7 +317,7 @@ impl Builder<'_, '_> {
             fuzz: self.fuzz.clone(),
             prefix_length: self.prefix_length,
             max_expansions: self.max_expansions,
-            transpositions: true,
+            transpositions: self.transpositions,
             boost: self.boost,
         }
     }
@@ -565,6 +585,7 @@ impl ShardCtx<'_> {
                     fuzz: Fuzz::None,
                     prefix_length: 0,
                     max_expansions: 50,
+                    transpositions: true,
                     msm: more.msm.clone(),
                     boost,
                     analyzer: more.analyzer.clone(),
@@ -586,6 +607,7 @@ impl ShardCtx<'_> {
             fuzz: Fuzz::None,
             prefix_length: 0,
             max_expansions: 50,
+            transpositions: true,
             phrases: true,
         };
         let built = match q {
@@ -594,6 +616,7 @@ impl ShardCtx<'_> {
                 fuzz,
                 prefix_length,
                 max_expansions,
+                transpositions,
                 msm,
                 split_synonyms,
                 ..
@@ -601,6 +624,7 @@ impl ShardCtx<'_> {
                 b.fuzz = fuzz.clone();
                 b.prefix_length = *prefix_length;
                 b.max_expansions = *max_expansions;
+                b.transpositions = *transpositions;
                 b.phrases = !*split_synonyms;
                 b.build(toks, Kind::Boolean, *and, msm.clone())?
             }
@@ -681,6 +705,19 @@ mod tests {
         // a way that does not reach the end is no way
         let g = Graph::new(toks("a:1:1 b:0:3 c:1:1"));
         assert_eq!(ways(&g, 0, g.end), vec!["b:1"]);
+    }
+
+    /// Few ways, each over a long text: Lucene counts the terms of phrases.
+    #[test]
+    fn ways_are_counted_by_their_words() {
+        let graph = |forks: usize| {
+            let fork = (0..forks).map(|i| format!("a{i}:1:2 b{i}:0:1 c{i}:1:1"));
+            let words = (0..800).map(|i| format!("w{i}:1:1"));
+            Graph::new(toks(&fork.chain(words).collect::<Vec<_>>().join(" ")))
+        };
+        let (few, many) = (graph(2), graph(3));
+        assert_eq!(few.strings(0, few.end).unwrap().len(), 4);
+        assert!(many.strings(0, many.end).is_err());
     }
 
     #[test]

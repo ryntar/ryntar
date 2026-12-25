@@ -18,8 +18,11 @@ pub struct Spill {
     pub dir: Option<PathBuf>,
     /// Bytes of fields a stream keeps in memory before the oldest half goes to a file; 0: never.
     pub hot_max: AtomicUsize,
-    seq: AtomicU64,
 }
+
+/// The number of the next segment file, of all servers of this process: one that was stopped removes its files when the
+/// last of its threads goes, and by then another one may have files in the directory.
+static NEXT: AtomicU64 = AtomicU64::new(0);
 
 impl Spill {
     /// Spills into `dir`, which is made and emptied of the files of an earlier run.
@@ -36,7 +39,6 @@ impl Spill {
         Ok(Spill {
             dir,
             hot_max: AtomicUsize::new(hot_max),
-            ..Default::default()
         })
     }
 }
@@ -433,7 +435,8 @@ pub(crate) const COLD: usize = 28;
 #[derive(Clone, Debug, Default)]
 pub struct Log {
     /// Older entries, in files; all of them before those in memory.
-    cold: Vec<Seg>,
+    /// (shared with a snapshot: only a segment that changes is copied)
+    cold: Vec<Arc<Seg>>,
     cold_len: usize,
     /// Shared between copies of the stream (a snapshot holds one while writes go on): a write copies only the
     /// block it changes, not the whole stream.
@@ -581,7 +584,7 @@ impl Log {
         let Some((s, k)) = self.seg_of(id) else {
             return false;
         };
-        let seg = &mut self.cold[s];
+        let seg = Arc::make_mut(&mut self.cold[s]);
         seg.ids.remove(k);
         seg.at.remove(k);
         seg.len.remove(k);
@@ -599,7 +602,7 @@ impl Log {
         for s in self.cold.drain(..whole) {
             self.cold_len -= s.ids.len();
         }
-        if let Some(s) = self.cold.first_mut() {
+        if let Some(s) = self.cold.first_mut().map(Arc::make_mut) {
             let n = s.ids.partition_point(|i| *i <= last);
             s.ids.cut(n);
             s.at.cut(n);
@@ -721,7 +724,7 @@ impl Log {
         };
         self.cold[from..to.max(from)]
             .iter()
-            .map(move |s| (s, s.bounds(lo.as_ref(), hi.as_ref())))
+            .map(move |s| (&**s, s.bounds(lo.as_ref(), hi.as_ref())))
             .filter(|(_, r)| !r.is_empty())
     }
 
@@ -748,7 +751,7 @@ impl Log {
             }
             self.hot.push(Arc::default());
         }
-        let path = dir.join(format!("{:016x}.seg", sp.seq.fetch_add(1, Relaxed)));
+        let path = dir.join(format!("{:016x}.seg", NEXT.fetch_add(1, Relaxed)));
         let file = match File::options().read(true).write(true).create_new(true).open(&path) {
             Ok(f) => f,
             Err(e) => {
@@ -798,12 +801,12 @@ impl Log {
         self.hot_len -= ids.len();
         self.hot_bytes -= moved;
         self.cold_len += ids.len();
-        self.cold.push(Seg {
+        self.cold.push(Arc::new(Seg {
             file: Arc::new(file),
             ids: ids.into(),
             at: at.into(),
             len: len.into(),
-        });
+        }));
     }
 }
 

@@ -766,18 +766,30 @@ fn one_shard_and_many_shards_give_identical_results() {
 fn result_cache_never_serves_stale_versions() {
     let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
     let table = new_table(st, 2);
-    table.set_result_cache(8); // small capacity: eviction is tested too
     let mut model = Model::default();
+    let (topn, aggs) = queries();
+    let all = (topn.len() + aggs.len()) as u64;
     for round in 0..4u64 {
+        // (in two of the rounds not all answers have room, and some are dropped for others)
+        let fits = round % 2 == 1;
+        table.set_result_cache(if fits { 64 } else { 8 });
         let rows = gen_rows(600, 900 + round, &format!("rc{round}-"));
         table.write(&batch(&rows)).unwrap();
         model.upsert(&rows);
         check(&table, &model, &format!("result cache, round {round}: first pass"));
+        let before = table.result_cache_hits();
         check(
             &table,
             &model,
             &format!("result cache, round {round}: second pass (from cache)"),
         );
+        let hits = table.result_cache_hits() - before;
+        assert!(!fits || hits >= all, "{hits} of {all} answers came from the cache");
+        // (one that was just given is there however few have room)
+        let first = table.topn(&topn[0]).unwrap();
+        let before = table.result_cache_hits();
+        assert_eq!(table.topn(&topn[0]).unwrap(), first);
+        assert_eq!(table.result_cache_hits(), before + 1);
         if round == 1 {
             table.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
             model.rows.retain(|_, r| r[1] != Value::str("alpha"));

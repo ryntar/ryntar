@@ -20,7 +20,7 @@ use super::clause::{compile, universe, Clause, Est, Verifier, Within};
 use super::leaf_basic::MatchNone;
 use crate::error::EsResult;
 use crate::index::SegState;
-use crate::query::{num_value, parse_msm, ShardCtx, Q};
+use crate::query::{num_value, ShardCtx, Q};
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 
@@ -86,13 +86,7 @@ pub(crate) fn compile_bool(
     }
     let required = !must.is_empty() || !filter.is_empty();
     let n_should = should.len() as i64;
-    let min_should = match msm {
-        // without required clauses one optional clause must match whatever the minimum says (Lucene)
-        Some(v) if !required => parse_msm(v, n_should)?.max(1.min(n_should)),
-        Some(v) => parse_msm(v, n_should)?,
-        None if !required => 1.min(n_should),
-        None => 0,
-    };
+    let min_should = crate::scoreform::least(msm, should.len(), required)?;
     let mut not: Vec<Box<dyn Clause>> = Vec::with_capacity(must_not.len());
     for q in must_not {
         not.push(compile(ctx, q, st, false)?);

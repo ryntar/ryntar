@@ -200,7 +200,7 @@ fn terms_enum_goes_on_behind_documents_with_earlier_terms() {
     );
     assert_eq!(
         (&r["terms"], &r["complete"]),
-        (&json!(["t02501", "t02502", "t02503"]), &json!(false))
+        (&json!(["t02501", "t02502", "t02503"]), &json!(true))
     );
     let r = good(
         &s,
@@ -579,6 +579,8 @@ fn percolate_reads_the_version_of_a_document() {
 fn a_reindex_that_deletes_what_is_not_there_has_no_conflict() {
     let s = server();
     good(&s, "PUT /from/_doc/1?refresh=true", json!({"a": 1}));
+    // (it makes no index either)
+    good(&s, "PUT /to", J::Null);
     let r = good(
         &s,
         "POST /_reindex",

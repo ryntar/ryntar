@@ -1135,6 +1135,9 @@ impl Drop for Pins {
 
 /// The indices a create request names, and the data streams among the names. As in Elasticsearch hidden indices
 /// belong to a wildcard unless `expand_wildcards` says otherwise.
+/// Names and patterns of the indices of a snapshot: each is compared with all names there are.
+const MOST_PATTERNS: usize = 65_536;
+
 fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String>)> {
     let ignore = body_bool(b, "ignore_unavailable", false)?;
     let allow_none = body_bool(b, "allow_no_indices", true)?;
@@ -1163,7 +1166,15 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
         }
     }
     let streams = srv.meta("data_streams");
-    let cat = srv.cat();
+    // (what follows is work for each pattern: the catalog is not held meanwhile)
+    let (indices, aliases) = {
+        let cat = srv.cat();
+        let names = cat
+            .aliases
+            .iter()
+            .map(|(a, m)| (a.clone(), m.keys().cloned().collect::<Vec<_>>()));
+        (cat.indices.clone(), names.collect::<BTreeMap<_, _>>())
+    };
     let is_hidden = |i: &Index| {
         i.name.starts_with(".ds-")
             || i.settings.read().is_ok_and(|s| {
@@ -1177,10 +1188,26 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
     let backing = |name: &str| -> Vec<Arc<Index>> {
         crate::datastream::indices_of(&streams[name])
             .iter()
-            .filter_map(|n| cat.indices.get(n).cloned())
+            .filter_map(|n| indices.get(n).cloned())
             .collect()
     };
+    // (one that is there twice changes nothing until one of the other kind comes between)
+    let (mut seen, mut without) = (HashSet::new(), false);
+    let mut looked = 0;
     for (at, p) in pats.iter().enumerate() {
+        let minus = at > 0 && p.starts_with('-');
+        if minus != std::mem::replace(&mut without, minus) {
+            seen.clear();
+        }
+        if !seen.insert(p.as_str()) {
+            continue;
+        }
+        looked += 1;
+        if looked > MOST_PATTERNS {
+            return Err(EsError::illegal(format!(
+                "a snapshot takes at most [{MOST_PATTERNS}] names and patterns of indices"
+            )));
+        }
         if let Some(x) = p.strip_prefix('-').filter(|_| at > 0) {
             picked.retain(|n, _| !util::named(x, n));
             for d in ds.iter().filter(|d| util::named(x, d)).cloned().collect::<Vec<_>>() {
@@ -1196,14 +1223,14 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             if !open {
                 continue;
             }
-            for (n, i) in &cat.indices {
+            for (n, i) in &indices {
                 if util::named(p, n) && (hidden || !is_hidden(i)) {
                     picked.insert(n.clone(), i.clone());
                 }
             }
-            for (a, m) in &cat.aliases {
+            for (a, m) in &aliases {
                 if util::named(p, a) {
-                    for i in m.keys().filter_map(|n| cat.indices.get(n)) {
+                    for i in m.iter().filter_map(|n| indices.get(n)) {
                         picked.insert(i.name.clone(), i.clone());
                     }
                 }
@@ -1215,13 +1242,13 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             continue;
         }
         let name = crate::dmname::resolve(p)?;
-        if let Some(i) = cat.indices.get(&name) {
+        if let Some(i) = indices.get(&name) {
             picked.insert(name, i.clone());
         } else if streams.contains_key(&name) {
             picked.extend(backing(&name).into_iter().map(|i| (i.name.clone(), i)));
             ds.insert(name);
-        } else if let Some(m) = cat.aliases.get(&name) {
-            for i in m.keys().filter_map(|n| cat.indices.get(n)) {
+        } else if let Some(m) = aliases.get(&name) {
+            for i in m.iter().filter_map(|n| indices.get(n)) {
                 picked.insert(i.name.clone(), i.clone());
             }
         } else if !ignore {
@@ -1644,9 +1671,29 @@ struct StoredIndex {
     aliases: J,
 }
 
+/// Segments with their deleted rows as base64: a list of numbers takes three times the room.
+fn compact<S: serde::Serializer>(segs: &[SegFile], s: S) -> Result<S::Ok, S::Error> {
+    #[derive(serde::Serialize)]
+    struct Seg<'a> {
+        id: u64,
+        base: &'a str,
+        files: &'a [(String, u64, u32)],
+        deletes: Option<String>,
+    }
+    use base64::Engine;
+    let text = |b: &Vec<u8>| base64::engine::general_purpose::STANDARD.encode(b);
+    s.collect_seq(segs.iter().map(|f| Seg {
+        id: f.id,
+        base: &f.base,
+        files: &f.files,
+        deletes: f.deletes.as_ref().map(text),
+    }))
+}
+
 #[derive(serde::Serialize)]
 struct StoredShard {
     seq: u64,
+    #[serde(serialize_with = "compact")]
     segs: Vec<SegFile>,
     stats: J,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2224,20 +2271,30 @@ pub(crate) fn put_kv(st: &Store, kv: &cdb_kv::Kv, name: &str, d: &cdb_kv::Dump) 
         std::io::Write::flush(&mut w).map_err(fail)?;
         n
     };
-    std::io::Seek::rewind(&mut f).map_err(fail)?;
-    let crc = put_with_crc(st, name, &mut f, len)?;
+    drop(f);
+    let from = || {
+        let f = std::fs::File::open(&tmp.0).map_err(fail)?;
+        Ok((len, Box::new(f) as Box<dyn Read + Send>))
+    };
+    let (_, crc) = copy_all(&from, st, name)?;
     Ok((d.keys(), len, crc))
 }
 
-/// Writes `len` bytes of `r` as an object; their CRC-32.
-pub(crate) fn put_with_crc(st: &Store, name: &str, r: &mut dyn std::io::Read, len: u64) -> EsResult<u32> {
-    let mut r = objstore::CrcReader {
-        inner: r,
-        hasher: crc32fast::Hasher::new(),
-        len: 0,
+/// [`copy`] at full speed: (length, crc32).
+pub(crate) fn copy_all(
+    source: &dyn Fn() -> EsResult<(u64, Box<dyn Read + Send>)>,
+    dst: &Store,
+    name: &str,
+) -> EsResult<(u64, u32)> {
+    let limiter = Limiter {
+        rate: AtomicU64::new(0),
+        next: Mutex::new(Instant::now()),
     };
-    st.put_stream(name, &mut r, len)?;
-    Ok(r.hasher.finalize())
+    let pace = Pace {
+        limiter: &limiter,
+        stop: &objstore::too_late,
+    };
+    copy(source, &**dst, name, &pace).map_err(|(CopyFail::Source(e) | CopyFail::Dest(e))| e)
 }
 
 fn collect_now(srv: &Server, rname: &str, st: &Store) {

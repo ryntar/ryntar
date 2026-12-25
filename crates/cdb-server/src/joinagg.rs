@@ -17,8 +17,8 @@ pub struct JoinAgg {
     marker: String,
     /// the query of the joined documents, given their ids
     children: bool,
-    field: String,
-    parent: String,
+    /// the join fields with the relation: the indices, the field, the parent of the child
+    fields: Vec<(crate::join::Joined, String)>,
     child: String,
     subs: Option<J>,
     meta: Option<J>,
@@ -67,12 +67,17 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             .and_then(|t| t.as_str())
             .ok_or_else(|| EsError::parsing(format!("Missing [child_type] field for {kind} aggregation [{name}]")))?
             .to_string();
-        let Some((field, rels)) = crate::join::join_field_of(srv, target)? else {
-            return Err(EsError::illegal(format!("[{kind}] no join field has been configured")));
-        };
+        let (all, _) = crate::join::join_fields(srv, target)?;
         let subs = o.get("aggs").or_else(|| o.get("aggregations")).cloned();
         let meta = o.get("meta").cloned();
-        let Some((parent, child)) = rels.into_iter().find(|(_, c)| *c == ty) else {
+        let fields: Vec<(crate::join::Joined, String)> = all
+            .into_iter()
+            .filter_map(|j| {
+                let parent = j.relations.iter().find(|(_, c)| *c == ty)?.0.clone();
+                Some((j, parent))
+            })
+            .collect();
+        if fields.is_empty() {
             // (no such child relation: no document joins)
             let mut node = json!({"filter": {"match_none": {}}});
             if let Some(s) = subs {
@@ -83,24 +88,35 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             }
             *def = node;
             continue;
-        };
+        }
         let marker = format!("__join{}", out.len());
         let children = kind == "children";
-        let (filter_type, id_field) = if children {
-            (parent.clone(), ID_FIELD.to_string())
-        } else {
-            (child.clone(), format!("{field}#{parent}"))
-        };
+        // (the ids by index: documents of different indices do not join; and by join field)
+        let mut types = Vec::new();
         let mut aggs = Map::new();
-        aggs.insert(marker.clone(), json!({"terms": {"field": id_field, "size": MAX_IDS}}));
-        let node = json!({"filter": {"term": {field.clone(): filter_type}}, "aggs": aggs});
+        for (i, (j, parent)) in fields.iter().enumerate() {
+            let (typ, ids) = match children {
+                true => (parent, ID_FIELD.to_string()),
+                false => (&ty, format!("{}#{parent}", j.field)),
+            };
+            let of = json!({"bool": {"filter": [{"term": {j.field.clone(): typ}}, {"terms": {"_index": j.indices}}]}});
+            aggs.insert(
+                format!("{marker}_{i}"),
+                json!({"filter": of, "aggs": {"index": {
+                    "terms": {"field": "_index", "size": j.indices.len()},
+                    "aggs": {"ids": {"terms": {"field": ids, "size": MAX_IDS}}}
+                }}}),
+            );
+            types.push(of);
+        }
+        aggs.insert(marker.clone(), json!({"filter": {"match_none": {}}}));
+        let node = json!({"filter": {"bool": {"should": types, "minimum_should_match": 1}}, "aggs": aggs});
         *def = node;
         out.push(JoinAgg {
             marker,
             children,
-            field,
-            parent,
-            child,
+            fields,
+            child: ty,
             subs,
             meta,
         });
@@ -126,34 +142,36 @@ fn fill_node(srv: &Server, target: &str, v: &mut J, list: &[JoinAgg], depth: usi
     match v {
         J::Object(o) => {
             if let Some(j) = list.iter().find(|j| o.contains_key(&j.marker)) {
-                let ids = &o[&j.marker];
-                if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
-                    return Err(EsError::unsupported(format!(
-                        "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"
-                    )));
+                let mut any = Vec::new();
+                for (i, (join, parent)) in j.fields.iter().enumerate() {
+                    let found = &o[&format!("{}_{i}", j.marker)]["index"]["buckets"];
+                    for b in found.as_array().into_iter().flatten() {
+                        let ids = &b["ids"];
+                        if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
+                            return Err(EsError::unsupported(format!(
+                                "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"
+                            )));
+                        }
+                        let ids = ids["buckets"].as_array().into_iter().flatten();
+                        let ids: Vec<&J> = ids.map(|x| &x["key"]).collect();
+                        let (typ, by) = match j.children {
+                            true => (&j.child, json!({"terms": {format!("{}#{parent}", join.field): ids}})),
+                            false => (parent, json!({"ids": {"values": ids}})),
+                        };
+                        any.push(json!({"bool": {"filter": [
+                            {"term": {"_index": b["key"]}}, {"term": {join.field.clone(): typ}}, by
+                        ]}}));
+                    }
                 }
-                let ids: Vec<J> = ids["buckets"]
-                    .as_array()
-                    .map(|b| b.iter().map(|x| x["key"].clone()).collect())
-                    .unwrap_or_default();
-                let query = if j.children {
-                    json!({"bool": {"filter": [
-                        {"term": {j.field.clone(): j.child}},
-                        {"terms": {format!("{}#{}", j.field, j.parent): ids}}
-                    ]}})
-                } else {
-                    json!({"bool": {"filter": [{"term": {j.field.clone(): j.parent}}, {"ids": {"values": ids}}]}})
+                let query = match any.is_empty() {
+                    true => json!({"match_none": {}}),
+                    false => json!({"bool": {"filter": [{"bool": {"should": any, "minimum_should_match": 1}}]}}),
                 };
                 let mut req = json!({"size": 0, "track_total_hits": true, "query": query});
                 if let Some(s) = &j.subs {
                     req["aggs"] = s.clone();
                 }
-                let res = crate::join::whole(srv.dispatch(
-                    "POST",
-                    &format!("/{}/_search", crate::util::url_encode(target)),
-                    vec![],
-                    &req,
-                )?)?;
+                let res = crate::join::search_in(srv, target, req)?;
                 let mut node = Map::new();
                 if let Some(m) = &j.meta {
                     node.insert("meta".into(), m.clone());

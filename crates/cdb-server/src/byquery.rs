@@ -44,12 +44,71 @@ struct Options {
     refresh: bool,
     /// ingest pipeline the written documents go through
     pipeline: Option<String>,
+    /// the part of the documents that is asked for: which one, of how many
+    slice: Option<(u32, u32)>,
     /// `_reindex`: a delete of a document the destination does not have is done, no conflict
     absent_is_deleted: bool,
 }
 
+/// The whole number an option of the request is given as. One that cannot be read is refused: without a limit the
+/// request would change every document.
+fn count_of(name: &str, v: &J) -> EsResult<i64> {
+    let n = match v {
+        J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|x| x.trunc() as i64)),
+        J::String(s) => s.parse().ok(),
+        _ => None,
+    };
+    n.filter(|n| i32::try_from(*n).is_ok()).ok_or_else(|| {
+        let text = crate::query::value_text(v);
+        EsError::illegal(format!("Failed to parse int parameter [{name}] with value [{text}]"))
+    })
+}
+
+/// Refuses what a by-query request would not do.
+fn only(of: &str, body: &J, keys: &[&str]) -> EsResult<()> {
+    let named = |k: &&String| !keys.contains(&k.as_str());
+    match body.as_object().and_then(|o| o.keys().find(named)) {
+        Some(k) => Err(EsError::parsing(format!("unknown or unsupported key [{k}] in {of}"))),
+        None => Ok(()),
+    }
+}
+
+/// `slice`: the documents are divided by their ids.
+fn slice_of(body: &J) -> EsResult<Option<(u32, u32)>> {
+    let Some(s) = body.get("slice") else { return Ok(None) };
+    only("[slice]", s, &["id", "max", "field"])?;
+    if s.get("field").is_some_and(|f| f != "_id") {
+        return Err(EsError::unsupported("a [slice] by a field other than [_id]"));
+    }
+    let number = |k: &str| {
+        let v = s
+            .get(k)
+            .ok_or_else(|| EsError::illegal(format!("Required [{k}] in [slice]")))?;
+        count_of(k, v)
+    };
+    let (id, max) = (number("id")?, number("max")?);
+    if id < 0 {
+        return Err(EsError::illegal("id must be greater than or equal to 0"));
+    }
+    if max <= 1 {
+        return Err(EsError::illegal("max must be greater than 1"));
+    }
+    if id >= max {
+        return Err(EsError::illegal("max must be greater than id"));
+    }
+    Ok(Some((id as u32, max as u32)))
+}
+
 impl Options {
-    fn parse(req: &Request, body: &J, batch: Option<u64>) -> EsResult<Options> {
+    /// Whether the hit is of the part that is asked for.
+    fn takes(&self, hit: &J) -> bool {
+        self.slice.is_none_or(|(id, max)| {
+            let of = hit["_id"].as_str().unwrap_or("").as_bytes();
+            (crate::util::murmur3_x86_32(of, 7919) as u32) % max == id
+        })
+    }
+
+    fn parse(req: &Request, body: &J, batch: Option<i64>) -> EsResult<Options> {
         if req.param("wait_for_completion") == Some("false") {
             return Err(EsError::unsupported("wait_for_completion=false (the tasks API)"));
         }
@@ -66,24 +125,27 @@ impl Options {
                 )))
             }
         };
-        let max_docs = req
-            .param("max_docs")
-            .and_then(|x| x.parse::<u64>().ok())
-            .or_else(|| body.get("max_docs").and_then(|x| x.as_u64()));
-        if max_docs == Some(0) {
-            return Err(EsError::illegal("[max_docs] parameter cannot be negative or zero"));
+        let max_docs = match req.param("max_docs") {
+            Some(n) => Some(count_of("max_docs", &json!(n))?),
+            None => body.get("max_docs").map(|n| count_of("max_docs", n)).transpose()?,
+        };
+        if max_docs.is_some_and(|n| n <= 0) {
+            return Err(EsError::illegal(format!(
+                "[max_docs] parameter cannot be negative or zero, found [{}]",
+                max_docs.unwrap_or(0)
+            )));
         }
-        let batch = req
-            .param("scroll_size")
-            .and_then(|x| x.parse::<u64>().ok())
-            .or(batch)
-            .unwrap_or(DEFAULT_BATCH as u64);
-        if batch == 0 {
+        let batch = match req.param("scroll_size") {
+            Some(n) => count_of("scroll_size", &json!(n))?,
+            None => batch.unwrap_or(DEFAULT_BATCH as i64),
+        };
+        if batch <= 0 {
             return Err(EsError::illegal("[scroll_size] must be positive"));
         }
         Ok(Options {
             batch: batch as usize,
-            max_docs,
+            max_docs: max_docs.map(|n| n as u64),
+            slice: None,
             proceed,
             refresh: matches!(req.param("refresh"), Some("" | "true")),
             pipeline: req.param("pipeline").map(String::from),
@@ -168,6 +230,7 @@ pub(crate) fn scan(
     which: &[(String, String)],
     mut search: J,
     size: usize,
+    takes: impl Fn(&J) -> bool,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
 ) -> EsResult<()> {
     search["size"] = json!(size);
@@ -196,11 +259,13 @@ pub(crate) fn scan(
     let result = crate::memgov::guarded(|| loop {
         check_whole(&page)?;
         crate::memgov::check_search("<by_query>")?;
-        let hits = match page["hits"]["hits"].take() {
+        let mut hits = match page["hits"]["hits"].take() {
             J::Array(hits) => hits,
             _ => Vec::new(),
         };
-        if hits.is_empty() || !batch(&hits)? || hits.len() < size {
+        let whole = hits.len();
+        hits.retain(&takes);
+        if whole == 0 || (!hits.is_empty() && !batch(&hits)?) || whole < size {
             return Ok(());
         }
         let Some(id) = &scroll_id else { return Ok(()) };
@@ -427,7 +492,9 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
                 "Validation Failed: 1: query is missing;",
             )
         })?;
-    let o = Options::parse(req, &body, None)?;
+    only("a delete by query", &body, &["query", "conflicts", "max_docs", "slice"])?;
+    let mut o = Options::parse(req, &body, None)?;
+    o.slice = slice_of(&body)?;
     let mut s = Stats::default();
     let mut seen = 0u64;
     let ended = scan(
@@ -436,6 +503,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         &which(req),
         json!({"query": query, "_source": false}),
         o.batch,
+        |h| o.takes(h),
         |hits| {
             let n = take(hits, &o, seen);
             seen += n as u64;
@@ -464,52 +532,64 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     let query = crate::querystring::from_url(&req.query)
         .or_else(|| body.get("query").cloned())
         .unwrap_or_else(|| json!({"match_all": {}}));
-    let o = Options::parse(req, &body, None)?;
+    let keys = ["query", "conflicts", "max_docs", "slice", "script"];
+    only("an update by query", &body, &keys)?;
+    let mut o = Options::parse(req, &body, None)?;
+    o.slice = slice_of(&body)?;
     let mut s = Stats::default();
     let mut seen = 0u64;
+    let takes = |h: &J| o.takes(h);
     // without a script every document is indexed again as it is: it picks up mapping changes
-    let ended = scan(srv, index, &which(req), json!({ "query": query }), o.batch, |hits| {
-        let n = take(hits, &o, seen);
-        seen += n as u64;
-        s.total += n as u64;
-        let lines = crate::api::guarded_reading(|| {
-            let mut lines = String::new();
-            for h in &hits[..n] {
-                let source = match &script {
-                    None => Some(h["_source"].clone()),
-                    Some(def) => {
-                        let meta = [
-                            ("_index", h["_index"].clone()),
-                            ("_id", h["_id"].clone()),
-                            ("_version", h["_version"].clone()),
-                        ];
-                        match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
-                            crate::painless::Outcome::Index(src) => Some(src),
-                            crate::painless::Outcome::Delete => {
-                                lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
-                                None
-                            }
-                            crate::painless::Outcome::Noop => {
-                                s.noops += 1;
-                                None
+    let ended = scan(
+        srv,
+        index,
+        &which(req),
+        json!({ "query": query }),
+        o.batch,
+        takes,
+        |hits| {
+            let n = take(hits, &o, seen);
+            seen += n as u64;
+            s.total += n as u64;
+            let lines = crate::api::guarded_reading(|| {
+                let mut lines = String::new();
+                for h in &hits[..n] {
+                    let source = match &script {
+                        None => Some(h["_source"].clone()),
+                        Some(def) => {
+                            let meta = [
+                                ("_index", h["_index"].clone()),
+                                ("_id", h["_id"].clone()),
+                                ("_version", h["_version"].clone()),
+                            ];
+                            match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
+                                crate::painless::Outcome::Index(src) => Some(src),
+                                crate::painless::Outcome::Delete => {
+                                    lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
+                                    None
+                                }
+                                crate::painless::Outcome::Noop => {
+                                    s.noops += 1;
+                                    None
+                                }
                             }
                         }
+                    };
+                    if let Some(source) = source {
+                        lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
+                        lines.push_str(&source.to_string());
+                        lines.push('\n');
                     }
-                };
-                if let Some(source) = source {
-                    lines.push_str(&meta_line("index", &h["_index"], &h["_id"], &condition(h)));
-                    lines.push_str(&source.to_string());
-                    lines.push('\n');
                 }
+                Ok(lines)
+            })?;
+            if lines.is_empty() {
+                return Ok(o.max_docs.is_none_or(|m| seen < m));
             }
-            Ok(lines)
-        })?;
-        if lines.is_empty() {
-            return Ok(o.max_docs.is_none_or(|m| seen < m));
-        }
-        let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
-        Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    });
+            let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
+            Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
+        },
+    );
     tell(ended, &mut s)?;
     refresh(srv, index, &o);
     crate::memgov::unstoppable(|| response(t0, s, "update"))
@@ -531,6 +611,15 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     if source.get("remote").is_some() {
         return Err(EsError::unsupported("reindex from a remote cluster"));
     }
+    only(
+        "a reindex",
+        &body,
+        &["source", "dest", "conflicts", "max_docs", "script"],
+    )?;
+    let keys = ["index", "query", "size", "_source", "slice"];
+    only("the [source] of a reindex", source, &keys)?;
+    let keys = ["index", "op_type", "version_type", "routing", "pipeline"];
+    only("the [dest] of a reindex", dest, &keys)?;
     let pipeline = dest.get("pipeline").and_then(|x| x.as_str()).map(String::from);
     let from = match source.get("index") {
         Some(J::String(s)) => s.clone(),
@@ -582,7 +671,9 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         J::String(_) => format!("\"routing\":{r}"),
         r => format!("\"routing\":\"{r}\""),
     };
-    let mut o = Options::parse(req, &body, source.get("size").and_then(|x| x.as_u64()))?;
+    let size = source.get("size").map(|n| count_of("size", n)).transpose()?;
+    let mut o = Options::parse(req, &body, size)?;
+    o.slice = slice_of(source)?;
     o.absent_is_deleted = true;
     if pipeline.is_some() {
         o.pipeline = pipeline;
@@ -594,7 +685,8 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let to_json = json!(to);
     let mut s = Stats::default();
     let mut seen = 0u64;
-    let ended = scan(srv, &from, &[], search, o.batch, |hits| {
+    let takes = |h: &J| o.takes(h);
+    let ended = scan(srv, &from, &[], search, o.batch, takes, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;

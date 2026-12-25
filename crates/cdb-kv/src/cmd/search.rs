@@ -23,6 +23,11 @@ const STOPWORDS: [&str; 33] = [
 const MAX_EXPANSIONS: usize = 200;
 /// The most fields of an index, as in RediSearch.
 const MAX_FIELDS: usize = 1024;
+/// Each key that is written is compared with all of them.
+const MAX_PREFIXES: usize = 1024;
+const MAX_STOPWORDS: usize = 1 << 16;
+/// The `FILTER`s of one `FT.SEARCH`: each goes through what the ones before it left.
+const MAX_FILTERS: usize = 1024;
 /// The most words with `*` or typos in a query (each is looked for in the whole dictionary), and the most words.
 const MAX_LOOKUPS: usize = 1024;
 const MAX_TOKENS: usize = 50_000;
@@ -112,7 +117,7 @@ pub struct Index {
 /// score are in the order of the ids).
 #[derive(Default)]
 pub struct Ft {
-    pub idx: indexmap::IndexMap<String, Index>,
+    pub idx: indexmap::IndexMap<String, Arc<Index>>,
     ids: Ids,
     next: u64,
     /// How many ids make [`tidy`] look for those of keys that are gone.
@@ -578,13 +583,15 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
         } else if eq(w, "score_field") {
             ix.score_field = s(need(i + 1, "SCORE_FIELD")?);
             i += 2;
-        } else if eq(w, "language")
-            || eq(w, "language_field")
-            || eq(w, "payload_field")
-            || eq(w, "temporary")
-            || eq(w, "filter")
-        {
+        } else if eq(w, "language") {
+            english(need(i + 1, "LANGUAGE")?)?;
             i += 2;
+        } else if ["language_field", "payload_field", "temporary", "filter"]
+            .iter()
+            .any(|x| eq(w, x))
+        {
+            // (an index without them has other documents than were asked for)
+            return Err(unsupported(w));
         } else if [
             "maxtextfields",
             "nooffsets",
@@ -609,6 +616,29 @@ fn parse_create(name: &str, a: &[Bytes]) -> Result<Index, Reply> {
     }
     add_fields(&mut ix, &a[i..])?;
     Ok(ix)
+}
+
+fn unsupported(w: &[u8]) -> Reply {
+    let w = String::from_utf8_lossy(&w[..w.len().min(64)]).to_uppercase();
+    Reply::err(format!("{w} is not supported by this server"))
+}
+
+/// Terms are stemmed as English ones.
+fn english(l: &[u8]) -> Result<(), Reply> {
+    match eq(l, "english") {
+        true => Ok(()),
+        false => Err(Reply::err(
+            "Languages other than english are not supported by this server",
+        )),
+    }
+}
+
+/// The time of a query from the argument of TIMEOUT: milliseconds, and 0 is as long as there may be.
+fn query_time(ms: &[u8]) -> Result<std::time::Duration, Reply> {
+    Ok(match cmd::count(ms)? {
+        0 => QUERY_TIME,
+        ms => QUERY_TIME.min(std::time::Duration::from_millis(ms as u64)),
+    })
 }
 
 fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
@@ -678,6 +708,9 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
                 _ => break,
             }
             i += 1;
+        }
+        if ix.fields.len() >= MAX_FIELDS {
+            return Err(too_many_fields());
         }
         if matches!(kind, Kind::Numeric | Kind::Geo) && sortable {
             unf = true;
@@ -913,9 +946,9 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                 }
             }
             Kind::Tag { sep, case } => {
+                // (a document may have a hundred thousand of them)
+                let mut seen: FxHashSet<String> = FxHashSet::default();
                 for s in &vals {
-                    // (a document may have a hundred thousand of them)
-                    let mut seen: FxHashSet<String> = d.tags[fi].iter().cloned().collect();
                     let parts: Vec<&str> = if ix.json {
                         vec![s.as_str()]
                     } else {
@@ -1383,6 +1416,8 @@ enum Tok {
     Suffix(String),
     Contains(String),
     Mod(String),
+    /// The value of a parameter, and its words where text is looked for.
+    Param(String, Vec<String>),
     /// A stopword (kept for tags).
     Stop(String),
     Quote,
@@ -1400,7 +1435,9 @@ enum Tok {
     Percent,
 }
 
-fn lex(q: &str, stop: &HashSet<String>) -> Result<Vec<Tok>, Reply> {
+fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Reply> {
+    const MAX: usize = 16 << 20;
+    let mut told = 0;
     let b = q.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1424,6 +1461,30 @@ fn lex(q: &str, stop: &HashSet<String>) -> Result<Vec<Tok>, Reply> {
     };
     while i < b.len() {
         let c = b[i];
+        let anywhere = c == b'*' && b.get(i + 1) == Some(&b'$');
+        if c == b'$' || anywhere {
+            let from = i + 1 + usize::from(anywhere);
+            if let Some((n, v)) = q.get(from..).and_then(|r| params.at(r)) {
+                i = from + n;
+                told += v.len();
+                if told > MAX {
+                    return Err(Reply::err("The query with its parameters is too long"));
+                }
+                let more = b.get(i) == Some(&b'*');
+                i += usize::from(more);
+                out.push(match (anywhere, more) {
+                    (true, true) => Tok::Contains(v.to_lowercase()),
+                    (true, false) => Tok::Suffix(v.to_lowercase()),
+                    (false, true) => Tok::Prefix(v.to_lowercase()),
+                    (false, false) => {
+                        let words = v.split(|c: char| c.is_ascii() && !is_term(c as u8));
+                        let words = words.filter(|w| !w.is_empty()).map(str::to_lowercase);
+                        Tok::Param(v.to_string(), words.filter(|w| !stop.contains(w)).collect())
+                    }
+                });
+                continue;
+            }
+        }
         // (a number: an optional minus, digits, a fraction, an exponent)
         let num_end = {
             let mut j = i;
@@ -1597,6 +1658,7 @@ impl Parser<'_> {
             Some(
                 Tok::Term(_)
                     | Tok::Num(_)
+                    | Tok::Param(..)
                     | Tok::Prefix(_)
                     | Tok::Suffix(_)
                     | Tok::Contains(_)
@@ -1738,24 +1800,29 @@ impl Parser<'_> {
         let t = self.peek().cloned().ok_or_else(|| self.err())?;
         self.i += 1;
         Ok(match t {
-            Tok::Term(t) | Tok::Num(t) => {
+            Tok::Term(_) | Tok::Num(_) | Tok::Param(..) => {
                 // (terms side by side are one operand, a termlist: `a b|c` is `(a b)|c`)
-                let mut kids = vec![Node::Token {
-                    t,
-                    mask: ALL_FIELDS,
-                    verbatim: false,
-                }];
-                while let Some(Tok::Term(_) | Tok::Num(_) | Tok::Stop(_)) = self.peek() {
-                    if let Some(Tok::Term(x) | Tok::Num(x)) = self.peek().cloned() {
-                        kids.push(Node::Token {
-                            t: x,
-                            mask: ALL_FIELDS,
-                            verbatim: false,
-                        });
-                    }
-                    self.i += 1;
+                let mut kids = Vec::new();
+                let mut t = Some(t);
+                while let Some(x) = t {
+                    let words = match x {
+                        Tok::Term(t) | Tok::Num(t) => vec![t],
+                        Tok::Param(_, words) => words,
+                        _ => vec![],
+                    };
+                    kids.extend(words.into_iter().map(|t| Node::Token {
+                        t,
+                        mask: ALL_FIELDS,
+                        verbatim: false,
+                    }));
+                    let more = matches!(
+                        self.peek(),
+                        Some(Tok::Term(_) | Tok::Num(_) | Tok::Stop(_) | Tok::Param(..))
+                    );
+                    t = self.peek().filter(|_| more).cloned();
+                    self.i += usize::from(more);
                 }
-                if kids.len() == 1 {
+                if kids.len() <= 1 {
                     kids.pop()
                 } else {
                     Some(Node::Phrase { kids, exact: false })
@@ -1789,6 +1856,7 @@ impl Parser<'_> {
                 }
                 let t = match self.peek().cloned() {
                     Some(Tok::Term(t)) | Some(Tok::Num(t)) => t,
+                    Some(Tok::Param(t, _)) => t.to_lowercase(),
                     Some(Tok::Stop(_)) => String::new(),
                     _ => return Err(self.err()),
                 };
@@ -1823,6 +1891,14 @@ impl Parser<'_> {
                                 mask: ALL_FIELDS,
                                 verbatim: true,
                             });
+                            self.i += 1;
+                        }
+                        Some(Tok::Param(_, words)) => {
+                            kids.extend(words.into_iter().map(|t| Node::Token {
+                                t,
+                                mask: ALL_FIELDS,
+                                verbatim: true,
+                            }));
                             self.i += 1;
                         }
                         Some(Tok::Stop(_)) => self.i += 1,
@@ -1880,7 +1956,7 @@ impl Parser<'_> {
                     push(&mut cur, prefix, &mut vals);
                     prefix = false;
                 }
-                Some(Tok::Term(t)) | Some(Tok::Num(t)) => {
+                Some(Tok::Term(t)) | Some(Tok::Num(t)) | Some(Tok::Param(t, _)) => {
                     cur.push(t);
                     self.i += 1;
                 }
@@ -1901,6 +1977,17 @@ impl Parser<'_> {
 
     fn range(&mut self, fi: usize) -> Result<Node, Reply> {
         self.i += 1;
+        for t in self.t[self.i..].iter_mut().take_while(|t| **t != Tok::Rsqb) {
+            let Tok::Param(v, _) = t else { continue };
+            let v = v.to_ascii_lowercase();
+            *t = if v.parse::<f64>().is_ok_and(|x| !x.is_nan()) {
+                Tok::Num(v)
+            } else if ["m", "km", "mi", "ft"].contains(&v.as_str()) {
+                Tok::Term(v)
+            } else {
+                return Err(Reply::err("Invalid numeric value for a parameter"));
+            };
+        }
         if matches!(self.ix.fields[fi].kind, Kind::Geo) {
             let mut nums = Vec::new();
             let mut unit = 1.0;
@@ -2059,14 +2146,15 @@ impl R<'_> {
 
     /// The positions of its words in rising order. A word the query repeats has one list, taken once: only how near
     /// the words are to each other is asked.
-    fn offsets(&self) -> Vec<u32> {
+    fn offsets(&self, cost: &Until) -> Result<Vec<u32>, Reply> {
         let mut lists = Vec::new();
         self.lists(&mut lists);
+        cost.step(1 + lists.len() + lists.iter().map(|l| l.len()).sum::<usize>())?;
         lists.sort_unstable_by_key(|l| l.as_ptr());
         lists.dedup_by_key(|l| l.as_ptr());
         let mut v = lists.concat();
         v.sort_unstable();
-        v
+        Ok(v)
     }
 
     /// Whether one of the words is at `p`.
@@ -2093,16 +2181,16 @@ impl R<'_> {
             return Ok(1.0);
         }
         // (a term's positions are in rising order already: they are taken as they are; no list is made)
-        fn offs<'b>(k: &'b R<'_>) -> std::borrow::Cow<'b, [u32]> {
-            match k {
+        fn offs<'b>(k: &'b R<'_>, cost: &Until) -> Result<std::borrow::Cow<'b, [u32]>, Reply> {
+            Ok(match k {
                 R::Term { pos, .. } => std::borrow::Cow::Borrowed(*pos),
-                _ => std::borrow::Cow::Owned(k.offsets()),
-            }
+                _ => std::borrow::Cow::Owned(k.offsets(cost)?),
+            })
         }
         let mut dist: i64 = 0;
         let mut prev: Option<std::borrow::Cow<'_, [u32]>> = None;
         for k in kids.iter().filter(|k| k.has_offsets()) {
-            let cur = offs(k);
+            let cur = offs(k, cost)?;
             if let Some(a) = &prev {
                 let b = &cur;
                 cost.step((a.len() + b.len()) / 8 + 1)?;
@@ -2276,7 +2364,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             }
             if *exact {
                 // (the places of the first word only: a word may be in the phrase, and in the text, very often)
-                let first = m[0].offsets();
+                let first = m[0].offsets(cost)?;
                 let mut ok = false;
                 for &p in &first {
                     cost.step(1 + m.len() / 8)?;
@@ -2358,14 +2446,22 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
     })
 }
 
-fn parse_query(q: &str, ix: &Index, verbatim: bool, stop: bool) -> Result<Option<Node>, Reply> {
+fn parse_query(
+    (q, params): (&str, &[(String, String)]),
+    ix: &Index,
+    verbatim: bool,
+    stop: bool,
+) -> Result<Option<Node>, Reply> {
     let none = HashSet::new();
-    let toks = lex(q, if stop { &ix.stopwords } else { &none })?;
+    let toks = lex(q, if stop { &ix.stopwords } else { &none }, &Params::new(params)?)?;
     if toks.is_empty() {
         return Ok(None);
     }
     let lookups = |t: &&Tok| matches!(t, Tok::Prefix(_) | Tok::Suffix(_) | Tok::Contains(_) | Tok::Percent);
-    if toks.len() > MAX_TOKENS || toks.iter().filter(lookups).count() > MAX_LOOKUPS {
+    let words = |t: &Tok| if let Tok::Param(_, w) = t { w.len() } else { 0 };
+    if toks.len() + toks.iter().map(words).sum::<usize>() > MAX_TOKENS
+        || toks.iter().filter(lookups).count() > MAX_LOOKUPS
+    {
         return Err(Reply::err("The query is too complex"));
     }
     if toks == [Tok::Star] {
@@ -2391,18 +2487,21 @@ fn fields_mask(ix: &Index, names: &[String]) -> u64 {
             .iter()
             .position(|f| f.name == *n && matches!(f.kind, Kind::Text { .. }))
     };
-    names.iter().filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
+    // (the list may be much longer than the schema)
+    let mut seen = HashSet::new();
+    let once = names.iter().filter(|n| seen.insert(n.as_str()));
+    once.filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
 }
 
 /// The documents a query matches, with their scores, in the order of their ids.
 fn run_query(
     c: &mut Ctx,
     ix: &Index,
-    q: &str,
+    q: (&str, &[(String, String)]),
     verbatim: bool,
     stop: bool,
     mask: Option<u64>,
-    cost: &std::cell::OnceCell<Until>,
+    (cost, time): (&std::cell::OnceCell<Until>, std::time::Duration),
 ) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
     let node = parse_query(q, ix, verbatim, stop)?;
     let Some(mut node) = node else {
@@ -2414,7 +2513,9 @@ fn run_query(
         node.set_mask(m);
     }
     // (its time begins when the documents are there)
-    with_docs(c, ix, |ds, st| scored(&node, ds, st, cost.get_or_init(Until::new)))?
+    with_docs(c, ix, |ds, st| {
+        scored(&node, ds, st, cost.get_or_init(|| Until::after(time)))
+    })?
 }
 
 /// The union of two rising lists of ids.
@@ -2556,7 +2657,7 @@ fn scored(node: &Node, ds: &BTreeMap<u64, Arc<Doc>>, st: &Stats, cost: &Until) -
     Ok(out)
 }
 
-fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Index, Reply> {
+fn index_of(c: &Ctx, a: &[Bytes]) -> Result<Arc<Index>, Reply> {
     let name = String::from_utf8_lossy(&a[1]).to_string();
     let ft = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner());
     ft.idx.get(&name).cloned().ok_or_else(unknown_index)
@@ -2622,50 +2723,42 @@ fn resolve<'a>(n: &Node, st: &'a Stats, cost: &Until, known: &mut FxHashMap<&'a 
     })
 }
 
-/// The query with its `$name` parameters in place. Values are not looked through again: names in them would make a
-/// short command grow without end.
-fn substitute(q: &str, params: &[(String, String)]) -> Result<String, Reply> {
-    const MAX: usize = 16 << 20;
+/// `PARAMS`: a value is one token where its name stands, whatever is in it, and never a part of the syntax.
+struct Params<'a> {
+    by: HashMap<&'a str, &'a str>,
+    /// of the names, the longest first: `$ab` is not `$a` and a `b`
+    lens: Vec<usize>,
+}
+
+impl<'a> Params<'a> {
     const NAME: usize = 128;
-    let mut by: HashMap<&str, &str> = HashMap::with_capacity(params.len());
-    for (k, v) in params {
-        if k.len() > NAME {
-            return Err(Reply::err("The name of a parameter is too long"));
+
+    fn new(params: &'a [(String, String)]) -> Result<Params<'a>, Reply> {
+        let mut by = HashMap::with_capacity(params.len());
+        for (k, v) in params {
+            if k.len() > Params::NAME {
+                return Err(Reply::err("The name of a parameter is too long"));
+            }
+            by.entry(k.as_str()).or_insert(v.as_str());
         }
-        by.entry(k).or_insert(v);
+        let mut lens: Vec<usize> = by.keys().map(|k| k.len()).filter(|n| *n > 0).collect();
+        lens.sort_unstable_by(|a, b| b.cmp(a));
+        lens.dedup();
+        Ok(Params { by, lens })
     }
-    // (the longest name counts: `$ab` is not `$a` and a `b`)
-    let mut lens: Vec<usize> = by.keys().map(|k| k.len()).collect();
-    lens.sort_unstable_by(|a, b| b.cmp(a));
-    lens.dedup();
-    let mut out = String::with_capacity(q.len());
-    let mut rest = q;
-    while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
+
+    /// The value of the name at the start of `rest`, and the length of the name.
+    fn at(&self, rest: &str) -> Option<(usize, &'a str)> {
         let until = rest
-            .as_bytes()
-            .iter()
-            .take(NAME)
-            .position(|c| *c == b'$')
-            .unwrap_or(NAME);
-        let found = lens
+            .bytes()
+            .take(Params::NAME)
+            .position(|c| c == b'$')
+            .unwrap_or(Params::NAME);
+        self.lens
             .iter()
             .filter(|n| **n <= until)
-            .find_map(|&n| Some((n, *by.get(rest.get(..n)?)?)));
-        match found {
-            Some((n, v)) => {
-                out.push_str(v);
-                rest = &rest[n..];
-            }
-            None => out.push('$'),
-        }
-        if out.len() > MAX {
-            return Err(Reply::err("The query with its parameters is too long"));
-        }
+            .find_map(|&n| Some((n, *self.by.get(rest.get(..n)?)?)))
     }
-    out.push_str(rest);
-    Ok(out)
 }
 
 /// An order of numbers that holds for all of them: NaN is the greatest.
@@ -2700,11 +2793,26 @@ fn cmp_opt(a: &Option<SortV>, b: &Option<SortV>) -> std::cmp::Ordering {
     }
 }
 
+/// Options of FT.SEARCH that would change what it answers.
+const NOT_SERVED: [&str; 10] = [
+    "highlight",
+    "summarize",
+    "geofilter",
+    "withpayloads",
+    "withsortkeys",
+    "explainscore",
+    "inorder",
+    "slop",
+    "expander",
+    "payload",
+];
+
 pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(ix) = index_of(c, a) else {
         return no_such_index(&a[1]);
     };
-    let mut q = String::from_utf8_lossy(&a[2]).to_string();
+    let q = String::from_utf8_lossy(&a[2]).to_string();
+    let mut time = QUERY_TIME;
     let (mut nocontent, mut withscores, mut verbatim, mut stop) = (false, false, false, true);
     let (mut off, mut num) = (0usize, 10usize);
     let mut ret: Option<Vec<(String, String)>> = None;
@@ -2730,7 +2838,6 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             verbatim = true;
         } else if eq(w, "nostopwords") {
             stop = false;
-        } else if eq(w, "withpayloads") || eq(w, "withsortkeys") || eq(w, "explainscore") || eq(w, "inorder") {
         } else if eq(w, "limit") {
             let o = tryr!(cmd::count(tryr!(arg(1))));
             let n = tryr!(cmd::count(tryr!(arg(2))));
@@ -2809,6 +2916,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let (lo, le) = tryr!(b(tryr!(arg(2))));
             let (hi, he) = tryr!(b(tryr!(arg(3))));
             filters.push((fi, lo, le, hi, he));
+            if filters.len() > MAX_FILTERS {
+                return Reply::err("The query is too complex");
+            }
             i += 3;
         } else if eq(w, "params") {
             let n = tryr!(cmd::count(tryr!(arg(1))));
@@ -2819,66 +2929,79 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             i += 1 + n;
-        } else if eq(w, "dialect")
-            || eq(w, "timeout")
-            || eq(w, "language")
-            || eq(w, "slop")
-            || eq(w, "scorer")
-            || eq(w, "expander")
-            || eq(w, "payload")
-        {
-            if eq(w, "scorer") && !a.get(i + 1).is_some_and(|x| eq(x, "tfidf")) {
+        } else if eq(w, "dialect") {
+            tryr!(cmd::count(tryr!(arg(1))));
+            i += 1;
+        } else if eq(w, "timeout") {
+            time = tryr!(query_time(tryr!(arg(1))));
+            i += 1;
+        } else if eq(w, "language") {
+            tryr!(english(tryr!(arg(1))));
+            i += 1;
+        } else if eq(w, "scorer") {
+            if !eq(tryr!(arg(1)), "tfidf") {
                 return Reply::err("Scoring functions other than TFIDF are not supported by this server");
             }
             i += 1;
-        } else if eq(w, "highlight") || eq(w, "summarize") || eq(w, "geofilter") {
-            return Reply::err(format!("{} is not supported by this server", s(w).to_uppercase()));
+        } else if NOT_SERVED.iter().any(|x| eq(w, x)) {
+            return unsupported(w);
         } else {
             return Reply::err(format!("Unknown argument `{}` at position {}", s(w), i));
         }
         i += 1;
     }
-    if !params.is_empty() {
-        q = match substitute(&q, &params) {
-            Ok(q) => q,
-            Err(e) => return e,
-        };
-    }
     // (INFIELDS: text terms only match in these fields; the documents are kept for all queries of the index)
     let mask = infields.as_ref().map(|fs| fields_mask(&ix, fs));
     let cost = std::cell::OnceCell::new();
-    let mut hits = tryr!(run_query(c, &ix, &q, verbatim, stop, mask, &cost));
+    let mut hits = tryr!(run_query(c, &ix, (&q, &params), verbatim, stop, mask, (&cost, time)));
     // (all that is done with them is a part of the query, and of its time)
-    let cost = cost.get_or_init(Until::new);
+    let cost = cost.get_or_init(|| Until::after(time));
     if let Some(ks) = &inkeys {
         let ks: HashSet<&Bytes> = ks.iter().collect();
         hits.retain(|(d, _)| ks.contains(&d.key));
     }
     for (fi, lo, le, hi, he) in &filters {
-        tryr!(cost.step(1 + hits.len()));
-        hits.retain(|(d, _)| {
-            d.nums[*fi]
+        let mut left = Vec::new();
+        for hit in hits {
+            let nums = &hit.0.nums[*fi];
+            tryr!(cost.step(1 + nums.len()));
+            if nums
                 .iter()
                 .any(|&x| (if *le { x > *lo } else { x >= *lo }) && (if *he { x < *hi } else { x <= *hi }))
-        });
+            {
+                left.push(hit);
+            }
+        }
+        hits = left;
     }
     let total = hits.len();
     // (only the page is put in order: the ids make the order total)
-    let top = |hits: &mut Vec<Hit>, cmp: &dyn Fn(&Hit, &Hit) -> std::cmp::Ordering| {
-        let k = off.saturating_add(num);
+    fn top<T>(hits: &mut Vec<T>, k: usize, cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering) {
         if k < hits.len() {
             hits.select_nth_unstable_by(k, cmp);
             hits.truncate(k);
         }
         hits.sort_by(cmp);
-    };
+    }
+    let last = off.saturating_add(num);
     match sortby {
-        Some((fi, asc)) => top(&mut hits, &|(x, _), (y, _)| {
-            let o = cmp_opt(&sort_value(x, &ix, fi), &sort_value(y, &ix, fi));
-            let o = if asc { o } else { o.reverse() };
-            o.then(x.id.cmp(&y.id))
+        Some((fi, asc)) => {
+            // (a text is brought to lower case once, not for each pair)
+            let mut by = Vec::with_capacity(hits.len());
+            for hit in hits {
+                tryr!(cost.step(1 + hit.0.text[fi].as_ref().map_or(0, String::len) / 16));
+                by.push((sort_value(&hit.0, &ix, fi), hit));
+            }
+            top(&mut by, last, &|(a, (x, _)), (b, (y, _))| {
+                let o = cmp_opt(a, b);
+                let o = if asc { o } else { o.reverse() };
+                o.then(x.id.cmp(&y.id))
+            });
+            hits = by.into_iter().map(|(_, hit)| hit).collect();
+        }
+        None => top(&mut hits, last, &|(x, sx), (y, sy)| {
+            cmp_num(*sy, *sx).then(x.id.cmp(&y.id))
         }),
-        None => top(&mut hits, &|(x, sx), (y, sy)| cmp_num(*sy, *sx).then(x.id.cmp(&y.id))),
     }
     let mut out = vec![Reply::Int(total as i64)];
     // (the names of RETURN: the first field that has it as its name or path)
@@ -2979,7 +3102,12 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         return Reply::err("Index already exists");
     }
     let ix = match parse_create(&name, &a[2..]) {
-        Ok(i) if i.fields.len() > MAX_FIELDS => return too_many_fields(),
+        Ok(i) if i.prefixes.len() > MAX_PREFIXES => {
+            return Reply::err(format!("An index is limited to {MAX_PREFIXES} prefixes"))
+        }
+        Ok(i) if i.stopwords.len() > MAX_STOPWORDS => {
+            return Reply::err(format!("An index is limited to {MAX_STOPWORDS} stopwords"))
+        }
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -3063,7 +3191,7 @@ pub fn load(ft: &mut Ft, name: &str, v: Option<&str>) {
         }
     }
     if let Some(i) = ix {
-        ft.idx.insert(name.to_string(), i);
+        ft.idx.insert(name.to_string(), Arc::new(i));
     }
 }
 
@@ -3130,7 +3258,7 @@ pub fn list(c: &mut Ctx, _a: &[Bytes]) -> Reply {
 
 pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut ix = match index_of(c, a) {
-        Ok(i) => i,
+        Ok(i) => (*i).clone(),
         Err(e) => return e,
     };
     let mut i = 2;
@@ -3146,9 +3274,6 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
     if let Err(e) = add_fields(&mut ix, add) {
         return e;
-    }
-    if ix.fields.len() > MAX_FIELDS {
-        return too_many_fields();
     }
     ix.args.push(add.to_vec());
     if let Err(e) = save(c, &ix) {
@@ -3502,6 +3627,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut load_all = false;
     let mut steps: Vec<Step> = Vec::new();
     let mut verbatim = false;
+    let mut time = QUERY_TIME;
     let mut params: Vec<(String, String)> = Vec::new();
     let mut i = 3;
     let count = |i: usize| -> Result<usize, Reply> {
@@ -3598,7 +3724,12 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             i += 2 + n;
-        } else if eq(w, "dialect") || eq(w, "timeout") {
+        } else if eq(w, "dialect") {
+            tryr!(count(i + 1));
+            i += 2;
+        } else if eq(w, "timeout") {
+            tryr!(count(i + 1));
+            time = tryr!(query_time(&a[i + 1]));
             i += 2;
         } else if eq(w, "apply") || eq(w, "filter") || eq(w, "withcursor") {
             return Reply::err(format!("{} is not supported by this server", s(w).to_uppercase()));
@@ -3606,14 +3737,6 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return Reply::err(format!("Unknown argument `{}`", s(w)));
         }
     }
-    let q = if params.is_empty() {
-        q
-    } else {
-        match substitute(&q, &params) {
-            Ok(q) => q,
-            Err(e) => return e,
-        }
-    };
     // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
     let mut refs: Vec<String> = Vec::new();
     let mut shown_extra: Vec<String> = Vec::new();
@@ -3642,9 +3765,9 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     let cost = std::cell::OnceCell::new();
-    let hits = tryr!(run_query(c, &ix, &q, verbatim, true, None, &cost));
+    let hits = tryr!(run_query(c, &ix, (&q, &params), verbatim, true, None, (&cost, time)));
     // (all that is done with them is a part of the query, and of its time)
-    let cost = cost.get_or_init(Until::new);
+    let cost = cost.get_or_init(|| Until::after(time));
     let mut rows: Vec<Row> = Vec::new();
     // (the rows are copies of the documents)
     let mut room = super::Room::new();

@@ -49,7 +49,17 @@ pub(crate) fn sorted_shard(
         let docs = Matches::new(cs, st)?.all()?;
         // (prepared on every segment, as the legacy ranking does: the same errors)
         let nk = crate::nested::sort_prepare(ctx, st, spec0, ns)?;
-        let mut sel: Vec<(SK, u32)> = Vec::with_capacity(docs.len().min(1 << 20) as usize);
+        // (only the best are kept, as rows come)
+        let most = k.saturating_mul(2).saturating_add(64);
+        let cut = |sel: &mut Vec<(SK, u32)>| {
+            if k == 0 {
+                sel.clear();
+            } else if sel.len() > k {
+                sel.select_nth_unstable_by(k - 1, cmp);
+                sel.truncate(k);
+            }
+        };
+        let mut sel: Vec<(SK, u32)> = Vec::with_capacity((docs.len() as usize).min(most.min(1 << 20)));
         match &nk.objs {
             Some(o) if !nk.unmapped => {
                 let join = &o.t.join[..];
@@ -61,16 +71,18 @@ pub(crate) fn sorted_shard(
                         Some(key) => key,
                         None => nk.missing.clone(),
                     };
+                    crate::util::paced(1 + b - a);
                     sel.push((key, r));
+                    if sel.len() >= most {
+                        cut(&mut sel);
+                    }
                     c = b;
                 }
             }
-            _ => sel.extend(docs.iter().map(|r| (nk.missing.clone(), r))),
+            // (all alike: the first rows)
+            _ => sel.extend(docs.iter().take(k).map(|r| (nk.missing.clone(), r))),
         }
-        if sel.len() > k {
-            sel.select_nth_unstable_by(k - 1, cmp);
-            sel.truncate(k);
-        }
+        cut(&mut sel);
         sel.sort_unstable_by(cmp);
         Ok((docs.len(), sel))
     };

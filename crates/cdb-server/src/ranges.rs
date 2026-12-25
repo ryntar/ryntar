@@ -178,6 +178,9 @@ impl RangeKind {
             },
             zone: crate::tz::Zone::UTC,
             now,
+            // (an older version took a number for milliseconds, or seconds where all formats are)
+            texts: !crate::memgov::is_acknowledged()
+                || matches!(self, RangeKind::Date { format } if format.split("||").all(|p| p.trim() == "epoch_second")),
         }
     }
 }
@@ -272,12 +275,6 @@ fn doc_date(v: &J, round_up: bool, opts: &DateOpts) -> Result<i64, String> {
     let text = scalar_text(v).ok_or("Current token is not a date")?;
     if text.trim_start().starts_with("now") {
         return Err("could not read the current timestamp: now is not used at indexing time".into());
-    }
-    if v.is_number() {
-        let formats = opts.format.as_deref().unwrap_or(DEFAULT_DATE_FORMAT);
-        if !formats.split("||").any(|f| f.trim().starts_with("epoch_")) {
-            return Err(format!("failed to parse date field [{text}] with format [{formats}]"));
-        }
     }
     if v.is_boolean() {
         return Err(format!("failed to parse date field [{text}]"));
@@ -595,18 +592,12 @@ fn query_point(kind: &RangeKind, v: &J, round_up: bool, date: &DateOpts) -> EsRe
         RangeKind::Double => Pt::N(float_key(finite_float(v, true, false).map_err(query_error)?)),
         RangeKind::Date { format } => {
             // without a `format` of its own the query reads dates as the field does
-            let own;
-            let opts = if date.format.is_none() && format != DEFAULT_DATE_FORMAT {
-                own = DateOpts {
-                    format: Some(format.clone()),
-                    zone: date.zone.clone(),
-                    now: date.now,
-                };
-                &own
-            } else {
-                date
+            let opts = DateOpts {
+                format: date.format.clone().or_else(|| Some(format.clone())),
+                texts: true,
+                ..date.clone()
             };
-            Pt::N(crate::datemath::resolve(v, round_up, opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
+            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
         }
         RangeKind::Ip => Pt::A(u128::from_be_bytes(crate::ip::value_addr(v).map_err(query_error)?)),
     })
@@ -811,17 +802,38 @@ pub fn range_docs(
 #[inline(never)]
 pub fn terms_docs(st: &SegState, f: &FieldDef, kind: &RangeKind, values: &[&J]) -> EsResult<RoaringBitmap> {
     let date = DateOpts::new(None, None).map_err(EsError::illegal)?;
-    let mut docs = RoaringBitmap::new();
+    let mut points: Vec<(Pt, Pt)> = Vec::with_capacity(values.len());
     for v in values {
-        docs |= range_docs(
-            st,
-            f,
-            kind,
-            Some((v, true)),
-            Some((v, true)),
-            Relation::Intersects,
-            &date,
-        )?;
+        crate::util::paced(1);
+        points.extend(query_range(f, kind, Some((v, true)), Some((v, true)), &date)?);
+    }
+    if let [one] = points[..] {
+        return matching(st, f, Relation::Intersects, one);
+    }
+    // (a day of a date is a range, too) those that touch are one, so each range of a row is looked up among them
+    points.sort_unstable();
+    let mut apart: Vec<(Pt, Pt)> = Vec::with_capacity(points.len());
+    for (from, to) in points {
+        match apart.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => apart.push((from, to)),
+        }
+    }
+    let mut docs = RoaringBitmap::new();
+    if apart.is_empty() {
+        return Ok(docs);
+    }
+    let cols = RangeCols::open(st, f)?;
+    for row in 0..st.seg.rows {
+        crate::util::paced(1);
+        let mut hit = false;
+        cols.for_each(row, |lo, hi| {
+            let i = apart.partition_point(|p| p.1 < lo);
+            hit |= apart.get(i).is_some_and(|p| p.0 <= hi);
+        });
+        if hit && st.live(row) {
+            docs.push(row);
+        }
     }
     Ok(docs)
 }

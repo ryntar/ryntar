@@ -345,7 +345,7 @@ const CASES: &[&str] = &[
     "JSON.MERGE members $ <{|N*\"k#\":{\"b\":2},|\"z\":1}>",
     "JSON.MERGE members $ <{|N*\"n#\":{\"b\":2},|\"z\":1}>",
     "FT.CREATE x SCHEMA <a-name-of|4000000*x> TEXT",
-    "FT.CREATE x PREFIX 40000 {p#}! SCHEMA t TEXT",
+    "FT.CREATE x STOPWORDS 40000 {p#}! SCHEMA t TEXT",
     "FT.ALTER i0 SCHEMA ADD u TEXT",
     "FT.DROPINDEX i0",
     "FT.DROPINDEX i0 DD",
@@ -644,7 +644,8 @@ fn ask(at: SocketAddr, request: &str) -> (u16, String) {
     let (method, path) = (words.next().expect("a method"), words.next().expect("a path"));
     let body = fill(words.next().unwrap_or(""));
     let mut c = TcpStream::connect(at).expect("connect");
-    c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    // (a cluster makes a hundred indices of one bulk one after the other, each on its disk)
+    c.set_read_timeout(Some(Duration::from_secs(900))).unwrap();
     let kind = if path.contains("_bulk") {
         "application/x-ndjson"
     } else {

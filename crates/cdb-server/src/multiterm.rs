@@ -10,6 +10,8 @@
 //! `&` intersection, `<n-m>` numeric interval) are rejected with a clear error instead of being read as
 //! literal characters.
 use crate::error::{EsError, EsResult};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// `index.max_regex_length`.
 pub const MAX_REGEX_LENGTH: usize = 1000;
@@ -41,8 +43,66 @@ enum Kind {
 
 type LazyDfa = regex_automata::hybrid::dfa::DFA;
 
+/// What a pattern was made of.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Source {
+    kind: Syntax,
+    text: std::sync::Arc<str>,
+    case_insensitive: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Syntax {
+    Prefix,
+    Wildcard,
+    Regexp,
+}
+
+impl Source {
+    pub fn matcher(&self) -> EsResult<TermMatcher> {
+        let ci = self.case_insensitive;
+        Ok(match self.kind {
+            Syntax::Prefix => TermMatcher::prefix(&self.text, ci),
+            Syntax::Wildcard => TermMatcher::wildcard(&self.text, ci),
+            Syntax::Regexp => TermMatcher::regexp(&self.text, ci)?,
+        })
+    }
+
+    /// The pattern with its text as the normalizer of the field makes it. As in Elasticsearch: a regular
+    /// expression goes through it whole, the operators and escaped characters of a wildcard pattern stay.
+    pub fn normalized(&self, f: &crate::mapping::FieldDef) -> Source {
+        let text = match self.kind {
+            Syntax::Prefix | Syntax::Regexp => f.normalize(&self.text).into_owned(),
+            Syntax::Wildcard => {
+                let mut out = String::with_capacity(self.text.len());
+                let mut from = 0;
+                let mut it = self.text.char_indices();
+                while let Some((at, c)) = it.next() {
+                    if !matches!(c, '*' | '?' | '\\') {
+                        continue;
+                    }
+                    let end = match c {
+                        '\\' => it.next().map_or(self.text.len(), |(i, c)| i + c.len_utf8()),
+                        _ => at + 1,
+                    };
+                    out.push_str(&f.normalize(&self.text[from..at]));
+                    out.push_str(&self.text[at..end]);
+                    from = end;
+                }
+                out.push_str(&f.normalize(&self.text[from..]));
+                out
+            }
+        };
+        Source {
+            text: text.into(),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TermMatcher {
+    source: Source,
     /// literal start of every matching term (empty when the pattern does not start with literal text or
     /// ignores case)
     prefix: String,
@@ -136,6 +196,39 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// `*?` finds what `?*` does, and a literal after the star can be searched for.
+fn stars_last(toks: Vec<Tok>) -> Vec<Tok> {
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    for t in toks {
+        match (&t, out.last()) {
+            (Tok::Many, Some(Tok::Many)) => {}
+            (Tok::One, Some(Tok::Many)) => {
+                let star = out.len() - 1;
+                out.insert(star, t);
+            }
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
+/// Whether `s` ends with what `toks`, which has no star, stands for.
+fn ends_as<const FOLD: bool>(toks: &[Tok], mut s: &[u8]) -> bool {
+    for t in toks.iter().rev() {
+        let at = match t {
+            Tok::Lit(l, _) if s.len() >= l.len() && starts::<FOLD>(&s[s.len() - l.len()..], l) => s.len() - l.len(),
+            // (the first byte of the last character)
+            Tok::One => match s.iter().rposition(|b| b & 0xc0 != 0x80) {
+                Some(at) => at,
+                None => return false,
+            },
+            _ => return false,
+        };
+        s = &s[..at];
+    }
+    true
+}
+
 fn lit(l: Vec<u8>) -> Tok {
     let f = memchr::memmem::Finder::new(&l).into_owned();
     Tok::Lit(l, f)
@@ -203,6 +296,11 @@ fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
     loop {
         let step = match toks.get(ti) {
             Some(Tok::Many) => {
+                // (what follows the last star stands at the end, or nowhere)
+                let rest = &toks[ti + 1..];
+                if !rest.iter().any(|t| matches!(t, Tok::Many)) {
+                    return ends_as::<FOLD>(rest, &s[si..]);
+                }
                 // the positions before the next occurrence of the literal after the star would all fail
                 let Some(at) = resume::<FOLD>(toks.get(ti + 1), s, si) else {
                     return false;
@@ -226,6 +324,7 @@ fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
                 let Some(next) = resume::<FOLD>(toks.get(t), s, p + utf8_len(s[p])) else {
                     return false;
                 };
+                crate::util::paced(1 + ti - t);
                 star = Some((t, next));
                 ti = t;
                 si = next;
@@ -237,10 +336,16 @@ fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
 
 impl TermMatcher {
     pub fn prefix(value: &str, case_insensitive: bool) -> TermMatcher {
+        let source = Source {
+            kind: Syntax::Prefix,
+            text: value.into(),
+            case_insensitive,
+        };
         if case_insensitive {
             let mut toks = vec![lit(value.to_lowercase().into_bytes())];
             toks.push(Tok::Many);
             return TermMatcher {
+                source,
                 prefix: String::new(),
                 need: Need::of(&toks, true),
                 kind: Kind::Glob(toks),
@@ -248,6 +353,7 @@ impl TermMatcher {
             };
         }
         TermMatcher {
+            source,
             prefix: value.to_string(),
             kind: Kind::Prefix,
             fold: false,
@@ -257,6 +363,11 @@ impl TermMatcher {
 
     /// `*` — any sequence, `?` — one character, `\` escapes the next character.
     pub fn wildcard(pattern: &str, case_insensitive: bool) -> TermMatcher {
+        let source = Source {
+            kind: Syntax::Wildcard,
+            text: pattern.into(),
+            case_insensitive,
+        };
         let pattern = if case_insensitive {
             pattern.to_lowercase()
         } else {
@@ -290,11 +401,13 @@ impl TermMatcher {
         if !lits.is_empty() {
             toks.push(lit(lits));
         }
+        let toks = stars_last(toks);
         let prefix = match toks.first() {
             Some(Tok::Lit(l, _)) if !case_insensitive => String::from_utf8_lossy(l).into_owned(),
             _ => String::new(),
         };
         TermMatcher {
+            source,
             prefix,
             need: Need::of(&toks, case_insensitive),
             kind: Kind::Glob(toks),
@@ -303,14 +416,24 @@ impl TermMatcher {
     }
 
     pub fn regexp(pattern: &str, case_insensitive: bool) -> EsResult<TermMatcher> {
-        Self::regexp_with(pattern, case_insensitive, true)
+        Self::regexp_with(pattern, case_insensitive, true, EFFORT)
+    }
+
+    /// [`TermMatcher::regexp`] with the `max_determinized_states` of a request.
+    pub fn regexp_within(pattern: &str, case_insensitive: bool, effort: i64) -> EsResult<TermMatcher> {
+        Self::regexp_with(pattern, case_insensitive, true, effort)
     }
 
     /// [`TermMatcher::regexp`]; with `as_glob`, a pattern made only of literal text, `.` and `.*` (or `@`, `.+`)
     /// and matched case-sensitively runs as the wildcard pattern it equals (`.` is one character as `?` is, `.*`
     /// any sequence as `*` is, both anchored at the two ends), whose literal search after a star is faster than
     /// the automaton on patterns that start with `.*`.
-    fn regexp_with(pattern: &str, case_insensitive: bool, as_glob: bool) -> EsResult<TermMatcher> {
+    fn regexp_with(pattern: &str, case_insensitive: bool, as_glob: bool, effort: i64) -> EsResult<TermMatcher> {
+        let source = Source {
+            kind: Syntax::Regexp,
+            text: pattern.into(),
+            case_insensitive,
+        };
         if pattern.len() > MAX_REGEX_LENGTH {
             return Err(EsError::illegal(format!(
                 "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
@@ -324,11 +447,13 @@ impl TermMatcher {
                 if !lits.is_empty() {
                     toks.push(lit(lits));
                 }
+                let toks = stars_last(toks);
                 let prefix = match toks.first() {
                     Some(Tok::Lit(l, _)) => String::from_utf8_lossy(l).into_owned(),
                     _ => String::new(),
                 };
                 return Ok(TermMatcher {
+                    source,
                     prefix,
                     need: Need::of(&toks, false),
                     kind: Kind::Glob(toks),
@@ -336,13 +461,15 @@ impl TermMatcher {
                 });
             }
         }
+        // (an automaton is made of the parts that are used only, so it is known now whether that ends)
+        check_effort(&ast, pattern, case_insensitive, effort)?;
         // (up to three automata of [`REGEX_SIZE_LIMIT`] each, for as many patterns as the request has)
         crate::memgov::check_search("regexp")?;
-        let mut source = String::with_capacity(pattern.len() + 16);
-        source.push_str("^(?:");
-        ast.emit(&mut source);
-        source.push_str(")$");
-        let re = regex::RegexBuilder::new(&source)
+        let mut anchored = String::with_capacity(pattern.len() + 16);
+        anchored.push_str("^(?:");
+        ast.emit(&mut anchored);
+        anchored.push_str(")$");
+        let re = regex::RegexBuilder::new(&anchored)
             .case_insensitive(case_insensitive)
             .dot_matches_new_line(true)
             .size_limit(REGEX_SIZE_LIMIT)
@@ -367,15 +494,21 @@ impl TermMatcher {
                     .dot_matches_new_line(true),
             )
             .thompson(regex_automata::nfa::thompson::Config::new().nfa_size_limit(Some(REGEX_SIZE_LIMIT)))
-            .build(&source)
+            .build(&anchored)
             .ok()
             .map(Box::new);
         Ok(TermMatcher {
+            source,
             prefix,
             kind: Kind::Regex(re, dfa),
             fold: false,
             need: None,
         })
+    }
+
+    /// What it was made of.
+    pub fn source(&self) -> &Source {
+        &self.source
     }
 
     /// Literal start of every matching term (empty when there is none).
@@ -448,6 +581,7 @@ impl TermMatcher {
                 let mut i = a;
                 while i < b {
                     let t = ch.get(i);
+                    crate::util::paced(1 + t.len());
                     i += 1;
                     let m = match walk.as_mut().map(|w| w.feed(t)) {
                         None | Some(Walked::Unknown) => test(t),
@@ -911,6 +1045,220 @@ impl Node {
     }
 }
 
+/// The work Lucene puts into making an automaton deterministic before it gives up (`max_determinized_states`).
+pub const EFFORT: i64 = 10_000;
+
+/// The `max_determinized_states` of a request.
+pub fn effort_of(v: &serde_json::Value) -> EsResult<i64> {
+    let n = v.as_i64().or_else(|| v.as_str()?.parse().ok());
+    n.filter(|n| i32::try_from(*n).is_ok()).ok_or_else(|| {
+        let v = v.as_str().map_or_else(|| v.to_string(), String::from);
+        EsError::new(400, "number_format_exception", format!("For input string: \"{v}\""))
+    })
+}
+
+/// Refuses a pattern whose automaton takes Elasticsearch more than `effort` to make deterministic: `(a|b)*a(a|b){500}`
+/// has more states than anyone can count. What is counted is what `Operations.determinize` counts, the states of the
+/// automaton in every state of the deterministic one, ten of them for one of `effort`.
+fn check_effort(ast: &Node, pattern: &str, case_insensitive: bool, effort: i64) -> EsResult<()> {
+    let refused = || {
+        EsError::new(
+            400,
+            "query_shard_exception",
+            format!("failed to create query: Determinizing automaton of [{pattern}] would require more than {effort} effort."),
+        )
+    };
+    let nfa = Nfa::new(ast, case_insensitive).ok_or_else(refused)?;
+    let most = usize::try_from(effort.saturating_mul(10)).unwrap_or(0);
+    match nfa.determinizes(most) {
+        true => Ok(()),
+        false => Err(refused()),
+    }
+}
+
+/// A state of an [`Nfa`].
+enum St {
+    /// one of the characters of a class, then a state
+    Char(u32, u32),
+    /// any of these states
+    Any(Vec<u32>),
+    End,
+}
+
+/// The automaton of a pattern, as wide as the pattern is long.
+struct Nfa {
+    states: Vec<St>,
+    /// the first and last characters of each class, sorted
+    classes: Vec<Vec<(u32, u32)>>,
+    names: HashMap<String, u32>,
+    case_insensitive: bool,
+    start: u32,
+}
+
+impl Nfa {
+    /// The states an automaton may have (the regular expression itself refuses what is larger).
+    const MOST: usize = 1 << 20;
+
+    /// `None`: it is too large.
+    fn new(ast: &Node, case_insensitive: bool) -> Option<Nfa> {
+        let mut nfa = Nfa {
+            states: vec![St::End],
+            classes: Vec::new(),
+            names: HashMap::new(),
+            case_insensitive,
+            start: 0,
+        };
+        nfa.start = nfa.add(ast, 0)?;
+        Some(nfa)
+    }
+
+    fn push(&mut self, s: St) -> Option<u32> {
+        crate::util::paced(1);
+        self.states.push(s);
+        (self.states.len() <= Nfa::MOST).then_some(self.states.len() as u32 - 1)
+    }
+
+    /// The class `text` stands for in the syntax of regular expressions.
+    fn class(&mut self, text: String) -> Option<u32> {
+        use regex_automata::util::syntax;
+        use regex_syntax::hir::{Class, HirKind};
+        if let Some(c) = self.names.get(&text) {
+            return Some(*c);
+        }
+        let config = syntax::Config::new()
+            .case_insensitive(self.case_insensitive)
+            .dot_matches_new_line(true);
+        let hir = syntax::parse_with(&text, &config).ok()?;
+        let ranges = match hir.kind() {
+            HirKind::Class(Class::Unicode(c)) => {
+                c.ranges().iter().map(|r| (r.start() as u32, r.end() as u32)).collect()
+            }
+            HirKind::Class(Class::Bytes(c)) => c.ranges().iter().map(|r| (r.start() as u32, r.end() as u32)).collect(),
+            HirKind::Literal(l) => {
+                let c = std::str::from_utf8(&l.0).ok()?.chars().next()? as u32;
+                vec![(c, c)]
+            }
+            _ => Vec::new(),
+        };
+        self.classes.push(ranges);
+        self.names.insert(text, self.classes.len() as u32 - 1);
+        Some(self.classes.len() as u32 - 1)
+    }
+
+    /// The state that reads `n` and goes on with `next`.
+    fn add(&mut self, n: &Node, next: u32) -> Option<u32> {
+        match n {
+            Node::Lit(s) => s.chars().rev().try_fold(next, |next, c| {
+                let c = self.class(regex::escape(c.encode_utf8(&mut [0; 4])))?;
+                self.push(St::Char(c, next))
+            }),
+            Node::Any => {
+                let c = self.class("(?s:.)".into())?;
+                self.push(St::Char(c, next))
+            }
+            Node::AnyString => self.add(&Node::Repeat(Box::new(Node::Any), 0, None), next),
+            Node::Nothing => self.push(St::Any(Vec::new())),
+            Node::Class(t) => {
+                let c = self.class(t.clone())?;
+                self.push(St::Char(c, next))
+            }
+            Node::Concat(items) => items.iter().rev().try_fold(next, |next, n| self.add(n, next)),
+            Node::Alt(items) => {
+                let to = items.iter().map(|n| self.add(n, next)).collect::<Option<Vec<u32>>>()?;
+                self.push(St::Any(to))
+            }
+            Node::Repeat(n, min, max) => {
+                let mut at = next;
+                match max {
+                    None => {
+                        at = self.push(St::Any(Vec::new()))?;
+                        let body = self.add(n, at)?;
+                        self.states[at as usize] = St::Any(vec![body, next]);
+                    }
+                    Some(max) => {
+                        for _ in *min..*max {
+                            let body = self.add(n, at)?;
+                            at = self.push(St::Any(vec![body, next]))?;
+                        }
+                    }
+                }
+                (0..*min).try_fold(at, |at, _| {
+                    // (a repeated empty text is no state, and yet a turn)
+                    crate::util::paced(1);
+                    self.add(n, at)
+                })
+            }
+        }
+    }
+
+    /// Whether the states of the automaton in all states of the deterministic one are fewer than `most`.
+    fn determinizes(&self, most: usize) -> bool {
+        // the characters no class tells apart, as the classes that hold them
+        let mut ends: Vec<u32> = self.classes.iter().flatten().flat_map(|r| [r.0, r.1 + 1]).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let mut kinds: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut held: Vec<Vec<u32>> = vec![Vec::new(); self.classes.len()];
+        for c in ends {
+            crate::util::paced(self.classes.len());
+            let classes = self.classes.iter().enumerate();
+            let of: Vec<u32> = classes
+                .filter(|(_, r)| {
+                    let at = r.partition_point(|r| r.1 < c);
+                    r.get(at).is_some_and(|r| r.0 <= c)
+                })
+                .map(|(i, _)| i as u32)
+                .collect();
+            let next = kinds.len() as u32;
+            if let std::collections::hash_map::Entry::Vacant(e) = kinds.entry(of) {
+                e.key().iter().for_each(|&i| held[i as usize].push(next));
+                e.insert(next);
+            }
+        }
+        let first: Rc<[u32]> = [self.start].into();
+        let mut seen = HashSet::from([first.clone()]);
+        let mut left = vec![first];
+        let (mut spent, mut single) = (0usize, true);
+        let mut marks = vec![0u32; self.states.len()];
+        let mut round = 0;
+        let mut open: Vec<u32> = Vec::new();
+        let mut to: Vec<(u32, u32)> = Vec::new();
+        while let Some(set) = left.pop() {
+            spent += set.len();
+            single &= set.len() < 2;
+            // (one that is deterministic as it is is left as it is)
+            if spent >= most && !single {
+                return false;
+            }
+            crate::memgov::made(set.len() * 4 + 64, "regexp");
+            round += 1;
+            open.extend_from_slice(&set);
+            to.clear();
+            while let Some(s) = open.pop() {
+                if std::mem::replace(&mut marks[s as usize], round) == round {
+                    continue;
+                }
+                crate::util::paced(1);
+                match &self.states[s as usize] {
+                    St::Char(c, next) => to.extend(held[*c as usize].iter().map(|k| (*k, *next))),
+                    St::Any(next) => open.extend_from_slice(next),
+                    St::End => {}
+                }
+            }
+            crate::util::paced(to.len());
+            to.sort_unstable();
+            to.dedup();
+            for one in to.chunk_by(|a, b| a.0 == b.0) {
+                let set: Rc<[u32]> = one.iter().map(|t| t.1).collect();
+                if seen.insert(set.clone()) {
+                    left.push(set);
+                }
+            }
+        }
+        true
+    }
+}
+
 struct Parser<'a> {
     src: &'a str,
     chars: Vec<char>,
@@ -1229,7 +1577,7 @@ mod tests {
         ];
         for p in patterns {
             for ci in [false, true] {
-                let m = TermMatcher::regexp_with(p, ci, false).unwrap();
+                let m = TermMatcher::regexp_with(p, ci, false, EFFORT).unwrap();
                 let Kind::Regex(re, Some(_)) = &m.kind else {
                     panic!("no automaton for {p}")
                 };
@@ -1266,7 +1614,7 @@ mod tests {
         for _ in 0..400 {
             let pattern: String = (0..next(5)).map(|_| parts[next(parts.len())]).collect();
             let fast = TermMatcher::regexp(&pattern, false).unwrap();
-            let slow = TermMatcher::regexp_with(&pattern, false, false).unwrap();
+            let slow = TermMatcher::regexp_with(&pattern, false, false, EFFORT).unwrap();
             assert!(matches!(slow.kind, Kind::Regex(..)));
             globs += matches!(fast.kind, Kind::Glob(_)) as u32;
             assert_eq!(fast.literal_prefix(), slow.literal_prefix(), "{pattern:?}");
@@ -1489,6 +1837,78 @@ mod tests {
         assert!(TermMatcher::regexp(&"a".repeat(MAX_REGEX_LENGTH + 1), false).is_err());
         // a pattern whose automaton would be huge is refused, not compiled
         let e = TermMatcher::regexp("((a|b|c|d){1000}){1000}", false).unwrap_err();
-        assert_eq!(e.typ, "too_complex_to_determinize_exception");
+        assert!(e.reason.contains("effort"), "{}", e.reason);
+    }
+
+    /// Patterns are refused where Elasticsearch 9.5.7 refuses them (asked from it).
+    #[test]
+    fn automata_that_grow_too_large_are_refused() {
+        let ok = |p: &str, effort: i64| match TermMatcher::regexp_within(p, false, effort) {
+            Ok(_) => true,
+            Err(e) => {
+                assert!(e.status == 400 && e.reason.contains("effort"), "{p}: {}", e.reason);
+                false
+            }
+        };
+        for (p, up_to) in [
+            ("(a|b)*a(a|b){N}", 12),
+            ("[ab]*a[ab]{N}", 12),
+            (".*a.{N}", 12),
+            ("(a?){N}", 300),
+        ] {
+            assert!(ok(&p.replace('N', &up_to.to_string()), EFFORT), "{p}");
+            let more = if up_to == 300 { 500 } else { up_to + 1 };
+            assert!(!ok(&p.replace('N', &more.to_string()), EFFORT), "{p}");
+        }
+        assert!(!ok("(a|b)*a(a|b){500}", EFFORT));
+        for p in [
+            "(abc){900}",
+            "(ab|a|b)*",
+            "(.*a){20}",
+            "(a*)*b",
+            "a{1,900}",
+            "(a|ab|abc){200}",
+        ] {
+            assert!(ok(p, EFFORT), "{p}");
+        }
+        let six = "(a|b)*a(a|b){6}";
+        assert!([0, 1, 5, 50, -1].iter().all(|n| !ok(six, *n)) && ok(six, 100));
+        assert!(ok("abc", 0));
+    }
+
+    /// Characters after a star are counted, not tried from every place.
+    #[test]
+    fn many_single_characters_after_a_star() {
+        let long = "a".repeat(32_000) + "b";
+        let marks = "?".repeat(8000);
+        for (p, found) in [
+            (format!("*{marks}b"), true),
+            (format!("*{marks}c?"), false),
+            (format!("*a{marks}c?"), false),
+            (format!("*{marks}*a{marks}b*{marks}"), false),
+        ] {
+            let m = TermMatcher::wildcard(&p, false);
+            let began = std::time::Instant::now();
+            assert_eq!(m.is_match(&long), found, "{}", &p[..20.min(p.len())]);
+            assert!(began.elapsed().as_secs() < 5);
+        }
+        for (p, t, found) in [
+            ("*?b", "ab", true),
+            ("*?b", "b", false),
+            ("*??*b", "\u{e9}\u{1f600}b", true),
+            ("*??*b", "\u{e9}b", false),
+            ("a*?*?", "abc", true),
+            ("a*?*?", "ab", false),
+            ("*a?c", "xabcabc", true),
+            ("*a?c*?", "abcabc", true),
+            ("*a?c*?", "xxabc", false),
+        ] {
+            assert_eq!(TermMatcher::wildcard(p, false).is_match(t), found, "{p} {t}");
+            assert_eq!(
+                TermMatcher::wildcard(p, true).is_match(&t.to_uppercase()),
+                found,
+                "{p} {t}"
+            );
+        }
     }
 }

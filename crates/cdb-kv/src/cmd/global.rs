@@ -96,43 +96,34 @@ pub fn dbsize(c: &mut Ctx, _a: &[Bytes]) -> Reply {
 }
 
 pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
-    let now = c.now;
-    if dbs::used() {
-        // (a random key of this database: one of them, picked from a list)
-        let db = c.db;
-        let ks: Vec<Bytes> =
-            c.lk.shards()
-                .flat_map(|g| {
-                    g.all()
-                        .filter(|e| dbs::of(&e.key) == db && !e.expired(now))
-                        .map(|e| dbs::user(&e.key).to_vec())
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-        if ks.is_empty() {
-            return Reply::Nil;
-        }
-        return Reply::Bulk(ks[(crate::rand_u64() % ks.len() as u64) as usize].clone());
-    }
-    let total: usize = c.lk.shards().map(|g| g.count).sum();
+    let (now, db, used) = (c.now, c.db, dbs::used());
+    let there = |g: &crate::db::Shard| if used { g.keys_of(db).0 } else { g.count };
+    let total: usize = c.lk.shards().map(|g| there(g)).sum();
     if total == 0 {
         return Reply::Nil;
     }
-    for _ in 0..100 {
-        let r = crate::rand_u64();
-        let i = Db::shard_of(r);
-        let g = c.lk.shards().nth(i);
-        let Some(g) = g else { continue };
-        if g.count == 0 {
-            continue;
-        }
-        if let Some(e) = g.at_or_after(r) {
-            if !e.expired(now) {
-                return Reply::Bulk(e.key.clone());
+    let mine = |e: &&crate::db::Entry| !e.expired(now) && (!used || dbs::of(&e.key) == db);
+    // (a shard as often as it has keys)
+    for _ in 0..20 {
+        let mut at = crate::rand_below(total);
+        let g = c.lk.shards().find(|g| match at.checked_sub(there(g)) {
+            Some(left) => {
+                at = left;
+                false
             }
+            None => true,
+        });
+        let Some(g) = g else { break };
+        // (those of the other databases, and the expired ones, are passed)
+        if let Some(e) = g.from_random(crate::rand_u64()).take(1000).find(mine) {
+            return Reply::bulk(dbs::user(&e.key));
         }
     }
-    Reply::Nil
+    // (nearly all have expired)
+    let e =
+        c.lk.shards()
+            .find_map(|g| g.all().find(mine).map(|e| dbs::user(&e.key).to_vec()));
+    Reply::opt(e)
 }
 
 /// The hash of this key leaves its index. What went made room for less than a copy of its key takes, where the keys are

@@ -26,7 +26,8 @@ pub enum Val {
 
 #[derive(Clone, Debug)]
 enum E {
-    Num(f64),
+    /// `true`: an integer
+    Num(f64, bool),
     Str(String),
     Bool(bool),
     Null,
@@ -126,10 +127,73 @@ impl Op {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program {
     e: E,
+    /// there are divisions of fields or parameters, which are whole when both sides are
+    open: bool,
+    /// the parameters that are integers
+    whole: Vec<String>,
 }
+
+/// Numbers here are all `f64`, while Painless divides two integers as integers: marks the divisions of integers in `e`.
+/// `param`, `field`: whether a parameter, and the values of a field, are integers. Whether `e` is one itself.
+/// `open`: set when a division is left.
+fn settle(e: &mut E, param: &dyn Fn(&str) -> bool, field: &dyn Fn(&str) -> bool, open: &mut bool) -> bool {
+    let mut of = |x: &mut E| settle(x, param, field, open);
+    match e {
+        E::Num(_, whole) => *whole,
+        E::DocSize(_) => true,
+        E::Param(p) => param(p),
+        E::Doc(f) | E::DocList(f) => field(f),
+        E::Un(_, x) => of(x),
+        E::Bin(op, a, b) => {
+            let whole = of(a) & of(b);
+            match op {
+                Op::Add | Op::Sub | Op::Mul => whole,
+                Op::Div | Op::Rem if whole => {
+                    let division = std::mem::replace(e, E::Null);
+                    *e = E::Call(INTEGER.to_string(), vec![division]);
+                    true
+                }
+                Op::Div | Op::Rem => {
+                    *open = true;
+                    false
+                }
+                _ => false,
+            }
+        }
+        E::Tern(c, a, b) => {
+            of(c);
+            of(a) & of(b)
+        }
+        // (marked before, with all that is in it)
+        E::Call(f, _) if f == INTEGER => true,
+        // (the functions of `Math` take and return doubles, `round` returns a long)
+        E::Call(f, args) => {
+            args.iter_mut().for_each(|a| {
+                of(a);
+            });
+            f == "__trunc" || f == "round"
+        }
+        E::VecFn(_, x, _) | E::VecElem(_, x) => {
+            of(x);
+            false
+        }
+        E::GeoDecay(g) => {
+            g.args.iter_mut().for_each(|a| {
+                of(a);
+            });
+            false
+        }
+        E::Str(_) | E::Bool(_) | E::Null | E::DocOr0(_) | E::DocGeo(..) | E::DocHas(_) | E::Score | E::VecMag(_) => {
+            false
+        }
+    }
+}
+
+/// The name of the call around a division of two integers.
+const INTEGER: &str = "__integer";
 
 /// What a script sees of the document it runs on.
 pub trait DocView {
@@ -364,25 +428,8 @@ impl Parser {
         }
         Ok((c, hc))
     }
-    /// Whether the expression just parsed from token `start` has an integer type: an integer literal (maybe
-    /// negated), an `(int)` / `(long)` cast, or integer arithmetic (both wrapped in `__trunc`).
-    fn int_typed(&self, e: &E, start: usize) -> bool {
-        // the `expression` language computes in doubles only
-        if self.expression {
-            return false;
-        }
-        let literal = |k: usize| self.ints.get(k) == Some(&true);
-        match e {
-            E::Num(_) => self.i == start + 1 && literal(start),
-            E::Un('-', x) if matches!(**x, E::Num(_)) => self.i == start + 2 && literal(start + 1),
-            E::Call(f, _) => f == "__trunc",
-            _ => false,
-        }
-    }
     fn bin(&mut self, min: u8) -> EsResult<Parsed> {
-        let start = self.i;
         let (mut lhs, mut h) = self.unary()?;
-        let mut lhs_int = self.int_typed(&lhs, start);
         while let Some(T::Op(o)) = self.t.get(self.i) {
             let Some(op) = Op::parse(o) else { break };
             let p = op.prec();
@@ -391,21 +438,8 @@ impl Parser {
                 break;
             }
             self.i += 1;
-            let rstart = self.i;
             let (rhs, hr) = self.bin(p)?;
-            let rhs_int = self.int_typed(&rhs, rstart);
             (lhs, h) = node(E::Bin(op, Box::new(lhs), Box::new(rhs)), 1 + h.max(hr))?;
-            // integer arithmetic stays integer, and integer division truncates toward zero, as in Java
-            lhs_int = lhs_int && rhs_int && matches!(op, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem);
-            // (sums, differences and products of integers are already whole: only division truncates)
-            if lhs_int && matches!(op, Op::Div | Op::Rem) {
-                (lhs, h) = node(E::Call("__trunc".to_string(), vec![lhs]), h + 1)?;
-            }
-        }
-        // mark a whole integer expression once, so that a later division by it (`(a + b) / 2`) truncates
-        // (one extra frame per parenthesised group, not counted toward the height limit)
-        if lhs_int && matches!(lhs, E::Bin(..)) {
-            lhs = E::Call("__trunc".to_string(), vec![lhs]);
         }
         Ok((lhs, h))
     }
@@ -447,7 +481,7 @@ impl Parser {
             return Ok(parsed);
         };
         match index {
-            E::Num(0.0) => Ok((E::Doc(f.clone()), 1)),
+            E::Num(0.0, _) => Ok((E::Doc(f.clone()), 1)),
             _ => Err(unsupported("an index other than 0 into the values of a field")),
         }
     }
@@ -462,7 +496,7 @@ impl Parser {
             ));
         };
         let args = [origin, scale, offset, decay];
-        let constant = args.iter().all(|a| matches!(a, E::Param(_) | E::Num(_) | E::Str(_)));
+        let constant = args.iter().all(|a| matches!(a, E::Param(_) | E::Num(..) | E::Str(_)));
         node(
             E::GeoDecay(Box::new(GeoDecay {
                 args,
@@ -510,8 +544,8 @@ impl Parser {
                 if c == ")" && matches!(t.as_str(), "double" | "float" | "int" | "long" | "def" | "List") {
                     let int = matches!(t.as_str(), "int" | "long");
                     let mark = match (self.marks, t.as_str()) {
-                        (Marks::Doubles, "double" | "float") => Some("__double"),
                         (Marks::Places, _) => Some("__cast"),
+                        (_, "double" | "float") => Some("__double"),
                         _ => None,
                     };
                     self.i += 2;
@@ -538,9 +572,9 @@ impl Parser {
         self.i += 1;
         let leaf = match tok {
             T::Num(n) if self.marks == Marks::Doubles && self.ints.get(self.i - 1) == Some(&false) => {
-                Ok(E::Call("__double".to_string(), vec![E::Num(n)]))
+                Ok(E::Call("__double".to_string(), vec![E::Num(n, false)]))
             }
-            T::Num(n) => Ok(E::Num(n)),
+            T::Num(n) => Ok(E::Num(n, self.ints.get(self.i - 1) == Some(&true))),
             T::Str(s) => Ok(E::Str(s)),
             T::Id(id) => match id.as_str() {
                 "true" => Ok(E::Bool(true)),
@@ -550,7 +584,7 @@ impl Parser {
                     let place = self.at.get(self.i).copied();
                     let param = |name: String| match (self.marks, place) {
                         (Marks::Places, Some(at)) => {
-                            E::Call("__at".to_string(), vec![E::Param(name), E::Num(at as f64)])
+                            E::Call("__at".to_string(), vec![E::Param(name), E::Num(at as f64, true)])
                         }
                         _ => E::Param(name),
                     };
@@ -635,10 +669,12 @@ impl Parser {
                             return Ok((E::DocSize(f), 1));
                         }
                         "length" => return Ok((E::DocSize(f), 1)),
-                        "empty" => return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2),
+                        "empty" => {
+                            return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0, true))), 2)
+                        }
                         "isEmpty" => {
                             call(self)?;
-                            return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0))), 2);
+                            return node(E::Bin(Op::Eq, Box::new(E::DocSize(f)), Box::new(E::Num(0.0, true))), 2);
                         }
                         "lat" | "lon" => return Ok((E::DocGeo(f, member == "lat", self.expression), 1)),
                         "get" => {
@@ -687,6 +723,11 @@ impl Parser {
                         _ => return Err(unsupported("Math")),
                     };
                     self.i += 1;
+                    match f.as_str() {
+                        "PI" => return Ok((E::Num(std::f64::consts::PI, false), 1)),
+                        "E" => return Ok((E::Num(std::f64::consts::E, false), 1)),
+                        _ => {}
+                    }
                     let (args, h) = self.args()?;
                     return node(E::Call(f, args), h + 1);
                 }
@@ -731,9 +772,14 @@ pub fn compile(src: &str) -> EsResult<Program> {
 
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
-    Ok(Program {
+    let mut out = Program {
         e: expression_of(src, expression, Marks::None)?,
-    })
+        // (the `expression` language computes in doubles only)
+        open: !expression,
+        whole: Vec::new(),
+    };
+    out.settle(&|_| false);
+    Ok(out)
 }
 
 fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
@@ -791,14 +837,18 @@ impl Doubles {
     /// A result of the script; `field` tells whether the values of a field are floating-point numbers.
     pub fn json(&self, v: &Val, field: &dyn Fn(&str) -> bool) -> J {
         match v {
-            Val::Num(x) if self.always || self.is(&self.e, field) => J::from(*x),
+            Val::Num(x) if self.always || self.is(&self.e, field) => match x {
+                x if x.is_finite() => J::from(*x),
+                x if x.is_nan() => J::from("NaN"),
+                x => J::from(if *x > 0.0 { "Infinity" } else { "-Infinity" }),
+            },
             other => other.to_json(),
         }
     }
 
     fn is(&self, e: &E, field: &dyn Fn(&str) -> bool) -> bool {
         match e {
-            E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::DocSize(_) | E::DocHas(_) => false,
+            E::Num(..) | E::Str(_) | E::Bool(_) | E::Null | E::DocSize(_) | E::DocHas(_) => false,
             E::Param(p) => self.params.contains(p),
             E::Doc(f) | E::DocOr0(f) | E::DocList(f) => field(f),
             E::DocGeo(..) | E::GeoDecay(_) | E::Score | E::VecFn(..) | E::VecMag(_) | E::VecElem(..) => true,
@@ -847,6 +897,33 @@ fn truthy(v: &Val) -> EsResult<bool> {
 }
 
 impl Program {
+    /// Divides integers as integers where both sides are; `field`: whether the values of a field are.
+    fn settle(&mut self, field: &dyn Fn(&str) -> bool) {
+        if std::mem::take(&mut self.open) {
+            let whole = &self.whole;
+            settle(&mut self.e, &|p| whole.iter().any(|w| w == p), field, &mut self.open);
+        }
+    }
+
+    /// Tells that the parameters `names` are integers.
+    pub fn integers(&mut self, names: impl Iterator<Item = String>) {
+        self.whole.extend(names);
+        self.settle(&|_| false);
+    }
+
+    /// The program for the fields of a mapping: see [`Program::settle`].
+    pub fn over(&self, mapping: &crate::mapping::Mapping) -> std::borrow::Cow<'_, Program> {
+        if !self.open {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut out = self.clone();
+        out.settle(&|f| {
+            let ty = mapping.get(f).map(|f| &f.ty);
+            ty.is_some_and(|t| t.is_integer())
+        });
+        std::borrow::Cow::Owned(out)
+    }
+
     pub fn eval(&self, params: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         ev(&self.e, params, doc)
     }
@@ -900,7 +977,7 @@ impl Program {
                         out.push(f.clone());
                     }
                 }
-                E::Num(_) | E::Str(_) | E::Bool(_) | E::Null | E::Param(_) | E::Score => {}
+                E::Num(..) | E::Str(_) | E::Bool(_) | E::Null | E::Param(_) | E::Score => {}
             }
         }
         let mut out = Vec::new();
@@ -976,7 +1053,10 @@ impl Script {
 /// `{"source": "...", "params": {...}}` or a bare string → compiled script and its parameters.
 pub fn parse_script(v: &J) -> EsResult<(Program, HashMap<String, Val>)> {
     let s = Source::parse(v)?;
-    Ok((s.compile()?, s.params))
+    let mut prog = s.compile()?;
+    let given = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
+    prog.integers(given.filter(|(_, x)| x.is_i64() || x.is_u64()).map(|(k, _)| k.clone()));
+    Ok((prog, s.params))
 }
 
 /// A script as it is given in a request.
@@ -1022,7 +1102,9 @@ impl Source {
     /// The runtime error `e` of the last of `runs` (the variables of each run, in order) as Elasticsearch
     /// prints it: with the script, the place in it, and the Java exception behind it. A failure this does not
     /// trace has an empty `script_stack`, no place and our reason.
-    pub fn runtime_error(&self, runs: impl Iterator<Item = HashMap<String, Val>>, e: EsError) -> EsError {
+    ///
+    /// `runs` shows the variables of one run after another until it is told to stop.
+    pub fn runtime_error(&self, runs: impl FnOnce(&mut See<'_>), e: EsError) -> EsError {
         if e.typ != "script_exception" {
             return e;
         }
@@ -1058,10 +1140,16 @@ impl Source {
         out
     }
 
-    fn trace(&self, runs: impl Iterator<Item = HashMap<String, Val>>) -> Option<Failed> {
+    fn trace(&self, runs: impl FnOnce(&mut See<'_>)) -> Option<Failed> {
         let e = expression_of(&self.text, false, Marks::Places).ok()?;
         let mut t = Trace::default();
-        let (operand, at) = runs.into_iter().find_map(|p| t.run(&e, &p).err())??;
+        let mut failed = None;
+        runs(&mut |p| {
+            crate::util::paced(64);
+            failed = t.run(&e, p).err();
+            failed.is_none()
+        });
+        let (operand, at) = failed??;
         // (places are counted in UTF-16 units; the script is one statement, up to its end)
         let units = |chars: usize| self.text.chars().take(chars).map(char::len_utf16).sum::<usize>();
         let snippet = self.text.trim_start();
@@ -1071,6 +1159,19 @@ impl Source {
             start: units(self.text.chars().count() - snippet.chars().count()),
             snippet: snippet.to_string(),
         })
+    }
+}
+
+/// Takes the variables of a run of a script; `false`: no more are needed.
+pub type See<'a> = dyn FnMut(&HashMap<String, Val>) -> bool + 'a;
+
+/// Sets a variable of a script.
+pub fn set_var(vars: &mut HashMap<String, Val>, name: &str, v: Val) {
+    match vars.get_mut(name) {
+        Some(old) => *old = v,
+        None => {
+            vars.insert(name.to_string(), v);
+        }
     }
 }
 
@@ -1096,7 +1197,7 @@ impl Trace {
     fn run(&mut self, e: &E, p: &HashMap<String, Val>) -> Result<Val, Option<(&'static str, usize)>> {
         let eval = |e: &E| ev(e, p, &NoDoc).map_err(|_| None);
         let known = |v: Val| match v {
-            Val::Num(x) => Ok(E::Num(x)),
+            Val::Num(x) => Ok(E::Num(x, false)),
             Val::Str(s) => Ok(E::Str(s)),
             Val::Bool(b) => Ok(E::Bool(b)),
             Val::Null => Ok(E::Null),
@@ -1163,7 +1264,7 @@ fn untyped(e: &E) -> bool {
 fn last_place(e: &E) -> Option<usize> {
     match e {
         E::Call(f, args) if f == "__at" => match &args[1] {
-            E::Num(at) => Some(*at as usize),
+            E::Num(at, _) => Some(*at as usize),
             _ => None,
         },
         E::Un(_, x) => last_place(x),
@@ -1373,6 +1474,29 @@ enum Math {
     Floor,
     Ceil,
     Trunc,
+    /// a quotient of two integers: none when it was divided by zero
+    Integer,
+    Unary(fn(f64) -> f64),
+}
+
+pub(crate) fn unary_math(name: &str) -> Option<fn(f64) -> f64> {
+    Some(match name {
+        "sin" => f64::sin,
+        "cos" => f64::cos,
+        "tan" => f64::tan,
+        "asin" => f64::asin,
+        "acos" => f64::acos,
+        "atan" => f64::atan,
+        "sinh" => f64::sinh,
+        "cosh" => f64::cosh,
+        "tanh" => f64::tanh,
+        "cbrt" => f64::cbrt,
+        "expm1" => f64::exp_m1,
+        "log1p" => f64::ln_1p,
+        "toRadians" => f64::to_radians,
+        "toDegrees" => f64::to_degrees,
+        _ => return None,
+    })
 }
 
 fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<FastCol>, depth: usize) -> Option<F> {
@@ -1381,7 +1505,7 @@ fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<Fast
     }
     let sub = |x: &E| fast_node(x, p, cols, depth + 1).map(Box::new);
     Some(match e {
-        E::Num(n) => F::C(*n),
+        E::Num(n, _) => F::C(*n),
         E::Param(n) => match p.get(n) {
             Some(Val::Num(x)) => F::C(*x),
             _ => return None,
@@ -1418,7 +1542,9 @@ fn fast_node(e: &E, p: &HashMap<String, Val>, cols: &dyn Fn(&str) -> Option<Fast
                 "floor" => Math::Floor,
                 "ceil" => Math::Ceil,
                 "__trunc" => Math::Trunc,
-                _ => return None,
+                INTEGER => Math::Integer,
+                "__double" => return fast_node(args.first()?, p, cols, depth + 1),
+                other => Math::Unary(unary_math(other)?),
             };
             let a = args
                 .iter()
@@ -1530,6 +1656,11 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
                     Math::Floor => v.floor(),
                     Math::Ceil => v.ceil(),
                     Math::Trunc => v.trunc(),
+                    Math::Integer => {
+                        ok[i] &= v.is_finite();
+                        v.trunc()
+                    }
+                    Math::Unary(f) => f(*v),
                 };
             }
             x
@@ -1590,6 +1721,9 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
                 Math::Floor => a[0].floor(),
                 Math::Ceil => a[0].ceil(),
                 Math::Trunc => a[0].trunc(),
+                Math::Integer if !a[0].is_finite() => return None,
+                Math::Integer => a[0].trunc(),
+                Math::Unary(f) => f(a[0]),
             }
         }
     })
@@ -1597,7 +1731,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
 
 fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
     Ok(match e {
-        E::Num(n) => Val::Num(*n),
+        E::Num(n, _) => Val::Num(*n),
         E::Str(s) => Val::Str(s.clone()),
         E::Bool(b) => Val::Bool(*b),
         E::Null => Val::Null,
@@ -1683,7 +1817,12 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
                 "__trunc" => g(0).trunc(),
-                other => return Err(unsupported(&format!("Math.{other}"))),
+                "__double" => g(0),
+                INTEGER if !g(0).is_finite() => {
+                    return Err(EsError::new(400, "script_exception", "runtime error: / by zero"))
+                }
+                INTEGER => g(0).trunc(),
+                other => unary_math(other).ok_or_else(|| unsupported(&format!("Math.{other}")))?(g(0)),
             })
         }
     })
@@ -1702,7 +1841,15 @@ mod tests {
             let vars = |r: &J| Source::parse(&json!({"source": "1", "params": r})).unwrap().params;
             let prog = s.compile().unwrap();
             let e = runs.iter().find_map(|r| prog.eval(&vars(r), &NoDoc).err()).unwrap();
-            J::Object(s.runtime_error(runs.iter().map(vars), e).cause())
+            J::Object(
+                s.runtime_error(
+                    |see| {
+                        let _ = runs.iter().map(vars).all(|v| see(&v));
+                    },
+                    e,
+                )
+                .cause(),
+            )
         };
         let null = json!({"d": null, "e": 1});
         assert_eq!(
@@ -1775,6 +1922,8 @@ mod tests {
         assert_eq!(ev("7.0 / 2"), Val::Num(3.5));
         assert_eq!(ev("(int) 2.7"), Val::Num(2.0));
         assert_eq!(ev("(1 + 2 * 3) / 2 + 0.5"), Val::Num(3.5));
+        assert_eq!(ev("0.5 + Math.atan(Math.log(1)) / Math.PI"), Val::Num(0.5));
+        assert_eq!(ev("Math.toDegrees(Math.acos(-1))"), Val::Num(180.0));
         assert_eq!(
             compile_lang("7 / 2", true).unwrap().eval(&p, &none).unwrap(),
             Val::Num(3.5)

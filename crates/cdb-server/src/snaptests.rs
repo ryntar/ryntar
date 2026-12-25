@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ servers and stores
 
-struct Dir(PathBuf);
+pub(crate) struct Dir(pub(crate) PathBuf);
 impl Dir {
-    fn new(tag: &str) -> Dir {
+    pub(crate) fn new(tag: &str) -> Dir {
         let d = std::env::temp_dir().join(format!("snapt-{tag}-{}", util::new_id()));
         std::fs::create_dir_all(&d).unwrap();
         Dir(d)
@@ -35,6 +35,10 @@ impl Drop for Dir {
 fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
     // (with fsync off: a crash here is a process that stops, not a power failure)
     let fs = cdb_format::storage::LocalFs::with_options(dir, false, false).unwrap();
+    server_on(Arc::new(fs), ingest)
+}
+
+fn server_on(fs: Arc<dyn cdb_format::Storage>, ingest: usize) -> Arc<Server> {
     let budget = cdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, ingest);
     let cache = cdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
@@ -43,14 +47,14 @@ fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
         cluster_name: "t".into(),
         node_name: "n".into(),
     };
-    let s = Arc::new(Server::new(conf, Arc::new(fs), cache, pool, budget));
+    let s = Arc::new(Server::new(conf, fs, cache, pool, budget));
     s.load_catalog().unwrap();
     crate::snaprestore::sweep_local(&s).unwrap();
     crate::snapshot::start(&s, Arc::default());
     s
 }
 
-fn server(dir: &Path) -> Arc<Server> {
+pub(crate) fn server(dir: &Path) -> Arc<Server> {
     server_with(dir, 256 << 20)
 }
 
@@ -278,6 +282,94 @@ fn restored(s: &Server, repo: &str, snap: &str, index: &str) -> BTreeMap<String,
     c
 }
 
+/// A segment that could not be written leaves no files: a full disk is not filled further by every attempt.
+#[test]
+fn a_failed_build_leaves_no_files() {
+    let d = Dir::new("full");
+    let fs: Arc<dyn cdb_format::Storage> = Arc::new(cdb_format::LocalFs::with_options(&d.0, false, false).unwrap());
+    let faulty = Arc::new(cdb_format::FaultyStorage::new(fs.clone(), i64::MAX));
+    let s = server_on(faulty.clone(), 256 << 20);
+    let map =
+        json!({"settings": {"index.refresh_interval": "-1"}, "mappings": {"properties": {"t": {"type": "text"}}}});
+    good(&s, "PUT", "/a", map);
+    let uuid = s.cat().indices["a"].uuid.clone();
+    let segments = || -> Vec<String> {
+        let all = fs.list(&format!("{uuid}/0/")).unwrap();
+        all.into_iter().filter(|f| f.contains("/seg-")).collect()
+    };
+    let put = |from: usize| {
+        for i in from..from + 200 {
+            let t: String = (0..40).map(|k| format!("w{} ", i * k)).collect();
+            good(&s, "PUT", &format!("/a/_doc/{i}"), json!({"t": t}));
+        }
+    };
+    put(0);
+    good(&s, "POST", "/a/_refresh", J::Null);
+    let first = segments();
+    assert!(!first.is_empty());
+    put(1000);
+    let mut failed = 0;
+    for room in [0, 100, 1000, 5000, 20_000] {
+        faulty.set_disk_full_mode(true, room);
+        if call(&s, "POST", "/a/_refresh", J::Null).1["_shards"]["failed"] != 0 {
+            failed += 1;
+            assert_eq!(segments(), first, "room {room}");
+        }
+    }
+    assert!(failed >= 2, "{failed}");
+    faulty.set_disk_full_mode(false, i64::MAX);
+    // (after several failures an attempt is made only every few seconds)
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while call(&s, "POST", "/a/_refresh", J::Null).1["_shards"]["failed"] != 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(good(&s, "GET", "/a/_count", J::Null)["count"], 400);
+    // a merge that finds no room keeps its sources
+    let two = segments();
+    faulty.set_disk_full_mode(true, 5000);
+    let (_, v) = call(&s, "POST", "/a/_forcemerge?max_num_segments=1", J::Null);
+    assert_ne!(v["_shards"]["failed"], 0, "{v}");
+    assert_eq!(segments(), two);
+    faulty.set_disk_full_mode(false, i64::MAX);
+    assert_eq!(good(&s, "GET", "/a/_count", J::Null)["count"], 400);
+}
+
+/// The deleted rows of a description are text, not a list of numbers; both are read.
+#[test]
+fn deleted_rows_in_a_description() {
+    let (d, rd) = (Dir::new("rows"), Dir::new("rows-repo"));
+    let s = server(&d.0);
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    good(&s, "PUT", "/a", json!({"settings": {"number_of_shards": 1}}));
+    bulk(&s, "a", 0..100, "one");
+    good(&s, "POST", "/a/_refresh", J::Null);
+    for i in [3, 50, 77] {
+        good(&s, "DELETE", &format!("/a/_doc/{i}"), J::Null);
+    }
+    good(&s, "POST", "/a/_refresh", J::Null);
+    let many = vec!["a"; 100_000].join(",");
+    let body = json!({"indices": many});
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", body);
+    let want = contents(&s, "a");
+    assert_eq!(want.len(), 97);
+    let mut v: J = serde_json::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    assert_eq!(restored(&s, "r", "s", "a"), want);
+    let mut texts = 0;
+    for f in v["payload"]["a"]["shards"][0]["segs"].as_array_mut().unwrap() {
+        if let Some(t) = f["deletes"].as_str() {
+            use base64::Engine;
+            texts += 1;
+            f["deletes"] = json!(base64::engine::general_purpose::STANDARD.decode(t).unwrap());
+        }
+    }
+    assert!(texts > 0);
+    st.put("snap-s.json", v.to_string().as_bytes()).unwrap();
+    assert_eq!(restored(&s, "r", "s", "a"), want);
+}
+
 // ------------------------------------------------------------------ the API
 
 #[test]
@@ -440,7 +532,12 @@ fn snapshot_api_on_a_single_node() {
         (Some("two"), Some(0))
     );
     assert!(page["next"].is_null());
-    let st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    // (it is in the repository a moment before it is no longer one that runs)
+    let mut st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    while st["snapshots"][0]["state"] == "STARTED" {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        st = good(&s, "GET", "/_snapshot/r/two/_status", J::Null);
+    }
     let st = &st["snapshots"][0];
     assert_eq!(
         (st["state"].as_str(), st["shards_stats"]["done"].as_u64()),
@@ -1900,6 +1997,7 @@ fn ordered(text: &str, all: bool) -> String {
 /// files of its own.
 #[test]
 fn words_from_files_are_in_the_snapshot() {
+    let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
     let (d, d2, rd, conf) = (
         Dir::new("anf"),
         Dir::new("anf2"),
@@ -1959,6 +2057,7 @@ fn words_from_files_are_in_the_snapshot() {
 /// byte but for what differs from run to run.
 #[test]
 fn es_recorded_answers() {
+    let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
     const ROOT: &str = "/tmp/snaprepo";
     let data: J = serde_json::from_str(include_str!("testdata/es_recorded_snapshots.json")).unwrap();
     let (d, repos) = (Dir::new("rec"), Dir::new("rec-repo"));

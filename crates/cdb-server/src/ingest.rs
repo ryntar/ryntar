@@ -6,6 +6,7 @@
 use crate::api::{body_json, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use crate::mustache::Escape;
 use serde_json::{json, Map, Value as J};
 
 /// Nested `pipeline` processors a document may go through.
@@ -41,12 +42,22 @@ const METADATA: [&str; 6] = ["_index", "_id", "_routing", "_version", "_version_
 /// Splits a path into the object it starts from (`_source`, or the document itself for metadata) and the
 /// keys below it.
 fn locate(path: &str) -> (bool, Vec<&str>) {
-    let path = path
-        .strip_prefix("_source.")
-        .or_else(|| path.strip_prefix("ctx."))
-        .unwrap_or(path);
-    let parts: Vec<&str> = path.split('.').collect();
-    (METADATA.contains(&parts[0]), parts)
+    let path = path.strip_prefix("_source.").unwrap_or(path);
+    // (dots at the end are nothing, as `String.split` has it)
+    let parts: Vec<&str> = path.trim_end_matches('.').split('.').collect();
+    let meta = METADATA.contains(&parts[0]) && (parts[0] != "_ingest" || parts.len() > 1);
+    (meta, parts)
+}
+
+/// Refuses a path that leads nowhere.
+fn check_path(path: &str) -> EsResult<()> {
+    if path.is_empty() {
+        return Err(failed("path cannot be null nor empty"));
+    }
+    if locate(path).1.iter().any(|p| p.is_empty()) {
+        return Err(failed(format!("path [{path}] is not valid")));
+    }
+    Ok(())
 }
 
 fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
@@ -62,10 +73,31 @@ fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
     Some(cur)
 }
 
+fn get_mut<'a>(doc: &'a mut J, path: &str) -> Option<&'a mut J> {
+    let (meta, parts) = locate(path);
+    let mut cur = if meta { doc } else { doc.get_mut("_source")? };
+    for p in parts {
+        cur = match cur {
+            J::Object(o) => o.get_mut(p)?,
+            J::Array(a) => a.get_mut(p.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
 /// The most levels a path or a value of a document may have: what is deeper could not be read again.
 const MAX_LEVELS: usize = 100;
 
 fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
+    put(doc, path, value).map_err(|e| e.0)
+}
+
+/// As [`set`]; what cannot be set is given back.
+fn put(doc: &mut J, path: &str, value: J) -> Result<(), Box<(EsError, J)>> {
+    if let Err(e) = check_path(path) {
+        return Err(Box::new((e, value)));
+    }
     let (meta, parts) = locate(path);
     let inner = if value.is_object() || value.is_array() {
         crate::util::depth(&value)
@@ -73,10 +105,11 @@ fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
         0
     };
     if parts.len() + inner > MAX_LEVELS {
-        return Err(failed(format!(
+        let e = failed(format!(
             "the field [{}...] would be nested deeper than [{MAX_LEVELS}] levels",
             path.chars().take(100).collect::<String>()
-        )));
+        ));
+        return Err(Box::new((e, value)));
     }
     let mut cur = if meta { doc } else { &mut doc["_source"] };
     for (i, p) in parts.iter().enumerate() {
@@ -94,17 +127,19 @@ fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
                 cur = next;
             }
             J::Array(a) => {
-                let idx: usize = p.parse().map_err(|_| {
-                    failed(format!(
+                let Ok(idx) = p.parse::<usize>() else {
+                    let e = failed(format!(
                         "[{p}] is not an integer, cannot be used as an index as part of path [{path}]"
-                    ))
-                })?;
+                    ));
+                    return Err(Box::new((e, value)));
+                };
                 let len = a.len();
-                let slot = a.get_mut(idx).ok_or_else(|| {
-                    failed(format!(
+                let Some(slot) = a.get_mut(idx) else {
+                    let e = failed(format!(
                         "[{idx}] is out of bounds for array with length [{len}] as part of path [{path}]"
-                    ))
-                })?;
+                    ));
+                    return Err(Box::new((e, value)));
+                };
                 if last {
                     *slot = value;
                     return Ok(());
@@ -112,14 +147,30 @@ fn set(doc: &mut J, path: &str, value: J) -> EsResult<()> {
                 cur = slot;
             }
             other => {
-                return Err(failed(format!(
+                let e = failed(format!(
                     "cannot set [{p}] with parent object of type [{}] as part of path [{path}]",
                     type_name(other)
-                )))
+                ));
+                return Err(Box::new((e, value)));
             }
         }
     }
     Ok(())
+}
+
+/// Adds a value to the list a field has; one value that is there becomes the first of a list.
+fn append(doc: &mut J, path: &str, value: J) -> EsResult<()> {
+    let there = match get(doc, path) {
+        None => return set(doc, path, value),
+        Some(v) => crate::util::json_heap(v),
+    };
+    crate::memgov::made(there, "<ingest>");
+    let list = match get(doc, path) {
+        Some(J::Array(a)) => a.iter().cloned().chain([value]).collect(),
+        Some(v) => vec![v.clone(), value],
+        None => vec![value],
+    };
+    set(doc, path, J::Array(list))
 }
 
 fn remove(doc: &mut J, path: &str) -> Option<J> {
@@ -134,11 +185,15 @@ fn remove(doc: &mut J, path: &str) -> Option<J> {
     }
     match cur {
         J::Object(o) => o.shift_remove(parts[parts.len() - 1]),
+        J::Array(a) => {
+            let i = parts[parts.len() - 1].parse::<usize>().ok()?;
+            (i < a.len()).then(|| a.remove(i))
+        }
         _ => None,
     }
 }
 
-fn type_name(v: &J) -> &'static str {
+pub(crate) fn type_name(v: &J) -> &'static str {
     match v {
         J::Null => "null",
         J::Bool(_) => "java.lang.Boolean",
@@ -178,53 +233,38 @@ fn text(v: &J) -> String {
 /// The longest text a template or another processor may make: as long as a request may be.
 const MAX_RENDERED: usize = 100 << 20;
 
-/// A template: `{{field}}` and `{{{field}}}` are replaced by the field's value.
-fn render(template: &str, doc: &J) -> String {
-    if !template.contains("{{") {
-        return template.to_string();
-    }
+/// The text of a template: a name is a field of the document, or of its metadata.
+fn render(template: &str, doc: &J) -> EsResult<String> {
+    render_as(template, doc, Escape::Json)
+}
+
+fn render_as(template: &str, doc: &J, escape: Escape) -> EsResult<String> {
     crate::memgov::made(template.len(), "<ingest>");
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let triple = rest[start..].starts_with("{{{");
-        let (open, close) = if triple { (3, "}}}") } else { (2, "}}") };
-        match rest[start + open..].find(close) {
-            Some(end) => {
-                let name = rest[start + open..start + open + end].trim();
-                if let Some(v) = get(doc, name) {
-                    let v = text(v);
-                    grows(out.len(), v.len());
-                    out.push_str(&v);
-                }
-                rest = &rest[start + open + end + close.len()..];
-            }
-            None => {
-                out.push_str(&rest[start..]);
-                rest = "";
-            }
-        }
+    if !template.contains("{{") {
+        return Ok(template.to_string());
     }
-    out.push_str(rest);
-    out
+    crate::mustache::render_in(template, vec![doc, &doc["_source"]], escape, MAX_RENDERED)
 }
 
 /// A configured value: strings are templates, the rest is taken as it is.
-fn render_value(v: &J, doc: &J) -> J {
-    match v {
-        J::String(s) => J::String(render(s, doc)),
-        J::Array(a) => J::Array(a.iter().map(|x| render_value(x, doc)).collect()),
-        J::Object(o) => J::Object(
-            o.iter()
-                .map(|(k, x)| {
-                    crate::memgov::made(k.len() + 128, "<ingest>");
-                    (k.clone(), render_value(x, doc))
-                })
-                .collect(),
+fn render_value(v: &J, doc: &J, escape: Escape) -> EsResult<J> {
+    Ok(match v {
+        J::String(s) => J::String(render_as(s, doc, escape)?),
+        J::Array(a) => J::Array(
+            a.iter()
+                .map(|x| render_value(x, doc, escape))
+                .collect::<EsResult<_>>()?,
         ),
+        J::Object(o) => {
+            let mut out = Map::new();
+            for (k, x) in o {
+                crate::memgov::made(k.len() + 128, "<ingest>");
+                out.insert(render_as(k, doc, escape)?, render_value(x, doc, escape)?);
+            }
+            J::Object(out)
+        }
         other => other.clone(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -242,11 +282,63 @@ enum Step {
 struct Cx<'a> {
     srv: &'a Server,
     depth: usize,
-    /// lists of processors inside one another now, those of called pipelines included
-    nested: &'a std::cell::Cell<usize>,
-    /// processors this document (of a simulation: the request) went through
-    ran: &'a std::cell::Cell<usize>,
+    /// the name of the pipeline
+    pipeline: &'a str,
+    run: &'a Run,
 }
+
+/// What a document (of a simulation: the request) went through.
+struct Run {
+    /// lists of processors inside one another now, those of called pipelines included
+    nested: std::cell::Cell<usize>,
+    /// processors so far
+    ran: std::cell::Cell<usize>,
+    /// when its time is over
+    until: std::time::Instant,
+    /// the document as conditions see it, until a processor may have changed it
+    seen: std::cell::RefCell<Option<crate::painless::V>>,
+    /// where the error that is on its way came from
+    origin: std::cell::RefCell<Option<Origin>>,
+}
+
+impl Run {
+    fn new() -> Run {
+        Run {
+            nested: Default::default(),
+            ran: Default::default(),
+            until: std::time::Instant::now() + MAX_TIME,
+            seen: Default::default(),
+            origin: Default::default(),
+        }
+    }
+}
+
+/// The processor that failed, for the handlers of the failure.
+struct Origin {
+    kind: String,
+    tag: Option<String>,
+    pipeline: String,
+}
+
+/// The time a document (of a simulation: the request) may take in its pipelines. Nothing of what they do takes that
+/// long but on purpose, or by mistake.
+const MAX_TIME: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+
+/// An error once the time of [`Cx::until`] is over.
+fn on_time(until: std::time::Instant) -> EsResult<()> {
+    if std::time::Instant::now() < until {
+        return Ok(());
+    }
+    let mut e = bad(format!(
+        "the document took more than [{}s] in its pipelines",
+        MAX_TIME.as_secs()
+    ));
+    e.typ = OUT_OF_TIME.into();
+    Err(e)
+}
+
+/// The type of the error of [`on_time`]: no `ignore_failure` or `on_failure` goes on after it.
+const OUT_OF_TIME: &str = "timeout_exception";
 
 /// More processors for one document are refused: `foreach` in `foreach` multiplies the lengths of lists.
 const MAX_RUN: usize = 5_000_000;
@@ -352,8 +444,9 @@ fn map_string(doc: &mut J, cfg: &J, kind: &str, f: impl Fn(&str) -> EsResult<J>)
 }
 
 /// A replacement string of Java's `Matcher.replaceAll` in the syntax of the regex crate: `$1` and `${name}`
-/// are groups (a group number takes digits only), a backslash makes the next character literal.
-fn java_replacement(java: &str) -> String {
+/// are groups (a group number takes the digits that make one of the `groups` there are), a backslash makes the next
+/// character literal.
+fn java_replacement(java: &str, groups: usize) -> String {
     let mut out = String::with_capacity(java.len() + 8);
     let mut chars = java.chars().peekable();
     while let Some(c) = chars.next() {
@@ -364,11 +457,17 @@ fn java_replacement(java: &str) -> String {
                 None => {}
             },
             '$' if chars.peek().is_some_and(|d| d.is_ascii_digit()) => {
-                out.push_str("${");
-                while let Some(d) = chars.next_if(|d| d.is_ascii_digit()) {
-                    out.push(d);
+                let mut n = 0;
+                let mut first = true;
+                while let Some(d) = chars.peek().and_then(|d| d.to_digit(10)) {
+                    let more = n * 10 + d as usize;
+                    if !first && more >= groups {
+                        break;
+                    }
+                    (n, first) = (more, false);
+                    chars.next();
                 }
-                out.push('}');
+                out.push_str(&format!("${{{n}}}"));
             }
             '$' if chars.peek() == Some(&'{') => out.push('$'),
             '$' => out.push_str("$$"),
@@ -400,6 +499,50 @@ pub(crate) fn cached_regex(pattern: &str) -> Result<cdb_common::sync::Arc<crate:
         c.insert(pattern.to_string(), re.clone(), bytes);
     }
     Ok(re)
+}
+
+/// What takes the characters `trim` (as in the brackets of an expression) from both ends of a text.
+pub(crate) fn trimmer(trim: &str) -> Result<cdb_common::sync::Arc<crate::util::Groups>, String> {
+    cached_regex(&format!("^[{trim}]+|[{trim}]+$")).map_err(|e| e.to_string())
+}
+
+fn trimmed(text: &str, by: Option<&crate::util::Groups>) -> String {
+    let Some(by) = by else { return text.to_string() };
+    let (mut out, mut at) = (String::new(), 0);
+    for m in by.get().find_iter(text) {
+        out.push_str(&text[at..m.start()]);
+        at = m.end();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The parts of a text as Java's `Pattern.split` gives them: at most `limit` (0: any number, without the empty ones at
+/// the end).
+fn java_split<'t>(re: &crate::util::Groups, text: &'t str, limit: usize) -> Vec<&'t str> {
+    let mut parts: Vec<&str> = Vec::new();
+    let (mut at, mut found) = (0, false);
+    for m in re.get().find_iter(text) {
+        // (no empty part before a match of nothing at the start)
+        if m.end() == 0 {
+            continue;
+        }
+        if limit > 0 && parts.len() + 1 == limit {
+            break;
+        }
+        // (its place here, then a value of its own)
+        crate::memgov::made(m.start() - at + 128, "<ingest>");
+        found = true;
+        parts.push(&text[at..m.start()]);
+        at = m.end();
+    }
+    parts.push(&text[at..]);
+    if limit == 0 && found {
+        while parts.last() == Some(&"") {
+            parts.pop();
+        }
+    }
+    parts
 }
 
 fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
@@ -439,14 +582,17 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
                 )))
             }
         },
-        "string" => J::String(s),
+        "string" => match v {
+            J::Array(_) | J::Object(_) => J::String(crate::mustache::text_of(v)),
+            _ => J::String(s),
+        },
         "auto" => {
             if let Ok(i) = s.trim().parse::<i64>() {
                 J::from(i)
             } else if let Ok(f) = s.trim().parse::<f64>() {
                 serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::String(s))
-            } else if s == "true" || s == "false" {
-                J::Bool(s == "true")
+            } else if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") {
+                J::Bool(s.eq_ignore_ascii_case("true"))
             } else {
                 J::String(s)
             }
@@ -466,113 +612,274 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
     })
 }
 
-/// `{{field}}`-less dissect: `%{a} %{b}` with literal delimiters; `%{}` and `%{?name}` skip, `%{+name}` appends.
-fn dissect(pattern: &str, input: &str, sep: &str) -> EsResult<Vec<(String, String)>> {
-    // split the pattern into literals and keys
-    let mut parts: Vec<(String, Option<String>)> = Vec::new();
-    let mut rest = pattern;
-    while !rest.is_empty() {
-        match rest.find("%{") {
-            Some(0) => {
-                let end = rest
-                    .find('}')
-                    .ok_or_else(|| bad("Unable to parse pattern: missing [}]"))?;
-                parts.push((String::new(), Some(rest[2..end].to_string())));
-                rest = &rest[end + 1..];
-            }
-            Some(i) => {
-                parts.push((rest[..i].to_string(), None));
-                rest = &rest[i..];
-            }
-            None => {
-                parts.push((rest.to_string(), None));
-                rest = "";
-            }
-        }
-    }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut pos = 0usize;
-    let mismatch = || {
-        EsError::new(
-            400,
-            "find_match",
-            format!("Unable to find match for dissect pattern: {pattern} against source: {input}"),
-        )
-    };
-    let mut i = 0;
-    while i < parts.len() {
-        match &parts[i] {
-            (lit, None) => {
-                if !input[pos..].starts_with(lit.as_str()) {
-                    return Err(mismatch());
-                }
-                pos += lit.len();
-            }
-            (_, Some(key)) => {
-                // the value runs up to the next literal (or to the end)
-                let next_lit = parts[i + 1..]
-                    .iter()
-                    .find_map(|p| p.1.is_none().then_some(p.0.as_str()));
-                let end = match (next_lit, parts.get(i + 1)) {
-                    (Some(lit), Some((_, None))) => pos + input[pos..].find(lit).ok_or_else(mismatch)?,
-                    (_, Some((_, Some(_)))) => {
-                        return Err(bad("Unable to parse pattern: two keys need a delimiter between them"))
-                    }
-                    _ => input.len(),
-                };
-                let value = &input[pos..end];
-                pos = end;
-                let key = key.trim_end_matches("->");
-                if let Some(name) = key.strip_prefix('+') {
-                    match out.iter_mut().find(|(k, _)| k == name) {
-                        Some((_, v)) => {
-                            v.push_str(sep);
-                            v.push_str(value);
-                        }
-                        None => out.push((name.to_string(), value.to_string())),
-                    }
-                } else if !key.is_empty() && !key.starts_with('?') {
-                    out.push((key.to_string(), value.to_string()));
-                }
-                // `->` swallows repeated delimiters after the value
-                if parts[i].1.as_deref().is_some_and(|k| k.ends_with("->")) {
-                    if let Some(lit) = next_lit.filter(|l| !l.is_empty()) {
-                        while input[pos..].starts_with(lit) && input[pos + lit.len()..].starts_with(lit) {
-                            pos += lit.len();
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    if pos != input.len() {
-        return Err(mismatch());
-    }
-    Ok(out)
-}
-
-/// The condition of a processor (`if`): a Painless expression over the document.
-fn condition(src: &str, doc: &J) -> EsResult<bool> {
-    let program = crate::painless::compile(src)?;
-    // ctx is the source with the metadata next to its fields, as in an ingest script
+/// The document as a script sees it: the fields with the metadata next to them.
+fn script_ctx(doc: &J) -> J {
     let mut ctx = doc["_source"].as_object().cloned().unwrap_or_default();
     for k in METADATA {
         if let Some(v) = doc.get(k) {
             ctx.insert(k.to_string(), v.clone());
         }
     }
-    match program
-        .run(vec![("ctx", crate::painless::V::from_json(&J::Object(ctx)))])?
-        .to_json()
-    {
+    J::Object(ctx)
+}
+
+/// Whether nothing in the text of a script can change what it is given. (`false`: it may be that something does.)
+fn only_reads(src: &str) -> bool {
+    let mut b = src.bytes().peekable();
+    let mut last = b' ';
+    while let Some(c) = b.next() {
+        let next = b.peek().copied().unwrap_or(b' ');
+        match c {
+            b'=' if next == b'=' => {
+                b.next();
+            }
+            b'=' if !matches!(last, b'!' | b'<' | b'>') => return false,
+            b'+' | b'-' if next == c => return false,
+            _ => {}
+        }
+        last = c;
+    }
+    const CHANGES: [&str; 17] = [
+        ".add",
+        ".put",
+        ".set",
+        ".remove",
+        ".clear",
+        ".sort",
+        ".replaceAll",
+        ".merge",
+        ".compute",
+        ".retain",
+        ".reverse",
+        ".shuffle",
+        ".swap",
+        ".fill",
+        ".pop",
+        ".push",
+        ".poll",
+    ];
+    // (a name may stand apart from its dot)
+    let src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    let shifts = src.contains("<<=") || src.contains(">>=");
+    !shifts && !CHANGES.iter().any(|c| src.contains(c)) && !src.contains("/*") && !src.contains("//")
+}
+
+/// The condition of a processor (`if`): a Painless expression over the document.
+fn condition(cond: &J, doc: &J, cx: &Cx<'_>) -> EsResult<bool> {
+    let def = match cond {
+        J::String(_) => std::borrow::Cow::Borrowed(cond),
+        _ => std::borrow::Cow::Owned(cx.srv.script_def(cond)?),
+    };
+    let (program, params) = crate::painless::parsed(&def)?;
+    let reads = only_reads(def.as_str().or_else(|| def["source"].as_str()).unwrap_or("="));
+    let kept = cx.run.seen.borrow().clone().filter(|_| reads);
+    let ctx = kept.unwrap_or_else(|| crate::painless::V::from_json(&script_ctx(doc)));
+    let before = (!reads).then(|| ctx.to_json());
+    let out = program.run(vec![
+        ("ctx", ctx.clone()),
+        ("params", crate::painless::V::from_json(&params)),
+    ]);
+    if before.is_some_and(|b| b != ctx.to_json()) {
+        return Err(EsError::new(
+            400,
+            "script_exception",
+            "runtime error: Mutating ingest documents in conditionals is not supported",
+        ));
+    }
+    if reads {
+        *cx.run.seen.borrow_mut() = Some(ctx);
+    }
+    match out?.to_json() {
         J::Bool(b) => Ok(b),
         other => Err(failed(format!("[if] must return a boolean, got [{other}]"))),
     }
 }
 
+/// JSON in a text. `strict`: nothing may follow it. A key may be there twice only where `twice` says so.
+fn json_of(text: &str, strict: bool, twice: bool) -> EsResult<J> {
+    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Value(bool);
+    impl<'de> DeserializeSeed<'de> for Value {
+        type Value = J;
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<J, D::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> Visitor<'de> for Value {
+        type Value = J;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_bool<E>(self, v: bool) -> Result<J, E> {
+            Ok(J::Bool(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<J, E> {
+            Ok(v.into())
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<J, E> {
+            Ok(v.into())
+        }
+        fn visit_f64<E>(self, v: f64) -> Result<J, E> {
+            Ok(v.into())
+        }
+        fn visit_str<E>(self, v: &str) -> Result<J, E> {
+            Ok(v.into())
+        }
+        fn visit_unit<E>(self) -> Result<J, E> {
+            Ok(J::Null)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<J, A::Error> {
+            let mut out = Vec::new();
+            while let Some(v) = a.next_element_seed(Value(self.0))? {
+                out.push(v);
+            }
+            Ok(J::Array(out))
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<J, A::Error> {
+            let mut out = Map::new();
+            while let Some(k) = a.next_key::<String>()? {
+                if !self.0 && out.contains_key(&k) {
+                    return Err(A::Error::custom(format!("Duplicate field '{k}'")));
+                }
+                let v = a.next_value_seed(Value(self.0))?;
+                out.insert(k, v);
+            }
+            Ok(J::Object(out))
+        }
+    }
+    if text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+        return Ok(J::Null);
+    }
+    let mut d = serde_json::Deserializer::from_str(text);
+    let v = Value(twice).deserialize(&mut d).map_err(|e| {
+        let (typ, why) = if e.is_eof() {
+            ("x_content_e_o_f_exception", "Unexpected end of file".to_string())
+        } else {
+            let why = e.to_string();
+            let why = why.rsplit_once(" at line ").map_or(why.as_str(), |w| w.0);
+            ("x_content_parse_exception", why.to_string())
+        };
+        EsError::new(400, typ, format!("[{}:{}] {why}", e.line(), e.column()))
+    })?;
+    // (a word that only begins like `true` is another one)
+    let start = text.trim_start();
+    let longer = |w: &&str| {
+        start
+            .strip_prefix(*w)
+            .is_some_and(|r| r.starts_with(char::is_alphanumeric))
+    };
+    if ["true", "false", "null"].iter().any(longer) {
+        let why = "Unrecognized token: was expecting a JSON value";
+        return Err(EsError::new(400, "x_content_parse_exception", why));
+    }
+    if strict && d.end().is_err() {
+        return Err(failed(format!(
+            "The input {text} is not valid JSON and the strict_json_parsing parameter is true"
+        )));
+    }
+    Ok(v)
+}
+
+/// Whether Java prints the value as the JSON it is: numbers, `true` and `null`, and lists of them.
+fn prints_as_json(v: &J) -> bool {
+    match v {
+        J::Array(a) => a.iter().all(prints_as_json),
+        J::Object(_) | J::String(_) => false,
+        _ => true,
+    }
+}
+
+/// `new` into `old`, objects into one another.
+fn merge_into(old: &mut J, new: J) {
+    match (old, new) {
+        (J::Object(o), J::Object(n)) => {
+            for (k, v) in n {
+                match o.get_mut(&k) {
+                    Some(there) => merge_into(there, v),
+                    None => {
+                        o.insert(k, v);
+                    }
+                }
+            }
+        }
+        (old, new) => *old = new,
+    }
+}
+
+/// The cells of a line of CSV, as Elasticsearch's `CsvParser` reads them, at most `most`.
+fn csv_cells(line: &str, sep: char, quote: char, trim: bool, most: usize) -> EsResult<Vec<String>> {
+    let blank = |c: char| trim && matches!(c, ' ' | '\t');
+    let mut cells = Vec::new();
+    let mut rest = line.char_indices().peekable();
+    while cells.len() < most {
+        while rest.next_if(|(_, c)| blank(*c) && *c != sep).is_some() {}
+        let mut cell = String::new();
+        let mut more = false;
+        if rest.next_if(|(_, c)| *c == quote).is_some() {
+            loop {
+                match rest.next() {
+                    None => return Err(failed("Unmatched quote")),
+                    Some((_, c)) if c != quote => cell.push(c),
+                    Some(_) if rest.next_if(|(_, c)| *c == quote).is_some() => cell.push(quote),
+                    Some(_) => break,
+                }
+            }
+            for (i, c) in rest.by_ref() {
+                if c == sep {
+                    more = true;
+                    break;
+                }
+                if !blank(c) {
+                    return Err(failed(format!("Character '{c}' after quoted field at {i}")));
+                }
+            }
+        } else {
+            for (i, c) in rest.by_ref() {
+                if c == sep {
+                    more = true;
+                    break;
+                }
+                if c == quote {
+                    return Err(failed(format!("Illegal character inside unquoted field at {i}")));
+                }
+                cell.push(c);
+            }
+            if trim {
+                cell.truncate(cell.trim_end_matches([' ', '\t']).len());
+            }
+        }
+        cells.push(cell);
+        if !more {
+            break;
+        }
+    }
+    Ok(cells)
+}
+
+/// Removes the fields that are neither in `keep` nor on the way to one that is.
+fn keep_only(o: &mut Map<String, J>, before: &str, keep: &[String]) {
+    o.retain(|k, v| {
+        // (fields are named by path, and a key with a dot in it is not reachable as one)
+        if k.contains('.') {
+            return true;
+        }
+        let path = format!("{before}{k}");
+        if keep.contains(&path) {
+            return true;
+        }
+        let below = format!("{path}.");
+        if !keep.iter().any(|f| f.starts_with(&below)) {
+            return false;
+        }
+        if let J::Object(inner) = v {
+            keep_only(inner, &below, keep);
+        }
+        true
+    });
+}
+
 fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
-    let n = cx.nested.get();
+    let n = cx.run.nested.get();
     if n >= MAX_NESTED_LISTS {
         return Err(bad(format!(
             "processors are nested deeper than the limit of [{MAX_NESTED_LISTS}]"
@@ -584,58 +891,100 @@ fn run_processors(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             self.0.set(self.1);
         }
     }
-    let _back = Back(cx.nested, n);
-    cx.nested.set(n + 1);
+    let _back = Back(&cx.run.nested, n);
+    cx.run.nested.set(n + 1);
     run_list(list, doc, cx)
 }
 
 /// The document took more memory than there is: that is no failure of a processor, and no handler of one goes on with
 /// the document, half changed as it is.
-fn out_of_memory(e: &EsError) -> bool {
-    e.typ == "circuit_breaking_exception"
+fn ends_all(e: &EsError) -> bool {
+    e.typ == "circuit_breaking_exception" || e.typ == OUT_OF_TIME
+}
+
+impl Cx<'_> {
+    /// A processor of this pipeline failed: unless the error came from one before it.
+    fn failed_in(&self, kind: &str, cfg: &J) {
+        self.run.origin.borrow_mut().get_or_insert_with(|| Origin {
+            kind: kind.to_string(),
+            tag: opt_str(cfg, "tag").map(String::from),
+            pipeline: self.pipeline.to_string(),
+        });
+    }
+}
+
+/// Runs the handlers of a failure: `_ingest.on_failure_*` says to them, and to no processor after them, what it was.
+fn handled(handlers: &[J], e: EsError, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
+    let from = cx.run.origin.take();
+    // (of a script the cause, not that it is one)
+    let message = match e.reason.strip_prefix("runtime error: ") {
+        Some(cause) if e.typ == "script_exception" => cause.to_string(),
+        _ => e.reason,
+    };
+    let (kind, tag, pipeline) = match from {
+        Some(o) => (Some(o.kind), o.tag, Some(o.pipeline)),
+        None => (None, None, None),
+    };
+    let text = |t: Option<String>| t.map_or(J::Null, J::String);
+    let told = [
+        ("on_failure_message", J::String(message)),
+        ("on_failure_processor_type", text(kind)),
+        ("on_failure_processor_tag", text(tag)),
+        ("on_failure_pipeline", text(pipeline)),
+    ];
+    let names = told.each_ref().map(|t| t.0);
+    if let Some(o) = doc["_ingest"].as_object_mut() {
+        o.extend(told.map(|(k, v)| (k.to_string(), v)));
+    }
+    cx.run.seen.take();
+    let done = run_processors(handlers, doc, cx);
+    if let Some(o) = doc["_ingest"].as_object_mut() {
+        o.retain(|k, _| !names.contains(&k.as_str()));
+    }
+    cx.run.seen.take();
+    done
 }
 
 fn run_list(list: &[J], doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     for p in list {
-        cx.ran.set(cx.ran.get() + 1);
-        if cx.ran.get() > MAX_RUN {
+        cx.run.ran.set(cx.run.ran.get() + 1);
+        if cx.run.ran.get() > MAX_RUN {
             return Err(bad(format!(
                 "the document went through more than [{MAX_RUN}] processors"
             )));
         }
+        on_time(cx.run.until)?;
         // (a processor may double what the one before made)
         crate::memgov::check_search("<ingest>")?;
         let (kind, cfg) = p
             .as_object()
             .and_then(|o| o.iter().next())
             .ok_or_else(|| bad("a processor must be an object with one key"))?;
-        if let Some(cond) = opt_str(cfg, "if") {
-            if !condition(cond, doc)? {
+        if let Some(cond) = cfg.get("if").filter(|c| !c.is_null()) {
+            // (a condition that fails is no failure of its processor: nothing of that one handles it)
+            let holds = crate::api::guarded_reading(|| condition(cond, doc, cx));
+            if !holds.inspect_err(|_| cx.failed_in("conditional", cfg))? {
                 continue;
             }
         }
+        cx.run.seen.take();
         match crate::api::guarded_reading(|| run_one(kind, cfg, doc, cx)) {
             Ok(Step::Drop) => return Ok(Step::Drop),
             Ok(Step::Terminate) => return Ok(Step::Terminate),
             Ok(Step::Reroute) => return Ok(Step::Reroute),
             Ok(Step::Next) => {}
-            Err(e) if out_of_memory(&e) => return Err(e),
+            Err(e) if ends_all(&e) => return Err(e),
             Err(e) => {
                 if flag(cfg, "ignore_failure", false) {
+                    cx.run.origin.take();
                     continue;
                 }
+                cx.failed_in(kind, cfg);
                 match cfg.get("on_failure").and_then(|x| x.as_array()) {
-                    Some(handlers) => {
-                        let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason));
-                        let _ = set(doc, "_ingest.on_failure_processor_type", J::String(kind.clone()));
-                        if let Some(tag) = opt_str(cfg, "tag") {
-                            let _ = set(doc, "_ingest.on_failure_processor_tag", J::String(tag.into()));
-                        }
-                        match run_processors(handlers, doc, cx)? {
-                            Step::Next => {}
-                            stop => return Ok(stop),
-                        }
-                    }
+                    Some(handlers) => match handled(handlers, e, doc, cx)? {
+                        Step::Next => {}
+                        stop => return Ok(stop),
+                    },
                     None => return Err(e),
                 }
             }
@@ -648,9 +997,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     let ignore_missing = flag(cfg, "ignore_missing", false);
     match kind {
         "set" => {
-            let field = render(need_str(kind, cfg, "field")?, doc);
+            let field = render(need_str(kind, cfg, "field")?, doc)?;
             let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
-                (Some(v), None) => render_value(v, doc),
+                (Some(v), None) => render_value(v, doc, escape_of(cfg))?,
                 (None, Some(from)) => match get(doc, from) {
                     Some(v) => {
                         crate::memgov::made(crate::util::json_heap(v), "<ingest>");
@@ -683,10 +1032,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     _ => vec![],
                 };
                 if let Some(src) = doc["_source"].as_object_mut() {
-                    // fields are removed by path, and a key with a dot in it is not reachable as one
-                    src.retain(|k, _| {
-                        k.contains('.') || keep.iter().any(|f| f == k || f.starts_with(&format!("{k}.")))
-                    });
+                    keep_only(src, "", &keep);
                 }
                 return Ok(Step::Next);
             }
@@ -696,7 +1042,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 _ => return Err(bad("[field] required property is missing")),
             };
             for f in fields {
-                let f = render(&f, doc);
+                let f = render(&f, doc)?;
+                check_path(&f)?;
+                if matches!(f.as_str(), "_index" | "_version") {
+                    return Err(failed(format!("{f} cannot be removed")));
+                }
                 if remove(doc, &f).is_none() && !ignore_missing {
                     return Err(missing_field(doc, &f));
                 }
@@ -704,8 +1054,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "rename" => {
             let (from, to) = (
-                render(need_str(kind, cfg, "field")?, doc),
-                render(need_str(kind, cfg, "target_field")?, doc),
+                render(need_str(kind, cfg, "field")?, doc)?,
+                render(need_str(kind, cfg, "target_field")?, doc)?,
             );
             if get(doc, &from).is_none() {
                 if ignore_missing {
@@ -717,7 +1067,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 return Err(failed(format!("field [{to}] already exists")));
             }
             let v = remove(doc, &from).unwrap_or(J::Null);
-            set(doc, &to, v)?;
+            // (what cannot go there stays where it was)
+            if let Err(back) = put(doc, &to, v) {
+                let (e, v) = *back;
+                set(doc, &from, v)?;
+                return Err(e);
+            }
         }
         "convert" => {
             let field = need_str(kind, cfg, "field")?;
@@ -733,23 +1088,26 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "lowercase" => map_string(doc, cfg, kind, |s| Ok(J::String(s.to_lowercase())))?,
         "uppercase" => map_string(doc, cfg, kind, |s| Ok(J::String(s.to_uppercase())))?,
-        "trim" => map_string(doc, cfg, kind, |s| Ok(J::String(s.trim().to_string())))?,
+        "trim" => map_string(doc, cfg, kind, |s| {
+            Ok(J::String(s.trim_matches(|c| c <= ' ').to_string()))
+        })?,
         "urldecode" => map_string(doc, cfg, kind, |s| {
             let mut out = Vec::with_capacity(s.len());
             let b = s.as_bytes();
             let mut i = 0;
             while i < b.len() {
                 match b[i] {
-                    b'%' if i + 3 <= b.len() => match std::str::from_utf8(&b[i + 1..i + 3])
-                        .map_err(|_| ())
-                        .and_then(|h| u8::from_str_radix(h, 16).map_err(|_| ()))
-                    {
-                        Ok(v) => {
-                            out.push(v);
-                            i += 2;
-                        }
-                        Err(_) => out.push(b'%'),
-                    },
+                    b'%' => {
+                        let hex = b
+                            .get(i + 1..i + 3)
+                            .ok_or_else(|| failed("URLDecoder: Incomplete trailing escape (%) pattern"))?;
+                        let digit = |c: u8| (c as char).to_digit(16);
+                        let (Some(high), Some(low)) = (digit(hex[0]), digit(hex[1])) else {
+                            return Err(failed("URLDecoder: Illegal hex characters in escape (%) pattern"));
+                        };
+                        out.push((high * 16 + low) as u8);
+                        i += 2;
+                    }
                     b'+' => out.push(b' '),
                     c => out.push(c),
                 }
@@ -757,21 +1115,13 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             }
             Ok(J::String(String::from_utf8_lossy(&out).into_owned()))
         })?,
-        "html_strip" => map_string(doc, cfg, kind, |s| {
-            let mut out = String::with_capacity(s.len());
-            let mut in_tag = false;
-            for c in s.chars() {
-                match c {
-                    '<' => in_tag = true,
-                    '>' if in_tag => in_tag = false,
-                    c if !in_tag => out.push(c),
-                    _ => {}
-                }
-            }
-            Ok(J::String(out))
-        })?,
+        "html_strip" => map_string(doc, cfg, kind, |s| Ok(J::String(crate::htmlstrip::strip(s))))?,
         "bytes" => map_string(doc, cfg, kind, |s| {
             let t = s.trim().to_ascii_lowercase();
+            // (the only numbers without a unit)
+            if matches!(t.as_str(), "-1" | "0") {
+                return Ok(J::from(if t == "0" { 0 } else { -1 }));
+            }
             let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
             let n: f64 = t[..split].trim().parse().map_err(|_| {
                 failed(format!(
@@ -779,7 +1129,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 ))
             })?;
             let mult = match t[split..].trim() {
-                "" | "b" => 1.0,
+                "" => {
+                    return Err(bad(format!(
+                        "failed to parse setting [Ingest Field] with value [{s}] as a size in bytes: unit is missing or unrecognized"
+                    )))
+                }
+                "b" => 1.0,
                 "k" | "kb" => 1024.0,
                 "m" | "mb" => 1024.0 * 1024.0,
                 "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
@@ -798,11 +1153,15 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "gsub" => {
             let re = cached_regex(need_str(kind, cfg, "pattern")?)
                 .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
-            let replacement = java_replacement(need_str(kind, cfg, "replacement")?);
+            let replacement = java_replacement(need_str(kind, cfg, "replacement")?, re.groups());
+            let missing = missing_group(&replacement, &re);
             let re = re.get();
             // (without a group in it the replacement is text, and the groups need not be found)
             let plain = (!replacement.contains('$')).then_some(replacement.as_str());
             map_string(doc, cfg, kind, |s| {
+                if let Some(g) = missing.as_ref().filter(|_| re.is_match(s)) {
+                    return Err(failed(format!("No group {g}")));
+                }
                 let mut out = String::new();
                 let mut at = 0;
                 let mut add = |from: usize, to: usize, with: &str| {
@@ -833,20 +1192,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "split" => {
             let re = cached_regex(need_str(kind, cfg, "separator")?)
                 .map_err(|e| bad(format!("[separator] Invalid regex pattern. {e}")))?;
-            let re = re.get();
+            // (one more than there can be: none is taken off the end)
             let keep_trailing = flag(cfg, "preserve_trailing", false);
             map_string(doc, cfg, kind, |s| {
-                let mut parts: Vec<&str> = Vec::new();
-                for p in re.split(s) {
-                    // (its place here, then a value of its own)
-                    crate::memgov::made(p.len() + 128, "<ingest>");
-                    parts.push(p);
-                }
-                if !keep_trailing {
-                    while parts.last() == Some(&"") && parts.len() > 1 {
-                        parts.pop();
-                    }
-                }
+                let limit = if keep_trailing { usize::MAX } else { 0 };
+                let parts = java_split(&re, s, limit);
                 Ok(J::Array(parts.into_iter().map(|p| J::String(p.to_string())).collect()))
             })?
         }
@@ -872,16 +1222,26 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             set(doc, opt_str(cfg, "target_field").unwrap_or(field), J::String(joined))?;
         }
         "append" => {
-            let field = render(need_str(kind, cfg, "field")?, doc);
-            let value = render_value(
-                cfg.get("value")
-                    .ok_or_else(|| bad("[value] required property is missing"))?,
-                doc,
-            );
-            let add: Vec<J> = match value {
+            let field = render(need_str(kind, cfg, "field")?, doc)?;
+            let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
+                (None | Some(J::Null), Some(from)) => {
+                    let v = get(doc, from).ok_or_else(|| missing_field(doc, from))?;
+                    crate::memgov::made(crate::util::json_heap(v), "<ingest>");
+                    v.clone()
+                }
+                (Some(v), _) => render_value(v, doc, escape_of(cfg))?,
+                _ => return Err(bad("[value] required property is missing")),
+            };
+            let mut add: Vec<J> = match value {
                 J::Array(a) => a,
                 other => vec![other],
             };
+            if flag(cfg, "ignore_empty_values", false) {
+                add.retain(|v| !v.is_null() && v.as_str() != Some(""));
+                if add.is_empty() {
+                    return Ok(Step::Next);
+                }
+            }
             let there = get(doc, &field).map_or(0, crate::util::json_heap);
             crate::memgov::made(there, "<ingest>");
             let mut list = match get(doc, &field) {
@@ -899,6 +1259,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let allow_duplicates = flag(cfg, "allow_duplicates", true);
             for v in add {
+                if !allow_duplicates {
+                    on_time(cx.run.until)?;
+                }
                 if allow_duplicates || !list.contains(&v) {
                     list.push(v);
                 }
@@ -915,12 +1278,18 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 .filter_map(|x| x.as_str())
                 .collect();
             let v = get(doc, field).cloned().ok_or_else(|| missing_field(doc, field))?;
+            let unable = || failed(format!("unable to parse date [{}]", text(&v)));
             let zone = match opt_str(cfg, "timezone") {
-                Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| failed(format!("unknown time-zone ID: {z}")))?,
+                Some(z) => crate::tz::Zone::parse(&render(z, doc)?).ok_or_else(unable)?,
                 None => crate::tz::Zone::UTC,
             };
-            let parsed = parse_date_value(&v, &formats, &zone);
-            let ms = parsed.ok_or_else(|| failed(format!("unable to parse date [{}]", text(&v))))?;
+            if let Some(l) = opt_str(cfg, "locale").filter(|l| l.contains("{{")) {
+                let l = render(l, doc)?;
+                if !crate::ingestcheck::english(&l) && formats.iter().any(|f| crate::ingestcheck::has_words(f)) {
+                    return Err(failed(format!("the locale [{l}] is not supported, only English")));
+                }
+            }
+            let ms = parse_date_value(&v, &formats, &zone).ok_or_else(unable)?;
             let out_format = opt_str(cfg, "output_format");
             let rendered =
                 crate::datemath::format_date(Some(out_format.unwrap_or("yyyy-MM-dd'T'HH:mm:ss.SSSXXX")), ms, &zone);
@@ -932,15 +1301,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "script" => {
             let def = cx.srv.script_def(cfg)?;
-            let (program, params) = crate::painless::parse(&def)?;
-            // ctx: the source fields with the metadata next to them
-            let mut ctx = doc["_source"].as_object().cloned().unwrap_or_default();
-            for k in METADATA {
-                if let Some(v) = doc.get(k) {
-                    ctx.insert(k.to_string(), v.clone());
-                }
-            }
-            let ctx = crate::painless::V::from_json(&J::Object(ctx));
+            let (program, params) = crate::painless::parsed(&def)?;
+            let ctx = crate::painless::V::from_json(&script_ctx(doc));
             program.run(vec![
                 ("ctx", ctx.clone()),
                 ("params", crate::painless::V::from_json(&params)),
@@ -967,11 +1329,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             return Ok(Step::Reroute);
         }
         "fail" => {
-            let message = render(need_str(kind, cfg, "message")?, doc);
+            let message = render(need_str(kind, cfg, "message")?, doc)?;
             return Err(EsError::new(500, "fail_processor_exception", message));
         }
         "pipeline" => {
-            let name = render(need_str(kind, cfg, "name")?, doc);
+            let name = render(need_str(kind, cfg, "name")?, doc)?;
             if cx.depth >= MAX_PIPELINE_DEPTH {
                 return Err(failed(format!(
                     "Max pipeline depth [{MAX_PIPELINE_DEPTH}] exceeded when calling pipeline [{name}]"
@@ -980,10 +1342,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             match cx.srv.meta_doc("pipelines", &name) {
                 Some(p) => {
                     let inner = Cx {
-                        nested: cx.nested,
-                        ran: cx.ran,
+                        run: cx.run,
                         srv: cx.srv,
                         depth: cx.depth + 1,
+                        pipeline: &name,
                     };
                     // a `terminate` ends the called pipeline only
                     return match run_pipeline(&p, doc, &inner)? {
@@ -1009,44 +1371,87 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let Some(v) = read(doc, field, ignore_missing)? else {
                 return Ok(Step::Next);
             };
-            let items = v.as_array().cloned().ok_or_else(|| {
-                failed(format!(
-                    "field [{field}] of type [{}] cannot be cast to [java.util.List]",
-                    type_name(v)
-                ))
-            })?;
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                set(doc, "_ingest._value", item)?;
-                match run_processors(std::slice::from_ref(inner), doc, cx)? {
-                    step @ (Step::Terminate | Step::Reroute) => {
-                        // the field keeps its items; `_ingest._value` is left empty, as ES leaves it
-                        set(doc, "_ingest._value", J::Null)?;
-                        return Ok(step);
-                    }
-                    Step::Drop => return Ok(Step::Drop),
-                    Step::Next => {}
+            // (each with its key, of an object)
+            let items: Vec<(Option<String>, J)> = match v {
+                J::Array(a) => a.iter().map(|x| (None, x.clone())).collect(),
+                J::Object(o) => o.iter().map(|(k, x)| (Some(k.clone()), x.clone())).collect(),
+                other => {
+                    return Err(failed(format!(
+                        "field [{field}] of type [{}] cannot be cast to [java.util.List]",
+                        type_name(other)
+                    )))
                 }
-                out.push(get(doc, "_ingest._value").cloned().unwrap_or(J::Null));
+            };
+            let keyed = v.is_object();
+            let outer = |k: &str| get(doc, k).cloned().unwrap_or(J::Null);
+            let (outer_value, outer_key) = (outer("_ingest._value"), outer("_ingest._key"));
+            let mut out: Vec<(J, J)> = Vec::with_capacity(items.len());
+            let mut done = Ok(Step::Next);
+            for (key, item) in items {
+                if let Some(o) = doc["_ingest"].as_object_mut() {
+                    o.insert("_value".into(), item);
+                    if let Some(k) = key {
+                        o.insert("_key".into(), J::String(k));
+                    }
+                }
+                done = run_processors(std::slice::from_ref(inner), doc, cx);
+                if let Some(o) = doc["_ingest"].as_object_mut() {
+                    // (what is there of a `foreach` around this one is back)
+                    let value = o.insert("_value".into(), outer_value.clone());
+                    let key = keyed.then(|| o.insert("_key".into(), outer_key.clone())).flatten();
+                    out.push((key.unwrap_or(J::Null), value.unwrap_or(J::Null)));
+                }
+                if !matches!(done, Ok(Step::Next)) {
+                    break;
+                }
             }
-            remove(doc, "_ingest._value");
-            set(doc, field, J::Array(out))?;
+            match done {
+                Ok(Step::Next) => {}
+                // the field keeps its items
+                Ok(step) => return Ok(step),
+                Err(e) => {
+                    // (it is this processor that fails, not the one in it)
+                    cx.run.origin.take();
+                    return Err(e);
+                }
+            }
+            let new = match keyed {
+                false => J::Array(out.into_iter().map(|(_, v)| v).collect()),
+                true => J::Object(out.into_iter().map(|(k, v)| (text(&k), v)).collect()),
+            };
+            set(doc, field, new)?;
         }
         "json" => {
             let field = need_str(kind, cfg, "field")?;
-            let Some(v) = read(doc, field, false)? else {
-                return Ok(Step::Next);
-            };
+            let v = get(doc, field).ok_or_else(|| missing_field(doc, field))?;
+            crate::memgov::made(crate::util::json_heap(v), "<ingest>");
+            let strict = flag(cfg, "strict_json_parsing", true);
+            let twice = flag(cfg, "allow_duplicate_keys", false);
             let parsed: J = match v {
-                J::String(s) => serde_json::from_str(s).map_err(|e| failed(format!("Unrecognized token: {e}")))?,
-                other => other.clone(),
+                J::String(s) => json_of(s, strict, twice)?,
+                // (anything else is read as Java prints it)
+                other if prints_as_json(other) => other.clone(),
+                other => json_of(&crate::mustache::text_of(other), strict, twice)?,
             };
             if flag(cfg, "add_to_root", false) {
-                let o = parsed
-                    .as_object()
-                    .ok_or_else(|| failed("cannot add non-map fields to root of document"))?;
+                let J::Object(o) = parsed else {
+                    return Err(failed("cannot add non-map fields to root of document"));
+                };
+                let merge = opt_str(cfg, "add_to_root_conflict_strategy") == Some("merge");
                 for (k, x) in o {
-                    set(doc, k, x.clone())?;
+                    if METADATA.contains(&k.as_str()) && k != "_ingest" {
+                        doc[&k] = x;
+                        continue;
+                    }
+                    let Some(root) = doc["_source"].as_object_mut() else {
+                        break;
+                    };
+                    match root.get_mut(&k).filter(|_| merge) {
+                        Some(there) => merge_into(there, x),
+                        None => {
+                            root.insert(k, x);
+                        }
+                    }
                 }
             } else {
                 set(doc, opt_str(cfg, "target_field").unwrap_or(field), parsed)?;
@@ -1060,7 +1465,15 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let Some(v) = read(doc, field, ignore_missing)? else {
                 return Ok(Step::Next);
             };
-            let s = text(v);
+            let s = match v {
+                J::String(s) => s.clone(),
+                other => {
+                    return Err(failed(format!(
+                        "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                        type_name(other)
+                    )))
+                }
+            };
             let prefix = opt_str(cfg, "prefix").unwrap_or("");
             let target = opt_str(cfg, "target_field");
             let wanted = |k: &str| -> bool {
@@ -1068,21 +1481,32 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 list("include_keys").is_none_or(|a| a.iter().any(|x| x.as_str() == Some(k)))
                     && !list("exclude_keys").is_some_and(|a| a.iter().any(|x| x.as_str() == Some(k)))
             };
-            let (fs, vs) = (fs.get(), vs.get());
-            for pair in fs.split(&s) {
-                let Some((k, val)) = vs.split_once(pair) else {
+            let trim = |key: &str| match opt_str(cfg, key).filter(|t| !t.is_empty()) {
+                Some(t) => trimmer(t).map(Some).map_err(|e| bad(format!("[{key}] {e}"))),
+                None => Ok(None),
+            };
+            let (trim_key, trim_value) = (trim("trim_key")?, trim("trim_value")?);
+            let strip = flag(cfg, "strip_brackets", false);
+            for pair in java_split(&fs, &s, 0) {
+                let parts = java_split(&vs, pair, 2);
+                let [k, mut val] = parts[..] else {
                     return Err(failed(format!(
                         "field [{field}] does not contain value_split [{value_split}]"
                     )));
                 };
-                if !wanted(k) {
+                let k = trimmed(k, trim_key.as_deref());
+                if !wanted(&k) {
                     continue;
+                }
+                if strip {
+                    val = val.strip_prefix(['(', '[', '<', '"', '\'']).unwrap_or(val);
+                    val = val.strip_suffix([')', ']', '>', '"', '\'']).unwrap_or(val);
                 }
                 let path = match target {
                     Some(t) => format!("{t}.{prefix}{k}"),
                     None => format!("{prefix}{k}"),
                 };
-                set(doc, &path, J::String(val.to_string()))?;
+                append(doc, &path, J::String(trimmed(val, trim_value.as_deref())))?;
             }
         }
         "dissect" => {
@@ -1092,7 +1516,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 return Ok(Step::Next);
             };
             let s = text(v);
-            for (k, val) in dissect(pattern, &s, opt_str(cfg, "append_separator").unwrap_or(""))? {
+            let pattern = crate::dissect::Dissect::parse(pattern).map_err(bad)?;
+            let found = pattern.fields(&s, opt_str(cfg, "append_separator").unwrap_or(""));
+            for (k, val) in found.map_err(|e| EsError::new(400, "find_match", e))? {
                 set(doc, &k, J::String(val))?;
             }
         }
@@ -1109,27 +1535,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 return Ok(Step::Next);
             };
             let s = text(v);
-            let mut cells = Vec::new();
-            let (mut cur, mut quoted) = (String::new(), false);
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == quote {
-                    if quoted && chars.peek() == Some(&quote) {
-                        cur.push(quote);
-                        chars.next();
-                    } else {
-                        quoted = !quoted;
-                    }
-                } else if c == sep && !quoted {
-                    cells.push(std::mem::take(&mut cur));
-                } else {
-                    cur.push(c);
-                }
-            }
-            cells.push(cur);
             let trim = flag(cfg, "trim", false);
+            let cells = csv_cells(&s, sep, quote, trim, targets.len())?;
             for (name, cell) in targets.iter().zip(cells) {
-                let cell = if trim { cell.trim().to_string() } else { cell };
                 if cell.is_empty() {
                     if let Some(e) = cfg.get("empty_value") {
                         set(doc, name, e.clone())?;
@@ -1141,17 +1549,59 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "dot_expander" => {
             let field = need_str(kind, cfg, "field")?;
-            let fields: Vec<String> = if field == "*" {
-                doc["_source"]
-                    .as_object()
-                    .map(|o| o.keys().filter(|k| k.contains('.')).cloned().collect())
-                    .unwrap_or_default()
-            } else {
-                vec![field.to_string()]
+            let within = opt_str(cfg, "path").filter(|p| !p.is_empty());
+            let before = within.map_or(String::new(), |p| format!("{p}."));
+            let holder = match within {
+                Some(p) => get(doc, p).ok_or_else(|| missing_field(doc, p))?,
+                None => &doc["_source"],
             };
+            let Some(o) = holder.as_object() else {
+                return Err(failed(format!(
+                    "field [{}] of type [{}] cannot be cast to [java.util.Map]",
+                    within.unwrap_or(""),
+                    type_name(holder)
+                )));
+            };
+            let fields: Vec<String> = if field == "*" {
+                // (a key that begins with its dot is no path)
+                o.keys()
+                    .filter(|k| k.find('.').is_some_and(|i| i > 0))
+                    .cloned()
+                    .collect()
+            } else {
+                o.keys().filter(|k| *k == field).cloned().collect()
+            };
+            let replace = flag(cfg, "override", false);
             for f in fields {
-                if let Some(v) = doc["_source"].as_object_mut().and_then(|o| o.shift_remove(&f)) {
-                    set(doc, &f, v)?;
+                let path = format!("{before}{f}");
+                let there = get(doc, &path).is_some();
+                if !there {
+                    // a value on the way is not lost for it
+                    let dots = path.match_indices('.').map(|(i, _)| &path[..i]);
+                    for part in dots {
+                        match get(doc, part) {
+                            None => break,
+                            Some(J::Object(_)) => {}
+                            Some(_) => {
+                                return Err(failed(format!(
+                                    "cannot expand [{path}], because [{part}] is not an object field, but a value field"
+                                )))
+                            }
+                        }
+                    }
+                }
+                check_path(&path)?;
+                let holder = match within {
+                    Some(p) => get_mut(doc, p),
+                    None => doc.get_mut("_source"),
+                };
+                let Some(v) = holder.and_then(|h| h.as_object_mut()).and_then(|o| o.shift_remove(&f)) else {
+                    continue;
+                };
+                if !there || replace {
+                    set(doc, &path, v)?;
+                } else {
+                    append(doc, &path, v)?;
                 }
             }
         }
@@ -1258,12 +1708,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "date_index_name" => {
             let field = need_str(kind, cfg, "field")?;
             let rounding = need_str(kind, cfg, "date_rounding")?;
-            let prefix = render(opt_str(cfg, "index_name_prefix").unwrap_or(""), doc);
-            let name_format = render(opt_str(cfg, "index_name_format").unwrap_or("yyyy-MM-dd"), doc);
-            let zone_text = opt_str(cfg, "timezone")
-                .map(|z| render(z, doc))
-                .unwrap_or_else(|| "UTC".into());
-            let zone = crate::tz::Zone::parse(&zone_text)
+            let prefix = render(opt_str(cfg, "index_name_prefix").unwrap_or(""), doc)?;
+            let name_format = render(opt_str(cfg, "index_name_format").unwrap_or("yyyy-MM-dd"), doc)?;
+            let zone_text = opt_str(cfg, "timezone").unwrap_or("UTC");
+            let zone = crate::tz::Zone::parse(zone_text)
                 .ok_or_else(|| failed(format!("unknown time-zone ID: {zone_text}")))?;
             let formats: Vec<String> = match cfg.get("date_formats") {
                 Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
@@ -1308,8 +1756,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let dst = string(&name("destination_ip", "destination.ip"))?;
             let networks: Option<Vec<String>> =
                 match (cfg.get("internal_networks"), opt_str(cfg, "internal_networks_field")) {
-                    (Some(J::Array(a)), _) => Some(a.iter().map(|x| render(&text(x), doc)).collect()),
-                    (Some(J::String(one)), _) => Some(vec![render(one, doc)]),
+                    (Some(J::Array(a)), _) => Some(a.iter().map(|x| render(&text(x), doc)).collect::<EsResult<_>>()?),
+                    (Some(J::String(one)), _) => Some(vec![render(one, doc)?]),
                     (_, Some(f)) => match get(doc, f) {
                         None if !ignore => return Err(missing_field(doc, f)),
                         None | Some(J::Null) => None,
@@ -1504,31 +1952,37 @@ fn idn_unicode(s: &str) -> String {
 /// `PublicSuffixMatcher.getDomainRoot(domain)` (any type of rule): the registered domain of a host name.
 /// A private rule (such as `github.io`) is itself the root; an ICANN one is the suffix below it.
 fn domain_root(domain: &str) -> Option<String> {
+    // (no rule is nearly as long, in either way to write it: a longer name is only cut)
+    const LONGEST: usize = 1024;
     if domain.starts_with('.') {
         return None;
     }
     let p = psl();
     let lower = domain.to_lowercase();
-    let mut root: Option<String> = None;
+    let mut root: Option<&str> = None;
     let mut segment = Some(lower.as_str());
     while let Some(seg) = segment {
+        if seg.len() > LONGEST {
+            (root, segment) = (Some(seg), seg.find('.').map(|i| &seg[i + 1..]));
+            continue;
+        }
         let key = idn_unicode(seg);
         if p.exceptions.contains_key(&key) {
             return Some(seg.to_string());
         }
         if let Some(private) = p.rules.get(&key) {
-            return if *private { Some(seg.to_string()) } else { root };
+            return if *private { Some(seg) } else { root }.map(String::from);
         }
         let next = seg.find('.').map(|i| &seg[i + 1..]);
         if let Some(n) = next {
             if let Some(private) = p.rules.get(&format!("*.{}", idn_unicode(n))) {
-                return if *private { Some(seg.to_string()) } else { root };
+                return if *private { Some(seg) } else { root }.map(String::from);
             }
         }
-        root = Some(seg.to_string());
+        root = Some(seg);
         segment = next;
     }
-    root
+    root.map(String::from)
 }
 
 /// `RegisteredDomain.parseRegisteredDomainInfo`: the parts of a host name, in the order ES writes them.
@@ -1954,64 +2408,63 @@ fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
     Some(out)
 }
 
+/// The group a replacement names that the expression does not have.
+fn missing_group(replacement: &str, re: &crate::util::Groups) -> Option<String> {
+    let mut rest = replacement;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        if let Some(r) = rest.strip_prefix('$') {
+            rest = r;
+        } else if let Some((name, r)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+            let there = match name.parse::<usize>() {
+                Ok(n) => n < re.groups(),
+                Err(_) => re.has_group(name),
+            };
+            if !there {
+                return Some(name.to_string());
+            }
+            rest = r;
+        }
+    }
+    None
+}
+
+fn escape_of(cfg: &J) -> Escape {
+    crate::ingestcheck::escape_of(opt_str(cfg, "media_type")).unwrap_or(Escape::Json)
+}
+
 fn run_pipeline(pipeline: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
     let empty = Vec::new();
     let processors = pipeline.get("processors").and_then(|x| x.as_array()).unwrap_or(&empty);
-    match run_processors(processors, doc, cx) {
-        Ok(step) => Ok(step),
-        Err(e) if out_of_memory(&e) => Err(e),
-        Err(e) => match pipeline.get("on_failure").and_then(|x| x.as_array()) {
-            Some(handlers) => {
-                let _ = set(doc, "_ingest.on_failure_message", J::String(e.reason.clone()));
-                if let Some((_, kind)) = e.extra.iter().find(|(k, _)| k == "processor_type") {
-                    let _ = set(doc, "_ingest.on_failure_processor_type", kind.clone());
-                }
-                run_processors(handlers, doc, cx)
-            }
+    // `_ingest.pipeline` is the one that runs, and after it the one that called it
+    let put = |doc: &mut J, name: Option<J>| {
+        cx.run.seen.take();
+        let o = doc["_ingest"].as_object_mut()?;
+        match name {
+            Some(n) => o.insert("pipeline".into(), n),
+            None => o.shift_remove("pipeline"),
+        }
+    };
+    let caller = put(doc, Some(J::String(cx.pipeline.to_string())));
+    let done = match run_processors(processors, doc, cx) {
+        Err(e) if !ends_all(&e) => match pipeline.get("on_failure").and_then(|x| x.as_array()) {
+            Some(handlers) => handled(handlers, e, doc, cx),
             None => Err(e),
         },
-    }
+        done => done,
+    };
+    put(doc, caller);
+    done
 }
 
-const KNOWN: [&str; 35] = [
-    "reroute",
-    "date_index_name",
-    "terminate",
-    "network_direction",
-    "registered_domain",
-    "community_id",
-    "fingerprint",
-    "grok",
-    "uri_parts",
-    "set",
-    "remove",
-    "rename",
-    "convert",
-    "lowercase",
-    "uppercase",
-    "trim",
-    "urldecode",
-    "html_strip",
-    "bytes",
-    "gsub",
-    "split",
-    "join",
-    "append",
-    "date",
-    "script",
-    "drop",
-    "fail",
-    "pipeline",
-    "foreach",
-    "json",
-    "kv",
-    "dissect",
-    "csv",
-    "dot_expander",
-    "sort",
-];
+/// The version of a pipeline.
+fn version_of(pipeline: &J) -> Option<i64> {
+    let v = pipeline.get("version")?;
+    let n = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
+    i32::try_from(n).ok().map(i64::from)
+}
 
-/// Checks a pipeline definition: its shape and that every processor type exists.
+/// Checks a pipeline definition: its shape, and each processor.
 fn validate(def: &J) -> EsResult<()> {
     let o = def.as_object().ok_or_else(|| bad("a pipeline must be an object"))?;
     for k in o.keys() {
@@ -2035,7 +2488,7 @@ fn validate(def: &J) -> EsResult<()> {
                 .filter(|o| o.len() == 1)
                 .and_then(|o| o.iter().next())
                 .ok_or_else(|| bad("a processor must be an object with exactly one key"))?;
-            if !KNOWN.contains(&kind.as_str()) {
+            if crate::ingestcheck::options(kind).is_none() {
                 return Err(bad(format!("No processor type exists with name [{kind}]")).with_processor(kind));
             }
             if !cfg.is_object() {
@@ -2047,7 +2500,7 @@ fn validate(def: &J) -> EsResult<()> {
                 | "dot_expander" => &["field"],
                 "rename" => &["field", "target_field"],
                 "split" | "join" => &["field", "separator"],
-                "append" => &["field", "value"],
+                "append" => &["field"],
                 "gsub" => &["field", "pattern", "replacement"],
                 "convert" => &["field", "type"],
                 "date" => &["field", "formats"],
@@ -2074,6 +2527,14 @@ fn validate(def: &J) -> EsResult<()> {
                 }
                 return Err(e.with_processor(kind));
             }
+            crate::ingestcheck::check(kind, cfg).map_err(|e| match opt_str(cfg, "tag") {
+                Some(tag) => {
+                    let mut e = e.with_processor(kind);
+                    e.extra.push(("processor_tag".into(), J::String(tag.into())));
+                    e
+                }
+                None => e.with_processor(kind),
+            })?;
             if kind == "fingerprint" {
                 let property = |name: &'static str| {
                     move |mut e: EsError| {
@@ -2140,8 +2601,26 @@ fn validate(def: &J) -> EsResult<()> {
                     }
                 }
             }
-            if let Some(c) = cfg.get("if").and_then(|x| x.as_str()) {
-                crate::painless::compile(c)?;
+            match cfg.get("if") {
+                None | Some(J::Null) => {}
+                Some(J::String(c)) => {
+                    crate::painless::compile(c)?;
+                }
+                Some(def @ J::Object(o)) => {
+                    let known = ["source", "id", "params", "lang", "options"];
+                    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+                        return Err(EsError::x_content(format!("[script] unknown field [{k}]")));
+                    }
+                    if !o.contains_key("id") {
+                        crate::painless::parse(def)?;
+                    }
+                }
+                Some(other) => {
+                    return Err(bad(format!(
+                        "[script] property isn't a map or string, but of type [{}]",
+                        type_name(other)
+                    )))
+                }
             }
             if kind == "script" && cfg.get("id").is_none() {
                 crate::painless::parse(cfg)?;
@@ -2155,6 +2634,18 @@ fn validate(def: &J) -> EsResult<()> {
     }
     if !o.contains_key("processors") {
         return Err(bad("[processors] required property is missing"));
+    }
+    if o.get("on_failure")
+        .and_then(|x| x.as_array())
+        .is_some_and(|a| a.is_empty())
+    {
+        return Err(bad("pipeline cannot have an empty on_failure option defined"));
+    }
+    if o.contains_key("version") && version_of(def).is_none() {
+        return Err(bad(format!(
+            "[version] property cannot be converted to an int [{}]",
+            text(&o["version"])
+        )));
     }
     check(o.get("processors"), "processors")?;
     check(o.get("on_failure"), "on_failure")
@@ -2204,32 +2695,6 @@ fn reroute_config(cfg: &J) -> EsResult<Reroute> {
         e.extra.push(("property_name".into(), J::String(name.into())));
         e
     };
-    if let Some(o) = cfg.as_object() {
-        let extra: Vec<&str> = o
-            .keys()
-            .map(String::as_str)
-            .filter(|k| {
-                !matches!(
-                    *k,
-                    "destination"
-                        | "type"
-                        | "dataset"
-                        | "namespace"
-                        | "tag"
-                        | "if"
-                        | "description"
-                        | "ignore_failure"
-                        | "on_failure"
-                )
-            })
-            .collect();
-        if !extra.is_empty() {
-            return Err(bad(format!(
-                "processor [reroute] doesn't support one or more provided configuration parameters [{}]",
-                extra.join(", ")
-            )));
-        }
-    }
     let mut parts: [Vec<RerouteValue>; 3] = Default::default();
     for (i, name) in REROUTE_PARTS.iter().enumerate() {
         let values: Vec<&J> = match cfg.get(*name) {
@@ -2405,19 +2870,21 @@ fn pipeline_settings(srv: &Server, name: &str) -> (Option<String>, Option<String
     )
 }
 
+/// The pipelines a document goes through: each with whether it is a final one.
+type Pipelines = std::collections::VecDeque<(String, bool)>;
+
 /// The pipelines that apply to a document written to `index`: the one named in the request (or the index's
 /// `default_pipeline`), then the index's `final_pipeline`. `index` may be an alias, a data stream or an index
 /// the write is about to create.
-fn pipelines_for(srv: &Server, requested: Option<&str>, index: &str) -> Vec<String> {
+fn pipelines_for(srv: &Server, requested: Option<&str>, index: &str) -> Pipelines {
     let (default, final_) = pipeline_settings(srv, index);
-    let mut out = Vec::new();
-    match requested {
-        Some("_none") => {}
-        Some(p) => out.push(p.to_string()),
-        None => out.extend(default),
-    }
-    out.extend(final_);
-    out
+    let first = match requested {
+        Some("_none") => None,
+        Some(p) => Some(p.to_string()),
+        None => default,
+    };
+    let first = first.map(|p| (p, false));
+    first.into_iter().chain(final_.map(|p| (p, true))).collect()
 }
 
 /// Whether any pipeline can apply to a write request without one named in it: some index or template has a
@@ -2444,47 +2911,53 @@ pub fn apply(
 }
 
 fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, source: &[u8]) -> EsResult<Ingested> {
-    let names = pipelines_for(srv, requested, index);
-    if names.is_empty() {
+    let mut queue = pipelines_for(srv, requested, index);
+    if queue.is_empty() {
         return Ok(Ingested::Unchanged);
     }
     let src: J = serde_json::from_slice(source)
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
-    let (nested, ran) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
-    let cx = Cx {
-        srv,
-        depth: 0,
-        nested: &nested,
-        ran: &ran,
-    };
+    let run = Run::new();
+    let state = |why: String| EsError::new(500, "illegal_state_exception", why);
+    let id = id.unwrap_or("null");
     let mut seen = vec![index.to_string()];
-    let mut queue: std::collections::VecDeque<String> = names.into();
-    while let Some(name) = queue.pop_front() {
+    while let Some((name, is_final)) = queue.pop_front() {
         let p = srv
             .meta_doc("pipelines", &name)
             .ok_or_else(|| EsError::illegal(format!("pipeline with id [{name}] does not exist")))?;
-        match run_pipeline(&p, &mut doc, &cx)? {
-            Step::Drop => return Ok(Ingested::Dropped),
-            Step::Reroute => {
-                // the target's own pipelines run next; the rest of this index's pipelines do not
-                let target = doc["_index"].as_str().unwrap_or_default().to_string();
-                if seen.contains(&target) {
-                    seen.push(target);
-                    return Err(EsError::new(
-                        500,
-                        "illegal_state_exception",
-                        format!(
-                            "index cycle detected while processing pipeline [{name}] for document [{}]: [{}]",
-                            id.unwrap_or("null"),
-                            seen.join(", ")
-                        ),
-                    ));
-                }
-                seen.push(target.clone());
-                queue = pipelines_for(srv, None, &target).into();
-            }
-            _ => {}
+        let cx = Cx {
+            srv,
+            depth: 0,
+            pipeline: &name,
+            run: &run,
+        };
+        let step = run_pipeline(&p, &mut doc, &cx)?;
+        if matches!(step, Step::Drop) {
+            return Ok(Ingested::Dropped);
+        }
+        let from = seen.last().map_or("", String::as_str);
+        let Some(to) = doc["_index"].as_str().filter(|to| *to != from) else {
+            continue;
+        };
+        if is_final {
+            return Err(state(format!(
+                "final pipeline [{name}] can't change the target index (from [{from}] to [{to}]) for document [{id}]"
+            )));
+        }
+        let again = seen.iter().any(|s| s == to);
+        seen.push(to.to_string());
+        if again {
+            return Err(state(format!(
+                "index cycle detected while processing pipeline [{name}] for document [{id}]: [{}]",
+                seen.join(", ")
+            )));
+        }
+        // what is left of the pipelines of the index it leaves does not run: those of the new one do, the default one
+        // only where a `reroute` sent it there
+        queue = pipelines_for(srv, None, &crate::dmname::resolve(to)?);
+        if !matches!(step, Step::Reroute) {
+            queue.retain(|(_, is_final)| *is_final);
         }
     }
     // the write path does not take routing or version from a pipeline: refuse rather than drop them silently
@@ -2520,37 +2993,66 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
         ("PUT", [id]) => {
             let body = body_json(req)?;
             validate(&body)?;
-            if let Some(v) = req.param("if_version").and_then(|x| x.parse::<i64>().ok()) {
-                let current = srv.meta_doc("pipelines", id).and_then(|p| p["version"].as_i64());
-                if current != Some(v) {
-                    return Err(EsError::illegal(format!(
-                        "version conflict, required version [{v}] for pipeline [{id}] but current version is [{}]",
-                        current.map_or("null".to_string(), |c| c.to_string())
-                    )));
+            let expected = match req.param("if_version") {
+                None => None,
+                Some(v) => Some(v.parse::<i32>().map(i64::from).map_err(|_| {
+                    EsError::illegal(format!(
+                        "invalid value [{v}] specified for [if_version]. must be an integer value"
+                    ))
+                })?),
+            };
+            // (against what is there when it is put: others may change it, too)
+            for _ in 0..50 {
+                let stored = srv.meta_doc("pipelines", id);
+                let mut body = body.clone();
+                if let Some(v) = expected {
+                    let conflict = |but: String| {
+                        EsError::illegal(format!(
+                            "version conflict, required version [{v}] for pipeline [{id}] but {but}"
+                        ))
+                    };
+                    let there = stored
+                        .as_ref()
+                        .ok_or_else(|| conflict("no pipeline was found".into()))?;
+                    let there = version_of(there);
+                    if there != Some(v) {
+                        let there = there.map_or("null".to_string(), |c| c.to_string());
+                        return Err(conflict(format!("current version is [{there}]")));
+                    }
+                    match version_of(&body) {
+                        Some(new) if new == v => {
+                            return Err(EsError::illegal(format!(
+                                "cannot update pipeline [{id}] with the same version [{v}]"
+                            )))
+                        }
+                        Some(_) => {}
+                        None => body["version"] = json!(v + 1),
+                    }
                 }
-            }
-            // the times it was first stored and last changed are kept with it
-            let mut body = body;
-            let now = crate::util::now_ms() as u64;
-            let stored = srv.meta_doc("pipelines", id);
-            // storing the same definition again changes nothing
-            if let Some(mut same) = stored.as_ref().map(|p| (**p).clone()) {
-                if let Some(o) = same.as_object_mut() {
-                    o.remove("created_date_millis");
-                    o.remove("modified_date_millis");
+                // storing the same definition again changes nothing
+                if let Some(mut same) = stored.as_ref().map(|p| (**p).clone()) {
+                    if let Some(o) = same.as_object_mut() {
+                        o.remove("created_date_millis");
+                        o.remove("modified_date_millis");
+                    }
+                    if same == body {
+                        return ok(json!({"acknowledged": true}));
+                    }
                 }
-                if same == body {
+                // the times it was first stored and last changed are kept with it
+                let now = crate::util::now_ms() as u64;
+                let created = stored.as_ref().and_then(|p| p["created_date_millis"].as_u64());
+                body["created_date_millis"] = json!(created.unwrap_or(now));
+                body["modified_date_millis"] = json!(now);
+                if srv.meta_replace("pipelines", id, stored.as_deref(), Some(body))? {
                     return ok(json!({"acknowledged": true}));
                 }
             }
-            let created = stored
-                .as_ref()
-                .and_then(|p| p["created_date_millis"].as_u64())
-                .unwrap_or(now);
-            body["created_date_millis"] = json!(created);
-            body["modified_date_millis"] = json!(now);
-            srv.meta_put("pipelines", id, body)?;
-            ok(json!({"acknowledged": true}))
+            Err(EsError::new(
+                503,
+                "process_cluster_event_timeout_exception",
+                format!("the pipeline [{id}] is being changed by others all the time"),
+            ))
         }
         ("GET", []) => ok(json!(srv.meta("pipelines"))),
         ("GET", [pattern]) => {
@@ -2632,12 +3134,12 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
         .get("docs")
         .and_then(|x| x.as_array())
         .ok_or_else(|| bad("[docs] required property is missing"))?;
-    let (nested, ran) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+    let run = Run::new();
     let cx = Cx {
         srv,
         depth: 0,
-        nested: &nested,
-        ran: &ran,
+        pipeline: id.unwrap_or("_simulate_pipeline"),
+        run: &run,
     };
     let mut out = Vec::with_capacity(docs.len());
     for d in docs {
@@ -2651,6 +3153,8 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
             source,
         );
         doc["_version"] = json!("-3");
+        run.seen.take();
+        run.origin.take();
         out.push(match run_pipeline(&pipeline, &mut doc, &cx) {
             Ok(Step::Drop) => J::Null,
             Ok(Step::Next | Step::Terminate | Step::Reroute) => crate::util::object([("doc", doc)]),
@@ -2662,33 +3166,25 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
 
 /// A date of the `date` / `date_index_name` processors: the first of `formats` that parses it.
 fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i64> {
-    for f in formats {
-        let format = match *f {
-            "ISO8601" => "strict_date_optional_time",
-            "UNIX" => "epoch_second",
-            "UNIX_MS" => "epoch_millis",
-            other => other,
-        };
-        let opts = crate::datemath::DateOpts {
-            format: Some(format.to_string()),
-            zone: zone.clone(),
-            now: 0,
-        };
-        let candidate = match (v, format) {
-            (J::String(s), "epoch_second") => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
-            (J::String(s), "epoch_millis") => s.trim().parse::<i64>().ok(),
-            (J::Number(n), "epoch_second") => n.as_f64().map(|x| (x * 1000.0) as i64),
-            (J::Number(n), "epoch_millis") => n.as_i64(),
-            (J::String(s), _) if !s.starts_with("now") && !s.contains("||") => {
-                crate::datemath::resolve(&J::String(s.clone()), false, &opts).ok()
-            }
-            _ => None,
-        };
-        if candidate.is_some() {
-            return candidate;
+    let s = match v {
+        J::String(s) => s.clone(),
+        J::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    formats.iter().find_map(|f| match *f {
+        "UNIX" => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
+        "UNIX_MS" => s.trim().parse::<i64>().ok(),
+        "TAI64N" => {
+            let hex = s.strip_prefix('@').unwrap_or(&s);
+            let part = |from: usize, to: usize| i64::from_str_radix(hex.get(from..to)?, 16).ok();
+            // (ten seconds, as TAI and UTC were apart in 1970)
+            let (seconds, nanos) = (part(1, 16)?, part(16, 24)?);
+            Some(seconds.checked_mul(1000)? - 10_000 + nanos / 1_000_000)
         }
-    }
-    None
+        "ISO8601" if s.contains(' ') => None,
+        "ISO8601" => crate::datemath::parse_date(&s, "strict_date_optional_time", zone),
+        f => crate::datemath::parse_date(&s, f, zone),
+    })
 }
 
 #[cfg(test)]
@@ -2714,35 +3210,10 @@ mod tests {
         assert!(set(&mut doc, "name.sub", json!(1)).is_err());
         assert_eq!(remove(&mut doc, "a.b"), Some(json!(1)));
         assert_eq!(remove(&mut doc, "a.b"), None);
-        assert_eq!(render("{{name}} in {{{_index}}} {{missing}}!", &doc), "Ann in other !");
-        assert_eq!(render("no template", &doc), "no template");
-    }
-
-    #[test]
-    fn dissect_patterns() {
-        let d = |p: &str, s: &str| dissect(p, s, " ").map(|v| v.into_iter().collect::<Vec<_>>());
         assert_eq!(
-            d(
-                "%{ip} - %{user} [%{ts}] \"%{verb} %{path}\"",
-                "1.2.3.4 - bob [now] \"GET /x\""
-            )
-            .unwrap(),
-            vec![
-                ("ip", "1.2.3.4"),
-                ("user", "bob"),
-                ("ts", "now"),
-                ("verb", "GET"),
-                ("path", "/x")
-            ]
-            .into_iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect::<Vec<_>>()
+            render("{{name}} in {{{_index}}} {{missing}}!", &doc).unwrap(),
+            "Ann in other !"
         );
-        assert_eq!(d("%{a} %{} %{?skip} %{b}", "1 2 3 4").unwrap().len(), 2);
-        assert_eq!(
-            d("%{+n} %{+n}", "John Smith").unwrap(),
-            vec![("n".to_string(), "John Smith".to_string())]
-        );
-        assert!(d("%{a}:%{b}", "no delimiter").is_err());
+        assert_eq!(render("no template", &doc).unwrap(), "no template");
     }
 }

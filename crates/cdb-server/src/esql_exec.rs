@@ -151,6 +151,10 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     }
     let mut shards = Vec::new();
     for i in &indices {
+        // (a search says what is wrong with it)
+        if i.broken().is_some() {
+            return None;
+        }
         let m = i.mapping();
         if m.declared
             .get("_source")
@@ -253,7 +257,7 @@ enum GeoShape {
         bottom: f64,
         right: f64,
     },
-    Rings(Arc<Vec<super::Rings>>),
+    Rings(crate::geo::QueryShape),
 }
 
 /// A bound on `ST_DISTANCE(field, point)` (`field_first`) or `ST_DISTANCE(point, field)`: the distance from
@@ -356,14 +360,14 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                         bottom: miny,
                         right: maxx,
                     },
-                    ref s => GeoShape::Rings(Arc::new(s.rings())),
+                    ref s => GeoShape::Rings(crate::geo::QueryShape::new(s.rings())),
                 };
                 let mut v = vec![Exact::Geo { field, shape, mode }];
                 if let Some(r) = &query_rings {
-                    if !matches!(&v[0], Exact::Geo { shape: GeoShape::Rings(x), .. } if **x == *r) {
+                    if !matches!(&v[0], Exact::Geo { shape: GeoShape::Rings(x), .. } if x[..] == r[..]) {
                         v.push(Exact::Geo {
                             field,
-                            shape: GeoShape::Rings(Arc::new(r.clone())),
+                            shape: GeoShape::Rings(r.clone()),
                             mode,
                         });
                     }
@@ -704,7 +708,7 @@ fn geo_leaf(st: &SegState, col: u32, shape: &GeoShape, mode: Mode) -> EsResult<G
             bottom: *bottom,
             right: *right,
         },
-        GeoShape::Rings(r) => Pred::shape((**r).clone()),
+        GeoShape::Rings(r) => Pred::shape(r),
     };
     GeoLeaf::new(st, col, pred, mode, None)
 }
@@ -1404,6 +1408,9 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
         return Ok(None);
     };
     let k = *k;
+    if k > super::MAX_LIMIT {
+        return Ok(None);
+    }
     let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else {
         return Ok(None);
     };

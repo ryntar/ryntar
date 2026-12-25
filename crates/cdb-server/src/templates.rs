@@ -59,11 +59,216 @@ impl Templates {
 }
 
 fn patterns(body: &J) -> Vec<String> {
-    match body.get("index_patterns") {
-        Some(J::String(s)) => vec![s.clone()],
-        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-        _ => vec![],
+    names(body.get("index_patterns"))
+}
+
+/// The texts of a list, or the one that stands for a list.
+fn names(v: Option<&J>) -> Vec<String> {
+    let text = |x: &J| match x {
+        J::String(s) => Some(s.clone()),
+        J::Number(_) | J::Bool(_) => Some(x.to_string()),
+        _ => None,
+    };
+    match v {
+        Some(J::Array(a)) => a.iter().filter_map(text).collect(),
+        Some(v) => text(v).into_iter().collect(),
+        None => vec![],
     }
+}
+
+/// `what`, with the error it comes from.
+fn because(what: String, e: &EsError) -> EsError {
+    let mut out = EsError::illegal(what);
+    out.extra.push(("caused_by".into(), J::Object(e.cause())));
+    out
+}
+
+/// How the parser of Elasticsearch calls a value.
+fn token(v: &J) -> &'static str {
+    match v {
+        J::Null => "VALUE_NULL",
+        J::Bool(_) => "VALUE_BOOLEAN",
+        J::Number(_) => "VALUE_NUMBER",
+        J::String(_) => "VALUE_STRING",
+        J::Array(_) => "START_ARRAY",
+        J::Object(_) => "START_OBJECT",
+    }
+}
+
+/// The body of a request to put a template, with lists where one name may stand and numbers for texts of them; an error
+/// when Elasticsearch does not read it.
+pub fn read(kind: Kind, mut body: J) -> EsResult<J> {
+    let Some(o) = body.as_object_mut() else {
+        return Err(EsError::parsing("template body must be an object"));
+    };
+    if kind == Kind::Legacy {
+        read_legacy(o)?;
+        return Ok(body);
+    }
+    let what = match kind {
+        Kind::Component => "component_template",
+        _ => "index_template",
+    };
+    for (k, v) in o.iter_mut() {
+        let wrong = |v: &J| {
+            let why = format!("[{{pos}}] [{what}] {k} doesn't support values of type: {}", token(v));
+            Err(EsError::x_content(why).at_value(k))
+        };
+        let failed = |why: String| {
+            let mut e = EsError::x_content(format!("[{{pos}}] [{what}] failed to parse field [{k}]")).at_value(k);
+            e.extra
+                .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+            Err(e)
+        };
+        match (k.as_str(), kind) {
+            ("template", _) => match v {
+                J::Object(t) => read_template(what, t)?,
+                _ => return wrong(v),
+            },
+            ("version", _) | ("priority", Kind::Index) => match v {
+                J::Number(_) | J::String(_) => match whole(v) {
+                    Some(n) => *v = n.into(),
+                    None => return failed(format!("For input string: \"{}\"", v.as_str().unwrap_or_default())),
+                },
+                _ => return wrong(v),
+            },
+            ("_meta", _) => {
+                if !v.is_object() {
+                    return wrong(v);
+                }
+            }
+            ("deprecated", _) | ("allow_auto_create", Kind::Index) => match v {
+                J::Bool(_) => {}
+                J::String(s) if s == "true" || s == "false" => *v = (s == "true").into(),
+                J::String(s) => {
+                    return failed(format!(
+                        "Failed to parse value [{s}] as only [true] or [false] are allowed."
+                    ))
+                }
+                _ => return wrong(v),
+            },
+            ("index_patterns" | "composed_of" | "ignore_missing_component_templates", Kind::Index) => match v {
+                J::String(_) => *v = json!([v]),
+                J::Array(a) => {
+                    if let Some(x) = a.iter().find(|x| x.is_null() || x.is_object() || x.is_array()) {
+                        return failed(format!("Expected text but found {}", token(x)));
+                    }
+                    *v = json!(names(Some(v)));
+                }
+                _ => return wrong(v),
+            },
+            ("data_stream", Kind::Index) => {
+                if !v.is_object() {
+                    return wrong(v);
+                }
+            }
+            ("created_date_millis" | "modified_date_millis", _) => {
+                return Err(EsError::new(
+                    400,
+                    "action_request_validation_exception",
+                    format!("Validation Failed: 1: Provided a template property which is managed by the system: {k};"),
+                ))
+            }
+            _ => return Err(EsError::x_content(format!("[{{pos}}] [{what}] unknown field [{k}]")).at_key(k)),
+        }
+    }
+    if kind == Kind::Component && !o.contains_key("template") {
+        return Err(EsError::illegal("Required [template]"));
+    }
+    Ok(body)
+}
+
+/// The `template` of a template.
+fn read_template(what: &str, t: &Map<String, J>) -> EsResult<()> {
+    let within = |e: EsError| EsError::wrapped(e, &format!("[{what}] failed to parse field [template]"));
+    for (k, v) in t {
+        match k.as_str() {
+            "mappings" => {
+                if !v.is_object() {
+                    let why = "[{pos}] [template] failed to parse field [mappings]";
+                    return Err(within(EsError::x_content(why).at_value(k)));
+                }
+            }
+            "settings" | "aliases" | "lifecycle" | "data_stream_options" => {
+                let Some(o) = v.as_object() else {
+                    let why = format!("[{{pos}}] [template] {k} doesn't support values of type: {}", token(v));
+                    return Err(within(EsError::x_content(why).at_value(k)));
+                };
+                // (what is not done is not to be promised: a stream would keep what it is told to drop)
+                let known = |k: &str, v: &J| k == "enabled" && *v != J::Bool(false);
+                if k == "lifecycle" || k == "data_stream_options" {
+                    if let Some((x, _)) = o.iter().find(|(x, v)| k != "lifecycle" || !known(x, v)) {
+                        return Err(EsError::unsupported(format!("[{x}] of [{k}] of a template")));
+                    }
+                }
+            }
+            _ => {
+                let why = format!("[{{pos}}] [template] unknown field [{k}]");
+                return Err(within(EsError::x_content(why).at_key(k)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_legacy(o: &mut Map<String, J>) -> EsResult<()> {
+    for (k, v) in o.iter_mut() {
+        match k.as_str() {
+            "index_patterns" => match v {
+                J::String(_) => *v = json!([v]),
+                J::Array(a) if !a.iter().any(|x| x.is_null() || x.is_object() || x.is_array()) => {
+                    *v = json!(names(Some(v)))
+                }
+                _ => {
+                    return Err(EsError::illegal(
+                        "Malformed [index_patterns] value, should be a string or a list of strings",
+                    ))
+                }
+            },
+            "order" => {
+                let n = match &*v {
+                    J::Number(n) => n
+                        .as_i64()
+                        .ok_or_else(|| EsError::illegal(format!("{n} is not an integer value")))?,
+                    J::String(s) => s.trim().parse().map_err(|_| {
+                        EsError::new(400, "number_format_exception", format!("For input string: \"{s}\""))
+                    })?,
+                    _ => return Err(EsError::illegal("Malformed [order] value, should be an integer")),
+                };
+                *v = n.into();
+            }
+            "version" => {
+                if v.as_i64().is_none() {
+                    return Err(EsError::illegal("Malformed [version] value, should be an integer"));
+                }
+            }
+            "settings" | "mappings" | "aliases" => {
+                if !v.is_object() {
+                    return Err(EsError::illegal(format!(
+                        "Malformed [{k}] section, should include an inner object"
+                    )));
+                }
+                if k == "mappings" && only_key(v) == Some("_doc") {
+                    return Err(EsError::illegal(
+                        "The mapping definition cannot be nested under a type [_doc].",
+                    ));
+                }
+                if k == "aliases" {
+                    if let Some((_, _)) = v.as_object().into_iter().flatten().find(|(_, d)| !d.is_object()) {
+                        return Err(EsError::illegal("No alias is specified"));
+                    }
+                }
+            }
+            _ => {
+                return Err(EsError::new(
+                    400,
+                    "parse_exception",
+                    format!("unknown key [{k}] in the template "),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn priority(body: &J) -> u64 {
@@ -158,44 +363,36 @@ mod glob_tests {
     }
 }
 
-/// Settings in the one shape they are merged in: flat keys with the `index.` prefix.
+/// Settings in the one shape they are merged in: flat keys with the `index.` prefix, those of the analysis as one
+/// object under `index.analysis`, as an index keeps them.
 fn flat_settings(v: &J) -> Map<String, J> {
-    fn walk(prefix: &str, v: &J, out: &mut Map<String, J>) {
-        match v {
-            J::Object(o) if !o.is_empty() => {
-                for (k, x) in o {
-                    let key = if prefix.is_empty() {
-                        k.clone()
-                    } else {
-                        format!("{prefix}.{k}")
-                    };
-                    walk(&key, x, out);
-                }
-            }
-            x => {
-                let key = if prefix.starts_with("index.") {
-                    prefix.to_string()
-                } else {
-                    format!("index.{prefix}")
-                };
-                out.insert(key, x.clone());
-            }
+    let mut out = BTreeMap::new();
+    if v.is_object() {
+        crate::mapping::flatten_settings("", v, &mut out);
+        // (a template of an older version may have them by their dotted names)
+        if let Err(e) = crate::ixsettings::gather_analysis(&mut out) {
+            eprintln!("analysis settings of a template: {}", e.reason);
         }
     }
-    let mut out = Map::new();
-    if v.is_object() {
-        walk("", v, &mut out);
-    }
-    out
+    out.into_iter().collect()
 }
 
 /// Deep merge of JSON objects: `over` wins on conflicts, objects are merged key by key.
 fn merge(base: &mut J, over: &J) {
+    merge_by(base, over, &|_, _| None);
+}
+
+/// [`merge`], where `lists` may say what two lists make together (otherwise the later one stays).
+fn merge_by(base: &mut J, over: &J, lists: &dyn Fn(&[J], &[J]) -> Option<Vec<J>>) {
     match (base, over) {
         (J::Object(b), J::Object(o)) => {
             for (k, v) in o {
-                match b.get_mut(k) {
-                    Some(slot) if slot.is_object() && v.is_object() => merge(slot, v),
+                match (b.get_mut(k), v) {
+                    (Some(slot @ J::Object(_)), J::Object(_)) => merge_by(slot, v, lists),
+                    (Some(J::Array(a)), J::Array(more)) => match lists(a, more) {
+                        Some(both) => *a = both,
+                        None => a.clone_from(more),
+                    },
                     _ => {
                         b.insert(k.clone(), v.clone());
                     }
@@ -206,18 +403,187 @@ fn merge(base: &mut J, over: &J) {
     }
 }
 
-/// Adds one layer (`settings` / `mappings` / `aliases`) to what is accumulated so far.
-fn layer(settings: &mut Map<String, J>, mappings: &mut J, aliases: &mut J, part: &J) {
-    if let Some(s) = part.get("settings") {
-        for (k, v) in flat_settings(s) {
-            settings.insert(k, v);
+/// The only key of an object with one.
+fn only_key(v: &J) -> Option<&str> {
+    let o = v.as_object().filter(|o| o.len() == 1)?;
+    o.keys().next().map(String::as_str)
+}
+
+/// Two lists of a mapping as the layers of a template join them. Named objects (`dynamic_templates`) are joined by the
+/// name, in the place of the first; `later_first`: as legacy templates do it, where those of the later one lead.
+/// Other values are those of both, each once.
+fn joined(before: &[J], after: &[J], later_first: bool) -> Vec<J> {
+    let named = before.iter().chain(after).all(|v| only_key(v).is_some());
+    let mut out: Vec<J> = Vec::with_capacity(before.len() + after.len());
+    if named {
+        let mut at: std::collections::HashMap<String, usize> = Default::default();
+        let mut add = |v: &J, over: bool, within: bool| {
+            let name = only_key(v).unwrap_or_default();
+            match at.get(name) {
+                None => {
+                    at.insert(name.to_string(), out.len());
+                    out.push(v.clone());
+                }
+                Some(i) if !within => out[*i] = v.clone(),
+                Some(i) if over => merge_by(&mut out[*i], v, &|a, b| Some(joined(a, b, later_first))),
+                Some(i) => {
+                    let first = std::mem::replace(&mut out[*i], v.clone());
+                    merge_by(&mut out[*i], &first, &|a, b| Some(joined(a, b, later_first)));
+                }
+            }
+        };
+        match later_first {
+            true => {
+                after.iter().for_each(|v| add(v, true, false));
+                before.iter().for_each(|v| add(v, false, true));
+            }
+            false => {
+                before.iter().for_each(|v| add(v, true, false));
+                after.iter().for_each(|v| add(v, true, true));
+            }
+        }
+        return out;
+    }
+    let (first, then) = if later_first { (before, after) } else { (after, before) };
+    let mut seen: std::collections::HashSet<&J> = first.iter().collect();
+    out.extend_from_slice(first);
+    out.extend(then.iter().filter(|v| seen.insert(v)).cloned());
+    out
+}
+
+/// Whether the definition of a field is that of an object: one of a later layer adds to its fields.
+fn holds_fields(def: &J) -> bool {
+    def.is_object()
+        && match def.get("type") {
+            None => true,
+            Some(t) => matches!(t.as_str(), Some("object" | "nested")),
+        }
+}
+
+/// Adds the `properties` of a later layer: the definition of a field replaces the one before, that of an object keeps
+/// the fields it had. `whole`: names with dots are names (`subobjects: false`).
+fn add_fields(base: &mut Map<String, J>, over: &Map<String, J>, whole: bool, depth: usize) {
+    for (name, def) in over {
+        match name.split_once('.') {
+            // (a name that is none is refused where the mapping is read; so is one of too many parts)
+            Some((first, rest))
+                if !whole && depth < crate::util::MAX_KEPT_DEPTH && !name.split('.').any(str::is_empty) =>
+            {
+                add_field(base, first, &json!({"properties": {rest: def}}), depth)
+            }
+            _ => add_field(base, name, def, depth),
         }
     }
-    if let Some(m) = part.get("mappings").filter(|m| m.is_object()) {
-        merge(mappings, m);
+}
+
+fn add_field(base: &mut Map<String, J>, name: &str, def: &J, depth: usize) {
+    let Some(o) = def.as_object().filter(|_| holds_fields(def)) else {
+        base.insert(name.to_string(), def.clone());
+        return;
+    };
+    let mut new = Map::new();
+    if let Some(J::Object(mut before)) = base.get_mut(name).filter(|b| holds_fields(b)).map(J::take) {
+        for k in ["properties", "subobjects"] {
+            if let Some(v) = before.remove(k) {
+                new.insert(k.into(), v);
+            }
+        }
     }
-    if let Some(a) = part.get("aliases").filter(|a| a.is_object()) {
-        merge(aliases, a);
+    for (k, v) in o {
+        if k != "properties" || !v.is_object() {
+            new.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(J::Object(fields)) = o.get("properties") {
+        let whole = new.get("subobjects").is_some_and(is_false);
+        let mut all = match new.remove("properties") {
+            Some(J::Object(p)) => p,
+            _ => Map::new(),
+        };
+        add_fields(&mut all, fields, whole, depth + 1);
+        new.insert("properties".into(), J::Object(all));
+    }
+    base.insert(name.to_string(), J::Object(new));
+}
+
+fn is_false(v: &J) -> bool {
+    *v == J::Bool(false) || v == "false"
+}
+
+/// What an index gets from templates and its request, layer after layer.
+struct Layers {
+    settings: Map<String, J>,
+    mappings: J,
+    aliases: J,
+    /// of legacy templates: their mappings are joined as texts are, whatever they define
+    legacy: bool,
+}
+
+impl Layers {
+    fn new(legacy: bool) -> Layers {
+        Layers {
+            settings: Map::new(),
+            mappings: json!({}),
+            aliases: json!({}),
+            legacy,
+        }
+    }
+
+    /// Adds one layer: an object with `settings`, `mappings` and `aliases`.
+    fn add(&mut self, part: &J) {
+        if let Some(s) = part.get("settings") {
+            for (k, v) in flat_settings(s) {
+                match self.settings.get_mut(&k).filter(|_| k == "index.analysis") {
+                    // (each option of the analysis is a setting of its own)
+                    Some(before) => merge(before, &v),
+                    // (as if no layer had said it)
+                    None if v.is_null() => {
+                        self.settings.remove(&k);
+                    }
+                    None => {
+                        self.settings.insert(k, v);
+                    }
+                }
+            }
+        }
+        if let Some(m) = part.get("mappings") {
+            let m = m.get("_doc").filter(|_| only_key(m).is_some()).unwrap_or(m);
+            if let J::Object(m) = m {
+                self.add_mappings(m);
+            }
+        }
+        if let (Some(J::Object(a)), J::Object(all)) = (part.get("aliases"), &mut self.aliases) {
+            // (an alias is defined as a whole)
+            all.extend(a.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+    }
+
+    fn add_mappings(&mut self, m: &Map<String, J>) {
+        let J::Object(all) = &mut self.mappings else { return };
+        let legacy = self.legacy;
+        for (k, v) in m {
+            match (k.as_str(), all.get_mut(k), v) {
+                ("properties", slot, J::Object(fields)) if !legacy => {
+                    let mut now = match slot.map(J::take) {
+                        Some(J::Object(p)) => p,
+                        _ => Map::new(),
+                    };
+                    let whole = m.get("subobjects").is_some_and(is_false);
+                    add_fields(&mut now, fields, whole, 0);
+                    all.insert(k.clone(), J::Object(now));
+                }
+                (_, Some(slot @ J::Object(_)), J::Object(_)) => merge_by(slot, v, &|a, b| Some(joined(a, b, legacy))),
+                (_, Some(J::Array(a)), J::Array(more)) => *a = joined(a, more, legacy),
+                _ => {
+                    all.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    /// The body of a request for such an index.
+    fn body(&self) -> J {
+        json!({"settings": self.settings, "mappings": self.mappings, "aliases": self.aliases})
     }
 }
 
@@ -298,6 +664,15 @@ impl Templates {
                 "index_template [{name}] invalid, cause [index pattern [{start}...] is longer than 255 bytes]"
             )));
         }
+        let made = if kind == Kind::Legacy {
+            &*body
+        } else {
+            &body["template"]
+        };
+        crate::api::check_read_block(&made["settings"])?;
+        for a in made["aliases"].as_object().into_iter().flatten() {
+            crate::api::valid_alias_name(a.0)?;
+        }
         if create && self.map(kind).contains_key(name) {
             return Err(EsError::illegal(format!(
                 "{} [{name}] already exists",
@@ -342,19 +717,26 @@ impl Templates {
                     }
                 }
             }
-            let missing: Vec<&str> = body
-                .get("composed_of")
-                .and_then(|c| c.as_array())
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.as_str())
-                .filter(|c| !self.component.contains_key(*c))
-                .collect();
+            let may_miss = names(body.get("ignore_missing_component_templates"));
+            let mut missing = names(body.get("composed_of"));
+            missing.retain(|c| !self.component.contains_key(c) && !may_miss.contains(c));
             if !missing.is_empty() {
                 return Err(invalid(format!(
-                    "index template [{name}] specifies component templates [{}] that do not exist",
+                    "index_template [{name}] invalid, cause [index template [{name}] specifies component templates [{}] that do not exist]",
                     missing.join(", ")
                 )));
+            }
+            if body.get("data_stream").is_none() {
+                for (k, of) in [
+                    ("lifecycle", "lifecycle configuration"),
+                    ("data_stream_options", "data stream options"),
+                ] {
+                    if body["template"].get(k).is_some() {
+                        return Err(EsError::illegal(format!(
+                            "index template [{name}] specifies {of} that can only be used in combination with a data stream"
+                        )));
+                    }
+                }
             }
             // two templates of equal priority must not be able to match the same index name
             let mine = patterns(&body);
@@ -384,8 +766,8 @@ impl Templates {
     }
 
     pub fn delete(&mut self, kind: Kind, expr: &str) -> EsResult<()> {
-        let names = self.matching(kind, expr);
-        if names.is_empty() {
+        let found = self.matching(kind, expr);
+        if found.is_empty() {
             return Err(match kind {
                 Kind::Component => EsError::new(404, "resource_not_found_exception", expr.to_string()),
                 _ => EsError::new(
@@ -396,14 +778,14 @@ impl Templates {
             });
         }
         if kind == Kind::Component {
-            for n in &names {
+            for n in &found {
                 let users: Vec<&str> = self
                     .index
                     .iter()
+                    // (one that may miss it does without)
                     .filter(|(_, b)| {
-                        b.get("composed_of")
-                            .and_then(|c| c.as_array())
-                            .is_some_and(|c| c.iter().any(|x| x.as_str() == Some(n)))
+                        names(b.get("composed_of")).contains(n)
+                            && !names(b.get("ignore_missing_component_templates")).contains(n)
                     })
                     .map(|(k, _)| k.as_str())
                     .collect();
@@ -415,7 +797,7 @@ impl Templates {
                 }
             }
         }
-        for n in names {
+        for n in found {
             self.map_mut(kind).remove(&n);
         }
         Ok(())
@@ -479,35 +861,123 @@ impl Templates {
             .map(|(n, _)| n.clone())
     }
 
-    /// What the templates contribute to an index of this name: (settings, mappings, aliases), and the name
-    /// of the composable template used.
-    fn resolve(&self, index: &str) -> (Map<String, J>, J, J, Option<String>) {
-        let (mut settings, mut mappings, mut aliases) = (Map::new(), json!({}), json!({}));
+    /// What a composable template and its components give.
+    fn composed(&self, t: &J) -> Layers {
+        let mut out = Layers::new(false);
+        for c in names(t.get("composed_of")) {
+            if let Some(part) = self.component.get(&c).and_then(|c| c.get("template")) {
+                out.add(part);
+            }
+        }
+        if let Some(part) = t.get("template") {
+            out.add(part);
+        }
+        out
+    }
+
+    /// What the templates contribute to an index of this name, and the name of the composable template used.
+    fn resolve(&self, index: &str) -> (Layers, Option<String>) {
         if let Some((name, t)) = self.winner(index) {
-            for c in t.get("composed_of").and_then(|c| c.as_array()).into_iter().flatten() {
-                if let Some(part) = c
-                    .as_str()
-                    .and_then(|c| self.component.get(c))
-                    .and_then(|c| c.get("template"))
-                {
-                    layer(&mut settings, &mut mappings, &mut aliases, part);
-                }
-            }
-            if let Some(part) = t.get("template") {
-                layer(&mut settings, &mut mappings, &mut aliases, part);
-            }
-            return (settings, mappings, aliases, Some(name.clone()));
+            return (self.composed(t), Some(name.clone()));
         }
         let mut legacy: Vec<(&String, &Arc<J>)> = self
             .legacy
             .iter()
             .filter(|(_, b)| patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
             .collect();
-        legacy.sort_by_key(|(n, b)| (b.get("order").and_then(|x| x.as_i64()).unwrap_or(0), (*n).clone()));
+        legacy.sort_by_key(|(n, b)| (b.get("order").and_then(whole).unwrap_or(0), (*n).clone()));
+        let mut out = Layers::new(true);
         for (_, t) in legacy {
-            layer(&mut settings, &mut mappings, &mut aliases, t);
+            out.add(t);
         }
-        (settings, mappings, aliases, None)
+        (out, None)
+    }
+
+    /// Whether what `body` of this kind and name gives can make an index, alone and, for a component, with the index
+    /// templates that are composed of it.
+    pub fn check(&self, kind: Kind, name: &str, body: &J) -> EsResult<()> {
+        let alone = |part: &J| {
+            let mut l = Layers::new(kind == Kind::Legacy);
+            l.add(part);
+            crate::api::check_index_body(&l.body()).map_err(|(_, e)| *e)
+        };
+        match kind {
+            Kind::Legacy => alone(body),
+            Kind::Index => self.check_composed(name, body),
+            Kind::Component => {
+                alone(&body["template"])?;
+                let users = self
+                    .index
+                    .iter()
+                    .filter(|(_, t)| names(t.get("composed_of")).iter().any(|c| c == name));
+                let mut with = Templates {
+                    component: self.component.clone(),
+                    ..Default::default()
+                };
+                with.component.insert(name.to_string(), Arc::new(body.clone()));
+                for (user, t) in users {
+                    with.check_composed(user, t).map_err(|e| {
+                        because(
+                            format!("updating component template [{name}] results in invalid composable template [{user}] after templates are merged"),
+                            &e,
+                        )
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_composed(&self, name: &str, t: &J) -> EsResult<()> {
+        crate::api::check_index_body(&self.composed(t).body()).map_err(|(of_mapping, e)| {
+            let e = match of_mapping {
+                true => because(format!("invalid composite mappings for [{name}]"), &e),
+                false => *e,
+            };
+            let of = names(t.get("composed_of"));
+            let of = match of.is_empty() {
+                true => String::new(),
+                false => format!(" with component templates [{}]", of.join(", ")),
+            };
+            because(
+                format!("composable template [{name}] template after composition{of} is invalid"),
+                &e,
+            )
+        })
+    }
+
+    /// Those of the data streams that no template makes.
+    fn without_template<'a>(&self, streams: &'a [String]) -> Vec<&'a str> {
+        let made = |s: &&String| self.data_stream_template(s).is_none();
+        streams.iter().filter(made).map(String::as_str).collect()
+    }
+
+    /// Refuses the change that made these templates of `before` when it leaves a data stream without its template: its
+    /// next index would be made without mappings.
+    pub fn check_streams(&self, before: &Templates, streams: &[String], what: impl Fn(&str) -> String) -> EsResult<()> {
+        let mut left = self.without_template(streams);
+        // (one that had none is not in the way of anything)
+        let had = before.without_template(streams);
+        left.retain(|s| !had.contains(s));
+        match left.is_empty() {
+            true => Ok(()),
+            false => Err(EsError::illegal(what(&left.join(", ")))),
+        }
+    }
+
+    /// The error of a write that would make an index whose template says it is not made so.
+    pub fn check_auto_create(&self, index: &str) -> EsResult<()> {
+        match self.winner(index) {
+            Some((_, t)) if t.get("allow_auto_create").is_some_and(is_false) => {
+                let mut e = EsError::index_not_found(index);
+                e.reason = format!(
+                    "no such index [{index}] and composable template [{}] forbids index auto creation",
+                    patterns(t).join(", ")
+                );
+                Err(e)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether any template sets a default or final pipeline (a pre-check the write paths run per request, so
@@ -534,11 +1004,17 @@ impl Templates {
         if self.index.is_empty() && self.legacy.is_empty() {
             return request.clone();
         }
-        let (mut settings, mut mappings, mut aliases, _) = self.resolve(index);
-        if settings.is_empty() && mappings == json!({}) && aliases == json!({}) {
+        let (mut all, _) = self.resolve(index);
+        if all.settings.is_empty() && all.mappings == json!({}) && all.aliases == json!({}) {
             return request.clone();
         }
-        layer(&mut settings, &mut mappings, &mut aliases, request);
+        all.add(request);
+        let Layers {
+            settings,
+            mappings,
+            aliases,
+            ..
+        } = all;
         let mut out = match request {
             J::Object(o) => o.clone(),
             _ => Map::new(),
@@ -557,7 +1033,7 @@ impl Templates {
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
     pub fn simulate(&self, index: &str) -> J {
-        let (settings, mappings, aliases, used) = self.resolve(index);
+        let (all, used) = self.resolve(index);
         let overlapping: Vec<J> = self
             .index
             .iter()
@@ -565,7 +1041,7 @@ impl Templates {
             .map(|(n, b)| json!({"name": n, "index_patterns": patterns(b)}))
             .collect();
         json!({
-            "template": {"settings": J::Object(settings), "mappings": mappings, "aliases": aliases},
+            "template": all.body(),
             "overlapping": overlapping,
         })
     }

@@ -110,7 +110,12 @@ pub(crate) fn bulk(out: &mut Vec<u8>, b: &[u8]) {
 pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
     match r {
         Reply::Ok => out.extend_from_slice(b"+OK\r\n"),
-        Reply::Simple(s) => line(out, b'+', s.as_bytes()),
+        // (nor here: a script chooses what it says)
+        Reply::Simple(s) => {
+            out.push(b'+');
+            out.extend(s.bytes().map(one_line));
+            out.extend_from_slice(b"\r\n");
+        }
         Reply::Err(s) => {
             // (a line break would end the error early and desynchronize the client)
             out.push(b'-');
@@ -204,7 +209,7 @@ pub fn write_long(r: &Reply, v3: bool, put: &mut dyn FnMut(&[u8]) -> bool) -> bo
             }
             Reply::Simple(s) if s.len() >= PIECE => {
                 out.push(b'+');
-                text(out, s, false, put)
+                text(out, s, true, put)
             }
             Reply::Verbatim(s) if s.len() >= PIECE => {
                 if v3 {
@@ -305,6 +310,8 @@ pub struct Reader {
     bytes: usize,
     /// what this server wrote itself is read, see [`MAX_RECORD_BULK`]
     records: bool,
+    /// the client is a shard that sends its keys: a value may be longer than an argument of a client
+    pub large: bool,
 }
 
 impl Reader {
@@ -341,6 +348,7 @@ impl Reader {
         let error = |e: &str| (Parsed::Error(format!("ERR Protocol error: {e}")), 0);
         let (most, bulk, command) = match self.records {
             true => (i32::MAX as i64, MAX_RECORD_BULK, usize::MAX),
+            false if self.large => (MAX_ARGS as i64, MAX_RECORD_BULK, usize::MAX),
             false => (MAX_ARGS as i64, MAX_BULK as i64, MAX_COMMAND),
         };
         if self.left == 0 {

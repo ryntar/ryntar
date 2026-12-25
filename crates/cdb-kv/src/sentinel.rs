@@ -61,8 +61,13 @@ impl crate::Kv {
         if *g == v {
             return;
         }
-        if let (Some(old), Some(new)) = (g.as_ref(), v.as_ref()) {
-            if let (Some(a), Some(b)) = (&old.primary, &new.primary) {
+        // (between two primaries there is a time without one: the last there was counts)
+        let mut last = self.last_primary.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(p) = g.as_ref().and_then(|v| v.primary.clone()) {
+            *last = Some(p);
+        }
+        if let Some(new) = v.as_ref() {
+            if let (Some(a), Some(b)) = (&*last, &new.primary) {
                 if a != b {
                     let msg = format!("{} {} {} {} {}", new.name, a.host, a.port, b.host, b.port);
                     // (said once: it is not refused for want of memory)
@@ -71,6 +76,7 @@ impl crate::Kv {
                 }
             }
         }
+        drop(last);
         *g = v;
         self.sentinel_on.store(g.is_some(), Ordering::Release);
     }

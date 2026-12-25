@@ -474,7 +474,8 @@ pub fn pfadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
 pub fn pfcount(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if a.len() > 2 {
         let mut max = vec![0u8; REGS];
-        for k in &a[1..] {
+        let mut seen = std::collections::HashSet::new();
+        for k in a[1..].iter().filter(|k| seen.insert(*k)) {
             match c.str_of(k) {
                 Ok(None) => continue,
                 Ok(Some(s)) => {
@@ -516,7 +517,8 @@ pub fn pfcount(c: &mut Ctx, a: &[Bytes]) -> Reply {
 pub fn pfmerge(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut max = vec![0u8; REGS];
     let mut dense = false;
-    for k in &a[1..] {
+    let mut seen = std::collections::HashSet::new();
+    for k in a[1..].iter().filter(|k| seen.insert(*k)) {
         match c.str_of(k) {
             Ok(None) => continue,
             Ok(Some(s)) => {

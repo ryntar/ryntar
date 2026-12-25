@@ -424,7 +424,10 @@ impl Target {
         }
         if closed {
             // (the server has to say that it was for want of memory)
-            println!("{CLOSED}");
+            // (to the client, or in its log)
+            if !text.trim_end().ends_with(NOT_WHOLE) {
+                println!("{CLOSED}");
+            }
             return text;
         }
         let refused = text.ends_with("\r\n") && text.trim_end().lines().last().is_some_and(|l| l.contains("-OOM "));
@@ -1484,7 +1487,7 @@ const ATTACKS: &[Attack] = &[
         t.json(
             "PUT",
             &format!("/{all}/_settings"),
-            json!({"index.x": "y".repeat(t.n(4_000_000))}),
+            json!({"index.routing.allocation.require.x": "y".repeat(t.n(4_000_000))}),
         );
         for i in 0..n {
             t.ok("DELETE", &format!("/{}-{i}", t.ix()), json!({}));
@@ -4477,6 +4480,7 @@ const ATTACKS: &[Attack] = &[
             t.send("POST", &format!("/A{name}/_bulk"), &b);
         }
         let id = "\\u0001".repeat(80);
+        t.few();
         let b = format!("{{\"delete\":{{\"_id\":\"{id}\"}}}}\n").repeat(t.n(20_000));
         t.send("POST", "/few/_bulk", &b);
     }),
@@ -5479,6 +5483,8 @@ const END: &str = "--- its end";
 const KILLED: &str = "--- killed ";
 /// The server has closed a connection it had answers for.
 const CLOSED: &str = "--- closed";
+/// The last a client hears whose commands do not fit.
+const NOT_WHOLE: &str = "-OOM too many commands are not sent whole";
 
 /// The answers to the requests of an attack: how many of each status.
 fn answers(text: &str) -> String {

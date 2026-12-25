@@ -123,8 +123,17 @@ impl Digest {
         }
         self.min = self.min.min(v);
         self.max = self.max.max(v);
+        // (folded together once there are many, or when the sketch is asked)
         self.centroids.push((v, count as f64));
-        self.compress();
+        if self.centroids.len() > self.exact_limit() {
+            self.compress();
+        }
+    }
+
+    /// Whether there is more than the centroids of the last compression, in order.
+    fn is_loose(&self) -> bool {
+        let most = 4 * self.compression as usize + 16;
+        !self.vals.is_empty() || self.centroids.len() > most || !self.centroids.is_sorted_by(|a, b| a.0 <= b.0)
     }
 
     pub fn merge(&mut self, other: Digest) {
@@ -250,7 +259,7 @@ impl Digest {
             let w = index - low as f64;
             return Some(self.vals[low] + (self.vals[high] - self.vals[low]) * w);
         }
-        if !self.vals.is_empty() {
+        if self.is_loose() {
             self.compress();
         }
         let c = &self.centroids;
@@ -316,7 +325,7 @@ impl Digest {
             let not_above = self.vals.partition_point(|v| *v <= x);
             return Some((below as f64 + (not_above - below) as f64 / 2.0) / self.vals.len() as f64);
         }
-        if !self.vals.is_empty() {
+        if self.is_loose() {
             self.compress();
         }
         if x < self.min {
@@ -530,7 +539,6 @@ mod tests {
                     // a weighted value and a merge (centroids out of order) now and then
                     a.add_weighted(v, 70_000);
                     b.centroids.push((v, 70_000.0));
-                    compress_reference(&mut b);
                     assert_eq!(bits(&a), bits(&b), "case {case}, weighted at {i}");
                 }
             }

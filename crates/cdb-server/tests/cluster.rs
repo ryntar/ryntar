@@ -17,6 +17,8 @@ struct Cluster {
     kv: Vec<u16>,
     /// More settings of the kv module.
     kv_args: Vec<String>,
+    /// `Authorization` of the requests.
+    auth: Option<&'static str>,
 }
 
 impl Drop for Cluster {
@@ -39,6 +41,10 @@ impl Cluster {
     }
 
     fn start_kv(name: &str, kv: bool, kv_args: &[&str]) -> Cluster {
+        Cluster::start_as(name, kv, kv_args, None)
+    }
+
+    fn start_as(name: &str, kv: bool, kv_args: &[&str], auth: Option<&'static str>) -> Cluster {
         let dir = std::env::temp_dir().join(format!("ryntar-cluster-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("store")).expect("directory");
         // (all three are bound at once, so that they differ)
@@ -54,6 +60,7 @@ impl Cluster {
             dir,
             kv,
             kv_args: kv_args.iter().map(|a| a.to_string()).collect(),
+            auth,
         };
         c.nodes = (0..3).map(|i| c.spawn(i)).collect();
         let end = Instant::now() + Duration::from_secs(60);
@@ -85,8 +92,19 @@ impl Cluster {
 
     /// Starts node `i` (again, after a kill: with the same data directory).
     fn spawn(&self, i: usize) -> Child {
+        self.spawn_as(i, None)
+    }
+
+    /// Starts node `i`, which is no master; the first of its masters is what listens at `first`.
+    fn spawn_data_node(&self, i: usize, first: u16) -> Child {
+        self.spawn_as(i, Some(first))
+    }
+
+    fn spawn_as(&self, i: usize, first: Option<u16>) -> Child {
         let (dir, ports, kv) = (&self.dir, &self.ports, &self.kv);
-        let masters: Vec<String> = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i])).collect();
+        let masters = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i]));
+        let first_of = first.map(|p| format!("a=127.0.0.1:{p}"));
+        let masters: Vec<String> = first_of.into_iter().chain(masters).collect();
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -94,8 +112,14 @@ impl Cluster {
             .expect("log");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ryntar-server"));
         if let Some(p) = kv.get(i) {
-            cmd.args(["--kv-addr", &format!("127.0.0.1:{p}"), "--kv-appendfsync", "always"]);
+            cmd.args(["--kv-addr", &format!("127.0.0.1:{p}")]);
+            if !self.kv_args.iter().any(|a| a == "--kv-appendfsync") {
+                cmd.args(["--kv-appendfsync", "always"]);
+            }
             cmd.args(&self.kv_args);
+        }
+        if first.is_some() {
+            cmd.args(["--roles", "data,coordinator"]);
         }
         cmd.args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
             .args(["--advertise", &format!("127.0.0.1:{}", ports[i])])
@@ -115,10 +139,15 @@ impl Cluster {
     }
 
     fn try_call(&self, node: usize, method: &str, path: &str, body: &str) -> Option<(u16, J)> {
+        self.try_send(node, method, path, body.as_bytes())
+    }
+
+    fn try_send(&self, node: usize, method: &str, path: &str, body: &[u8]) -> Option<(u16, J)> {
         let r = ureq::request(method, &format!("http://127.0.0.1:{}{path}", self.ports[node]))
             .set("content-type", "application/json")
+            .set("authorization", self.auth.unwrap_or("none"))
             .timeout(Duration::from_secs(60));
-        let r = match if body.is_empty() { r.call() } else { r.send_string(body) } {
+        let r = match if body.is_empty() { r.call() } else { r.send_bytes(body) } {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(_) => return None,
         };
@@ -472,6 +501,95 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
             assert!(Instant::now() < end, "node {n} writes to {r}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+}
+
+/// An alias keeps its filter however it came with its index: by the request, a template, a rollover.
+#[test]
+fn an_alias_made_with_its_index_keeps_its_filter() {
+    let c = Cluster::start("aliasnew");
+    let own = r#"{"settings":{"number_of_replicas":0},"aliases":{"seen":{"filter":{"term":{"k":"x"}}},"all":{}}}"#;
+    c.call(0, "PUT", "/a", own);
+    let t = r#"{"index_patterns":["t-*"],"template":{"settings":{"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"}}},"aliases":{"tseen":{"filter":{"term":{"k":"x"}}}}}}"#;
+    c.call(1, "PUT", "/_index_template/t", t);
+    c.call(
+        2,
+        "PUT",
+        "/t-000001",
+        r#"{"aliases":{"w":{"is_write_index":true,"filter":{"term":{"k":"x"}}}}}"#,
+    );
+    let r = c.call(
+        1,
+        "POST",
+        "/w/_rollover",
+        r#"{"aliases":{"rolled":{"filter":{"term":{"k":"x"}}}}}"#,
+    );
+    assert_eq!(r["new_index"], json!("t-000002"), "{r}");
+    // (made by the write itself)
+    c.call(0, "PUT", "/t-auto/_doc/1?refresh=true", r#"{"k":"y"}"#);
+    for i in ["a", "t-000001", "t-000002"] {
+        c.call(0, "PUT", &format!("/{i}/_doc/1"), r#"{"k":"x"}"#);
+        c.call(0, "PUT", &format!("/{i}/_doc/2?refresh=true"), r#"{"k":"y"}"#);
+        c.call(0, "POST", &format!("/{i}/_refresh"), "");
+    }
+    for n in 0..3 {
+        for (alias, want) in [("seen", 1), ("all", 2), ("tseen", 2), ("rolled", 1)] {
+            let r = c.call(n, "POST", &format!("/{alias}/_count"), "");
+            assert_eq!(r["count"], json!(want), "{alias} on node {n}: {r}");
+        }
+        let r = c.call(n, "GET", "/t-000001/_alias", "");
+        assert_eq!(
+            r["t-000001"]["aliases"]["w"]["filter"],
+            json!({"term": {"k": "x"}}),
+            "{r}"
+        );
+    }
+    let bad = r#"{"aliases":{"b":{"filter":{"nonsense":{}}}}}"#;
+    assert_eq!(c.try_call(0, "PUT", "/bad", bad).map(|r| r.0), Some(400));
+    assert_eq!(c.try_call(0, "HEAD", "/bad", "").map(|r| r.0), Some(404));
+}
+
+/// Both addresses of an update change every copy of the document, whichever node is asked.
+#[test]
+fn an_update_changes_every_copy() {
+    let c = Cluster::start("updates");
+    c.call(
+        0,
+        "PUT",
+        "/u",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":2}}"#,
+    );
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    for i in 0..6 {
+        c.call(0, "PUT", &format!("/u/_doc/{i}"), r#"{"n":0}"#);
+    }
+    for i in 0..6 {
+        for n in 0..3 {
+            for (k, path) in ["_doc/{}/_update", "_update/{}"].iter().enumerate() {
+                let want = n * 2 + k + 1;
+                let r = c.call(
+                    n,
+                    "POST",
+                    &format!("/u/{}?refresh=true", path.replace("{}", &i.to_string())),
+                    &format!(r#"{{"doc":{{"n":{want}}}}}"#),
+                );
+                assert_eq!(
+                    (&r["result"], &r["_version"]),
+                    (&json!("updated"), &json!(want + 1)),
+                    "{r}"
+                );
+                for m in 0..3 {
+                    let r = c.call(m, "GET", &format!("/u/_doc/{i}"), "");
+                    assert_eq!(r["_source"]["n"], json!(want), "{r}");
+                }
+            }
+        }
+    }
+    c.call(1, "POST", "/u/_refresh", "");
+    // (searches go around the copies)
+    for k in 0..12 {
+        let r = c.call(k % 3, "POST", "/u/_count", r#"{"query":{"term":{"n":6}}}"#);
+        assert_eq!(r["count"], json!(6), "{r}");
     }
 }
 
@@ -975,6 +1093,153 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     assert_eq!(redis(c.kv[r], &["GET", "after"]).unwrap(), "y");
 }
 
+/// A client that reaches an index only through a filtered alias neither changes the documents the filter hides, however
+/// their routing is written, nor sees their words.
+#[test]
+fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
+    let file = std::env::temp_dir().join(format!("ryntar-aliasauth-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\npart:write=ax:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    // (root:pw, then part:pw)
+    let mut c = Cluster::start_as("aliasauth", true, &args, Some("Basic cm9vdDpwdw=="));
+    assert_eq!(c.filtered("a"), "ax");
+    // the hidden document is on the shard of its routing, not on that of its id
+    for i in 0..12 {
+        let doc = r#"{"k":"y","n":0,"t":"topsecret"}"#;
+        c.call(0, "PUT", &format!("/a/_doc/r{i}?routing=7&refresh=true"), doc);
+    }
+    c.auth = Some("Basic cGFydDpwdw==");
+    let mut tried = 0;
+    for i in 0..12 {
+        for routing in [r#""routing":7"#, r#""routing":"7""#, r#""_routing":"7""#] {
+            let meta = format!(r#""_index":"ax","_id":"r{i}",{routing}"#);
+            let body = format!("{{\"index\":{{{meta}}}}}\n{{\"k\":\"x\",\"n\":5}}\n{{\"delete\":{{{meta}}}}}\n");
+            let (_, r) = c.try_call(i % 3, "POST", "/_bulk", &body).unwrap();
+            for item in r["items"].as_array().expect("items") {
+                let one = item.as_object().unwrap().values().next().unwrap();
+                assert_eq!(one["status"], 403, "{r}");
+                tried += 1;
+            }
+        }
+    }
+    assert_eq!(tried, 72);
+    let suggest = r#"{"suggest":{"s":{"text":"topsecre","term":{"field":"t"}}}}"#;
+    let pit = c.call(1, "POST", "/ax/_pit?keep_alive=1m", "")["id"].clone();
+    let on_pit = suggest.replacen('{', &format!("{{\"pit\":{{\"id\":{pit}}},"), 1);
+    for n in 0..3 {
+        for (path, body) in [("/ax/_search", suggest), ("/_search", suggest), ("/_search", &on_pit)] {
+            let (status, r) = c.try_call(n, "POST", path, body).unwrap();
+            assert_eq!(status, 403, "{path} {r}");
+        }
+        assert_eq!(c.call(n, "POST", "/ax/_search", "")["hits"]["total"]["value"], 6);
+    }
+    c.auth = Some("Basic cm9vdDpwdw==");
+    let r = c.call(0, "POST", "/a/_search", suggest);
+    assert_eq!(r["suggest"]["s"][0]["options"][0]["text"], "topsecret", "{r}");
+    let _ = std::fs::remove_file(file);
+}
+
+/// The nodes of a cluster whose clients have credentials follow each other all the same.
+#[test]
+fn kv_replicas_follow_where_clients_sign_in() {
+    let file = std::env::temp_dir().join(format!("ryntar-kvauth-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    // (root:pw)
+    let c = Cluster::start_as("kvauth", true, &args, Some("Basic cm9vdDpwdw=="));
+    // one command as `root`: the answer of AUTH, then that of the command
+    let signed = |i: usize, args: &[&str]| -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", c.kv[i])) else {
+            return "no connection".into();
+        };
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        for a in [&["AUTH", "root", "pw"][..], args] {
+            let parts: String = a.iter().map(|a| format!("${}\r\n{a}\r\n", a.len())).collect();
+            (&s).write_all(format!("*{}\r\n{parts}", a.len()).as_bytes()).unwrap();
+        }
+        let mut r = BufReader::new(&s).lines().map_while(Result::ok);
+        assert_eq!(r.next().as_deref(), Some("+OK"));
+        match r.next() {
+            Some(l) if l.starts_with('$') && l != "$-1" => r.next().unwrap_or_default(),
+            l => l.unwrap_or_default(),
+        }
+    };
+    assert!(redis(c.kv[0], &["GET", "a"]).unwrap().starts_with("-NOAUTH"));
+    let t0 = Instant::now();
+    while !(0..3).any(|i| signed(i, &["SET", "a", "1"]) == "+OK") {
+        assert!(t0.elapsed() < Duration::from_secs(60), "no kv primary");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    while !(0..3).all(|i| signed(i, &["GET", "a"]) == "1") {
+        assert!(t0.elapsed() < Duration::from_secs(60), "a replica does not follow");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+/// A primary that is asked to end while its replicas lag comes back to its shard: they do not take it without the last
+/// writes that were acknowledged.
+#[cfg(unix)]
+#[test]
+fn a_kv_primary_that_leaves_ahead_of_its_replicas_is_waited_for() {
+    let mut c = Cluster::start_kv("kvahead", true, &["--kv-appendfsync", "everysec"]);
+    let p = wait_primary(&c, &[0, 1, 2], "at the start");
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let t0 = Instant::now();
+    while rest
+        .iter()
+        .any(|&i| redis(c.kv[i], &["GET", "probe"]).unwrap_or_default() != "1")
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the replicas do not follow");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // (a script holds the shards of a replica: it applies nothing until the script is killed)
+    let busy: Vec<_> = rest
+        .iter()
+        .map(|&i| {
+            let port = c.kv[i];
+            cdb_common::thread::spawn(move || {
+                let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                use std::io::{Read, Write};
+                (&s).write_all(b"EVAL_RO \"while true do end\" 0\r\n").unwrap();
+                let _ = (&s).read(&mut [0; 64]);
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let large = "v".repeat(1 << 20);
+    for i in 0..60 {
+        assert_eq!(redis(c.kv[p], &["SET", &format!("l{i}"), &large]).unwrap(), "+OK");
+    }
+    assert_eq!(redis(c.kv[p], &["SET", "last", "yes"]).unwrap(), "+OK");
+    let ok = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -TERM {}", c.nodes[p].id()))
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let _ = c.nodes[p].wait();
+    for &i in &rest {
+        let _ = redis(c.kv[i], &["SCRIPT", "KILL"]);
+    }
+    for b in busy {
+        b.join().unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    c.nodes[p] = c.spawn(p);
+    let q = wait_primary(&c, &[0, 1, 2], "after the restart");
+    let last = redis(c.kv[q], &["GET", "last"]).unwrap();
+    if last != "yes" {
+        for i in 0..3 {
+            let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+            let kv: Vec<&str> = log.lines().filter(|l| l.contains("kv")).collect();
+            eprintln!("--- n{i}\n{}", kv.join("\n"));
+        }
+    }
+    assert_eq!(last, "yes", "n{p} led, n{q} leads");
+}
+
 /// A primary that freezes and wakes up after another node took its place acknowledges no write.
 #[cfg(unix)]
 #[test]
@@ -1271,13 +1536,35 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         "+OK"
     );
     // (hashes that are documents too, whatever shard has them)
-    for n in 0..3 {
-        c.try_call(n, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    assert_eq!(redis_routed(c.kv[0], &["HSET", "user:0", "f", "v"]).unwrap(), ":1");
+    assert_eq!(redis_routed(c.kv[0], &["HSET", "user:1", "f", "v"]).unwrap(), ":1");
+    c.call(1, "PUT", "/_kv/_index/users", r#"{"prefix":"user:"}"#);
+    assert_eq!(c.call(2, "GET", "/_kv/_index", "")[0]["prefix"], json!("user:"));
+    // (and streams of any shard, two of them into one index)
+    for (n, stream) in [(0, "events"), (1, "clicks")] {
+        let sink = json!({"stream": stream, "index": "log"}).to_string();
+        c.call(n, "PUT", &format!("/_kv/_sink/{stream}"), &sink);
+        let add = ["XADD", stream, "1-1", "from", stream];
+        assert_eq!(redis_routed(c.kv[0], &add).unwrap(), "1-1");
     }
     for i in 0..200 {
         let k = format!("user:{i}");
-        assert_eq!(redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap(), ":1");
+        let n = redis_routed(c.kv[0], &["HSET", &k, "f", "v"]).unwrap();
+        assert_eq!(n, if i < 2 { ":0" } else { ":1" });
     }
+    let logged = |n: u64| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            c.try_call(0, "POST", "/log/_refresh", "");
+            let r = c.try_call(0, "GET", "/log/_count", "");
+            if r.as_ref().is_some_and(|r| r.1["count"] == json!(n)) {
+                break;
+            }
+            assert!(Instant::now() < end, "{n} entries: {r:?}");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    };
+    logged(2);
     let documents = |what: &str| {
         let end = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1341,6 +1628,11 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     // (every node knows the new owners)
     std::thread::sleep(Duration::from_secs(2));
     documents("after the move");
+    for stream in ["events", "clicks"] {
+        let add = ["XADD", stream, "1-2", "from", stream];
+        assert_eq!(redis_routed(c.kv[0], &add).unwrap(), "1-2");
+    }
+    logged(4);
     for i in 0..300 {
         for n in 0..3 {
             assert_eq!(
@@ -1639,4 +1931,545 @@ fn a_kv_primary_that_leaves_loses_no_writes() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
     check_writes("after it left", c.kv[q], &results);
+}
+
+/// A former primary that is cut off from the masters publishes under its old term what it could not replicate, with the
+/// numbers of operations that the new primary has acknowledged since: when every copy is gone, these are there.
+#[test]
+fn a_late_manifest_of_an_older_term_hides_no_writes() {
+    let mut c = Cluster::start("fence");
+    let m = r#"{"settings":{"number_of_shards":1,"number_of_replicas":2,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/f", m);
+    let green = |c: &Cluster, n: usize| {
+        let h = c.try_call(n, "GET", "/_cluster/health/f?wait_for_status=green&timeout=60s", "");
+        assert!(h.as_ref().is_some_and(|h| h.1["status"] == "green"), "{h:?}");
+    };
+    green(&c, 0);
+    for i in 0..5 {
+        c.call(0, "PUT", &format!("/f/_doc/a{i}"), "{}");
+    }
+    c.call(0, "POST", "/f/_refresh", "");
+    let routing = |c: &Cluster, n: usize| {
+        let r = c.call(n, "GET", "/_cat/shards/f?format=json&h=prirep,node", "");
+        let p = r.as_array().unwrap().iter().find(|s| s["prirep"] == "p").unwrap();
+        p["node"].as_str().unwrap()[1..].parse::<usize>().unwrap()
+    };
+    let shard = std::fs::read_dir(c.dir.join("store/idx"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("0");
+    let manifests = |term: &str| {
+        let names = std::fs::read_dir(&shard)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.filter(|n| n.starts_with(&format!("manifest-{term}"))).collect();
+        names.sort();
+        names
+    };
+    let last = manifests("").pop().unwrap();
+    let (term, gen) = last["manifest-".len()..]
+        .trim_end_matches(".json")
+        .split_once('-')
+        .unwrap();
+    let old = routing(&c, 0);
+    let _ = c.nodes[old].kill();
+    let _ = c.nodes[old].wait();
+    let up = (old + 1) % 3;
+    let end = Instant::now() + Duration::from_secs(60);
+    while c
+        .try_call(up, "GET", "/_cat/shards/f?format=json&h=prirep,node", "")
+        .is_none()
+        || routing(&c, up) == old
+    {
+        assert!(Instant::now() < end, "no other node leads the shard");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // (there is no node for a third copy, whose recovery would have the new primary publish)
+    // the manifest the old primary writes now: as its last one, but up to a later operation
+    let mut late: J = serde_json::from_slice(&std::fs::read(shard.join(&last)).unwrap()).unwrap();
+    let write = |late: &mut J| {
+        late["seq"] = json!(1000);
+        let gen = gen.parse::<u64>().unwrap() + 1;
+        std::fs::write(shard.join(format!("manifest-{term}-{gen:016}.json")), late.to_string()).unwrap();
+    };
+    write(&mut late);
+    for i in 0..5 {
+        c.call(up, "PUT", &format!("/f/_doc/b{i}"), "{}");
+    }
+    write(&mut late);
+    for n in &mut c.nodes {
+        let _ = n.kill();
+        let _ = n.wait();
+    }
+    c.nodes = (0..3).map(|i| c.spawn(i)).collect();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !c
+        .try_call(0, "GET", "/_cluster/health/f?wait_for_status=green&timeout=10s", "")
+        .is_some_and(|h| h.1["status"] == "green")
+    {
+        assert!(Instant::now() < end, "the shard is not back");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    c.call(0, "POST", "/f/_refresh", "");
+    let n = c.call(0, "GET", "/f/_count", "");
+    assert_eq!(n["count"], 10, "{:?}", manifests(""));
+}
+
+/// What one node refuses a cluster refuses with the same words, and what it understands a cluster does, too.
+#[test]
+fn a_cluster_reads_requests_as_one_node_does() {
+    let c = Cluster::start("requests");
+    let refused = |n: usize, line: &str, body: &[u8], status: u16, what: &str| {
+        let (method, path) = line.split_once(' ').unwrap();
+        let (st, r) = c.try_send(n, method, path, body).unwrap();
+        assert!(st == status && r.to_string().contains(what), "{line}: {st} {r}");
+    };
+    // the limit of fields: of an index, and of a change of its mapping
+    let few = br#"{"settings":{"index.mapping.total_fields.limit":2},"mappings":{"properties":{"a":{"type":"long"},"b":{"type":"long"},"c":{"type":"long"}}}}"#;
+    refused(1, "PUT /few", few, 400, "Limit of total fields [2] has been exceeded");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0,"refresh_interval":"-1","index.mapping.total_fields.limit":4},"mappings":{"properties":{"a":{"type":"long"},"o":{"properties":{"x":{"type":"long"},"y":{"type":"long"}}}}}}"#;
+    c.call(0, "PUT", "/r", m);
+    c.call(0, "PUT", "/r/_alias/w", "");
+    let more = br#"{"properties":{"z":{"type":"long"}}}"#;
+    let limit = "Limit of total fields [4] has been exceeded";
+    refused(2, "PUT /r/_mapping", more, 400, limit);
+    // a document that would bring one more, too: it is not said that the masters are late
+    refused(1, "PUT /r/_doc/7", br#"{"zz":1}"#, 400, "Limit of total fields [4]");
+    refused(
+        1,
+        "PUT /r/_settings",
+        br#"{"nosuch":1}"#,
+        400,
+        "unknown setting [index.nosuch]",
+    );
+    refused(
+        1,
+        "PUT /r/_settings",
+        br#"{"index.codec":"default"}"#,
+        400,
+        "non dynamic",
+    );
+    // a body that is no JSON is not taken for none
+    let eof = "EOF while parsing";
+    for (line, body) in [
+        ("POST /w/_rollover", r#"{"conditions":{"max_docs":1000000}"#),
+        ("POST /r/_count", r#"{"query":{"term":{"a":1}}"#),
+        ("PUT /r/_mapping", r#"{"properties":{"#),
+        ("PUT /r/_settings", r#"{"index":{"#),
+        ("DELETE /_pit", r#"{"id":"#),
+    ] {
+        refused(1, line, body.as_bytes(), 400, eof);
+    }
+    refused(1, "PUT /r/_mapping", b"", 400, "request body is required");
+    let r = c.call(0, "GET", "/_alias/w", "");
+    assert_eq!(r.as_object().unwrap().keys().collect::<Vec<_>>(), ["r"]);
+    // documents of bytes that are no text
+    let bad = b"{\"a\":1,\"o\":{\"x\":\"\xff\xfe\"}}";
+    refused(1, "PUT /r/_doc/1", bad, 400, "document_parsing_exception");
+    let mut bulk = b"{\"index\":{\"_index\":\"r\",\"_id\":\"1\"}}\n".to_vec();
+    bulk.extend(bad);
+    bulk.extend(b"\n{\"index\":{\"_index\":\"r\",\"_id\":\"2\"}}\n{\"a\":2,\"o\":{\"x\":1,\"y\":2}}\n");
+    let (st, r) = c.try_send(2, "POST", "/_bulk", &bulk).unwrap();
+    let of = |i: usize| r["items"][i]["index"]["status"].clone();
+    assert_eq!((st, of(0), of(1)), (200, json!(400), json!(201)), "{r}");
+    // a document as it was asked for
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/r/_doc/2?_source_includes=o&_source_excludes=o.y", "");
+        assert_eq!(r["_source"], json!({"o": {"x": 1}}), "{r}");
+        let r = c.call(n, "GET", "/r/_doc/2?_source=a", "");
+        assert_eq!(r["_source"], json!({"a": 2}), "{r}");
+        let r = c.call(n, "GET", "/r/_doc/2?_source=false", "");
+        assert!(r.get("_source").is_none() && r["found"] == true, "{r}");
+        let (st, r) = c.try_call(n, "GET", "/r/_doc/2?realtime=false", "").unwrap();
+        assert_eq!((st, &r["found"]), (404, &json!(false)), "{r}");
+    }
+    // an update of a document that has changed
+    let at = c.call(0, "GET", "/r/_doc/2", "");
+    let cas = format!("if_seq_no={}&if_primary_term={}", at["_seq_no"], at["_primary_term"]);
+    let up = r#"{"doc":{"a":3}}"#;
+    c.call(1, "POST", &format!("/r/_update/2?{cas}"), up);
+    refused(
+        2,
+        &format!("POST /r/_update/2?{cas}"),
+        up.as_bytes(),
+        409,
+        "version_conflict",
+    );
+    let line = json!({"update": {"_index": "r", "_id": "2", "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}});
+    let r = c.call(0, "POST", "/_bulk", &format!("{line}\n{up}\n"));
+    assert_eq!(r["items"][0]["update"]["status"], 409, "{r}");
+    // segments: without a number as many as the policy leaves
+    let count = |n: usize| {
+        let r = c.call(n, "GET", "/_cat/segments/seg?format=json", "");
+        r.as_array().unwrap().len()
+    };
+    c.call(0, "PUT", "/seg", r#"{"settings":{"number_of_replicas":1}}"#);
+    for i in 0..4 {
+        c.call(i % 3, "PUT", &format!("/seg/_doc/{i}?refresh=true"), r#"{"a":1}"#);
+    }
+    c.call(1, "POST", "/seg/_forcemerge", "");
+    let before = count(0);
+    assert!(before > 1, "{before}");
+    let what = "Failed to parse int parameter [max_num_segments] with value [x]";
+    refused(1, "POST /seg/_forcemerge?max_num_segments=x", b"", 400, what);
+    let both = "POST /seg/_forcemerge?max_num_segments=1&only_expunge_deletes=true";
+    refused(1, both, b"", 400, "mutually exclusive");
+    c.call(1, "DELETE", "/seg/_doc/0?refresh=true", "");
+    c.call(1, "POST", "/seg/_forcemerge?only_expunge_deletes=true", "");
+    let r = c.call(2, "GET", "/_cat/indices/seg?format=json", "");
+    assert_eq!(
+        (&r[0]["docs.count"], &r[0]["docs.deleted"]),
+        (&json!("3"), &json!("0")),
+        "{r}"
+    );
+    c.call(1, "POST", "/seg/_forcemerge?max_num_segments=1", "");
+    assert_eq!(count(2), 1);
+}
+
+/// The time of a scroll or a point in time is that of the last request, and a search for neighbours in a point in time
+/// stays in it.
+#[test]
+fn contexts_live_as_long_as_the_last_request_says() {
+    let c = Cluster::start("contexts");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1},"mappings":{"properties":{"v":{"type":"dense_vector","dims":2}}}}"#;
+    for index in ["in", "out"] {
+        c.call(0, "PUT", &format!("/{index}"), m);
+        let docs: String = (0..6)
+            .map(|i| format!("{{\"index\":{{}}}}\n{{\"v\":[{i},1],\"n\":{i}}}\n"))
+            .collect();
+        c.call(1, "POST", &format!("/{index}/_bulk?refresh=true"), &docs);
+    }
+    let pit = c.call(0, "POST", "/in/_pit?keep_alive=2s", "")["id"].clone();
+    let scroll = c.call(0, "POST", "/in/_search?scroll=2s&size=1", "")["_scroll_id"].clone();
+    let near = json!({"pit": {"id": pit, "keep_alive": "5m"},
+        "knn": {"field": "v", "query_vector": [1, 1], "k": 12, "num_candidates": 50}, "size": 20});
+    let r = c.call(1, "POST", "/_search", &near.to_string());
+    assert_eq!(hits(&r).count(), 6, "{r}");
+    assert!(hits(&r).all(|h| h["_index"] == "in"), "{r}");
+    let next = json!({"scroll_id": scroll, "scroll": "5m"}).to_string();
+    c.call(2, "POST", "/_search/scroll", &next);
+    std::thread::sleep(Duration::from_millis(3500));
+    let r = c.call(2, "POST", "/_search", &json!({"pit": {"id": pit}}).to_string());
+    assert_eq!(hits(&r).count(), 6, "{r}");
+    assert_eq!(hits(&c.call(0, "POST", "/_search/scroll", &next)).count(), 1);
+    for (path, body) in [
+        ("/_search", json!({"pit": {"id": pit, "keep_alive": "x"}})),
+        ("/_search/scroll", json!({"scroll_id": scroll, "scroll": "30d"})),
+    ] {
+        let (st, r) = c.try_call(1, "POST", path, &body.to_string()).unwrap();
+        assert_eq!(st, 400, "{r}");
+    }
+}
+
+/// A write whose way to the store fails is sent again until it is safe, and is done once.
+#[cfg(unix)]
+#[test]
+fn a_write_the_store_does_not_take_at_first_is_done_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = Cluster::start("once");
+    let m = r#"{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/o", m);
+    for i in 0..3 {
+        c.call(0, "PUT", &format!("/o/_doc/{i}"), r#"{"n":0}"#);
+    }
+    let of = c.dir.join("store/idx");
+    let uuid = std::fs::read_dir(&of).unwrap().next().unwrap().unwrap().path();
+    let mode = |m: u32| std::fs::set_permissions(uuid.join("0"), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                let up = r#"{"script":"ctx._source.n += 1"}"#;
+                c.call(n, "POST", &format!("/o/_update/{n}"), up);
+            });
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        mode(0o700);
+    });
+    for i in 0..3 {
+        let r = c.call(i, "GET", &format!("/o/_doc/{i}"), "");
+        assert_eq!((&r["_source"]["n"], &r["_version"]), (&json!(1), &json!(2)), "{r}");
+    }
+}
+
+/// Mappings changed from every node at once, while documents bring fields of their own: nothing is lost, and every field
+/// has its own column.
+#[test]
+fn mappings_changed_at_once_keep_every_field_and_its_column() {
+    let c = Cluster::start("columns");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/m", m);
+    const EACH: usize = 6;
+    cdb_common::thread::scope(|s| {
+        for n in 0..3 {
+            let c = &c;
+            s.spawn(move || {
+                for i in 0..EACH {
+                    let f = json!({"properties": {format!("put{n}_{i}"): {"type": "keyword"}}, "_meta": {"last": i}});
+                    c.call(n, "PUT", "/m/_mapping", &f.to_string());
+                }
+            });
+            s.spawn(move || {
+                for i in 0..EACH {
+                    let d = json!({format!("dyn{n}_{i}"): 1000 * n + i});
+                    c.call((n + 1) % 3, "PUT", &format!("/m/_doc/{n}_{i}"), &d.to_string());
+                }
+            });
+        }
+    });
+    let all: String = (0..3)
+        .flat_map(|n| (0..EACH).map(move |i| (n, i)))
+        .map(|(n, i)| {
+            let d = json!({format!("put{n}_{i}"): format!("p{n}{i}")});
+            format!("{{\"index\":{{\"_id\":\"p{n}_{i}\"}}}}\n{d}\n")
+        })
+        .collect();
+    let r = c.call(1, "POST", "/m/_bulk?refresh=true", &all);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for node in 0..3 {
+        let m = c.call(node, "GET", "/m/_mapping", "");
+        let props = &m["m"]["mappings"]["properties"];
+        for (n, i) in (0..3).flat_map(|n| (0..EACH).map(move |i| (n, i))) {
+            assert_eq!(props[format!("put{n}_{i}")]["type"], "keyword", "{node}: {props}");
+            assert_eq!(props[format!("dyn{n}_{i}")]["type"], "long", "{node}: {props}");
+            let q = json!({"size": 10, "query": {"bool": {"should": [
+                {"term": {format!("put{n}_{i}"): format!("p{n}{i}")}},
+                {"range": {format!("dyn{n}_{i}"): {"gte": 1000 * n + i, "lte": 1000 * n + i}}}]}}});
+            let r = c.call(node, "POST", "/m/_search", &q.to_string());
+            let mut ids: Vec<&str> = hits(&r).filter_map(|h| h["_id"].as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, [format!("{n}_{i}"), format!("p{n}_{i}")], "{node}: {r}");
+        }
+    }
+}
+
+/// A node that is no master follows the cluster also when the first of its masters answers with an old state for ever.
+#[test]
+fn a_data_node_does_not_stay_with_a_master_that_stands_still() {
+    use std::io::{Read, Write};
+    let mut c = Cluster::start("standing");
+    let stub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = stub.local_addr().unwrap().port();
+    cdb_common::thread::spawn(move || {
+        for s in stub.incoming().flatten() {
+            cdb_common::thread::spawn(move || {
+                let mut s = s;
+                let mut b = [0u8; 4096];
+                while let Some(n) = s.read(&mut b).ok().filter(|n| *n > 0) {
+                    // (it knows no leader, and has the state of long ago)
+                    let (status, text) = match String::from_utf8_lossy(&b[..n]) {
+                        r if r.contains("/state?since") => (
+                            "200 OK",
+                            r#"{"version":0,"nodes":{},"indices":{},"aliases":{},"repos":{}}"#,
+                        ),
+                        r if r.contains("/state/") => ("200 OK", "3"),
+                        _ => (
+                            "503 Service Unavailable",
+                            r#"{"error":{"type":"master_not_discovered_exception","reason":"no elected master"},"status":503}"#,
+                        ),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n", text.len());
+                    let _ = s.write_all((head + text).as_bytes());
+                }
+            });
+        }
+    });
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    c.ports.push(port);
+    let node = c.spawn_data_node(3, at);
+    c.nodes.push(node);
+    let end = Instant::now() + Duration::from_secs(40);
+    let seen = |c: &Cluster| {
+        c.try_call(3, "GET", "/_cluster/health", "")
+            .is_some_and(|(_, h)| h["number_of_data_nodes"] == 4)
+    };
+    while !seen(&c) {
+        let log = || std::fs::read_to_string(c.dir.join("n3.log")).unwrap_or_default();
+        let known = || c.call(0, "GET", "/_cat/nodes", "");
+        assert!(
+            Instant::now() < end,
+            "the node does not know the cluster: {:?}\n{}",
+            known(),
+            log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c.call(0, "PUT", "/seen", "");
+    c.call(3, "PUT", "/seen/_doc/1?refresh=true", "{}");
+    assert_eq!(c.call(3, "GET", "/seen/_count", "")["count"], 1);
+}
+
+/// The hits of a group of `collapse` are those of the whole request, and what some shards refuse is said.
+#[test]
+fn groups_and_failed_shards_in_a_cluster() {
+    let c = Cluster::start("groups");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"b":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/g", m);
+    for i in 0..12 {
+        let d = format!(r#"{{"n":{i},"b":"{}","c":{}}}"#, ["x", "y"][i % 2], i % 3);
+        c.call(i % 3, "PUT", &format!("/g/_doc/{i}"), &d);
+    }
+    c.call(0, "POST", "/g/_refresh", "");
+    let m =
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":0},"mappings":{"properties":{"b":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/t", m);
+    c.call(0, "PUT", "/t/_doc/1?refresh=true", r#"{"b":"x"}"#);
+    let body = r#"{"query":{"range":{"n":{"gte":2}}},
+        "post_filter":{"term":{"c":0}},"sort":["n"],"collapse":{"field":"b","inner_hits":{"name":"g","size":9,"sort":["n"]}}}"#;
+    for node in 0..3 {
+        let r = c.call(node, "POST", "/g/_search", body);
+        let of = |h: &J| ids(&h["inner_hits"]["g"]);
+        let groups: Vec<Vec<u32>> = hits(&r).map(of).collect();
+        assert_eq!(groups, [vec![3, 9], vec![6]], "{r}");
+        let r = c.call(node, "POST", "/g,t/_search", r#"{"sort":["b"],"size":20}"#);
+        assert_eq!(hits(&r).count(), 12);
+        let sh = &r["_shards"];
+        assert_eq!((&sh["total"], &sh["failed"]), (&json!(5), &json!(2)), "{sh}");
+        assert_eq!(sh["failures"][0]["index"], "t");
+        let strict = "/g,t/_search?allow_partial_search_results=false";
+        let (status, r) = c.try_call(node, "POST", strict, r#"{"sort":["b"]}"#).unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("Partial shards failure")),
+            "{r}"
+        );
+        let (status, r) = c.try_call(node, "POST", "/t/_search", r#"{"sort":["b"]}"#).unwrap();
+        assert_eq!(
+            (status, &r["error"]["reason"]),
+            (400, &json!("all shards failed")),
+            "{r}"
+        );
+        let hl = r#"{"query":{"match":{"b":"x"}},"highlight":{"fields":{"b":{"foo":1}}}}"#;
+        assert_eq!(c.try_call(node, "POST", "/t/_search", hl).unwrap().0, 400);
+    }
+}
+
+/// What tells about nodes and shards tells about those of the whole cluster, whichever node is asked.
+#[test]
+fn every_node_and_copy_is_described() {
+    let c = Cluster::start("described");
+    let m = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1,"refresh_interval":"-1"}}"#;
+    c.call(0, "PUT", "/d", m);
+    c.call(
+        0,
+        "PUT",
+        "/far",
+        r#"{"settings":{"number_of_shards":1,"number_of_replicas":5}}"#,
+    );
+    c.call(0, "PUT", "/d/_doc/1?refresh=true", r#"{"a":1}"#);
+    let green = "/_cluster/health/d?wait_for_status=green&timeout=30s";
+    assert_eq!(c.call(1, "GET", green, "")["timed_out"], false);
+    let count = |v: &J| v.as_array().map_or(0, Vec::len);
+    for n in 0..3 {
+        let nodes = c.call(n, "GET", "/_cat/nodes?format=json&h=name,master,heap.percent", "");
+        let masters = nodes.as_array().unwrap().iter().filter(|x| x["master"] == "*");
+        assert_eq!((count(&nodes), masters.count()), (3, 1), "{nodes}");
+        assert!(
+            nodes.as_array().unwrap().iter().all(|x| x["heap.percent"] != ""),
+            "{nodes}"
+        );
+        let h = c.call(n, "GET", "/_cat/health?format=json", "");
+        let of = |k: &str| h[0][k].as_str().unwrap().to_string();
+        assert_eq!(
+            (of("node.total"), of("node.data"), of("pri")),
+            ("3".into(), "3".into(), "3".into()),
+            "{h}"
+        );
+        assert_eq!(of("status"), "yellow", "{h}");
+        let master = c.call(n, "GET", "/_cat/master?format=json", "");
+        assert!(master[0]["id"].as_str().is_some_and(|x| x != "-"), "{master}");
+        for path in ["/_nodes", "/_nodes/stats"] {
+            let r = c.call(n, "GET", path, "");
+            assert_eq!(
+                r["_nodes"],
+                serde_json::json!({"total": 3, "successful": 3, "failed": 0}),
+                "{r}"
+            );
+            assert_eq!(r["nodes"].as_object().unwrap().len(), 3);
+        }
+        assert_eq!(c.call(n, "GET", "/_nodes/_master/os", "")["_nodes"]["total"], 1);
+        assert_eq!(c.call(n, "GET", "/_nodes/_local/stats/os", "")["_nodes"]["total"], 1);
+        let r = c.call(n, "GET", "/d/_recovery", "");
+        assert_eq!(count(&r["d"]["shards"]), 4, "{r}");
+        let peers = r["d"]["shards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["type"] == "PEER");
+        assert!(
+            peers.clone().all(|s| s["source"]["id"] != s["target"]["id"]) && peers.count() == 2,
+            "{r}"
+        );
+        assert_eq!(count(&c.call(n, "GET", "/_cat/recovery/d?format=json", "")), 4);
+        let r = c.call(n, "GET", "/d/_search_shards", "");
+        assert!(r["shards"].as_array().unwrap().iter().all(|s| count(s) == 2), "{r}");
+        let r = c.call(n, "GET", "/_cat/shards/d?format=json", "");
+        let docs = |x: &J| x["docs"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!(r.as_array().unwrap().iter().map(docs).sum::<u64>(), 2, "{r}");
+        let r = c.call(n, "GET", "/_cat/allocation?format=json", "");
+        let shards = |x: &J| x["shards"].as_str().unwrap().parse::<u64>().unwrap();
+        assert_eq!(
+            (count(&r), r.as_array().unwrap().iter().map(shards).sum::<u64>()),
+            (4, 10),
+            "{r}"
+        );
+        let r = c.call(n, "GET", "/_cluster/allocation/explain", "");
+        assert_eq!(
+            (r["index"].as_str(), r["primary"].as_bool()),
+            (Some("far"), Some(false)),
+            "{r}"
+        );
+        assert_eq!(count(&r["node_allocation_decisions"]), 3, "{r}");
+        let one = r#"{"index":"d","shard":1,"primary":true}"#;
+        let r = c.call(n, "GET", "/_cluster/allocation/explain", one);
+        assert_eq!(r["current_state"], "started", "{r}");
+    }
+}
+
+/// The statistics of all shards are used inside nested queries too: with them the scores are those of one shard.
+#[test]
+fn nested_queries_score_by_the_words_of_all_shards() {
+    let c = Cluster::start("nesteddfs");
+    for (index, shards) in [("one", 1), ("three", 3)] {
+        let m = json!({"settings": {"number_of_shards": shards, "number_of_replicas": 0},
+            "mappings": {"properties": {"o": {"type": "nested", "properties": {"t": {"type": "text"}, "k": {"type": "keyword"}}}}}});
+        c.call(0, "PUT", &format!("/{index}"), &m.to_string());
+        for i in 0..30 {
+            let objects: Vec<J> = (0..=i % 3)
+                .map(|j| json!({"t": format!("red {}", "blue ".repeat((i * j) % 5)), "k": format!("k{}", i % 7)}))
+                .collect();
+            c.call(
+                0,
+                "PUT",
+                &format!("/{index}/_doc/{i}"),
+                &json!({"o": objects}).to_string(),
+            );
+        }
+        c.call(0, "POST", &format!("/{index}/_refresh"), "");
+    }
+    for q in [json!({"match": {"o.t": "red blue"}}), json!({"term": {"o.k": "k3"}})] {
+        let q = json!({"size": 30, "query": {"nested": {"path": "o", "query": q}}});
+        let of = |index: &str| {
+            let r = c.call(
+                1,
+                "POST",
+                &format!("/{index}/_search?search_type=dfs_query_then_fetch"),
+                &q.to_string(),
+            );
+            let mut all: Vec<(u32, String)> = hits(&r).map(|h| (id(h), h["_score"].to_string())).collect();
+            all.sort();
+            all
+        };
+        let one = of("one");
+        assert!(!one.is_empty());
+        assert_eq!(of("three"), one, "{q}");
+    }
 }

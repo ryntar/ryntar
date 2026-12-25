@@ -380,45 +380,24 @@ impl Region for CircleRegion {
 /// Points of polygons with holes (`geo::point_in_shape` behind the shape's bounding box), lines and points of
 /// a shape included: the legacy `geo_shape` predicate on a `geo_point` field. A cell no edge comes near has one
 /// answer for all its points: that of its center.
-pub struct PolyRegion<'a> {
-    rings: &'a [Vec<Vec<(f64, f64)>>],
-    /// (min_lat, max_lat, min_lon, max_lon)
-    bbox: (f64, f64, f64, f64),
-    /// every edge as ((lon, lat), (lon, lat)); a ring of one point is an edge of length 0
-    edges: Vec<((f64, f64), (f64, f64))>,
-}
+pub struct PolyRegion(std::sync::Arc<geo::Outline>);
 
 /// Margin in degrees beyond the slack of a cell within which an edge makes the cell uncertain.
 const EDGE_MARGIN: f64 = 1e-9;
 
-impl<'a> PolyRegion<'a> {
-    pub fn new(rings: &'a [Vec<Vec<(f64, f64)>>]) -> PolyRegion<'a> {
-        let mut edges = Vec::new();
-        for p in rings {
-            for r in p {
-                if r.len() == 1 {
-                    edges.push((r[0], r[0]));
-                }
-                for w in r.windows(2) {
-                    edges.push((w[0], w[1]));
-                }
-            }
-        }
-        PolyRegion {
-            rings,
-            bbox: geo::bbox(rings),
-            edges,
-        }
+impl PolyRegion {
+    pub fn new(outline: std::sync::Arc<geo::Outline>) -> PolyRegion {
+        PolyRegion(outline)
     }
 
     /// Whether some edge meets the box (south, north, west, east) widened by the margin.
     fn edge_near(&self, s: f64, n: f64, w: f64, e: f64) -> bool {
         let (s, n, w, e) = (s - EDGE_MARGIN, n + EDGE_MARGIN, w - EDGE_MARGIN, e + EDGE_MARGIN);
-        self.edges.iter().any(|&(a, b)| seg_meets_box(a, b, w, e, s, n))
+        self.0.any_near(s, n, |a, b| seg_meets_box(a, b, w, e, s, n))
     }
 
     fn classify(&self, s: f64, n: f64, w: f64, e: f64) -> Option<bool> {
-        let (a, b, c, d) = self.bbox;
+        let (a, b, c, d) = self.0.bbox;
         if n < a - EDGE_MARGIN || s > b + EDGE_MARGIN || e < c - EDGE_MARGIN || w > d + EDGE_MARGIN {
             return Some(false);
         }
@@ -426,7 +405,7 @@ impl<'a> PolyRegion<'a> {
             return None;
         }
         let (la, lo) = ((s + n) / 2.0, (w + e) / 2.0);
-        Some(la >= a && la <= b && lo >= c && lo <= d && geo::point_in_shape(la, lo, self.rings))
+        Some(self.0.holds(la, lo))
     }
 }
 
@@ -457,7 +436,7 @@ fn seg_meets_box(a: (f64, f64), b: (f64, f64), x0: f64, x1: f64, y0: f64, y1: f6
     true
 }
 
-impl Region for PolyRegion<'_> {
+impl Region for PolyRegion {
     fn relate(&self, c: &Cell) -> Rel {
         let (s, n, w, e) = c.degrees();
         match self.classify(s, n, w, e) {
@@ -699,6 +678,7 @@ pub fn search(vx: &ValueIndex, r: &dyn Region) -> Found {
         if n == 0 {
             continue;
         }
+        crate::util::paced(64);
         let (cell, lo, hi) = Cell::of(level, prefix);
         match r.relate(&cell) {
             Rel::Disjoint => {}
@@ -1085,7 +1065,7 @@ mod tests {
             vec![vec![vec![(3.0, 4.0)]], vec![vec![(1.0, 1.0), (2.0, 2.0)]]],
         ];
         for sh in &shapes {
-            let r = PolyRegion::new(sh);
+            let r = PolyRegion::new(std::sync::Arc::new(geo::Outline::new(sh)));
             let (a, b, c, d) = geo::bbox(sh);
             let exact = |y: f64, x: f64| y >= a && y <= b && x >= c && x <= d && geo::point_in_shape(y, x, sh);
             let (cy, cx) = ((a + b) / 2.0, (c + d) / 2.0);

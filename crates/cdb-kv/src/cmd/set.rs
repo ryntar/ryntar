@@ -161,9 +161,7 @@ pub fn srandmember(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match n {
         None => Reply::opt(s.all().get_index(crate::rand_below(len)).cloned()),
         Some(n) if n >= 0 => {
-            let mut idx: Vec<usize> = (0..len).collect();
-            crate::shuffle(&mut idx);
-            idx.truncate(n as usize);
+            let idx = crate::sample(len, n as usize);
             Reply::Array(
                 idx.into_iter()
                     .filter_map(|i| s.all().get_index(i).cloned())

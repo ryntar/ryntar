@@ -1,19 +1,19 @@
 //! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
 use crate::error::{EsError, EsResult};
 
-/// Pattern with `*` (and `?`), as in ES index and field names.
+/// Pattern with `*` (and `?`).
 pub fn wildcard(pattern: &str, s: &str) -> bool {
-    compare(pattern.as_bytes(), s.as_bytes()).0
+    compare::<true>(pattern.as_bytes(), s.as_bytes()).0
 }
 
-/// Whether the pattern `p` matches `t`, and the steps it took.
+/// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any byte.
 #[inline]
-fn compare(p: &[u8], t: &[u8]) -> (bool, usize) {
+fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {
     let mut steps = 0;
     let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, usize::MAX, 0usize);
     while ti < t.len() {
         steps += 1;
-        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+        if pi < p.len() && (ONE && p[pi] == b'?' || p[pi] == t[ti]) {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == b'*' {
@@ -157,7 +157,7 @@ pub fn try_name_steps(n: usize) -> EsResult<()> {
 
 /// [`wildcard`] of a pattern of the request with a name that is there: an index, an alias, a field. There may be a hundred
 /// thousand of both, and each comparison may take the product of their lengths, so all of a request are counted together,
-/// here, where they are made. (What is compared for each document or each value has a limit of its own.)
+/// here, where they are made. Only `*` is a wildcard in the names of Elasticsearch: a `?` is a letter no name has. (What is compared for each document or each value has a limit of its own.)
 pub fn named(pattern: &str, s: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), s.as_bytes());
     if p == b"*" {
@@ -165,7 +165,7 @@ pub fn named(pattern: &str, s: &str) -> bool {
         return true;
     }
     // (it differs before the first `*`: most do)
-    let fixed = p.iter().take_while(|b| !matches!(b, b'*' | b'?')).count();
+    let fixed = p.iter().take_while(|b| **b != b'*').count();
     if !t.starts_with(&p[..fixed]) {
         name_steps(2 + fixed / 16);
         return false;
@@ -180,7 +180,7 @@ pub fn named(pattern: &str, s: &str) -> bool {
         name_steps(2 + p.len() / 4);
         return false;
     }
-    let (found, steps) = compare(p, t);
+    let (found, steps) = compare::<false>(p, t);
     name_steps(2 + p.len() / 4 + steps);
     found
 }
@@ -358,9 +358,15 @@ impl Clock {
 
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        Clock(Some(end), Clock::current().1).run(f)
-    })) {
+    // (little work is done whatever the time: it does not count what came before it)
+    PACED.set(0);
+    cut_short(|| Clock(Some(end), Clock::current().1).run(f))
+}
+
+/// Runs `f`, a part of the work of [`finished_by`] that leaves what it has done so far in order wherever it stops;
+/// `None`: the time was over in it.
+pub fn cut_short<T>(f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(p) if p.is::<Expired>() => None,
         Err(p) => std::panic::resume_unwind(p),
@@ -376,6 +382,35 @@ pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
 pub fn in_time() {
     if BY.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u) {
         std::panic::resume_unwind(Box::new(Expired));
+    }
+}
+
+thread_local! {
+    static PACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the steps of work done in small pieces on this thread, and looks at the clock ([`in_time`]) once in a while.
+#[inline]
+pub fn paced(n: usize) {
+    let n = PACED.get().saturating_add(n);
+    PACED.set(if n < 1 << 14 { n } else { 0 });
+    if n >= 1 << 14 {
+        in_time();
+    }
+}
+
+/// Counts the steps of a loop that looks at the clock ([`in_time`]) once in a while.
+#[derive(Default)]
+pub struct Pace(usize);
+
+impl Pace {
+    #[inline]
+    pub fn step(&mut self, n: usize) {
+        self.0 += n;
+        if self.0 >= 1 << 14 {
+            self.0 = 0;
+            in_time();
+        }
     }
 }
 
@@ -398,10 +433,6 @@ impl<T> Default for Compiled<T> {
 }
 
 impl<T> Compiled<T> {
-    /// About what an expression that is searched with keeps beside its program: the automaton the library makes of it as
-    /// it goes, one for each thread, of up to some megabytes. Not known, so not counted against [`Compiled::MOST`].
-    const SEARCHED: usize = 256 << 10;
-
     /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
     pub fn shrink(&mut self, bytes: usize) -> usize {
         let mut free = 0;
@@ -409,14 +440,15 @@ impl<T> Compiled<T> {
             let Some(old) = self.order.pop_front() else { break };
             let n = self.map.remove(&old).map_or(0, |v| v.1);
             self.bytes -= n;
-            free += n + Self::SEARCHED;
+            free += n;
         }
         free
     }
 }
 
 impl<T: Clone> Compiled<T> {
-    const MOST: usize = 32 << 20;
+    /// (counted as if each expression had been searched with until its tables were full, which few are)
+    const MOST: usize = 96 << 20;
 
     pub fn get(&self, key: &str) -> Option<T> {
         self.map.get(key).map(|v| v.0.clone())
@@ -465,8 +497,7 @@ impl<T> Drop for Lent<T> {
     }
 }
 
-/// A regular expression and the bytes it takes at most: the smallest limit it compiles under (10 MB, the limit of the
-/// library, at last).
+/// A regular expression and the smallest limit it compiles under (10 MB, the limit of the library, at last).
 ///
 /// That limit is about the compiled program. The syntax tree before it has none, and holds some kilobytes for each
 /// class such as `\w`: a pattern whose tree would take too much is refused here, before it is read.
@@ -477,14 +508,23 @@ pub fn regex_and_size(pattern: &str) -> Result<(regex::Regex, usize), regex::Err
         return Err(regex::Error::CompiledTooBig(MOST));
     }
     crate::memgov::made(tree, "regex");
+    let build = |limit: usize| {
+        let mut b = regex::RegexBuilder::new(pattern);
+        b.size_limit(limit).dfa_size_limit(tables_of(limit)).build()
+    };
     for limit in [32 << 10, 256 << 10, 2 << 20] {
-        match regex::RegexBuilder::new(pattern).size_limit(limit).build() {
-            Ok(re) => return Ok((re, limit)),
+        match build(limit) {
             Err(regex::Error::CompiledTooBig(_)) => {}
-            Err(e) => return Err(e),
+            done => return Ok((done?, limit)),
         }
     }
-    Ok((regex::Regex::new(pattern)?, 10 << 20))
+    Ok((build(10 << 20)?, 10 << 20))
+}
+
+/// How large the automaton may get that the library makes of an expression while it is searched with (one that goes
+/// forwards, one that goes back, for each thread; it begins again when that is full): it stays with the expression.
+fn tables_of(limit: usize) -> usize {
+    (limit / 4).clamp(128 << 10, 2 << 20)
 }
 
 /// What the syntax tree of a pattern may take: nodes for each character, a list of ranges for each class.
@@ -505,7 +545,7 @@ fn tree_of_regex(pattern: &str) -> usize {
 #[derive(Debug)]
 pub struct Groups {
     re: regex::Regex,
-    /// bytes it keeps: the program and the tables, of which those in [`SPARE`] are counted there
+    /// bytes it keeps at most: the program, the automaton of one thread and the tables, of which those in [`SPARE`] are counted there
     pub bytes: usize,
     /// the bytes of the tables of one thread
     table: usize,
@@ -572,22 +612,17 @@ impl Borrowed<'_> {
         search(|| self.re().captures(text))
     }
 
+    /// The first match that begins at byte `from` or later.
+    pub fn captures_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
+        search(|| self.re().captures_at(text, from))
+    }
+
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
         Searches::new(move || self.re().find_iter(text))
     }
 
     pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
         Searches::new(move || self.re().captures_iter(text))
-    }
-
-    pub fn split<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = &'t str> + 's {
-        Searches::new(move || self.re().split(text))
-    }
-
-    /// The text before the first match, and what follows it.
-    pub fn split_once<'t>(&self, text: &'t str) -> Option<(&'t str, &'t str)> {
-        let m = search(|| self.re().find(text))?;
-        Some((&text[..m.start()], &text[m.end()..]))
     }
 }
 
@@ -643,7 +678,7 @@ impl Groups {
         };
         Ok(Groups {
             re,
-            bytes: bytes + kept,
+            bytes: bytes + 2 * tables_of(bytes) + kept,
             table,
             spare: Default::default(),
         })
@@ -886,7 +921,10 @@ pub fn to_json_bytes(v: &serde_json::Value) -> Vec<u8> {
                     let _ = crate::util_fmt::to_writer(&mut *out, k);
                     out.byte(b':');
                     match x {
-                        J::String(s) if (k == "_source" || k == "text") && s.starts_with(mark) => {
+                        J::String(s)
+                            if (k == "_source" || k == "text" || k.starts_with(crate::percolate::SLOT))
+                                && s.starts_with(mark) =>
+                        {
                             out.bytes(&s.as_bytes()[mark.len()..])
                         }
                         other => walk(other, mark, out),
@@ -1322,9 +1360,11 @@ mod tests {
         ];
         for p in patterns {
             for n in names {
-                assert_eq!(named(p, n), wildcard(p, n), "{p} {n}");
+                // (a `?` in the pattern of a name is a letter)
+                assert_eq!(named(p, n), !p.contains('?') && wildcard(p, n), "{p} {n}");
             }
         }
+        assert!(named("a?*", "a?b"));
         // (outside of a request nothing is counted, and in it only this much)
         assert!(try_name_steps(usize::MAX).is_ok());
         count_names(true);

@@ -3,6 +3,7 @@
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, MultiCol, SegState};
 use crate::mapping::{FType, FieldDef, Mapping};
+use crate::present::Reader;
 use crate::query::{ShardCtx, Q};
 use crate::script::{DocView, Val};
 use cdb_common::sync::Arc;
@@ -10,6 +11,8 @@ use serde_json::{json, Map, Value as J};
 
 /// Columns of one segment bound to the fields a script reads: resolved once per segment, read per row.
 pub struct SegBinding {
+    /// the script, for the types the fields have here
+    pub prog: crate::script::Program,
     cols: Vec<(String, Col)>,
 }
 
@@ -31,9 +34,10 @@ enum Col {
 }
 
 impl SegBinding {
-    pub fn new(fields: &[String], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegBinding> {
+    pub fn new(prog: &crate::script::Program, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegBinding> {
+        let (prog, fields) = (prog.over(ctx.mapping).into_owned(), prog.fields());
         let mut cols = Vec::with_capacity(fields.len());
-        for name in fields {
+        for name in &fields {
             let col = match ctx.mapping.get(name) {
                 None => Col::Unmapped,
                 Some(f) if f.ty.is_text() => Col::Text,
@@ -68,7 +72,7 @@ impl SegBinding {
             };
             cols.push((name.clone(), col));
         }
-        Ok(SegBinding { cols })
+        Ok(SegBinding { prog, cols })
     }
 
     pub fn row(&self, row: u32, score: f32) -> RowDoc<'_> {
@@ -287,89 +291,6 @@ fn leaves<'a>(v: &'a J, out: &mut Vec<&'a J>) {
     }
 }
 
-fn num_of(v: &J) -> Option<f64> {
-    match v {
-        J::Number(n) => n.as_f64(),
-        J::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-fn f64_json(x: f64) -> J {
-    serde_json::Number::from_f64(x).map(J::Number).unwrap_or(J::Null)
-}
-
-/// A source value as the field type presents it (`fields` semantics); `None` — the value does not parse
-/// (ignored, as a malformed value is).
-fn typed_value(f: &FieldDef, v: &J, format: Option<&str>) -> Option<J> {
-    Some(match &f.ty {
-        FType::Keyword { ignore_above } => {
-            let s = match v {
-                J::String(s) => s.clone(),
-                J::Bool(b) => b.to_string(),
-                J::Number(n) => n.to_string(),
-                _ => return None,
-            };
-            if ignore_above.is_some_and(|n| s.chars().count() > n) {
-                return None;
-            }
-            J::String(s)
-        }
-        FType::Text { .. } | FType::SearchAsYouType { .. } => match v {
-            J::String(s) => J::String(s.clone()),
-            J::Bool(_) | J::Number(_) => J::String(v.to_string()),
-            _ => return None,
-        },
-        FType::Long | FType::Integer | FType::Short | FType::Byte => match v {
-            J::Number(n) if n.is_i64() || n.is_u64() => v.clone(),
-            // a whole number written as a string keeps all its digits (a double would round past 2^53)
-            J::String(t) if t.trim().parse::<i64>().is_ok() => J::from(t.trim().parse::<i64>().ok()?),
-            other => J::from(num_of(other)?.trunc() as i64),
-        },
-        FType::Double => f64_json(num_of(v)?),
-        FType::Float | FType::HalfFloat => {
-            // the value the field stores: single precision, printed the way a float prints
-            let x = num_of(v)? as f32;
-            x.to_string().parse::<f64>().ok().map(f64_json)?
-        }
-        FType::Date { format: mapped } => {
-            let ms = crate::index::parse_date(v)?;
-            match format {
-                Some("epoch_millis") => J::String(ms.to_string()),
-                Some(fm) => J::String(crate::datemath::format_date(Some(fm), ms, &crate::tz::Zone::UTC)),
-                None => {
-                    let fm = mapped
-                        .split("||")
-                        .next()
-                        .filter(|m| !m.is_empty() && *m != "epoch_millis");
-                    J::String(crate::datemath::format_date(
-                        fm.filter(|m| *m != "strict_date_optional_time"),
-                        ms,
-                        &crate::tz::Zone::UTC,
-                    ))
-                }
-            }
-        }
-        FType::Boolean => match v {
-            J::Bool(_) => v.clone(),
-            J::String(s) if s == "true" => J::Bool(true),
-            J::String(s) if s == "false" || s.is_empty() => J::Bool(false),
-            _ => return None,
-        },
-        FType::GeoPoint => {
-            let (lat, lon) = crate::geo::parse_point(v)?;
-            // (in the order of the `HashMap` Elasticsearch prints)
-            json!({"coordinates": [lon, lat], "type": "Point"})
-        }
-        FType::GeoShape => v.clone(),
-        FType::Ip => J::String(crate::ip::format(&crate::ip::parse(v.as_str()?)?)),
-        FType::Version => J::String(v.as_str()?.to_string()),
-        FType::Range(kind) => crate::ranges::fetch_value(f, kind, v, format)?,
-        // (a vector is fetched as a whole, see `source_fields`)
-        FType::DenseVector(_) => return None,
-    })
-}
-
 /// Field of the mapping whose values come from `_source` at this path.
 fn source_path(f: &FieldDef) -> &str {
     if f.source_path.is_empty() {
@@ -391,14 +312,20 @@ pub fn source_fields(
     out: &mut Map<String, J>,
     ignored: &mut Map<String, J>,
 ) -> EsResult<()> {
-    source_fields_at(mapping, src, reqs, doc_values, None, out, ignored)
+    let analyzers = crate::analysis::Registry::default();
+    let reader = Reader {
+        mapping,
+        analyzers: &analyzers,
+        index: "i",
+    };
+    source_fields_at(&reader, src, reqs, doc_values, None, out, ignored)
 }
 
 /// [`source_fields`] for a hit at a level: `scope` — the nested path of a hit that is a nested object, whose
 /// `src` is the object put back at its path. Doc values exist at the level a field is stored at only; the
 /// `fields` of nested fields are grouped by nested object (see `nested::group_fields`).
 pub fn source_fields_at(
-    mapping: &Mapping,
+    reader: &Reader<'_>,
     src: &J,
     reqs: &[FieldReq],
     doc_values: bool,
@@ -406,6 +333,7 @@ pub fn source_fields_at(
     out: &mut Map<String, J>,
     ignored: &mut Map<String, J>,
 ) -> EsResult<()> {
+    let mapping = reader.mapping;
     let has_nested = !mapping.nested.is_empty();
     let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
     for r in reqs {
@@ -426,39 +354,18 @@ pub fn source_fields_at(
                             f.type_name()
                         )));
                     }
-                    if matches!(f.ty, FType::Ip) && r.format.is_some() {
-                        return Err(EsError::illegal(format!(
-                            "error fetching [{0}]: Field [{0}] of type [ip] doesn't support formats.",
-                            f.path
-                        )));
-                    }
+                    crate::present::check(reader, f, r.format.as_deref(), false, false)?;
                     grouped.push((f, r.format.as_deref()));
                     continue;
                 }
             }
-            if doc_values && f.ty.is_text() {
-                if r.pattern.contains('*') {
-                    continue;
-                }
-                return Err(EsError::illegal(format!(
-                    "Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",
-                    f.path
-                )));
+            if let Some(parent) = crate::join::link_of(mapping, f, src).filter(|_| doc_values) {
+                out.insert(f.path.clone(), json!([parent]));
+                continue;
             }
-            if matches!(f.ty, FType::Ip) {
-                if r.format.is_some() {
-                    return Err(EsError::illegal(if doc_values {
-                        format!("Field [{}] of type [ip] does not support custom formats", f.path)
-                    } else {
-                        format!(
-                            "error fetching [{0}]: Field [{0}] of type [ip] doesn't support formats.",
-                            f.path
-                        )
-                    }));
-                }
-                if doc_values {
-                    crate::ip::check_doc_values(f)?;
-                }
+            let by_pattern = r.pattern.contains('*');
+            if !crate::present::check(reader, f, r.format.as_deref(), doc_values, by_pattern)? {
+                continue;
             }
             match &f.ty {
                 FType::Range(kind) => {
@@ -481,34 +388,19 @@ pub fn source_fields_at(
                 }
                 continue;
             }
-            let mut raw = Vec::new();
-            if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
-                // a point or a shape is one value even when it is written as an array or an object
-                let mut holders = Vec::new();
-                source_holders(src, source_path(f), &mut holders);
-                raw = holders;
-            } else if let Some(null) = &f.null_value {
-                source_values_or(src, source_path(f), null, &mut raw);
-            } else {
-                source_values(src, source_path(f), &mut raw);
+            let vals = crate::present::values(reader, f, src, r.format.as_deref(), doc_values);
+            if !vals.is_empty() {
+                out.insert(f.path.clone(), J::Array(vals));
             }
-            empty_strings_as_null(f, &mut raw);
-            let mut vals: Vec<J> = raw
-                .into_iter()
-                .filter_map(|v| typed_value(f, v, r.format.as_deref()))
-                .collect();
-            if vals.is_empty() {
-                continue;
-            }
-            if doc_values {
-                sort_doc_values(&f.ty, &mut vals);
-            }
-            out.insert(f.path.clone(), J::Array(vals));
+        }
+        if scope.is_none() {
+            crate::present::kept(mapping, src, &r.pattern, doc_values, out)?;
         }
     }
     if !grouped.is_empty() {
-        let present =
-            |f: &FieldDef, v: &J, format: Option<&str>| -> Vec<J> { typed_value(f, v, format).into_iter().collect() };
+        let present = |f: &FieldDef, raw: Vec<&J>, format: Option<&str>| -> Vec<J> {
+            crate::present::of_raw(reader, f, raw, format, false)
+        };
         crate::nested::group_fields(mapping, src, &grouped, &present, out);
     }
     Ok(())
@@ -528,7 +420,7 @@ impl HitFields {
     /// Reads `docvalue_fields` and `fields` of a hit ([`source_fields_at`]).
     pub fn read(
         &mut self,
-        mapping: &Mapping,
+        reader: &Reader<'_>,
         src: &J,
         doc_values: &[FieldReq],
         fields: &[FieldReq],
@@ -539,8 +431,8 @@ impl HitFields {
             fetched,
             ignored,
         } = self;
-        source_fields_at(mapping, src, doc_values, true, scope, direct, ignored)?;
-        source_fields_at(mapping, src, fields, false, scope, fetched, ignored)
+        source_fields_at(reader, src, doc_values, true, scope, direct, ignored)?;
+        source_fields_at(reader, src, fields, false, scope, fetched, ignored)
     }
 
     /// The value of the collapsed field or of a script, unless the name is taken.
@@ -564,7 +456,7 @@ impl HitFields {
             let mut found = Vec::new();
             source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)
-            found.retain(|v| field.is_none_or(|f| typed_value(f, v, None).is_none()));
+            found.retain(|v| field.is_none_or(|f| crate::present::value(f, v, None, false).is_none()));
             if !found.is_empty() {
                 let found = found.into_iter().cloned().collect();
                 self.ignored.insert(name.to_string(), J::Array(found));
@@ -601,7 +493,7 @@ impl HitFields {
 }
 
 /// Values at a path without descending into the value itself (geo values are objects or arrays).
-fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
+pub(crate) fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
     match v {
         J::Array(a) => a.iter().for_each(|x| source_holders(x, path, out)),
         J::Object(o) => {
@@ -620,46 +512,38 @@ fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
     }
 }
 
-/// Doc values order: numbers ascending (duplicates kept), keywords ascending and distinct.
-fn sort_doc_values(ty: &FType, vals: &mut Vec<J>) {
-    match ty {
-        FType::Keyword { .. } => {
-            vals.sort_by(|a, b| {
-                a.as_str()
-                    .unwrap_or("")
-                    .as_bytes()
-                    .cmp(b.as_str().unwrap_or("").as_bytes())
-            });
-            vals.dedup();
-        }
-        FType::Version => {
-            vals.sort_by_cached_key(|v| crate::version::key(v.as_str().unwrap_or("")));
-            vals.dedup();
-        }
-        FType::Ip => {
-            // address order, which is not the order of the printed form
-            vals.sort_by_cached_key(|v| v.as_str().and_then(crate::ip::parse));
-            vals.dedup();
-        }
-        FType::Boolean => vals.sort_by_key(|v| v.as_bool().unwrap_or(false)),
-        t if t.is_numeric() && !matches!(t, FType::Date { .. }) => vals.sort_by(|a, b| {
-            a.as_f64()
-                .unwrap_or(0.0)
-                .partial_cmp(&b.as_f64().unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        FType::Date { .. } => vals.sort_by_key(|v| v.as_str().and_then(crate::index::parse_date_str).unwrap_or(0)),
-        _ => {}
-    }
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // explain
 
-/// Evaluations of sub-queries on a segment, kept while the hits of one page are explained.
+/// What a segment gave for the parts of a query (by their places), kept while its hits are explained: each part is
+/// evaluated over the segment once, not for each hit.
+#[derive(Default)]
+pub struct Evaluated {
+    parts: std::collections::HashMap<usize, Arc<crate::query::Res>>,
+    /// what a `match` with synonyms stands for (kept, for its parts have places, too)
+    graphs: std::collections::HashMap<usize, Option<Arc<Q>>>,
+    /// the same of the nested objects of the segment, by the nested query
+    pub nested: std::collections::HashMap<usize, Evaluated>,
+}
+
+impl Evaluated {
+    pub fn eval(&mut self, ctx: &ShardCtx<'_>, q: &Q, st: &SegState) -> EsResult<Arc<crate::query::Res>> {
+        let key = q as *const Q as usize;
+        if let Some(r) = self.parts.get(&key) {
+            return Ok(r.clone());
+        }
+        crate::util::in_time();
+        crate::memgov::check_room(st.seg.rows as usize * 5, "<explain>")?;
+        let r = Arc::new(ctx.eval(q, st, true)?);
+        self.parts.insert(key, r.clone());
+        Ok(r)
+    }
+}
+
+/// Explains the hits of one segment.
 pub struct Explainer<'c, 'a> {
     ctx: &'c ShardCtx<'a>,
-    cache: std::collections::HashMap<(usize, usize), Arc<crate::query::Res>>,
+    done: &'c mut Evaluated,
 }
 
 fn node(value: f32, description: impl Into<String>, details: Vec<J>) -> J {
@@ -667,27 +551,23 @@ fn node(value: f32, description: impl Into<String>, details: Vec<J>) -> J {
 }
 
 impl<'c, 'a> Explainer<'c, 'a> {
-    pub fn new(ctx: &'c ShardCtx<'a>) -> Self {
-        Explainer {
-            ctx,
-            cache: std::collections::HashMap::new(),
-        }
+    pub fn new(ctx: &'c ShardCtx<'a>, done: &'c mut Evaluated) -> Self {
+        Explainer { ctx, done }
     }
 
-    fn eval(&mut self, q: &Q, seg_idx: usize, st: &SegState) -> EsResult<Arc<crate::query::Res>> {
-        let key = (q as *const Q as usize, seg_idx);
-        if let Some(r) = self.cache.get(&key) {
-            return Ok(r.clone());
+    fn graph(&mut self, q: &Q) -> EsResult<Option<Arc<Q>>> {
+        let key = q as *const Q as usize;
+        if let Some(g) = self.done.graphs.get(&key) {
+            return Ok(g.clone());
         }
-        crate::memgov::check_room(st.seg.rows as usize * 5, "<explain>")?;
-        let r = Arc::new(self.ctx.eval(q, st, true)?);
-        self.cache.insert(key, r.clone());
-        Ok(r)
+        let g = self.ctx.graph_query(q)?.map(Arc::new);
+        self.done.graphs.insert(key, g.clone());
+        Ok(g)
     }
 
     /// Score of `row` under `q`, or `None` when the row does not match.
-    fn score(&mut self, q: &Q, seg_idx: usize, st: &SegState, row: u32) -> EsResult<Option<f32>> {
-        let r = self.eval(q, seg_idx, st)?;
+    fn score(&mut self, q: &Q, st: &SegState, row: u32) -> EsResult<Option<f32>> {
+        let r = self.done.eval(self.ctx, q, st)?;
         if !r.docs.contains(row) {
             return Ok(None);
         }
@@ -695,11 +575,11 @@ impl<'c, 'a> Explainer<'c, 'a> {
     }
 
     /// The explanation tree of a matching row; a non-matching one explains as `no matching clause`.
-    pub fn explain(&mut self, q: &Q, seg_idx: usize, st: &SegState, row: u32) -> EsResult<J> {
+    pub fn explain(&mut self, q: &Q, st: &SegState, row: u32) -> EsResult<J> {
         if let Q::Named { query, .. } | Q::Tolerant { query, .. } = q {
-            return self.explain(query, seg_idx, st, row);
+            return self.explain(query, st, row);
         }
-        let Some(score) = self.score(q, seg_idx, st, row)? else {
+        let Some(score) = self.score(q, st, row)? else {
             return Ok(node(
                 0.0,
                 format!("no match on required clause ({})", describe(q)),
@@ -713,8 +593,8 @@ impl<'c, 'a> Explainer<'c, 'a> {
             } => {
                 let mut details = Vec::new();
                 for c in must.iter().chain(should) {
-                    if self.score(c, seg_idx, st, row)?.is_some() {
-                        details.push(self.explain(c, seg_idx, st, row)?);
+                    if self.score(c, st, row)?.is_some() {
+                        details.push(self.explain(c, st, row)?);
                     }
                 }
                 for c in filter {
@@ -732,8 +612,8 @@ impl<'c, 'a> Explainer<'c, 'a> {
             Q::DisMax { queries, tie, .. } => {
                 let mut details = Vec::new();
                 for c in queries {
-                    if self.score(c, seg_idx, st, row)?.is_some() {
-                        details.push(self.explain(c, seg_idx, st, row)?);
+                    if self.score(c, st, row)?.is_some() {
+                        details.push(self.explain(c, st, row)?);
                     }
                 }
                 let how = if *tie == 0.0 {
@@ -744,8 +624,8 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 node(score, how, details)
             }
             Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
-            Q::Match { .. } if self.ctx.graph_query(q)?.is_some() => match self.ctx.graph_query(q)? {
-                Some(g) => return self.explain(&g, seg_idx, st, row),
+            Q::Match { .. } if self.graph(q)?.is_some() => match self.graph(q)? {
+                Some(g) => return self.explain(&g, st, row),
                 None => node(score, describe(q), vec![]),
             },
             Q::Match {
@@ -789,7 +669,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 }
                 None => node(score, describe(q), vec![]),
             },
-            Q::Nested(n) => crate::nested::explain(self.ctx, n, st, row, score)?,
+            Q::Nested(n) => crate::nested::explain(self.ctx, self.done, n, st, row, score)?,
             other => node(score, describe(other), vec![]),
         })
     }
@@ -878,7 +758,7 @@ pub fn describe(q: &Q) -> String {
             if lte.is_some() || lt.is_none() { ']' } else { '}' },
         ),
         Q::Exists { field, .. } => format!("FieldExistsQuery [field={field}]"),
-        Q::Ids(ids) => format!("_id:({})", ids.join(" ")),
+        Q::Ids(ids, _) => format!("_id:({})", ids.join(" ")),
         Q::Prefix { field, value, .. } => format!("{field}:{value}*"),
         Q::Bool {
             must,
@@ -958,7 +838,7 @@ pub fn describe(q: &Q) -> String {
         }
         Q::FunctionScore(fs) => format!("function score ({})", describe(&fs.query)),
         Q::ScriptScore { query, .. } => format!("ScriptScoreQuery ({})", describe(query)),
-        Q::Script { .. } => "ScriptQuery".into(),
+        Q::Script { .. } | Q::Eql(_) => "ScriptQuery".into(),
         Q::DistanceFeature { field, .. } => format!("DistanceFeatureQuery(field={field})"),
         Q::Pinned { ids, organic } => format!(
             "pinned(ids=[{}], organic={})",
@@ -968,6 +848,7 @@ pub fn describe(q: &Q) -> String {
         Q::MoreLikeThis(_) => "more_like_this".into(),
         Q::Positional(p, _) => format!("{}:positional", p.field),
         Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),
+        Q::Listed(l) => format!("{}:(...)", l.field.as_deref().unwrap_or("_id")),
         Q::KnnDocs(_) => "within top k documents".into(),
         Q::Nested(n) => format!("ToParentBlockJoinQuery ({})", describe(&n.query)),
     }

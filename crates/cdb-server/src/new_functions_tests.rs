@@ -596,6 +596,25 @@ fn a_new_mapping_is_not_answered_from_the_cache() {
         json!({"properties": {"a": {"type": "keyword", "fields": {"sub": {"type": "keyword"}}}}}),
     );
     assert!(g(&s) > old);
+    let of = |cache: &str| {
+        let mut r = s.ok("POST", &format!("/cm/_search?request_cache={cache}"), q.clone());
+        r["took"] = J::Null;
+        r
+    };
+    s.ok("PUT", "/cm/_doc/2?refresh=true", json!({"a": "y"}));
+    assert_eq!(of("true")["aggregations"]["v"]["buckets"].as_array().unwrap().len(), 1);
+    // (and one that nothing but the mapping changed for)
+    let q2 = json!({"size": 0, "query": {"match": {"b": "1"}}});
+    let ask = || s.ok("POST", "/cm/_search?request_cache=true", q2.clone())["hits"]["total"]["value"].clone();
+    s.ok("PUT", "/cm/_doc/3?refresh=true", json!({"a": "z", "b": 1}));
+    assert_eq!(ask(), 0);
+    s.ok(
+        "PUT",
+        "/cm/_mapping",
+        json!({"runtime": {}, "properties": {"b": {"type": "alias", "path": "a"}}}),
+    );
+    assert_eq!(ask(), 0);
+    assert_eq!(of("true"), of("false"));
 }
 
 #[test]

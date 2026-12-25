@@ -217,8 +217,19 @@ fn admitted(n: usize, more: isize) -> bool {
     if near.unwrap_or(true) {
         return true;
     }
-    if must_stop(n) {
-        return false;
+    loop {
+        if must_stop(n) {
+            return false;
+        }
+        match claim(n, more) {
+            Claim::Free => break,
+            Claim::Taken => {
+                meter(more);
+                return true;
+            }
+            // (another thread was faster: look, and wait, again. The waits have an end)
+            Claim::Gone => {}
+        }
     }
     if STOPPABLE.get() && cdb_common::sync::is_firm() {
         // (it is only put off: the first allocation after the critical section is looked at)
@@ -235,6 +246,45 @@ fn admitted(n: usize, more: isize) -> bool {
     meter(DELTA.try_with(|d| uncounted(d.get())).unwrap_or(0) + more);
     allocated(more);
     true
+}
+
+/// What became of the room that [`must_stop`] found.
+enum Claim {
+    /// nobody has to ask for room here
+    Free,
+    /// it is counted
+    Taken,
+    /// somebody else has it
+    Gone,
+}
+
+/// Counts what [`must_stop`] has found room for, in one step with a last look: of many threads that ask at the same
+/// time each would find the same room.
+fn claim(n: usize, more: isize) -> Claim {
+    let c = GOV.ceiling();
+    if c == 0 || !STOPPABLE.get() || !HOOKED.load(Ordering::Relaxed) || !may_end() {
+        return Claim::Free;
+    }
+    let Ok(d) = DELTA.try_with(std::cell::Cell::get) else {
+        return Claim::Free;
+    };
+    let sum = uncounted(d) + more;
+    let fits = |live: isize| GOV.used_with(live).saturating_add(n) <= c / 100 * REFUSE;
+    let mut live = LIVE.load(Ordering::Relaxed);
+    loop {
+        if !fits(live) {
+            return Claim::Gone;
+        }
+        match LIVE.compare_exchange_weak(live, live + sum, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(now) => live = now,
+        }
+    }
+    if d != ENDED {
+        let _ = DELTA.try_with(|d| d.set(0));
+        cdb_common::holders::took(sum);
+    }
+    Claim::Taken
 }
 
 /// See [`watch_unstoppable`].
@@ -812,8 +862,16 @@ impl Gov {
 
     /// Memory in use at the last measurement and what was allocated since.
     pub fn used(&self) -> usize {
-        let since = LIVE.load(Ordering::Relaxed) - self.base.load(Ordering::Relaxed);
-        self.used.load(Ordering::Relaxed).saturating_add(since.max(0) as usize)
+        self.used_with(LIVE.load(Ordering::Relaxed))
+    }
+
+    /// [`Gov::used`] with `live` for [`LIVE`]. Never less than what was given out: a page counts for the system once it
+    /// is written to, and a measurement between that and the allocation does not see it. Sixty answers of 20 MB that
+    /// are about to be filled would be forgotten by it, and as many more let in.
+    fn used_with(&self, live: isize) -> usize {
+        let since = live - self.base.load(Ordering::Relaxed);
+        let measured = self.used.load(Ordering::Relaxed);
+        measured.saturating_add(since.max(0) as usize).max(live.max(0) as usize)
     }
 
     /// Whether writes wait for memory now.
@@ -1228,7 +1286,7 @@ thread_local! {
 }
 
 /// Whether `bytes` more fit under the ceiling; waits a moment for the caches to give way.
-fn has_room(bytes: usize) -> bool {
+pub fn has_room(bytes: usize) -> bool {
     let c = GOV.ceiling();
     if c == 0 {
         return true;
@@ -1258,8 +1316,15 @@ fn has_room(bytes: usize) -> bool {
 }
 
 fn came_free(bytes: usize, c: usize) -> bool {
-    // (caches give way first: ask for it and look again shortly)
-    WANTED.fetch_max(bytes, Ordering::Relaxed);
+    // (what does not fit in an empty server either)
+    if bytes > c / 100 * REFUSE {
+        return false;
+    }
+    // (caches give way first: ask for it and look again shortly. Not where it would not fit without them either: then
+    // others have to end, and the caches would go for nothing)
+    if bytes.saturating_add(FLOOR.load(Ordering::Relaxed)) <= c / 100 * REFUSE {
+        WANTED.fetch_max(bytes, Ordering::Relaxed);
+    }
     let end = Instant::now() + Duration::from_millis(300);
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
@@ -1270,6 +1335,9 @@ fn came_free(bytes: usize, c: usize) -> bool {
     false
 }
 
+/// What is in use besides the caches and buffers that can give way, when it was last looked at.
+static FLOOR: AtomicUsize = AtomicUsize::new(0);
+
 /// Bytes a search waits for ([`check_room`]): the next round of the governor makes room for them.
 static WANTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -1278,6 +1346,11 @@ pub fn gauges() -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
     let n = |x: &AtomicU64| x.load(Ordering::Relaxed) as f64;
     vec![
         ("memory_process_bytes", vec![], GOV.used() as f64),
+        (
+            "memory_allocated_bytes",
+            vec![],
+            LIVE.load(Ordering::Relaxed).max(0) as f64,
+        ),
         ("memory_ceiling_bytes", vec![], GOV.ceiling() as f64),
         ("memory_refused_writes", vec![], n(&GOV.refused_writes)),
         ("memory_refused_searches", vec![], n(&GOV.refused_searches)),
@@ -1316,6 +1389,8 @@ pub fn init(limit: usize, total: usize) -> Sizes {
 
 /// What the governor asks of the server when memory is short.
 pub trait Relief: Send + Sync + 'static {
+    /// Bytes the caches and the indexing buffers hold.
+    fn held(&self) -> usize;
     /// Evicts about `bytes` from the caches; returns how many went.
     fn evict(&self, bytes: usize) -> usize;
     /// Writes out indexing buffers.
@@ -1348,8 +1423,9 @@ impl Governor {
         let mut short: Option<Instant> = None;
         while !end.load(Ordering::Relaxed) {
             let live = LIVE.load(Ordering::Relaxed);
-            let used = self.probe.used();
-            GOV.measured(used, live);
+            GOV.measured(self.probe.used(), live);
+            let used = GOV.used();
+            FLOOR.store(used.saturating_sub(relief.held()), Ordering::Relaxed);
             let wanted = WANTED.swap(0, Ordering::Relaxed);
             let c = GOV.ceiling();
             if c == 0 || !GOV.over(REFUSE) {
@@ -1413,7 +1489,8 @@ fn total_memory() -> usize {
 /// Reads what the process uses.
 struct Probe {
     page: usize,
-    cgroup: bool,
+    /// where the charges of the process are read (its own control group)
+    cgroup: Option<std::path::PathBuf>,
 }
 
 impl Probe {
@@ -1423,14 +1500,16 @@ impl Probe {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(Probe {
             page: usize::try_from(page).ok().filter(|p| *p > 0)?,
-            cgroup: std::path::Path::new("/sys/fs/cgroup/memory.max").exists(),
+            cgroup: cdb_common::sysinfo::cgroups()
+                .into_iter()
+                .find(|d| d.join("memory.max").exists()),
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Option<Probe> {
         // (only a test measures there)
-        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: false })
+        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: None })
     }
 
     /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
@@ -1440,11 +1519,12 @@ impl Probe {
         }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
-        if !self.cgroup {
+        let Some(d) = &self.cgroup else {
             return own;
-        }
-        let current = read("/sys/fs/cgroup/memory.current").trim().parse().unwrap_or(0);
-        own.max(charged(current, &read("/sys/fs/cgroup/memory.stat")))
+        };
+        let read = |f: &str| std::fs::read_to_string(d.join(f)).unwrap_or_default();
+        let current = read("memory.current").trim().parse().unwrap_or(0);
+        own.max(charged(current, &read("memory.stat")))
     }
 }
 
@@ -1576,6 +1656,20 @@ mod tests {
         assert!(ceiling(512 * MB) < 462 * MB);
         assert_eq!(ceiling(64 << 30), 63 << 30);
         assert_eq!(ceiling(40 * MB), 20 * MB);
+    }
+
+    #[test]
+    fn what_is_given_out_is_in_use_before_it_is_written_to() {
+        static G: Gov = Gov::new();
+        G.ceiling.store(100 * MB, Ordering::Relaxed);
+        // 60 MB were given out, of which the system has seen 10 when the measurement came
+        G.measured(10 * MB, 60 * MB as isize);
+        assert_eq!(G.used_with(60 * MB as isize), 60 * MB);
+        assert_eq!(G.used_with(80 * MB as isize), 80 * MB);
+        // what the system sees and the allocator does not know of counts, too
+        G.measured(70 * MB, 60 * MB as isize);
+        assert_eq!(G.used_with(65 * MB as isize), 75 * MB);
+        assert_eq!(G.used_with(20 * MB as isize), 70 * MB);
     }
 
     #[test]

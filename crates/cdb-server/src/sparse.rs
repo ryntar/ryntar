@@ -69,7 +69,7 @@ fn number(v: &J) -> Option<f64> {
         .filter(|x| (*x as f32).is_finite())
 }
 
-fn boolean(v: &J) -> Option<bool> {
+pub(crate) fn boolean(v: &J) -> Option<bool> {
     v.as_bool().or(match v.as_str() {
         Some("true") => Some(true),
         Some("false") => Some(false),
@@ -460,6 +460,10 @@ impl SparseCol {
         let part = |a: u32| -> EsResult<Part> {
             let (mut map, mut docs) = (HashMap::<Box<str>, Vec<(u32, u16)>>::new(), 0);
             for row in a..(a + STEP).min(seg.rows) {
+                crate::util::paced(64);
+                if row % 256 == 0 {
+                    crate::memgov::check_search("<sparse_vector>")?;
+                }
                 let src: J = serde_json::from_slice(&seg.source(row)?)
                     .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut values = Vec::new();
@@ -481,7 +485,7 @@ impl SparseCol {
         let starts: Vec<u32> = (0..seg.rows).step_by(STEP as usize).collect();
         let mut merged: HashMap<Box<str>, Vec<(u32, u16)>> = HashMap::new();
         let mut col = SparseCol::default();
-        let mut total = 0usize;
+        let (mut total, mut names) = (0usize, 0usize);
         // (a few parts at a time: each is a map of its own)
         let mode = crate::exec::Mode::current();
         for wave in starts.chunks(16) {
@@ -493,13 +497,14 @@ impl SparseCol {
                     match merged.get_mut(&k) {
                         Some(all) => all.append(&mut l),
                         None => {
+                            names += k.len();
                             merged.insert(k, l);
                         }
                     }
                 }
             }
             // (a posting in a list that grows, and each token once more: its text, its list and its place in the maps)
-            crate::memgov::check_room(total * 14 + merged.len() * 120, "<sparse_vector>")?;
+            crate::memgov::check_room(total * 14 + merged.len() * 120 + 2 * names, "<sparse_vector>")?;
         }
         if total > u32::MAX as usize {
             return Err(EsError::illegal(format!(

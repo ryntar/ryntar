@@ -107,14 +107,13 @@ fn block_keys(ty: ColType, m: &BlockMeta) -> Option<(i64, i64)> {
 /// The key intervals of a core predicate over `col` (`None`: not provably the legacy semantics).
 /// `keys`: the keyword values of a `Pred::In`, packed once for all segments (`exec::clause::terms_pred_cached`).
 fn intervals(pred: &Pred, col: &Col, keys: Option<&SortedKeys>) -> EsResult<Option<Ivs>> {
-    let ty = col.ty();
     let same = |c: u32| c == col.id();
     Ok(match pred {
         Pred::Eq(c, v) if same(*c) => points(col, std::slice::from_ref(v), None)?,
         Pred::In(c, vs) if same(*c) => points(col, vs, keys)?,
         Pred::Range { col: c, lo, hi } if same(*c) => range(col, lo.as_ref(), hi.as_ref())?,
-        // ip terms with CIDR blocks: a union (`MultiCol::matching` handles `Or` for keyword columns only)
-        Pred::Or(ps) if ty == ColType::Keyword => {
+        // terms that are ranges, such as CIDR blocks and days: a union
+        Pred::Or(ps) => {
             let mut all = Vec::new();
             for p in ps {
                 match intervals(p, col, None)? {
@@ -466,6 +465,10 @@ impl ColLeaf {
             vx.rows_many(&self.ivs, &mut out)?;
             return Ok(out);
         }
+        // (many ranges: each value is looked up among them, not the column scanned for each)
+        if matches!(*self.pred, Pred::Or(_)) {
+            return self.window(0..self.rows);
+        }
         // the core block scan of the column (the legacy evaluator's own scan), then the further values
         let mut out = self.seg.view(&None).filter(&self.pred).map_err(EsError::from)?;
         if let Some(mv) = &self.mv {
@@ -493,7 +496,7 @@ impl ColLeaf {
     }
 
     /// Matches in the rows `w`, from the column blocks of the window and the `.mv` rows in it.
-    fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
+    pub(crate) fn window(&self, w: std::ops::Range<u32>) -> EsResult<RoaringBitmap> {
         let Some(col) = &self.col else {
             return Ok(RoaringBitmap::new());
         };
@@ -867,6 +870,9 @@ pub(crate) fn kw_term_score(ctx: &ShardCtx, field: &str, value: &J, boost: f32) 
 /// repeated (value, row) pair, which holds iff `entries == rows + further values` (the index stores each pair
 /// once). A segment without an index, or with repeated pairs, makes the whole computation legacy.
 fn kw_stats(ctx: &ShardCtx, f: &FieldDef, v: &str) -> EsResult<(u64, u64, u64)> {
+    if matches!(f.ty, crate::mapping::FType::Boolean) {
+        return ctx.local_keyword_term_stats(f, v);
+    }
     let segs = ctx.stat_segments_of(f);
     let (mut df, mut dc, mut values) = (0u64, 0u64, 0u64);
     for st in segs.iter() {

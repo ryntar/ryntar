@@ -133,13 +133,18 @@ impl Pipe {
         matches!(self.op, Op::Sibling(_))
     }
 
-    /// The name of a pipeline that must sit in a histogram (it walks the buckets in order and reads states).
-    pub fn sequential_name(&self) -> Option<&'static str> {
-        match self.op {
-            Op::CumulativeCardinality => Some("cumulative_cardinality"),
-            Op::MovingPercentiles { .. } => Some("moving_percentiles"),
-            _ => None,
-        }
+    /// The name of a pipeline that must sit in a histogram (it walks the buckets in order), and whether that must
+    /// have its empty buckets too.
+    pub fn sequential_name(&self) -> Option<(&'static str, bool)> {
+        Some(match self.op {
+            Op::CumulativeCardinality => ("cumulative_cardinality", false),
+            Op::MovingPercentiles { .. } => ("moving_percentiles", false),
+            Op::SerialDiff { .. } => ("serial_diff", false),
+            Op::CumulativeSum => ("cumulative_sum", true),
+            Op::Derivative { .. } => ("derivative", true),
+            Op::MovingFn { .. } => ("moving_fn", true),
+            _ => return None,
+        })
     }
 }
 
@@ -187,15 +192,18 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             }
         }
         "derivative" => Op::Derivative {
-            unit_ms: match v.get("unit").and_then(|x| x.as_str()) {
+            unit_ms: match v.get("unit") {
                 None => None,
-                Some(u) => Some(
-                    crate::util::parse_duration(u)
-                        .or_else(|| crate::util::parse_duration(&format!("1{u}")))
-                        .map(|d| d.as_millis() as f64)
-                        .filter(|ms| *ms > 0.0)
-                        .ok_or_else(|| EsError::illegal(format!("failed to parse [unit] of [derivative]: [{u}]")))?,
+                Some(J::String(u)) => Some(
+                    crate::aggs::calendar_unit(u)
+                        .or_else(|| crate::util::parse_duration(u).map(|d| d.as_millis() as f64))
+                        .ok_or_else(|| {
+                            EsError::illegal(format!(
+                                "failed to parse setting [DerivativePipelineAggregationBuilder.unit] with value [{u}] as a time value: unit is missing or unrecognized"
+                            ))
+                        })?,
                 ),
+                Some(_) => return Err(EsError::parsing("[derivative] unexpected value of [unit]").at_value("unit")),
             },
         },
         "serial_diff" => {
@@ -407,18 +415,30 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     if let Op::Selector(prog, script) = &p.op {
         // (the script sees the gaps: no bucket is left out because of one; a path replaces the parameter of
         // its name)
-        let vars = |b: &Map<String, J>| {
-            let mut vars = script.params.clone();
+        let set = |vars: &mut std::collections::HashMap<String, Val>, b: &Map<String, J>| {
             for (var, path) in &p.paths {
-                vars.insert(var.clone(), p.gap.value(b, path).map_or(Val::Null, Val::Num));
+                crate::script::set_var(vars, var, p.gap.value(b, path).map_or(Val::Null, Val::Num));
             }
-            vars
         };
+        let mut vars = script.params.clone();
         let mut keep = Vec::with_capacity(buckets.len());
         for (i, b) in buckets.iter().enumerate() {
-            let kept = prog
-                .eval(&vars(b), &NoDoc)
-                .map_err(|e| EsError::reduce_failure(script.runtime_error(buckets[..=i].iter().map(vars), e)))?;
+            crate::util::paced(64);
+            set(&mut vars, b);
+            let kept = prog.eval(&vars, &NoDoc).map_err(|e| {
+                let mut vars = script.params.clone();
+                EsError::reduce_failure(script.runtime_error(
+                    |see| {
+                        for b in &buckets[..=i] {
+                            set(&mut vars, b);
+                            if !see(&vars) {
+                                break;
+                            }
+                        }
+                    },
+                    e,
+                ))
+            })?;
             keep.push(match kept {
                 Val::Bool(b) => b,
                 other => {

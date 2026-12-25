@@ -171,7 +171,9 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
 #[derive(Clone, Debug, PartialEq)]
 enum Expr {
     Col(String, (usize, usize)),
-    Num(f64, bool),
+    Num(f64),
+    /// a whole number as written; one of `long` or `unsigned_long`
+    Int(i128),
     Str(String),
     Bool(bool),
     Null,
@@ -242,6 +244,20 @@ const RESERVED: [&str; 26] = [
     "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING", "ORDER", "LIMIT", "AND", "OR", "NOT", "IS", "NULL", "LIKE",
     "IN", "BETWEEN", "AS", "ASC", "DESC", "DISTINCT", "TRUE", "FALSE", "WHEN", "THEN", "ELSE", "END",
 ];
+
+fn number_too_large(t: &Token, n: &str) -> EsError {
+    EsError::parsing(format!("line {}:{}: Number [{n}] is too large", t.line, t.col + 1))
+}
+
+/// A minus (at `t`) before an expression.
+fn negated(t: &Token, e: Expr) -> EsResult<Expr> {
+    Ok(match e {
+        Expr::Num(n) => Expr::Num(-n),
+        Expr::Int(n) if -n < i64::MIN as i128 => return Err(number_too_large(t, &format!("-{n}"))),
+        Expr::Int(n) => Expr::Int(-n),
+        e => Expr::Neg(Box::new(e)),
+    })
+}
 
 impl Parser<'_> {
     fn peek(&self) -> &Token {
@@ -554,11 +570,9 @@ impl Parser<'_> {
     }
     fn unary_inner(&mut self) -> EsResult<Expr> {
         if self.peek().tok == Tok::Sym("-") {
-            self.next();
-            return Ok(match self.unary()? {
-                Expr::Num(n, i) => Expr::Num(-n, i),
-                e => Expr::Neg(Box::new(e)),
-            });
+            let t = self.next();
+            let e = self.unary()?;
+            return negated(&t, e);
         }
         if self.peek().tok == Tok::Sym("+") {
             self.next();
@@ -634,16 +648,19 @@ impl Parser<'_> {
     fn primary_inner(&mut self) -> EsResult<Expr> {
         let t = self.next();
         match t.tok.clone() {
-            Tok::Num(n) => Ok(Expr::Num(
-                n.parse().map_err(|_| self.err(&t, "mismatched input"))?,
-                !n.contains(['.', 'e', 'E']),
-            )),
+            Tok::Num(n) if n.contains(['.', 'e', 'E']) => {
+                Ok(Expr::Num(n.parse().map_err(|_| self.err(&t, "mismatched input"))?))
+            }
+            Tok::Num(n) => match n.parse::<i128>() {
+                Ok(x) if x <= u64::MAX as i128 => Ok(Expr::Int(x)),
+                _ => Err(number_too_large(&t, &n)),
+            },
             Tok::Str(s) => Ok(Expr::Str(s)),
             Tok::Sym("*") => Ok(Expr::Star),
-            Tok::Sym("-") => match self.primary()? {
-                Expr::Num(n, i) => Ok(Expr::Num(-n, i)),
-                e => Ok(Expr::Neg(Box::new(e))),
-            },
+            Tok::Sym("-") => {
+                let e = self.primary()?;
+                negated(&t, e)
+            }
             Tok::Sym("(") => {
                 if self.is_kw("SELECT") {
                     return Err(EsError::unsupported("subqueries"));
@@ -752,8 +769,7 @@ fn sql_type(f: &FieldDef) -> Option<&'static str> {
         "half_float" => "half_float",
         "scaled_float" => "scaled_float",
         "unsigned_long" => "unsigned_long",
-        "keyword" | "wildcard" => "keyword",
-        "constant_keyword" => "constant_keyword",
+        "keyword" | "wildcard" | "constant_keyword" => "keyword",
         "text" | "match_only_text" => "text",
         "boolean" => "boolean",
         "date" | "date_nanos" => "datetime",
@@ -868,10 +884,23 @@ pub(crate) fn verification(problems: Vec<((usize, usize), String)>) -> EsError {
 
 // ---------------------------------------------------------------- translation
 
+/// A whole number of `long` or `unsigned_long`.
+fn int_json(n: i128) -> J {
+    match u64::try_from(n) {
+        Ok(n) => json!(n),
+        Err(_) => json!(n as i64),
+    }
+}
+
+/// The number as a float of Java prints it: 1.1, not 1.10000002384185791015625.
+fn float_json(x: f32) -> J {
+    json!(x.to_string().parse::<f64>().unwrap_or(x as f64))
+}
+
 fn literal(e: &Expr) -> Option<J> {
     match e {
-        Expr::Num(n, true) => Some(json!(*n as i64)),
-        Expr::Num(n, false) => Some(json!(n)),
+        Expr::Num(n) => Some(json!(n)),
+        Expr::Int(n) => Some(int_json(*n)),
         Expr::Str(s) => Some(json!(s)),
         Expr::Bool(b) => Some(json!(b)),
         _ => None,
@@ -882,8 +911,55 @@ fn not(q: J) -> J {
     json!({"bool": {"must_not": [q]}})
 }
 
+/// The operands of a chain of one operator (`a OR b OR c`), which the parser makes a tree as tall as the chain is long.
+fn operands(e: &Expr) -> Vec<&Expr> {
+    let or = matches!(e, Expr::Or(..));
+    let (mut e, mut out) = (e, vec![]);
+    while let (Expr::Or(a, b), true) | (Expr::And(a, b), false) = (e, or) {
+        out.push(&**b);
+        e = a;
+    }
+    out.push(e);
+    out.reverse();
+    out
+}
+
+/// Where the first column of an expression stands.
+fn place(e: &Expr) -> Option<(usize, usize)> {
+    match e {
+        Expr::Col(_, at) => Some(*at),
+        Expr::Cmp(_, a, b) => place(a).or_else(|| place(b)),
+        Expr::Like(a, ..) | Expr::In(a, ..) => place(a),
+        _ => None,
+    }
+}
+
 /// A WHERE condition as a query.
 fn condition(e: &Expr, schema: &Schema) -> EsResult<J> {
+    // (apart from the conditions on columns: what those need would stand on the stack for every level)
+    match e {
+        Expr::And(..) | Expr::Or(..) => {
+            let of = |e: &&Expr| condition(e, schema);
+            let all = operands(e).iter().map(of).collect::<EsResult<Vec<J>>>()?;
+            Ok(match e {
+                Expr::And(..) => json!({"bool": {"filter": all}}),
+                _ => json!({"bool": {"should": all, "minimum_should_match": 1}}),
+            })
+        }
+        Expr::Not(a) => match &**a {
+            // (a missing value is neither true nor false)
+            Expr::Col(c, at) => {
+                schema.col(c, *at)?;
+                Ok(json!({"term": {c: {"value": false}}}))
+            }
+            Expr::Not(b) if !matches!(**b, Expr::Col(..)) => condition(b, schema),
+            a => condition(a, schema).map(not),
+        },
+        e => single_condition(e, schema),
+    }
+}
+
+fn single_condition(e: &Expr, schema: &Schema) -> EsResult<J> {
     let column = |e: &Expr| -> EsResult<String> {
         match e {
             Expr::Col(c, at) => schema.col(c, *at).map(|_| c.clone()),
@@ -893,24 +969,22 @@ fn condition(e: &Expr, schema: &Schema) -> EsResult<J> {
     let exact = |c: &str| -> EsResult<String> {
         // (text is compared through its keyword multi-field, as Elasticsearch does)
         match schema.fields.get(c) {
-            Some(("text", _)) => schema
-                .keyword_of(c)
-                .ok_or_else(|| EsError::unsupported(format!("exact comparison on the text field [{c}]"))),
+            Some(("text", _)) => schema.keyword_of(c).ok_or_else(|| {
+                let of = match e {
+                    Expr::Cmp(..) => "first argument field",
+                    _ => "field",
+                };
+                let what = format!(
+                    "[{}] cannot operate on {of} of data type [text]: {}",
+                    written(e),
+                    no_exact(c)
+                );
+                verification(vec![(place(e).unwrap_or((1, 1)), what)])
+            }),
             _ => Ok(c.to_string()),
         }
     };
     Ok(match e {
-        Expr::And(a, b) => json!({"bool": {"filter": [condition(a, schema)?, condition(b, schema)?]}}),
-        Expr::Or(a, b) => {
-            json!({"bool": {"should": [condition(a, schema)?, condition(b, schema)?], "minimum_should_match": 1}})
-        }
-        // (a missing value is neither true nor false)
-        Expr::Not(a) if matches!(**a, Expr::Col(..)) => {
-            let Expr::Col(c, at) = &**a else { unreachable!() };
-            schema.col(c, *at)?;
-            json!({"term": {c: {"value": false}}})
-        }
-        Expr::Not(a) => not(condition(a, schema)?),
         Expr::Bool(true) => json!({"match_all": {}}),
         Expr::Bool(false) => json!({"match_none": {}}),
         Expr::Cmp(op, l, r) => {
@@ -928,10 +1002,10 @@ fn condition(e: &Expr, schema: &Schema) -> EsResult<J> {
                 }
                 _ => return Err(EsError::unsupported("conditions other than on a column and a literal")),
             };
-            let col = exact(&col)?;
             match op {
-                "=" => json!({"term": {col: {"value": lit}}}),
-                "!=" => not(json!({"term": {col: {"value": lit}}})),
+                "=" => json!({"term": {exact(&col)?: {"value": lit}}}),
+                "!=" => not(json!({"term": {exact(&col)?: {"value": lit}}})),
+                // (a range looks at the terms of a text field, as Elasticsearch does)
                 _ => {
                     let k = match op {
                         "<" => "lt",
@@ -1049,15 +1123,34 @@ fn agg_spec(
                 .col(c, *at)
                 .map(|(t, _)| t)
                 .map_err(|e| (Some(*at), problem_text(&e)))?;
-            let numeric = is_integer(t) || matches!(t, "double" | "float" | "half_float" | "scaled_float");
+            let numeric = numeric(t);
+            let mut field = c.clone();
+            if t == "text" && f == "COUNT" {
+                field = schema.keyword_of(c).ok_or_else(|| {
+                    (
+                        None,
+                        format!("[{text}] cannot operate on field of data type [text]: {}", no_exact(c)),
+                    )
+                })?;
+            }
             let (func, typ) = match (f, distinct) {
                 ("COUNT", false) => ("COUNT_FIELD", "long"),
                 ("COUNT", true) => ("COUNT_DISTINCT", "long"),
                 (_, true) => return Err((None, format!("\u{0}{f}(DISTINCT ...)"))),
-                ("SUM", _) if numeric => ("SUM", if is_integer(t) { "long" } else { "double" }),
+                ("SUM", _) if numeric => (
+                    "SUM",
+                    if is_integer(t) && t != "unsigned_long" {
+                        "long"
+                    } else {
+                        "double"
+                    },
+                ),
                 ("AVG", _) if numeric => ("AVG", "double"),
                 ("MIN", _) if numeric || t == "datetime" => ("MIN", t),
                 ("MAX", _) if numeric || t == "datetime" => ("MAX", t),
+                ("MIN" | "MAX", _) if matches!(t, "keyword" | "text") => {
+                    return Err((None, format!("\u{0}{f} of a column of type [{t}]")))
+                }
                 _ => {
                     return Err((
                         None,
@@ -1065,9 +1158,52 @@ fn agg_spec(
                     ))
                 }
             };
-            Ok((func.into(), Some(c.clone()), typ))
+            Ok((func.into(), Some(field), typ))
         }
         _ => Err((None, format!("\u{0}this use of {f}"))),
+    }
+}
+
+/// Why a text field cannot be sorted by, grouped by or counted.
+pub fn no_exact(c: &str) -> String {
+    format!("No keyword/multi-field defined exact matches for [{c}]; define one or use MATCH/QUERY instead")
+}
+
+/// The aggregation of a function over a field.
+fn agg_body(func: &str, field: &str) -> J {
+    let name = match func {
+        "COUNT_FIELD" => "value_count",
+        "COUNT_DISTINCT" => "cardinality",
+        // (the sum of no values is null)
+        "SUM" => "stats",
+        "AVG" => "avg",
+        "MIN" => "min",
+        _ => "max",
+    };
+    json!({name: {"field": field}})
+}
+
+/// The value of an aggregate of type `typ` in a bucket; `key`: the name of its aggregation.
+fn agg_result(bucket: &J, key: &str, func: &str, typ: &str) -> J {
+    if func == "COUNT" {
+        return bucket["doc_count"].clone();
+    }
+    let a = &bucket[key];
+    let v = match func {
+        "SUM" if a["count"] == json!(0) => &J::Null,
+        "SUM" => &a["sum"],
+        _ => &a["value"],
+    };
+    match typ {
+        _ if v.is_null() => J::Null,
+        "datetime" => date_text(v),
+        // (2^63 is the double nearest to the largest `long`)
+        "unsigned_long" => v.as_f64().map_or(J::Null, |f| match f <= i64::MAX as f64 {
+            true => json!(f as i64),
+            false => json!(f as u64),
+        }),
+        t if is_integer(t) => v.as_f64().map_or(J::Null, |f| json!(f as i64)),
+        _ => v.clone(),
     }
 }
 
@@ -1093,19 +1229,25 @@ fn has_agg(e: &Expr) -> bool {
     }
 }
 
-fn value_of(src: &J, path: &str) -> J {
-    if let Some(v) = src.get(path) {
-        return v.clone();
-    }
-    // dotted path through objects
-    let mut cur = src;
-    for part in path.split('.') {
-        match cur.get(part) {
-            Some(v) => cur = v,
-            None => return J::Null,
+/// The columns an expression reads.
+fn columns_in<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
+    match e {
+        Expr::Col(c, _) => out.push(c),
+        Expr::Func(_, _, args) => args.iter().for_each(|a| columns_in(a, out)),
+        Expr::Arith(_, a, b) | Expr::Cmp(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            columns_in(a, out);
+            columns_in(b, out);
         }
+        Expr::Neg(a) | Expr::Not(a) | Expr::IsNull(a, _) | Expr::Cast(a, _, _) => columns_in(a, out),
+        Expr::Case(o, arms, other) => {
+            for (w, v) in arms {
+                columns_in(w, out);
+                columns_in(v, out);
+            }
+            o.iter().chain(other).for_each(|a| columns_in(a, out));
+        }
+        _ => {}
     }
-    cur.clone()
 }
 
 /// A value of a row: a column may stand in the statement any number of times, each has a copy.
@@ -1136,12 +1278,16 @@ fn shape(v: J, typ: &str, name: &str) -> EsResult<J> {
     };
     Ok(match (typ, &v) {
         (_, J::Null) => J::Null,
+        // (asked for in the format it is printed in)
+        ("datetime", J::String(_)) => v,
         ("datetime", _) => date_text(&v),
+        // (the key of a group)
+        ("boolean", J::Number(n)) => J::Bool(n.as_i64() != Some(0)),
         (t, J::String(s)) if is_integer(t) => s.parse::<i64>().map(J::from).unwrap_or(v),
-        (t, J::Number(n)) if is_integer(t) => n
-            .as_i64()
-            .or_else(|| n.as_f64().map(|f| f as i64))
-            .map_or(v.clone(), J::from),
+        (t, J::Number(n)) if is_integer(t) => match n.as_f64() {
+            Some(f) if n.is_f64() => json!(f as i64),
+            _ => v,
+        },
         ("double" | "float" | "half_float" | "scaled_float", J::String(s)) => {
             s.parse::<f64>().map(|f| json!(f)).unwrap_or(v)
         }
@@ -1155,6 +1301,13 @@ fn cmp_values(a: &J, b: &J) -> Ordering {
         (J::Null, J::Null) => Ordering::Equal,
         (J::Null, _) => Ordering::Less,
         (_, J::Null) => Ordering::Greater,
+        (J::Number(x), J::Number(y)) if !x.is_f64() && !y.is_f64() => match (x.as_i64(), y.as_i64()) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (None, None) => x.as_u64().cmp(&y.as_u64()),
+            // (the one above the range of `long`)
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+        },
         (J::Number(x), J::Number(y)) => x.as_f64().partial_cmp(&y.as_f64()).unwrap_or(Ordering::Equal),
         (J::String(x), J::String(y)) => x.cmp(y),
         (J::Bool(x), J::Bool(y)) => x.cmp(y),
@@ -1262,7 +1415,15 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                     // (grouped by its keyword multi-field)
                     match schema.keyword_of(c) {
                         Some(k) => field = k,
-                        None => return Err(verification(vec![(*at, format!("Field [{c}] of data type [text] cannot be used for grouping; No keyword/multi-field defined exact matches for [{c}]; define one or use MATCH/QUERY instead"))])),
+                        None => {
+                            return Err(verification(vec![(
+                                *at,
+                                format!(
+                                    "Field [{c}] of data type [text] cannot be used for grouping; {}",
+                                    no_exact(c)
+                                ),
+                            )]))
+                        }
                     }
                 }
                 groups.push((c.clone(), t, field));
@@ -1410,7 +1571,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         for (e, desc) in &sel.order {
             match e {
                 Expr::Col(c, at) => {
-                    let name = schema.col(c, *at).map(|_| c.clone()).or_else(|e| {
+                    let mut name = schema.col(c, *at).map(|_| c.clone()).or_else(|e| {
                         columns
                             .iter()
                             .find(|x| &x.name == c)
@@ -1420,6 +1581,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             })
                             .ok_or(e)
                     })?;
+                    if schema.fields.get(&name).is_some_and(|f| f.0 == "text") {
+                        name = schema.keyword_of(&name).ok_or_else(|| {
+                            let why = no_exact(&name);
+                            let what = format!("ORDER BY cannot be applied to field of data type [text]: {why}");
+                            verification(vec![(*at, what)])
+                        })?;
+                    }
                     let order = if *desc { "desc" } else { "asc" };
                     let missing = if *desc { "_first" } else { "_last" };
                     sort.push(json!({name: {"order": order, "missing": missing}}));
@@ -1430,8 +1598,31 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 _ => return Err(EsError::unsupported("ORDER BY other than columns")),
             }
         }
-        let size = sel.limit.unwrap_or(fetch + 1).min(fetch + 1);
-        let req = json!({"size": size, "query": query, "sort": sort, "track_total_hits": false});
+        // (whether there are more rows tells the count of the hits: a row more might be past the window of the index)
+        let size = sel.limit.unwrap_or(fetch).min(fetch);
+        let cut = sel.limit.is_none_or(|l| l > fetch);
+        let mut read = Vec::new();
+        for c in &columns {
+            match &c.kind {
+                Kind::Field(f) => read.push(f.as_str()),
+                Kind::Expr(e) => columns_in(e, &mut read),
+                _ => {}
+            }
+        }
+        read.sort_unstable();
+        read.dedup();
+        let read: Vec<J> = read
+            .into_iter()
+            .map(|f| match schema.fields.get(f).map_or("", |f| f.0) {
+                "datetime" => json!({"field": f, "format": "strict_date_optional_time_nanos"}),
+                "geo_point" | "geo_shape" => json!({"field": f, "format": "wkt"}),
+                _ => json!({"field": f}),
+            })
+            .collect();
+        let count = if cut { json!(fetch + 1) } else { json!(false) };
+        let req = json!({
+            "size": size, "query": query, "sort": sort, "track_total_hits": count, "_source": false, "fields": read,
+        });
         let res = crate::join::whole(srv.dispatch(
             "POST",
             &format!("/{}/_search", crate::util::url_encode(&sel.from)),
@@ -1439,38 +1630,34 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             &req,
         )?)?;
         let hits = res["hits"]["hits"].as_array().cloned().unwrap_or_default();
-        if hits.len() > fetch && sel.limit.is_none_or(|l| l > fetch) {
+        if cut && res["hits"]["total"]["value"].as_u64().is_some_and(|n| n > fetch as u64) {
             return Err(EsError::unsupported("SQL results larger than [fetch_size] (cursors)"));
         }
         // (nothing of the expressions moves from here on)
         let seen = Types::default();
         let types = |x: &Expr| expr_type(x, &col_ty, &agg_ty, "", Some(&seen)).unwrap_or("null");
-        for h in hits.iter().take(sel.limit.unwrap_or(usize::MAX)) {
+        for h in &hits {
             crate::util::in_time();
-            let src = match &h["_source"] {
-                J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                    serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                }
-                v => v.clone(),
-            };
             let mut row = Vec::with_capacity(columns.len());
-            let field = |f: &str, typ: &str| -> EsResult<J> {
-                let source_path = schema
-                    .fields
-                    .get(f)
-                    .map(|(_, d)| d.source_path.clone())
-                    .unwrap_or(f.to_string());
-                shape(value_of(&src, &source_path), typ, f)
-            };
+            let field =
+                |f: &str, typ: &str| -> EsResult<J> { shape(h["fields"].get(f).cloned().unwrap_or(J::Null), typ, f) };
             for c in &columns {
                 match &c.kind {
                     Kind::Field(f) => row.push(counted(field(f, c.typ)?)),
                     Kind::Expr(e) => {
+                        let unfit = std::cell::Cell::new(None);
                         let get = |x: &Expr| match x {
-                            Expr::Col(f, _) => field(f, types(x)).unwrap_or(J::Null),
+                            Expr::Col(f, _) => field(f, types(x)).unwrap_or_else(|e| {
+                                unfit.set(Some(e));
+                                J::Null
+                            }),
                             _ => J::Null,
                         };
-                        row.push(counted(eval_scalar(e, &get, &types)?));
+                        let v = eval_scalar(e, &get, &types)?;
+                        if let Some(e) = unfit.take() {
+                            return Err(e);
+                        }
+                        row.push(counted(v));
                     }
                     _ => {}
                 }
@@ -1484,48 +1671,14 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     let mut aggs = Map::new();
     for (i, c) in columns.iter().enumerate() {
         if let Kind::Agg(func, Some(f)) = &c.kind {
-            let a = match func.as_str() {
-                "COUNT_FIELD" => json!({"value_count": {"field": f}}),
-                "COUNT_DISTINCT" => json!({"cardinality": {"field": f}}),
-                "SUM" => json!({"sum": {"field": f}}),
-                "AVG" => json!({"avg": {"field": f}}),
-                "MIN" => json!({"min": {"field": f}}),
-                _ => json!({"max": {"field": f}}),
-            };
-            aggs.insert(format!("a{i}"), a);
+            aggs.insert(format!("a{i}"), agg_body(func, f));
         }
     }
     for (j, (_, func, field, _)) in hidden.borrow().iter().enumerate() {
         if let Some(f) = field {
-            let a = match func.as_str() {
-                "COUNT_FIELD" => json!({"value_count": {"field": f}}),
-                "COUNT_DISTINCT" => json!({"cardinality": {"field": f}}),
-                "SUM" => json!({"sum": {"field": f}}),
-                "AVG" => json!({"avg": {"field": f}}),
-                "MIN" => json!({"min": {"field": f}}),
-                _ => json!({"max": {"field": f}}),
-            };
-            aggs.insert(format!("x{j}"), a);
+            aggs.insert(format!("x{j}"), agg_body(func, f));
         }
     }
-    // having: aggregates it names that are not columns become extra aggregations
-    let agg_value = |b: &J, c: &Column, i: usize| -> J {
-        match &c.kind {
-            Kind::Agg(f, None) if f == "COUNT" => b["doc_count"].clone(),
-            Kind::Agg(_, _) => {
-                let a = &b[format!("a{i}")];
-                let v = a["value"].clone();
-                if c.typ == "datetime" {
-                    return if v.is_null() { v } else { date_text(&v) };
-                }
-                if is_integer(c.typ) {
-                    return v.as_f64().map_or(J::Null, |f| json!(f as i64));
-                }
-                v
-            }
-            _ => J::Null,
-        }
-    };
     let mut buckets: Vec<J> = Vec::new();
     if groups.is_empty() {
         let req = json!({"size": 0, "query": query, "track_total_hits": true, "aggs": aggs});
@@ -1617,27 +1770,14 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                                     return J::Null;
                                 };
                                 let (_, func, _, t) = &hid[j];
-                                if func == "COUNT" {
-                                    return b["doc_count"].clone();
-                                }
-                                let v = b[format!("x{j}")]["value"].clone();
-                                if *t == "datetime" {
-                                    if v.is_null() {
-                                        v
-                                    } else {
-                                        date_text(&v)
-                                    }
-                                } else if is_integer(t) {
-                                    v.as_f64().map_or(J::Null, |f| json!(f as i64))
-                                } else {
-                                    v
-                                }
+                                agg_result(b, &format!("x{j}"), func, t)
                             }
                         }
                     };
                     eval_scalar(e, &get, &types)?
                 }
-                _ => agg_value(b, c, i),
+                Kind::Agg(func, _) => agg_result(b, &format!("a{i}"), func, c.typ),
+                Kind::Field(_) => J::Null,
             }));
         }
         rows.push(row);
@@ -1670,8 +1810,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         rows.sort_by(|a, b| {
             for (i, desc) in &keys {
-                let o = cmp_values(&a[*i], &b[*i]);
-                let o = if *desc { o.reverse() } else { o };
+                let (a, b) = (&a[*i], &b[*i]);
+                // (a group without a key sorts before the others, one without a value of the aggregate always last)
+                let last = !matches!(columns[*i].kind, Kind::Group(_)) && a.is_null() != b.is_null();
+                let o = match cmp_values(a, b) {
+                    o if last || *desc => o.reverse(),
+                    o => o,
+                };
                 if o != Ordering::Equal {
                     return o;
                 }
@@ -1691,7 +1836,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
 /// An expression without the places of its columns, to compare two that are written the same.
 fn unplaced(e: &Expr) -> Expr {
     match e {
-        Expr::Col(c, _) => Expr::Col(c.to_ascii_lowercase(), (0, 0)),
+        Expr::Col(c, _) => Expr::Col(c.clone(), (0, 0)),
         Expr::Func(f, d, args) => Expr::Func(f.clone(), *d, args.iter().map(unplaced).collect()),
         Expr::Arith(op, a, b) => Expr::Arith(*op, Box::new(unplaced(a)), Box::new(unplaced(b))),
         Expr::Cmp(op, a, b) => Expr::Cmp(op, Box::new(unplaced(a)), Box::new(unplaced(b))),
@@ -1905,7 +2050,8 @@ pub fn handle(srv: &Server, body: &J, format: Option<&str>) -> EsResult<crate::h
 
 // ---------------------------------------------------------------- scalar expressions
 
-const NUMERIC: [&str; 8] = [
+const NUMERIC: [&str; 9] = [
+    "unsigned_long",
     "byte",
     "short",
     "integer",
@@ -1920,32 +2066,97 @@ fn numeric(t: &str) -> bool {
     NUMERIC.contains(&t) || t == "null"
 }
 
-/// The wider of two numeric types (`null` gives way to the other).
-fn wider(a: &'static str, b: &'static str) -> &'static str {
+/// The type both types become, or none when a value cannot be of the one or the other (`null` gives way).
+fn common(a: &'static str, b: &'static str) -> Option<&'static str> {
+    if a == b || b == "null" {
+        return Some(a);
+    }
     if a == "null" {
-        return b;
+        return Some(b);
     }
-    if b == "null" {
-        return a;
+    if a == "text" && b == "keyword" || a == "keyword" && b == "text" {
+        return Some("text");
     }
-    let rank = |t: &str| match t {
-        "double" | "scaled_float" => 7,
-        "float" => 6,
-        "half_float" => 5,
-        "long" => 4,
-        "integer" => 3,
-        "short" => 2,
+    if !numeric(a) || !numeric(b) {
+        return None;
+    }
+    let size = |t: &str| match t {
+        "unsigned_long" => 9,
+        "long" | "double" | "scaled_float" => 8,
+        "integer" | "float" => 4,
+        "short" | "half_float" => 2,
         _ => 1,
     };
-    let w = if rank(a) >= rank(b) { a } else { b };
-    // (integer arithmetic is done at least in int, as in Java)
-    if rank(w) < 3 {
-        "integer"
-    } else if w == "scaled_float" {
-        "double"
-    } else {
-        w
+    Some(match (is_integer(a), is_integer(b)) {
+        (true, false) => b,
+        (false, true) => a,
+        _ if size(a) > size(b) => a,
+        _ => b,
+    })
+}
+
+/// 1st, 2nd, 3rd, 4th ...
+fn ordinal(n: usize) -> String {
+    let end = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{end}")
+}
+
+/// An arithmetic operation as Java does it for the values' own types: whole numbers stay whole and may overflow.
+fn arith(op: char, (x, tx): (&J, &str), (y, ty): (&J, &str)) -> EsResult<J> {
+    let whole = |v: &J| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from));
+    let either = |t: &str| tx == t || ty == t;
+    if let (Some(a), Some(b)) = (whole(x), whole(y)) {
+        let fail = |why: &str| Err(EsError::new(500, "arithmetic_exception", why));
+        let (least, most, name) = if either("unsigned_long") {
+            (0, u64::MAX as i128, "unsigned_long")
+        } else if [tx, ty].iter().all(|t| matches!(*t, "integer" | "short" | "byte")) {
+            (i32::MIN as i128, i32::MAX as i128, "integer")
+        } else {
+            (i64::MIN as i128, i64::MAX as i128, "long")
+        };
+        let r = match op {
+            '+' => a + b,
+            '-' => a - b,
+            // (both have at most 64 bits: the product of two unsigned ones may have more than 127)
+            '*' => a.saturating_mul(b),
+            _ if b == 0 => return fail("/ by zero"),
+            // (the smallest number has no opposite: Java gives it itself)
+            '/' if a == least && b == -1 => a,
+            '/' => a / b,
+            _ => a % b,
+        };
+        return if r < least || r > most {
+            fail(&format!("{name} overflow"))
+        } else {
+            Ok(int_json(r))
+        };
     }
+    let (a, b) = (num(x).unwrap_or(0.0), num(y).unwrap_or(0.0));
+    let single = |t: &str| is_integer(t) || matches!(t, "float" | "half_float");
+    Ok(if single(tx) && single(ty) {
+        let (a, b) = (a as f32, b as f32);
+        float_json(match op {
+            '+' => a + b,
+            '-' => a - b,
+            '*' => a * b,
+            '/' => a / b,
+            _ => a % b,
+        })
+    } else {
+        json!(match op {
+            '+' => a + b,
+            '-' => a - b,
+            '*' => a * b,
+            '/' => a / b,
+            _ => a % b,
+        })
+    })
 }
 
 /// The SQL type a `CAST` target names.
@@ -1955,8 +2166,8 @@ fn cast_type(t: &str) -> Option<&'static str> {
         "LONG" | "BIGINT" => "long",
         "SHORT" | "SMALLINT" => "short",
         "BYTE" | "TINYINT" => "byte",
-        "DOUBLE" | "DOUBLE_PRECISION" => "double",
-        "FLOAT" | "REAL" => "float",
+        "DOUBLE" | "DOUBLE_PRECISION" | "FLOAT" => "double",
+        "REAL" => "float",
         "KEYWORD" | "VARCHAR" | "STRING" | "CHAR" => "keyword",
         "TEXT" => "text",
         "BOOLEAN" | "BOOL" => "boolean",
@@ -1965,11 +2176,12 @@ fn cast_type(t: &str) -> Option<&'static str> {
     })
 }
 
-/// Names of the scalar functions and their result types (`same` — the type of the first argument, `wide`
-/// — the wider of the numeric arguments).
+/// Names of the scalar functions and their result types (`same`: the type of the first argument, `wide`: the wider
+/// of the numeric arguments, `any`: the one all arguments become).
 fn scalar_type(f: &str) -> Option<&'static str> {
     Some(match f {
-        "ABS" | "ROUND" | "TRUNCATE" | "TRUNC" | "SIGN" | "SIGNUM" => "same",
+        "ABS" | "ROUND" | "TRUNCATE" | "TRUNC" => "same",
+        "SIGN" | "SIGNUM" => "integer",
         "FLOOR" | "CEILING" | "CEIL" => "long",
         "SQRT" | "POWER" | "POW" | "EXP" | "EXPM1" | "LOG" | "LN" | "LOG10" | "CBRT" | "SIN" | "COS" | "TAN"
         | "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "SINH" | "COSH" | "COT" | "DEGREES" | "RADIANS" | "PI" | "E"
@@ -1979,8 +2191,7 @@ fn scalar_type(f: &str) -> Option<&'static str> {
         | "CHAR" | "SPACE" | "REPEAT" | "INSERT" => "keyword",
         "LENGTH" | "CHAR_LENGTH" | "CHARACTER_LENGTH" | "BIT_LENGTH" | "OCTET_LENGTH" | "LOCATE" | "ASCII" => "integer",
         "STARTS_WITH" => "boolean",
-        "COALESCE" | "IFNULL" | "ISNULL" | "NVL" | "NULLIF" => "same",
-        "GREATEST" | "LEAST" => "wide",
+        "COALESCE" | "IFNULL" | "ISNULL" | "NVL" | "NULLIF" | "GREATEST" | "LEAST" => "any",
         "IIF" => "iif",
         "YEAR" | "MONTH" | "MONTH_OF_YEAR" | "DAY" | "DAY_OF_MONTH" | "DAYOFMONTH" | "DOM" | "HOUR" | "HOUR_OF_DAY"
         | "MINUTE" | "MINUTE_OF_HOUR" | "SECOND" | "SECOND_OF_MINUTE" | "DAY_OF_WEEK" | "DAYOFWEEK" | "DOW"
@@ -1996,8 +2207,17 @@ const AGGREGATES: [&str; 5] = ["COUNT", "SUM", "AVG", "MIN", "MAX"];
 fn written(e: &Expr) -> String {
     match e {
         Expr::Col(c, _) => c.clone(),
-        Expr::Num(n, true) => format!("{}", *n as i64),
-        Expr::Num(n, false) => format!("{n}"),
+        Expr::Num(n) => json!(n).to_string(),
+        Expr::Int(n) => n.to_string(),
+        Expr::Bool(b) => b.to_string(),
+        Expr::Null => "NULL".into(),
+        Expr::Cmp(op, a, b) => format!("{} {op} {}", written(a), written(b)),
+        Expr::Like(a, p, neg) => format!("{} {}LIKE '{p}'", written(a), if *neg { "NOT " } else { "" }),
+        Expr::In(a, list, neg) => {
+            let list: Vec<String> = list.iter().map(written).collect();
+            let not = if *neg { "NOT " } else { "" };
+            format!("{} {not}IN ({})", written(a), list.join(", "))
+        }
         Expr::Str(s) => format!("'{s}'"),
         Expr::Arith(op, a, b) => format!("{} {op} {}", written(a), written(b)),
         Expr::Neg(a) => format!("-{}", written(a)),
@@ -2018,14 +2238,63 @@ fn expr_type(
     whole: &str,
     seen: Option<&Types>,
 ) -> Result<&'static str, String> {
-    if let Some(t) = seen.and_then(|s| s.borrow().get(&(e as *const Expr)).copied()) {
-        return Ok(t);
-    }
-    let t = type_of(e, col, agg, whole, seen)?;
-    if let Some(s) = seen {
-        s.borrow_mut().insert(e, t);
+    let known = |e: &Expr| seen.and_then(|s| s.borrow().get(&(e as *const Expr)).copied());
+    let keep = |e: &Expr, t| {
+        if let Some(s) = seen {
+            s.borrow_mut().insert(e, t);
+        }
+        t
+    };
+    // (a chain is as tall as it is long: it is typed from its first operand on, not from its last one down)
+    let mut chain = Vec::new();
+    let mut at = e;
+    let mut t = loop {
+        if let Some(t) = known(at) {
+            break t;
+        }
+        match first_operand(at) {
+            Some(first) => {
+                chain.push(at);
+                at = first;
+            }
+            None => break keep(at, type_of(at, col, agg, whole, seen)?),
+        }
+    };
+    let ty = |x: &Expr| expr_type(x, col, agg, whole, seen);
+    for e in chain.into_iter().rev() {
+        t = keep(
+            e,
+            match e {
+                Expr::Arith(_, a, b) => {
+                    let tb = ty(b)?;
+                    for (place, x, t) in [("first", a, t), ("second", b, tb)] {
+                        if !numeric(t) {
+                            let found = written(x);
+                            return Err(format!(
+                                "{place} argument of [{whole}] must be [numeric], found value [{found}] type [{t}]"
+                            ));
+                        }
+                    }
+                    common(t, tb).unwrap_or(t)
+                }
+                Expr::Cast(_, t, _) => cast_type(t).ok_or_else(|| format!("Invalid data type [{t}] provided"))?,
+                Expr::And(_, b) | Expr::Or(_, b) => {
+                    ty(b)?;
+                    "boolean"
+                }
+                _ => t,
+            },
+        );
     }
     Ok(t)
+}
+
+/// The operand a chain goes on with: `a + b + c` is `(a + b) + c`, and as tall as it is long.
+fn first_operand(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Arith(_, a, _) | Expr::Cast(a, ..) | Expr::And(a, _) | Expr::Or(a, _) => Some(a),
+        _ => None,
+    }
 }
 
 fn type_of(
@@ -2038,8 +2307,10 @@ fn type_of(
     let ty = |x: &Expr| expr_type(x, col, agg, whole, seen);
     Ok(match e {
         Expr::Col(c, at) => col(c, *at)?,
-        Expr::Num(_, true) => "integer",
-        Expr::Num(_, false) => "double",
+        Expr::Num(_) => "double",
+        Expr::Int(n) if i32::try_from(*n).is_ok() => "integer",
+        Expr::Int(n) if i64::try_from(*n).is_ok() => "long",
+        Expr::Int(_) => "unsigned_long",
         Expr::Str(_) => "keyword",
         Expr::Bool(_) => "boolean",
         Expr::Null => "null",
@@ -2053,49 +2324,41 @@ fn type_of(
             }
             t
         }
-        Expr::Arith(_, a, b) => {
-            let (ta, tb) = (ty(a)?, ty(b)?);
-            if !numeric(ta) {
-                return Err(format!(
-                    "first argument of [{whole}] must be [numeric], found value [{}] type [{ta}]",
-                    written(a)
-                ));
+        Expr::Case(operand, arms, other) => {
+            if let Some(o) = operand {
+                ty(o)?;
             }
-            if !numeric(tb) {
-                return Err(format!(
-                    "second argument of [{whole}] must be [numeric], found value [{}] type [{tb}]",
-                    written(b)
-                ));
-            }
-            wider(ta, tb)
-        }
-        Expr::Cast(a, t, _) => {
-            ty(a)?;
-            cast_type(t).ok_or_else(|| format!("Invalid data type [{t}] provided"))?
-        }
-        Expr::Case(_, arms, other) => {
-            let mut t = "null";
             for (w, v) in arms {
-                ty(w)?;
-                let tv = ty(v)?;
-                if t == "null" {
-                    t = tv;
+                let tw = ty(w)?;
+                if operand.is_none() && !matches!(tw, "boolean" | "null") {
+                    let (w, v) = (written(w), written(v));
+                    return Err(format!(
+                        "condition of [WHEN {w} THEN {v}] must be [boolean], found value [{w}] type [{tw}]"
+                    ));
                 }
+            }
+            // (the first type is expected of all; the type of the result is the one all become)
+            let mut results = Vec::with_capacity(arms.len());
+            for (w, v) in arms {
+                results.push((Some(w), v, ty(v)?));
             }
             if let Some(o) = other {
-                let to = ty(o)?;
-                if t == "null" {
-                    t = to;
-                }
+                results.push((None, &**o, ty(o)?));
+            }
+            let expected = results.iter().map(|r| r.2).find(|t| *t != "null").unwrap_or("null");
+            let mut t = "null";
+            for (w, v, tv) in results {
+                let found = written(v);
+                let what = match w {
+                    Some(w) => format!("result of [WHEN {} THEN {found}]", written(w)),
+                    None => format!("ELSE clause of [{found}]"),
+                };
+                t = common(t, tv)
+                    .ok_or_else(|| format!("{what} must be [{expected}], found value [{found}] type [{tv}]"))?;
             }
             t
         }
         Expr::Cmp(_, a, b) => {
-            ty(a)?;
-            ty(b)?;
-            "boolean"
-        }
-        Expr::And(a, b) | Expr::Or(a, b) => {
             ty(a)?;
             ty(b)?;
             "boolean"
@@ -2127,8 +2390,26 @@ fn type_of(
             let ts: Vec<&'static str> = args.iter().map(ty).collect::<Result<_, _>>()?;
             match kind {
                 "same" => ts.iter().copied().find(|t| *t != "null").unwrap_or("null"),
-                "wide" => ts.iter().copied().fold("null", wider),
-                "iif" => ts.get(1).copied().unwrap_or("null"),
+                "wide" => ts.iter().fold("null", |a, b| common(a, b).unwrap_or(a)),
+                "any" | "iif" => {
+                    let unfit = |place: &str, i: usize, wanted: &str| {
+                        let found = written(&args[i]);
+                        let t = ts[i];
+                        format!("{place} argument of [{whole}] must be [{wanted}], found value [{found}] type [{t}]")
+                    };
+                    let of = if kind == "iif" { 1 } else { 0 };
+                    if kind == "iif" && ts.first().is_some_and(|t| !matches!(*t, "boolean" | "null")) {
+                        return Err(unfit("first", 0, "boolean"));
+                    }
+                    let mut t = "null";
+                    for i in of..ts.len() {
+                        t = common(t, ts[i]).ok_or_else(|| match kind {
+                            "iif" => unfit("third", i, t),
+                            _ => unfit(&ordinal(i + 1), i, t),
+                        })?;
+                    }
+                    t
+                }
                 k => {
                     if matches!(
                         f.as_str(),
@@ -2201,84 +2482,119 @@ fn date_parts(v: &J) -> Option<[i64; 8]> {
     Some([y, m, d, secs / 3600, secs / 60 % 60, secs % 60, dow, doy])
 }
 
-/// Evaluates a scalar expression of type `t`; `get` gives the values of columns and aggregates.
+/// A value of type `of` cast to the type `ty` names.
+fn cast(v: J, of: &str, ty: &str) -> EsResult<J> {
+    let target = cast_type(ty).unwrap_or("keyword");
+    let fail = |v: &J| {
+        let shown = text_of(v).unwrap_or_default();
+        let mut e = EsError::new(
+            400,
+            "invalid_argument_exception",
+            format!("cannot cast [{shown}] to [{target}]"),
+        );
+        e.extra.push((
+            "caused_by".into(),
+            json!({"type": "number_format_exception", "reason": format!("For input string: \"{shown}\"")}),
+        ));
+        e
+    };
+    Ok(match (&v, target) {
+        (J::Null, _) => J::Null,
+        (_, "keyword" | "text") => J::String(text_of(&v).unwrap_or_default()),
+        (J::Number(n), t) if is_integer(t) => {
+            let (least, most) = match t {
+                "byte" => (i8::MIN as i128, i8::MAX as i128),
+                "short" => (i16::MIN as i128, i16::MAX as i128),
+                "integer" => (i32::MIN as i128, i32::MAX as i128),
+                _ => (i64::MIN as i128, i64::MAX as i128),
+            };
+            let whole = n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from));
+            let whole = whole.unwrap_or_else(|| crate::present::java_round(n.as_f64().unwrap_or(0.0)) as i128);
+            if whole < least || whole > most {
+                let why = format!("[{n}] out of [{t}] range");
+                return Err(EsError::new(400, "invalid_argument_exception", why));
+            }
+            int_json(whole)
+        }
+        (J::String(s), t) if is_integer(t) => match (s.trim().parse::<i64>(), crate::index::parse_date_str(s)) {
+            (Ok(n), _) => return cast(json!(n), "long", ty),
+            // (a date is its milliseconds)
+            (_, Some(ms)) if of == "datetime" => return cast(json!(ms), "long", ty),
+            _ => return Err(fail(&v)),
+        },
+        (J::Bool(b), t) if numeric(t) => typed(if *b { 1.0 } else { 0.0 }, t),
+        (J::String(s), t) if numeric(t) => match s.trim().parse::<f64>() {
+            Ok(x) => typed(x, t),
+            _ => return Err(fail(&v)),
+        },
+        // (a float becomes the double it is: 0.1 is 0.10000000149011612)
+        (J::Number(n), "double") if matches!(of, "float" | "half_float") => {
+            json!(n.as_f64().unwrap_or(0.0) as f32 as f64)
+        }
+        (J::Number(_), t) if numeric(t) => typed(num(&v).unwrap_or(0.0), t),
+        (J::String(s), "boolean") => match s.to_ascii_lowercase().as_str() {
+            "true" => J::Bool(true),
+            "false" => J::Bool(false),
+            _ => {
+                let mut e = fail(&v);
+                e.extra.clear();
+                return Err(e);
+            }
+        },
+        (J::Number(_), "boolean") => J::Bool(num(&v) != Some(0.0)),
+        (_, "datetime") => date_text(&v),
+        _ => v,
+    })
+}
+
+/// Evaluates a scalar expression; `get` gives the values of columns and aggregates, `types` the types.
 fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'static str) -> EsResult<J> {
+    // (a chain from its first operand on, see `expr_type`)
+    let mut chain = Vec::new();
+    let mut at = e;
+    while let Some(first) = first_operand(at) {
+        chain.push(at);
+        at = first;
+    }
+    let mut v = eval_single(at, get, types)?;
+    for e in chain.into_iter().rev() {
+        v = match e {
+            Expr::Arith(op, a, b) => match (v, eval_scalar(b, get, types)?) {
+                (J::Null, _) | (_, J::Null) => J::Null,
+                (x, y) => arith(*op, (&x, types(a)), (&y, types(b)))?,
+            },
+            Expr::Cast(a, ty, _) => cast(v, types(a), ty)?,
+            Expr::And(_, b) => match (v, eval_scalar(b, get, types)?) {
+                (J::Bool(false), _) | (_, J::Bool(false)) => J::Bool(false),
+                (J::Bool(true), J::Bool(true)) => J::Bool(true),
+                _ => J::Null,
+            },
+            Expr::Or(_, b) => match (v, eval_scalar(b, get, types)?) {
+                (J::Bool(true), _) | (_, J::Bool(true)) => J::Bool(true),
+                (J::Bool(false), J::Bool(false)) => J::Bool(false),
+                _ => J::Null,
+            },
+            _ => v,
+        };
+    }
+    Ok(v)
+}
+
+fn eval_single(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'static str) -> EsResult<J> {
     let ev = |x: &Expr| eval_scalar(x, get, types);
     Ok(match e {
         Expr::Col(..) => get(e),
         Expr::Func(f, ..) if AGGREGATES.contains(&f.as_str()) => get(e),
-        Expr::Num(n, true) => json!(*n as i64),
-        Expr::Num(n, false) => json!(n),
+        Expr::Num(n) => json!(n),
+        Expr::Int(n) => int_json(*n),
         Expr::Str(s) => json!(s),
         Expr::Bool(b) => json!(b),
         Expr::Null => J::Null,
         Expr::Neg(a) => match ev(a)? {
             J::Null => J::Null,
-            v if is_int_value(&v) => json!(-v.as_i64().unwrap_or(0)),
-            v => json!(-num(&v).unwrap_or(0.0)),
+            v if v.is_f64() => json!(-num(&v).unwrap_or(0.0)),
+            v => arith('-', (&json!(0), "byte"), (&v, types(a)))?,
         },
-        Expr::Arith(op, a, b) => {
-            let (x, y) = (ev(a)?, ev(b)?);
-            if x.is_null() || y.is_null() {
-                return Ok(J::Null);
-            }
-            let t = types(e);
-            if matches!(t, "double" | "float" | "half_float") {
-                let (x, y) = (num(&x).unwrap_or(0.0), num(&y).unwrap_or(0.0));
-                json!(match op {
-                    '+' => x + y,
-                    '-' => x - y,
-                    '*' => x * y,
-                    '/' => x / y,
-                    _ => x % y,
-                })
-            } else {
-                let (x, y) = (x.as_i64().unwrap_or(0), y.as_i64().unwrap_or(0));
-                if matches!(op, '/' | '%') && y == 0 {
-                    return Err(EsError::new(500, "arithmetic_exception", "/ by zero"));
-                }
-                let r = match op {
-                    '+' => x.wrapping_add(y),
-                    '-' => x.wrapping_sub(y),
-                    '*' => x.wrapping_mul(y),
-                    '/' => x.wrapping_div(y),
-                    _ => x.wrapping_rem(y),
-                };
-                // (int arithmetic wraps at 32 bits)
-                json!(if t == "integer" { r as i32 as i64 } else { r })
-            }
-        }
-        Expr::Cast(a, ty, _) => {
-            let v = ev(a)?;
-            let target = cast_type(ty).unwrap_or("keyword");
-            let fail = |v: &J| {
-                let shown = text_of(v).unwrap_or_default();
-                let mut e = EsError::new(
-                    400,
-                    "invalid_argument_exception",
-                    format!("cannot cast [{shown}] to [{target}]"),
-                );
-                e.extra.push((
-                    "caused_by".into(),
-                    json!({"type": "number_format_exception", "reason": format!("For input string: \"{shown}\"")}),
-                ));
-                e
-            };
-            match (&v, target) {
-                (J::Null, _) => J::Null,
-                (_, "keyword" | "text") => J::String(text_of(&v).unwrap_or_default()),
-                (J::Bool(b), t) if numeric(t) => typed(if *b { 1.0 } else { 0.0 }, t),
-                (J::String(s), t) if numeric(t) => match s.trim().parse::<f64>() {
-                    Ok(x) if matches!(t, "double" | "float") || s.trim().parse::<i64>().is_ok() => typed(x, t),
-                    _ => return Err(fail(&v)),
-                },
-                (J::Number(_), t) if numeric(t) => typed(num(&v).unwrap_or(0.0).trunc_if(t), t),
-                (J::String(s), "boolean") => J::Bool(s.eq_ignore_ascii_case("true")),
-                (J::Number(_), "boolean") => J::Bool(num(&v) != Some(0.0)),
-                (_, "datetime") => date_text(&v),
-                _ => v,
-            }
-        }
         Expr::Case(operand, arms, other) => {
             let base = operand.as_ref().map(|o| ev(o)).transpose()?;
             for (w, v) in arms {
@@ -2313,16 +2629,6 @@ fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
                 _ => o != Ordering::Less,
             })
         }
-        Expr::And(a, b) => match (ev(a)?, ev(b)?) {
-            (J::Bool(false), _) | (_, J::Bool(false)) => J::Bool(false),
-            (J::Bool(true), J::Bool(true)) => J::Bool(true),
-            _ => J::Null,
-        },
-        Expr::Or(a, b) => match (ev(a)?, ev(b)?) {
-            (J::Bool(true), _) | (_, J::Bool(true)) => J::Bool(true),
-            (J::Bool(false), J::Bool(false)) => J::Bool(false),
-            _ => J::Null,
-        },
         Expr::Not(a) => match ev(a)? {
             J::Bool(b) => J::Bool(!b),
             _ => J::Null,
@@ -2330,23 +2636,24 @@ fn eval_scalar(e: &Expr, get: &dyn Fn(&Expr) -> J, types: &dyn Fn(&Expr) -> &'st
         Expr::IsNull(a, neg) => J::Bool(ev(a)?.is_null() != *neg),
         Expr::Func(f, _, args) => {
             let vals: Vec<J> = args.iter().map(ev).collect::<EsResult<_>>()?;
-            scalar_call(f, &vals, types(e), args.first().map(types).unwrap_or("null"))?
+            let ty = |i: usize| args.get(i).map_or("null", types);
+            match vals.as_slice() {
+                // (what is computed once is a `long`; from the values of rows it stays a double)
+                [x] if matches!(f.as_str(), "FLOOR" | "CEIL" | "CEILING") && !x.is_null() && {
+                    let mut read = vec![];
+                    columns_in(e, &mut read);
+                    read.is_empty()
+                } =>
+                {
+                    let x = num(x).unwrap_or(0.0);
+                    json!(if f == "FLOOR" { x.floor() } else { x.ceil() } as i64)
+                }
+                [x, y] if f == "MOD" && !x.is_null() && !y.is_null() => arith('%', (x, ty(0)), (y, ty(1)))?,
+                _ => scalar_call(f, &vals, types(e), ty(0))?,
+            }
         }
         _ => return Err(EsError::unsupported("this expression in SELECT")),
     })
-}
-
-trait TruncIf {
-    fn trunc_if(self, t: &str) -> f64;
-}
-impl TruncIf for f64 {
-    fn trunc_if(self, t: &str) -> f64 {
-        if matches!(t, "double" | "float" | "half_float" | "scaled_float") {
-            self
-        } else {
-            self.trunc()
-        }
-    }
 }
 
 /// Largest string REPEAT/SPACE may build, as Elasticsearch bounds them.
@@ -2383,6 +2690,8 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         },
         "ROUND" | "TRUNCATE" | "TRUNC" => match n(0) {
             None => J::Null,
+            // (a whole number has no digits to lose)
+            Some(_) if n(1).unwrap_or(0.0) >= 0.0 && is_int_value(&arg(0)) => arg(0),
             Some(x) => {
                 let digits = n(1).unwrap_or(0.0) as i32;
                 let m = 10f64.powi(digits);
@@ -2398,22 +2707,9 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
                 }
             }
         },
-        "FLOOR" => n(0).map_or(J::Null, |x| if float0 { json!(x.floor()) } else { json!(x as i64) }),
-        "CEILING" | "CEIL" => n(0).map_or(J::Null, |x| if float0 { json!(x.ceil()) } else { json!(x as i64) }),
-        "SIGN" | "SIGNUM" => n(0).map_or(J::Null, |x| {
-            let v = if x > 0.0 {
-                1.0
-            } else if x < 0.0 {
-                -1.0
-            } else {
-                0.0
-            };
-            if float0 {
-                json!(v)
-            } else {
-                json!(v as i64)
-            }
-        }),
+        "FLOOR" => math1(f64::floor),
+        "CEILING" | "CEIL" => math1(f64::ceil),
+        "SIGN" | "SIGNUM" => n(0).map_or(J::Null, |x| json!(i32::from(x > 0.0) - i32::from(x < 0.0))),
         "SQRT" => math1(f64::sqrt),
         "CBRT" => math1(f64::cbrt),
         "EXP" => math1(f64::exp),
@@ -2441,19 +2737,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         },
         "PI" => json!(std::f64::consts::PI),
         "E" => json!(std::f64::consts::E),
-        "MOD" => match (arg(0), arg(1)) {
-            (J::Null, _) | (_, J::Null) => J::Null,
-            (x, y) if matches!(t, "double" | "float" | "half_float") => {
-                json!(num(&x).unwrap_or(0.0) % num(&y).unwrap_or(0.0))
-            }
-            (x, y) => {
-                let d = y.as_i64().unwrap_or(0);
-                if d == 0 {
-                    return Err(EsError::new(500, "arithmetic_exception", "/ by zero"));
-                }
-                json!(x.as_i64().unwrap_or(0).wrapping_rem(d))
-            }
-        },
+        "MOD" => J::Null,
         "UCASE" => s(0).map_or(J::Null, |x| json!(x.to_uppercase())),
         "LCASE" => s(0).map_or(J::Null, |x| json!(x.to_lowercase())),
         "LENGTH" => s(0).map_or(J::Null, |x| json!(x.trim_end().chars().count())),
@@ -2555,7 +2839,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
             let mut best: Option<J> = None;
             for v in a {
                 if v.is_null() {
-                    return Ok(J::Null);
+                    continue;
                 }
                 best = Some(match best {
                     None => v.clone(),
@@ -2569,10 +2853,7 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
                     }
                 });
             }
-            best.map_or(J::Null, |v| match num(&v) {
-                Some(x) => typed(x, t),
-                None => v,
-            })
+            best.unwrap_or(J::Null)
         }
         "IIF" => {
             if arg(0) == J::Bool(true) {

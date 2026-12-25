@@ -75,10 +75,9 @@ pub(crate) struct Engine {
     fn_tab: Table,
     libs: BTreeMap<String, Lib>,
     run: Function,
-    /// The globals scripts see (read-only), the real `redis` table under it, and the switch of the globals
-    /// a library's code sees while it loads.
+    /// The globals scripts see (read-only); `loading` in `mode` is true while they are those of a library's code.
     env: Table,
-    set_loading: Function,
+    mode: Table,
 }
 
 thread_local! {
@@ -226,15 +225,12 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]),
 }
 
 /// A Lua value as an argument of a command.
-fn arg_of(lua: &Lua, v: &Value) -> Option<Bytes> {
+fn arg_of(v: &Value) -> Option<Bytes> {
     match v {
         Value::String(x) => Some(x.as_bytes().to_vec()),
         Value::Integer(i) => Some(i.to_string().into_bytes()),
-        Value::Number(_) => lua
-            .coerce_string(v.clone())
-            .ok()
-            .flatten()
-            .map(|x| x.as_bytes().to_vec()),
+        // (all of its digits: Lua itself would write 14 of them)
+        Value::Number(x) => Some(crate::num::fmt_f64(*x).into_bytes()),
         _ => None,
     }
 }
@@ -466,6 +462,9 @@ struct JsonCfg {
     enc_depth: usize,
     dec_depth: usize,
     invalid_numbers: bool,
+    /// Of `encode_sparse_array`: whether an array with too many holes is written as an object, how many times its values
+    /// it may be long, and up to which length that does not count.
+    sparse: (bool, usize, usize),
 }
 
 /// Room for `n` more bytes in `out`, which a script makes outside of the memory the interpreter counts.
@@ -572,8 +571,8 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
             if depth >= cfg.enc_depth.min(MAX_JSON_DEPTH) {
                 return Err(lerr(format!("Cannot serialise, excessive nesting ({})", depth + 1)));
             }
-            match array_len(t) {
-                Some(n) if n > 0 => {
+            match json_array(t, cfg)? {
+                Some(n) => {
                     put(out, b"[")?;
                     for i in 1..=n {
                         if i > 1 {
@@ -620,6 +619,28 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         }
     }
     Ok(())
+}
+
+/// The length of the array `cjson` writes for `t`: its keys are positive integers, and there may be holes between them.
+fn json_array(t: &Table, cfg: JsonCfg) -> mlua::Result<Option<usize>> {
+    let (mut n, mut max) = (0usize, 0usize);
+    for p in t.pairs::<Value, Value>() {
+        let i = match p?.0 {
+            Value::Integer(i) if i > 0 => i as usize,
+            Value::Number(f) if f > 0.0 && f.fract() == 0.0 => f as usize,
+            _ => return Ok(None),
+        };
+        n += 1;
+        max = max.max(i);
+    }
+    let (convert, ratio, safe) = cfg.sparse;
+    if ratio > 0 && max > n.saturating_mul(ratio) && max > safe {
+        return match convert {
+            true => Ok(None),
+            false => Err(lerr("Cannot serialise table: excessively sparse array")),
+        };
+    }
+    Ok((max > 0).then_some(max))
 }
 
 /// The length of a table that is an array (keys 1..n and nothing else).
@@ -1177,6 +1198,16 @@ for _, name in ripairs({"find", "match", "gmatch", "gsub"}) do
   end
 end
 if string.gfind then string.gfind = string.gmatch end
+-- (these write past the metatable of a proxy, which lives as long as the interpreter)
+for _, name in ripairs({"insert", "remove", "sort", "setn"}) do
+  local f = table[name]
+  if f then
+    table[name] = function(t, ...)
+      if ro[t] then error("Attempt to modify a readonly table", 2) end
+      return f(t, ...)
+    end
+  end
+end
 local redis = realG.redis
 redis.call = function(...)
   local ok, v, line = rcall(select('#', ...), {...})
@@ -1189,7 +1220,7 @@ redis.pcall = function(...)
   return {err = v}
 end
 -- (the code of a library, while it loads, sees only the API that registers its functions)
-local loading = false
+local mode = {loading = false}
 local function missing(t, k)
   error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2)
 end
@@ -1202,7 +1233,7 @@ redis.register_function = nil
 local loadG = {redis = readonly(loadRedis, function(t, k) return loadRedis[k] or missing(t, k) end)}
 local env = readonly(realG, function(t, k)
   local v
-  if loading then v = loadG[k] else v = realG[k] end
+  if mode.loading then v = loadG[k] else v = realG[k] end
   if v == nil then
     error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2)
   end
@@ -1238,7 +1269,7 @@ for _, k in ripairs({"error", "assert", "type", "pairs", "ipairs", "next", "sele
   loadG[k] = realG[k]
 end
 local run = function(f, ...) return pcall(f, ...) end
-return run, env, function(b) loading = b end
+return run, env, mode
 "#;
 
 impl Engine {
@@ -1344,6 +1375,7 @@ impl Engine {
             enc_depth: 1000,
             dec_depth: 1000,
             invalid_numbers: false,
+            sparse: (false, 2, 10),
         }));
         let c = jcfg.clone();
         cjson.raw_set(
@@ -1386,6 +1418,29 @@ impl Engine {
                 })?,
             )?;
         }
+        let c = jcfg.clone();
+        cjson.raw_set(
+            "encode_sparse_array",
+            lua.create_function(move |_, (convert, ratio, safe): (Value, Option<f64>, Option<f64>)| {
+                let mut g = c.lock().unwrap_or_else(|p| p.into_inner());
+                match convert {
+                    Value::Boolean(b) => g.sparse.0 = b,
+                    Value::String(x) => g.sparse.0 = matches!(x.to_str().as_deref(), Ok("on")),
+                    _ => {}
+                }
+                for (i, n) in [ratio, safe].into_iter().enumerate() {
+                    let Some(n) = n else { continue };
+                    if !(0.0..=2_147_483_647.0).contains(&n) {
+                        return Err(lerr(format!(
+                            "bad argument #{} to '?' (expected integer between 0 and 2147483647)",
+                            i + 2
+                        )));
+                    }
+                    *(if i == 0 { &mut g.sparse.1 } else { &mut g.sparse.2 }) = n as usize;
+                }
+                Ok((g.sparse.0, g.sparse.1 as f64, g.sparse.2 as f64))
+            })?,
+        )?;
         let c = jcfg;
         cjson.raw_set(
             "encode_invalid_numbers",
@@ -1403,7 +1458,6 @@ impl Engine {
             "encode_keep_buffer",
             "decode_invalid_numbers",
             "encode_number_precision",
-            "encode_sparse_array",
             "decode_array_with_array_mt",
         ] {
             cjson.raw_set(
@@ -1530,7 +1584,7 @@ impl Engine {
                             None,
                         ));
                     }
-                    match (arg_of(lua, &v), args.as_mut()) {
+                    match (arg_of(&v), args.as_mut()) {
                         (Some(b), Some(a)) => a.push(b),
                         _ => args = None,
                     }
@@ -1566,7 +1620,7 @@ impl Engine {
             })?,
         )?;
         install_hook(&lua, 10_000)?;
-        let (run, env, set_loading): (Function, Table, Function) = lua.load(PRELUDE).set_name("@prelude").eval()?;
+        let (run, env, mode): (Function, Table, Table) = lua.load(PRELUDE).set_name("@prelude").eval()?;
         let (script_fns, fn_tab) = (lua.create_table()?, lua.create_table()?);
         Ok(Engine {
             lua,
@@ -1580,7 +1634,7 @@ impl Engine {
             libs: BTreeMap::new(),
             run,
             env,
-            set_loading,
+            mode,
         })
     }
 
@@ -1590,14 +1644,23 @@ impl Engine {
             return Ok(sha);
         }
         let (flags, _, code) = shebang(body, false)?;
-        let f = self
-            .lua
-            .load(code)
-            .set_name("@user_script")
-            .set_mode(mlua::ChunkMode::Text)
-            .set_environment(self.env.clone())
-            .into_function()
-            .map_err(|e| format!("ERR Error compiling script (new function): {}", err_text(&e)))?;
+        let made = |e: &Engine| {
+            e.lua
+                .load(code)
+                .set_name("@user_script")
+                .set_mode(mlua::ChunkMode::Text)
+                .set_environment(e.env.clone())
+                .into_function()
+        };
+        let f = match made(self) {
+            // (those of before fill the memory of scripts: compiled they are longer than their text. They go first)
+            Err(e) if no_room(&err_text(&e)) && !self.scripts.is_empty() => {
+                self.flush_scripts();
+                made(self)
+            }
+            r => r,
+        };
+        let f = f.map_err(|e| format!("ERR Error compiling script (new function): {}", err_text(&e)))?;
         // (it stays, as text and compiled. EVAL needs none of those before: they go where there is no room for all)
         if refuse::kept(3 * body.len() + 500).is_err() {
             self.flush_scripts();
@@ -1645,12 +1708,21 @@ impl Engine {
             .into_function()
             .map_err(|e| format!("ERR Error compiling function: {}", err_text(&e)))?;
         REG.with(|r| *r.borrow_mut() = Some((name.as_str().into(), Vec::new(), most_told(code.len()))));
+        /// Scripts see their globals again, whatever the library did. (No code of Lua does that: the hook would end it
+        /// once the time of the library is over.)
+        struct Loading<'a>(&'a Engine);
+        impl Drop for Loading<'_> {
+            fn drop(&mut self) {
+                LOAD_UNTIL.with(|d| d.set(None));
+                let _ = install_hook(&self.0.lua, 10_000);
+                let _ = self.0.mode.raw_set("loading", false);
+            }
+        }
+        let loading = Loading(self);
         LOAD_UNTIL.with(|d| d.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(500))));
-        let _ = self.set_loading.call::<()>(true);
+        self.mode.raw_set("loading", true).map_err(|e| format!("ERR {e}"))?;
         let r = self.run.call::<(bool, Value)>(chunk);
-        let _ = self.set_loading.call::<()>(false);
-        LOAD_UNTIL.with(|d| d.set(None));
-        let _ = install_hook(&self.lua, 10_000);
+        drop(loading);
         let found = REG.with(|r| r.borrow_mut().take()).map(|x| x.1).unwrap_or_default();
         match r {
             Ok((true, _)) => {}
@@ -2220,6 +2292,11 @@ impl Kv {
 
     fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
         let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
+        if matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") {
+            if let Some(e) = self.no_role() {
+                return (e, 0);
+            }
+        }
         let r = match sub.as_str() {
             "load" if a.len() >= 3 => {
                 let mut replace = false;
@@ -2241,7 +2318,7 @@ impl Kv {
                 if !self.has_meta(&format!("{LIB_PREFIX}{name}")) {
                     return (Reply::err("ERR Library not found"), 0);
                 }
-                return (Reply::Ok, self.set_libs(vec![(name, None)]));
+                return self.set_libs(vec![(name, None)], Reply::Ok);
             }
             "flush" if a.len() <= 3 => {
                 if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
@@ -2251,10 +2328,7 @@ impl Kv {
                 }
                 // (also those there is no memory to load)
                 let all = self.meta_of(LIB_PREFIX);
-                return (
-                    Reply::Ok,
-                    self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect()),
-                );
+                return self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect(), Reply::Ok);
             }
             "list" => {
                 let mut pattern = None;
@@ -2401,9 +2475,6 @@ impl Kv {
     }
 
     fn function_load(&self, code: &[u8], replace: bool) -> (Reply, u64) {
-        if self.repl.replica.load(Ordering::Relaxed) {
-            return (Reply::err("READONLY You can't write against a read only replica."), 0);
-        }
         let name = {
             let g = self.engine();
             let Some(e) = g.as_ref() else {
@@ -2426,8 +2497,8 @@ impl Kv {
             }
             name
         };
-        let seq = self.set_libs(vec![(name.clone(), Some(s(code).into()))]);
-        (Reply::Bulk(name.into_bytes()), seq)
+        let done = Reply::Bulk(name.clone().into_bytes());
+        self.set_libs(vec![(name, Some(s(code).into()))], done)
     }
 
     fn function_restore(&self, payload: &[u8], policy: &str) -> (Reply, u64) {
@@ -2455,7 +2526,16 @@ impl Kv {
         // (what the functions of all of them say of themselves: it is here, and once more when they are taken in)
         let mut told = 0usize;
         let oom = |e: String| (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
+        // (all of them run once more under the locks of the store, and at every start: together they have the time that a
+        // few have)
+        let t0 = std::time::Instant::now();
         for c in &codes {
+            if t0.elapsed() > std::time::Duration::from_secs(2) {
+                return (
+                    Reply::err("ERR FUNCTION RESTORE timeout: the libraries take too long to load"),
+                    0,
+                );
+            }
             // (each may say as much as [`most_told`] lets it, however short it is, and nothing is refused in there)
             if let Err(e) = refuse::fits(told.saturating_add(2 * most_told(c.len()))) {
                 return oom(e);
@@ -2502,16 +2582,20 @@ impl Kv {
         for (c, (n, _)) in codes.iter().zip(libs) {
             changes.push((n, Some(s(c).into())));
         }
-        (Reply::Ok, self.set_libs(changes))
+        self.set_libs(changes, Reply::Ok)
     }
 
-    /// Changes libraries: their records go to the journal and to the replicas like data.
-    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>) -> u64 {
+    /// Changes libraries: their records go to the journal and to the replicas like data. Answers `done`.
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>, done: Reply) -> (Reply, u64) {
         if changes.is_empty() {
-            return 0;
+            return (done, 0);
         }
         refuse::commit();
         let _lk = self.db.lock_all();
+        // (under the locks: it may have become a replica since)
+        if let Some(e) = self.no_role() {
+            return (e, 0);
+        }
         let before = self.lua_gen.load(Ordering::Acquire);
         let mut recs = Vec::new();
         let applied = changes.clone();
@@ -2564,7 +2648,7 @@ impl Kv {
                 *g = None;
             }
         }
-        seq
+        (done, seq)
     }
 }
 

@@ -183,7 +183,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
   quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
-- An index of `FT.CREATE` has at most 1024 fields. A query takes at most 5 seconds (`Timeout limit was reached`),
+- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`.
+- An index of `FT.CREATE` has at most 1024 fields, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
   the like) has at most 200 of `? * + - ( )`.
@@ -213,7 +214,10 @@ name, with the reasons: `crates/cdb-kv/tests/redis-suite/skip.txt`.
 - `MIGRATE`, `MONITOR`, `DEBUG`, `ACL`, `MODULE`.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`). Replication between ryntar nodes is described under
   "In a cluster".
-- In search: dialects other than 1 and scorers other than TFIDF.
+- In search: dialects other than 1 (the number is taken, `PARAMS` work), scorers other than TFIDF, languages other than
+  English. `FT.CREATE` refuses `FILTER`, `TEMPORARY`, `LANGUAGE_FIELD` and `PAYLOAD_FIELD`; `FT.SEARCH` refuses
+  `HIGHLIGHT`, `SUMMARIZE`, `GEOFILTER`, `SLOP`, `INORDER`, `EXPANDER`, `PAYLOAD`, `WITHPAYLOADS`, `WITHSORTKEYS` and
+  `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
 - `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
   may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
@@ -242,7 +246,7 @@ have to leave their indexes, try again later.`
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
 An entry the index will never take goes to the stream `<stream>:failed:<sink>` (the last 10,000 or so) with `sink`,
-`id`, `error` and its fields, and the sink goes on; while the index is busy or away the entries wait.
+`id`, `error` and its fields, and the sink goes on; while the index is busy, away, closed or blocked for writes the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 
@@ -252,8 +256,12 @@ curl -XPUT localhost:9200/_kv/_sink/events -H 'content-type: application/json' \
 redis-cli XADD events '*' doc '{"type":"click","user":1}'
 ```
 
-Declarations of indices and sinks are kept in the journal and outlive restarts. `GET /_kv/_index`,
-`GET /_kv/_sink`, `DELETE /_kv/_index/{name}`, `DELETE /_kv/_sink/{name}`.
+The `_id` of the document is the id of the entry. Two streams may have entries of the same id: a sink into an index that
+another sink writes to from another stream puts the name of its stream before it, `clicks:1766570000000-0`.
+
+Declarations of indices and sinks are kept in the journal and outlive restarts. With several shards the cluster keeps
+them: any node takes the request, each shard indexes the hashes and runs the sinks of its slots, and the answer to a
+declaration does not wait for the hashes there are. `GET /_kv/_index`, `GET /_kv/_sink`, `DELETE /_kv/_index/{name}`, `DELETE /_kv/_sink/{name}`.
 
 **HTTP, for places where a second port is unwelcome.**
 

@@ -53,6 +53,28 @@ pub fn observe(name: &'static str, labels: &[(&'static str, &str)], d: Duration)
     }
 }
 
+/// Drops the series of an index that is gone.
+pub fn forget_index(index: &str) {
+    let of = |k: &Key| k.1.iter().any(|(l, v)| *l == "index" && v == index);
+    if let Ok(mut m) = reg().counters.write() {
+        m.retain(|k, _| !of(k));
+    }
+    if let Ok(mut m) = reg().hists.write() {
+        m.retain(|k, _| !of(k));
+    }
+}
+
+/// The name of an index whose series are dropped with it. (One that is made anew under the name before the old one is
+/// let go begins its counts again.)
+pub struct Series(pub String);
+
+impl Drop for Series {
+    fn drop(&mut self) {
+        let _firm = cdb_common::sync::Firm::new();
+        forget_index(&self.0);
+    }
+}
+
 fn esc(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }

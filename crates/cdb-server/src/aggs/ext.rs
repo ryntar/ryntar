@@ -675,7 +675,11 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 heuristic: sig::Heuristic::parse(v)?,
                 map,
                 text: text.then(|| match v.get("source_fields") {
-                    Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    // (a field named twice gives no word more)
+                    Some(J::Array(a)) => {
+                        let names: indexmap::IndexSet<&str> = a.iter().filter_map(J::as_str).collect();
+                        names.into_iter().map(String::from).collect()
+                    }
                     Some(J::String(x)) => vec![x.clone()],
                     _ => Vec::new(),
                 }),
@@ -781,25 +785,10 @@ fn term_like(f: &FieldDef) -> bool {
 
 /// The key the documents without a value count as, of the type the column holds.
 fn missing_key(missing: Option<&J>, f: Option<&FieldDef>) -> EsResult<Option<TKey>> {
-    let Some(m) = missing else { return Ok(None) };
     let ty = f.map(|f| &f.ty);
-    Ok(Some(match (m, ty) {
-        (J::String(s), Some(FType::Ip)) => {
-            let a = crate::ip::parse(s).ok_or_else(|| EsError::illegal(crate::ip::not_literal(s)))?;
-            TKey::S(Arc::from(crate::ip::key(&a)))
-        }
-        (J::String(s), Some(FType::Version)) => TKey::S(Arc::from(crate::version::key(s))),
-        (J::String(s), Some(FType::Date { format })) => {
-            let opts = crate::datemath::DateOpts::new(Some(format), None).map_err(EsError::illegal)?;
-            TKey::I(crate::datemath::resolve(&json!(s), false, &opts).map_err(EsError::illegal)?)
-        }
-        (J::String(s), _) => TKey::S(Arc::from(s.as_str())),
-        (J::Bool(b), _) => TKey::I(*b as i64),
-        (J::Number(n), Some(t)) if t.is_float() => TKey::F(n.as_f64().unwrap_or(0.0).to_bits()),
-        (J::Number(n), Some(FType::Keyword { .. })) => TKey::S(Arc::from(n.to_string())),
-        (J::Number(n), _) => TKey::I(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
-        (other, _) => TKey::S(Arc::from(other.to_string())),
-    }))
+    missing
+        .map(|m| Ok(super::missing_term_key(&super::missing_term(m, ty, None)?, ty)))
+        .transpose()
 }
 
 pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<XPrep> {
@@ -849,11 +838,13 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
                 column(&mut p, f)?;
             }
             p.missing = missing_key(missing.as_ref(), f)?;
-            p.filter = match (filter, p.ip) {
-                (Some(flt), true) => Some(Arc::new(flt.for_ip(&d.name)?)),
-                (Some(flt), false) => Some(flt.clone()),
-                (None, _) => None,
-            };
+            if matches!(p.missing, Some(TKey::F(_))) {
+                return Err(EsError::illegal(
+                    "RareTerms aggregation does not support floating point fields.",
+                ));
+            }
+            let typed = |flt: &Arc<TermFilter>| flt.typed(&d.name, f.map(|f| &f.ty), d.format.as_deref());
+            p.filter = filter.as_ref().map(typed).transpose()?;
         }
         XDef::TopMetrics { metrics, sort, size } => {
             if *size > 10 {
@@ -1059,23 +1050,10 @@ pub(super) fn prep(d: &AggDef, x: &XDef, ctx: &ShardCtx<'_>, st: &SegState) -> E
 /// The include/exclude filter of a `significant_terms` over the keys of a field: addresses become keys, and
 /// a pattern is refused where the terms are not strings.
 fn sig_filter(def: &SigDef, f: &FieldDef, agg: &str) -> EsResult<Option<Arc<TermFilter>>> {
-    Ok(match (&def.filter, &f.ty) {
-        (None, _) => None,
-        (Some(flt), FType::Keyword { .. }) => Some(flt.clone()),
-        (Some(flt), t) if t.is_text() => Some(flt.clone()),
-        (Some(flt), FType::Ip) => Some(Arc::new(flt.for_ip(agg)?)),
-        (Some(flt), FType::Version) => Some(Arc::new(flt.for_version(agg)?)),
-        (Some(flt), _) => {
-            if matches!(flt.include, Some(TermSet::Pattern(_))) || matches!(flt.exclude, Some(TermSet::Pattern(_))) {
-                return Err(EsError::illegal(format!(
-                    "Aggregation [{agg}] cannot support regular expression style include/exclude settings as they \
-                     can only be applied to string fields. Use an array of numeric values for include/exclude \
-                     clauses used to filter numeric fields"
-                )));
-            }
-            Some(flt.clone())
-        }
-    })
+    def.filter
+        .as_ref()
+        .map(|flt| flt.typed(agg, Some(&f.ty), None))
+        .transpose()
 }
 
 /// The terms of a row, ascending: the distinct terms of a keyword column, every value of a number column.
@@ -1212,6 +1190,7 @@ pub(super) fn collect(
                 .into_iter()
                 .map(|(a, b)| def.distance(a, b))
                 .collect();
+            crate::util::paced(def.ranges.len() * distances.len());
             for (i, (_, from, to)) in def.ranges.iter().enumerate() {
                 if !distances.iter().any(|d| *d >= *from && to.is_none_or(|to| *d < to)) {
                     continue;
@@ -1647,6 +1626,7 @@ fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], targe
                 if n % 1024 == 0 {
                     crate::memgov::check_search("<agg>")?;
                 }
+                crate::util::paced(preps.len());
                 let Some(bucket) = target.bucket(start + n) else {
                     continue;
                 };
@@ -1913,10 +1893,12 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for path in paths {
+        crate::util::paced(16 + path.len());
         let parts: Vec<&str> = path.split('.').collect();
         let mut texts = Vec::new();
         values(&src, &parts, &mut texts);
         for t in texts {
+            crate::util::paced(t.len());
             for tok in analyzer.analyze(t) {
                 if seen.insert(tok.term.clone()) {
                     out.push(TKey::S(tok.term.as_str().into()));
@@ -2303,7 +2285,6 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
         (XDef::GeoDistance(def), XSt::Buckets(mut map)) => {
             cx.budget.add(def.ranges.len())?;
             let mut out = Vec::with_capacity(def.ranges.len());
-            let mut keyed = Map::new();
             for (i, (key, from, to)) in def.ranges.iter().enumerate() {
                 let b = map.swap_remove(&TKey::I(i as i64)).unwrap_or_else(|| new_bucket(d));
                 let key = key.clone().unwrap_or_else(|| {
@@ -2320,18 +2301,9 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                 }
                 o.insert("doc_count".into(), json!(b.count));
                 render_subs(d, b.subs, cx, &mut o)?;
-                if def.keyed {
-                    keyed.insert(key, J::Object(o));
-                } else {
-                    out.push(o);
-                }
+                out.push((key, o));
             }
-            if def.keyed {
-                json!({ "buckets": keyed })
-            } else {
-                apply_pipelines(&d.subs, &mut out)?;
-                json!({ "buckets": out })
-            }
+            crate::util::object([("buckets", super::named_buckets(d, out, def.keyed)?)])
         }
         (XDef::GeoGrid(def), XSt::Buckets(mut map)) => {
             top_cells(&mut map, def.size);

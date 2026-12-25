@@ -32,8 +32,6 @@ use cdb_common::sync::{Arc, OnceLock};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-type Rings = Vec<Vec<Vec<(f64, f64)>>>;
-
 /// The legacy per-point predicate of a geo query.
 pub(crate) enum Pred {
     /// `geo::point_in_box(.., top, left, bottom, right)`
@@ -53,10 +51,7 @@ pub(crate) enum Pred {
         lon_band: f64,
     },
     /// inside the shape's bounding box and `geo::point_in_shape`
-    Shape {
-        rings: Arc<Rings>,
-        bbox: (f64, f64, f64, f64),
-    },
+    Shape(Arc<geo::Outline>),
     /// `GridCell::holds(rect, ..)`
     Rect((i64, i64, i64, i64)),
     /// the H3 cell of the doc-value coordinates at the cell's resolution
@@ -82,12 +77,8 @@ impl Pred {
         }
     }
 
-    pub(crate) fn shape(rings: Rings) -> Pred {
-        let bbox = geo::bbox(&rings);
-        Pred::Shape {
-            rings: Arc::new(rings),
-            bbox,
-        }
+    pub(crate) fn shape(shape: &geo::QueryShape) -> Pred {
+        Pred::Shape(shape.outline().clone())
     }
 
     #[inline]
@@ -113,10 +104,7 @@ impl Pred {
                     })
                     && geo::haversine_m(*lat, *lon, y, x) <= *meters
             }
-            Pred::Shape {
-                rings,
-                bbox: (a, b, c, d),
-            } => y >= *a && y <= *b && x >= *c && x <= *d && geo::point_in_shape(y, x, rings),
+            Pred::Shape(o) => o.holds_moved(y, x),
             Pred::Rect(r) => geo::GridCell::holds(r, y, x),
             Pred::Hex(cell) => {
                 let (y, x) = geo::quantize(y, x);
@@ -136,7 +124,7 @@ impl Pred {
             Pred::Circle {
                 lat, lon, meters, band, ..
             } => Box::new(CircleRegion::new(*lat, *lon, *meters, *band)),
-            Pred::Shape { rings, .. } => Box::new(PolyRegion::new(rings)),
+            Pred::Shape(o) => Box::new(PolyRegion::new(o.clone())),
             Pred::Rect(r) => Box::new(BoxRegion::rect(*r)),
             Pred::Hex(c) => Box::new(HexRegion::new(*c)),
         }
@@ -791,8 +779,10 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             left,
             bottom,
             right,
+            ..
         } => match ctx.mapping.get(field) {
-            None => none(1.0),
+            // (an error, if the query does not say otherwise)
+            None => Ok(None),
             Some(_) => match point_field(field) {
                 Some(f) => leaf(
                     f.col,
@@ -815,8 +805,9 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             meters,
             plane: false,
             boost,
+            ..
         } => match ctx.mapping.get(field) {
-            None => none(*boost),
+            None => Ok(None),
             Some(_) => match point_field(field) {
                 Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), Mode::Any, *boost),
                 None => Ok(None),
@@ -839,25 +830,27 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             lon,
             meters,
             relation,
+            ..
         } => match ctx.mapping.get(field) {
-            None => none(1.0),
+            None => Ok(None),
             Some(_) => match point_field(field) {
                 Some(_) if relation == "contains" => none(1.0),
                 Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), mode_of(relation), 1.0),
                 None => Ok(None),
             },
         },
-        Q::GeoShape { field, rings, relation } => match ctx.mapping.get(field) {
-            None => none(1.0),
+        Q::GeoShape {
+            field, rings, relation, ..
+        } => match ctx.mapping.get(field) {
+            None => Ok(None),
             Some(_) => match point_field(field) {
-                Some(_) if relation == "contains" => {
-                    // only a query that is one point can be contained by points
-                    match rings.as_slice() {
-                        [poly] if poly.len() == 1 && poly[0].len() == 1 => Ok(None),
-                        _ => none(1.0),
-                    }
-                }
-                Some(f) => leaf(f.col, Pred::shape(rings.clone()), mode_of(relation), 1.0),
+                Some(_) if rings.is_unsupported(relation) => Ok(None),
+                // only a query that is one point can be contained by points
+                Some(_) if relation == "contains" => match rings.point() {
+                    Some(_) => Ok(None),
+                    None => none(1.0),
+                },
+                Some(f) => leaf(f.col, Pred::shape(rings), mode_of(relation), 1.0),
                 None => Ok(None),
             },
         },

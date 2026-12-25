@@ -208,6 +208,8 @@ pub struct TextWriter<'a> {
     dict: Option<Box<dyn StorageWrite>>,
     pos_spilled: bool,
     dict_spilled: bool,
+    /// the file is in its place
+    done: bool,
     main_buf: Vec<u8>,
     pos_buf: Vec<u8>,
     dict_buf: Vec<u8>,
@@ -260,6 +262,7 @@ impl<'a> TextWriter<'a> {
             dict: None,
             pos_spilled: false,
             dict_spilled: false,
+            done: false,
             tmp,
             pos_tmp,
             dict_tmp,
@@ -495,17 +498,9 @@ impl<'a> TextWriter<'a> {
 
     /// Writes the remaining sections and the trailer and renames the file into place.
     pub fn finish(mut self, doc_count: u64, sum_ttf: u64) -> EsResult<()> {
-        let r = self.finish_inner(doc_count, sum_ttf);
-        if self.pos_spilled {
-            let _ = self.storage.delete(&self.pos_tmp);
-        }
-        if self.dict_spilled {
-            let _ = self.storage.delete(&self.dict_tmp);
-        }
-        if r.is_err() {
-            let _ = self.storage.delete(&self.tmp);
-        }
-        r
+        self.finish_inner(doc_count, sum_ttf)?;
+        self.done = true;
+        Ok(())
     }
 
     /// Appends the `len` bytes of the scratch file `src` to the main file.
@@ -581,6 +576,22 @@ impl<'a> TextWriter<'a> {
         w.finish()?;
         self.storage.rename_unsynced(&self.tmp, &self.path)?;
         Ok(())
+    }
+}
+
+/// Whether or not it was finished, the scratch files go.
+impl Drop for TextWriter<'_> {
+    fn drop(&mut self) {
+        (self.main, self.pos, self.dict) = (None, None, None);
+        let _firm = cdb_common::sync::Firm::new();
+        let all = [
+            (self.pos_spilled, &self.pos_tmp),
+            (self.dict_spilled, &self.dict_tmp),
+            (!self.done, &self.tmp),
+        ];
+        for (_, f) in all.iter().filter(|(there, _)| *there) {
+            let _ = self.storage.delete(f);
+        }
     }
 }
 

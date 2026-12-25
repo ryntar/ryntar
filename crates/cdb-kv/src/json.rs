@@ -896,7 +896,8 @@ fn children(root: &J, v: &J, sel: &Sel, rest: &[Seg], cur: &mut Vec<Step>, out: 
     }
     // (what a list of names or places looks up, whether it is there or not)
     let tried = match sel {
-        Sel::Names(ns) => ns.len(),
+        Sel::Name(n) => n.len() / 16,
+        Sel::Names(ns) => ns.iter().map(|n| 1 + n.len() / 4).sum(),
         Sel::Indices(is) => is.len(),
         _ => 0,
     };
@@ -982,10 +983,17 @@ fn eval(root: &J, cur: &J, e: &Expr) -> bool {
             let (Some(x), Some(y)) = (operand(root, cur, a), operand(root, cur, b)) else {
                 return *op == "!=";
             };
+            let whole = |j: &J| match j {
+                J::Int(i) => Some(i128::from(*i)),
+                J::UInt(u) => Some(i128::from(*u)),
+                _ => None,
+            };
             let ord = match (x.num(), y.num()) {
+                // (as doubles two large ones may be equal that are not)
+                (Some(_), Some(_)) if whole(&x).is_some() && whole(&y).is_some() => whole(&x).partial_cmp(&whole(&y)),
                 (Some(p), Some(q)) => p.partial_cmp(&q),
                 _ => match (&*x, &*y) {
-                    (J::Str(p), J::Str(q)) => work(p.len().min(q.len()) / 64).then(|| p.cmp(q)),
+                    (J::Str(p), J::Str(q)) => work(1 + p.len().min(q.len()) / 64).then(|| p.cmp(q)),
                     (p, q) if same(p, q) => Some(std::cmp::Ordering::Equal),
                     _ => None,
                 },
@@ -1313,6 +1321,22 @@ mod tests {
         assert_eq!(p(t).to_text(), t);
         assert_eq!(p("1e3").to_text(), "1000.0");
         assert_eq!(p("12345678901234567890").to_text(), "12345678901234567890");
+    }
+
+    /// A filter that compares long strings again and again ends once its work is done.
+    #[test]
+    fn comparisons_of_strings_are_work() {
+        let long = "x".repeat(8 << 20);
+        let d = p(&format!(r#"{{"x":[{{"a":"{long}","b":"{long}"}}]}}"#));
+        let find = |n: usize| {
+            work_anew();
+            let terms = vec!["@.a==@.b"; n].join("&&");
+            let found = Path::parse(format!("$.x[?({terms})]").as_bytes()).unwrap().find(&d);
+            (found.len(), spent())
+        };
+        assert_eq!(find(2), (1, false));
+        assert!(find(1020).1);
+        work_anew();
     }
 
     #[test]

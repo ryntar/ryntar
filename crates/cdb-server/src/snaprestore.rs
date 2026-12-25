@@ -323,8 +323,16 @@ impl Rename {
     fn apply(&self, name: &str) -> EsResult<String> {
         let mut out = String::new();
         let mut at = 0;
-        for c in self.re.get().captures_iter(name) {
-            let Some(m) = c.get(0) else { continue };
+        let re = self.re.get();
+        // (where the next match is looked for. Java takes an empty one right after another match too: `.*` matches a name
+        // and then its end)
+        let mut from = Some(0);
+        while let Some(c) = from.and_then(|from| re.captures_at(name, from)) {
+            let Some(m) = c.get(0) else { break };
+            from = match name[m.end()..].chars().next() {
+                _ if !m.is_empty() => Some(m.end()),
+                next => next.map(|c| m.end() + c.len_utf8()),
+            };
             out.push_str(&name[at..m.start()]);
             out.push_str(&self.expand(&c)?);
             at = m.end();
@@ -708,6 +716,11 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         if srv.meta("data_streams").contains_key(&name) {
             return Err(err(format!(
                 "cannot restore data stream [{name}] because a data stream with the same name already exists"
+            )));
+        }
+        if streams.iter().any(|(n, _): &(String, _)| *n == name) {
+            return Err(err(format!(
+                "data stream [{s}] and another one are renamed into the same data stream [{name}]"
             )));
         }
         streams.push((name, new.into()));
@@ -1191,7 +1204,10 @@ fn run_cluster(
         op: &'static str,
         name: &'a str,
         meta: &'a IndexMeta,
+        /// (an index is there with its aliases: whatever ends the restore after it)
+        aliases: J,
     }
+    let whole = n.masters_know(1);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = crate::memgov::guarded(|| {
@@ -1222,6 +1238,10 @@ fn run_cluster(
                 op: "create_index",
                 name: &p.target,
                 meta: &p.meta,
+                aliases: match whole {
+                    true => json!({"set": p.aliases.iter().map(|(a, m)| json!([a, p.target, m])).collect::<Vec<_>>()}),
+                    false => J::Null,
+                },
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {
@@ -1237,7 +1257,7 @@ fn run_cluster(
                 )));
             }
         }
-        if plan.indices.iter().any(|p| !p.aliases.is_empty()) {
+        if !whole && plan.indices.iter().any(|p| !p.aliases.is_empty()) {
             let mut all = crate::api::Aliases::new();
             for p in &plan.indices {
                 for (a, m) in &p.aliases {
@@ -1354,19 +1374,7 @@ fn check_kv(srv: &Server, st: &Store, g: &J) -> EsResult<Vec<crate::snapshot::Te
         _ => {}
     }
     for (name, size, crc) in kv_blobs(g) {
-        let Some((len, r)) = st.open(name)? else {
-            return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
-        };
-        let mut r = crate::objstore::CrcReader {
-            inner: r,
-            hasher: crc32fast::Hasher::new(),
-            len: 0,
-        };
-        let io = |e: std::io::Error| restore_err(format!("the kv keys of the snapshot cannot be read: {e}"));
-        std::io::copy(&mut r, &mut std::io::sink()).map_err(io)?;
-        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
-            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
-        }
+        read_kv(st, name, size, crc, || Ok(std::io::sink()))?;
     }
     Ok(Vec::new())
 }
@@ -1407,14 +1415,16 @@ pub(crate) fn load_kv(
     Ok(())
 }
 
-/// Reads the objects with kv keys (each with its size and CRC-32, where they are known) into files of the module.
-fn fetch_kv(
+/// Reads an object with kv keys into what `to` makes, anew where the connection breaks on the way, and checks it.
+fn read_kv<W: std::io::Write>(
     st: &Store,
-    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
-    names: &[(&str, Option<u64>, Option<u32>)],
-) -> EsResult<Vec<crate::snapshot::TempFile>> {
-    let mut files = Vec::new();
-    for (name, size, crc) in names {
+    name: &str,
+    size: Option<u64>,
+    crc: Option<u32>,
+    to: impl Fn() -> std::io::Result<W>,
+) -> EsResult<()> {
+    let mut tries = 0;
+    loop {
         let Some((len, r)) = st.open(name)? else {
             return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
         };
@@ -1423,12 +1433,35 @@ fn fetch_kv(
             hasher: crc32fast::Hasher::new(),
             len: 0,
         };
-        let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
-        let mut f = std::fs::File::create_new(&tmp.0).map_err(keys_unread)?;
-        std::io::copy(&mut r, &mut f).map_err(keys_unread)?;
-        if size.is_some_and(|s| s != len || s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) {
-            return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
+        let mut w = to().map_err(keys_unread)?;
+        let read = std::io::copy(&mut r, &mut w).and_then(|_| w.flush());
+        // (a stream that ends too early is a broken connection, too)
+        let why = match read {
+            Err(e) => keys_unread(e),
+            Ok(()) if r.len < len => keys_unread(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(()) if size.is_some_and(|s| s != r.len) || crc.is_some_and(|c| c != r.hasher.finalize()) => {
+                return Err(restore_err(format!("blob [{name}] with the kv keys is damaged")));
+            }
+            Ok(()) => return Ok(()),
+        };
+        tries += 1;
+        if tries == 5 || crate::objstore::too_late() {
+            return Err(why);
         }
+        std::thread::sleep(Duration::from_millis(if cfg!(test) { 1 } else { 200 } << tries));
+    }
+}
+
+/// Reads the objects with kv keys (each with its size and CRC-32, where they are known) into files of the module.
+fn fetch_kv(
+    st: &Store,
+    kv: &cdb_common::sync::Arc<cdb_kv::Kv>,
+    names: &[(&str, Option<u64>, Option<u32>)],
+) -> EsResult<Vec<crate::snapshot::TempFile>> {
+    let mut files = Vec::new();
+    for (name, size, crc) in names {
+        let tmp = crate::snapshot::TempFile::new(kv, "kv-restore");
+        read_kv(st, name, *size, *crc, || std::fs::File::create(&tmp.0))?;
         files.push(tmp);
     }
     Ok(files)
@@ -1656,6 +1689,71 @@ fn wait_started(srv: &Server, plan: &Plan) {
 mod tests {
     use super::*;
 
+    /// A connection that breaks while the keys of a snapshot are read is made again.
+    #[test]
+    fn kv_keys_are_read_again_after_a_broken_connection() {
+        struct Shaky(AtomicUsize);
+        impl ObjectStore for Shaky {
+            fn put(&self, _: &str, _: &[u8]) -> EsResult<()> {
+                Ok(())
+            }
+            fn get(&self, _: &str) -> EsResult<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn list(&self, _: &str) -> EsResult<Vec<String>> {
+                Ok(vec![])
+            }
+            fn delete(&self, _: &str) -> EsResult<()> {
+                Ok(())
+            }
+            fn describe(&self) -> String {
+                "shaky".into()
+            }
+            fn put_if_absent(&self, _: &str, _: &[u8]) -> EsResult<bool> {
+                Ok(true)
+            }
+            fn head(&self, _: &str) -> EsResult<Option<u64>> {
+                Ok(None)
+            }
+            fn open(&self, n: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
+                if n == "none" {
+                    return Ok(None);
+                }
+                let left = self.0.load(Ordering::SeqCst);
+                self.0.store(left.saturating_sub(1), Ordering::SeqCst);
+                let text: &[u8] = if left == 0 { b"the keys" } else { b"the" };
+                Ok(Some((8, Box::new(text))))
+            }
+        }
+        let crc = Some(crc32fast::hash(b"the keys"));
+        let read = |breaks: usize, crc| {
+            let mut out = Vec::new();
+            let to = std::cell::RefCell::new(&mut out);
+            struct Into<'a, 'b>(std::cell::RefMut<'a, &'b mut Vec<u8>>);
+            impl std::io::Write for Into<'_, '_> {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0.extend_from_slice(b);
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let st: Store = std::sync::Arc::new(Shaky(AtomicUsize::new(breaks)));
+            let anew = || {
+                let mut w = to.borrow_mut();
+                w.clear();
+                Ok(Into(w))
+            };
+            let done = read_kv(&st, "k", Some(8), crc, anew);
+            done.map(|_| out)
+        };
+        assert_eq!(read(0, crc).unwrap(), b"the keys");
+        assert_eq!(read(4, crc).unwrap(), b"the keys");
+        assert!(read(5, crc).is_err());
+        assert!(read(0, Some(1)).unwrap_err().reason.contains("damaged"));
+    }
+
     #[test]
     fn a_rename_pattern_of_brackets_is_an_error() {
         let p: Vec<char> = "[".repeat(1_000_000).chars().collect();
@@ -1746,6 +1844,11 @@ mod tests {
         assert_eq!(rename("(l)(o)", "$12", "logs").unwrap(), "l2gs");
         assert_eq!(rename("(?<n>log)", "${n}-x", "logs").unwrap(), "log-xs");
         assert_eq!(rename("s", "\\$", "logs").unwrap(), "log$");
+        // an empty match right after another one counts
+        assert_eq!(rename("(.*)", "restored_$1", "logs").unwrap(), "restored_logsrestored_");
+        assert_eq!(rename("^(.*)$", "r_$1", "logs").unwrap(), "r_logs");
+        assert_eq!(rename("", "-", "éa").unwrap(), "-é-a-");
+        assert_eq!(rename("a*", "x", "baac").unwrap(), "xbxxcx");
         assert!(rename("(a)", "$2", "a").is_err());
         assert!(rename("(?=a)", "b", "a").is_err());
     }

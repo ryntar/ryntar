@@ -18,11 +18,13 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::{json, Map, Value as J};
 
 use crate::api::Server;
 use crate::error::{EsError, EsResult};
+use crate::index::Index;
 
 /// The `LIMIT` Elasticsearch adds to a query without one, and the largest it accepts.
 const DEFAULT_LIMIT: usize = 1000;
@@ -876,12 +878,23 @@ enum Ty {
     Integer,
     Long,
     Double,
+    /// the value of a constant of a query too, and of what functions make
     Keyword,
+    Text,
+    /// milliseconds; a `date_nanos` has no more digits here
+    Datetime,
+    DateNanos,
+    /// by its key ([`crate::ip::key`]), which sorts as the addresses do
+    Ip,
+    /// by its key ([`crate::version::key`])
+    Version,
+    UnsignedLong,
     GeoPoint,
     GeoShape,
     Geohash,
     Geotile,
     Geohex,
+    /// a type ES|QL has no values of, or one this server does not read (see `Lacks`)
     Unsupported,
 }
 
@@ -894,6 +907,12 @@ impl Ty {
             Ty::Long => "long",
             Ty::Double => "double",
             Ty::Keyword => "keyword",
+            Ty::Text => "text",
+            Ty::Datetime => "datetime",
+            Ty::DateNanos => "date_nanos",
+            Ty::Ip => "ip",
+            Ty::Version => "version",
+            Ty::UnsignedLong => "unsigned_long",
             Ty::GeoPoint => "geo_point",
             Ty::GeoShape => "geo_shape",
             Ty::Geohash => "geohash",
@@ -902,6 +921,20 @@ impl Ty {
             Ty::Unsupported => "unsupported",
         }
     }
+    /// The name of the type of a column.
+    fn column(self) -> &'static str {
+        match self {
+            Ty::Datetime => "date",
+            t => t.name(),
+        }
+    }
+    fn string(self) -> bool {
+        matches!(self, Ty::Keyword | Ty::Text)
+    }
+    fn instant(self) -> bool {
+        matches!(self, Ty::Datetime | Ty::DateNanos)
+    }
+    /// Without `unsigned_long`, which goes with its like only.
     fn numeric(self) -> bool {
         matches!(self, Ty::Integer | Ty::Long | Ty::Double)
     }
@@ -912,7 +945,13 @@ impl Ty {
         match t {
             "keyword" | "constant_keyword" | "wildcard" => Ty::Keyword,
             "long" => Ty::Long,
-            "integer" | "short" | "byte" => Ty::Integer,
+            "integer" | "short" | "byte" | "token_count" => Ty::Integer,
+            "text" | "match_only_text" => Ty::Text,
+            "date" => Ty::Datetime,
+            "date_nanos" => Ty::DateNanos,
+            "ip" => Ty::Ip,
+            "version" => Ty::Version,
+            "unsigned_long" => Ty::UnsignedLong,
             "double" | "float" | "half_float" | "scaled_float" => Ty::Double,
             "boolean" => Ty::Boolean,
             "geo_point" => Ty::GeoPoint,
@@ -939,7 +978,13 @@ impl Shape {
     fn rings(&self) -> Vec<Rings> {
         match *self {
             Shape::Point(lat, lon) => vec![vec![vec![(lon, lat)]]],
-            Shape::Polys(ref r) => r.clone(),
+            Shape::Polys(ref r) => r
+                .iter()
+                .flat_map(|p| match crate::geo::is_line(p) {
+                    true => vec![p.clone()],
+                    false => crate::geo::polygon(p.clone(), false),
+                })
+                .collect(),
             Shape::BBox(minx, maxx, maxy, miny) => vec![vec![vec![
                 (minx, maxy),
                 (maxx, maxy),
@@ -1306,7 +1351,11 @@ enum Fun {
     StSimplify,
     StY,
     /// TO_STRING of a grid cell of the given type
+    /// the text of a value whose type says how it is written
     CellString(Ty),
+    ToDatetime,
+    ToIp,
+    ToVersion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1341,12 +1390,48 @@ struct Col {
 #[derive(Default)]
 struct Warnings(Vec<String>);
 
+impl Warnings {
+    /// The failures that are told of; one more is not kept, whatever number of rows fails.
+    const MOST: usize = 20;
+    /// The characters of a value a warning shows.
+    const SHOWN: usize = 1_000;
+
+    fn add(&mut self, before: &str, value: &str, after: &str) {
+        if self.0.len() < Self::MOST {
+            let cut = value
+                .char_indices()
+                .nth(Self::SHOWN)
+                .map_or(value, |(i, _)| &value[..i]);
+            self.0
+                .push(format!("java.lang.IllegalArgumentException: {before}{cut}{after}"));
+        }
+    }
+}
+
+/// Why a field has no values in ES|QL.
+#[derive(Clone)]
+enum Lacks {
+    /// Elasticsearch has none for its type either
+    Type(String),
+    /// the indices map it so
+    Ambiguous(String),
+    /// Elasticsearch reads it, this server does not
+    Here(String),
+}
+
+/// The fields without values, by name.
+type Missing = HashMap<String, Lacks>;
+
 struct Ctx<'a> {
     src: &'a str,
+    missing: &'a Missing,
 }
 
 const KNOWN_AGGS: [&str; 7] = ["count", "min", "max", "sum", "avg", "st_centroid_agg", "st_extent_agg"];
-const KNOWN_FUNS: [&str; 23] = [
+const KNOWN_FUNS: [&str; 26] = [
+    "to_datetime",
+    "to_ip",
+    "to_version",
     "to_geopoint",
     "to_geoshape",
     "to_string",
@@ -1404,7 +1489,16 @@ impl<'a> Ctx<'a> {
                     .rposition(|c| &c.name == name)
                     .ok_or_else(|| self.err(n, format!("Unknown column [{name}]")))?;
                 if cols[i].ty == Ty::Unsupported {
-                    return Err(self.err(n, format!("Cannot use field [{name}] with unsupported type")));
+                    return Err(match self.missing.get(name) {
+                        Some(Lacks::Here(t)) => not_read(name, t),
+                        Some(Lacks::Type(t)) => {
+                            self.err(n, format!("Cannot use field [{name}] with unsupported type [{t}]"))
+                        }
+                        Some(Lacks::Ambiguous(how)) => {
+                            self.err(n, format!("Cannot use field [{name}] due to ambiguities being {how}"))
+                        }
+                        None => self.err(n, format!("Cannot use field [{name}] with unsupported type")),
+                    });
                 }
                 (E::Col(i), cols[i].ty)
             }
@@ -1433,6 +1527,9 @@ impl<'a> Ctx<'a> {
                     "long" => Fun::ToLong,
                     "integer" | "int" => Fun::ToInteger,
                     "boolean" | "bool" => Fun::ToBoolean,
+                    "datetime" | "date" => Fun::ToDatetime,
+                    "ip" => Fun::ToIp,
+                    "version" => Fun::ToVersion,
                     other => {
                         return Err(unsupported(format!(
                             "cast to [{other}] is not supported by this server"
@@ -1457,9 +1554,26 @@ impl<'a> Ctx<'a> {
                         (e, Ty::Boolean)
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
+                        let ((a, ta), (b, tb)) = (self.literal(l, (a, ta), tb)?, self.literal(r, (b, tb), ta)?);
+                        if (ta == Ty::UnsignedLong || tb == Ty::UnsignedLong)
+                            && ta != tb
+                            && (ta.numeric() || tb.numeric())
+                        {
+                            return Err(self.err(
+                                n,
+                                format!(
+                                    "first argument of [{}] is [{}] and second is [{}]. [unsigned_long] can only be operated on together with another [unsigned_long]",
+                                    self.text(n),
+                                    ta.name(),
+                                    tb.name()
+                                ),
+                            ));
+                        }
                         let ok = ta == Ty::Null
                             || tb == Ty::Null
                             || (ta.numeric() && tb.numeric())
+                            || (ta.string() && tb.string())
+                            || (ta.instant() && tb.instant())
                             || (ta == tb && !matches!(ta, Ty::GeoShape | Ty::Unsupported));
                         let ordered = !matches!(*op, "==" | "!=");
                         if !ok || (ordered && matches!(ta, Ty::GeoPoint | Ty::Geohash | Ty::Geotile | Ty::Geohex)) {
@@ -1478,6 +1592,12 @@ impl<'a> Ctx<'a> {
                             ));
                         }
                         (E::Cmp(op, Box::new(a), Box::new(b)), Ty::Boolean)
+                    }
+                    _ if ta == Ty::UnsignedLong && matches!(tb, Ty::UnsignedLong | Ty::Null)
+                        || tb == Ty::UnsignedLong && ta == Ty::Null =>
+                    {
+                        let t = Ty::UnsignedLong;
+                        (E::Arith(op, Box::new(a), Box::new(b), t), t)
                     }
                     _ => {
                         if !(ta.numeric() || ta == Ty::Null) || !(tb.numeric() || tb == Ty::Null) {
@@ -1529,6 +1649,41 @@ impl<'a> Ctx<'a> {
                 self.call(n, &lower, typed)?
             }
         })
+    }
+
+    /// A text of the query compared with a value of the type `other`: read as one of these.
+    fn literal(&self, n: &Node, (e, t): (E, Ty), other: Ty) -> EsResult<(E, Ty)> {
+        let E::Lit(V::S(s)) = &e else { return Ok((e, t)) };
+        if !matches!(n.ast, Ast::Str(_)) {
+            return Ok((e, t));
+        }
+        let (v, name) = match other {
+            Ty::Datetime | Ty::DateNanos => (
+                instant_of(s).map(V::I),
+                if other == Ty::Datetime {
+                    "DATETIME"
+                } else {
+                    "DATE_NANOS"
+                },
+            ),
+            Ty::Ip => (ip_of(s).map(V::S), "IP"),
+            Ty::Version => (Ok(V::S(crate::version::key(s))), "VERSION"),
+            Ty::Boolean => match s.to_ascii_lowercase().as_str() {
+                "true" => (Ok(V::B(true)), "BOOLEAN"),
+                "false" => (Ok(V::B(false)), "BOOLEAN"),
+                _ => (
+                    Err(format!(
+                        "Failed to parse value [{s}] as only [true] or [false] are allowed."
+                    )),
+                    "BOOLEAN",
+                ),
+            },
+            _ => return Ok((e, t)),
+        };
+        match v {
+            Ok(v) => Ok((E::Lit(v), other)),
+            Err(why) => Err(self.err(n, format!("Cannot convert string [{s}] to [{name}], error [{why}]"))),
+        }
     }
 
     fn kind(&self, t: Ty) -> &'static str {
@@ -1590,13 +1745,13 @@ impl<'a> Ctx<'a> {
         let (x, t, a) = args.into_iter().next().ok_or_else(|| self.err(n, "missing argument"))?;
         let out = match f {
             Fun::ToGeopoint => {
-                if !matches!(t, Ty::GeoPoint | Ty::Keyword | Ty::Null) {
+                if !matches!(t, Ty::GeoPoint | Ty::Keyword | Ty::Text | Ty::Null) {
                     return Err(self.type_err(n, "", &a, t, "geo_point or string"));
                 }
                 Ty::GeoPoint
             }
             Fun::ToGeoshape => {
-                if !matches!(t, Ty::GeoPoint | Ty::GeoShape | Ty::Keyword | Ty::Null) {
+                if !matches!(t, Ty::GeoPoint | Ty::GeoShape | Ty::Keyword | Ty::Text | Ty::Null) {
                     return Err(self.type_err(n, "", &a, t, "geo_point, geo_shape or string"));
                 }
                 Ty::GeoShape
@@ -1608,7 +1763,7 @@ impl<'a> Ctx<'a> {
                     Fun::ToGeotile => Ty::Geotile,
                     _ => Ty::Geohex,
                 };
-                if !matches!(t, Ty::Keyword | Ty::Long | Ty::Null) && t != want {
+                if !matches!(t, Ty::Keyword | Ty::Text | Ty::Long | Ty::Null) && t != want {
                     return Err(self.type_err(n, "", &a, t, &format!("{}, keyword, long or text", want.name())));
                 }
                 want
@@ -1617,14 +1772,50 @@ impl<'a> Ctx<'a> {
             Fun::ToLong => Ty::Long,
             Fun::ToInteger => Ty::Integer,
             Fun::ToBoolean => Ty::Boolean,
+            Fun::ToDatetime => {
+                if !(t.string() || t.numeric() || matches!(t, Ty::Datetime | Ty::DateNanos | Ty::Null)) {
+                    return Err(self.type_err(n, "", &a, t, "date_nanos or datetime or numeric or string"));
+                }
+                Ty::Datetime
+            }
+            Fun::ToIp => {
+                if !(t.string() || matches!(t, Ty::Ip | Ty::Null)) {
+                    return Err(self.type_err(n, "", &a, t, "ip or string"));
+                }
+                Ty::Ip
+            }
+            Fun::ToVersion => {
+                if !(t.string() || matches!(t, Ty::Version | Ty::Null)) {
+                    return Err(self.type_err(n, "", &a, t, "version or string"));
+                }
+                Ty::Version
+            }
             _ => unreachable!(),
         };
-        if matches!(f, Fun::ToDouble | Fun::ToLong | Fun::ToInteger | Fun::ToBoolean)
-            && !(t.numeric() || matches!(t, Ty::Keyword | Ty::Boolean | Ty::Null))
-        {
-            return Err(self.type_err(n, "", &a, t, "boolean, numeric or string"));
+        // (their values are keys, not texts)
+        if t == out && matches!(t, Ty::Ip | Ty::Version) {
+            return Ok((x, out));
         }
-        if f == Fun::ToString && matches!(t, Ty::Geohash | Ty::Geotile | Ty::Geohex) {
+        if t == Ty::DateNanos && f == Fun::ToLong {
+            return Err(unsupported("a [date_nanos] as nanoseconds"));
+        }
+        let of_date = t == Ty::Datetime && matches!(f, Fun::ToDouble | Fun::ToLong | Fun::ToInteger);
+        if !(of_date || t == Ty::UnsignedLong)
+            && matches!(f, Fun::ToDouble | Fun::ToLong | Fun::ToInteger | Fun::ToBoolean)
+            && !(t.numeric() || matches!(t, Ty::Keyword | Ty::Text | Ty::Boolean | Ty::Null))
+        {
+            let wanted = match f {
+                Fun::ToBoolean => "boolean or numeric or string",
+                _ => "boolean or counter_integer or counter_long or date_nanos or datetime or geohash or geohex or geotile or numeric or string",
+            };
+            return Err(self.type_err(n, "", &a, t, wanted));
+        }
+        if f == Fun::ToString
+            && matches!(
+                t,
+                Ty::Geohash | Ty::Geotile | Ty::Geohex | Ty::Datetime | Ty::DateNanos | Ty::Ip | Ty::Version
+            )
+        {
             return Ok((E::Fun(Fun::CellString(t), vec![x]), out));
         }
         Ok((E::Fun(f, vec![x]), out))
@@ -1643,6 +1834,9 @@ impl<'a> Ctx<'a> {
             "to_long" => simple(Fun::ToLong),
             "to_integer" => simple(Fun::ToInteger),
             "to_boolean" => simple(Fun::ToBoolean),
+            "to_datetime" => simple(Fun::ToDatetime),
+            "to_ip" => simple(Fun::ToIp),
+            "to_version" => simple(Fun::ToVersion),
             _ => None,
         };
         if let Some(f) = conv {
@@ -1837,7 +2031,13 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                     _ => x.checked_rem(y),
                 };
                 match r {
-                    Some(r) if *t == Ty::Long || (r >= i32::MIN as i64 && r <= i32::MAX as i64) => V::I(r),
+                    Some(r) if *t == Ty::UnsignedLong && r < 0 => V::Null,
+                    Some(r)
+                        if matches!(t, Ty::Long | Ty::UnsignedLong)
+                            || (r >= i32::MIN as i64 && r <= i32::MAX as i64) =>
+                    {
+                        V::I(r)
+                    }
                     _ => V::Null,
                 }
             }
@@ -1889,7 +2089,7 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             V::S(s) => match parse_wkt(s) {
                 Some(Shape::Point(lat, lon)) => V::P(lat, lon),
                 _ => {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Failed to parse WKT: {s}"));
+                    w.add("Failed to parse WKT: ", s, "");
                     V::Null
                 }
             },
@@ -1901,10 +2101,35 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             V::S(s) => match parse_wkt(s) {
                 Some(sh) => V::Shape(Box::new(sh)),
                 None => {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Failed to parse WKT: {s}"));
+                    w.add("Failed to parse WKT: ", s, "");
                     V::Null
                 }
             },
+            _ => V::Null,
+        },
+        Fun::ToDatetime => match &a[0] {
+            V::S(s) => match instant_of(s) {
+                Ok(ms) => V::I(ms),
+                Err(why) => {
+                    w.add("", &why, "");
+                    V::Null
+                }
+            },
+            V::D(d) => V::I(*d as i64),
+            v => v.clone(),
+        },
+        Fun::ToIp => match &a[0] {
+            V::S(s) => match ip_of(s) {
+                Ok(k) => V::S(k),
+                Err(why) => {
+                    w.add("", &why, "");
+                    V::Null
+                }
+            },
+            _ => V::Null,
+        },
+        Fun::ToVersion => match &a[0] {
+            V::S(s) => V::S(crate::version::key(s)),
             _ => V::Null,
         },
         Fun::ToString => V::S(match &a[0] {
@@ -1921,7 +2146,7 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             V::S(s) => match crate::geo::geohash_parse(s) {
                 Ok((cell, len)) => V::Cell(cell << 4 | len as u64),
                 Err(e) => {
-                    w.0.push(format!("java.lang.IllegalArgumentException: {e}"));
+                    w.add("", &e.to_string(), "");
                     V::Null
                 }
             },
@@ -1936,7 +2161,11 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
                     V::Cell((z as u64) << 58 | (x as u64) << 29 | y as u64)
                 }
                 _ => {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid geotile_grid hash string of {s}. Must be three integers in a form \"zoom/x/y\"."));
+                    w.add(
+                        "Invalid geotile_grid hash string of ",
+                        s,
+                        ". Must be three integers in a form \"zoom/x/y\".",
+                    );
                     V::Null
                 }
             },
@@ -1950,7 +2179,7 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             {
                 Some(c) => V::Cell(u64::from(c)),
                 None => {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid h3 address: {s}"));
+                    w.add("Invalid h3 address: ", s, "");
                     V::Null
                 }
             },
@@ -2009,7 +2238,11 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             let p = *p;
             let (cell, ty) = if f == Fun::StGeohex {
                 if !(0..=15).contains(&p) {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid geohex_grid precision of {p}. Must be between 0 and 15."));
+                    w.add(
+                        "Invalid geohex_grid precision of ",
+                        &p.to_string(),
+                        ". Must be between 0 and 15.",
+                    );
                     return V::Null;
                 }
                 let (Ok(res), Ok(ll)) = (h3o::Resolution::try_from(p as u8), h3o::LatLng::new(*lat, *lon)) else {
@@ -2018,13 +2251,21 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
                 (u64::from(ll.to_cell(res)), Ty::Geohex)
             } else if f == Fun::StGeohash {
                 if !(1..=12).contains(&p) {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid geohash_grid precision of {p}. Must be between 1 and 12."));
+                    w.add(
+                        "Invalid geohash_grid precision of ",
+                        &p.to_string(),
+                        ". Must be between 1 and 12.",
+                    );
                     return V::Null;
                 }
                 (geohash_value(*lat, *lon, p as u32), Ty::Geohash)
             } else {
                 if !(0..=29).contains(&p) {
-                    w.0.push(format!("java.lang.IllegalArgumentException: Invalid geotile_grid precision of {p}. Must be between 0 and 29."));
+                    w.add(
+                        "Invalid geotile_grid precision of ",
+                        &p.to_string(),
+                        ". Must be between 0 and 29.",
+                    );
                     return V::Null;
                 }
                 (geotile_value(*lat, *lon, p as u32), Ty::Geotile)
@@ -2058,7 +2299,7 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
         }
         Fun::CellString(ty) => match &a[0] {
             V::Cell(c) => V::S(cell_text(ty, *c)),
-            _ => V::Null,
+            v => written(ty).map_or(V::Null, |f| V::S(f(v))),
         },
         Fun::StEnvelope => match &a[0] {
             V::P(lat, lon) => V::Shape(Box::new(Shape::BBox(*lon, *lon, *lat, *lat))),
@@ -2123,6 +2364,7 @@ fn douglas_peucker(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
     keep[pts.len() - 1] = true;
     let mut stack = vec![(0, pts.len() - 1)];
     while let Some((i, j)) = stack.pop() {
+        crate::util::paced(j - i);
         let ((x0, y0), (x1, y1)) = (pts[i], pts[j]);
         let (dx, dy) = (x1 - x0, y1 - y0);
         let len2 = dx * dx + dy * dy;
@@ -2189,7 +2431,7 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
                     .flatten()
                     .all(|&(lo, la)| intersects(&Shape::Point(la, lo), &sb))
             }
-            (x, y) => crate::geo::shape_within(&x.rings(), &y.rings()),
+            (x, y) => crate::geo::shape_within(&x.rings(), &y.rings(), true),
         },
         Rel::Contains => match (&sa, &sb) {
             (s, Shape::Point(lat, lon)) => point_in(*lat, *lon, s),
@@ -2200,7 +2442,7 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
                     .flatten()
                     .all(|&(lo, la)| intersects(&sa, &Shape::Point(la, lo)))
             }
-            (x, y) => crate::geo::shape_within(&y.rings(), &x.rings()),
+            (x, y) => crate::geo::shape_within(&y.rings(), &x.rings(), false),
         },
     })
 }
@@ -2257,10 +2499,52 @@ enum Origin {
 /// (`EVAL b = a + a, c = b + b, ...`) double it each time.
 const MAX_INLINED: usize = 4_000;
 
+/// The columns the plan has had so far: they keep their places here when `KEEP`, `DROP` and `EVAL` move them.
+#[derive(Default)]
+struct Origins {
+    /// what each of them is made of, in terms of these places
+    all: Vec<Origin>,
+    /// the places of the columns there are now
+    now: Vec<usize>,
+}
+
+impl Origins {
+    /// An expression over the columns of now, over the places here.
+    fn placed(&self, e: &E) -> E {
+        let one = |x: &E| Box::new(self.placed(x));
+        crate::memgov::made(std::mem::size_of::<E>() + 16, "esql");
+        match e {
+            E::Lit(v) => E::Lit(v.copy()),
+            E::Col(i) => E::Col(self.now[*i]),
+            E::Fun(f, a) => E::Fun(*f, a.iter().map(|x| self.placed(x)).collect()),
+            E::Cmp(op, a, b) => E::Cmp(op, one(a), one(b)),
+            E::And(a, b) => E::And(one(a), one(b)),
+            E::Or(a, b) => E::Or(one(a), one(b)),
+            E::Not(a) => E::Not(one(a)),
+            E::Neg(a) => E::Neg(one(a)),
+            E::Arith(op, a, b, t) => E::Arith(op, one(a), one(b), *t),
+            E::IsNull(a, n) => E::IsNull(one(a), *n),
+        }
+    }
+    fn add(&mut self, e: &E) {
+        let e = self.placed(e);
+        self.now.push(self.all.len());
+        self.all.push(Origin::Expr(e));
+    }
+    fn keep(&mut self, keep: &[usize]) {
+        self.now = keep.iter().map(|&i| self.now[i]).collect();
+    }
+}
+
 /// Replaces columns defined by `EVAL` with their expressions, so that a condition on them can be pushed. `None`: the
 /// result would be too large.
-fn inline(e: &E, origins: &[Origin]) -> Option<E> {
-    inline_in(e, origins, &|i| Some(E::Col(i)), &Cell::new(MAX_INLINED))
+fn inline(e: &E, origins: &Origins) -> Option<E> {
+    inline_in(
+        &origins.placed(e),
+        &origins.all,
+        &|i| Some(E::Col(i)),
+        &Cell::new(MAX_INLINED),
+    )
 }
 
 /// `field`: what the column of a field becomes.
@@ -2295,12 +2579,12 @@ fn inline_in(e: &E, origins: &[Origin], field: &dyn Fn(usize) -> Option<E>, left
 /// [`inline`] for the native executor: also columns that are fields become the field's position among the
 /// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` also when a
 /// column is a field the source does not read.
-fn inline_src(e: &E, origins: &[Origin], src: &[(String, Ty)]) -> Option<E> {
-    let field = |i: usize| match &origins[i] {
+fn inline_src(e: &E, origins: &Origins, src: &[(String, Ty)]) -> Option<E> {
+    let field = |i: usize| match &origins.all[i] {
         Origin::Field(f) => src.iter().position(|(n, _)| n == f).map(E::Col),
         Origin::Expr(_) => None,
     };
-    inline_in(e, origins, &field, &Cell::new(MAX_INLINED))
+    inline_in(&origins.placed(e), &origins.all, &field, &Cell::new(MAX_INLINED))
 }
 
 fn conjuncts(e: E, out: &mut Vec<E>) {
@@ -2655,9 +2939,72 @@ struct Plan {
     cols: Vec<Col>,
     /// the steps up to the first blocking one, as the native executor reads them
     native: native::Steps,
+    /// the fields of the source without values
+    missing: Missing,
 }
 
-fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Vec<Col>)> {
+impl Plan {
+    /// Which columns of the source anything of the plan looks at.
+    fn used(&self) -> Vec<bool> {
+        fn mark(e: &E, used: &mut [bool]) {
+            match e {
+                E::Lit(_) => {}
+                E::Col(i) => used[*i] = true,
+                E::Fun(_, a) => a.iter().for_each(|x| mark(x, used)),
+                E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => {
+                    mark(a, used);
+                    mark(b, used);
+                }
+                E::Not(a) | E::Neg(a) | E::IsNull(a, _) => mark(a, used),
+            }
+        }
+        // the columns that go into each step
+        let mut width = self.source.as_ref().map_or(self.row.len(), |(_, fields)| fields.len());
+        let mut widths = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            widths.push(width);
+            width = match step {
+                Step::Eval(es) => width + es.len(),
+                Step::Project(keep) => keep.len(),
+                Step::Stats(aggs, groups) => aggs.len() + groups.len(),
+                _ => width,
+            };
+        }
+        // from the last step to the first: what comes out of a step tells what has to go into it
+        let mut used = vec![true; width];
+        for (step, width) in self.steps.iter().zip(widths).rev() {
+            match step {
+                Step::Project(keep) => {
+                    let mut before = vec![false; width];
+                    for (from, u) in keep.iter().zip(&used) {
+                        before[*from] |= *u;
+                    }
+                    used = before;
+                }
+                Step::Eval(es) => {
+                    let made = used.split_off(width);
+                    for (e, _) in es.iter().zip(made).filter(|(_, u)| *u) {
+                        mark(e, &mut used);
+                    }
+                }
+                Step::Where(e) => mark(e, &mut used),
+                Step::Limit(_) => {}
+                Step::LimitBy(_, keys) => keys.iter().for_each(|k| mark(k, &mut used)),
+                Step::Sort(keys) => keys.iter().for_each(|k| mark(&k.0, &mut used)),
+                Step::Stats(aggs, groups) => {
+                    used = vec![false; width];
+                    groups.iter().for_each(|g| mark(g, &mut used));
+                    aggs.iter()
+                        .filter_map(|a| a.arg.as_ref())
+                        .for_each(|a| mark(a, &mut used));
+                }
+            }
+        }
+        used
+    }
+}
+
+fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Missing)> {
     let expr = names.join(",");
     let named = match crate::scope::narrow(srv, "POST", "_query", Some(&expr)) {
         // (nothing but names the caller may not read: they do not exist for it)
@@ -2676,7 +3023,7 @@ fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Ve
             name: "<no-fields>".into(),
             ty: Ty::Null,
         };
-        return Ok((expr, vec![none]));
+        return Ok((expr, vec![none], Missing::new()));
     }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
         if e.typ == "index_not_found_exception" {
@@ -2692,30 +3039,94 @@ fn field_cols(srv: &Server, names: &[String], src: &str) -> EsResult<(String, Ve
             format!("Unknown index [{expr}]"),
         ));
     }
-    let mut types: crate::btree::BTreeMap<String, Ty> = crate::btree::BTreeMap::new();
+    // name → its types and the indices that have it so
+    let mut types: crate::btree::BTreeMap<String, Vec<(Ty, String, Vec<&str>)>> = Default::default();
     for i in indices.iter() {
         let m = i.mapping();
+        let below = |path: &str, mut objects: Box<dyn Iterator<Item = &String> + '_>| {
+            objects.any(|o| path.strip_prefix(o.as_str()).is_some_and(|r| r.starts_with('.')))
+        };
+        let mut had = |path: &str, ty: Ty, name: &str| {
+            if below(path, Box::new(m.nested.keys())) || below(path, Box::new(m.flattened.iter())) {
+                return;
+            }
+            let of = types.entry(path.to_string()).or_default();
+            // (types that are read as one are one, but for those without values)
+            match of
+                .iter_mut()
+                .find(|(t, n, _)| *t == ty && (ty != Ty::Unsupported || n == name))
+            {
+                Some((_, _, names)) => names.push(&i.name),
+                None => of.push((ty, name.to_string(), vec![&i.name])),
+            }
+        };
         for (path, f) in m.fields.iter() {
-            let t = Ty::of_mapping(f.type_name());
-            match types.get(path) {
-                Some(old) if *old != t => {
-                    types.insert(path.clone(), Ty::Unsupported);
-                }
-                _ => {
-                    types.insert(path.clone(), t);
-                }
+            let name = f.type_name();
+            if !f.hidden && !path.contains('#') {
+                let ty = if f.shingle != 0 {
+                    Ty::Unsupported
+                } else {
+                    Ty::of_mapping(name)
+                };
+                had(path, ty, name);
+            }
+        }
+        for (path, d) in m.declared.iter().filter(|(p, _)| !m.fields.contains_key(*p)) {
+            let name = d.get("type").and_then(|t| t.as_str());
+            if let Some(name) = name.filter(|n| !matches!(*n, "object" | "nested" | "alias")) {
+                had(path, Ty::Unsupported, name);
             }
         }
     }
-    let _ = src;
-    Ok((expr, types.into_iter().map(|(name, ty)| Col { name, ty }).collect()))
+    let mut missing = Missing::new();
+    let mut cols = Vec::with_capacity(types.len());
+    for (name, mut of) in types {
+        let ty = match &of[..] {
+            [(ty, declared, _)] => {
+                if *ty == Ty::Unsupported {
+                    let lacks = match READ_ELSEWHERE.contains(&declared.as_str()) {
+                        true => Lacks::Here(declared.clone()),
+                        false => Lacks::Type(declared.clone()),
+                    };
+                    missing.insert(name.clone(), lacks);
+                }
+                *ty
+            }
+            _ => {
+                of.sort_by(|a, b| a.1.cmp(&b.1));
+                let each: Vec<String> = of
+                    .iter()
+                    .map(|(_, t, i)| format!("[{t}] in [{}]", i.join(", ")))
+                    .collect();
+                let how = format!("mapped as [{}] incompatible types: {}", of.len(), each.join(", "));
+                missing.insert(name.clone(), Lacks::Ambiguous(how));
+                Ty::Unsupported
+            }
+        };
+        cols.push(Col { name, ty });
+    }
+    Ok((expr, cols, missing))
+}
+
+/// The types Elasticsearch has values of in ES|QL and this server has not.
+const READ_ELSEWHERE: [&str; 6] = [
+    "aggregate_metric_double",
+    "date_range",
+    "dense_vector",
+    "flattened",
+    "histogram",
+    "shape",
+];
+
+fn not_read(name: &str, declared: &str) -> EsError {
+    unsupported(format!("field [{name}] of type [{declared}]"))
 }
 
 fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsResult<Plan> {
-    let cx = Ctx { src };
+    let mut missing = Missing::new();
     let mut it = cmds.into_iter();
     let mut cols: Vec<Col>;
-    let mut origins: Vec<Origin>;
+    let mut origins = Origins::default();
     let mut p = Plan {
         source: None,
         row: vec![],
@@ -2723,17 +3134,21 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
         steps: vec![],
         cols: vec![],
         native: native::Steps::default(),
+        missing: Missing::new(),
     };
     p.native.extra_filter = !p.filter.is_empty();
     match it.next() {
         Some(Cmd::From(names)) => {
-            let (expr, fc) = field_cols(srv, &names, src)?;
-            origins = fc.iter().map(|c| Origin::Field(c.name.clone())).collect();
+            let (expr, fc, without) = field_cols(srv, &names)?;
+            missing = without;
+            origins.now = (0..fc.len()).collect();
+            origins.all = fc.iter().map(|c| Origin::Field(c.name.clone())).collect();
             p.source = Some((expr, fc.iter().map(|c| (c.name.clone(), c.ty)).collect()));
             cols = fc;
         }
         Some(Cmd::Row(fields)) => {
             cols = vec![];
+            let cx = Ctx { src, missing: &missing };
             let mut w = Warnings::default();
             for f in fields {
                 let (e, t) = cx.compile(&f.expr, &cols)?;
@@ -2746,10 +3161,12 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 cols.push(Col { name, ty: t });
                 p.row.push(v);
             }
-            origins = vec![];
         }
         _ => return Err(unsupported("query without a source command")),
     }
+    let cx = Ctx { src, missing: &missing };
+    // whether the query limits its rows itself
+    let mut limited = false;
     // while the plan reads the index row for row, conditions may still go into the search
     let mut pushable = p.source.is_some();
     // columns made by EVAL
@@ -2772,8 +3189,9 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                     if let Some(x) = inline(&e, &origins) {
                         conjuncts(x, &mut cs);
                     }
-                    for c in &cs {
-                        if let Some(q) = push(&fold(c.clone()), &origins) {
+                    // (a LIMIT counts the rows before a condition after it: it must get them all)
+                    for c in cs.iter().filter(|_| !p.native.limit_first) {
+                        if let Some(q) = push(&fold(c.clone()), &origins.all) {
                             p.filter.push(q);
                         }
                     }
@@ -2813,14 +3231,14 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                             Some(x) => p.native.evals.push(fold(x)),
                             None => p.native.opaque = true,
                         }
-                        origins.push(Origin::Expr(e));
+                        origins.add(&e);
                     }
                     p.steps.push(Step::Eval(std::mem::take(&mut exprs)));
                     if let Some(old) = cols[..cols.len() - 1].iter().position(|c| c.name == name) {
                         let keep: Vec<usize> = (0..cols.len()).filter(|&i| i != old).collect();
                         cols.remove(old);
                         if pushable {
-                            origins.remove(old);
+                            origins.now.remove(old);
                         }
                         p.steps.push(Step::Project(keep));
                     }
@@ -2900,9 +3318,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                                 }
                             }
                             _ => {
-                                if !(t.numeric() || matches!(t, Ty::Keyword | Ty::Boolean)) {
+                                if t.spatial() || matches!(t, Ty::Geohash | Ty::Geotile | Ty::Geohex) {
                                     return Err(cx.err(&a.expr, format!("argument of [{}] must be [representable except unsigned_long and spatial types], found value [{}] type [{}]", cx.text(&a.expr), cx.text(&args[0]), t.name())));
                                 }
+                                let t = if t == Ty::Text { Ty::Keyword } else { t };
                                 (if lower == "min" { AggKind::Min } else { AggKind::Max }, e, t)
                             }
                         }
@@ -2975,7 +3394,8 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 if pushable {
                     p.native.limit_first = true;
                 }
-                p.steps.push(Step::Limit(n.min(MAX_LIMIT)));
+                limited = true;
+                p.steps.push(Step::Limit(n));
             }
             Cmd::LimitBy(n, exprs) => {
                 // (rows are counted per group in their order: nothing after it can be pushed below it)
@@ -3007,7 +3427,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 keep.sort_by_key(|&i| place[i]);
                 cols = keep.iter().map(|&i| cols[i].clone()).collect();
                 if pushable {
-                    origins = keep.iter().map(|&i| origins[i].clone()).collect();
+                    origins.keep(&keep);
                 }
                 p.steps.push(Step::Project(keep));
             }
@@ -3026,16 +3446,18 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
                 let keep: Vec<usize> = (0..cols.len()).filter(|&i| !dropped[i]).collect();
                 cols = keep.iter().map(|&i| cols[i].clone()).collect();
                 if pushable {
-                    origins = keep.iter().map(|&i| origins[i].clone()).collect();
+                    origins.keep(&keep);
                 }
                 p.steps.push(Step::Project(keep));
             }
             Cmd::From(_) | Cmd::Row(_) => return Err(unsupported("a source command after the first")),
         }
     }
-    // the default limit, at the end
-    p.steps.push(Step::Limit(DEFAULT_LIMIT));
+    // the limit of a query without one, or the most any query gives
+    p.steps
+        .push(Step::Limit(if limited { MAX_LIMIT } else { DEFAULT_LIMIT }));
     p.cols = cols;
+    p.missing = missing;
     Ok(p)
 }
 
@@ -3320,6 +3742,7 @@ impl<'a> Exec<'a> {
                     }
                     let (r, w, _) = ex.finish()?;
                     self.w.0.extend(w.0);
+                    self.w.0.truncate(Warnings::MOST);
                     let _ = (aggs, groups);
                     rows = r;
                 }
@@ -3403,67 +3826,86 @@ fn sort_rows(rows: &mut [Vec<V>], keys: &[(E, bool, bool)], w: &mut Warnings) {
     }
 }
 
-/// The value of a field of a document's `_source`.
-fn source_value(src: &J, path: &str, ty: Ty) -> EsResult<V> {
-    let mut v = src.get(path);
-    if v.is_none() {
-        let mut cur = Some(src);
-        for part in path.split('.') {
-            cur = cur.and_then(|c| c.get(part));
+/// A date of a query, in milliseconds.
+fn instant_of(s: &str) -> Result<i64, String> {
+    const FORMAT: &str = "strict_date_optional_time";
+    crate::index::parse_date_as(&J::String(s.to_string()), FORMAT)
+        .ok_or_else(|| format!("failed to parse date field [{s}] with format [{FORMAT}]"))
+}
+
+/// The key of an address of a query.
+fn ip_of(s: &str) -> Result<String, String> {
+    crate::ip::parse(s)
+        .map(|a| crate::ip::key(&a))
+        .ok_or_else(|| format!("'{s}' is not an IP string literal."))
+}
+
+/// The value of a field in a document as the index has it: with `null_value`, `copy_to` and the parent of a
+/// multi-field, after the normalizer, in the precision of its type.
+fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> EsResult<V> {
+    let Some(f) = r.mapping.get(name) else {
+        return Ok(V::Null);
+    };
+    let multi = || unsupported(format!("multi-valued field [{name}] is not supported by this server"));
+    if ty.spatial() {
+        let mut raw = Vec::new();
+        for path in crate::present::paths(r.mapping, f) {
+            crate::hitfields::source_holders(src, path, &mut raw);
         }
-        v = cur;
-    }
-    let Some(v) = v else { return Ok(V::Null) };
-    let multi = || unsupported(format!("multi-valued field [{path}] is not supported by this server"));
-    Ok(match ty {
-        Ty::GeoPoint => {
-            if let J::Array(a) = v {
-                if a.first().is_some_and(|x| !x.is_number()) {
-                    if a.len() == 1 {
-                        return source_value(&json!({"x": a[0]}), "x", ty);
-                    }
-                    return Err(multi());
-                }
-            }
-            match crate::geo::parse_point(v) {
-                Some((lat, lon)) => V::P(lat, lon),
-                None => V::Null,
-            }
-        }
-        Ty::GeoShape => match v {
-            J::Null => V::Null,
-            J::Array(a) if a.len() == 1 => return source_value(&json!({"x": a[0]}), "x", ty),
-            J::Array(a) if a.is_empty() => V::Null,
-            J::Array(_) => return Err(multi()),
-            _ => match shape_of_source(v) {
-                Some(sh) => V::Shape(Box::new(sh)),
-                None => {
-                    return Err(unsupported(format!(
-                        "the geo_shape value of [{path}] is not supported in ES|QL by this server (only points, polygons, multipolygons and envelopes)"
-                    )))
-                }
+        raw.retain(|v| !v.is_null());
+        return match raw[..] {
+            [] => match &f.null_value {
+                Some(v) => source_value(&json!({"x": v}), name, ty),
+                None => Ok(V::Null),
             },
-        },
-        _ => match v {
-            J::Null => V::Null,
-            J::Array(a) if a.len() == 1 => return source_value(&json!({"x": a[0]}), "x", ty),
-            J::Array(a) if a.is_empty() => V::Null,
-            J::Array(_) => return Err(multi()),
-            J::Bool(b) if ty == Ty::Boolean => V::B(*b),
-            J::String(s) if ty == Ty::Boolean => V::B(s == "true"),
-            J::Number(n) if matches!(ty, Ty::Long | Ty::Integer) => n
-                .as_i64()
-                .map(V::I)
-                .unwrap_or_else(|| V::I(n.as_f64().unwrap_or(0.0) as i64)),
-            J::String(s) if matches!(ty, Ty::Long | Ty::Integer) => {
-                s.parse::<f64>().map(|d| V::I(d as i64)).unwrap_or(V::Null)
+            [v] => source_value(&json!({"x": v}), name, ty),
+            _ => Err(multi()),
+        };
+    }
+    let format = ty.instant().then_some("epoch_millis");
+    // (a text has no doc values: the words as they were written)
+    let mut vals = crate::present::values(r, f, src, format, ty != Ty::Text);
+    if vals.len() > 1 {
+        return Err(multi());
+    }
+    let whole = |v: &J| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+    Ok(match (ty, vals.pop()) {
+        (_, None | Some(J::Null)) => V::Null,
+        (Ty::Boolean, Some(v)) => V::B(v == J::Bool(true) || v == 1 || v == "true"),
+        (Ty::Double, Some(v)) => v.as_f64().map_or(V::Null, V::D),
+        (Ty::Ip, Some(J::String(s))) => ip_of(&s).map_or(V::Null, V::S),
+        (Ty::Version, Some(J::String(s))) => V::S(crate::version::key(&s)),
+        (Ty::Keyword | Ty::Text, Some(J::String(s))) => V::S(s),
+        (Ty::Keyword | Ty::Text, Some(v)) => V::S(v.to_string()),
+        (_, Some(v)) => whole(&v).map_or(V::Null, V::I),
+    })
+}
+
+/// A point or a shape as `_source` has it.
+fn source_value(src: &J, name: &str, ty: Ty) -> EsResult<V> {
+    let v = &src["x"];
+    let multi = || unsupported(format!("multi-valued field [{name}] is not supported by this server"));
+    if ty == Ty::GeoPoint {
+        return Ok(match v {
+            J::Array(a) if a.first().is_some_and(|x| !x.is_number()) => match &a[..] {
+                [one] => return source_value(&json!({"x": one}), name, ty),
+                _ => return Err(multi()),
+            },
+            v => crate::geo::parse_point(v).map_or(V::Null, |(lat, lon)| V::P(lat, lon)),
+        });
+    }
+    Ok(match v {
+        J::Null => V::Null,
+        J::Array(a) if a.len() == 1 => return source_value(&json!({"x": a[0]}), name, ty),
+        J::Array(a) if a.is_empty() => V::Null,
+        J::Array(_) => return Err(multi()),
+        _ => match shape_of_source(v) {
+            Some(sh) => V::Shape(Box::new(sh)),
+            None => {
+                return Err(unsupported(format!(
+                    "the geo_shape value of [{name}] is not supported in ES|QL by this server (only points, polygons, multipolygons and envelopes)"
+                )))
             }
-            J::Number(n) if ty == Ty::Double => V::D(n.as_f64().unwrap_or(0.0)),
-            J::String(s) if ty == Ty::Double => s.parse().map(V::D).unwrap_or(V::Null),
-            J::String(s) if ty == Ty::Keyword => V::S(s.clone()),
-            J::Number(n) if ty == Ty::Keyword => V::S(n.to_string()),
-            J::Bool(b) if ty == Ty::Keyword => V::S(b.to_string()),
-            _ => V::Null,
         },
     })
 }
@@ -3500,10 +3942,30 @@ fn shape_of_source(v: &J) -> Option<Shape> {
     })
 }
 
+/// How the values of a type that keeps them in another form are written.
+fn written(ty: Ty) -> Option<fn(&V) -> String> {
+    fn date(v: &V, format: &str) -> String {
+        let V::I(ms) = v else { return String::new() };
+        crate::datemath::format_date(Some(format), *ms, &crate::tz::Zone::UTC)
+    }
+    fn text(v: &V, of: fn(&str) -> String) -> String {
+        let V::S(k) = v else { return String::new() };
+        of(k)
+    }
+    Some(match ty {
+        Ty::Datetime => |v| date(v, "strict_date_optional_time"),
+        Ty::DateNanos => |v| date(v, "strict_date_optional_time_nanos"),
+        Ty::Ip => |v| text(v, crate::ip::key_text),
+        Ty::Version => |v| text(v, crate::version::text),
+        _ => return None,
+    })
+}
+
 fn render(v: &V, ty: Ty) -> J {
     // (a point of a shape is written with some 40 characters)
     crate::memgov::made(v.heap() * if matches!(v, V::Shape(_)) { 3 } else { 1 }, "esql");
     match v {
+        V::S(_) | V::I(_) if written(ty).is_some() => written(ty).map_or(J::Null, |f| J::String(f(v))),
         V::Null => J::Null,
         V::B(b) => J::Bool(*b),
         V::I(i) => json!(i),
@@ -3536,6 +3998,15 @@ fn now_ms() -> i64 {
 }
 
 pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
+    /// What looks at the clock is work on a few values that may be very large (shapes of many points), not on many rows.
+    const MOST: std::time::Duration = std::time::Duration::from_secs(600);
+    crate::util::finished_by(std::time::Instant::now() + MOST, || answer(srv, req)).unwrap_or_else(|| {
+        let reason = format!("the query took longer than [{}s]", MOST.as_secs());
+        Err(EsError::new(429, "timeout_exception", reason))
+    })
+}
+
+fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
     if let Some(f) = req.param("format") {
         if f != "json" {
             return Err(unsupported(format!(
@@ -3596,9 +4067,21 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     .query()?;
     crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "esql"}));
     let c = crate::obs::clock(&trace);
-    let p = plan(srv, query, cmds, o.get("filter").cloned())?;
+    let mut p = plan(srv, query, cmds, o.get("filter").cloned())?;
     crate::obs::stage(&trace, 0, "plan", c, || J::Null);
     let c_exec = crate::obs::clock(&trace);
+    // the fields nothing looks at are not read: neither what they have nor how many values matters
+    let used = p.used();
+    if let Some((_, fields)) = &mut p.source {
+        for (i, (name, ty)) in fields.iter_mut().enumerate() {
+            if !used.get(i).copied().unwrap_or(false) {
+                *ty = Ty::Unsupported;
+            } else if let Some(Lacks::Here(t)) = p.missing.get(name) {
+                return Err(not_read(name, t));
+            }
+        }
+    }
+    let p = p;
     let mut ex = Exec::new(&p.steps);
     let mut documents = 0u64;
     let mut values = 0u64;
@@ -3621,44 +4104,78 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             } else {
                 json!({"bool": {"filter": p.filter}})
             };
-            let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
-            let search = json!({"query": query, "_source": names});
-            let mut err = None;
-            crate::byquery::scan(srv, index, &[], search, PAGE, |hits| {
-                for h in hits {
-                    let src = match &h["_source"] {
-                        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                        }
-                        v => v.clone(),
-                    };
-                    let mut row = Vec::with_capacity(fields.len());
-                    for (name, ty) in fields {
-                        if *ty == Ty::Unsupported {
-                            row.push(V::Null);
-                            continue;
-                        }
-                        match source_value(&src, name, *ty) {
-                            Ok(v) => {
-                                if !v.is_null() {
-                                    values += 1;
-                                }
-                                row.push(v)
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    documents += 1;
-                    ex.push(row);
-                    if ex.done {
-                        return Ok(false);
-                    }
+            // the indices by name, and what of a document the fields are read from
+            let indices: HashMap<String, (Arc<Index>, Arc<crate::mapping::Mapping>)> = srv
+                .cat()
+                .resolve(index, true)?
+                .into_iter()
+                .map(|i| {
+                    let m = i.mapping();
+                    (i.name.clone(), (i, m))
+                })
+                .collect();
+            let mut names = std::collections::HashSet::new();
+            for (_, m) in indices.values() {
+                let read = fields.iter().filter(|(_, t)| *t != Ty::Unsupported);
+                for f in read.filter_map(|(n, _)| m.get(n)) {
+                    names.extend(crate::present::paths(m, f));
                 }
-                Ok(true)
-            })?;
+            }
+            let source = if names.is_empty() { J::Bool(false) } else { json!(names) };
+            let search = json!({"query": query, "_source": source});
+            let mut err = None;
+            crate::byquery::scan(
+                srv,
+                index,
+                &[],
+                search,
+                PAGE,
+                |_| true,
+                |hits| {
+                    for h in hits {
+                        let src = match &h["_source"] {
+                            J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+                                serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                            }
+                            v => v.clone(),
+                        };
+                        // (an index made since then has nothing the plan knows of)
+                        let Some((index, mapping)) = h["_index"].as_str().and_then(|n| indices.get(n)) else {
+                            continue;
+                        };
+                        let reader = crate::present::Reader {
+                            mapping,
+                            analyzers: &index.analyzers,
+                            index: &index.name,
+                        };
+                        let mut row = Vec::with_capacity(fields.len());
+                        for (name, ty) in fields {
+                            if *ty == Ty::Unsupported {
+                                row.push(V::Null);
+                                continue;
+                            }
+                            match field_value(&reader, name, *ty, &src) {
+                                Ok(v) => {
+                                    if !v.is_null() {
+                                        values += 1;
+                                    }
+                                    row.push(v)
+                                }
+                                Err(e) => {
+                                    err = Some(e);
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        documents += 1;
+                        ex.push(row);
+                        if ex.done {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
             if let Some(e) = err {
                 return Err(e);
             }
@@ -3675,7 +4192,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     let columns: Vec<J> = p
         .cols
         .iter()
-        .map(|c| json!({"name": c.name, "type": c.ty.name()}))
+        .map(|c| json!({"name": c.name, "type": c.ty.column()}))
         .collect();
     let values_json: Vec<J> = if columnar {
         (0..p.cols.len())
@@ -3711,7 +4228,7 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
             "Warning".into(),
             format!("299 Elasticsearch-9.5.7 \"Line {l}:{c}: evaluation of an expression failed, treating result as null. Only first 20 failures recorded.\""),
         ));
-        for m in warnings.0.iter().take(20) {
+        for m in warnings.0.iter() {
             resp.headers.push((
                 "Warning".into(),
                 format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(m)),

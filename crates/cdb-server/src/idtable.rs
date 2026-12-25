@@ -166,7 +166,13 @@ pub struct IdWriter {
     rowbits: u32,
     vers: ForWriter,
     seqs: ForWriter,
+    /// stretches of [`NEAR`] slots that are all taken, and the stretch to go on with
+    full: HashMap<usize, usize>,
 }
+
+/// Slots looked at one after another in a table that ids are spread over as they should be. Ids may be chosen so that they
+/// all have places side by side: what comes there does not walk past all of them.
+const NEAR: usize = 128;
 
 impl IdWriter {
     pub fn create(storage: &dyn Storage, path: &str, rows: usize) -> EsResult<IdWriter> {
@@ -184,6 +190,7 @@ impl IdWriter {
             rowbits: row_bits(rows),
             vers: ForWriter::new(),
             seqs: ForWriter::new(),
+            full: HashMap::new(),
         })
     }
 
@@ -236,8 +243,14 @@ impl IdWriter {
         let h = slot_hash(id);
         let cap = self.table.len();
         let mut s = home(h, cap);
+        let mut steps = 0;
         while self.table[s] != 0 {
             s = if s + 1 == cap { 0 } else { s + 1 };
+            steps += 1;
+            if steps == NEAR {
+                s = self.free_after(s);
+                break;
+            }
         }
         self.table[s] = fingerprint(h, self.rowbits) | (self.n as u32 + 1);
         self.vers.vals.push(version);
@@ -250,6 +263,35 @@ impl IdWriter {
             self.flush_vers()?;
         }
         Ok(())
+    }
+
+    /// The first free slot from `s` on.
+    #[cold]
+    fn free_after(&mut self, s: usize) -> usize {
+        let cap = self.table.len();
+        let free = |t: &[u32], from: usize, to: usize| (from..to).find(|i| t[*i] == 0);
+        let blocks = cap.div_ceil(NEAR);
+        let end = |b: usize| ((b + 1) * NEAR).min(cap);
+        let first = s / NEAR;
+        if let Some(i) = free(&self.table, s, end(first)) {
+            return i;
+        }
+        let (mut b, mut passed) = ((first + 1) % blocks, Vec::new());
+        // (there is one: the table has more slots than rows)
+        loop {
+            passed.push(b);
+            if let Some(&next) = self.full.get(&b) {
+                b = next;
+            } else if let Some(i) = free(&self.table, b * NEAR, end(b)) {
+                passed.pop();
+                for p in passed {
+                    self.full.insert(p, b);
+                }
+                return i;
+            } else {
+                b = (b + 1) % blocks;
+            }
+        }
     }
 
     pub fn finish(mut self) -> EsResult<()> {
@@ -388,6 +430,29 @@ pub struct MappedIds {
     vers_dir: usize,
     seqs_dir: usize,
     table_at: usize,
+    /// the long runs of taken slots that a search met
+    crowds: cdb_common::sync::RwLock<Vec<Arc<Crowd>>>,
+}
+
+/// Taken slots side by side, far more than there are where ids are spread as they should be: ids may be chosen so.
+struct Crowd {
+    /// its first slot, and how many there are (it may go on at the beginning of the table)
+    start: usize,
+    len: usize,
+    /// nobody outside knows it
+    seed: std::collections::hash_map::RandomState,
+    /// (hash of the id, row), sorted
+    rows: Vec<(u32, u32)>,
+}
+
+impl Crowd {
+    /// Slots of one search after which it is one.
+    const LONG: usize = 4096;
+
+    fn hash(&self, id: &[u8]) -> u32 {
+        use std::hash::BuildHasher;
+        self.seed.hash_one(id) as u32
+    }
 }
 
 impl MappedIds {
@@ -414,6 +479,7 @@ impl MappedIds {
             return Err(bad());
         }
         Ok(MappedIds {
+            crowds: Default::default(),
             map,
             rows,
             cap,
@@ -502,9 +568,17 @@ impl MappedIds {
             (1u32 << self.rowbits) - 1
         };
         let bytes = self.bytes();
-        let mut s = home(h, self.cap);
+        let at = home(h, self.cap);
+        if let Some(c) = self.crowd_of(at) {
+            return self.in_crowd(&c, id);
+        }
+        let mut s = at;
         let mut buf = Vec::new();
-        for _ in 0..self.cap {
+        let mut others = 0;
+        for step in 0..self.cap {
+            if others == NEAR || step == Crowd::LONG {
+                return self.in_crowd(&self.new_crowd(at), id);
+            }
             let v = u32_at(bytes, self.table_at + s * 4);
             if v == 0 {
                 return None;
@@ -514,11 +588,82 @@ impl MappedIds {
                 if self.id_into(row as usize, &mut buf) && buf == id {
                     return Some(row);
                 }
+                others += 1;
             }
             s = if s + 1 == self.cap { 0 } else { s + 1 };
         }
         None
     }
+}
+
+impl MappedIds {
+    fn crowd_of(&self, slot: usize) -> Option<Arc<Crowd>> {
+        let all = self.crowds.read().unwrap_or_else(|p| p.into_inner());
+        let has = |c: &&Arc<Crowd>| (slot + self.cap - c.start) % self.cap < c.len;
+        all.iter().find(has).cloned()
+    }
+
+    /// The run of taken slots around `at`, with its rows by another hash.
+    #[cold]
+    fn new_crowd(&self, at: usize) -> Arc<Crowd> {
+        let bytes = self.bytes();
+        let slot = |s: usize| u32_at(bytes, self.table_at + s * 4);
+        let before = (1..self.cap)
+            .take_while(|i| slot((at + self.cap - i) % self.cap) != 0)
+            .count();
+        let start = (at + self.cap - before) % self.cap;
+        let taken = (0..self.cap)
+            .map(|i| slot((start + i) % self.cap))
+            .take_while(|v| *v != 0);
+        let rmask = if self.rowbits >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << self.rowbits) - 1
+        };
+        let mut c = Crowd {
+            start,
+            len: 0,
+            seed: Default::default(),
+            rows: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        for v in taken {
+            crate::util::paced(1);
+            c.len += 1;
+            let row = (v & rmask).wrapping_sub(1);
+            if self.id_into(row as usize, &mut buf) {
+                c.rows.push((c.hash(&buf), row));
+            }
+        }
+        c.rows.sort_unstable();
+        let c = Arc::new(c);
+        let mut all = self.crowds.write().unwrap_or_else(|p| p.into_inner());
+        if all.iter().all(|o| o.start != start) {
+            all.push(c.clone());
+        }
+        c
+    }
+
+    fn in_crowd(&self, c: &Crowd, id: &[u8]) -> Option<u32> {
+        let h = c.hash(id);
+        let from = c.rows.partition_point(|r| r.0 < h);
+        let mut buf = Vec::new();
+        let same = c.rows[from..].iter().take_while(|r| r.0 == h).map(|r| r.1);
+        same.into_iter()
+            .find(|r| self.id_into(*r as usize, &mut buf) && buf == id)
+    }
+}
+
+/// What was read of an id file of the first version. Where that fails nobody may go on as if the id was not there: a
+/// document would be made a second time.
+fn read_or_end<T>(r: EsResult<T>, else_: T) -> T {
+    r.unwrap_or_else(|e| {
+        cdb_common::log!(Module::Core, Level::Error, "an id file cannot be read"; error = e.reason.as_str());
+        if crate::memgov::may_raise() {
+            crate::memgov::raise(e);
+        }
+        else_
+    })
 }
 
 fn u64_at(b: &[u8], i: usize) -> u64 {
@@ -654,10 +799,7 @@ impl IdTable {
                     let s = f.read(f.bytes_at() + a, b.saturating_sub(a) as usize)?;
                     Ok(String::from_utf8_lossy(&s).into())
                 })();
-                r.unwrap_or_else(|e| {
-                    cdb_common::log!(Module::Core, Level::Error, "id read failed"; error = e.reason.as_str());
-                    Box::default()
-                })
+                read_or_end(r, Box::default())
             }
         }
     }
@@ -728,9 +870,8 @@ impl IdTable {
                 if row as usize >= f.rows {
                     return (1, 0);
                 }
-                f.read(f.vers_at() + row as u64 * 16, 16)
-                    .map(|b| (u64_at(&b, 0), u64_at(&b, 8)))
-                    .unwrap_or((1, 0))
+                let b = f.read(f.vers_at() + row as u64 * 16, 16);
+                read_or_end(b.map(|b| (u64_at(&b, 0), u64_at(&b, 8))), (1, 0))
             }
         }
     }
@@ -748,11 +889,11 @@ impl IdTable {
                 // blocks whose first hash is <= h, starting from the last block that begins below h
                 // (equal hashes may continue from the previous block)
                 let mut b = f.sparse.partition_point(|&x| x < h).saturating_sub(1);
-                let at = f.lookup_at().ok()?;
+                let at = read_or_end(f.lookup_at().map(Some), None)?;
                 while b < f.sparse.len() && f.sparse[b] <= h {
                     let start = b * STRIDE;
                     let n = STRIDE.min(f.rows - start);
-                    let raw = f.read(at + (start * ENTRY) as u64, n * ENTRY).ok()?;
+                    let raw = read_or_end(f.read(at + (start * ENTRY) as u64, n * ENTRY).map(Some), None)?;
                     for i in 0..n {
                         let eh = u64_at(&raw, i * ENTRY);
                         if eh == h {
@@ -853,6 +994,38 @@ mod tests {
         }
         assert_eq!(t.all_ids().unwrap(), ids);
         assert_eq!(t.all_vers().unwrap(), vers);
+    }
+
+    /// Ids that were chosen so that all begin at a few slots of the table are written and found without walking past all
+    /// the others each time.
+    #[test]
+    fn ids_with_one_place_in_the_table() {
+        const N: usize = 60_000;
+        let cap = capacity(N);
+        let near = |i: &u64| home(slot_hash(format!("{i}").as_bytes()), cap) < cap / 100;
+        let ids: Vec<Box<str>> = (0..).filter(near).take(N).map(|i| format!("{i}").into()).collect();
+        let vers = vec![(1, 1); N];
+        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        let began = std::time::Instant::now();
+        write(&*st, "c.ids", &ids, &vers).unwrap();
+        let t = IdTable::open(st, "c.ids").unwrap();
+        for (r, id) in ids.iter().enumerate() {
+            assert_eq!(t.row_of(id), Some(r as u32));
+            assert_eq!(t.row_of(&format!("x{id}")), None);
+        }
+        let IdTable::Mapped(m) = &t else { panic!() };
+        let crowds = m.crowds.read().unwrap();
+        assert!(crowds.len() == 1 && crowds[0].len >= N, "{}", crowds.len());
+        // (walking, it is 60 000 * 60 000 / 2 slots, three times)
+        eprintln!("crowd: {:?}", began.elapsed());
+        // the table of ids as they usually are is the one that is written without any of this
+        let ids: Vec<Box<str>> = (0..5000).map(|i| format!("doc-{i}").into()).collect();
+        let st: Arc<dyn Storage> = Arc::new(cdb_format::storage::MemStorage::new());
+        write(&*st, "u.ids", &ids, &vec![(1, 1); 5000]).unwrap();
+        let t = IdTable::open(st, "u.ids").unwrap();
+        assert!((0..5000).all(|r| t.row_of(&ids[r]) == Some(r as u32)));
+        let IdTable::Mapped(m) = &t else { panic!() };
+        assert!(m.crowds.read().unwrap().is_empty());
     }
 
     #[test]

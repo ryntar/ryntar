@@ -103,11 +103,16 @@ pub struct Group {
     pub read: i64,
     pub pel: BTreeMap<Sid, Pend>,
     pub consumers: IndexMap<Bytes, Consumer>,
+    /// The bytes of the names of `consumers`.
+    pub(crate) names: usize,
 }
 
 impl Group {
     pub fn consumer(&mut self, name: &[u8], now: i64) -> (&mut Consumer, bool) {
         let created = !self.consumers.contains_key(name);
+        if created {
+            self.names += name.len();
+        }
         let c = self.consumers.entry(name.to_vec()).or_insert_with(|| Consumer {
             seen: now,
             active: -1,
@@ -115,6 +120,11 @@ impl Group {
         });
         c.seen = now;
         (c, created)
+    }
+    pub fn remove_consumer(&mut self, name: &[u8]) {
+        if self.consumers.shift_remove(name).is_some() {
+            self.names -= name.len();
+        }
     }
     /// Gives pending entry `id` to `consumer`.
     pub fn assign(&mut self, id: Sid, consumer: &[u8], time: i64, count: u64) {
@@ -292,8 +302,8 @@ impl Stream {
         self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        let pel: usize = self.groups.values().map(|g| g.pel.len() * 128).sum();
-        self.entries.mem() + pel + 128
+        let of = |(name, g): (&Bytes, &Group)| name.len() + 200 + g.pel.len() * 128 + g.names + g.consumers.len() * 128;
+        self.entries.mem() + self.groups.iter().map(of).sum::<usize>() + 128
     }
 
     /// The next automatic id at time `now` (`*`), or with a given millisecond part (`ms-*`).

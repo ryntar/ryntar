@@ -235,6 +235,9 @@ fn search_level(
             lv.prefetch_list(nx.node);
             ahead = Some(nx.node);
         }
+        if fresh.len() + *scored % 1024 >= 1024 {
+            crate::util::in_time();
+        }
         for &n in &fresh {
             *scored += 1;
             if *scored > limit {

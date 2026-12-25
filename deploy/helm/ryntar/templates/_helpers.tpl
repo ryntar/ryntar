@@ -70,8 +70,8 @@
   value: {{ .Values.otel.sampleRatio | quote }}
 {{- end }}
 {{- if .Values.storage.tokenSecret }}
-- name: GCS_TOKEN
-  valueFrom: {secretKeyRef: {name: {{ .Values.storage.tokenSecret }}, key: token}}
+- name: GCS_TOKEN_FILE
+  value: /etc/ryntar/gcs/token
 {{- end }}
 {{- end -}}
 {{- define "ryntar.probeScheme" -}}
@@ -104,6 +104,9 @@ readinessProbe:
 {{- if .Values.tls.existingSecret }}
 - {name: tls, mountPath: /etc/ryntar/tls, readOnly: true}
 {{- end }}
+{{- if .Values.storage.tokenSecret }}
+- {name: gcs-token, mountPath: /etc/ryntar/gcs, readOnly: true}
+{{- end }}
 {{- end -}}
 {{- define "ryntar.authVolume" -}}
 {{- if .Values.auth.existingSecret }}
@@ -113,5 +116,20 @@ readinessProbe:
 {{- if .Values.tls.existingSecret }}
 - name: tls
   secret: {secretName: {{ .Values.tls.existingSecret }}, defaultMode: 0440}
+{{- end }}
+{{- if .Values.storage.tokenSecret }}
+- name: gcs-token
+  secret: {secretName: {{ .Values.storage.tokenSecret }}, defaultMode: 0440}
+{{- end }}
+{{- end -}}
+
+{{/* The selectors do not name the release, and those of a StatefulSet cannot change: a second release in a namespace
+would share the pods of the first. */}}
+{{- define "ryntar.alone" -}}
+{{- range (lookup "apps/v1" "StatefulSet" .Release.Namespace "").items }}
+{{- $app := dig "selector" "matchLabels" "app" "" .spec }}
+{{- if and (eq $app "ryntar") (not (has .metadata.name (list (printf "%s-master" $.Release.Name) (printf "%s-data" $.Release.Name)))) }}
+{{- fail (printf "namespace %s has a ryntar release already (%s): install one release per namespace" $.Release.Namespace .metadata.name) }}
+{{- end }}
 {{- end }}
 {{- end -}}

@@ -11,6 +11,14 @@ const MAX_OUTPUT: usize = 16 << 20;
 /// The parts of a template that are run, those of a section once for each item, and the items they print.
 const MAX_STEPS: usize = 5_000_000;
 
+/// How the value of `{{name}}` is put into the text: for a JSON string, as it is, or for a form.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Escape {
+    Json,
+    Plain,
+    Url,
+}
+
 #[derive(Debug)]
 enum Part<'t> {
     Text(&'t str),
@@ -68,6 +76,9 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
             });
             continue;
         }
+        if tag.is_empty() {
+            return Err(invalid("Empty mustache".into()));
+        }
         let name = tag.get(1..).unwrap_or("").trim();
         match tag.as_bytes().first() {
             Some(b'!') => {}
@@ -99,29 +110,39 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
 }
 
 /// The value a name stands for: the innermost scope that has its first part.
-fn lookup<'v>(scopes: &[&'v J], name: &str) -> Option<&'v J> {
+fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<&'v J>> {
     if name == "." {
-        return scopes.last().copied();
+        return Ok(scopes.last().copied());
     }
+    // (each may be asked)
+    left.steps(scopes.len())?;
     let step = |v: &'v J, part: &str| match v {
         J::Object(o) => o.get(part),
         J::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i)),
         _ => None,
     };
     let mut parts = name.split('.');
-    let first = parts.next()?;
-    let start = scopes.iter().rev().find_map(|s| step(s, first))?;
-    parts.try_fold(start, step)
+    let first = parts.next().unwrap_or("");
+    let start = scopes.iter().rev().find_map(|s| step(s, first));
+    Ok(start.and_then(|v| parts.try_fold(v, step)))
 }
 
 /// A value as text, as Java prints it.
-fn text_of(v: &J) -> String {
+pub fn text_of(v: &J) -> String {
     match v {
         J::Null => String::new(),
+        other => part_of(other),
+    }
+}
+
+/// As [`text_of`], for a value in a list or a map.
+fn part_of(v: &J) -> String {
+    match v {
+        J::Null => "null".into(),
         J::String(s) => s.clone(),
-        J::Array(a) => format!("[{}]", a.iter().map(text_of).collect::<Vec<_>>().join(", ")),
+        J::Array(a) => format!("[{}]", a.iter().map(part_of).collect::<Vec<_>>().join(", ")),
         J::Object(o) => {
-            let l: Vec<String> = o.iter().map(|(k, v)| format!("{k}={}", text_of(v))).collect();
+            let l: Vec<String> = o.iter().map(|(k, v)| format!("{k}={}", part_of(v))).collect();
             format!("{{{}}}", l.join(", "))
         }
         other => other.to_string(),
@@ -135,7 +156,7 @@ fn variable(v: &J) -> String {
             let l: Vec<String> = a
                 .iter()
                 .enumerate()
-                .map(|(i, v)| format!("{i}={}", text_of(v)))
+                .map(|(i, v)| format!("{i}={}", part_of(v)))
                 .collect();
             format!("{{{}}}", l.join(", "))
         }
@@ -168,16 +189,21 @@ fn least(v: &J) -> usize {
 struct Budget {
     steps: usize,
     bytes: usize,
+    /// the longest text it may give
+    most: usize,
+    escape: Escape,
 }
 
 impl Budget {
     fn steps(&mut self, n: usize) -> EsResult<()> {
+        crate::util::paced(n);
         self.steps = self.steps.checked_sub(n).ok_or_else(too_often)?;
         Ok(())
     }
 
     /// `n` bytes of text about to be made.
     fn text(&mut self, n: usize) -> EsResult<()> {
+        crate::memgov::made(n, "<template>");
         self.bytes = self.bytes.checked_sub(n).ok_or_else(too_long)?;
         Ok(())
     }
@@ -245,7 +271,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
     // (lists in lists over the same list multiply, and may print nothing)
     left.steps(1 + parts.len())?;
     for p in parts {
-        if out.len() > MAX_OUTPUT {
+        if out.len() > left.most {
             return Err(too_long());
         }
         match p {
@@ -255,18 +281,25 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
             }
             Part::Value { name, escape } => {
                 left.steps(name.len() / 64)?;
-                let size = name
-                    .strip_suffix(".size")
-                    .and_then(|n| lookup(scopes, n))
-                    .and_then(|v| v.as_array())
-                    .map(|a| J::from(a.len()));
-                if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
+                let list = match name.strip_suffix(".size") {
+                    Some(n) => lookup(scopes, n, left)?.and_then(J::as_array),
+                    None => None,
+                };
+                let size = list.map(|a| J::from(a.len()));
+                let v = match &size {
+                    Some(n) => Some(n),
+                    None => lookup(scopes, name, left)?,
+                };
+                if let Some(v) = v {
                     left.value(v)?;
                     let text = variable(v);
-                    if *escape {
-                        json_escape(out, &text, left)?;
-                    } else {
-                        out.push_str(&text);
+                    match left.escape {
+                        Escape::Json if *escape => json_escape(out, &text, left)?,
+                        Escape::Url if *escape => {
+                            left.text(encoded_len(&text))?;
+                            out.push_str(&url_encode(&text));
+                        }
+                        _ => out.push_str(&text),
                     }
                 }
             }
@@ -279,7 +312,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
                     call(function, words.next().unwrap_or("").trim(), body, scopes, out, left)?;
                     continue;
                 }
-                let v = lookup(scopes, name);
+                let v = lookup(scopes, name, left)?;
                 if *inverted {
                     if !truthy(v) {
                         run(body, scopes, out, left)?;
@@ -322,12 +355,12 @@ fn call(
         let mut text = String::new();
         run(body, scopes, &mut text, left)?;
         // (one inside another triples the text each time; the last value of the inner one is not looked at yet)
-        if text.len() > MAX_OUTPUT {
+        if text.len() > left.most {
             return Err(too_long());
         }
         left.text(2 * encoded_len(&text))?;
         out.push_str(&url_encode(&text));
-        if out.len() > MAX_OUTPUT {
+        if out.len() > left.most {
             return Err(too_long());
         }
         return Ok(());
@@ -343,7 +376,7 @@ fn call(
             )))
         }
     };
-    let v = lookup(scopes, name);
+    let v = lookup(scopes, name, left)?;
     if let Some(v) = v {
         left.value(v)?;
     }
@@ -401,17 +434,30 @@ pub fn check(template: &str) -> EsResult<()> {
     parse(template, None, 0).map(|_| ())
 }
 
+/// As [`check`], for a template that is not stored on its own.
+pub fn check_inline(template: &str) -> EsResult<()> {
+    fits(template, "inline")?;
+    parse(template, None, 0).map(|_| ())
+}
+
 /// The text a template gives with these parameters.
 pub fn render(template: &str, params: &J) -> EsResult<String> {
+    render_in(template, vec![params], Escape::Json, MAX_OUTPUT)
+}
+
+/// The text of a template, of at most `most` bytes. A name is looked for in the last of `scopes` first.
+pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usize) -> EsResult<String> {
     fits(template, "inline")?;
     let (parts, _) = parse(template, None, 0)?;
     let mut out = String::with_capacity(template.len());
     let mut left = Budget {
         steps: MAX_STEPS,
         // (a value is there as text and escaped, and in the output, which grows by doubling)
-        bytes: 5 * MAX_OUTPUT,
+        bytes: 5 * most,
+        most,
+        escape,
     };
-    run(&parts, &mut vec![params], &mut out, &mut left)?;
+    run(&parts, &mut scopes, &mut out, &mut left)?;
     Ok(out)
 }
 

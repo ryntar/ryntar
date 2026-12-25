@@ -262,22 +262,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_stack_is_given_back() {
+        // (the pages of this stack alone: the kernel may keep it in one mapping with memory of other threads beside it)
         let resident = || {
-            let s = std::fs::read_to_string("/proc/thread-self/smaps").unwrap();
+            use std::os::unix::fs::FileExt;
+            // SAFETY: a constant of the system is read
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
             let here = 0u8;
             let here = std::ptr::from_ref(std::hint::black_box(&here)) as usize;
-            let mut mine = false;
-            for l in s.lines() {
-                if let Some((a, b)) = l.split(' ').next().and_then(|r| r.split_once('-')) {
-                    if let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) {
-                        mine = (a..b).contains(&here);
-                    }
-                }
-                if let (true, Some(n)) = (mine, l.strip_prefix("Rss:")) {
-                    return n.trim().trim_end_matches(" kB").parse::<usize>().unwrap() << 10;
-                }
-            }
-            0
+            let from = super::lowest().div_ceil(page);
+            let mut of = vec![0; (here / page + 1 - from) * 8];
+            let map = std::fs::File::open("/proc/thread-self/pagemap").unwrap();
+            map.read_exact_at(&mut of, from as u64 * 8).unwrap();
+            // (bit 63: the page is in memory)
+            of.chunks_exact(8).filter(|e| e[7] & 0x80 != 0).count() * page
         };
         let (deep, shed, again) = super::spawn(move || {
             deep(1000);

@@ -552,7 +552,23 @@ fn set_step(st: &mut Map<String, J>, action: Option<&str>, step: &str) {
     }
     st.insert("step".into(), json!(step));
     st.insert("step_time".into(), json!(t));
-    st.remove("step_info");
+    for k in ["step_info", "failed_step", RETRIES] {
+        st.remove(k);
+    }
+}
+
+/// How many times the step was done again by itself since it failed first.
+const RETRIES: &str = "failed_step_retry_count";
+
+/// A step that failed is done again at every look, as all these steps are in Elasticsearch: what stood in its way, such as
+/// a primary on its way to another node, passes.
+fn try_again(st: &mut Map<String, J>) {
+    let Some(failed) = st.get("failed_step").and_then(|f| f.as_str()).map(String::from) else {
+        return;
+    };
+    let n = st.get(RETRIES).and_then(|n| n.as_u64()).unwrap_or(0);
+    set_step(st, None, &failed);
+    st.insert(RETRIES.into(), json!(n + 1));
 }
 
 /// Moves one index as far as it can go now.
@@ -604,6 +620,9 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
     if st.remove("missing_policy").is_some() {
         st.insert("step".into(), json!("complete"));
         st.remove("step_info");
+    }
+    if get_str(&st, "step") == "ERROR" {
+        try_again(&mut st);
     }
     for _ in 0..64 {
         if get_str(&st, "step") == "ERROR" {
@@ -682,8 +701,12 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             }
             Err(e) => {
                 let failed = get_str(&st, "step").to_string();
-                st.insert("failed_step".into(), json!(failed));
+                let retries = st.get(RETRIES).cloned();
                 set_step(&mut st, None, "ERROR");
+                st.insert("failed_step".into(), json!(failed));
+                if let Some(n) = retries {
+                    st.insert(RETRIES.into(), n);
+                }
                 st.insert("step_info".into(), json!({"type": e.typ, "reason": e.reason}));
                 break;
             }
@@ -839,8 +862,11 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
                 if let Some(f) = st.get("failed_step") {
                     if get_str(&st, "step") == "ERROR" {
                         e.insert("failed_step".into(), f.clone());
-                        e.insert("is_auto_retryable_error".into(), json!(false));
+                        e.insert("is_auto_retryable_error".into(), json!(true));
                     }
+                }
+                if let Some(n) = st.get(RETRIES) {
+                    e.insert(RETRIES.into(), n.clone());
                 }
                 if let Some(v) = st.get("step_info") {
                     e.insert("step_info".into(), v.clone());
@@ -870,7 +896,6 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
         match st {
             Some(mut s) if get_str(&s, "step") == "ERROR" && s.contains_key("failed_step") => {
                 let f = get_str(&s, "failed_step").to_string();
-                s.remove("failed_step");
                 set_step(&mut s, None, &f);
                 changes.push((i.name.clone(), s));
             }
@@ -892,8 +917,9 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
 /// `POST <target>/_ilm/remove`: the indices leave their policies.
 pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
+    // (at once: after the first of many changes the request could not be refused any more)
+    srv.update_all_settings_shared(&indices, &json!({"index.lifecycle.name": null}))?;
     for i in &indices {
-        update(srv, i, json!({"index.lifecycle.name": null}))?;
         srv.meta_delete(STATE, &i.name)?;
     }
     Ok(json!({"has_failures": false, "failed_indexes": []}))

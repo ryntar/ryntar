@@ -748,6 +748,33 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         assert!(t0.elapsed() < Duration::from_secs(20), "{u} {e} {all}");
         std::thread::sleep(Duration::from_millis(100));
     }
+    // while the index takes no writes the changes wait, and none is lost
+    let block = |on: bool| {
+        let b = format!(r#"{{"index.blocks.write":{on}}}"#);
+        assert_eq!(call(&server, Some("root"), "PUT", "/users,events/_settings", &b).0, 200);
+    };
+    block(true);
+    resp(&mut c, &["HSET", "user:6", "city", "Oslo"]);
+    assert!(resp(&mut c, &["XADD", "events", "*", "type", "late"]).starts_with('$'));
+    // a second stream into the same index: its entries have ids of their own
+    let sink = r#"{"stream":"other","index":"events"}"#;
+    assert_eq!(call(&server, Some("root"), "PUT", "/_kv/_sink/ev2", sink).0, 200);
+    assert!(resp(&mut c, &["XADD", "other", "5-5", "type", "o"]).starts_with('$'));
+    std::thread::sleep(Duration::from_millis(1500));
+    block(false);
+    let t0 = Instant::now();
+    loop {
+        call(&server, Some("root"), "POST", "/users,events/_refresh", "");
+        let (_, u) = call(&server, Some("root"), "GET", "/users/_count", "");
+        let (_, e) = call(&server, Some("root"), "GET", "/events/_count", "");
+        if u["count"] == json!(3) && e["count"] == json!(3) {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(40), "{u} {e}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(call(&server, Some("root"), "GET", "/events/_doc/other:5-5", "").0, 200);
+    assert_eq!(call(&server, Some("root"), "DELETE", "/_kv/_sink/ev2", "").0, 200);
     // HTTP: raw values, queues, commands, roles
     let (st, head, _) = raw(&server, Some("writer"), "PUT", "/_kv/greet?ttl=1m", "hello");
     assert_eq!(st, 200, "{head}");
@@ -1026,6 +1053,47 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
     );
     let (err, _) = mcp_run(&server, root, "const a = []; for (;;) a.push('x'.repeat(1000))");
     assert!(err);
+    // nor does a built-in function run on when the time is over: not over a length with nothing behind it, not over
+    // long strings and numbers
+    let every = |of: &str| {
+        format!(
+            "const names = Object.getOwnPropertyNames(Array.prototype).filter(k => k !== 'constructor' && \
+             typeof Array.prototype[k] === 'function'); const k = names[N]; if (k === undefined) return 'no more'; \
+             let turn = 0; const long = {of}; let r = Array.prototype[k].call(long, (a) => a, 0); \
+             if (r && r.next) for (const x of r) {{}} return k;"
+        )
+    };
+    let mut codes = vec![
+        "return [].concat({length: 2**53-1, [Symbol.isConcatSpreadable]: true}).length".to_string(),
+        "const a = []; a.length = 4e9; return [a].flat().length".into(),
+        "const a = []; a.length = 4e9; return new Set(a).size".into(),
+        "const a = []; a.length = 4e9; return JSON.stringify(1, a)".into(),
+        "const a = []; a.length = 4e9; a.splice(0, 4e9); return 1".into(),
+        "return 'a'.repeat(1e7).indexOf('a'.repeat(5e6) + 'b')".into(),
+        "return 'a'.repeat(1e7).lastIndexOf('b' + 'a'.repeat(5e6))".into(),
+        "return 'a'.repeat(1e7).includes('a'.repeat(5e6) + 'b')".into(),
+        "return 'a'.repeat(1e7).split('a'.repeat(5e6) + 'b').length".into(),
+        "return 'a'.repeat(1e7).replaceAll('a'.repeat(5e6) + 'b', '').length".into(),
+        "const a = 'a'.repeat(5e6) + 'b', b = 'a'.repeat(5e6) + 'b'; for (;;) if (a !== b) return 1".into(),
+        "const a = 'a'.repeat(5e6), l = []; for (let i = 0; i < 1e5; i++) l.push(i % 2 ? a : a + 'b'); l.sort()".into(),
+        "const n = (1n << 1000000n) - 1n; let x = 0n; for (;;) x = n * n % 7n".into(),
+        "const n = (1n << 1000000n) - 1n; for (;;) String(n)".into(),
+    ];
+    for i in 0..45 {
+        for of in [
+            "{get length() { return turn++ ? 2**53-1 : 0 }}",
+            "{length: 2**53-1}",
+            "[]; long.length = 4e9",
+        ] {
+            codes.push(every(of).replace('N', &i.to_string()));
+        }
+    }
+    for code in codes {
+        let t = Instant::now();
+        let (_, text) = mcp_run(&server, root, &code);
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+    }
     let (err, text) = mcp_run(&server, root, "return 1 + 1");
     assert_eq!((err, text.as_str()), (false, "2"));
     // the server still answers
@@ -1071,4 +1139,59 @@ fn kv_and_search_share_memory_unless_kv_maxmemory_is_set() {
         }
         server.shutdown().unwrap();
     }
+}
+
+/// A file of an index that the disk does not give any more: an error for that index, not the end of the server.
+#[test]
+fn a_file_that_cannot_be_read_closes_its_index_only() {
+    let _one = alone();
+    let dir = Dir::new("unread");
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    for name in ["bad", "fine"] {
+        let map = r#"{"mappings": {"properties": {"t": {"type": "text"}}}}"#;
+        assert_eq!(call(&server, None, "PUT", &format!("/{name}"), map).0, 200);
+        let mut bulk = String::new();
+        for i in 0..20_000 {
+            bulk += &format!("{{\"index\":{{}}}}\n{{\"t\":\"w{i} v{} common\"}}\n", i % 97);
+        }
+        let (s, v) = call(&server, None, "POST", &format!("/{name}/_bulk?refresh=true"), &bulk);
+        assert!(s == 200 && v["errors"] == false, "{s}");
+    }
+    let (_, v) = call(&server, None, "GET", "/bad/_settings", "");
+    let uuid = v["bad"]["settings"]["index"]["uuid"]
+        .as_str()
+        .expect("uuid")
+        .to_string();
+    fn cut(d: &Path, of: &str, n: &mut usize) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                cut(&p, of, n);
+            } else if p.to_string_lossy().contains(of) && p.to_string_lossy().contains("seg-") {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    cut(&dir.0, &uuid, &mut n);
+    assert!(n > 0);
+    let q = |name: &str, w: &str| {
+        let body = format!("{{\"query\":{{\"match\":{{\"t\":\"{w}\"}}}}}}");
+        call(&server, None, "POST", &format!("/{name}/_search"), &body)
+    };
+    let (s, v) = q("bad", "w777");
+    assert!(s >= 500, "{s} {v}");
+    let (s, v) = q("bad", "w9999");
+    assert!(s >= 500, "{s} {v}");
+    let (s, v) = q("fine", "w777");
+    assert!(s == 200 && v["hits"]["total"]["value"] == 1, "{s} {v}");
+    let (_, v) = call(&server, None, "GET", "/_cluster/health", "");
+    assert_eq!(v["status"], "red", "{v}");
+    server.shutdown().unwrap();
 }

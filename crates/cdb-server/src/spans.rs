@@ -58,6 +58,21 @@ pub enum SpanQ {
     },
 }
 
+impl SpanQ {
+    /// The clauses it has at its ends: each has spans of its own.
+    pub fn leaves(&self) -> usize {
+        let all = |l: &[SpanQ]| l.iter().map(SpanQ::leaves).sum::<usize>();
+        match self {
+            SpanQ::Term { .. } | SpanQ::Multi { .. } | SpanQ::Text { .. } => 1,
+            SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => all(clauses),
+            SpanQ::Adjacent(clauses) => clauses.iter().map(|(_, c)| c.leaves()).sum(),
+            SpanQ::Not { include, exclude, .. } => include.leaves() + exclude.leaves(),
+            SpanQ::First { inner, .. } => inner.leaves(),
+            SpanQ::Filter { a, b, .. } => a.leaves() + b.leaves(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Rel {
     /// `a` contains `b`
@@ -558,6 +573,7 @@ pub(crate) fn postings_docs(p: &Postings) -> RoaringBitmap {
 impl Node<'_> {
     /// Documents that can have a span (a superset: positions are checked per document).
     fn candidates(&self) -> RoaringBitmap {
+        crate::util::in_time();
         match self {
             Node::Empty => RoaringBitmap::new(),
             Node::Terms(lists) => {
@@ -808,6 +824,59 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
     out
 }
 
+/// A word a positional query looks for.
+pub(crate) enum Wanted {
+    Is(String),
+    Fits(Arc<TermMatcher>),
+}
+
+impl Wanted {
+    pub(crate) fn fits(&self, term: &str) -> bool {
+        match self {
+            Wanted::Is(w) => w == term,
+            Wanted::Fits(m) => m.is_match(term),
+        }
+    }
+}
+
+/// The words `q` looks for (not those it must not have), for a highlighter. `analyze`: the words of a text.
+pub(crate) fn wanted(
+    q: &SpanQ,
+    analyze: &mut dyn FnMut(&str, Option<&str>) -> EsResult<Vec<String>>,
+    out: &mut Vec<Wanted>,
+) -> EsResult<()> {
+    match q {
+        SpanQ::Term { term } => out.push(Wanted::Is(term.clone())),
+        SpanQ::Multi { matcher } => out.push(Wanted::Fits(matcher.clone())),
+        SpanQ::Text { text, analyzer, .. } => {
+            out.extend(analyze(text, analyzer.as_deref())?.into_iter().map(Wanted::Is))
+        }
+        SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => clauses.iter().try_for_each(|c| wanted(c, analyze, out))?,
+        SpanQ::Adjacent(clauses) => clauses.iter().try_for_each(|(_, c)| wanted(c, analyze, out))?,
+        SpanQ::Not { include: q, .. } | SpanQ::First { inner: q, .. } => wanted(q, analyze, out)?,
+        SpanQ::Filter { a, b, negate, .. } => {
+            wanted(a, analyze, out)?;
+            if !negate {
+                wanted(b, analyze, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The positions of the text of a row, from and to, where the query matches.
+pub(crate) fn places(ctx: &ShardCtx<'_>, q: &Positional, st: &SegState, row: u32) -> EsResult<Vec<(u32, u32)>> {
+    let Some(f) = ctx.mapping.get(&q.field).filter(|f| f.ty.is_text()) else {
+        return Ok(Vec::new());
+    };
+    let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+    if q.interval_scoring {
+        return crate::intervals::places(&q.query, ctx, f, &tf, row);
+    }
+    let node = bind(&q.query, &tf, &|_| Ok(Vec::new()), &mut Vec::new())?;
+    Ok(node.spans(row).iter().map(|s| (s.start, s.end)).collect())
+}
+
 /// Evaluates a positional query on a segment.
 pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need: bool) -> EsResult<Res> {
     let rows = st.seg.rows;
@@ -869,6 +938,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         None
     };
     for doc in candidates {
+        crate::util::in_time();
         let spans = node.spans(doc);
         if spans.is_empty() {
             continue;
@@ -938,6 +1008,13 @@ mod tests {
             vec![sp(2, 5)]
         );
         assert!(ordered(&[(0, l(&[(0, 1)])), (0, Vec::new())], 0).is_empty());
+    }
+
+    #[test]
+    fn a_span_query_counts_its_leaves() {
+        let or = json!({"span_or": {"clauses": vec![json!({"span_term": {"t": "a"}}); 5]}});
+        let q = json!({"include": or, "exclude": {"span_near": {"clauses": [or, or], "slop": 1}}});
+        assert_eq!(parse_span("span_not", &q).unwrap().1.leaves(), 15);
     }
 
     #[test]

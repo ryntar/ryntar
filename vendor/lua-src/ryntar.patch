@@ -1,0 +1,330 @@
+--- a/lua-5.1.5/lbaselib.c
++++ b/lua-5.1.5/lbaselib.c
+@@ -7,6 +7,7 @@
+ 
+ 
+ #include <ctype.h>
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -340,18 +341,19 @@
+ 
+ 
+ static int luaB_unpack (lua_State *L) {
+-  int i, e, n;
++  int i, e;
++  unsigned int n;
+   luaL_checktype(L, 1, LUA_TTABLE);
+   i = luaL_optint(L, 2, 1);
+   e = luaL_opt(L, luaL_checkint, 3, luaL_getn(L, 1));
+   if (i > e) return 0;  /* empty range */
+-  n = e - i + 1;  /* number of elements */
+-  if (n <= 0 || !lua_checkstack(L, n))  /* n <= 0 means arith. overflow */
++  n = (unsigned int)e - (unsigned int)i;  /* number of elements minus 1 (ryntar: no overflow, CVE-2025-46817) */
++  if (n >= (unsigned int)INT_MAX || !lua_checkstack(L, (int)(++n)))
+     return luaL_error(L, "too many results to unpack");
+   lua_rawgeti(L, 1, i);  /* push arg[i] (avoiding overflow problems) */
+   while (i++ < e)  /* push arg[i + 1...e] */
+     lua_rawgeti(L, 1, i);
+-  return n;
++  return (int)n;
+ }
+ 
+ 
+--- a/lua-5.1.5/ldo.c
++++ b/lua-5.1.5/ldo.c
+@@ -205,6 +205,16 @@
+ }
+ 
+ 
++void luaD_work (lua_State *L, size_t n) {
++  L->work += n;
++  if (L->work >= 100000) {
++    L->work = 0;
++    if (L->hookmask & LUA_MASKCOUNT)
++      luaD_callhook(L, LUA_HOOKCOUNT, -1);
++  }
++}
++
++
+ static StkId adjust_varargs (lua_State *L, Proto *p, int actual) {
+   int i;
+   int nfixargs = p->numparams;
+--- a/lua-5.1.5/ldo.h
++++ b/lua-5.1.5/ldo.h
+@@ -39,6 +39,9 @@
+ 
+ LUAI_FUNC int luaD_protectedparser (lua_State *L, ZIO *z, const char *name);
+ LUAI_FUNC void luaD_callhook (lua_State *L, int event, int line);
++/* ryntar: `n' more steps of a loop in C, which counts no instructions: the count hook looks at them too. (It may move the
++   stack, and raise an error.) */
++LUAI_FUNC void luaD_work (lua_State *L, size_t n);
+ LUAI_FUNC int luaD_precall (lua_State *L, StkId func, int nresults);
+ LUAI_FUNC void luaD_call (lua_State *L, StkId func, int nResults);
+ LUAI_FUNC int luaD_pcall (lua_State *L, Pfunc func, void *u,
+--- a/lua-5.1.5/llex.c
++++ b/lua-5.1.5/llex.c
+@@ -214,7 +214,8 @@
+   save_and_next(ls);
+   while (ls->current == '=') {
+     save_and_next(ls);
+-    count++;
++    if (++count >= MAX_INT)  /* ryntar: no overflow (CVE-2025-46819) */
++      luaX_lexerror(ls, "invalid long string delimiter", '[');
+   }
+   return (ls->current == s) ? count : (-count) - 1;
+ }
+--- a/lua-5.1.5/lparser.c
++++ b/lua-5.1.5/lparser.c
+@@ -383,8 +383,12 @@
+ Proto *luaY_parser (lua_State *L, ZIO *z, Mbuffer *buff, const char *name) {
+   struct LexState lexstate;
+   struct FuncState funcstate;
++  /* ryntar: the name is kept from the collector while the chunk is read (CVE-2025-49844) */
++  TString *tname = luaS_new(L, name);
++  setsvalue2s(L, L->top, tname);
++  incr_top(L);
+   lexstate.buff = buff;
+-  luaX_setinput(L, &lexstate, z, luaS_new(L, name));
++  luaX_setinput(L, &lexstate, z, tname);
+   open_func(&lexstate, &funcstate);
+   funcstate.f->is_vararg = VARARG_ISVARARG;  /* main func. is always vararg */
+   luaX_next(&lexstate);  /* read first token */
+@@ -394,6 +398,7 @@
+   lua_assert(funcstate.prev == NULL);
+   lua_assert(funcstate.f->nups == 0);
+   lua_assert(lexstate.fs == NULL);
++  L->top--;  /* the name */
+   return funcstate.f;
+ }
+ 
+--- a/lua-5.1.5/lstate.c
++++ b/lua-5.1.5/lstate.c
+@@ -98,6 +98,7 @@
+   L->base_ci = L->ci = NULL;
+   L->savedpc = NULL;
+   L->errfunc = 0;
++  L->work = 0;
+   setnilvalue(gt(L));
+ }
+ 
+--- a/lua-5.1.5/lstate.h
++++ b/lua-5.1.5/lstate.h
+@@ -124,6 +124,7 @@
+   GCObject *gclist;
+   struct lua_longjmp *errorJmp;  /* current error recover point */
+   ptrdiff_t errfunc;  /* current error handling function (stack index) */
++  size_t work;  /* ryntar: steps in C since the hook was called for them */
+ };
+ 
+ 
+--- a/lua-5.1.5/lstrlib.c
++++ b/lua-5.1.5/lstrlib.c
+@@ -18,6 +18,8 @@
+ 
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "lstate.h"
++#include "ldo.h"
+ 
+ 
+ /* macro to `unsign' a character */
+@@ -47,8 +49,10 @@
+   ptrdiff_t end = posrelat(luaL_optinteger(L, 3, -1), l);
+   if (start < 1) start = 1;
+   if (end > (ptrdiff_t)l) end = (ptrdiff_t)l;
+-  if (start <= end)
++  if (start <= end) {
++    luaD_work(L, (end-start)/16);
+     lua_pushlstring(L, s+start-1, end-start+1);
++  }
+   else lua_pushliteral(L, "");
+   return 1;
+ }
+@@ -58,6 +62,7 @@
+   size_t l;
+   luaL_Buffer b;
+   const char *s = luaL_checklstring(L, 1, &l);
++  luaD_work(L, l/4);
+   luaL_buffinit(L, &b);
+   while (l--) luaL_addchar(&b, s[l]);
+   luaL_pushresult(&b);
+@@ -70,6 +75,7 @@
+   size_t i;
+   luaL_Buffer b;
+   const char *s = luaL_checklstring(L, 1, &l);
++  luaD_work(L, l/4);
+   luaL_buffinit(L, &b);
+   for (i=0; i<l; i++)
+     luaL_addchar(&b, tolower(uchar(s[i])));
+@@ -83,6 +89,7 @@
+   size_t i;
+   luaL_Buffer b;
+   const char *s = luaL_checklstring(L, 1, &l);
++  luaD_work(L, l/4);
+   luaL_buffinit(L, &b);
+   for (i=0; i<l; i++)
+     luaL_addchar(&b, toupper(uchar(s[i])));
+@@ -96,8 +103,10 @@
+   const char *s = luaL_checklstring(L, 1, &l);
+   int n = luaL_checkint(L, 2);
+   luaL_buffinit(L, &b);
+-  while (n-- > 0)
++  while (n-- > 0) {
++    luaD_work(L, 1 + l/16);
+     luaL_addlstring(&b, s, l);
++  }
+   luaL_pushresult(&b);
+   return 1;
+ }
+@@ -288,6 +297,7 @@
+     int e = *(p+1);
+     int cont = 1;
+     while (++s < ms->src_end) {
++      luaD_work(ms->L, 1);
+       if (*s == e) {
+         if (--cont == 0) return s+1;
+       }
+@@ -301,8 +311,10 @@
+ static const char *max_expand (MatchState *ms, const char *s,
+                                  const char *p, const char *ep) {
+   ptrdiff_t i = 0;  /* counts maximum expand for item */
+-  while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep))
++  while ((s+i)<ms->src_end && singlematch(uchar(*(s+i)), p, ep)) {
++    luaD_work(ms->L, ep-p);
+     i++;
++  }
+   /* keeps trying to match with the maximum repetitions */
+   while (i>=0) {
+     const char *res = match(ms, (s+i), ep+1);
+@@ -355,6 +367,7 @@
+   size_t len;
+   l = check_capture(ms, l);
+   len = ms->capture[l].len;
++  luaD_work(ms->L, len/16);
+   if ((size_t)(ms->src_end-s) >= len &&
+       memcmp(ms->capture[l].init, s, len) == 0)
+     return s+len;
+@@ -364,6 +377,7 @@
+ 
+ static const char *match (MatchState *ms, const char *s, const char *p) {
+   init: /* using goto's to optimize tail recursion */
++  luaD_work(ms->L, 1);
+   switch (*p) {
+     case '(': {  /* start capture */
+       if (*(p+1) == ')')  /* position capture? */
+@@ -413,7 +427,9 @@
+     }
+     default: dflt: {  /* it is a pattern item */
+       const char *ep = classend(ms, p);  /* points to what is next */
+-      int m = s<ms->src_end && singlematch(uchar(*s), p, ep);
++      int m;
++      luaD_work(ms->L, ep-p);
++      m = s<ms->src_end && singlematch(uchar(*s), p, ep);
+       switch (*ep) {
+         case '?': {  /* optional */
+           const char *res;
+@@ -441,7 +457,7 @@
+ 
+ 
+ 
+-static const char *lmemfind (const char *s1, size_t l1,
++static const char *lmemfind (lua_State *L, const char *s1, size_t l1,
+                                const char *s2, size_t l2) {
+   if (l2 == 0) return s1;  /* empty strings are everywhere */
+   else if (l2 > l1) return NULL;  /* avoids a negative `l1' */
+@@ -451,6 +467,7 @@
+     l1 = l1-l2;  /* `s2' cannot be found after that */
+     while (l1 > 0 && (init = (const char *)memchr(s1, *s2, l1)) != NULL) {
+       init++;   /* 1st char is already checked */
++      luaD_work(L, 1 + l2/16);
+       if (memcmp(init, s2+1, l2) == 0)
+         return init-1;
+       else {  /* correct `l1' and `s1' to try again */
+@@ -502,7 +519,7 @@
+   if (find && (lua_toboolean(L, 4) ||  /* explicit request? */
+       strpbrk(p, SPECIALS) == NULL)) {  /* or no special characters? */
+     /* do a plain search */
+-    const char *s2 = lmemfind(s+init, l1-init, p, l2);
++    const char *s2 = lmemfind(L, s+init, l1-init, p, l2);
+     if (s2) {
+       lua_pushinteger(L, s2-s+1);
+       lua_pushinteger(L, s2-s+l2);
+--- a/lua-5.1.5/ltablib.c
++++ b/lua-5.1.5/ltablib.c
+@@ -14,6 +14,8 @@
+ 
+ #include "lauxlib.h"
+ #include "lualib.h"
++#include "lstate.h"
++#include "ldo.h"
+ 
+ 
+ #define aux_getn(L,n)	(luaL_checktype(L, n, LUA_TTABLE), luaL_getn(L, n))
+@@ -59,6 +61,7 @@
+   lua_pushnil(L);  /* first key */
+   while (lua_next(L, 1)) {
+     lua_pop(L, 1);  /* remove value */
++    luaD_work(L, 1);
+     if (lua_type(L, -1) == LUA_TNUMBER) {
+       lua_Number v = lua_tonumber(L, -1);
+       if (v > max) max = v;
+@@ -100,6 +103,7 @@
+       pos = luaL_checkint(L, 2);  /* 2nd argument is the position */
+       if (pos > e) e = pos;  /* `grow' array if necessary */
+       for (i = e; i > pos; i--) {  /* move up elements */
++        luaD_work(L, 1);
+         lua_rawgeti(L, 1, i-1);
+         lua_rawseti(L, 1, i);  /* t[i] = t[i-1] */
+       }
+@@ -123,6 +127,7 @@
+   luaL_setn(L, 1, e - 1);  /* t.n = n-1 */
+   lua_rawgeti(L, 1, pos);  /* result = t[pos] */
+   for ( ;pos<e; pos++) {
++    luaD_work(L, 1);
+     lua_rawgeti(L, 1, pos+1);
+     lua_rawseti(L, 1, pos);  /* t[pos] = t[pos+1] */
+   }
+@@ -151,6 +156,7 @@
+   last = luaL_opt(L, luaL_checkint, 4, luaL_getn(L, 1));
+   luaL_buffinit(L, &b);
+   for (; i < last; i++) {
++    luaD_work(L, 1 + lsep/16);
+     addfield(L, &b, i);
+     luaL_addlstring(&b, sep, lsep);
+   }
+@@ -186,8 +192,10 @@
+     lua_pop(L, 1);
+     return res;
+   }
+-  else  /* a < b? */
++  else {  /* a < b? */
++    luaD_work(L, 4);
+     return lua_lessthan(L, a, b);
++  }
+ }
+ 
+ static void auxsort (lua_State *L, int l, int u) {
+--- a/lua-5.1.5/lvm.c
++++ b/lua-5.1.5/lvm.c
+@@ -281,6 +281,7 @@
+ 
+ void luaV_concat (lua_State *L, int total, int last) {
+   do {
++    size_t made = 0;
+     StkId top = L->base + last + 1;
+     int n = 2;  /* number of elements handled in this pass (at least 2) */
+     if (!(ttisstring(top-2) || ttisnumber(top-2)) || !tostring(L, top-1)) {
+@@ -307,9 +308,11 @@
+         tl += l;
+       }
+       setsvalue2s(L, top-n, luaS_newlstr(L, buffer, tl));
++      made = tl;
+     }
+     total -= n-1;  /* got `n' strings to create 1 new */
+     last -= n-1;
++    if (made >= 1024) luaD_work(L, made/16);  /* ryntar */
+   } while (total > 1);  /* repeat until only 1 result left */
+ }
+ 

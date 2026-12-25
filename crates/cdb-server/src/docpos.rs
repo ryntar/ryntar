@@ -17,7 +17,7 @@ pub fn locate3(raw: &[u8], path: &str, want: &J) -> Option<((usize, usize), (usi
         found: None,
     };
     s.ws();
-    s.value("", false);
+    s.value(Some(0));
     s.found
         .map(|(end, start, after)| (lc(text, end), lc(text, start), lc(text, after)))
 }
@@ -47,6 +47,11 @@ impl Scan<'_> {
 
     fn string(&mut self) -> String {
         let start = self.i;
+        self.skip_string();
+        serde_json::from_slice::<String>(&self.b[start..self.i.min(self.b.len())]).unwrap_or_default()
+    }
+
+    fn skip_string(&mut self) {
         self.i += 1;
         while self.i < self.b.len() {
             match self.b[self.i] {
@@ -58,11 +63,19 @@ impl Scan<'_> {
                 _ => self.i += 1,
             }
         }
-        serde_json::from_slice::<String>(&self.b[start..self.i.min(self.b.len())]).unwrap_or_default()
     }
 
-    /// Reads one value at `path`; `in_array` — an element of an array.
-    fn value(&mut self, path: &str, _in_array: bool) {
+    /// How much of the wanted path a key goes on to, where `at` bytes of it led to the object.
+    fn below(&self, at: usize, key: &str) -> Option<usize> {
+        let rest = &self.path[at..];
+        let rest = if at == 0 { rest } else { rest.strip_prefix('.')? };
+        let left = rest.strip_prefix(key)?;
+        (left.is_empty() || left.starts_with('.') || at == 0 && key.is_empty()).then(|| self.path.len() - left.len())
+    }
+
+    /// Reads one value; `at`: how much of the wanted path leads to it, `None` when it is not on that path. Ends where the
+    /// wanted one is found.
+    fn value(&mut self, at: Option<usize>) {
         let start = self.i;
         let Some(&c) = self.b.get(self.i) else { return };
         let end;
@@ -79,12 +92,23 @@ impl Scan<'_> {
                         }
                         _ => {}
                     }
-                    let k = self.string();
+                    let k = match at {
+                        Some(at) => {
+                            let k = self.string();
+                            self.below(at, &k)
+                        }
+                        None => {
+                            self.skip_string();
+                            None
+                        }
+                    };
                     self.ws();
                     self.i += 1; // ':'
                     self.ws();
-                    let p = if path.is_empty() { k } else { format!("{path}.{k}") };
-                    self.value(&p, false);
+                    self.value(k);
+                    if self.found.is_some() {
+                        return;
+                    }
                 }
                 end = self.i;
                 self.i += 1;
@@ -101,13 +125,16 @@ impl Scan<'_> {
                         }
                         _ => {}
                     }
-                    self.value(path, true);
+                    self.value(at);
+                    if self.found.is_some() {
+                        return;
+                    }
                 }
                 end = self.i;
                 self.i += 1;
             }
             b'"' => {
-                self.string();
+                self.skip_string();
                 end = start;
             }
             _ => {
@@ -120,7 +147,7 @@ impl Scan<'_> {
                 end = start;
             }
         }
-        if self.found.is_none() && path == self.path {
+        if at == Some(self.path.len()) {
             let got: Option<J> = serde_json::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
             if got.as_ref() == Some(self.want) {
                 // (on an object or array the parser stands on its opening bracket)
@@ -169,6 +196,15 @@ mod tests {
         assert_eq!(at(r#"{"n":[1,"x"]}"#, "n", json!("x")), Some((1, 9)));
         assert_eq!(at(r#"{"n":{"x":1}}"#, "n", json!({"x":1})), Some((1, 12)));
         assert_eq!(at("{\n  \"n\": \"abc\"\n}", "n", json!("abc")), Some((2, 8)));
+        // (keys are text: a dot in them is as one between them, and what only begins alike is another path)
+        assert_eq!(
+            at(r#"{"ab":"x","a":{"bc":"x","b":"x"}}"#, "a.b", json!("x")),
+            Some((1, 29))
+        );
+        assert_eq!(
+            at(r#"{"a":{"":{"b":"y"}},"a.":{"b":"x"}}"#, "a..b", json!("x")),
+            Some((1, 31))
+        );
         assert_eq!(preview(&json!({"a": 1, "b": [1, "x"]})), "{a=1, b=[1, x]}");
     }
 }

@@ -28,7 +28,7 @@ fn field_error(key: &str, why: String) -> EsError {
 }
 
 /// A seed Elasticsearch would draw (`Randomness.get().nextInt()`) when the request gives none.
-fn random_seed() -> i32 {
+pub(crate) fn random_seed() -> i32 {
     use std::hash::{BuildHasher, Hasher};
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -377,8 +377,9 @@ fn no_op(d: &AggDef, ctx: &ShardCtx<'_>) -> bool {
         Kind::ExtStats { field, missing, .. } | Kind::Percentiles { field, missing, .. } => {
             missing.is_none() && unmapped(field)
         }
-        Kind::Histogram { field, has_missing, .. } => !has_missing && unmapped(field),
-        Kind::Range { field, .. } => unmapped(field),
+        Kind::Histogram { field, missing, .. } | Kind::Range { field, missing, .. } => {
+            missing.is_none() && unmapped(field)
+        }
         Kind::Pipe(_) | Kind::BucketScript { .. } | Kind::BucketSort { .. } => true,
         _ => false,
     }
