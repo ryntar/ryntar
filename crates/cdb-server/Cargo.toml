@@ -19,6 +19,8 @@ cdb-format.workspace = true
 cdb-engine.workspace = true
 cdb-kv = { path = "../cdb-kv" }
 roaring.workspace = true
+# the batches of the journal
+lz4_flex.workspace = true
 rayon.workspace = true
 signal-hook.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value", "preserve_order"] }

@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const MAGIC: &[u8; 8] = b"RYNJRNL1";
 /// magic, generation, mark, synced bytes of the file before, checksum
 const HEAD: usize = 8 + 8 + 8 + 8 + 4;
-/// mark, length, checksum, synced bytes of this file before the batch
-const BATCH: usize = 8 + 4 + 4 + 8;
+/// mark, length, checksum, synced bytes of this file before the batch, length before it was compressed (0: it is not)
+const BATCH: usize = 8 + 4 + 4 + 8 + 4;
+/// A smaller batch is not compressed.
+const SMALL: usize = 2 << 10;
 /// A batch is closed at this size, and operations that wait for a sync are written at this size.
 const PIECE: usize = 1 << 20;
 /// A file of this size gives way to a new one as soon as something in it is in a segment.
@@ -258,8 +260,8 @@ fn read(
         };
     }
     let (mark, before) = (head[16..24].to_vec(), u64_at(&head, 24));
-    // a batch at `at`: what was synced before it, and its operations
-    let batch = |at: u64| -> EsResult<Option<(u64, Vec<u8>)>> {
+    // a batch at `at`: what was synced before it, its length before it was compressed, and its operations
+    let batch = |at: u64| -> EsResult<Option<(u64, u32, Vec<u8>)>> {
         if size - at < BATCH as u64 {
             return Ok(None);
         }
@@ -270,20 +272,25 @@ fn read(
         }
         let body = get(at + BATCH as u64, n as usize)?;
         let mut sum = crc32fast::Hasher::new();
-        sum.update(&h[16..24]);
+        sum.update(&h[16..]);
         sum.update(&body);
-        Ok((sum.finalize() == u32_at(&h, 12)).then(|| (u64_at(&h, 16), body)))
+        Ok((sum.finalize() == u32_at(&h, 12)).then(|| (u64_at(&h, 16), u32_at(&h, 24), body)))
     };
     let mut at = HEAD as u64;
     while at < size {
-        let Some((_, body)) = batch(at)? else { break };
+        let Some((_, raw, body)) = batch(at)? else { break };
+        let next = at + (BATCH + body.len()) as u64;
+        let body = match raw {
+            0 => body,
+            n => lz4_flex::block::decompress(&body, n as usize).map_err(|_| damaged(at))?,
+        };
         let mut rest = &body[..];
         while !rest.is_empty() {
             let op = Op::take(&mut rest).ok_or_else(|| damaged(at))?;
             upto.note(&op);
             each(op)?;
         }
-        at += (BATCH + body.len()) as u64;
+        at = next;
     }
     if at < synced {
         return Err(damaged(at));
@@ -294,7 +301,7 @@ fn read(
         let n = PIECE.min((size - from) as usize);
         let piece = get(from, n)?;
         for i in memchr::memmem::find_iter(&piece, &mark) {
-            if batch(from + i as u64)?.is_some_and(|(synced, _)| synced > at) {
+            if batch(from + i as u64)?.is_some_and(|(synced, ..)| synced > at) {
                 return Err(damaged(at));
             }
         }
@@ -487,7 +494,21 @@ impl Journal {
         let mut buf: Vec<u8> = Vec::new();
         // (`large`: a source that is written from where it is, behind the others: a copy of it may be more than the memory
         // has left)
-        let put = |open: &mut Open, buf: &mut Vec<u8>, large: &[u8]| -> EsResult<()> {
+        let mut packed: Vec<u8> = Vec::new();
+        let mut put = |open: &mut Open, buf: &mut Vec<u8>, large: &[u8]| -> EsResult<()> {
+            // (a journal is as many bytes as the documents, beside what the segments take: a slow disk is the limit of a
+            // bulk load, and the time this takes is less than the writing)
+            if large.is_empty() && buf.len() >= SMALL {
+                let raw = &buf[BATCH..];
+                packed.resize(BATCH + lz4_flex::block::get_maximum_output_size(raw.len()), 0);
+                let n = lz4_flex::block::compress_into(raw, &mut packed[BATCH..]).unwrap_or(raw.len());
+                if n < raw.len() / 8 * 7 {
+                    let raw = raw.len() as u32;
+                    packed.truncate(BATCH + n);
+                    packed[24..28].copy_from_slice(&raw.to_le_bytes());
+                    std::mem::swap(buf, &mut packed);
+                }
+            }
             let n = u32::try_from(buf.len() - BATCH + large.len())
                 .map_err(|_| EsError::new(413, "content_too_long_exception", "an operation of more than 4 GB"))?;
             buf[..8].copy_from_slice(&open.mark);

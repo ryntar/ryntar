@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Writes per second of two servers, base against candidate, one after the other in turns.
 
-speed.py NAME=BINARY[,SETTING=VALUE...] NAME=BINARY... [--rounds N] [--data DIR]"""
-import http.client, json, shutil, signal, statistics, subprocess, sys, threading, time
+speed.py NAME=BINARY[,SETTING=VALUE...] NAME=BINARY... [--rounds N] [--data DIR] [--docs FILE]
+
+FILE has a document a line (documents-2.json of geonames, say)."""
+import http.client, itertools, json, shutil, signal, statistics, subprocess, sys, threading, time
 
 args = sys.argv[1:]
 opt = lambda name, d: args.pop(args.index(name) + 1) if name in args else d
 rounds, data = int(opt("--rounds", 5)), opt("--data", "/tmp/journal-speed")
+docs_of = opt("--docs", None)
 sides = []
 for a in (a for a in args if not a.startswith("--")):
     name, rest = a.split("=", 1)
@@ -14,6 +17,7 @@ for a in (a for a in args if not a.startswith("--")):
     sides.append((name, binary, dict(s.split("=") for s in settings)))
 PORT = 19378
 DOC = json.dumps({"name": "a place with a name", "country": "KG", "population": 12345, "location": [74.6, 42.9], "text": "some words " * 12})
+DOCS = [x.rstrip("\n") for x in itertools.islice(open(docs_of), 200000)] if docs_of else [DOC]
 # (what, clients, documents a request, seconds)
 LOADS = [("one document, 1 client", 1, 1, 2), ("one document, 16 clients", 16, 1, 2), ("bulk of 100, 4 clients", 4, 100, 2), ("bulk of 5000, 4 clients", 4, 5000, 4)]
 
@@ -38,14 +42,17 @@ def one(binary, settings):
     out = {}
     for n, (what, clients, docs, seconds) in enumerate(LOADS):
         call(new(), "PUT", f"/i{n}", json.dumps({"settings": settings}))
-        body = ('{"index":{}}\n' + DOC + "\n") * docs
+        most = max(1, len(DOCS) // docs)
+        of = lambda i: [DOCS[(i % most * docs + k) % len(DOCS)] for k in range(docs)]
+        texts = [of(i)[0] if docs == 1 else "".join('{"index":{}}\n' + d + "\n" for d in of(i)) for i in range(min(most, 200))]
+        turn = itertools.count()
         took, end = [], time.time() + seconds
 
         def run():
             c = new()
             while time.time() < end:
                 t = time.perf_counter()
-                call(c, "POST", f"/i{n}/_doc" if docs == 1 else f"/i{n}/_bulk", DOC if docs == 1 else body)
+                call(c, "POST", f"/i{n}/_doc" if docs == 1 else f"/i{n}/_bulk", texts[next(turn) % len(texts)])
                 took.append(time.perf_counter() - t)
 
         t = time.time()

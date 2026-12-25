@@ -331,6 +331,7 @@ dependencies = [
  "jiff",
  "libc",
  "libm",
+ "lz4_flex",
  "md-5",
  "memchr",
  "mimalloc",
