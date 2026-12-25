@@ -695,6 +695,27 @@ fn flatten(v: &J) -> Map<String, J> {
     out
 }
 
+/// The digests of the indices of the state a node has read last, by name.
+type Digests = HashMap<String, [u8; 32]>;
+
+/// Has the state `new`, read whole from a master, share with the state `before` the indices that are as they were, as the
+/// states of a master do: what is made of an index is made anew only when it changes ([`Node::apply_local`], where
+/// requests wait meanwhile).
+fn share(new: &mut CState, before: &CState, known: &mut Digests) {
+    let mut now = Digests::with_capacity(new.indices.len());
+    for (name, im) in new.indices.iter_mut() {
+        let digest = digest(&**im);
+        // (zeros: there is none)
+        if digest != [0; 32] && known.get(name) == Some(&digest) {
+            if let Some(was) = before.indices.get(name) {
+                *im = was.clone();
+            }
+        }
+        now.insert(name.clone(), digest);
+    }
+    *known = now;
+}
+
 /// The commands that make the state larger.
 const GROWING: [&str; 10] = [
     "many",
@@ -1685,6 +1706,7 @@ impl Node {
         let mut at = 0usize;
         // the error of the last try, and when that was
         let mut failed: Option<(String, Instant)> = None;
+        let mut known = Digests::new();
         while !self.stop.load(Ordering::Relaxed) {
             if self.raft.is_none() {
                 // non-master: state from any master (long poll). The one that had news last is asked first; when it has
@@ -1704,8 +1726,9 @@ impl Node {
                             crate::util::read_deep::<CState>(&b).map_err(err500)
                         });
                         match state {
-                            Ok(s) => {
+                            Ok(mut s) => {
                                 if s.version > have {
+                                    share(&mut s, &self.sm.get(), &mut known);
                                     self.sm.set(s);
                                     break;
                                 }
@@ -7430,6 +7453,32 @@ mod tests {
         let old = json!({"op": "settings_update", "names": ["x"], "update": changes[6]});
         apply_cmd(&mut s, &old);
         assert_eq!(s.indices["x"].settings_updates.len(), 6);
+    }
+
+    /// A state that comes whole shares with the one before what is the same.
+    #[test]
+    fn a_state_that_is_read_shares_what_has_not_changed() {
+        let mut first = state_with_shard();
+        first.indices.insert("y".into(), first.indices["x"].clone());
+        let read = |s: &CState| serde_json::from_str::<CState>(&serde_json::to_string(s).unwrap()).unwrap();
+        let mut known = Digests::new();
+        let mut a = read(&first);
+        share(&mut a, &CState::default(), &mut known);
+        let mut next = read(&first);
+        let set = json!({"op": "settings_update", "names": ["x"], "update": {"index.max_result_window": 7}});
+        apply_cmd(&mut next, &set);
+        let mut b = read(&next);
+        share(&mut b, &a, &mut known);
+        assert!(Arc::ptr_eq(&a.indices["y"], &b.indices["y"]));
+        assert!(!Arc::ptr_eq(&a.indices["x"], &b.indices["x"]));
+        assert_eq!(b.indices["x"].settings_updates.len(), 1);
+        let mut c = read(&next);
+        share(&mut c, &b, &mut known);
+        assert!(Arc::ptr_eq(&c.indices["x"], &b.indices["x"]));
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            serde_json::to_string(&next).unwrap()
+        );
     }
 
     /// An alias does not get the name of an index that came between the look at the catalog and the command.
