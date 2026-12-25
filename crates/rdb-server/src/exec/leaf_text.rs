@@ -9,7 +9,7 @@
 //!   `term_res` computes them, and block-max skipping once a top-k collector says which score is competitive.
 
 use super::clause::{BitSink, Clause, Est, Verifier, Within};
-use super::wand::{DocScorer, LAST_ROW};
+use super::wand::{DocScorer, Filled, LAST_ROW};
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
 use crate::textfmt::{PostingsCursor, TermInfo, GROUP, NO_MORE};
@@ -388,6 +388,15 @@ impl DocScorer for TermScorer<'_> {
 
     fn group_end(&mut self, target: u32) -> u32 {
         self.look.group_end(&self.c, target)
+    }
+
+    fn fill(&mut self, end: u32, out: &mut Filled) {
+        let (sim, norms) = (self.sim, self.norms);
+        self.c.each_before(end, |docs, freqs| {
+            for (&d, &f) in docs.iter().zip(freqs) {
+                out.put(d, sim.score(f as f32, norms[d as usize]));
+            }
+        });
     }
 
     fn bound_upto(&mut self, target: u32, end: u32) -> f32 {

@@ -90,6 +90,72 @@ pub(crate) trait DocScorer {
     fn confirm(&mut self) -> bool {
         true
     }
+
+    /// Gives `out` the matches before `end` from the current one on, with their scores, and moves on to the first `>= end`.
+    fn fill(&mut self, end: u32, out: &mut Filled) {
+        let mut d = self.doc();
+        while d < end {
+            out.put(d, self.score());
+            d = self.next();
+        }
+    }
+}
+
+/// Rows a [`Filled`] is about.
+const SPAN: u32 = 2048;
+const SPAN_WORDS: usize = (SPAN / 64) as usize;
+
+/// The matches of one part in the rows of a [`Window`].
+pub(crate) struct Filled<'a> {
+    lo: u32,
+    on: &'a mut [u64],
+    scores: &'a mut [f32],
+    any: &'a mut [u64],
+    sums: &'a mut [f64],
+}
+
+impl Filled<'_> {
+    #[inline]
+    pub(crate) fn put(&mut self, row: u32, score: f32) {
+        let i = (row - self.lo) as usize % SPAN as usize;
+        let (w, bit) = (i / 64, 1u64 << (i % 64));
+        self.on[w] |= bit;
+        self.scores[i] = score;
+        // (a sum that belongs to an earlier window is not cleared but replaced)
+        let sum = if self.any[w] & bit == 0 { 0.0 } else { self.sums[i] };
+        self.sums[i] = sum + score as f64;
+        self.any[w] |= bit;
+    }
+}
+
+/// The scores of the leading parts of a [`SumScorer`] in the rows `lo..hi`: each part is read at a stretch, instead of
+/// comparing the rows all of them are on once per row.
+struct Window {
+    lo: u32,
+    hi: u32,
+    /// `order[..ess]` were not leading when it was filled
+    ess: usize,
+    /// per part
+    on: Vec<u64>,
+    scores: Vec<f32>,
+    /// of all of them: the rows, and the sums of the scores in no particular order
+    any: Vec<u64>,
+    sums: Vec<f64>,
+}
+
+impl Window {
+    /// The first row `>= from` with a match.
+    #[inline]
+    fn next(&self, from: u32) -> Option<u32> {
+        let i = (from - self.lo) as usize;
+        let mut w = i / 64;
+        let mut bits = self.any.get(w)? & (!0 << (i % 64));
+        while bits == 0 {
+            w += 1;
+            bits = *self.any.get(w)?;
+        }
+        Some(self.lo + w as u32 * 64 + bits.trailing_zeros())
+    }
 }
 
 pub(crate) const LAST_ROW: u32 = NO_MORE - 1;
@@ -1578,6 +1644,7 @@ struct SumScorer<'a> {
     /// the sum of the greatest scores of all rows
     max: f64,
     thr: Option<f32>,
+    win: Window,
 }
 
 impl<'a> SumScorer<'a> {
@@ -1598,6 +1665,15 @@ impl<'a> SumScorer<'a> {
             ess: 0,
             max: 0.0,
             thr: None,
+            win: Window {
+                lo: 0,
+                hi: 0,
+                ess: 0,
+                on: Vec::new(),
+                scores: Vec::new(),
+                any: Vec::new(),
+                sums: Vec::new(),
+            },
         };
         s.sort();
         s.max = s.prefix[n];
@@ -1656,7 +1732,40 @@ impl<'a> SumScorer<'a> {
         }
     }
 
-    fn find(&mut self, mut target: u32) -> u32 {
+    fn find(&mut self, target: u32) -> u32 {
+        match self.min {
+            1 => self.find_any(target),
+            _ => self.find_several(target),
+        }
+    }
+
+    /// Reads the leading parts in the rows from `lo`, which one of them is on, within the range.
+    fn fill(&mut self, lo: u32) {
+        let (n, w) = (self.ps.len(), &mut self.win);
+        let span = SPAN as usize;
+        if w.any.is_empty() {
+            w.on = vec![0; n * SPAN_WORDS];
+            w.scores = vec![0.0; n * span];
+            w.any = vec![0; SPAN_WORDS];
+            w.sums = vec![0.0; span];
+        }
+        w.on.fill(0);
+        w.any.fill(0);
+        (w.lo, w.hi, w.ess) = (lo, lo.saturating_add(SPAN).min(self.end.saturating_add(1)), self.ess);
+        for &i in &self.order[self.ess..] {
+            let mut out = Filled {
+                lo,
+                on: &mut w.on[i * SPAN_WORDS..][..SPAN_WORDS],
+                scores: &mut w.scores[i * span..][..span],
+                any: &mut w.any,
+                sums: &mut w.sums,
+            };
+            self.ps[i].fill(w.hi, &mut out);
+        }
+    }
+
+    /// The first row `>= target` that any part is on, and above the threshold if there is one.
+    fn find_any(&mut self, mut target: u32) -> u32 {
         let n = self.ps.len();
         loop {
             if let Some(thr) = self.thr.filter(|_| target > self.end || self.ess >= n) {
@@ -1669,68 +1778,86 @@ impl<'a> SumScorer<'a> {
             if target == NO_MORE {
                 return NO_MORE;
             }
-            let mut cand = NO_MORE;
-            for &i in &self.order[self.ess..] {
-                cand = cand.min(self.ps[i].advance(target));
-            }
-            if cand > self.end {
-                // (no leading part has a row in the range)
-                if cand == NO_MORE && self.end >= LAST_ROW {
-                    return NO_MORE;
+            if target >= self.win.hi {
+                crate::util::paced(n);
+                let mut row = NO_MORE;
+                for &i in &self.order[self.ess..] {
+                    row = row.min(self.ps[i].advance(target));
                 }
-                target = match self.thr {
-                    // (a row of a part that does not lead here may lead in the next range)
-                    Some(_) => self.end + 1,
-                    None => cand,
-                };
-                continue;
-            }
-            let mut count = 0;
-            let mut part = 0f64;
-            for &i in &self.order[self.ess..] {
-                let on = self.ps[i].doc() == cand;
-                self.on[i] = on;
-                if on {
-                    count += 1;
-                    let s = self.ps[i].score();
-                    self.scores[i] = s;
-                    part += s as f64;
-                }
-            }
-            if let Some(thr) = self.thr {
-                if loose(part + self.prefix[self.ess]) <= thr {
-                    target = cand + 1;
+                if row > self.end {
+                    // (no leading part has a row in the range; one that does not lead here may lead in the next)
+                    if self.end >= LAST_ROW {
+                        return NO_MORE;
+                    }
+                    target = self.end + 1;
                     continue;
                 }
+                self.fill(row);
+                target = row;
             }
-            // the parts that do not lead, the largest bounds first
-            for k in (0..self.ess).rev() {
-                let i = self.order[k];
-                let on = self.ps[i].advance(cand) == cand;
-                self.on[i] = on;
-                if on {
-                    count += 1;
-                    let s = self.ps[i].score();
-                    self.scores[i] = s;
-                    part += s as f64;
+            let ess = self.win.ess;
+            while let Some(row) = self.win.next(target) {
+                let at = (row - self.win.lo) as usize;
+                let mut sum = self.win.sums[at];
+                target = row + 1;
+                if self.thr.is_some_and(|thr| loose(sum + self.prefix[ess]) <= thr) {
+                    continue;
                 }
-                if let Some(thr) = self.thr {
-                    if loose(part + self.prefix[k]) <= thr {
+                for &i in &self.order[ess..] {
+                    self.on[i] = self.win.on[i * SPAN_WORDS + at / 64] >> (at % 64) & 1 == 1;
+                    self.scores[i] = self.win.scores[i * SPAN as usize + at];
+                }
+                // the parts that do not lead, the largest bounds first
+                for k in (0..ess).rev() {
+                    let i = self.order[k];
+                    let on = self.ps[i].advance(row) == row;
+                    self.on[i] = on;
+                    if on {
+                        let s = self.ps[i].score();
+                        self.scores[i] = s;
+                        sum += s as f64;
+                    }
+                    if self.thr.is_some_and(|thr| loose(sum + self.prefix[k]) <= thr) {
                         for &j in &self.order[..k] {
                             self.on[j] = false;
                         }
                         break;
                     }
                 }
-            }
-            if count >= self.min && count <= n {
                 let s = sum_in_order(&self.on, &self.scores);
                 if self.thr.is_none_or(|t| s > t) {
                     self.score = s;
-                    return cand;
+                    return row;
                 }
             }
-            target = cand + 1;
+            target = self.win.hi;
+        }
+    }
+
+    /// The first row `>= target` that at least `min` parts are on.
+    fn find_several(&mut self, mut target: u32) -> u32 {
+        loop {
+            crate::util::paced(self.ps.len());
+            let mut row = NO_MORE;
+            for p in &mut self.ps {
+                row = row.min(p.advance(target));
+            }
+            if row == NO_MORE {
+                return NO_MORE;
+            }
+            let mut count = 0;
+            for (i, p) in self.ps.iter().enumerate() {
+                self.on[i] = p.doc() == row;
+                count += usize::from(self.on[i]);
+            }
+            if count >= self.min {
+                for (i, p) in self.ps.iter_mut().enumerate().filter(|(i, _)| self.on[*i]) {
+                    self.scores[i] = p.score();
+                }
+                self.score = sum_in_order(&self.on, &self.scores);
+                return row;
+            }
+            target = row + 1;
         }
     }
 }
@@ -1765,8 +1892,9 @@ impl DocScorer for SumScorer<'_> {
             return;
         }
         if self.thr.is_none() {
-            // (the bounds so far are those of all rows: ranges begin after the current row)
-            self.end = self.doc;
+            // (the bounds so far are those of all rows: ranges begin after the rows that are read already, for which the
+            // parts, which have moved on, no longer tell a bound)
+            self.end = self.doc.max(self.win.hi.saturating_sub(1));
         }
         self.thr = Some(thr);
         self.lead(thr);

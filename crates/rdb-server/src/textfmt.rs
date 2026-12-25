@@ -1387,6 +1387,30 @@ impl<'a> PostingsCursor<'a> {
         Some(sim.bound(rd_u32(self.b, at) as f32, self.b[at + 4], self.mean))
     }
 
+    /// Gives `f` the current document and the later ones before `hi` with their frequencies, some at a time, and moves on
+    /// to the first `>= hi`.
+    #[inline]
+    pub fn each_before(&mut self, hi: u32, mut f: impl FnMut(&[u32], &[u32])) {
+        while self.doc < hi {
+            let docs = &self.docs[self.i..self.n];
+            let whole = docs[docs.len() - 1] < hi;
+            let k = if whole {
+                docs.len()
+            } else {
+                docs.partition_point(|&d| d < hi)
+            };
+            f(&docs[..k], &self.freqs[self.i..self.i + k]);
+            if !whole {
+                self.i += k;
+                self.doc = self.docs[self.i];
+            } else if self.blocked && self.blk + 1 < self.nb {
+                self.load_block(self.blk + 1);
+            } else {
+                self.doc = NO_MORE;
+            }
+        }
+    }
+
     /// Sets bit `d - base` of `words` for the current document and the later ones before `hi`, where the cursor then is.
     /// (It is good for nothing else after that: the frequencies are not read.)
     pub fn set_bits(&mut self, base: u32, hi: u32, words: &mut [u64]) {
