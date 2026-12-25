@@ -675,6 +675,9 @@ impl Outline {
 
     /// Whether `f` holds for an edge that may reach a latitude of `south..=north`.
     pub fn any_near(&self, south: f64, north: f64, f: impl Fn((f64, f64), (f64, f64)) -> bool) -> bool {
+        if self.few.is_some() {
+            return self.edges.iter().any(|e| f(e.a, e.b));
+        }
         self.near(south, north).any(|e| f(e.a, e.b))
     }
 
