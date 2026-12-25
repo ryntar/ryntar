@@ -110,19 +110,21 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
 }
 
 /// The value a name stands for: the innermost scope that has its first part.
-fn lookup<'v>(scopes: &[&'v J], name: &str) -> Option<&'v J> {
+fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<&'v J>> {
     if name == "." {
-        return scopes.last().copied();
+        return Ok(scopes.last().copied());
     }
+    // (each may be asked)
+    left.steps(scopes.len())?;
     let step = |v: &'v J, part: &str| match v {
         J::Object(o) => o.get(part),
         J::Array(a) => part.parse::<usize>().ok().and_then(|i| a.get(i)),
         _ => None,
     };
     let mut parts = name.split('.');
-    let first = parts.next()?;
-    let start = scopes.iter().rev().find_map(|s| step(s, first))?;
-    parts.try_fold(start, step)
+    let first = parts.next().unwrap_or("");
+    let start = scopes.iter().rev().find_map(|s| step(s, first));
+    Ok(start.and_then(|v| parts.try_fold(v, step)))
 }
 
 /// A value as text, as Java prints it.
@@ -194,6 +196,7 @@ struct Budget {
 
 impl Budget {
     fn steps(&mut self, n: usize) -> EsResult<()> {
+        crate::util::paced(n);
         self.steps = self.steps.checked_sub(n).ok_or_else(too_often)?;
         Ok(())
     }
@@ -278,12 +281,16 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
             }
             Part::Value { name, escape } => {
                 left.steps(name.len() / 64)?;
-                let size = name
-                    .strip_suffix(".size")
-                    .and_then(|n| lookup(scopes, n))
-                    .and_then(|v| v.as_array())
-                    .map(|a| J::from(a.len()));
-                if let Some(v) = size.as_ref().or_else(|| lookup(scopes, name)) {
+                let list = match name.strip_suffix(".size") {
+                    Some(n) => lookup(scopes, n, left)?.and_then(J::as_array),
+                    None => None,
+                };
+                let size = list.map(|a| J::from(a.len()));
+                let v = match &size {
+                    Some(n) => Some(n),
+                    None => lookup(scopes, name, left)?,
+                };
+                if let Some(v) = v {
                     left.value(v)?;
                     let text = variable(v);
                     match left.escape {
@@ -305,7 +312,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
                     call(function, words.next().unwrap_or("").trim(), body, scopes, out, left)?;
                     continue;
                 }
-                let v = lookup(scopes, name);
+                let v = lookup(scopes, name, left)?;
                 if *inverted {
                     if !truthy(v) {
                         run(body, scopes, out, left)?;
@@ -369,7 +376,7 @@ fn call(
             )))
         }
     };
-    let v = lookup(scopes, name);
+    let v = lookup(scopes, name, left)?;
     if let Some(v) = v {
         left.value(v)?;
     }

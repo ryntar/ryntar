@@ -1149,7 +1149,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                 ));
                 last = last.max(tok.pos + 1);
             }
-            pos_base += last + 100;
+            pos_base = pos_base.saturating_add(last + idx.analyzers.gap(f));
             off_base += units + 1;
         }
         if terms.is_empty() {

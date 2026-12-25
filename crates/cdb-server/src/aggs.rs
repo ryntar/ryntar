@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 mod autodate;
 mod block;
+#[cfg(test)]
+pub(crate) use block::cov as block_cov;
 
 /// What block-mode collection did in this test process (see `block::cov`).
 #[cfg(test)]
@@ -25,6 +27,7 @@ mod geoagg;
 mod geoblock;
 mod params;
 mod rsampler;
+pub(crate) use rsampler::random_seed;
 mod sig;
 mod suborder;
 mod vwh;

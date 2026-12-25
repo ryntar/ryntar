@@ -2387,3 +2387,43 @@ fn every_node_and_copy_is_described() {
         assert_eq!(r["current_state"], "started", "{r}");
     }
 }
+
+/// The statistics of all shards are used inside nested queries too: with them the scores are those of one shard.
+#[test]
+fn nested_queries_score_by_the_words_of_all_shards() {
+    let c = Cluster::start("nesteddfs");
+    for (index, shards) in [("one", 1), ("three", 3)] {
+        let m = json!({"settings": {"number_of_shards": shards, "number_of_replicas": 0},
+            "mappings": {"properties": {"o": {"type": "nested", "properties": {"t": {"type": "text"}, "k": {"type": "keyword"}}}}}});
+        c.call(0, "PUT", &format!("/{index}"), &m.to_string());
+        for i in 0..30 {
+            let objects: Vec<J> = (0..=i % 3)
+                .map(|j| json!({"t": format!("red {}", "blue ".repeat((i * j) % 5)), "k": format!("k{}", i % 7)}))
+                .collect();
+            c.call(
+                0,
+                "PUT",
+                &format!("/{index}/_doc/{i}"),
+                &json!({"o": objects}).to_string(),
+            );
+        }
+        c.call(0, "POST", &format!("/{index}/_refresh"), "");
+    }
+    for q in [json!({"match": {"o.t": "red blue"}}), json!({"term": {"o.k": "k3"}})] {
+        let q = json!({"size": 30, "query": {"nested": {"path": "o", "query": q}}});
+        let of = |index: &str| {
+            let r = c.call(
+                1,
+                "POST",
+                &format!("/{index}/_search?search_type=dfs_query_then_fetch"),
+                &q.to_string(),
+            );
+            let mut all: Vec<(u32, String)> = hits(&r).map(|h| (id(h), h["_score"].to_string())).collect();
+            all.sort();
+            all
+        };
+        let one = of("one");
+        assert!(!one.is_empty());
+        assert_eq!(of("three"), one, "{q}");
+    }
+}

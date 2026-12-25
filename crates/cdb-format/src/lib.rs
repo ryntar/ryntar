@@ -1,5 +1,6 @@
 //! On-disk format: storage, segments, dictionaries, indexes, block cache, manifests.
 pub mod cache;
+pub mod faults;
 pub mod manifest;
 pub mod pack;
 pub mod segment;

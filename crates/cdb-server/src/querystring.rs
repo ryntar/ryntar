@@ -141,6 +141,8 @@ pub struct Opts {
     pub analyzer: Option<String>,
     /// skip a field whose type cannot take the value instead of failing
     pub lenient: bool,
+    /// `max_determinized_states`
+    pub effort: Option<i64>,
     pub msm: Option<J>,
     /// `None`: that of the type
     pub tie_breaker: Option<f32>,
@@ -394,6 +396,10 @@ impl Opts {
                 .unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*")),
             fields,
             and,
+            effort: match p.get("max_determinized_states") {
+                None => None,
+                Some(v) => Some(crate::multiterm::effort_of(v)?),
+            },
             analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
             split_synonyms: crate::query::split_synonyms(p),
             msm: p.get("minimum_should_match").cloned(),
@@ -1817,7 +1823,11 @@ impl<'a> Expander<'a> {
                 })
             })?,
             Node::Regex { field, pattern } => {
-                let matcher = Arc::new(crate::multiterm::TermMatcher::regexp(pattern, false)?);
+                let effort = self.opts.effort.unwrap_or(crate::multiterm::EFFORT);
+                let matcher = match crate::multiterm::TermMatcher::regexp_within(pattern, false, effort) {
+                    Err(e) if self.opts.lenient && e.status == 400 => return Ok(Some(Out::of(Q::MatchNone))),
+                    m => Arc::new(m?),
+                };
                 self.over_fields(self.fields(field)?, Kind::Pattern, |f| {
                     Ok(match self.patterned(f, "regexp")? {
                         false => Leaf::Misfit,

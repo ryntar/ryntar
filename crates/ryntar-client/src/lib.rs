@@ -150,11 +150,14 @@ impl Client {
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
+            // (one that is followed may turn a search into a GET without its body, and so without the filters in it)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Client::with_http(base_url, http)
     }
 
-    /// [`Client::new`] with an HTTP client of your own (time limits, proxies, certificates).
+    /// [`Client::new`] with an HTTP client of your own (time limits, proxies, certificates). It must not follow redirects
+    /// (`reqwest::redirect::Policy::none()`): a search that is sent on may lose its body, and the filters in it.
     pub fn with_http(base_url: &str, http: reqwest::Client) -> Result<Client> {
         Ok(Client {
             http,

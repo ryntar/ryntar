@@ -1140,3 +1140,58 @@ fn kv_and_search_share_memory_unless_kv_maxmemory_is_set() {
         server.shutdown().unwrap();
     }
 }
+
+/// A file of an index that the disk does not give any more: an error for that index, not the end of the server.
+#[test]
+fn a_file_that_cannot_be_read_closes_its_index_only() {
+    let _one = alone();
+    let dir = Dir::new("unread");
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    for name in ["bad", "fine"] {
+        let map = r#"{"mappings": {"properties": {"t": {"type": "text"}}}}"#;
+        assert_eq!(call(&server, None, "PUT", &format!("/{name}"), map).0, 200);
+        let mut bulk = String::new();
+        for i in 0..20_000 {
+            bulk += &format!("{{\"index\":{{}}}}\n{{\"t\":\"w{i} v{} common\"}}\n", i % 97);
+        }
+        let (s, v) = call(&server, None, "POST", &format!("/{name}/_bulk?refresh=true"), &bulk);
+        assert!(s == 200 && v["errors"] == false, "{s}");
+    }
+    let (_, v) = call(&server, None, "GET", "/bad/_settings", "");
+    let uuid = v["bad"]["settings"]["index"]["uuid"]
+        .as_str()
+        .expect("uuid")
+        .to_string();
+    fn cut(d: &Path, of: &str, n: &mut usize) {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                cut(&p, of, n);
+            } else if p.to_string_lossy().contains(of) && p.to_string_lossy().contains("seg-") {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_len(0)
+                    .unwrap();
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    cut(&dir.0, &uuid, &mut n);
+    assert!(n > 0);
+    let q = |name: &str, w: &str| {
+        let body = format!("{{\"query\":{{\"match\":{{\"t\":\"{w}\"}}}}}}");
+        call(&server, None, "POST", &format!("/{name}/_search"), &body)
+    };
+    let (s, v) = q("bad", "w777");
+    assert!(s >= 500, "{s} {v}");
+    let (s, v) = q("bad", "w9999");
+    assert!(s >= 500, "{s} {v}");
+    let (s, v) = q("fine", "w777");
+    assert!(s == 200 && v["hits"]["total"]["value"] == 1, "{s} {v}");
+    let (_, v) = call(&server, None, "GET", "/_cluster/health", "");
+    assert_eq!(v["status"], "red", "{v}");
+    server.shutdown().unwrap();
+}

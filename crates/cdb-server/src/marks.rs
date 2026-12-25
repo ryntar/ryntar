@@ -378,11 +378,15 @@ impl Marker<'_, '_> {
         crate::spans::wanted(&p.query, &mut analyze, &mut words)?;
         let from = self.marks.len();
         // (the values of a field stand one after another, as in the index)
-        let mut at = 0;
+        let mut at = 0u32;
+        let gap = ctx
+            .mapping
+            .get(self.field)
+            .map_or(crate::text::POSITION_GAP, |f| ctx.index.analyzers.gap(f));
         for (base, toks) in self.values {
             crate::util::in_time();
             for t in toks {
-                let pos = at + t.pos;
+                let pos = at.saturating_add(t.pos);
                 if places.is_none_or(|p| p.iter().any(|(a, b)| (*a..*b).contains(&pos)))
                     && words.iter().any(|w| w.fits(&t.term))
                 {
@@ -390,7 +394,9 @@ impl Marker<'_, '_> {
                     self.marks.push((span.0, span.1, t.term.as_str().into()));
                 }
             }
-            at += toks.last().map_or(0, |t| t.pos) + 1 + crate::text::POSITION_GAP;
+            at = at
+                .saturating_add(toks.last().map_or(0, |t| t.pos) + 1)
+                .saturating_add(gap);
         }
         Ok(self.marks.len() > from)
     }

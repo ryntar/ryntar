@@ -851,6 +851,9 @@ const SRC_CODEC: Compression = Compression::Zstd;
 const SRC_ZSTD_LEVEL: i32 = 9;
 /// Last 8 bytes of a `.src` file whose block directory is in its tail.
 const SRC_MAGIC: &[u8; 8] = b"RSRC0002";
+/// Before the checksums of the blocks, which stand between the blocks and the directory: versions before 1.3.2 do not
+/// look there.
+const SRC_SUMS: &[u8; 8] = b"SRCSUM01";
 
 /// Where the `_source` blocks of a segment are.
 enum SrcDir {
@@ -871,6 +874,12 @@ pub struct SrcFile {
     map: Arc<dyn cdb_format::storage::Mapped>,
     dir: SrcDir,
     rows: u32,
+    /// where the checksums of the blocks are; files of older versions have none
+    sums_at: Option<usize>,
+}
+
+fn u32_le(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
 impl SrcFile {
@@ -895,11 +904,20 @@ impl SrcFile {
         } else {
             SrcDir::Meta(meta)
         };
-        let f = SrcFile { map, dir, rows };
+        let mut f = SrcFile {
+            map,
+            dir,
+            rows,
+            sums_at: None,
+        };
         if let SrcDir::Tail { nb, offs_at, .. } = f.dir {
             let end = f.off(nb);
             if end as usize > offs_at || (0..nb).any(|i| f.off(i) > f.off(i + 1)) {
                 return Err(bad());
+            }
+            let at = end as usize + SRC_SUMS.len();
+            if at + nb * 4 == offs_at && f.map.bytes().get(end as usize..at) == Some(SRC_SUMS) {
+                f.sums_at = Some(at);
             }
         }
         Ok(f)
@@ -961,6 +979,23 @@ impl SrcFile {
         lo.saturating_sub(1)
     }
 
+    /// Block `i` as stored, as it was written.
+    fn whole(&self, i: usize) -> EsResult<&[u8]> {
+        let stored = self
+            .stored(i)
+            .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
+        if let Some(at) = self.sums_at {
+            if u32_le(self.map.bytes(), at + i * 4) != Some(crc32fast::hash(stored)) {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("the block {i} of a [_source] file is damaged: its checksum differs"),
+                ));
+            }
+        }
+        Ok(stored)
+    }
+
     /// Block `i` as stored (compressed).
     fn stored(&self, i: usize) -> Option<&[u8]> {
         let (off, len) = match &self.dir {
@@ -1018,6 +1053,7 @@ struct SrcWriter {
     pos: u64,
     offs: Vec<u64>,
     firsts: Vec<u32>,
+    sums: Vec<u32>,
     rows: u32,
     first: u32,
     lens: Vec<u32>,
@@ -1032,6 +1068,7 @@ impl SrcWriter {
             pos: 0,
             offs: Vec::new(),
             firsts: Vec::new(),
+            sums: Vec::new(),
             rows: 0,
             first: 0,
             lens: Vec::with_capacity(SRC_BLOCK_DOCS),
@@ -1061,6 +1098,7 @@ impl SrcWriter {
         self.w.write_all(stored)?;
         self.offs.push(self.pos);
         self.firsts.push(first);
+        self.sums.push(crc32fast::hash(stored));
         self.pos += stored.len() as u64;
         Ok(())
     }
@@ -1136,7 +1174,11 @@ impl SrcWriter {
             return Ok(dir);
         }
         let nb = self.firsts.len();
-        let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 4 + 16);
+        let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 8 + 24);
+        tail.extend_from_slice(SRC_SUMS);
+        for s in &self.sums {
+            tail.extend_from_slice(&s.to_le_bytes());
+        }
         for o in self.offs.iter().chain(std::iter::once(&self.pos)) {
             tail.extend_from_slice(&o.to_le_bytes());
         }
@@ -1383,6 +1425,36 @@ fn seg_file(base: &str, child: Option<&ChildOf>, ext: &str) -> String {
     match child {
         None => format!("{base}.{ext}"),
         Some(c) => format!("{base}.{}{ext}", c.tag),
+    }
+}
+
+/// The answer to whatever read a mapped file whose pages the disk did not give.
+pub fn unreadable() -> EsError {
+    let why = "a file of an index cannot be read from the disk";
+    EsError::new(503, "no_shard_available_action_exception", why)
+}
+
+/// The files of a segment that is being written. One that fails, for want of memory or of room on the disk, is written
+/// again under another number: what there was of it is deleted.
+struct Unfinished<'a> {
+    storage: &'a dyn Storage,
+    dir: String,
+    /// what the names of the files begin with
+    name: String,
+    done: bool,
+}
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let _firm = cdb_common::sync::Firm::new();
+        let start = format!("{}{}", self.dir, self.name);
+        let files = self.storage.list(&self.dir).unwrap_or_default();
+        for f in files.iter().filter(|f| f.starts_with(&start)) {
+            let _ = self.storage.delete(f);
+        }
     }
 }
 
@@ -1872,14 +1944,18 @@ impl Seg {
         let blk = match self.cache.get_as::<SrcBlock>(&key) {
             Some(b) => b,
             None => {
-                let stored = self
-                    .src
-                    .stored(bi)
-                    .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
+                let stored = self.src.whole(bi)?;
                 // (the offsets are moved past the header: the decoded block is kept whole, without a copy)
                 let data = compress::unwrap(stored)?.into_owned();
                 let mut r = cdb_codec::Rd::new(&data);
                 let cnt = r.u32()? as usize;
+                if cnt >= data.len() / 4 {
+                    return Err(EsError::new(
+                        500,
+                        "corrupt_index_exception",
+                        format!("the block {bi} of a [_source] file is damaged: it names {cnt} documents"),
+                    ));
+                }
                 let hdr = (4 + (cnt + 1) * 4) as u32;
                 let mut offs = Vec::with_capacity(cnt + 1);
                 for _ in 0..=cnt {
@@ -2680,6 +2756,8 @@ pub struct Index {
     seg_ids: SegIds,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
+    /// Its metrics go with it.
+    _series: crate::obs::Series,
     /// Time of the last refresh (for refresh_interval).
     pub last_refresh: Mutex<std::time::Instant>,
     /// when the index was last searched (or created), in milliseconds since the epoch: see `search_idle`
@@ -3321,6 +3399,7 @@ impl Index {
     ) -> EsResult<Index> {
         mapping.resolve(&settings.analysis, settings.analysis_version)?;
         let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
+        let series = name.to_string();
         // all mapping analyzers must exist
         for f in mapping.fields.values() {
             if let FType::Text {
@@ -3378,6 +3457,7 @@ impl Index {
             seg_ids: SegIds::new(),
             storage,
             cache,
+            _series: crate::obs::Series(series),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             waking: Mutex::new(()),
@@ -3404,6 +3484,8 @@ impl Index {
             seg_ids: SegIds::new(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
+            // (the metrics are those of the index it stands for)
+            _series: crate::obs::Series(String::new()),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(0),
             waking: Mutex::new(()),
@@ -6279,11 +6361,9 @@ impl Index {
                         .zip(br)
                         .all(|(&(s2, r2), want)| s2 == si && r2 == want)
                 {
-                    if let Some(stored) = seg.src.stored(b) {
-                        sw.copy(stored, c as u32)?;
-                        i += c;
-                        continue;
-                    }
+                    sw.copy(seg.src.whole(b)?, c as u32)?;
+                    i += c;
+                    continue;
                 }
             }
             sw.push(seg.source_in(r, &mut memo[si as usize])?)?;
@@ -6360,12 +6440,23 @@ impl Index {
         })
     }
 
+    /// Where the files of a segment are, until all of them are written.
+    fn unfinished(&self, shard: u32, seg_id: u64) -> Unfinished<'_> {
+        Unfinished {
+            storage: &*self.storage,
+            dir: format!("{}/{shard}/", self.uuid),
+            name: format!("seg-{seg_id:08}."),
+            done: false,
+        }
+    }
+
     /// Build a segment from documents. Returns the segment and the row order (document number in the input).
     fn build_segment(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
         in_build_pool(|| self.build_segment_here(shard, seg_id, docs))
     }
 
     fn build_segment_here(&self, shard: u32, seg_id: u64, docs: Vec<&PendingDoc>) -> EsResult<(Seg, Vec<usize>)> {
+        let mut files = self.unfinished(shard, seg_id);
         let order = self.sort_order(&docs);
         let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
         // the nested objects of the documents go to tables of their own, in the order of the rows
@@ -6375,6 +6466,7 @@ impl Index {
             Vec::new()
         };
         let seg = self.build_rows(&base, None, seg_id, &docs, &order, nested)?;
+        files.done = true;
         Ok((seg, order))
     }
 
@@ -6859,6 +6951,18 @@ impl Index {
 
     /// Merges segments into a new one that is ready to be searched; `None` — they have no live rows.
     fn merge_segments(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
+        let mut files = self.unfinished(shard, seg_id);
+        let unread = cdb_format::faults::count();
+        let seg = self.write_merge(shard, seg_id, sources)?;
+        if cdb_format::faults::count() != unread {
+            // (what could not be read came as zeros)
+            return Err(unreadable());
+        }
+        files.done = seg.is_some();
+        Ok(seg)
+    }
+
+    fn write_merge(&self, shard: u32, seg_id: u64, sources: &[SegState]) -> EsResult<Option<Seg>> {
         let merge = || {
             // streaming merge by columns: memory — one column, not the whole shard (ADR-0029)
             let merged = self.merge_streaming(shard, seg_id, sources)?;
@@ -8523,6 +8627,11 @@ type StructMap = (HashMap<StructKey, StructEntry>, usize);
 pub static STRUCTS: cdb_common::sync::LazyLock<StructCache> = cdb_common::sync::LazyLock::new(StructCache::new);
 
 impl StructCache {
+    /// The bytes of what is in it.
+    pub fn held(&self) -> usize {
+        self.map.read().unwrap_or_else(|p| p.into_inner()).1
+    }
+
     fn new() -> StructCache {
         StructCache {
             map: RwLock::new((HashMap::new(), 0)),
@@ -8806,8 +8915,7 @@ fn bytes_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8
     d.deserialize_any(Bytes)
 }
 
-/// The segments of a shard and the operations in them, as files and messages have it. (Not as a tree of values, see
-/// [`SegFile::tree`].)
+/// The segments of a shard and the operations in them, as files and messages have it.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default)]
 pub struct Manifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9243,6 +9351,17 @@ impl Index {
             })?;
         }
         Ok(())
+    }
+
+    /// A file of the index cannot be read any more: nothing is read from it or written to it until it is opened anew.
+    pub fn damaged(&self, file: &str) {
+        if self
+            .broken
+            .set(format!("[{file}] cannot be read from the disk"))
+            .is_ok()
+        {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "a file cannot be read from the disk: the index is closed until the node starts again"; index = self.name.as_str(), file = file);
+        }
     }
 
     /// Why the index cannot be used, if so: see [`Self::load_local`].
@@ -9734,6 +9853,24 @@ mod layout_size_tests {
             got.extend((0..cnt).map(|i| rest[offs[i] as usize..offs[i + 1] as usize].to_vec()));
         }
         assert_eq!(got, docs);
+        // a damaged block is an error, whether it is read or copied, and the others are what they were
+        let whole = mem.read_all("s.src").expect("read");
+        let at = src.off(1) as usize + 9;
+        let mut bad = whole.clone();
+        bad[at] ^= 4;
+        mem.put("bad.src", &bad).expect("put");
+        let f = SrcFile::open(&mem, "bad.src", Vec::new(), 1000).expect("open");
+        assert!(f.whole(0).is_ok() && f.whole(2).is_ok());
+        assert!(f.whole(1).expect_err("damaged").reason.contains("checksum"));
+        // a file of an older version has no checksums
+        let sums = SRC_SUMS.len() + 4 * src.blocks();
+        let end = src.off(src.blocks()) as usize;
+        let old = [&whole[..end], &whole[end + sums..]].concat();
+        mem.put("old.src", &old).expect("put");
+        let f = SrcFile::open(&mem, "old.src", Vec::new(), 1000).expect("open");
+        assert!(
+            f.sums_at.is_none() && (0..src.blocks()).all(|b| f.whole(b).expect("old") == src.whole(b).expect("new"))
+        );
     }
 
     /// Sizes of the id file, the `_id` column and `_source` of existing segments in the old layout against the

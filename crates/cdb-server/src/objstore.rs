@@ -481,6 +481,9 @@ pub(crate) fn too_late() -> bool {
     UNTIL.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u)
 }
 
+/// The time before the end of a token in which another one is asked for.
+const RENEW: Duration = Duration::from_secs(60);
+
 /// Outcome of an attempt: retry (network, 429, 5xx) or not.
 enum Fail {
     Retry(String),
@@ -495,7 +498,7 @@ impl From<ureq::Error> for Fail {
             ureq::Error::Status(401, resp) => {
                 Fail::Token(format!("HTTP 401: {}", resp.into_string().unwrap_or_default()))
             }
-            ureq::Error::Status(code, resp) if code != 429 && code < 500 => {
+            ureq::Error::Status(code, resp) if !matches!(code, 408 | 429) && code < 500 => {
                 Fail::Fatal(format!("HTTP {code}: {}", resp.into_string().unwrap_or_default()))
             }
             other => Fail::Retry(other.to_string()),
@@ -510,6 +513,8 @@ fn json_body(r: ureq::Response) -> Result<serde_json::Value, Fail> {
 
 pub struct GcsStore {
     base: String,
+    /// where tokens come from
+    metadata: String,
     bucket: String,
     prefix: String,
     agent: ureq::Agent,
@@ -647,6 +652,7 @@ impl GcsStore {
             prefix: prefix.to_string(),
             agent,
             token: Mutex::new(None),
+            metadata: "http://metadata.google.internal".into(),
             emulator,
             attempts: 6,
             bucket_ok: AtomicBool::new(!emulator),
@@ -678,31 +684,55 @@ impl GcsStore {
     }
 
     /// Token: GCS_TOKEN or the GKE metadata server (Workload Identity). Not needed for the emulator.
-    fn auth(&self, r: ureq::Request) -> ureq::Request {
+    ///
+    /// Without a token nothing is sent: the storage would refuse it for good, where the metadata server may be back soon.
+    fn auth(&self, r: ureq::Request) -> Result<ureq::Request, Fail> {
         if self.emulator {
-            return r;
+            return Ok(r);
         }
-        let mut t = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        if t.as_ref().is_none_or(|(_, exp)| Instant::now() > *exp) {
-            const KEEP: u64 = 1800;
-            let tok = std::env::var("GCS_TOKEN").ok().map(|k| (k, KEEP)).or_else(|| {
-                let v: serde_json::Value = self
-                    .agent
-                    .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
-                    .set("Metadata-Flavor", "Google")
-                    .call()
-                    .ok()
-                    .and_then(|r| json_body(r).ok())?;
-                // (the server gives out a token of its own cache, which may end soon)
-                let left = v["expires_in"].as_u64().map_or(KEEP, |s| s.saturating_sub(60));
-                Some((v["access_token"].as_str()?.to_string(), left.min(KEEP)))
-            });
-            *t = tok.map(|(k, s)| (k, Instant::now() + Duration::from_secs(s)));
+        let with = |k: &str| r.clone().set("Authorization", &format!("Bearer {k}"));
+        let now = Instant::now();
+        let held = self.token.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        // (a new one is asked for in the last minutes of the old one, which serves until it is there)
+        if let Some((k, _)) = held.as_ref().filter(|(_, exp)| now + RENEW < *exp) {
+            return Ok(with(k));
         }
-        match t.as_ref() {
-            Some((k, _)) => r.set("Authorization", &format!("Bearer {k}")),
-            None => r,
+        match self.new_token() {
+            Ok((k, keep)) => {
+                let r = with(&k);
+                *self.token.lock().unwrap_or_else(|p| p.into_inner()) = Some((k, now + keep));
+                Ok(r)
+            }
+            Err(e) => match held.filter(|(_, exp)| now < *exp) {
+                Some((k, _)) => Ok(with(&k)),
+                None => Err(Fail::Retry(format!("no access token: {e}"))),
+            },
         }
+    }
+
+    /// A token and how long it holds.
+    fn new_token(&self) -> Result<(String, Duration), String> {
+        const KEEP: u64 = 1800;
+        if let Ok(k) = std::env::var("GCS_TOKEN") {
+            return Ok((k, Duration::from_secs(KEEP)));
+        }
+        let url = format!(
+            "{}/computeMetadata/v1/instance/service-accounts/default/token",
+            self.metadata
+        );
+        let r = self
+            .agent
+            .get(&url)
+            .timeout(Duration::from_secs(10))
+            .set("Metadata-Flavor", "Google")
+            .call();
+        let v = json_body(r.map_err(|e| e.to_string())?).map_err(|e| match e {
+            Fail::Retry(m) | Fail::Fatal(m) | Fail::Token(m) => m,
+        })?;
+        // (the server gives out a token of its own cache, which may end soon)
+        let left = v["expires_in"].as_u64().unwrap_or(KEEP).min(KEEP);
+        let token = v["access_token"].as_str().ok_or("the metadata server gave none")?;
+        Ok((token.to_string(), Duration::from_secs(left)))
     }
 
     /// Retries: network errors, 429 and 5xx; backoff 100 ms × 2^n (up to 3.2 s).
@@ -761,7 +791,7 @@ impl ObjectStore for GcsStore {
             enc(&self.full(name))
         );
         self.retry("put", || {
-            self.auth(self.agent.post(&url))
+            self.auth(self.agent.post(&url))?
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(data)
                 .map_err(Fail::from)
@@ -784,7 +814,7 @@ impl ObjectStore for GcsStore {
         let created = self.retry("put", || {
             calls += 1;
             match self
-                .auth(self.agent.post(&url))
+                .auth(self.agent.post(&url))?
                 .set("Content-Type", &ctype)
                 .send_bytes(&body)
             {
@@ -810,7 +840,7 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        self.retry("head", || match self.auth(self.agent.get(&url)).call() {
+        self.retry("head", || match self.auth(self.agent.get(&url))?.call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let v = json_body(resp)?;
@@ -832,7 +862,7 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        let r = self.retry("get", || match self.auth(self.agent.get(&url)).call() {
+        let r = self.retry("get", || match self.auth(self.agent.get(&url))?.call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let len = resp
@@ -858,12 +888,13 @@ impl ObjectStore for GcsStore {
         );
         self.ensure_bucket();
         let t0 = Instant::now();
-        let res = self
-            .auth(self.agent.post(&url))
-            .set("Content-Type", "application/octet-stream")
-            .set("Content-Length", &len.to_string())
-            .send(r);
-        match res {
+        let send = |to: ureq::Request| {
+            to.set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &len.to_string())
+                .send(r)
+                .map_err(Fail::from)
+        };
+        match self.auth(self.agent.post(&url)).and_then(send) {
             Ok(_) => {
                 crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "ok")], 1);
                 crate::obs::observe("storage_op_seconds", &[("op", "put")], t0.elapsed());
@@ -873,6 +904,7 @@ impl ObjectStore for GcsStore {
             }
             Err(e) => {
                 crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "error")], 1);
+                let (Fail::Retry(e) | Fail::Fatal(e) | Fail::Token(e)) = e;
                 Err(unavailable(format!("put {name}: {e}")))
             }
         }
@@ -885,7 +917,7 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        let r = self.retry("get", || match self.auth(self.agent.get(&url)).call() {
+        let r = self.retry("get", || match self.auth(self.agent.get(&url))?.call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let mut b = Vec::new();
@@ -929,7 +961,7 @@ impl ObjectStore for GcsStore {
                 Some(Page::After(last)) => url.push_str(&format!("&startOffset={}", enc(&format!("{last}\0")))),
                 None => {}
             }
-            let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url)).call()?))?;
+            let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url))?.call()?))?;
             let items = v["items"].as_array().map_or(&[][..], |a| a.as_slice());
             let last = items.last().and_then(|it| it["name"].as_str()).map(String::from);
             for it in items {
@@ -962,7 +994,7 @@ impl ObjectStore for GcsStore {
     fn delete(&self, name: &str) -> EsResult<()> {
         validate_name(name)?;
         let url = format!("{}/storage/v1/b/{}/o/{}", self.base, self.bucket, enc(&self.full(name)));
-        self.retry("delete", || match self.auth(self.agent.delete(&url)).call() {
+        self.retry("delete", || match self.auth(self.agent.delete(&url))?.call() {
             Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
             Err(e) => Err(Fail::from(e)),
         })
@@ -1458,6 +1490,56 @@ mod tests {
 
     fn tmp(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("objst-{tag}-{}", crate::util::new_id()))
+    }
+
+    /// A metadata server that is away for a moment ends no request, and nothing goes to the storage without a token.
+    #[test]
+    fn a_token_is_waited_for() {
+        use std::io::{BufRead, Write};
+        if std::env::var("GCS_TOKEN").is_ok() {
+            return;
+        }
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = log.clone();
+        cdb_common::thread::spawn(move || {
+            let mut asked = 0;
+            for c in l.incoming() {
+                let Ok(mut c) = c else { return };
+                let mut lines = std::io::BufReader::new(c.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                let rest = lines.map_while(Result::ok).take_while(|l| !l.is_empty());
+                let token = rest.filter(|l| l.to_lowercase().starts_with("authorization")).last();
+                let (status, body) = if first.contains("computeMetadata") {
+                    asked += 1;
+                    match asked {
+                        1 | 2 => ("503 Unavailable", String::new()),
+                        n => ("200 OK", format!(r#"{{"access_token": "t{n}", "expires_in": 30}}"#)),
+                    }
+                } else {
+                    seen.lock().unwrap().push(token.unwrap_or_default());
+                    ("200 OK", r#"{"size": "3"}"#.to_string())
+                };
+                let n = body.len();
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        let mut s = GcsStore::new("https://storage.googleapis.com", "bucket", "").unwrap();
+        (s.base, s.metadata) = (at.clone(), at);
+        assert_eq!(s.head("a").unwrap(), Some(3));
+        // (it ends soon: the next request asks for another)
+        assert_eq!(s.head("a").unwrap(), Some(3));
+        let log = log.lock().unwrap().clone();
+        assert!(
+            log.len() == 2 && log[0].ends_with("Bearer t3") && log[1].ends_with("Bearer t4"),
+            "{log:?}"
+        );
+        s.metadata = "http://127.0.0.1:1".into();
+        assert_eq!(s.head("a").unwrap(), Some(3));
     }
 
     #[test]

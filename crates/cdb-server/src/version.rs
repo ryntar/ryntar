@@ -1,8 +1,8 @@
 //! `version` fields: software versions ordered by Semantic Versioning precedence. A value is stored as a
 //! key whose byte order is that precedence and which decodes back to the value:
 //!
-//! - a valid version: `1`, then each number of the main part as its digit count (`0`..`9` as a letter
-//!   `a`..`j`) and its digits, separated by `.`, and `$`; then `-` and the pre-release identifiers (numeric ones as
+//! - a valid version: `1`, then each number of the main part as its digit count (`0`..`25` as a letter
+//!   `a`..`z`) and its digits, separated by `.`, and `$`; then `-` and the pre-release identifiers (numeric ones as
 //!   `\x01` + count + digits, others as `\x02` + text), or `~` without a pre-release, which sorts after it;
 //!   then `+` and the build metadata when present;
 //! - anything else: `2` and the text as it is, after all valid versions (as Elasticsearch orders them).
@@ -12,8 +12,15 @@ pub fn key(v: &str) -> String {
     valid_key(v).unwrap_or_else(|| format!("2{v}"))
 }
 
+/// The key that versions before 1.3.2 gave a version with a number of more than nine digits: that of a text that is no
+/// version. Documents have it until they are indexed again.
+pub fn old_key(v: &str) -> Option<String> {
+    let long = v.split(|c: char| !c.is_ascii_digit()).any(|n| n.len() > 9);
+    (long && valid_key(v).is_some()).then(|| format!("2{v}"))
+}
+
 fn number(n: &str, out: &mut String) -> Option<()> {
-    if n.is_empty() || n.len() > 9 || !n.bytes().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0')) {
+    if n.is_empty() || n.len() > 25 || !n.bytes().all(|b| b.is_ascii_digit()) || (n.len() > 1 && n.starts_with('0')) {
         return None;
     }
     out.push((b'a' + n.len() as u8) as char);

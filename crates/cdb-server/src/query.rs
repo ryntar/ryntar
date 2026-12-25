@@ -1685,7 +1685,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (matcher, name) = if name == "wildcard" {
                 (crate::multiterm::TermMatcher::wildcard(&value, ci), "wildcard")
             } else {
-                (crate::multiterm::TermMatcher::regexp(&value, ci)?, "regexp")
+                let effort = match p.get("max_determinized_states") {
+                    None => crate::multiterm::EFFORT,
+                    Some(v) => crate::multiterm::effort_of(v)?,
+                };
+                (
+                    crate::multiterm::TermMatcher::regexp_within(&value, ci, effort)?,
+                    "regexp",
+                )
             };
             Q::MultiTerm {
                 field,
@@ -2888,6 +2895,9 @@ fn ip_terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Pred> {
 pub(crate) fn term_pred(f: &FieldDef, value: &J) -> EsResult<Option<Pred>> {
     match f.ty {
         FType::Ip => ip_term_pred(f, value).map(Some),
+        FType::Version if crate::version::old_key(&value_text(value)).is_some() => {
+            terms_pred(f, std::slice::from_ref(value))
+        }
         _ => Ok(match meaning(f, value, &query_dates()?)? {
             Meaning::Nothing => None,
             Meaning::One(v) => Some(Pred::Eq(f.col, v)),
@@ -2914,6 +2924,9 @@ pub(crate) fn terms_pred(f: &FieldDef, values: &[J]) -> EsResult<Option<Pred>> {
     let (mut one, mut spans) = (Vec::new(), Vec::new());
     for v in values {
         crate::util::paced(1);
+        if matches!(f.ty, FType::Version) {
+            one.extend(crate::version::old_key(&value_text(v)).map(|k| Value::Str(k.into_bytes())));
+        }
         match meaning(f, v, &date)? {
             Meaning::Nothing => {}
             Meaning::One(v) => one.push(v),

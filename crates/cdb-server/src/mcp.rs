@@ -24,7 +24,7 @@ use crate::routes::Database;
 use crate::settings::McpConfig;
 use crate::util::{object, shortened};
 use cdb_common::sync::{Arc, Mutex};
-use serde_json::{json, Value as J};
+use serde_json::{json, value::RawValue, Value as J};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -342,6 +342,16 @@ fn told(make: impl FnOnce() -> J) -> String {
     crate::api::guarded_reading(|| Ok(make().to_string())).unwrap_or_else(|e| fail(e.reason))
 }
 
+/// The answer to a program with the JSON text of a value.
+fn told_raw(value: impl FnOnce() -> String) -> String {
+    crate::api::guarded_reading(|| Ok(format!("{{\"ok\":true,\"v\":{}}}", value()))).unwrap_or_else(|e| fail(e.reason))
+}
+
+/// Text that is JSON, however deep, as parts of it.
+fn as_raw<'a, T: serde::Deserialize<'a>>(text: &'a [u8]) -> Option<T> {
+    serde_json::from_slice(text).ok()
+}
+
 fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
     if let Err(e) = call.admit() {
         return fail(e);
@@ -358,19 +368,19 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
             r.body().len()
         ));
     }
+    // (the text goes on as it is: as a tree it would take many times the memory)
+    if status < 400 {
+        return told_raw(|| match as_raw::<&RawValue>(r.body()) {
+            Some(v) => v.get().to_string(),
+            None => J::String(String::from_utf8_lossy(r.body()).into_owned()).to_string(),
+        });
+    }
     told(|| {
         let v: J = serde_json::from_slice(r.body())
             .unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
-        if status >= 400 {
-            let reason = v["error"]["reason"]
-                .as_str()
-                .or(v["error"].as_str())
-                .unwrap_or("request failed")
-                .to_string();
-            let e = J::String(format!("{status}: {reason}"));
-            return object([("ok", J::Bool(false)), ("e", e), ("status", json!(status)), ("body", v)]);
-        }
-        object([("ok", J::Bool(true)), ("v", v)])
+        let reason = v["error"]["reason"].as_str().or(v["error"].as_str());
+        let e = J::String(format!("{status}: {}", reason.unwrap_or("request failed")));
+        object([("ok", J::Bool(false)), ("e", e), ("status", json!(status)), ("body", v)])
     })
 }
 
@@ -398,18 +408,24 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
             r.body.len()
         ));
     }
-    told(|| {
-        let mut v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
-        if r.status >= 400 {
-            let e = J::String(v["error"]["reason"].as_str().unwrap_or("command failed").to_string());
-            return object([
-                ("ok", J::Bool(false)),
-                ("e", e),
-                ("status", json!(r.status)),
-                ("body", v),
-            ]);
+    if r.status < 400 {
+        #[derive(serde::Deserialize)]
+        struct Reply<'a> {
+            #[serde(borrow)]
+            result: Option<&'a RawValue>,
         }
-        object([("ok", J::Bool(true)), ("v", v["result"].take())])
+        let result = as_raw::<Reply>(&r.body).and_then(|r| r.result);
+        return told_raw(|| result.map_or("null", RawValue::get).to_string());
+    }
+    told(|| {
+        let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+        let e = J::String(v["error"]["reason"].as_str().unwrap_or("command failed").to_string());
+        object([
+            ("ok", J::Bool(false)),
+            ("e", e),
+            ("status", json!(r.status)),
+            ("body", v),
+        ])
     })
 }
 

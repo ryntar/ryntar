@@ -338,9 +338,11 @@ impl Collected {
 ///
 /// An analyzer may make far more than the text, and one row may be a book: whenever the postings take more than `room`
 /// bytes, also in the middle of a row, they go to `spill`, which writes them as a run.
+#[allow(clippy::too_many_arguments)]
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
+    gap: u32,
     a: u32,
     b: u32,
     room: usize,
@@ -366,7 +368,7 @@ fn analyze_range(
                 }
                 prev_pos = Some(pos);
                 last = last.max(pos);
-                held.add(row, term, base + pos);
+                held.add(row, term, base.saturating_add(pos));
                 ttf += 1;
                 if held.made > room && failed.is_none() {
                     held.end_row();
@@ -379,7 +381,7 @@ fn analyze_range(
             if let Some(e) = failed.take() {
                 return Err(e);
             }
-            base += last + 1 + POSITION_GAP;
+            base = base.saturating_add(last + 1).saturating_add(gap);
         }
         if ttf == 0 {
             continue;
@@ -552,6 +554,7 @@ impl TextField {
     ) -> EsResult<()> {
         use rayon::prelude::*;
         let an = analyzer_of(f, reg)?;
+        let gap = reg.gap(f);
         let n = rows as usize;
         let mut st = Stats::new(n);
         let mut maps = new_maps();
@@ -576,7 +579,7 @@ impl TextField {
                     .par_iter()
                     .map(|&(x, y)| {
                         // (sorted on this thread: a wait for others here would start more ranges on top of this one)
-                        analyze_range(&an, f.shingle, x, y, room, get, &|k, mut list| {
+                        analyze_range(&an, f.shingle, gap, x, y, room, get, &|k, mut list| {
                             list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
                             write(format!("r{x}-{k}"), list)
                         })
@@ -1213,7 +1216,8 @@ fn merge_field(
     w.finish(doc_count, sum_ttf)
 }
 
-/// Position gap between array values (default position_increment_gap).
+/// Positions between the values of an array, where neither the field nor its analyzer says otherwise
+/// (`position_increment_gap`).
 pub(crate) const POSITION_GAP: u32 = 100;
 
 /// The terms of a text index in dictionary order, packed into chunks of bytes and offsets (the layout of the
@@ -1440,6 +1444,7 @@ impl TextField {
         p.pos_start.push(0);
         let mut pos = Vec::new();
         while c.doc() != crate::textfmt::NO_MORE {
+            crate::util::paced(1);
             p.docs.push(c.doc());
             p.freqs.push(c.freq());
             c.positions(&mut pos)?;
@@ -1489,6 +1494,9 @@ impl TextField {
             return Ok(stable(p));
         }
         let (ti, _) = self.file.by_ord(i as u32)?;
+        // (three numbers for each document and one for each occurrence, for as long as the field is open)
+        let numbers = (ti.df as usize).saturating_mul(3).saturating_add(ti.ttf as usize);
+        crate::memgov::check_room(numbers.saturating_mul(4), "<postings>")?;
         let p = self.materialize(&ti)?;
         let mut g = self.postings.lock().unwrap_or_else(|p| p.into_inner());
         let e = g.entry(i as u32).or_insert_with(|| {
@@ -1505,6 +1513,7 @@ impl TextField {
     pub fn posting(&self, i: usize) -> &Postings {
         match self.try_posting(i) {
             Ok(p) => p,
+            Err(e) if crate::memgov::may_raise() => crate::memgov::raise(e),
             Err(e) => panic!("postings of term {i} cannot be read: {}", e.reason),
         }
     }
@@ -1847,9 +1856,18 @@ mod tests {
             for _ in 0..15 {
                 let t = std::time::Instant::now();
                 std::hint::black_box(
-                    analyze_range(&an, 0, 0, rows.len() as u32, usize::MAX, &get, &|_, _| unreachable!())
-                        .unwrap()
-                        .sum_ttf,
+                    analyze_range(
+                        &an,
+                        0,
+                        POSITION_GAP,
+                        0,
+                        rows.len() as u32,
+                        usize::MAX,
+                        &get,
+                        &|_, _| unreachable!(),
+                    )
+                    .unwrap()
+                    .sum_ttf,
                 );
                 best = best.min(t.elapsed().as_secs_f64());
             }

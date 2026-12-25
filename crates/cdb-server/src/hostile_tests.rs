@@ -55,12 +55,12 @@ fn analyze_stops_before_it_makes_too_much() {
     stopped(json!({"tokenizer": t, "filter": ["kuromoji_readingform"], "text": "東".repeat(10_000)}));
     let rule = format!("{} => b", words(30_000));
     let syn = json!({"type": "synonym", "synonyms": [rule]});
-    let (st, _) = ask(
+    let (st, r) = ask(
         &s,
         "POST /_analyze",
         &json!({"tokenizer": "whitespace", "filter": [syn], "text": words(29_999)}),
     );
-    assert!(st == 200 || st == 400);
+    assert!(st == 500 && r.to_string().contains("max_token_count"), "{st}");
     // one spelling is left where all of them would be long
     let long = format!("{}{}", "シ".repeat(12), "ヮ".repeat(350_000));
     let (st, _) = ask(

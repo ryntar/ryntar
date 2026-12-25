@@ -648,10 +648,9 @@ mod tests {
                 .find_map(|_| held(TcpStream::connect(s.addr).unwrap()))
                 .expect("a slot"),
         );
-        assert!(
-            ask(&mut connect(s.addr, &ca, BOTH, None), 1).is_err(),
-            "all slots are taken"
-        );
+        // (all are taken: one of the spare connections says so)
+        let full = ask(&mut connect(s.addr, &ca, BOTH, None), 1).unwrap();
+        assert!(full.starts_with("HTTP/1.1 429"), "{full}");
         while t.elapsed() < Duration::from_secs(2) {
             let _ = idle[0].write_all(&[0]);
             std::thread::sleep(Duration::from_millis(20));

@@ -612,6 +612,11 @@ impl Borrowed<'_> {
         search(|| self.re().captures(text))
     }
 
+    /// The first match that begins at byte `from` or later.
+    pub fn captures_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Captures<'t>> {
+        search(|| self.re().captures_at(text, from))
+    }
+
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
         Searches::new(move || self.re().find_iter(text))
     }

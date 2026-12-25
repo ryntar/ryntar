@@ -1680,9 +1680,9 @@ fn dump_nodes(
                 let slots: Vec<J> = table.iter().filter(|r| r.2 == i).map(|r| json!([r.0, r.1])).collect();
                 json!({"name": name, "slots": slots})
             })?;
-            let (len, mut f) = node.store.open(&name)?.ok_or_else(|| bad(i, "are missing"))?;
             let blob = crate::snaprepo::kv_name(uuid, i);
-            let crc = crate::snapshot::put_with_crc(st, &blob, &mut f, len)?;
+            let from = || node.store.open(&name)?.ok_or_else(|| bad(i, "are missing"));
+            let (len, crc) = crate::snapshot::copy_all(&from, st, &blob)?;
             if r["crc32"].as_u64().is_some_and(|c| c != u64::from(crc)) {
                 return Err(bad(i, "were damaged on the way"));
             }
@@ -1720,16 +1720,13 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(
     let id = crate::util::uuid();
     let crcs: Vec<Option<u32>> = blobs.iter().map(|b| b.1).collect();
     for (i, (b, _)) in blobs.iter().enumerate() {
-        let Some((len, mut f)) = st.open(b)? else {
-            return Err(EsError::new(
-                500,
-                "snapshot_restore_exception",
-                format!("the kv keys of the snapshot are missing: {b}"),
-            ));
+        let missing = || {
+            let why = format!("the kv keys of the snapshot are missing: {b}");
+            EsError::new(500, "snapshot_restore_exception", why)
         };
         let name = format!("kv-snapshots/{id}/{i}");
         way.1.push(name.clone());
-        node.store.put_stream(&name, &mut f, len)?;
+        crate::snapshot::copy_all(&|| st.open(b)?.ok_or_else(missing), &node.store, &name)?;
     }
     for addr in &nodes {
         node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1, "crc32": crcs }))?;

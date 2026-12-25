@@ -2878,7 +2878,7 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
             if let Err(d) = assert_same(&a, &b) {
                 panic!("{}", fail(&body, format!("{target}/_count: {d}")));
             }
-            stats.counts += 1;
+            stats.counts += u64::from(a.0 == 200);
         }
         if ext && !req.invalid && g.r.chance(0.05) {
             // a scroll over the same query, by `_doc` or by score
@@ -2923,7 +2923,8 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
                     panic!("{}", fail(&body, format!("scroll page {i}: {d}")));
                 }
             }
-            stats.scrolls += 1;
+            // (one that is an error on both sides reads nothing)
+            stats.scrolls += u64::from(a.iter().all(|p| p.0 == 200));
         }
         if ext && !req.invalid && g.r.chance(0.03) {
             pit_round(&s, &mut g, &req.body, &fail, stats);
@@ -3512,8 +3513,9 @@ fn strip_vix(s: &Server, seed: u64) -> u64 {
 /// after it by `search_after`, both executors on the same point in time.
 fn pit_round(s: &Server, g: &mut Gen, req: &J, fail: &dyn Fn(&J, String) -> String, stats: &mut Stats) {
     let (st, r) = http(s, "POST", &format!("/{INDEX}/_pit?keep_alive=1m"), b"");
-    let Some(id) = r["id"].as_str().map(String::from).filter(|_| st == 200) else {
-        return;
+    let id = r["id"].as_str().map(String::from);
+    let Some(id) = id.filter(|_| st == 200) else {
+        panic!("a point in time was not opened: {st} {r}");
     };
     let mut body = json!({"size": g.r.range(1, 40), "pit": {"id": id}});
     if let Some(q) = req.get("query") {
@@ -3597,7 +3599,7 @@ fn by_query_round(
         if let Err(d) = assert_same(&ra, &rb) {
             panic!("{}", fail(&body, format!("{path}: {d}")));
         }
-        stats.by_query += 1;
+        stats.by_query += u64::from(ra.0 == 200);
         for check in [
             json!({"size": 200, "sort": ["_doc"], "track_total_hits": true}),
             json!({"size": 0, "aggs": {"n": {"terms": {"field": "n_int", "size": 5}}}}),
@@ -3644,6 +3646,62 @@ mod tests {
         assert!(unexpected.is_empty(), "server errors\n{report}");
     }
 
+    /// The requests of the smoke test went the new ways and the other reads were made: a comparison of the old executor
+    /// with itself passes too. (The bounds are about a third of what there was when they were written.)
+    fn check_coverage(stats: &Stats) {
+        use crate::aggs::block_cov as block;
+        use crate::exec::{leaf_geo::cov as geo, topk::cov as topk};
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut few = Vec::new();
+        let mut at_least = |what: &str, n: u64, least: u64| {
+            if n < least {
+                few.push(format!("{what}: {n}, not {least}"));
+            }
+        };
+        for (what, n, least) in [
+            ("_count", stats.counts, 200),
+            ("scrolls", stats.scrolls, 100),
+            ("point-in-time pages", stats.pits, 200),
+            ("by-query requests", stats.by_query, 8),
+        ] {
+            at_least(what, n, least);
+        }
+        for (what, n, least) in [
+            ("sorted shards", &topk::SORTED_SHARDS, 3000),
+            ("walks", &topk::WALKS, 3000),
+            ("walks over a range", &topk::RANGE_WALKS, 150),
+            ("filter-first segments", &topk::FILTER_FIRST, 9000),
+            ("segments matched first", &topk::MATCHED_FIRST, 2500),
+            ("skipped segments", &topk::SKIPPED_SEGS, 500),
+            ("native segments", &topk::LOOP_NATIVE, 9000),
+            ("nested clauses", &topk::NESTED_CLAUSES, 5000),
+            ("sorted by a nested key", &topk::NESTED_SORTED, 80),
+            ("inner hits on clauses", &topk::INNER_CLAUSES, 50),
+            ("tables", &block::TABLES, 9000),
+            ("tables in parts", &block::TABLES_PAR, 1500),
+            ("trees", &block::TREES, 2500),
+            ("nested tables", &block::NESTED, 1000),
+            ("auto histograms", &block::AUTO, 190),
+            ("one-bucket blocks", &block::ONE_BUCKET_BLOCKS, 900),
+            ("metrics from statistics", &block::META_METRICS, 450),
+            ("integer sums", &block::INT_SUMS, 20000),
+            ("double sums", &block::FLOAT_SUMS, 9000),
+            ("piecewise keys", &block::PIECES, 1500),
+            ("wide keys", &block::WIDE, 750),
+            ("counts on the value index", &block::VIX_COUNTS, 350),
+            ("terms on the value index", &block::VIX_TERMS, 100),
+            ("geo leaves", &geo::LEAVES, 4500),
+            ("geo bitmaps by index", &geo::FULL_INDEX, 3000),
+            ("geo bitmaps by scan", &geo::FULL_SCAN, 200),
+            ("geo window scans", &geo::WINDOW_SCANS, 300),
+            ("geo aggregations", &geo::AGG_NUMS, 450),
+            ("geo grids", &geo::AGG_GRID, 700),
+        ] {
+            at_least(what, n.load(Relaxed), least);
+        }
+        assert!(few.is_empty(), "the test does not reach what it is for: {few:?}");
+    }
+
     #[test]
     fn oracle_smoke() {
         let t = std::time::Instant::now();
@@ -3676,6 +3734,7 @@ mod tests {
         run_seed_with(1796616233341934838, 1250, 3000, false, &mut stats);
         assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
         check_health(&stats);
+        check_coverage(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
     }
 

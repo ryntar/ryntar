@@ -151,6 +151,7 @@ pub struct Table {
     retired: Mutex<Vec<(String, u64, Weak<SegmentReader>)>>,
     /// Query result cache: (capacity, key → result).
     results: Mutex<ResultCache>,
+    result_hits: AtomicU64,
 }
 
 type ResultCache = (usize, HashMap<String, Box<dyn std::any::Any + Send + Sync>>);
@@ -200,6 +201,18 @@ pub struct Txn<'a> {
     done: AtomicBool,
 }
 
+/// Whether a table in `dir` writes files of the name `path`.
+fn is_of_table(dir: &str, path: &str) -> bool {
+    let Some(name) = path.strip_prefix(dir).map(|n| n.trim_start_matches('/')) else {
+        return false;
+    };
+    let one = |n: &str, starts: &[&str]| !n.contains('/') && starts.iter().any(|s| n.starts_with(s));
+    match name.strip_prefix("shard-").and_then(|n| n.split_once('/')) {
+        Some((_, n)) => one(n, &["manifest-", "seg-", "del-"]),
+        None => one(name, &["CURRENT", "LOCK", "manifest-"]),
+    }
+}
+
 impl Table {
     /// Create a table (publishes an empty version 1).
     pub fn create(
@@ -220,6 +233,10 @@ impl Table {
         }
         if manifest::read_current(&*storage, dir)?.is_some() {
             return Err(Error::invalid(format!("table '{dir}' already exists")));
+        }
+        // (what an interrupted creation left is taken over)
+        if let Some(f) = storage.list(dir)?.iter().find(|f| !is_of_table(dir, f)) {
+            return Err(Error::invalid(format!("'{dir}' is not a table: '{f}' is there")));
         }
         for s in 0..opts.shards {
             manifest::write_json(
@@ -316,6 +333,7 @@ impl Table {
             next_seg: AtomicU64::new(tm.next_segment_id),
             retired: Mutex::new(Vec::new()),
             results: Mutex::new((0, HashMap::new())),
+            result_hits: Default::default(),
         };
         let state = table.load_state(tm, &HashMap::new())?;
         if !read_only {
@@ -404,6 +422,10 @@ impl Table {
             if foreign {
                 continue;
             }
+            // (and what no table writes, however it came here)
+            if !is_of_table(&self.dir, &f) {
+                continue;
+            }
             self.storage.delete(&f)?;
             removed += 1;
         }
@@ -469,6 +491,10 @@ impl Table {
     /// Version data is immutable, so a repeated query with the same parameters against the same table version
     /// can return a ready answer. The key is the table version and the full query text; when a new
     /// version is published, old entries are no longer found and get evicted.
+    /// Answers given from the result cache.
+    pub fn result_cache_hits(&self) -> u64 {
+        self.result_hits.load(Ordering::Relaxed)
+    }
     pub fn set_result_cache(&self, entries: usize) {
         if let Ok(mut c) = self.results.lock() {
             c.0 = entries;
@@ -483,7 +509,9 @@ impl Table {
     }
     fn result_get<T: Clone + 'static>(&self, key: &str) -> Option<T> {
         let c = self.results.lock().ok()?;
-        c.1.get(key).and_then(|v| v.downcast_ref::<T>()).cloned()
+        let found = c.1.get(key).and_then(|v| v.downcast_ref::<T>()).cloned();
+        self.result_hits.fetch_add(found.is_some() as u64, Ordering::Relaxed);
+        found
     }
     fn result_put<T: Send + Sync + 'static>(&self, key: String, value: T) {
         if let Ok(mut c) = self.results.lock() {

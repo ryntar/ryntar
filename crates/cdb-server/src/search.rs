@@ -4100,11 +4100,14 @@ pub fn search_with(
         let r = crate::memgov::guarded(|| crate::obs::with_current(&trace, || exec.query(i, req, specs, k, after)));
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
-        crate::obs::observe(
-            "search_shard_seconds",
-            &[("stage", "query"), ("index", &index), ("shard", &sh)],
-            t0.elapsed(),
-        );
+        // (an index of one request would leave a series of its own)
+        if !index.starts_with(crate::percolate::TEMP_PREFIX) {
+            crate::obs::observe(
+                "search_shard_seconds",
+                &[("stage", "query"), ("index", &index), ("shard", &sh)],
+                t0.elapsed(),
+            );
+        }
         shard_nanos[i].store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         if let Some(t) = &trace {
             t.span_at(

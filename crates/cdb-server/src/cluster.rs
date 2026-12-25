@@ -4821,9 +4821,14 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     }
     let end = Instant::now() + timeout;
     let mut waits = false;
+    // (counted again when the state is another one: many may wait here)
+    let mut last: Option<(Arc<CState>, _)> = None;
     loop {
         let s = n.sm.get();
-        let (status, ap, a, init, un) = s.health(only.as_deref());
+        let known = last.take().filter(|(old, _)| Arc::ptr_eq(old, &s)).map(|l| l.1);
+        let health = known.unwrap_or_else(|| s.health(only.as_deref()));
+        let (status, ap, a, init, un) = health;
+        last = Some((s.clone(), health));
         let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
         if !timed_out || Instant::now() >= end || cdb_common::holders::is_over() {
             let nodes = s.nodes.values().filter(|x| x.alive).count();

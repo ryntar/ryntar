@@ -47,6 +47,7 @@ fn mentions(body: &J) -> bool {
                         | "percolate"
                         | "rule"
                         | "rule_query"
+                        | "random_sampler"
                 ) || (k == "terms" && x.as_object().is_some_and(|t| t.values().any(|f| f.is_object())))
                     || walk(x)
             }),
@@ -254,6 +255,12 @@ fn aggs(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize) 
                     }
                 }
                 "top_hits" => beside(srv, x, default_index)?,
+                // (one seed for all shards, and the one that is shown)
+                "random_sampler" => {
+                    if let Some(o) = x.as_object_mut().filter(|o| !o.contains_key("seed")) {
+                        o.insert("seed".into(), crate::aggs::random_seed().into());
+                    }
+                }
                 "filters" | "adjacency_matrix" => match x.get_mut("filters") {
                     Some(J::Object(m)) => {
                         for q in m.values_mut() {

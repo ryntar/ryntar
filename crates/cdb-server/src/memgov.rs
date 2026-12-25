@@ -1258,8 +1258,15 @@ pub fn has_room(bytes: usize) -> bool {
 }
 
 fn came_free(bytes: usize, c: usize) -> bool {
-    // (caches give way first: ask for it and look again shortly)
-    WANTED.fetch_max(bytes, Ordering::Relaxed);
+    // (what does not fit in an empty server either)
+    if bytes > c / 100 * REFUSE {
+        return false;
+    }
+    // (caches give way first: ask for it and look again shortly. Not where it would not fit without them either: then
+    // others have to end, and the caches would go for nothing)
+    if bytes.saturating_add(FLOOR.load(Ordering::Relaxed)) <= c / 100 * REFUSE {
+        WANTED.fetch_max(bytes, Ordering::Relaxed);
+    }
     let end = Instant::now() + Duration::from_millis(300);
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(10));
@@ -1269,6 +1276,9 @@ fn came_free(bytes: usize, c: usize) -> bool {
     }
     false
 }
+
+/// What is in use besides the caches and buffers that can give way, when it was last looked at.
+static FLOOR: AtomicUsize = AtomicUsize::new(0);
 
 /// Bytes a search waits for ([`check_room`]): the next round of the governor makes room for them.
 static WANTED: AtomicUsize = AtomicUsize::new(0);
@@ -1316,6 +1326,8 @@ pub fn init(limit: usize, total: usize) -> Sizes {
 
 /// What the governor asks of the server when memory is short.
 pub trait Relief: Send + Sync + 'static {
+    /// Bytes the caches and the indexing buffers hold.
+    fn held(&self) -> usize;
     /// Evicts about `bytes` from the caches; returns how many went.
     fn evict(&self, bytes: usize) -> usize;
     /// Writes out indexing buffers.
@@ -1350,6 +1362,7 @@ impl Governor {
             let live = LIVE.load(Ordering::Relaxed);
             let used = self.probe.used();
             GOV.measured(used, live);
+            FLOOR.store(used.saturating_sub(relief.held()), Ordering::Relaxed);
             let wanted = WANTED.swap(0, Ordering::Relaxed);
             let c = GOV.ceiling();
             if c == 0 || !GOV.over(REFUSE) {
@@ -1413,7 +1426,8 @@ fn total_memory() -> usize {
 /// Reads what the process uses.
 struct Probe {
     page: usize,
-    cgroup: bool,
+    /// where the charges of the process are read (its own control group)
+    cgroup: Option<std::path::PathBuf>,
 }
 
 impl Probe {
@@ -1423,14 +1437,16 @@ impl Probe {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         Some(Probe {
             page: usize::try_from(page).ok().filter(|p| *p > 0)?,
-            cgroup: std::path::Path::new("/sys/fs/cgroup/memory.max").exists(),
+            cgroup: cdb_common::sysinfo::cgroups()
+                .into_iter()
+                .find(|d| d.join("memory.max").exists()),
         })
     }
 
     #[cfg(not(target_os = "linux"))]
     fn new() -> Option<Probe> {
         // (only a test measures there)
-        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: false })
+        (PRETENDED.load(Ordering::Relaxed) != 0).then_some(Probe { page: 1, cgroup: None })
     }
 
     /// Anonymous memory of the process or what its cgroup is charged without the page cache, whichever is more.
@@ -1440,11 +1456,12 @@ impl Probe {
         }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         let own = anon_of_statm(&read("/proc/self/statm")).unwrap_or(0) * self.page;
-        if !self.cgroup {
+        let Some(d) = &self.cgroup else {
             return own;
-        }
-        let current = read("/sys/fs/cgroup/memory.current").trim().parse().unwrap_or(0);
-        own.max(charged(current, &read("/sys/fs/cgroup/memory.stat")))
+        };
+        let read = |f: &str| std::fs::read_to_string(d.join(f)).unwrap_or_default();
+        let current = read("memory.current").trim().parse().unwrap_or(0);
+        own.max(charged(current, &read("memory.stat")))
     }
 }
 

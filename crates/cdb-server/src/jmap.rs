@@ -15,7 +15,12 @@ fn hash(s: &str) -> usize {
 pub struct JavaMap {
     slots: Vec<Vec<String>>,
     len: usize,
+    /// all keys, once many stand in one slot: those with one hash code stay together however wide the table is
+    all: Option<std::collections::HashSet<String>>,
 }
+
+/// Keys of a slot that are looked through one by one.
+const FEW: usize = 32;
 
 impl JavaMap {
     /// Twice the slots; the entries of each keep their order.
@@ -38,13 +43,20 @@ impl JavaMap {
             self.slots = vec![Vec::new(); 16];
         }
         let at = hash(key) & (self.slots.len() - 1);
-        if self.slots[at].iter().any(|k| k == key) {
+        let there = match &mut self.all {
+            Some(all) => !all.insert(key.to_string()),
+            None => self.slots[at].iter().any(|k| k == key),
+        };
+        if there {
             return;
         }
         // (a slot over eight entries makes a small table grow instead of becoming a tree)
         let crowded = self.slots[at].len() >= 8 && self.slots.len() < 64;
         self.slots[at].push(key.to_string());
         self.len += 1;
+        if self.all.is_none() && self.slots[at].len() > FEW {
+            self.all = Some(self.slots.iter().flatten().cloned().collect());
+        }
         if crowded {
             self.grow();
         }
@@ -112,7 +124,7 @@ pub fn settings(v: &J) -> J {
             keys.sort();
             let mut m = JavaMap {
                 slots: vec![Vec::new(); 4],
-                len: 0,
+                ..Default::default()
             };
             keys.into_iter().for_each(|k| m.put(k));
             let inner = o.iter().map(|(k, x)| (k.clone(), settings(x))).collect();

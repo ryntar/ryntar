@@ -337,6 +337,7 @@ dependencies = [
  "rcgen",
  "regex",
  "regex-automata",
+ "regex-syntax",
  "roaring",
  "rquickjs",
  "rustc-hash",

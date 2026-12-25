@@ -63,24 +63,100 @@ const MANY: usize = 32;
 #[derive(Debug, Default)]
 pub struct SynonymMap {
     entries: HashMap<String, SynonymEntry>,
-    /// hashes of the beginnings of the sequences and of the sequences themselves (n words have n beginnings: kept as
-    /// text they would take n * n; two with one hash cost a look into `entries`)
-    starts: HashSet<u64>,
-    /// hashes of the sequences themselves
-    whole: HashSet<u64>,
+    /// what the hashes of the sequences and of their beginnings tell, made when a text is first looked at
+    starts: std::sync::OnceLock<HashMap<u64, u32>>,
     /// bytes and words of all outputs of the sequence that has the most
     pub widest: usize,
 }
 
-/// A hash that goes on from the one of the words before.
-fn go_on(before: u64, word: &str) -> u64 {
-    let h = word
-        .bytes()
-        .fold(before, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
-    // (the end of the word)
-    (h ^ 0xff).wrapping_mul(0x100_0000_01b3)
+/// The hash of a sequence is a number written with a digit for each of its words: that of any part of a text is told from
+/// the hashes of its beginnings, however long it is.
+const PRIME: u64 = (1 << 61) - 1;
+const BASE: u64 = 0x0b5a_d4ce_9a3f_21c7;
+
+fn times(a: u64, b: u64) -> u64 {
+    let n = a as u128 * b as u128;
+    let n = (n as u64 & PRIME) + (n >> 61) as u64;
+    if n >= PRIME {
+        n - PRIME
+    } else {
+        n
+    }
 }
-const START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// The hash of a sequence with one more word.
+fn go_on(before: u64, word: &str) -> u64 {
+    let h = word.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    (times(before, BASE) + h % (PRIME - 1) + 1) % PRIME
+}
+
+/// The words of a text, to look for the sequences of a [`SynonymMap`] in it.
+struct Sequences<'a> {
+    map: &'a SynonymMap,
+    toks: &'a [Token],
+    starts: &'a HashMap<u64, u32>,
+    /// the hash of the first `n` words, and the base to the power of `n`
+    hashes: Vec<(u64, u64)>,
+}
+
+impl<'a> Sequences<'a> {
+    fn new(map: &'a SynonymMap, toks: &'a [Token]) -> Sequences<'a> {
+        let mut hashes = Vec::with_capacity(toks.len() + 1);
+        hashes.push((0, 1));
+        let (mut h, mut p) = (0, 1);
+        for t in toks {
+            crate::analysis::work(16 + t.term.len());
+            crate::util::paced(16 + t.term.len());
+            (h, p) = (go_on(h, &t.term), times(p, BASE));
+            hashes.push((h, p));
+        }
+        Sequences {
+            map,
+            toks,
+            starts: map.starts(),
+            hashes,
+        }
+    }
+
+    /// The longest sequence that starts at token `i`: its length in tokens and its synonyms.
+    fn longest(&self, i: usize) -> Option<(usize, &'a SynonymEntry)> {
+        // what the first `n` words from here are the beginning of: the length of the longest sequence in them
+        let known = |n: usize| {
+            crate::analysis::work(16);
+            let ((from, _), (to, p)) = (self.hashes[i], (self.hashes[i + n].0, self.hashes[n].1));
+            self.starts.get(&((to + PRIME - times(from, p)) % PRIME)).copied()
+        };
+        // a sequence that is known to a word is known to every word before
+        let most = self.toks.len() - i;
+        let (mut good, mut whole) = (1, known(1)?);
+        let mut bad = most + 1;
+        let mut step = 1;
+        while good + 1 < bad {
+            let n = if bad > most {
+                (good + step).min(most)
+            } else {
+                good + (bad - good) / 2
+            };
+            match known(n) {
+                Some(w) => (good, whole, step) = (n, w, step * 2),
+                None => bad = n,
+            }
+        }
+        if whole == 0 {
+            return None;
+        }
+        let words: Vec<&str> = self.toks[i..i + whole as usize]
+            .iter()
+            .map(|t| t.term.as_str())
+            .collect();
+        let key = words.join("\0");
+        crate::analysis::work(key.len());
+        crate::util::paced(key.len());
+        Some((whole as usize, self.map.entries.get(&key)?))
+    }
+}
 
 impl SynonymMap {
     pub fn is_empty(&self) -> bool {
@@ -91,12 +167,7 @@ impl SynonymMap {
     pub fn add(&mut self, input: &[String], output: &[String], keep: bool) {
         let key = input.join("\0");
         crate::analysis::charge(48 + key.len() + 16 * input.len());
-        let mut hash = START;
-        for w in input {
-            hash = go_on(hash, w);
-            self.starts.insert(hash);
-        }
-        self.whole.insert(hash);
+        self.starts.take();
         let e = self.entries.entry(key).or_default();
         e.keep |= keep;
         // (a rule of n words makes n * n of these)
@@ -118,37 +189,30 @@ impl SynonymMap {
         }
     }
 
-    /// The longest sequence that starts at token `i`: its length in tokens and its synonyms.
-    fn longest(&self, toks: &[Token], i: usize) -> Option<(usize, &SynonymEntry)> {
-        if !self.starts.contains(&go_on(START, &toks[i].term)) {
-            return None;
-        }
-        let mut best = None;
-        // (the text of the sequence, made up to `made` tokens when one with its hash is there)
-        let (mut key, mut made) = (String::new(), 0);
-        let mut hash = START;
-        for (n, t) in toks[i..].iter().enumerate() {
-            crate::analysis::work(16 + t.term.len());
-            hash = go_on(hash, &t.term);
-            if !self.starts.contains(&hash) {
-                break;
-            }
-            if !self.whole.contains(&hash) {
-                continue;
-            }
-            for t in &toks[i + made..=i + n] {
-                if made > 0 {
-                    key.push('\0');
+    /// The hashes of the beginnings of all sequences, each with the length of the longest sequence it holds (0: none).
+    /// n words have n beginnings: kept as text they would take n * n.
+    fn starts(&self) -> &HashMap<u64, u32> {
+        self.starts.get_or_init(|| {
+            let hashes = |key: &str| {
+                let words = key.split('\0').scan(0, |h, w| {
+                    *h = go_on(*h, w);
+                    Some(*h)
+                });
+                words.collect::<Vec<u64>>()
+            };
+            let whole: HashSet<u64> = self.entries.keys().filter_map(|k| hashes(k).pop()).collect();
+            let mut starts = HashMap::new();
+            for key in self.entries.keys() {
+                let mut longest = 0;
+                for (n, h) in hashes(key).into_iter().enumerate() {
+                    if whole.contains(&h) {
+                        longest = n as u32 + 1;
+                    }
+                    starts.insert(h, longest);
                 }
-                key.push_str(&t.term);
-                made += 1;
             }
-            crate::analysis::work(key.len());
-            if let Some(e) = self.entries.get(&key) {
-                best = Some((n + 1, e));
-            }
-        }
-        best
+            starts
+        })
     }
 }
 
@@ -166,13 +230,14 @@ pub fn synonyms_flat(map: &SynonymMap, toks: Vec<Token>) -> Vec<Token> {
     // what stands at each place of the stream besides its token: (word, end offset when known, length)
     let mut pending: Vec<Vec<(String, Option<u32>, u16)>> = vec![Vec::new(); n];
     let mut out = Out::new(n);
+    let known = Sequences::new(map, &toks);
     let (mut last_start, mut last_end) = (0, 0);
     // tokens up to here belong to a match whose words are not kept
     let (mut skip, mut keep) = (0usize, true);
     for i in 0..n {
         if i >= skip {
             keep = true;
-            if let Some((len, e)) = map.longest(&toks, i) {
+            if let Some((len, e)) = known.longest(i) {
                 skip = i + len;
                 keep = e.keep;
                 for words in &e.outputs {
@@ -219,11 +284,12 @@ pub fn synonyms_flat(map: &SynonymMap, toks: Vec<Token>) -> Vec<Token> {
 pub fn synonyms_graph(map: &SynonymMap, toks: Vec<Token>) -> Vec<Token> {
     let incs = increments(&toks);
     let mut out: Vec<Token> = Vec::with_capacity(toks.len());
+    let known = Sequences::new(map, &toks);
     let mut last: i64 = -1;
     let mut next: i64 = 0;
     let mut i = 0;
     while i < toks.len() {
-        let Some((n, e)) = map.longest(&toks, i) else {
+        let Some((n, e)) = known.longest(i) else {
             let mut t = toks[i].clone();
             last += incs[i] as i64;
             t.pos = last.max(0) as u32;
@@ -870,6 +936,9 @@ fn offsets_after(src: &str, start: usize, most: usize) -> Vec<usize> {
 /// offsets in the text.
 fn covers(t: &Token, src: &str) -> bool {
     src.get(t.start as usize..t.end as usize)
+        // (many parts may stand for one long word, which is not read for each: a character of `n` bytes in one text is no
+        // fewer than a third of that in units of the other)
+        .filter(|s| s.len() <= 3 * t.term.len())
         .is_some_and(|s| s.chars().map(char::len_utf16).sum::<usize>() == t.term.encode_utf16().count())
 }
 

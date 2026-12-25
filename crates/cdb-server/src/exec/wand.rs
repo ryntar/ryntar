@@ -2414,7 +2414,11 @@ pub(crate) fn scored_topk(
     req: &SearchReq,
     k: usize,
 ) -> EsResult<Option<TopScored>> {
-    Ok(scored_topk_run(ctx, segs, shard_idx, req, k).unwrap_or(None))
+    match scored_topk_run(ctx, segs, shard_idx, req, k) {
+        // (where there is no memory for this, there is none for the other path, which takes more)
+        Err(e) if e.status == 429 => Err(e),
+        r => Ok(r.unwrap_or(None)),
+    }
 }
 
 fn scored_topk_run(

@@ -33,7 +33,7 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
 | concurrent-request limit and queue (`--http-max-inflight`, `--http-queue`, `--http-queue-timeout-ms`) → 429 `es_rejected_execution_exception` | yes |
-| connection limit, idle timeout | yes |
+| connection limit, idle timeout | yes; idle connections are closed after 5 s where three quarters of the limit are taken, and above it only `/_health/live`, `/_health/ready` and the messages of other nodes are answered |
 | `Expect: 100-continue` → `100 Continue`, 413 for a body over the limit, 417 for another expectation | yes |
 | HTTPS (TLS 1.2, 1.3), client certificates, reload of renewed files | optional ([security.md](security.md#tls)); `xpack.security.http.ssl.*` settings do not exist, see the flags there |
 | authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
@@ -314,7 +314,9 @@ the same way; ES refuses a date with an hour and no minutes there. A request tha
 
 `regexp` takes the Lucene syntax (anchored; `. ? + * | ( ) [ ] { }`, `"quoted"`, `@`, `#`, `\d \w \s`); the
 optional operators `~` (complement), `&` (intersection) and `<n-m>` (interval) are rejected. Patterns are limited
-to 1000 characters (`index.max_regex_length`).
+to 1000 characters (`index.max_regex_length`). A pattern whose automaton takes more work than `max_determinized_states`
+(10,000) allows is refused, as in ES; the text of the error does not count its states. A `lenient` `query_string` finds
+nothing for a broken pattern.
 
 `query_string`: boolean operators (`AND OR NOT && || !`, `+ -`) combined by Lucene's clause rule, `field:value`,
 `field:(group)`, field patterns, phrases with `~slop`, wildcards, `/regex/`, `term~N`, ranges (`[a TO b]`,

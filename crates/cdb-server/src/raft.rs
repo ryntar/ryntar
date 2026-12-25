@@ -102,8 +102,6 @@ pub enum Role {
     Leader,
 }
 
-/// (written by [`Raft::write_with`])
-#[derive(Deserialize)]
 struct Persist {
     term: u64,
     voted_for: Option<String>,
@@ -111,6 +109,127 @@ struct Persist {
     snap_term: u64,
     snap: Arc<RawValue>,
     log: Vec<Entry>,
+}
+
+/// The state file, as [`Raft::write_with`] writes it.
+#[derive(Deserialize)]
+struct StateFile {
+    term: u64,
+    voted_for: Option<String>,
+    snap_index: u64,
+    snap_term: u64,
+    snap: Arc<RawValue>,
+    /// the entries, or [`Journaled`] while a journal belongs to the file. (Versions before 1.3.2 know the list alone: they
+    /// refuse to start over a file whose journal they would not see. A node that is stopped leaves the list.)
+    log: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Journaled {
+    journal: u64,
+    entries: Vec<Entry>,
+}
+
+/// What changed in the state after its file was written: a record for each change, appended and synced. The file has all of
+/// the cluster state, and is written anew only when the log is compacted.
+struct Journal {
+    file: std::fs::File,
+    number: u64,
+    bytes: usize,
+    records: usize,
+}
+
+/// A record: the state has this term and vote, the first `keep` entries of its log, and `log` after them.
+#[derive(Serialize)]
+struct Change<'a> {
+    term: u64,
+    voted_for: &'a Option<String>,
+    keep: usize,
+    log: &'a [Entry],
+}
+
+#[derive(Deserialize)]
+struct Changed {
+    term: u64,
+    voted_for: Option<String>,
+    keep: usize,
+    log: Vec<Entry>,
+}
+
+impl Journal {
+    /// The checksum and the length of a record, in hexadecimal digits, before its JSON; a line end is after it.
+    const HEAD: usize = 8 + 1 + 16 + 1;
+    /// Records and bytes after which the state goes into a new file.
+    const MOST: (usize, usize) = (1024, 2 * COMPACT_BYTES);
+
+    fn is_long(&self) -> bool {
+        self.records >= Self::MOST.0 || self.bytes >= Self::MOST.1
+    }
+
+    fn append(&mut self, c: &Change) -> std::io::Result<()> {
+        use std::io::Write;
+        // (its checksum first: a command may be long, and is not copied)
+        struct Sum(crc32fast::Hasher, usize);
+        impl Write for Sum {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.update(b);
+                self.1 += b.len();
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sum = Sum(crc32fast::Hasher::new(), 0);
+        serde_json::to_writer(&mut sum, c)?;
+        let mut w = std::io::BufWriter::with_capacity(64 << 10, &self.file);
+        write!(w, "{:08x} {:016x} ", sum.0.finalize(), sum.1)?;
+        serde_json::to_writer(&mut w, c)?;
+        w.write_all(b"\n")?;
+        w.flush()?;
+        drop(w);
+        self.file.sync_data()?;
+        self.bytes += Self::HEAD + sum.1 + 1;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// The JSON of the record at the beginning of `b`, if a whole one is there.
+    fn record(b: &[u8]) -> Option<&[u8]> {
+        let head = std::str::from_utf8(b.get(..Self::HEAD)?).ok()?;
+        let (sum, len) = head.strip_suffix(' ')?.split_once(' ')?;
+        let sum = u32::from_str_radix(sum, 16).ok()?;
+        let len = usize::from_str_radix(len, 16).ok()?;
+        let text = b.get(Self::HEAD..Self::HEAD.checked_add(len)?)?;
+        (b.get(Self::HEAD + len) == Some(&b'\n') && crc32fast::hash(text) == sum).then_some(text)
+    }
+
+    /// Makes the changes that the journal `b` has. The last one may be there in part: it was never acknowledged. One that
+    /// is damaged before others was, and without it the node would forget a vote or an entry.
+    fn replay(b: &[u8], p: &mut Persist) -> Result<(), String> {
+        let mut at = 0;
+        while let Some(text) = Self::record(&b[at..]) {
+            let c: Changed = crate::util::read_deep(text).map_err(|e| e.to_string())?;
+            if c.keep > p.log.len() || c.term < p.term {
+                return Err(format!(
+                    "the record at byte {at} of the journal does not follow from the one before"
+                ));
+            }
+            p.term = c.term;
+            p.voted_for = c.voted_for;
+            p.log.truncate(c.keep);
+            p.log.extend(c.log);
+            at += Self::HEAD + text.len() + 1;
+        }
+        let mut rest = at;
+        while let Some(n) = b[rest..].iter().position(|x| *x == b'\n') {
+            rest += n + 1;
+            if Self::record(&b[rest..]).is_some() {
+                return Err(format!("the record at byte {at} of the journal is damaged"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Persist {
@@ -130,6 +249,12 @@ struct Inner {
     p: Persist,
     /// `p` has changes that are not on disk yet. Nothing that depends on them may be acknowledged.
     dirty: bool,
+    /// entries at the beginning of the log that are on disk as they are here
+    saved: usize,
+    /// where changes go; `None`: into a new state file
+    journal: Option<Journal>,
+    /// the node stops: the state is in its file alone, which the versions before read too
+    closed: bool,
     role: Role,
     leader: Option<String>,
     commit: u64,
@@ -139,8 +264,8 @@ struct Inner {
     matched: HashMap<String, u64>,
     /// a leader: when each peer answered last
     heard: HashMap<String, Instant>,
-    /// log indexes whose apply result a local `propose` call is waiting for
-    waiting: HashSet<u64>,
+    /// the entries (index, term) whose apply result a local `propose` call is waiting for
+    waiting: HashMap<u64, u64>,
     results: HashMap<u64, J>,
 }
 
@@ -156,6 +281,13 @@ impl Inner {
             return None;
         }
         self.p.log.get((i - self.p.snap_index - 1) as usize).map(|e| e.term)
+    }
+    /// The state is `p` from here on, and on disk.
+    fn replace(&mut self, p: Persist, journal: Option<Journal>) {
+        self.saved = p.log.len();
+        self.p = p;
+        self.dirty = false;
+        self.journal = journal;
     }
     /// Position of log index `i` (> snap_index) in `p.log`.
     fn pos(&self, i: u64) -> usize {
@@ -184,6 +316,8 @@ pub struct Raft {
     stop: Arc<AtomicBool>,
     /// peers with an append on its way: the next goes when it is answered or given up
     sending: Mutex<HashSet<String>>,
+    /// the number of the last journal
+    journals: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     fail_persist: AtomicBool,
 }
@@ -305,9 +439,9 @@ impl Raft {
         let path = dir.join("raft.json");
         // Only "no file yet" means a fresh node. Any other read error must stop the node: starting from an
         // empty state would forget the vote and the log, which breaks Raft safety.
-        let p: Persist = match std::fs::read(&path) {
-            Ok(b) => crate::util::read_deep(&b).map_err(|e| fail(e.to_string()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Persist::default(),
+        let (p, number) = match std::fs::read(&path) {
+            Ok(b) => Self::read(&dir, &b).map_err(fail)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Persist::default(), 0),
             Err(e) => return Err(fail(e.to_string())),
         };
         if p.snap_index > 0 {
@@ -322,8 +456,11 @@ impl Raft {
             id,
             peers,
             inner: Mutex::new(Inner {
+                saved: p.log.len(),
                 p,
                 dirty: false,
+                journal: None,
+                closed: false,
                 role: Role::Follower,
                 leader: None,
                 commit: applied,
@@ -332,7 +469,7 @@ impl Raft {
                 next: HashMap::new(),
                 matched: HashMap::new(),
                 heard: HashMap::new(),
-                waiting: HashSet::new(),
+                waiting: HashMap::new(),
                 results: HashMap::new(),
             }),
             cv: Condvar::new(),
@@ -341,6 +478,7 @@ impl Raft {
             agent,
             stop,
             sending: Mutex::default(),
+            journals: std::sync::atomic::AtomicU64::new(number),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
         })
@@ -350,23 +488,79 @@ impl Raft {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Durably replace the state file: temp file + fsync, atomic rename, fsync of the directory.
-    fn write(&self, p: &Persist) -> Result<(), String> {
-        self.write_with(p, &|w| serde_json::to_writer(w, &*p.snap))
+    /// The state of the file `b` with the changes of its journal, and the number of the journal.
+    fn read(dir: &std::path::Path, b: &[u8]) -> Result<(Persist, u64), String> {
+        let text = |e: serde_json::Error| e.to_string();
+        let f: StateFile = crate::util::read_deep(b).map_err(text)?;
+        let log = f.log.get().as_bytes();
+        let list = log.first() == Some(&b'[');
+        let (number, log) = if list {
+            (None, crate::util::read_deep(log).map_err(text)?)
+        } else {
+            let j: Journaled = crate::util::read_deep(log).map_err(text)?;
+            (Some(j.journal), j.entries)
+        };
+        let mut p = Persist {
+            term: f.term,
+            voted_for: f.voted_for,
+            snap_index: f.snap_index,
+            snap_term: f.snap_term,
+            snap: f.snap,
+            log,
+        };
+        if let Some(n) = number {
+            // (it was there before the state file named it: without it, votes and entries would be forgotten)
+            let path = Self::journal_path(dir, n);
+            let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Journal::replay(&b, &mut p)?;
+        }
+        Ok((p, number.unwrap_or(0)))
     }
 
-    /// [`Raft::write`] with the snapshot that `snap` writes in the place of the one in `p`.
+    fn journal_path(dir: &std::path::Path, number: u64) -> PathBuf {
+        dir.join(format!("raft.{number}.log"))
+    }
+
+    /// Durably replace the state file: temp file + fsync, atomic rename, fsync of the directory.
+    fn write(&self, p: &Persist, closed: bool) -> Result<Option<Journal>, String> {
+        self.write_with(p, closed, &|w| serde_json::to_writer(w, &*p.snap))
+    }
+
+    /// [`Raft::write`] with the snapshot that `snap` writes in the place of the one in `p`; `closed`: without a journal for
+    /// what comes after.
     fn write_with(
         &self,
         p: &Persist,
+        closed: bool,
         snap: &dyn Fn(&mut dyn std::io::Write) -> serde_json::Result<()>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Journal>, String> {
         #[cfg(test)]
         if self.fail_persist.load(Ordering::Relaxed) {
             return Err("injected persistence failure".into());
         }
         use std::io::Write;
         let io = |e: std::io::Error| e.to_string();
+        let dir = self.path.parent().ok_or("no directory")?;
+        let sync_dir = || -> Result<(), String> {
+            #[cfg(unix)]
+            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+            Ok(())
+        };
+        let journal = if closed {
+            None
+        } else {
+            let number = self.journals.fetch_add(1, Ordering::Relaxed) + 1;
+            let file = std::fs::File::create(Self::journal_path(dir, number)).map_err(io)?;
+            file.sync_all().map_err(io)?;
+            // (it is there before the state file names it)
+            sync_dir()?;
+            Some(Journal {
+                file,
+                number,
+                bytes: 0,
+                records: 0,
+            })
+        };
         let tmp = self.path.with_extension("tmp");
         let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp).map_err(io)?);
         let json = |e: serde_json::Error| e.to_string();
@@ -379,18 +573,27 @@ impl Raft {
         .map_err(io)?;
         snap(&mut f).map_err(json)?;
         f.write_all(b",\"log\":").map_err(io)?;
+        if let Some(j) = &journal {
+            write!(f, "{{\"journal\":{},\"entries\":", j.number).map_err(io)?;
+        }
         serde_json::to_writer(&mut f, &p.log).map_err(json)?;
-        f.write_all(b"}").map_err(io)?;
+        f.write_all(if journal.is_some() { b"}}" } else { b"}" }).map_err(io)?;
         f.flush().map_err(io)?;
         let f = f.into_inner().map_err(|e| e.to_string())?;
         f.sync_all().map_err(io)?;
         drop(f);
         std::fs::rename(&tmp, &self.path).map_err(io)?;
-        #[cfg(unix)]
-        if let Some(dir) = self.path.parent() {
-            std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        sync_dir()?;
+        // (those of the files before; one that stays is deleted the next time)
+        let own = journal.as_ref().map(|j| Self::journal_path(dir, j.number));
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("raft.") && name.ends_with(".log") && Some(e.path()) != own {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
-        Ok(())
+        Ok(journal)
     }
 
     /// Make the in-memory persistent state durable. No-op (no fsync) when nothing changed, so heartbeats
@@ -399,8 +602,15 @@ impl Raft {
         if !i.dirty {
             return Ok(());
         }
-        match self.write(&i.p) {
-            Ok(()) => {
+        // (a journal that failed is not written to again: what is at its end is not known)
+        let done = match i.journal.take().filter(|j| !j.is_long()) {
+            Some(j) => self.append_change(i, j),
+            None => self.write(&i.p, i.closed),
+        };
+        match done {
+            Ok(journal) => {
+                i.journal = journal;
+                i.saved = i.p.log.len();
                 i.dirty = false;
                 Ok(())
             }
@@ -409,6 +619,35 @@ impl Raft {
                 Err(e)
             }
         }
+    }
+
+    fn append_change(&self, i: &Inner, mut j: Journal) -> Result<Option<Journal>, String> {
+        #[cfg(test)]
+        if self.fail_persist.load(Ordering::Relaxed) {
+            return Err("injected persistence failure".into());
+        }
+        let keep = i.saved.min(i.p.log.len());
+        let change = Change {
+            term: i.p.term,
+            voted_for: &i.p.voted_for,
+            keep,
+            log: &i.p.log[keep..],
+        };
+        j.append(&change).map_err(|e| e.to_string())?;
+        Ok(Some(j))
+    }
+
+    /// The node stops: its state goes into one file, which the versions before 1.3.2 read too.
+    pub fn close(&self) {
+        let mut i = self.lock();
+        if i.closed {
+            return;
+        }
+        i.closed = true;
+        if i.journal.take().is_some() || self.journals.load(Ordering::Relaxed) > 0 {
+            i.dirty = true;
+        }
+        let _ = self.persist(&mut i);
     }
 
     /// A higher term was seen in a reply: step down. Nothing is acknowledged here, so a failed write is only
@@ -758,7 +997,8 @@ impl Raft {
                 }
             };
             i.applied = idx;
-            if i.waiting.remove(&idx) {
+            // (another entry may have come into the place of the one that is waited for)
+            if i.waiting.remove(&idx) == Some(e.term) {
                 i.results.insert(idx, res);
             }
         }
@@ -777,9 +1017,8 @@ impl Raft {
             // swap only after the compacted state is durable; on error keep the longer log and retry later
             // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
             // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
-            if self.write_with(&np, &|w| self.sm.write_snapshot(w)).is_ok() {
-                i.p = np;
-                i.dirty = false;
+            if let Ok(journal) = self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
+                i.replace(np, journal);
                 i.p.snap = self.sm.snapshot().into();
             }
         }
@@ -911,11 +1150,10 @@ impl Raft {
                         Vec::new()
                     },
                 };
-                if self.write(&np).is_err() {
-                    return retry(&i);
+                match self.write(&np, i.closed) {
+                    Ok(journal) => i.replace(np, journal),
+                    Err(_) => return retry(&i),
                 }
-                i.p = np;
-                i.dirty = false;
                 if !keep || i.applied < si {
                     self.sm.restore(i.p.snap.get());
                     i.applied = si;
@@ -957,6 +1195,7 @@ impl Raft {
                     }
                     let keep = i.pos(idx);
                     i.p.log.truncate(keep);
+                    i.saved = i.saved.min(keep);
                     i.p.log.push(e);
                     i.dirty = true;
                 }
@@ -1025,7 +1264,7 @@ impl Raft {
                 let idx = i.last_index();
                 // the leader counts itself only now that the entry is on its disk
                 i.matched.insert(self.id.clone(), idx);
-                i.waiting.insert(idx);
+                i.waiting.insert(idx, t);
                 while i.applied < idx {
                     // leadership of term `t` held without interruption is what ties `idx` to this command
                     if Instant::now() > deadline || i.role != Role::Leader || i.p.term != t {
@@ -1040,7 +1279,14 @@ impl Raft {
                         .unwrap_or_else(|p| p.into_inner().0);
                 }
                 i.waiting.remove(&idx);
-                return Ok(i.results.remove(&idx).unwrap_or(J::Null));
+                // (none: a snapshot of another leader covers the place where the command was, with it or without)
+                return i.results.remove(&idx).ok_or_else(|| {
+                    EsError::new(
+                        503,
+                        "failed_to_commit_cluster_state_exception",
+                        "outcome of the cluster state update is unknown: this node does not lead the masters any longer",
+                    )
+                });
             }
             let leader = i.leader.clone();
             drop(i);
@@ -1155,6 +1401,98 @@ mod tests {
         r.on_append(
             &json!({"term": term, "leader": "b", "prev_index": prev, "prev_term": prev_term, "entries": entries, "commit": commit}),
         )
+    }
+
+    /// Changes go into the journal, not into a new state file, and a restart has them all, up to one that was not
+    /// written whole.
+    #[test]
+    fn changes_are_journaled() {
+        let (r, _, dir) = node("journal");
+        append(&r, 1, 0, 0, vec![ent(1, 1)], 0);
+        let file = || std::fs::read(dir.join("raft.json")).unwrap();
+        let journal = || {
+            let mut all = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+            let found = all.find(|p| p.extension().is_some_and(|e| e == "log")).unwrap();
+            assert!(!all.any(|p| p.extension().is_some_and(|e| e == "log")));
+            found
+        };
+        let first = file();
+        append(&r, 1, 1, 1, vec![ent(1, 2), ent(1, 3)], 0);
+        assert_eq!(
+            r.on_vote(&json!({"term": 4, "candidate": "b", "last_index": 9, "last_term": 3}))["granted"],
+            true
+        );
+        // (a line end inside a command is no end of a record)
+        let long = r#"{"term": 5, "leader": "b", "prev_index": 1, "prev_term": 1, "commit": 1, "entries": [{"term": 5, "cmd": {"v":
+            7}}]}"#;
+        assert_eq!(r.append(long.as_bytes()).unwrap()["ok"], true);
+        assert!(file() == first);
+        let whole = std::fs::read(journal()).unwrap();
+        let state = |r: &Raft| {
+            let i = r.lock();
+            (
+                i.p.term,
+                i.p.voted_for.clone(),
+                i.p.log.iter().map(|e| e.term).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(state(&reopen(&dir)), (5, None, vec![1, 5]));
+        // one that ends in the middle was not acknowledged; the vote before it was
+        for cut in [1, 5, 40] {
+            std::fs::write(journal(), &whole[..whole.len() - cut]).unwrap();
+            assert_eq!(state(&reopen(&dir)), (4, Some("b".into()), vec![1, 1, 1]));
+        }
+        std::fs::write(journal(), [&whole[..], &[0; 100]].concat()).unwrap();
+        assert_eq!(state(&reopen(&dir)), (5, None, vec![1, 5]));
+        // a damaged one before others is not passed over
+        let open = || {
+            let no = || Arc::new(AtomicBool::new(false));
+            Raft::open("a".into(), vec![], dir.clone(), Arc::new(Sm::default()), no()).map(|_| ())
+        };
+        for at in [3, 12, 60] {
+            let mut bad = whole.clone();
+            bad[at] ^= 1;
+            std::fs::write(journal(), bad).unwrap();
+            assert!(open().unwrap_err().reason.contains("is damaged"), "{at}");
+        }
+        std::fs::write(journal(), &whole).unwrap();
+        // a node that goes on after a restart begins a new journal
+        let r = reopen(&dir);
+        append(&r, 5, 2, 5, vec![ent(5, 8)], 0);
+        assert_eq!(state(&reopen(&dir)), (5, None, vec![1, 5, 5]));
+        // and one that stops leaves a file that older versions read, also with what comes after
+        r.close();
+        let list = |n: usize| {
+            let f: J = serde_json::from_slice(&file()).unwrap();
+            assert_eq!(f["log"].as_array().unwrap().len(), n);
+        };
+        list(3);
+        append(&r, 5, 3, 5, vec![ent(5, 9)], 0);
+        list(4);
+        assert!(!std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|e| e == "log")));
+        assert_eq!(state(&reopen(&dir)), (5, None, vec![1, 5, 5, 5]));
+    }
+
+    /// A leader that is told of a newer state while a command waits does not answer that the command is done.
+    #[test]
+    fn a_command_lost_with_the_leadership_is_no_success() {
+        let (r, _, _) = node("lost");
+        append(&r, 1, 0, 0, vec![ent(1, 1)], 1);
+        r.lock().role = Role::Leader;
+        let r = Arc::new(r);
+        let waits = {
+            let r = r.clone();
+            cdb_common::thread::spawn(move || r.propose(text_of(&json!({"v": 7})).into()))
+        };
+        while r.lock().waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        r.on_append(&json!({"term": 2, "leader": "b", "snapshot": {"index": 9, "term": 2, "state": []}, "commit": 9}));
+        let e = waits.join().unwrap().unwrap_err();
+        assert_eq!(e.status, 503, "{}", e.reason);
     }
 
     #[test]

@@ -2334,6 +2334,8 @@ fn for_codes(col: &Col, codes: impl Iterator<Item = u32>, mut f: impl FnMut(u32,
 
 /// The values seen per ordinal, the dictionary read in the order of the codes.
 fn card_values(r: &Reader, kw: bool, seen: &FxHashSet<(u32, u64)>) -> EsResult<FxHashMap<u32, Vec<CardVal>>> {
+    // (beside the set: a pair, a code, and the value in a list that grows)
+    crate::memgov::check_room(seen.len() * (2 * std::mem::size_of::<CardVal>() + 16), "<agg>")?;
     let mut by: FxHashMap<u32, Vec<CardVal>> = FxHashMap::default();
     if !kw {
         for &(o, bits) in seen {

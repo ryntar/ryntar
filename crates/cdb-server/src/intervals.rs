@@ -12,7 +12,8 @@ use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
 use cdb_common::sync::Arc;
 use roaring::RoaringBitmap;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// The end of an iterator.
 const END: i64 = i32::MAX as i64;
@@ -661,17 +662,27 @@ impl Node<'_> {
             Node::Block(v) => adjacent(cursors(v)),
             Node::Ordered(v) => in_order(cursors(v)),
             Node::Unordered(v) => in_any_order(cursors(v)),
-            Node::Repeated(s, n) => s
-                .intervals(doc)
-                .windows(*n)
-                .map(|w| {
-                    let mut i = Interval::new(w[0].start, w[*n - 1].end, 0);
-                    let covered = w.iter().map(|i| i.end - i.start + 1).sum();
-                    i.gaps = i.width - covered;
-                    i.width = covered;
-                    i
-                })
-                .collect(),
+            Node::Repeated(s, n) => {
+                let all = s.intervals(doc);
+                // what the intervals before each cover
+                let mut covered = 0;
+                let before: Vec<i64> = std::iter::once(0)
+                    .chain(all.iter().map(|i| {
+                        covered += i.end - i.start + 1;
+                        covered
+                    }))
+                    .collect();
+                all.windows(*n)
+                    .enumerate()
+                    .map(|(at, w)| {
+                        let mut i = Interval::new(w[0].start, w[*n - 1].end, 0);
+                        let covered = before[at + n] - before[at];
+                        i.gaps = i.width - covered;
+                        i.width = covered;
+                        i
+                    })
+                    .collect()
+            }
             Node::MaxGaps(s, n) => {
                 let mut v = s.intervals(doc);
                 v.retain(|i| i.gaps <= *n);
@@ -702,26 +713,30 @@ impl Node<'_> {
 
 /// The intervals of any of the sources that hold no other one.
 fn any_of(mut v: Vec<Cursor>) -> Vec<Interval> {
-    v.retain_mut(|c| c.next() != END);
+    // the interval that ends first is on top, the shortest of those
+    let place = |i: Interval, at: usize| Reverse((i.end, Reverse(i.start), at));
+    let mut heap: BinaryHeap<_> = v
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, c)| c.at > 0 || !c.list.is_empty())
+        .filter_map(|(at, c)| (c.next() != END).then(|| place(c.current(), at)))
+        .collect();
     let mut out = Vec::new();
-    // the interval that ends first, the shortest of those
-    while let Some(c) = v
-        .iter()
-        .map(Cursor::current)
-        .min_by_key(|i| (i.end, std::cmp::Reverse(i.start)))
-    {
+    while let Some(&Reverse((.., at))) = heap.peek() {
+        let c = v[at].current();
         out.push(c.whole());
-        // every source moves behind the intervals that hold this one
-        for s in &mut v {
-            loop {
-                let i = s.current();
-                if i.start == END || c.start < i.start || c.end > i.end {
-                    break;
-                }
-                s.next();
+        // the sources move behind the intervals that hold this one: one below the top that does holds the top, too, and
+        // is reached once that is given
+        while let Some(&Reverse((end, Reverse(start), at))) = heap.peek() {
+            if c.start < start || c.end > end {
+                break;
+            }
+            crate::util::paced(1);
+            heap.pop();
+            if v[at].next() != END {
+                heap.push(place(v[at].current(), at));
             }
         }
-        v.retain(|c| c.start() != END);
     }
     out
 }
@@ -729,6 +744,7 @@ fn any_of(mut v: Vec<Cursor>) -> Vec<Interval> {
 fn adjacent(mut v: Vec<Cursor>) -> Vec<Interval> {
     let mut out = Vec::new();
     'next: while v[0].next() != END {
+        crate::util::paced(1);
         let mut i = 1;
         while i < v.len() {
             let before = v[i - 1].end();
@@ -784,6 +800,7 @@ fn in_order(mut v: Vec<Cursor>) -> Vec<Interval> {
                 found = None;
                 break;
             }
+            crate::util::paced(n);
             let covered: i64 = v.iter().map(|c| c.current().width).sum();
             found = Some(Interval::new(start, end, end - start + 1 - covered));
             i = 1;
@@ -801,50 +818,55 @@ fn in_order(mut v: Vec<Cursor>) -> Vec<Interval> {
 }
 
 fn in_any_order(mut v: Vec<Cursor>) -> Vec<Interval> {
-    let n = v.len();
     let mut out = Vec::new();
     if v.iter_mut().any(|c| c.next() == END) {
         return out;
     }
-    let mut live = n;
     let mut last = v.iter().map(Cursor::end).max().unwrap_or(END);
-    let first = |v: &[Cursor]| {
-        (0..v.len())
-            .min_by_key(|&i| (v[i].start(), std::cmp::Reverse(v[i].end())))
-            .unwrap_or(0)
-    };
+    // what the intervals of all sources cover together
+    let mut covered: i64 = v.iter().map(|c| c.current().width).sum();
+    // the interval that starts first is on top, the longest of those
+    let place = |c: &Cursor, at: usize| Reverse((c.start(), Reverse(c.end()), at));
+    type Places = BinaryHeap<Reverse<(i64, Reverse<i64>, usize)>>;
+    let mut heap: Places = v.iter().enumerate().map(|(at, c)| place(c, at)).collect();
     let mut start = -1;
-    loop {
-        while live == n {
-            let top = first(&v);
-            if v[top].start() != start {
-                break;
-            }
-            if v[top].next() == END {
-                live -= 1;
-            } else {
-                last = last.max(v[top].end());
-            }
+    // moves the source on top on; `false`: it has no more
+    let mut on = |heap: &mut Places, last: &mut i64, covered: &mut i64| {
+        crate::util::paced(1);
+        let Some(Reverse((.., at))) = heap.pop() else {
+            return false;
+        };
+        *covered -= v[at].current().width;
+        if v[at].next() == END {
+            return false;
         }
-        if live < n {
-            return out;
+        *covered += v[at].current().width;
+        *last = (*last).max(v[at].end());
+        heap.push(place(&v[at], at));
+        true
+    };
+    loop {
+        while heap.peek().is_some_and(|Reverse((s, ..))| *s == start) {
+            if !on(&mut heap, &mut last, &mut covered) {
+                return out;
+            }
         }
         loop {
-            let top = first(&v);
+            let Some(&Reverse((first, Reverse(first_end), _))) = heap.peek() else {
+                return out;
+            };
             let end = last;
-            start = v[top].start();
-            let covered: i64 = v.iter().map(|c| c.current().width).sum();
+            start = first;
             let found = Interval::new(start, end, end - start + 1 - covered);
-            if v[top].end() == end {
+            if first_end == end {
                 out.push(found);
                 break;
             }
-            if v[top].next() == END {
-                live -= 1;
-            } else {
-                last = last.max(v[top].end());
+            if !on(&mut heap, &mut last, &mut covered) {
+                out.push(found);
+                return out;
             }
-            if live < n || end != last {
+            if end != last {
                 out.push(found);
                 break;
             }
@@ -927,6 +949,7 @@ pub fn eval(
         candidates -= d;
     }
     for doc in candidates {
+        crate::util::paced(16);
         let list = node.intervals(doc);
         if list.is_empty() {
             continue;
@@ -944,6 +967,73 @@ pub fn eval(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sources in heaps give what a look at all of them for each step gives.
+    #[test]
+    fn many_sources_as_one_by_one() {
+        fn slow_any(mut v: Vec<Cursor>) -> Vec<Interval> {
+            v.retain_mut(|c| c.next() != END);
+            let mut out = Vec::new();
+            while let Some(c) = v.iter().map(Cursor::current).min_by_key(|i| (i.end, Reverse(i.start))) {
+                out.push(c.whole());
+                for s in &mut v {
+                    while s.current().start != END && c.start >= s.start() && c.end <= s.end() {
+                        s.next();
+                    }
+                }
+                v.retain(|c| c.start() != END);
+            }
+            out
+        }
+        // the smallest window over a turn of positions, by trying all
+        fn slow_all(v: &[Vec<Interval>]) -> Vec<(i64, i64)> {
+            let ends: Vec<i64> = v.iter().flatten().map(|i| i.end).collect();
+            let mut all: Vec<(i64, i64)> = Vec::new();
+            for from in v.iter().flatten().map(|i| i.start) {
+                let has = |to: i64| v.iter().all(|s| s.iter().any(|i| i.start >= from && i.end <= to));
+                if let Some(to) = ends.iter().copied().filter(|&to| has(to)).min() {
+                    all.push((from, to));
+                }
+            }
+            all.sort_unstable();
+            all.dedup();
+            let holds = |a: &(i64, i64), b: &(i64, i64)| a != b && a.0 <= b.0 && a.1 >= b.1;
+            all.iter()
+                .filter(|a| !all.iter().any(|b| holds(a, b)))
+                .copied()
+                .collect()
+        }
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..3000 {
+            let sources: Vec<Vec<Interval>> = (0..1 + next(5))
+                .map(|_| {
+                    // (starts and ends both grow)
+                    let (mut a, mut b) = (0, 0);
+                    (0..next(6))
+                        .map(|_| {
+                            a += 1 + next(5) as i64;
+                            b = (b + 1).max(a + next(4) as i64);
+                            Interval::new(a, b, 0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let of = || sources.iter().cloned().map(Cursor::new).collect::<Vec<_>>();
+            let ends = |v: Vec<Interval>| v.iter().map(|i| (i.start, i.end, i.gaps)).collect::<Vec<_>>();
+            assert_eq!(ends(any_of(of())), ends(slow_any(of())), "{sources:?}");
+            let found: Vec<(i64, i64)> = in_any_order(of()).iter().map(|i| (i.start, i.end)).collect();
+            assert_eq!(found, slow_all(&sources), "{sources:?}");
+        }
+        // a document of many words, all of them asked for
+        let n = 3000;
+        let words = (0..n).map(|w| (0..100).map(|i| Interval::new(w + i * n, w + i * n, 0)).collect());
+        let words: Vec<Cursor> = words.map(Cursor::new).collect();
+        assert_eq!(in_any_order(words).len(), 99 * n as usize + 1);
+    }
 
     #[test]
     fn rules_side_by_side_share_one_limit() {

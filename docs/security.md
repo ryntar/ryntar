@@ -244,3 +244,6 @@ before it has sent a body that is too large.
 The HTTP parser is strict where leniency enables request smuggling behind a proxy: a header name followed by
 whitespace, folded header lines, header and chunk lines that end with a bare LF, `Transfer-Encoding` other than
 `chunked`, in HTTP/1.0 or together with `Content-Length`, and conflicting `Content-Length` values are rejected with 400 / 501.
+
+A request with a long, chunked or compressed body is refused by its credentials before the body is read. At most 256
+requests wait for the health of the cluster (`wait_for_status`) at a time; others get 429.

@@ -28,7 +28,7 @@ fn field_error(key: &str, why: String) -> EsError {
 }
 
 /// A seed Elasticsearch would draw (`Randomness.get().nextInt()`) when the request gives none.
-fn random_seed() -> i32 {
+pub(crate) fn random_seed() -> i32 {
     use std::hash::{BuildHasher, Hasher};
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();

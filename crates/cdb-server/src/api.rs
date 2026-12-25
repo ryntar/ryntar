@@ -339,6 +339,21 @@ pub(crate) fn check_mapping_body(m: &J) -> EsResult<()> {
             )),
         }
     }
+    fn gaps(fields: Option<&J>) -> EsResult<()> {
+        for (name, f) in fields.and_then(J::as_object).into_iter().flatten() {
+            if let Some(v) = f.get("position_increment_gap") {
+                crate::analysis::position_gap(v).ok_or_else(|| {
+                    EsError::mapper_parsing(format!(
+                        "Failed to parse mapping: [position_increment_gap] of the field [{name}] must be a positive number, got {v}"
+                    ))
+                })?;
+            }
+            gaps(f.get("properties"))?;
+            gaps(f.get("fields"))?;
+        }
+        Ok(())
+    }
+    gaps(o.get("properties"))?;
     match unknown.is_empty() {
         true => Ok(()),
         false => failed(format!(
@@ -3909,55 +3924,63 @@ impl Server {
             let end = refused.as_ref().map_or(window.end, |r| r.0.min(window.end));
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
+                // (a thread that waits for the parts of a search does some of these meanwhile: the end of that search is
+                // not theirs)
+                let mode = crate::exec::Mode::current();
                 ops[window.start..end]
                     .par_iter()
                     .enumerate()
                     .map(|(k, (action, idx, _, src, _, _))| {
-                        crate::memgov::guarded(|| {
-                            let i = window.start + k;
-                            if skipped(i) {
-                                return Err(EsError::new(500, "exception", "bulk item without a target"));
-                            }
-                            let (index, join) = match targets.get(idx.as_str()) {
-                                Some(Some(r)) => r.clone()?,
-                                _ => {
-                                    failed.check(idx, action == "create", src.as_deref())?;
-                                    // (may create the index: that ends nowhere half way, see `write_target_op`)
-                                    (self.write_target_op(idx, action == "create", src.as_deref())?, true)
+                        mode.run(|| {
+                            crate::memgov::guarded(|| {
+                                let i = window.start + k;
+                                if skipped(i) {
+                                    return Err(EsError::new(500, "exception", "bulk item without a target"));
                                 }
-                            };
-                            let parsed = match (action.as_str(), src) {
-                                // dropped or failed in a pipeline: nothing to parse
-                                _ if skipped(i) => None,
-                                ("index" | "create", Some(s)) => {
-                                    let v: J = serde_json::from_slice(s).map_err(|e| {
-                                        EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column()))
-                                    })?;
-                                    if !v.is_object() {
-                                        return Err(EsError::document_parsing(
-                                            "[1:1] failed to parse: root must be an object",
-                                        ));
+                                let (index, join) = match targets.get(idx.as_str()) {
+                                    Some(Some(r)) => r.clone()?,
+                                    _ => {
+                                        failed.check(idx, action == "create", src.as_deref())?;
+                                        // (may create the index: that ends nowhere half way, see `write_target_op`)
+                                        (self.write_target_op(idx, action == "create", src.as_deref())?, true)
                                     }
-                                    // (only a join field asks for a routing)
-                                    if join {
-                                        crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
-                                            |mut e| {
-                                                e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                                e
-                                            },
-                                        )?;
+                                };
+                                let parsed = match (action.as_str(), src) {
+                                    // dropped or failed in a pipeline: nothing to parse
+                                    _ if skipped(i) => None,
+                                    ("index" | "create", Some(s)) => {
+                                        let v: J = serde_json::from_slice(s).map_err(|e| {
+                                            EsError::document_parsing(format!(
+                                                "[1:{}] failed to parse: {e}",
+                                                e.column()
+                                            ))
+                                        })?;
+                                        if !v.is_object() {
+                                            return Err(EsError::document_parsing(
+                                                "[1:1] failed to parse: root must be an object",
+                                            ));
+                                        }
+                                        // (only a join field asks for a routing)
+                                        if join {
+                                            crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
+                                                |mut e| {
+                                                    e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                                    e
+                                                },
+                                            )?;
+                                        }
+                                        let mut d = index.parse_doc(&v).map_err(|mut e| {
+                                            e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                            e
+                                        })?;
+                                        d.set_routing(routings[i].clone())?;
+                                        drop(v);
+                                        Some((d, Arc::from(*s)))
                                     }
-                                    let mut d = index.parse_doc(&v).map_err(|mut e| {
-                                        e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
-                                        e
-                                    })?;
-                                    d.set_routing(routings[i].clone())?;
-                                    drop(v);
-                                    Some((d, Arc::from(*s)))
-                                }
-                                _ => None,
-                            };
-                            Ok((index, parsed))
+                                    _ => None,
+                                };
+                                Ok((index, parsed))
+                            })
                         })
                     })
                     .collect()

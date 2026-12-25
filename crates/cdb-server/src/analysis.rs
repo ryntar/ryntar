@@ -536,6 +536,14 @@ pub struct Analyzer {
     pub growth: usize,
     /// About how many steps it may take for each unit of the text at worst, see [`steps`].
     pub steps: usize,
+    /// `position_increment_gap`
+    pub gap: Option<u32>,
+}
+
+/// A `position_increment_gap`.
+pub fn position_gap(v: &J) -> Option<u32> {
+    let n = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok())?;
+    u32::try_from(n).ok().filter(|n| *n <= i32::MAX as u32)
 }
 
 /// The steps a text may take where the analyzer may take many for each unit of it: some seconds, and more only for a text
@@ -1797,6 +1805,7 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
         search_only: vec![],
         growth: 1,
         steps: 0,
+        gap: None,
     }
 }
 
@@ -1821,6 +1830,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         // the `simple` analyzer followed by the English stop words
         "stop" => Analyzer {
@@ -1833,6 +1843,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "whitespace" => Analyzer {
             name: name.into(),
@@ -1844,6 +1855,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "keyword" => Analyzer {
             name: name.into(),
@@ -1855,6 +1867,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "english" => std_analyzer(
             name,
@@ -2104,6 +2117,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "bengali" => std_analyzer(
             name,
@@ -2165,6 +2179,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
@@ -2181,6 +2196,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         // HMMChineseTokenizer, Porter stemming of the Latin words, then the punctuation stop list
         "smartcn" => Analyzer {
@@ -2196,6 +2212,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         // JapaneseTokenizer (search mode) → base forms → part-of-speech stop tags → width → stop words →
         // katakana stemming → lowercase
@@ -2221,6 +2238,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "nori" => Analyzer {
             name: name.into(),
@@ -2236,6 +2254,7 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         },
         "cjk" => std_analyzer(
             name,
@@ -2968,6 +2987,7 @@ fn assemble(name: &str, char_filters: Vec<CharFilter>, mut tokenizer: Tokenizer,
     let mut a = Analyzer {
         growth: 1,
         steps: 0,
+        gap: None,
         name: name.to_string(),
         char_filters,
         tokenizer,
@@ -3869,6 +3889,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             search_only: vec![],
             growth: 1,
             steps: 0,
+            gap: None,
         });
     }
     let char_filters = listed("char_filter")
@@ -3892,8 +3913,19 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     }
     let search_only = steps.iter().filter(|s| s.search_only).map(|s| s.name.clone()).collect();
     let filters = steps.into_iter().flat_map(|s| s.filters).collect();
+    // (indices of before did not read it)
+    let gap = d.get("position_increment_gap").filter(|_| cx.version > 1);
+    let gap = match gap {
+        None => None,
+        Some(v) => Some(position_gap(v).ok_or_else(|| {
+            EsError::illegal(format!(
+                "invalid value for [position_increment_gap] of the analyzer [{name}]: [{v}]"
+            ))
+        })?),
+    };
     Ok(Analyzer {
         search_only,
+        gap,
         ..assemble(name, char_filters, tokenizer, filters)
     })
 }
@@ -3906,9 +3938,28 @@ pub struct Registry {
     grows: std::sync::atomic::AtomicBool,
     /// how many times the analyzers were replaced
     generation: std::sync::atomic::AtomicU64,
+    version: u32,
 }
 
 impl Registry {
+    /// `position_increment_gap` of a text field: how many positions are left between two of its values.
+    pub fn gap(&self, f: &crate::mapping::FieldDef) -> u32 {
+        use crate::mapping::FType;
+        let usual = crate::text::POSITION_GAP;
+        if self.version < 2 {
+            return usual;
+        }
+        if let Some(n) = f.extra.get("position_increment_gap").and_then(position_gap) {
+            return n;
+        }
+        match &f.ty {
+            FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
+                self.get(analyzer).ok().and_then(|a| a.gap).unwrap_or(usual)
+            }
+            _ => usual,
+        }
+    }
+
     /// The analyzers of an index: `version` is the [`VERSION`] it was made with, `files` what its settings name.
     pub fn new(analysis: &J, version: u32, files: &Files) -> EsResult<Registry> {
         /// What reading the rules may make in all: large dictionaries fit, and filters that multiply end.
@@ -3961,6 +4012,7 @@ impl Registry {
             custom: cdb_common::sync::RwLock::new(analyzers),
             grows: grows.into(),
             generation: Default::default(),
+            version,
         })
     }
 

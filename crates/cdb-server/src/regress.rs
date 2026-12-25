@@ -3275,3 +3275,223 @@ fn derivative_by_calendar_units() {
     }
     assert_eq!((ask(json!("x")).0, ask(json!(5)).0), (400, 400));
 }
+
+/// Numbers of a version may have more than nine digits, and those that older versions stored as texts are found.
+#[test]
+fn versions_with_long_numbers() {
+    use crate::version::{key, old_key, text};
+    let sorted = [
+        "1.0.0-20230101120000",
+        "1.0.0-20240101120000",
+        "1.0.0",
+        "1.0.20240101120",
+        "2.0.0",
+        "no version",
+    ];
+    for w in sorted.windows(2) {
+        assert!(key(w[0]) < key(w[1]), "{w:?}");
+    }
+    assert!(sorted.iter().all(|v| text(&key(v)) == *v));
+    assert_eq!(old_key("1.0.20240101120").as_deref(), Some("21.0.20240101120"));
+    assert!(old_key("1.0.202401011").is_none() && old_key("x.20240101120").is_none());
+    let s = crate::oracle::server();
+    good(&s, "PUT /x", r#"{"mappings":{"properties":{"v":{"type":"version"}}}}"#);
+    for v in sorted {
+        good(&s, "POST /x/_doc?refresh=true", &json!({"v": v}).to_string());
+    }
+    let found = |q: J| {
+        good(&s, "POST /x/_search", &json!({"query": q, "sort": ["v"]}).to_string())["hits"]["total"]["value"].clone()
+    };
+    assert_eq!(found(json!({"term": {"v": "1.0.0-20240101120000"}})), 1);
+    assert_eq!(
+        found(json!({"terms": {"v": ["1.0.0-20240101120000", "1.0.20240101120"]}})),
+        2
+    );
+    assert_eq!(found(json!({"range": {"v": {"gt": "1.0.0", "lt": "2"}}})), 1);
+}
+
+/// The seed that `random_sampler` shows is the one the sample was drawn with, on every shard.
+#[test]
+fn the_seed_of_a_sample_is_shown() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /x", r#"{"settings":{"number_of_shards":3}}"#);
+    let docs: String = (0..3000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    good(&s, "POST /x/_bulk?refresh=true", &docs);
+    let ask = |sampler: J| {
+        let q = json!({"size": 0, "aggs": {"r": {"random_sampler": sampler, "aggs": {"s": {"sum": {"field": "n"}}}}}});
+        good(&s, "POST /x/_search", &q.to_string())["aggregations"]["r"].take()
+    };
+    let drawn = ask(json!({"probability": 0.1}));
+    assert_eq!(ask(json!({"probability": 0.1, "seed": drawn["seed"]})), drawn);
+    assert_ne!(ask(json!({"probability": 0.1}))["seed"], drawn["seed"]);
+}
+
+/// `position_increment_gap` of a field, or of its analyzer, is the distance of two values.
+#[test]
+fn the_gap_between_values() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /x",
+        r#"{"settings":{"analysis":{"analyzer":{"a":{"type":"custom","tokenizer":"standard","position_increment_gap":2}}}},
+        "mappings":{"properties":{"z":{"type":"text","position_increment_gap":0},"d":{"type":"text"},"a":{"type":"text","analyzer":"a"},
+        "b":{"type":"text","analyzer":"a","position_increment_gap":"5"}}}}"#,
+    );
+    let names = json!(["John Abraham", "Lincoln Smith"]);
+    let doc = json!({"z": names, "d": names, "a": names, "b": names});
+    good(&s, "PUT /x/_doc/1?refresh=true", &doc.to_string());
+    for (f, gap) in [("z", 0), ("a", 2), ("b", 5), ("d", 100)] {
+        for slop in [gap, gap - 1] {
+            if slop < 0 {
+                continue;
+            }
+            let q = json!({"query": {"match_phrase": {f: {"query": "Abraham Lincoln", "slop": slop}}}, "highlight": {"fields": {f: {}}}});
+            let r = good(&s, "POST /x/_search", &q.to_string());
+            assert_eq!(r["hits"]["total"]["value"], i32::from(slop == gap), "{f} {slop}");
+        }
+        let v = good(&s, &format!("GET /x/_termvectors/1?fields={f}"), "");
+        let at = &v["term_vectors"][f]["terms"];
+        let at = at["lincoln"]["tokens"][0]["position"]
+            .as_i64()
+            .or(at["Lincoln"]["tokens"][0]["position"].as_i64());
+        assert_eq!(at, Some(2 + gap), "{v}");
+    }
+    let bad = |f: J| {
+        let m = json!({"mappings": {"properties": {"o": {"properties": {"t": f}}}}});
+        call(&s, "PUT /y", &m.to_string()).0
+    };
+    assert_eq!(bad(json!({"type": "text", "position_increment_gap": -1})), 400);
+}
+
+/// A long rule of one word over a long text of it: each place is looked at in a few steps.
+#[test]
+fn a_long_rule_of_one_word() {
+    let s = crate::oracle::server();
+    let rule = vec!["w"; 100_000].join(" ") + " => found";
+    let index = |kind: &str| {
+        json!({"settings": {"analysis": {"filter": {"s": {"type": kind, "synonyms": [rule, "a b => ab", "a b c d => abcd", "b => x"]}},
+            "analyzer": {"a": {"tokenizer": "whitespace", "filter": ["s"]}}}}, "mappings": {"properties": {"t": {"type": "text", "analyzer": "a"}}}})
+    };
+    for kind in ["synonym", "synonym_graph"] {
+        good(&s, &format!("PUT /{kind}"), &index(kind).to_string());
+        let words = |text: &str| -> Vec<String> {
+            let r = good(
+                &s,
+                &format!("POST /{kind}/_analyze"),
+                &json!({"analyzer": "a", "text": text}).to_string(),
+            );
+            let toks = r["tokens"].as_array().unwrap().iter();
+            toks.map(|t| t["token"].as_str().unwrap().to_string()).collect()
+        };
+        // the longest that is there whole, also where a longer one begins
+        assert_eq!(words("a b c d"), ["abcd"]);
+        assert_eq!(words("a b c a b"), ["ab", "c", "ab"]);
+        assert_eq!(words("b c a"), ["x", "c", "a"]);
+        let began = std::time::Instant::now();
+        good(
+            &s,
+            &format!("PUT /{kind}/_doc/1"),
+            &json!({"t": vec!["w"; 99_999].join(" ")}).to_string(),
+        );
+        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
+    }
+}
+
+/// What a script or a template does over and over is counted, however it is written.
+#[test]
+fn comparisons_and_lookups_are_counted() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /x/_doc/1?refresh=true", r#"{"a":1}"#);
+    let script = |source: String| {
+        let began = std::time::Instant::now();
+        let r = call(
+            &s,
+            "POST /x/_search",
+            &json!({"fields": ["f"], "runtime_mappings": {"f": {"type": "long", "script": source}}}).to_string(),
+        );
+        assert!(began.elapsed().as_secs() < 30, "{:?}", began.elapsed());
+        r
+    };
+    let many = "l == k, ".repeat(400);
+    let lists = "def l = []; def k = []; for (int i = 0; i < 100000; i++) { l.add(1); k.add(1) }";
+    let (st, r) = script(format!("{lists} def r = [{many} true]; emit(r.size())"));
+    assert!(
+        st == 400 && r.to_string().contains("maximum number of statements"),
+        "{st} {r}"
+    );
+    let maps = "String t = 'abcdefgh'; for (int i = 0; i < 18; i++) { t = t + t } def a = [:]; a.put(t, 1); def b = [:]; b.put(t, 1);";
+    let (st, r) = script(format!(
+        "{maps} int n = 0; for (int i = 0; i < 300000; i++) {{ if (a == b) {{ n++ }} }} emit(n)"
+    ));
+    assert!(
+        st == 400 && r.to_string().contains("maximum number of statements"),
+        "{st} {r}"
+    );
+    // sixty scopes are asked for a name that none has
+    let (open, close) = ("{{#o}}".repeat(60), "{{/o}}".repeat(60));
+    let source = format!(
+        "{open}{{{{#l}}}}{{{{#l}}}}{}{{{{/l}}}}{{{{/l}}}}{close}",
+        "{{no}}".repeat(100)
+    );
+    let params = json!({"o": {"x": 1}, "l": vec![1; 40]});
+    let (st, r) = call(
+        &s,
+        "POST /_render/template",
+        &json!({"source": source, "params": params}).to_string(),
+    );
+    assert!(st == 400 && r.to_string().contains("repeat too often"), "{st} {r}");
+}
+
+/// Names with one Java hash code do not make the order of a map quadratic.
+#[test]
+fn names_with_one_hash_code() {
+    let names: Vec<String> = (0..1 << 16)
+        .map(|n: u32| (0..16).map(|b| if n >> b & 1 == 0 { "Aa" } else { "BB" }).collect())
+        .collect();
+    let began = std::time::Instant::now();
+    let m: crate::jmap::JavaMap = names.iter().chain(&names).collect();
+    assert!(m.keys().eq(names.iter().cloned()));
+    assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+}
+
+/// Only the best hits of a nested sort are kept while the rows come: they are those of the whole order.
+#[test]
+fn a_nested_sort_keeps_the_best() {
+    let s = crate::oracle::server();
+    let map = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"o": {"type": "nested", "properties": {"v": {"type": "long"}}}}}});
+    good(&s, "PUT /ns", &map.to_string());
+    let mut bulk = String::new();
+    for i in 0..3000u64 {
+        let v = |k: u64| (i * 7919 + k * 104_729) % 1000;
+        let doc = json!({"o": [{"v": v(0)}, {"v": v(1)}]});
+        bulk += &format!("{{\"index\": {{\"_id\": \"{i}\"}}}}\n{doc}\n");
+    }
+    good(&s, "POST /ns/_bulk?refresh=true", &bulk);
+    let ids = |size: usize, order: &str| -> Vec<J> {
+        let sort = json!([{"o.v": {"order": order, "nested": {"path": "o"}}}]);
+        let r = good(&s, "POST /ns/_search", &json!({"size": size, "sort": sort}).to_string());
+        let hits = r["hits"]["hits"].as_array().unwrap();
+        hits.iter().map(|h| json!([h["_id"], h["sort"]])).collect()
+    };
+    for order in ["asc", "desc"] {
+        let all = ids(3000, order);
+        assert_eq!(all.len(), 3000);
+        for size in [0, 1, 7, 100, 1500] {
+            assert_eq!(ids(size, order), all[..size], "{order} {size}");
+        }
+    }
+}
+
+/// The metrics of an index go with it.
+#[test]
+fn the_series_of_a_deleted_index_are_dropped() {
+    let labels = [("index", "gone-metrics")];
+    crate::obs::count("a_test_total", &labels, 1);
+    crate::obs::count("a_test_total", &[("index", "kept-metrics")], 1);
+    drop(crate::obs::Series("gone-metrics".into()));
+    let mut text = String::new();
+    crate::obs::render(&mut text, &[]);
+    assert!(!text.contains("gone-metrics") && text.contains("kept-metrics"));
+}

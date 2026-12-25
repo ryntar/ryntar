@@ -1421,10 +1421,13 @@ fn as_index(v: &V, len: usize) -> EsResult<usize> {
     Ok(i as usize)
 }
 
-fn equal(a: &V, b: &V) -> bool {
+fn equal(a: &V, b: &V) -> EsResult<bool> {
     // a bounded walk: self-referencing or huge structures compare unequal instead of recursing forever
     let mut budget = MAX_COLLECTION_LEN;
-    equal_in(a, b, 0, &mut budget)
+    let same = equal_in(a, b, 0, &mut budget);
+    // (one statement may hold many comparisons)
+    work_checked(0)?;
+    Ok(same)
 }
 
 fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
@@ -1453,6 +1456,8 @@ fn equal_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
             let (x, y) = (x.borrow(), y.borrow());
             x.len() == y.len()
                 && x.iter()
+                    // (a name is read to find it, and compared with the one found)
+                    .inspect(|(k, _)| work(k.len() / PIECE))
                     .all(|(k, v)| y.get(k).is_some_and(|w| equal_in(v, w, depth + 1, budget)))
         }
         _ => match (as_f64(a), as_f64(b)) {
@@ -1607,6 +1612,7 @@ fn copied_map(m: &indexmap::IndexMap<String, V>) -> EsResult<()> {
 }
 
 fn work(n: usize) {
+    crate::util::paced(n / WORK_PER_STEP as usize);
     WORK.with(|w| w.set(w.get().saturating_add(n as u64)));
 }
 
@@ -1624,7 +1630,7 @@ fn work_checked(n: usize) -> EsResult<()> {
 /// The first of `items` that equals `x`.
 fn place<'v>(items: impl Iterator<Item = &'v V>, x: &V) -> EsResult<Option<usize>> {
     for (i, y) in items.enumerate() {
-        if equal(y, x) {
+        if equal(y, x)? {
             return Ok(Some(i));
         }
         if i % 1024 == 1023 || matches!(y, V::List(_) | V::Map(_) | V::Str(_)) {
@@ -1637,6 +1643,7 @@ fn place<'v>(items: impl Iterator<Item = &'v V>, x: &V) -> EsResult<Option<usize
 impl Run {
     fn tick(&mut self) -> EsResult<()> {
         self.steps += 1;
+        crate::util::paced(4);
         // (one step can go over a large list or string: that counts too)
         if self.steps + WORK.with(|w| w.get()) / WORK_PER_STEP > MAX_STEPS {
             return Err(err(
@@ -2019,8 +2026,8 @@ impl Run {
             Expr::Bin(op, a, b) => {
                 let (x, y) = (self.eval(a)?, self.eval(b)?);
                 match *op {
-                    "==" => V::Bool(equal(&x, &y)),
-                    "!=" => V::Bool(!equal(&x, &y)),
+                    "==" => V::Bool(equal(&x, &y)?),
+                    "!=" => V::Bool(!equal(&x, &y)?),
                     "<" => V::Bool(compare(&x, &y)?.is_lt()),
                     "<=" => V::Bool(compare(&x, &y)?.is_le()),
                     ">" => V::Bool(compare(&x, &y)?.is_gt()),
@@ -2364,7 +2371,7 @@ impl Run {
                     "contains" => V::Bool(s.contains(text(0)?.as_str())),
                     "startsWith" => V::Bool(s.starts_with(text(0)?.as_str())),
                     "endsWith" => V::Bool(s.ends_with(text(0)?.as_str())),
-                    "equals" => V::Bool(equal(target, arg(0)?)),
+                    "equals" => V::Bool(equal(target, arg(0)?)?),
                     "equalsIgnoreCase" => V::Bool(s.to_lowercase() == text(0)?.to_lowercase()),
                     "compareTo" => V::Int(match s.as_ref().cmp(text(0)?.as_str()) {
                         std::cmp::Ordering::Less => -1,
@@ -2460,7 +2467,7 @@ impl Run {
                     other => other.clone(),
                 },
                 "doubleValue" | "floatValue" => V::Num(as_f64(target).unwrap_or(f64::NAN)),
-                "equals" => V::Bool(equal(target, arg(0)?)),
+                "equals" => V::Bool(equal(target, arg(0)?)?),
                 "compareTo" => V::Int(compare(target, arg(0)?)? as i64),
                 _ => return Err(unknown()),
             },
@@ -2532,7 +2539,7 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
                 _ => joined(a[1.min(a.len())..].iter(), &sep)?,
             }
         }
-        ("Objects", "equals") => V::Bool(a.len() == 2 && equal(&a[0], &a[1])),
+        ("Objects", "equals") => V::Bool(a.len() == 2 && equal(&a[0], &a[1])?),
         ("Objects", "isNull") => V::Bool(matches!(a.first(), Some(V::Null) | None)),
         ("Objects", "nonNull") => V::Bool(!matches!(a.first(), Some(V::Null) | None)),
         ("Collections", "emptyList") => V::list(vec![]),

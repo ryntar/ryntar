@@ -675,7 +675,11 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 heuristic: sig::Heuristic::parse(v)?,
                 map,
                 text: text.then(|| match v.get("source_fields") {
-                    Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    // (a field named twice gives no word more)
+                    Some(J::Array(a)) => {
+                        let names: indexmap::IndexSet<&str> = a.iter().filter_map(J::as_str).collect();
+                        names.into_iter().map(String::from).collect()
+                    }
                     Some(J::String(x)) => vec![x.clone()],
                     _ => Vec::new(),
                 }),
@@ -1889,10 +1893,12 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for path in paths {
+        crate::util::paced(16 + path.len());
         let parts: Vec<&str> = path.split('.').collect();
         let mut texts = Vec::new();
         values(&src, &parts, &mut texts);
         for t in texts {
+            crate::util::paced(t.len());
             for tok in analyzer.analyze(t) {
                 if seen.insert(tok.term.clone()) {
                     out.push(TKey::S(tok.term.as_str().into()));
