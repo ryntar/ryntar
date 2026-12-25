@@ -2656,6 +2656,108 @@ fn a_restore_does_not_wait_for_the_indexes() {
     to.stop();
 }
 
+/// A hash that was deleted just before its slot went to another shard: that one is told, so that its document goes. What
+/// goes because the slots do is no change for the indexes.
+#[test]
+fn a_deleted_hash_leaves_the_index_also_when_its_slot_moves() {
+    use rdb_kv::cluster::{Node, Shard, View};
+    use rdb_kv::ctx::HashChange;
+    #[derive(Default)]
+    struct Told(std::sync::Mutex<Vec<(String, bool)>>);
+    impl rdb_kv::Hooks for Told {
+        fn hashes(&self, all: Vec<HashChange>) -> bool {
+            let all = all.into_iter().map(|c| (String::from_utf8(c.key).unwrap(), c.gone));
+            self.0.lock().unwrap().extend(all);
+            false
+        }
+    }
+    let (sa, sb) = (start(None), start(None));
+    let node = |id: &str, s: &Server| Node {
+        id: id.into(),
+        host: "127.0.0.1".into(),
+        port: s.addr.port(),
+        offset: 0,
+    };
+    // (`bar` is in slot 5061)
+    let view = |me: &str, cut: u16| View {
+        shards: vec![
+            Shard {
+                slots: vec![(0, cut - 1)],
+                primary: Some(node("a", &sa)),
+                replicas: vec![],
+            },
+            Shard {
+                slots: vec![(cut, 16383)],
+                primary: Some(node("b", &sb)),
+                replicas: vec![],
+            },
+        ],
+        me: me.into(),
+        epoch: 1,
+        extra: vec![],
+    };
+    let told = [&sa, &sb].map(|s| {
+        let t = Arc::new(Told::default());
+        s.kv.set_hooks(t.clone());
+        s.kv.declare_index("all", b"");
+        t
+    });
+    let take = |i: usize| std::mem::take(&mut *told[i].0.lock().unwrap());
+    sa.kv.set_cluster(Some(view("a", 8192)));
+    sb.kv.set_cluster(Some(view("b", 8192)));
+    let mut c = Cli::new(sa.addr);
+    c.cmd(&["HSET", "bar", "f", "1"]);
+    c.cmd(&["HSET", "{bar}stays", "f", "1"]);
+    c.cmd(&["DEL", "bar"]);
+    let gone: Vec<HashChange> = vec![HashChange {
+        index: "all".into(),
+        key: b"bar".to_vec(),
+        gone: true,
+    }];
+    assert_eq!(take(0).last(), Some(&("bar".to_string(), true)));
+    assert_eq!(
+        c.cmd(&["RYNTAR.MIGRATE", &sb.addr.to_string(), "5000", "8191", "t"]),
+        V::I(1)
+    );
+    take(1);
+    sa.kv.set_cluster(Some(view("a", 5000)));
+    // (the other shard does not know yet that it has the slot)
+    assert_eq!(sa.kv.pass_on(gone.clone()).len(), 1);
+    sb.kv.set_cluster(Some(view("b", 5000)));
+    assert!(sa.kv.pass_on(gone).is_empty());
+    assert_eq!(take(1), [("bar".to_string(), true)]);
+    assert_eq!(c.cmd(&["RYNTAR.DROPSLOTS", "5000", "8191", "t"]), V::I(1));
+    assert_eq!(take(0), []);
+    sa.stop();
+    sb.stop();
+}
+
+/// Who reads entries for itself says how much of them it wants: that many, one at least, and the rest is not pending.
+#[test]
+fn a_reader_of_entries_gets_as_much_as_it_asks_for() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["XGROUP", "CREATE", "st", "g", "0", "MKSTREAM"]);
+    let long = "x".repeat(100_000);
+    for _ in 0..20 {
+        c.cmd(&["XADD", "st", "*", "f", &long]);
+    }
+    let read = |bytes: usize| {
+        let a = ["XREADGROUP", "GROUP", "g", "c", "COUNT", "500", "STREAMS", "st", ">"];
+        let r = s.kv.call_part(a.map(|x| x.as_bytes().to_vec()).to_vec(), bytes);
+        r.mem() / long.len()
+    };
+    assert_eq!(read(1), 1);
+    let some = read(500_000);
+    assert!((3..6).contains(&some), "{some}");
+    let V::A(p) = c.cmd(&["XPENDING", "st", "g"]) else {
+        panic!()
+    };
+    assert_eq!(p[0], V::I(1 + some as i64));
+    assert_eq!(read(usize::MAX), 19 - some);
+    s.stop();
+}
+
 /// Requests that name one thing again and again: the answer or the index would be many thousand times the document.
 #[test]
 fn what_a_command_repeats_is_counted() {

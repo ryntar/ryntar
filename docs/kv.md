@@ -244,12 +244,16 @@ A key is the `_id` of its document, which may have 512 bytes: hashes with longer
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks
 through the hashes and the documents once the queue is empty. Deleted hashes that nothing would find that way have to stay in
 the queue; while it is full of them, commands that take memory get `OOM command not allowed: too many deleted hashes still
-have to leave their indexes, try again later.`
+have to leave their indexes, try again later.` Once a minute the store notes up to when all changes are in the index, and
+the replicas get that: a new primary begins there, however long the index took nothing. When slots move to another shard,
+that shard is told of the changes that still waited here.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
-An entry the index will never take goes to the stream `<stream>:failed:<sink>` (the last 10,000 or so) with `sink`,
-`id`, `error` and its fields, and the sink goes on; while the index is busy, away, closed or blocked for writes the entries wait.
+An entry the index will never take goes to the stream `{<stream>}:failed:<sink>` (the last 10,000 or so) with `sink`,
+`id`, `error` and its fields, and the sink goes on (a name with a hash tag `{...}` gets no braces, and one with braces
+that are no tag gets a tag of the same slot before it). An entry of more than 100 MB, or about a sixth of the memory, is
+not tried: it goes there without its fields, which stay in the stream; while the index is busy, away, closed or blocked for writes the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 

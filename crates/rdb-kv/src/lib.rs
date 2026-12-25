@@ -416,6 +416,8 @@ pub struct Opts {
     pub slots: Option<u64>,
     /// Errors of a script that read like those of the cluster are marked ([`OF_SCRIPT`]).
     pub marks: bool,
+    /// The keys go because their slots do: the shard that has them now looks after their documents.
+    pub leaves: bool,
 }
 
 /// Before the text of an error that a script made and that reads like one of the cluster, for who sends commands on.
@@ -916,6 +918,7 @@ impl Kv {
         }
         let mut c = Ctx::new(self, lk, now_ms());
         c.loading = o.loading;
+        c.leaves = o.leaves;
         c.fed = rec.is_some();
         c.no_block = !o.may_block;
         c.alone = rec.is_none() && !o.loading;
@@ -1293,7 +1296,7 @@ impl Kv {
 
     /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
     /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than are attached.
-    pub(crate) fn no_writes(&self) -> Option<Reply> {
+    pub fn no_writes(&self) -> Option<Reply> {
         if let Some(e) = self.aof.as_ref().and_then(|a| a.refusal()) {
             return Some(e);
         }
@@ -1793,6 +1796,11 @@ impl Kv {
         self.call_where(argv, false)
     }
 
+    /// [`Kv::call_here`] of a command that reads entries (`XREADGROUP`): as many as fit in about `bytes`, one at least.
+    pub fn call_part(self: &Arc<Self>, argv: Vec<Bytes>, bytes: usize) -> Reply {
+        cmd::smaller(bytes, || self.call_where(argv, false))
+    }
+
     /// While the slot of the keys moves this waits as a proxy does, for the caller knows nothing of slots: the shards say
     /// TRYAGAIN for a moment, and MOVED when they know more than this node.
     fn call_where(self: &Arc<Self>, argv: Vec<Bytes>, forward: bool) -> Reply {
@@ -1988,6 +1996,11 @@ impl Kv {
     pub fn holds(&self, key: &[u8]) -> bool {
         self.cluster()
             .is_none_or(|v| matches!(v.route(&[cluster::slot(key)], true, false), cluster::Route::Here))
+    }
+
+    /// Another number whenever slots went to another shard, or began to move.
+    pub fn slots_version(&self) -> u64 {
+        self.slots_gen.load(Ordering::Acquire)
     }
 
     /// Which shard has `key`. A slot that is being copied here is still elsewhere: its keys wait for the move to end.

@@ -121,8 +121,25 @@ macro_rules! spec {
 /// The largest reply of a command that repeats what it reads as often as it is asked to.
 static MAX_REPLY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(512 << 20);
 
+thread_local! {
+    /// The caller of the command wants less than the largest reply ([`crate::Kv::call_part`]).
+    static WANTED: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
 pub(crate) fn max_reply() -> usize {
-    MAX_REPLY.load(std::sync::atomic::Ordering::Relaxed)
+    MAX_REPLY.load(std::sync::atomic::Ordering::Relaxed).min(WANTED.get())
+}
+
+/// Runs `f`, whose replies take about `bytes` at most: what gives as much as fits gives less.
+pub(crate) fn smaller<T>(bytes: usize, f: impl FnOnce() -> T) -> T {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WANTED.set(self.0);
+        }
+    }
+    let _back = Back(WANTED.replace(bytes));
+    f()
 }
 
 /// The most memory the documents of one search index may take as they are built for a query.

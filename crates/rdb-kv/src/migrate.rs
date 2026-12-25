@@ -415,6 +415,7 @@ fn delete(kv: &Arc<Kv>, from: u16, to: u16, useless: &dyn Fn() -> bool) -> Resul
         loop {
             let o = crate::Opts {
                 slots: Some(kv.slots_gen.load(std::sync::atomic::Ordering::Acquire)),
+                leaves: true,
                 ..Default::default()
             };
             if !useless() {
@@ -439,6 +440,58 @@ fn delete(kv: &Arc<Kv>, from: u16, to: u16, useless: &dyn Fn() -> bool) -> Resul
         }
     }
     Ok(n)
+}
+
+/// `RYNTAR.REINDEX <key> ...`: the indexes look at these keys again, as they are here. Another shard asks for it, which had
+/// changes of them that its index did not have yet when their slots came here: a key that was deleted there was not copied,
+/// and nothing here says that its document has to go.
+pub fn reindex(kv: &Arc<Kv>, a: &[Bytes]) -> Reply {
+    if let Some(e) = kv.no_role() {
+        return e;
+    }
+    if !a[1..].iter().all(|k| kv.holds(k)) {
+        return Reply::err("TRYAGAIN the keys are in another shard");
+    }
+    let of = |k: &Bytes| {
+        let index = kv.index_of(k)?;
+        Some(crate::HashChange {
+            index,
+            key: k.clone(),
+            gone: true,
+        })
+    };
+    kv.tell_hashes(a[1..].iter().filter_map(of).collect());
+    Reply::Int(a.len() as i64 - 1)
+}
+
+impl Kv {
+    /// Tells the shards that have these keys now to look at them again (see [`reindex`]); those that were not told.
+    pub fn pass_on(self: &Arc<Self>, changes: Vec<crate::HashChange>) -> Vec<crate::HashChange> {
+        let mut by: rdb_common::btree::BTreeMap<String, Vec<crate::HashChange>> = Default::default();
+        let mut left = Vec::new();
+        let Some(v) = self.cluster() else { return changes };
+        for c in changes {
+            match v.route(&[crate::cluster::slot(&c.key)], true, false) {
+                crate::cluster::Route::Moved(_, addr) => by.entry(addr).or_default().push(c),
+                _ => left.push(c),
+            }
+        }
+        let mut ups = crate::proxy::Upstreams::default();
+        for (addr, mut of) in by {
+            while !of.is_empty() {
+                let rest = of.split_off(of.len().min(500));
+                let mut argv = vec![b"RYNTAR.REINDEX".to_vec()];
+                argv.extend(of.iter().map(|c| c.key.clone()));
+                match ups.call(self, &addr, false, &[argv]) {
+                    // (a node of a version that does not know it: its index keeps what it has)
+                    Ok(r) if r[0].first() != Some(&b'-') || r[0].starts_with(b"-ERR unknown command") => {}
+                    _ => left.append(&mut of),
+                }
+                of = rest;
+            }
+        }
+        left
+    }
 }
 
 /// `RYNTAR.CLEARSLOTS <from> <to> [id]`: deletes the keys of slots that belong to another shard, before they are copied

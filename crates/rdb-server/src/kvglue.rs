@@ -237,6 +237,8 @@ fn auth_fn(secret: Option<String>) -> Option<Arc<rdb_kv::AuthFn>> {
 struct Pending {
     /// an index was declared here by another node: every hash is looked at
     declared: AtomicBool,
+    /// hashes changed since [`UP_TO`] was written last
+    changed: AtomicBool,
     q: Mutex<Queue>,
     more: rdb_common::sync::Condvar,
 }
@@ -245,6 +247,9 @@ struct Pending {
 struct Queue {
     order: std::collections::VecDeque<Arc<Change>>,
     known: std::collections::HashSet<Arc<Change>>,
+    /// Changes of keys whose slots are on their way here: tried again when the slots changed, the others need not wait
+    /// for them.
+    moving: std::collections::HashSet<Change>,
     /// about what the changes take
     bytes: usize,
     /// when the first one came that was not taken in, in ms: the look for them begins there, however long the queue was
@@ -316,6 +321,29 @@ impl Pending {
         self.more.notify_one();
     }
 
+    /// Changes of keys whose slots are on their way here.
+    fn add_moving(&self, changes: Vec<HashChange>) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        for c in changes.into_iter().map(Change) {
+            let bytes = c.bytes();
+            if q.moving.insert(c) {
+                q.bytes += bytes;
+            }
+        }
+    }
+
+    /// The slots changed: those that waited for that are changes like others again.
+    fn moved(&self) {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        for c in std::mem::take(&mut q.moving) {
+            let c = Arc::new(c);
+            match q.known.insert(c.clone()) {
+                true => q.order.push_back(c),
+                false => q.bytes -= c.bytes(),
+            }
+        }
+    }
+
     /// Whether there are so many that no more may come: those that nothing would find later.
     fn is_crowded(&self) -> bool {
         self.q.lock().unwrap_or_else(|p| p.into_inner()).bytes > 2 * Pending::most()
@@ -324,7 +352,7 @@ impl Pending {
     /// No change waits, or is still to be looked for.
     fn is_done(&self) -> bool {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.is_empty() && q.behind.is_none()
+        q.order.is_empty() && q.moving.is_empty() && q.behind.is_none()
     }
 
     fn is_idle(&self) -> bool {
@@ -368,6 +396,7 @@ impl rdb_kv::Hooks for Indexer {
     fn hashes(&self, changes: Vec<HashChange>) -> bool {
         let kv = self.1.upgrade();
         let all = kv.is_some_and(|kv| kv.indices().iter().all(|(_, p)| !p.is_empty()));
+        self.0.changed.store(true, Ordering::Relaxed);
         self.0.add(changes, false, all);
         self.0.is_crowded()
     }
@@ -502,24 +531,52 @@ fn is_shut(error: &J) -> bool {
     )
 }
 
-/// Indexes hash changes: those to try again (the index is busy or away), and those it will never take.
-fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<HashChange>, Refused) {
+/// What became of hash changes that are not in the index.
+#[derive(Default)]
+struct NotIndexed {
+    /// To try again: the index is busy or away.
+    again: Vec<HashChange>,
+    /// Their slots are on the way here.
+    moving: Vec<HashChange>,
+    /// Another shard has their slots now. What was copied there is indexed there, but a key that was deleted before that
+    /// was not copied: the shard has to be told.
+    elsewhere: Vec<HashChange>,
+    /// The index will never take them.
+    refused: Refused,
+}
+
+impl NotIndexed {
+    /// Puts them where they wait; how many are tried again after a pause.
+    fn keep(self, kv: &Arc<rdb_kv::Kv>, p: &Pending) -> usize {
+        let mut again = self.again;
+        if !self.elsewhere.is_empty() {
+            again.extend(kv.pass_on(self.elsewhere));
+        }
+        p.add_moving(self.moving);
+        let n = again.len();
+        p.add(again, true, true);
+        n
+    }
+}
+
+/// Indexes hash changes; those that are not in the index then.
+fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIndexed {
     let _one = INDEXING.wait();
-    let (mut again, mut refused) = (Vec::new(), Refused::default());
+    let mut out = NotIndexed::default();
     // (a node that is no primary any more leaves its changes to the one that is; an index may be gone meanwhile)
     if kv.repl.replica.load(Ordering::Relaxed) {
-        return (again, refused);
+        return out;
     }
     let declared: std::collections::HashSet<Arc<str>> = kv.indices().into_iter().map(|(n, _)| n).collect();
     let mut mine = Vec::new();
     for c in changes.into_iter().filter(|c| declared.contains(&c.index)) {
         match kv.place(&c.key) {
             rdb_kv::Place::Here => mine.push(c),
-            // (the shard that has the slot now indexes it: here the key goes because it moved)
-            rdb_kv::Place::Elsewhere => {}
-            rdb_kv::Place::Unknown => again.push(c),
+            rdb_kv::Place::Elsewhere => out.elsewhere.push(c),
+            rdb_kv::Place::Unknown => out.moving.push(c),
         }
     }
+    let (again, refused) = (&mut out.again, &mut out.refused);
     let mut parts = vec![mine];
     // (so many requests are made smaller: a server that has no memory at all is not asked for each hash)
     let mut halves = 16;
@@ -589,7 +646,7 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> (Vec<
             }
         }
     }
-    (again, refused)
+    out
 }
 
 /// Documents of the declared indices whose hashes are gone: deletes that a crash, or the loss of the primary, kept
@@ -655,6 +712,21 @@ fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
 /// The mark of a data directory whose hashes were all indexed when it was closed.
 const INDEXED: &str = "indexed";
 
+/// What the store knows of its hashes: all that changed before this time (ms) are in the index. The replicas have it, too:
+/// the next primary begins there with what the queue of this one had.
+const UP_TO: &str = "indexed:upto";
+/// How often it is written while hashes change.
+const UP_TO_EVERY: Duration = Duration::from_secs(60);
+/// A change is in the queue a moment after the time it has.
+const UP_TO_SLACK: u64 = 10_000;
+
+/// The time of [`UP_TO`]; 0: nobody wrote one, so any hash may be missing.
+fn up_to(kv: &rdb_kv::Kv) -> u64 {
+    let v = kv.meta_of(UP_TO).into_iter().find(|(rest, _)| rest.is_empty());
+    v.and_then(|(_, v)| std::str::from_utf8(&v).ok()?.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Before hashes that were not taken are sent again.
 const PAUSE: Duration = Duration::from_millis(500);
 
@@ -684,6 +756,9 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
     let mut until: Option<std::time::Instant> = None;
     let mut lost = 0u64;
     let mut pause = PAUSE;
+    let mut slots = kv.slots_version();
+    let mut looked = std::time::Instant::now();
+    let mut noted: Option<std::time::Instant> = None;
     loop {
         if stop.load(Ordering::Relaxed) {
             // (what is left gets a few seconds)
@@ -695,7 +770,9 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         // (a new primary: the last changes of the former one may not have reached the index. Versions are times)
         let was = std::mem::replace(&mut replica, kv.repl.replica.load(Ordering::Relaxed));
         if was && !replica {
-            walk = since(walk);
+            // (however long its index took nothing)
+            let from = up_to(&kv).min(crate::util::now_ms() as u64);
+            walk = since(Some((before(from), 0)));
             let now = std::time::Instant::now();
             look = vec![now, now + Duration::from_secs(30)];
         }
@@ -706,7 +783,9 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
             walk = since(walk);
             // (this thread is no request: what it reads is refused like that of one, and read again later. There may be
             // as many as documents: they go as they are found)
-            let mut each = |gone| p.add(index_hashes(&core, &kv, gone).0, true, true);
+            let mut each = |gone| {
+                index_hashes(&core, &kv, gone).keep(&kv, &p);
+            };
             let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
             if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
@@ -733,6 +812,25 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
                 Err(_) => std::thread::sleep(PAUSE),
             }
         }
+        // (also now and then: a copy that was given up changes nothing)
+        if slots != kv.slots_version() || looked.elapsed() > Duration::from_secs(30) {
+            slots = kv.slots_version();
+            looked = std::time::Instant::now();
+            p.moved();
+        }
+        if !replica && walk.is_none() && look.is_empty() && noted.is_none_or(|t| t.elapsed() > UP_TO_EVERY) {
+            let now = crate::util::now_ms() as u64;
+            // (in this order: a change that comes meanwhile is noted the next time)
+            let changed = noted.is_none() || p.changed.swap(false, Ordering::Relaxed);
+            if changed && !kv.indices().is_empty() && kv.no_writes().is_none() {
+                if p.is_done() {
+                    kv.set_meta(UP_TO, now.saturating_sub(UP_TO_SLACK).to_string().as_bytes());
+                    noted = Some(std::time::Instant::now());
+                } else {
+                    p.changed.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         let batch = p.take(1000);
         kv.crowded.store(p.is_crowded(), Ordering::Relaxed);
         if batch.is_empty() {
@@ -749,20 +847,17 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
         }
         let Some(core) = core.upgrade() else { return };
         let n = batch.len();
-        let (again, refused) = index_hashes(&core, &kv, batch);
+        let left = index_hashes(&core, &kv, batch);
         drop(core);
+        let refused = &left.refused;
         if let Some(e) = refused.why.first() {
             lost += refused.n as u64;
             rdb_common::log!(Module::Ingest, Level::Warn, "kv: the index refuses hashes"; hashes = refused.n as u64, since_start = lost, first = e.chars().take(300).collect::<String>().as_str());
         }
-        if !again.is_empty() {
+        let again = left.keep(&kv, &p);
+        if again > 0 {
             // (nothing went in: what fills the memory each time must not do so all the time)
-            pause = if again.len() < n {
-                PAUSE
-            } else {
-                (pause * 2).min(20 * PAUSE)
-            };
-            p.add(again, true, true);
+            pause = if again < n { PAUSE } else { (pause * 2).min(20 * PAUSE) };
             let end = std::time::Instant::now() + pause;
             while std::time::Instant::now() < end && !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
@@ -818,11 +913,19 @@ impl Sink {
 /// Where entries go that the index refuses for good (a field of the wrong type): with the name of the sink, the
 /// id and the error before their fields. In the slot of the stream.
 fn failed_stream(s: &Sink) -> String {
-    if s.stream.contains('{') {
+    use rdb_kv::cluster::slot;
+    let name = if s.stream.contains('{') {
         format!("{}:failed:{}", s.stream, s.name)
     } else {
         format!("{{{}}}:failed:{}", s.stream, s.name)
+    };
+    let there = slot(s.stream.as_bytes());
+    if slot(name.as_bytes()) == there {
+        return name;
     }
+    // (braces that are no hash tag, `a{b` or `a}b`: a tag of the same slot goes before the name)
+    let tag = (0u32..).find(|n| slot(n.to_string().as_bytes()) == there);
+    format!("{{{}}}:{}:failed:{}", tag.unwrap_or(0), s.stream, s.name)
 }
 
 fn sink_group(s: &Sink) -> String {
@@ -851,21 +954,22 @@ fn entry_doc(fields: &[Reply]) -> J {
 }
 
 /// Moves what the sink's group has to the index: pending entries first (a crash between the index and the
-/// acknowledgement sends them again, under the same ids), then new ones. Returns how many went.
-fn sink_step(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Result<usize, String> {
+/// acknowledgement sends them again, under the same ids), then new ones, about `bytes` at once. Returns how many went.
+fn sink_step(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, pending: bool, bytes: usize) -> Result<usize, String> {
     let g = sink_group(s);
     let id = if pending { "0" } else { ">" };
-    let r = kv.call_here(vec![
-        b("XREADGROUP"),
-        b("GROUP"),
-        b(&g),
-        b("sink"),
-        b("COUNT"),
-        b(&SINK_COUNT.get().to_string()),
-        b("STREAMS"),
-        b(&s.stream),
-        b(id),
-    ]);
+    let read = [
+        "XREADGROUP",
+        "GROUP",
+        &g,
+        "sink",
+        "COUNT",
+        "500",
+        "STREAMS",
+        &s.stream,
+        id,
+    ];
+    let r = kv.call_part(read.map(b).to_vec(), bytes);
     let entries = match r {
         Reply::Array(v) => match v.into_iter().next() {
             Some(Reply::Array(kv)) if kv.len() == 2 => match kv.into_iter().nth(1) {
@@ -894,30 +998,62 @@ fn sink_step(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, pending: bool) -> Resu
     if entries.is_empty() {
         return Ok(0);
     }
-    // (of large entries fewer are read at once)
-    let size: usize = entries.iter().map(Reply::mem).sum();
-    SINK_COUNT.set(match size {
-        0..=0x40_0000 => (SINK_COUNT.get() * 2).min(500),
-        s if s > 4 * BATCH => (entries.len() / (s / (4 * BATCH) + 1)).max(1),
-        _ => SINK_COUNT.get(),
-    });
+    // (one that is too long comes alone, or as the last: it is as much as there may be of all of them)
     let mut done = 0;
-    let mut part = Vec::new();
-    let mut held = 0;
-    for e in entries {
-        held += e.mem();
-        part.push(e);
-        if held >= BATCH {
-            done += sink_part(kv, core, s, &g, &std::mem::take(&mut part))?;
-            held = 0;
-        }
+    let (long, part): (Vec<Reply>, Vec<Reply>) = entries.into_iter().partition(|e| e.mem() > longest_entry());
+    for e in &long {
+        let Reply::Array(p) = e else { continue };
+        let Some(Reply::Bulk(id)) = p.first() else { continue };
+        let error = json!({"type": "illegal_argument_exception", "reason": format!("an entry of {} bytes is longer than a document may be: it stays in the stream", e.mem())});
+        set_aside(kv, s, id, &error, &[])?;
+        acknowledge(kv, s, &g, vec![id.clone()])?;
+        done += 1;
     }
+    drop(long);
     Ok(done + sink_part(kv, core, s, &g, &part)?)
 }
 
-thread_local! {
-    /// How many entries a sink reads at once.
-    static SINK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(500) };
+/// The longest entry that is made a document: no request may be longer (`http.max_content_length`), and it is in memory a
+/// few times on its way.
+fn longest_entry() -> usize {
+    (100 << 20).min(crate::memgov::longest_doc())
+}
+
+/// Puts an entry that the index will never take into the stream of those, so that the entries after it go on.
+fn set_aside(kv: &Arc<rdb_kv::Kv>, s: &Sink, id: &[u8], error: &J, fields: &[Reply]) -> Result<(), String> {
+    let mut add = [
+        "XADD",
+        &failed_stream(s),
+        "MAXLEN",
+        "~",
+        "10000",
+        "*",
+        "sink",
+        &s.name,
+        "id",
+        &text(id),
+        "error",
+        &error.to_string(),
+    ]
+    .map(b)
+    .to_vec();
+    add.extend(fields.iter().filter_map(|f| match f {
+        Reply::Bulk(v) => Some(v.clone()),
+        _ => None,
+    }));
+    match kv.call_here(add) {
+        Reply::Err(e) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn acknowledge(kv: &Arc<rdb_kv::Kv>, s: &Sink, g: &str, mut ids: Vec<Vec<u8>>) -> Result<(), String> {
+    let mut ack = vec![b("XACK"), b(&s.stream), b(g)];
+    ack.append(&mut ids);
+    match kv.call_here(ack) {
+        Reply::Err(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Indexes entries of a stream and acknowledges them.
@@ -979,47 +1115,19 @@ fn sink_part(kv: &Arc<rdb_kv::Kv>, core: &Core, s: &Sink, g: &str, entries: &[Re
                         ids.retain(|x| x != *id);
                     }
                     // (it will never be taken: set aside, so that those after it go on)
-                    _ => {
-                        let mut add = vec![
-                            b("XADD"),
-                            b(&failed_stream(s)),
-                            b("MAXLEN"),
-                            b("~"),
-                            b("10000"),
-                            b("*"),
-                            b("sink"),
-                            b(&s.name),
-                            b("id"),
-                            id.to_vec(),
-                            b("error"),
-                            b(&item["error"].to_string()),
-                        ];
-                        add.extend(fields.iter().filter_map(|f| match f {
-                            Reply::Bulk(v) => Some(v.clone()),
-                            _ => None,
-                        }));
-                        if let Reply::Err(e) = kv.call_here(add) {
-                            return Err(e);
-                        }
-                    }
+                    _ => set_aside(kv, s, id, &item["error"], fields)?,
                 }
             }
             if let Some(e) = later {
                 if !ids.is_empty() {
-                    let mut ack = vec![b("XACK"), b(&s.stream), b(g)];
-                    ack.append(&mut ids);
-                    kv.call_here(ack);
+                    let _ = acknowledge(kv, s, g, ids);
                 }
                 return Err(format!("bulk had errors: {}", e.chars().take(300).collect::<String>()));
             }
         }
     }
-    let mut ack = vec![b("XACK"), b(&s.stream), b(g)];
-    ack.extend(ids.iter().cloned());
-    match kv.call_here(ack) {
-        Reply::Err(e) => Err(e),
-        _ => Ok(ids.len()),
-    }
+    let n = ids.len();
+    acknowledge(kv, s, g, ids).map(|()| n)
 }
 
 /// The most sinks, and declared indexes, and the longest name of a stream or prefix of one. All of them are copied each time
@@ -1120,6 +1228,9 @@ fn sinks(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
     let mut started: Vec<String> = Vec::new();
     // (a sink that failed waits by itself, the others go on)
     let mut waits: std::collections::HashMap<String, (std::time::Instant, u32)> = Default::default();
+    // (how much of each is read at once: little until it is known to go well)
+    const LEAST: usize = 64 << 10;
+    let mut sizes: std::collections::HashMap<String, usize> = Default::default();
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = core.upgrade() else { return };
         // (sinks run on the primary: a replica follows its groups)
@@ -1149,10 +1260,14 @@ fn sinks(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
             }
             let first = !started.contains(&s.name);
             // (what was read and is not indexed stays pending, and comes first the next time)
-            let step = || sink_step(&kv, &c, &s, first).map_err(|e| EsError::new(500, "exception", e));
+            let size = sizes.get(&s.name).copied().unwrap_or(1 << 20);
+            let step = || sink_step(&kv, &c, &s, first, size).map_err(|e| EsError::new(500, "exception", e));
             match crate::memgov::job(step).map_err(|e| e.reason) {
                 Ok(n) => {
                     waits.remove(&s.name);
+                    if n > 0 {
+                        sizes.insert(s.name.clone(), (2 * size).min(BATCH));
+                    }
                     moved += n;
                     if first && n == 0 {
                         started.push(s.name.clone());
@@ -1165,7 +1280,7 @@ fn sinks(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     let n = failed.map_or(0, |f| (f.1 + 1).min(6));
                     waits.insert(s.name.clone(), (std::time::Instant::now(), n));
                     // (whatever it was, it may have been too much at once)
-                    SINK_COUNT.set((SINK_COUNT.get() / 2).max(1));
+                    sizes.insert(s.name.clone(), (size / 2).max(LEAST));
                 }
             }
         }
@@ -2580,7 +2695,9 @@ pub fn reply_json(r: Reply) -> J {
         Reply::Bool(b) => json!(b),
         Reply::Bulk(b) => J::String(own(b)),
         Reply::Nil | Reply::NilArray => J::Null,
-        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => J::Array(a.into_iter().map(reply_json).collect()),
+        Reply::Array(a) | Reply::Set(a) | Reply::Push(a) | Reply::Several(a) => {
+            J::Array(a.into_iter().map(reply_json).collect())
+        }
         Reply::Map(m) => J::Object(
             m.into_iter()
                 .map(|(k, v)| {
@@ -2847,13 +2964,19 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
                         })
                         .collect(),
                 });
-                let (mut left, mut refused) = index_hashes(core, &kv, part.found);
+                // (what another shard has it finds itself)
+                let take = |found| {
+                    let mut x = index_hashes(core, &kv, found);
+                    x.again.append(&mut x.moving);
+                    (x.again, x.refused)
+                };
+                let (mut left, mut refused) = take(part.found);
                 for _ in 0..20 {
                     if left.is_empty() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(250));
-                    let (l, r) = index_hashes(core, &kv, left);
+                    let (l, r) = take(left);
                     left = l;
                     refused.append(r);
                 }
@@ -3153,5 +3276,59 @@ mod pending_tests {
         assert_eq!(p.was_behind(), first);
         assert_eq!(p.was_behind(), None);
         assert!(p.is_done());
+    }
+
+    /// Changes that wait for slots stand in nobody's way, and are changes like others once the slots are here.
+    #[test]
+    fn changes_of_slots_that_move_wait_by_themselves() {
+        let p = Pending::default();
+        let change = |k: &str, gone: bool| HashChange {
+            index: "i".into(),
+            key: k.into(),
+            gone,
+        };
+        let keys = |p: &Pending| {
+            let mut k: Vec<_> = p.take(9).into_iter().map(|c| own(c.key)).collect();
+            k.sort();
+            k
+        };
+        p.add_moving(vec![change("a", false), change("b", false), change("a", true)]);
+        p.add(vec![change("b", false), change("c", false)], false, true);
+        assert_eq!(keys(&p), ["b", "c"]);
+        assert!(p.is_idle() && !p.is_done());
+        p.add(vec![change("b", false)], false, true);
+        p.moved();
+        assert_eq!(keys(&p), ["a", "b"]);
+        assert!(p.is_done());
+        assert_eq!(p.q.lock().unwrap().bytes, 0);
+    }
+
+    /// The stream of the entries an index refuses is in the shard of the stream they come from, whatever its name is.
+    #[test]
+    fn refused_entries_stay_in_the_shard_of_their_stream() {
+        let of = |stream: &str| {
+            failed_stream(&Sink {
+                name: "x".into(),
+                stream: stream.into(),
+                index: "i".into(),
+                named: false,
+            })
+        };
+        assert_eq!(of("log"), "{log}:failed:x");
+        assert_eq!(of("a{b}c"), "a{b}c:failed:x");
+        let slot = |s: &str| rdb_kv::cluster::slot(s.as_bytes());
+        for s in ["log", "a{b}c", "a{b", "a}b", "a{}b", "{}", "}{", "{a}{b}", "", "{", "}"] {
+            assert_eq!(slot(&of(s)), slot(s), "{s:?}: {}", of(s));
+        }
+    }
+
+    /// A new primary begins with the hashes that the index of the former one may not have.
+    #[test]
+    fn a_new_primary_knows_how_far_the_index_is() {
+        let kv = rdb_kv::Kv::open(rdb_kv::Config::default()).unwrap();
+        assert_eq!(up_to(&kv), 0);
+        kv.set_meta("indexed:uptown", b"7");
+        kv.set_meta(UP_TO, b"1234");
+        assert_eq!(up_to(&kv), 1234);
     }
 }

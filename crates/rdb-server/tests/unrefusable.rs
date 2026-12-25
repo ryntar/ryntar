@@ -20,9 +20,16 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     // kv
     ("rdb-kv/src/ctx.rs", "Firm::new(", 1, "an expired key is removed: its record was asked for with the command"),
     (
+        "rdb-kv/src/db.rs",
+        "accepted(",
+        1,
+        "the names of a 1024th of the keys, for a snapshot: only where `refuse::left` has room for them, else the snapshot \
+         fails",
+    ),
+    (
         "rdb-kv/src/lib.rs",
         "Firm::new(",
-        10,
+        11,
         "records of a change into the journal, asked for by `refuse::copies` (`accounted.rs` holds the two against each \
          other); flags, hashes and wakes after it; one key is evicted. Notifications are made outside, each on its own",
     ),
@@ -105,7 +112,8 @@ const THREADS: &[(&str, usize, &str)] = &[
     (
         "rdb-kv/src/lib.rs",
         4,
-        "the journal, the connections that come, the expiry of single keys; a snapshot reads a key at a time",
+        "the journal, the connections that come, the expiry of single keys; a snapshot reads a part of the names at a \
+         time, asked for by `refuse::fits`",
     ),
     ("rdb-kv/src/pubsub.rs", 1, "a queue that has a limit is written"),
     (

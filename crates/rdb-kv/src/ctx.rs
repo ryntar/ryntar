@@ -122,6 +122,8 @@ pub struct Ctx<'a> {
     pub now: i64,
     /// Replaying the journal: nothing expires, nothing is journaled.
     pub loading: bool,
+    /// The keys it removes are in another shard now, see [`crate::Opts::leaves`].
+    pub leaves: bool,
     /// A record of the primary is applied, see `fed`.
     pub fed: bool,
     /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
@@ -181,6 +183,7 @@ impl<'a> Ctx<'a> {
             custom_journal: false,
             script: false,
             alone: false,
+            leaves: false,
             db: 0,
             payload_whole: None,
             places: None,
@@ -306,6 +309,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn hash_gone(&mut self, key: &[u8]) {
+        if self.leaves {
+            return;
+        }
         if let Some(ix) = self.kv.index_of(key) {
             self.fx.hashes.push(HashChange {
                 index: ix,
