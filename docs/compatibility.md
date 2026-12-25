@@ -566,7 +566,17 @@ of an emoji) is printed as U+FFFD, and two such halves share that one key.
 frequencies are the document frequencies of the field's index. Its `filter_duplicate_text: true` and
 `background_filter` are refused.
 
-Refused with a clear error (400 `not supported by this server`): scripts in `string_stats` / `rate`, scripts in place of a field, the `hdr` percentile
+Scripts (`{"source", "lang", "params"}`, a string, or the `id` of a stored one) in place of a `field`, or with one (the
+script gets each of its values as `_value`), are taken by every aggregation where the reference takes them: `terms`,
+`rare_terms`, `multi_terms`, `composite` sources, `histogram`, `date_histogram`, `range`, `date_range`, `missing`,
+`diversified_sampler`, the metrics from `min` to `median_absolute_deviation`, `string_stats`, `rate`, `weighted_avg`
+and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps and sets as its state. The answers and errors to some
+500 requests were compared (`testdata/es_recorded_agg_scripts.jsonl`); see "Painless" for what a script may do. Different: the
+`script_stack` and `position` of an error; `_score` in the script of an aggregation under one that collects its
+documents afterwards (`sampler` and others) is refused; `value_type: ip`, a script over an `ip` field and maps whose
+keys are numbers in the answer of a `scripted_metric` are answered, where the reference drops the connection.
+
+Refused with a clear error (400 `not supported by this server`): the `hdr` percentile
 method, custom `moving_fn` scripts, the `geotile_grid` composite source, and in a `top_hits`: `highlight`,
 `explain`, `track_scores`, and `fields` / `docvalue_fields` for hits that are nested objects. The aggregations
 Elasticsearch gives only under a paid licence (`geo_line`, `categorize_text`,
@@ -593,7 +603,6 @@ matched).
 
 Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
 aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
-`weighted_avg` reads the first value of a multi-valued field;
 `bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
 an index with a number and another with a string in the field is always refused, where ES in some
 orders of the indices answers with a part of the documents; the page of a `composite` with `missing_order: last` and
@@ -626,7 +635,13 @@ Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `s
 
 Scripts that change a document (`_update`, `_update_by_query`, `_reindex`, the ingest `script` processor) are a
 separate, statement-level implementation: declarations, assignment, `if` / `for` / `while`, list and map
-literals and methods, `ctx._source`, `ctx.op`, `params`; the module comment of `painless.rs` has the full list.
+literals and methods, `ctx._source`, `ctx.op`, `params`; the module comment of `painless.rs` has the full list. The
+scripts of aggregations and of `scripted_metric` run on it too, with `doc`, `_value`, `_score`, `state` and `states`, the
+functions of `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes, dates as `ZonedDateTime`,
+and `HashMap` / `HashSet` in the order of Java. Not there: regular expressions (`/re/`, `=~`, `Matcher`), streams,
+`try` / `catch`, functions of the script's own, arrays, `String.format`, `StringBuilder`. Types are not checked before a
+script runs, and there is one integer type of 64 bits: an `int` does not overflow at 32, and `1` and `1L` are equal in a
+list or a set.
 
 ## Ingest pipelines
 
