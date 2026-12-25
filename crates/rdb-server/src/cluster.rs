@@ -3902,6 +3902,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             let raft = n.raft.as_ref()?;
             match *what {
                 "vote" => ok(raft.on_vote(&body(req))),
+                "prevote" => ok(raft.on_prevote(&body(req))),
                 "append" => raft.append(&req.body).and_then(ok),
                 "propose" => crate::api::guarded_reading(|| {
                     util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
