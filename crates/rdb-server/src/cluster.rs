@@ -1201,6 +1201,19 @@ fn ended(p: Box<dyn std::any::Any + Send>, what: &str) -> EsError {
     crate::memgov::raised(p).unwrap_or_else(|_| err500(what))
 }
 
+/// Runs `f` with each of `jobs` as a part of this request, side by side ([`rdb_common::thread::side_by_side`]); a single
+/// one here.
+fn beside<I: Send, T: Send>(jobs: Vec<I>, panicked: &str, f: impl Fn(I) -> EsResult<T> + Sync) -> Vec<EsResult<T>> {
+    if jobs.len() < 2 {
+        return jobs.into_iter().map(f).collect();
+    }
+    let trace = crate::obs::current();
+    let ends = crate::memgov::is_stoppable();
+    let one = |job: I| crate::memgov::along_as(ends, || crate::obs::with_current(&trace, || f(job)));
+    let all = rdb_common::thread::side_by_side(jobs, one).into_iter();
+    all.map(|r| r.unwrap_or_else(|p| Err(ended(p, panicked)))).collect()
+}
+
 fn err500(e: impl std::fmt::Display) -> EsError {
     EsError::new(500, "exception", e.to_string())
 }
@@ -3003,49 +3016,44 @@ struct Remote<'a> {
 impl Remote<'_> {
     /// The term and phrase suggestions of every shard, each asked of a node that holds a started copy.
     fn collect_suggest(&self, sg: &J) -> EsResult<Vec<J>> {
-        rdb_common::thread::scope(|sc| {
-            let hs: Vec<_> = (0..self.shards.len())
-                .map(|i| {
-                    sc.spawn(crate::memgov::along(move || {
-                        let rs = &self.shards[i];
-                        let body = json!({"uuid": rs.uuid, "shard": rs.shard, "suggest": sg});
-                        let mut last = EsError::new(
-                            503,
-                            "no_shard_available_action_exception",
-                            format!("[{}][{}] no started copies", rs.index, rs.shard),
-                        );
-                        for n in self.order(i) {
-                            let res = if n == self.node.conf.id {
-                                self.node.shard_suggest(&body)
-                            } else {
-                                match self.node.node_addr(&n) {
-                                    Some(addr) => self.node.post(&addr, "/_internal/shard/suggest", &body),
-                                    None => continue,
-                                }
-                            };
-                            match res {
-                                Ok(v) => return Ok(v),
-                                Err(e) if e.status == 400 => return Err(e),
-                                Err(e) => last = e,
-                            }
-                        }
-                        Err(last)
-                    }))
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|p| Err(ended(p, "suggest panicked"))))
-                .collect()
+        self.of_every_shard("suggest panicked", |i| {
+            let rs = &self.shards[i];
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "suggest": sg});
+            let mut last = EsError::new(
+                503,
+                "no_shard_available_action_exception",
+                format!("[{}][{}] no started copies", rs.index, rs.shard),
+            );
+            for n in self.order(i) {
+                let res = if n == self.node.conf.id {
+                    self.node.shard_suggest(&body)
+                } else {
+                    match self.node.node_addr(&n) {
+                        Some(addr) => self.node.post(&addr, "/_internal/shard/suggest", &body),
+                        None => continue,
+                    }
+                };
+                match res {
+                    Ok(v) => return Ok(v),
+                    Err(e) if e.status == 400 => return Err(e),
+                    Err(e) => last = e,
+                }
+            }
+            Err(last)
         })
+        .into_iter()
+        .collect()
+    }
+
+    /// What `f` gives for each of the shards, side by side.
+    fn of_every_shard<T: Send>(&self, panicked: &str, f: impl Fn(usize) -> EsResult<T> + Sync) -> Vec<EsResult<T>> {
+        beside((0..self.shards.len()).collect(), panicked, f)
     }
 
     /// The DFS phase: each shard's term statistics for the query, summed (as Elasticsearch's
     /// `dfs_query_then_fetch` does before the query phase).
     fn collect_dfs(&self) -> EsResult<J> {
-        let results: Vec<EsResult<crate::query::DfsStats>> = rdb_common::thread::scope(|sc| {
-            let hs: Vec<_> = (0..self.shards.len())
-                .map(|i| {
-                    sc.spawn(crate::memgov::along(move || {
+        let results: Vec<EsResult<crate::query::DfsStats>> = self.of_every_shard("dfs panicked", |i| {
                         let rs = &self.shards[i];
                         let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": 1, "ctx": rs.ctx.as_ref().map(|c| c.1.clone())});
                         let mut last = EsError::new(
@@ -3072,12 +3080,6 @@ impl Remote<'_> {
                             }
                         }
                         Err(last)
-                    }))
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap_or_else(|p| Err(ended(p, "dfs panicked"))))
-                .collect()
         });
         let mut all = crate::query::DfsStats::default();
         for r in results {
@@ -3243,21 +3245,43 @@ impl ShardExec for Remote<'_> {
         for (pos, c) in page.iter().enumerate() {
             by_shard.entry(c.shard_idx).or_default().push((pos, c));
         }
-        let mut out = vec![J::Null; page.len()];
+        struct Part<'c> {
+            node: String,
+            body: J,
+            cs: Vec<(usize, &'c Cand)>,
+        }
+        let mut parts = Vec::with_capacity(by_shard.len());
         for (i, cs) in by_shard {
-            let (n, tok) = used.get(&i).cloned().ok_or_else(|| err500("fetch without query"))?;
+            let (node, tok) = used.get(&i).cloned().ok_or_else(|| err500("fetch without query"))?;
             let cands: Vec<Cand> = cs.iter().map(|(_, c)| (*c).clone()).collect();
             let body = json!({"token": tok, "body": self.body, "params": self.params, "cands": hex(&bincode::serialize(&cands).map_err(err500)?)});
-            let hits: Vec<J> = if n == self.node.conf.id {
-                self.node.shard_fetch(&body)?
-            } else {
-                let addr = self
-                    .node
-                    .node_addr(&n)
-                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", "node left"))?;
-                serde_json::from_value(self.node.post(&addr, "/_internal/shard/fetch", &body)?).map_err(err500)?
-            };
-            for ((pos, _), h) in cs.iter().zip(hits) {
+            parts.push(Part { node, body, cs });
+        }
+        // (the shards of this node here, where the search runs, while the other nodes do theirs)
+        let (here, there): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| p.node == self.node.conf.id);
+        let own = || -> Vec<EsResult<Vec<J>>> { here.iter().map(|p| self.node.shard_fetch(&p.body)).collect() };
+        let ask = |p: &Part| -> EsResult<Vec<J>> {
+            let addr = self.node.node_addr(&p.node);
+            let addr = addr.ok_or_else(|| EsError::new(503, "node_not_connected_exception", "node left"))?;
+            serde_json::from_value(self.node.post(&addr, "/_internal/shard/fetch", &p.body)?).map_err(err500)
+        };
+        let others = || beside(there.iter().collect(), "fetch panicked", ask);
+        let (own, others) = if here.is_empty() || there.is_empty() {
+            (own(), others())
+        } else {
+            let trace = crate::obs::current();
+            let others = crate::memgov::along(|| crate::obs::with_current(&trace, others));
+            rdb_common::thread::scope(|sc| {
+                let others = sc.spawn(others);
+                (
+                    own(),
+                    others.join().unwrap_or_else(|p| vec![Err(ended(p, "fetch panicked"))]),
+                )
+            })
+        };
+        let mut out = vec![J::Null; page.len()];
+        for (hits, p) in own.into_iter().zip(&here).chain(others.into_iter().zip(&there)) {
+            for ((pos, _), h) in p.cs.iter().zip(hits?) {
                 out[*pos] = h;
             }
         }
@@ -5166,24 +5190,17 @@ pub(crate) fn publish_shards(n: &Node, i: &Index) -> Vec<Result<Option<String>, 
         let node = im?.routing.get(sh as usize)?.primary.as_ref()?;
         Some(s.nodes.get(node)?.addr.clone())
     };
-    rdb_common::thread::scope(|sc| {
-        let hs: Vec<_> = (0..i.shard_count())
-            .map(|sh| {
-                let addr = addr(sh).ok_or("primary shard is not allocated")?;
-                let b = json!({"uuid": i.uuid, "shard": sh});
-                Ok(sc.spawn(move || {
-                    n.post_timeout(&addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
-                        .map(|r| r["manifest"].as_str().map(String::from))
-                        .map_err(|e| e.reason)
-                }))
-            })
-            .collect();
-        let end = |h: Result<rdb_common::thread::ScopedJoinHandle<_>, &str>| {
-            let r = h?.join();
-            r.unwrap_or_else(|_| Err("its publication ended without an answer".into()))
-        };
-        hs.into_iter().map(end).collect()
-    })
+    let publish = |sh: u32| {
+        let addr = addr(sh).ok_or("primary shard is not allocated")?;
+        let b = json!({"uuid": i.uuid, "shard": sh});
+        n.post_timeout(&addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
+            .map(|r| r["manifest"].as_str().map(String::from))
+            .map_err(|e| e.reason)
+    };
+    rdb_common::thread::side_by_side((0..i.shard_count()).collect(), publish)
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|_| Err("its publication ended without an answer".into())))
+        .collect()
 }
 
 /// Send operations to primary copies (in parallel by shard), retrying on primary change.
@@ -5215,84 +5232,77 @@ fn send_ops(n: &Node, ops: Vec<WOp>, refresh: bool, held: usize) -> EsResult<Vec
         bulk.ops.push(op);
     }
     crate::memgov::commit();
-    let results: Vec<EsResult<Vec<(usize, String, J)>>> = rdb_common::thread::scope(|sc| {
-        let hs: Vec<_> = groups
-            .into_iter()
-            .map(|((name, sh), (at, body))| {
-                sc.spawn(move || {
-                    let mut last = EsError::new(
-                        503,
-                        "unavailable_shards_exception",
-                        format!("[{name}][{sh}] primary shard is not active"),
-                    );
-                    // (the other shards have done their part: only the operations of this one fail)
-                    let failed = |e: &EsError| -> Vec<(usize, String, J)> {
-                        crate::memgov::granted(at.len() * (LISTED + ANSWER));
-                        at.iter()
-                            .zip(&body.ops)
-                            .map(|(pos, o)| (*pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
-                            .collect()
+    type Group = ((String, u32), (Vec<usize>, ShardBulk));
+    let results = rdb_common::thread::side_by_side(
+        groups.into_iter().collect(),
+        |((name, sh), (at, body)): Group| -> Vec<(usize, String, J)> {
+            let mut last = EsError::new(
+                503,
+                "unavailable_shards_exception",
+                format!("[{name}][{sh}] primary shard is not active"),
+            );
+            // (the other shards have done their part: only the operations of this one fail)
+            let failed = |e: &EsError| -> Vec<(usize, String, J)> {
+                crate::memgov::granted(at.len() * (LISTED + ANSWER));
+                at.iter()
+                    .zip(&body.ops)
+                    .map(|(pos, o)| (*pos, o.action.clone(), crate::api::Server::item_err(&name, &o.id, e)))
+                    .collect()
+            };
+            // (a try whose answer did not arrive may have been done)
+            let mut sent = false;
+            for attempt in 0..40 {
+                let s = n.sm.get();
+                let prim = s
+                    .indices
+                    .get(&name)
+                    .and_then(|im| im.routing.get(sh as usize))
+                    .filter(|r| r.primary.as_ref().is_some_and(|p| r.is_started(p)))
+                    .and_then(|r| r.primary.clone());
+                if let Some(p) = prim {
+                    let res = if p == n.conf.id {
+                        // (no answer gets lost on the way: it need not be kept. As on another node it is a
+                        // request of its own, which may end until it changes something)
+                        crate::memgov::job(|| shard_bulk(n, &body))
+                    } else {
+                        n.node_addr(&p).map_or(Err(last.clone()), |a| {
+                            let text = crate::api::guarded_reading(|| serde_json::to_string(&body).map_err(err500))?;
+                            n.post_text(&a, "/_internal/shard/bulk", &text)
+                        })
                     };
-                    // (a try whose answer did not arrive may have been done)
-                    let mut sent = false;
-                    for attempt in 0..40 {
-                        let s = n.sm.get();
-                        let prim = s
-                            .indices
-                            .get(&name)
-                            .and_then(|im| im.routing.get(sh as usize))
-                            .filter(|r| r.primary.as_ref().is_some_and(|p| r.is_started(p)))
-                            .and_then(|r| r.primary.clone());
-                        if let Some(p) = prim {
-                            let res = if p == n.conf.id {
-                                // (no answer gets lost on the way: it need not be kept. As on another node it is a
-                                // request of its own, which may end until it changes something)
-                                crate::memgov::job(|| shard_bulk(n, &body))
-                            } else {
-                                n.node_addr(&p).map_or(Err(last.clone()), |a| {
-                                    let text =
-                                        crate::api::guarded_reading(|| serde_json::to_string(&body).map_err(err500))?;
-                                    n.post_text(&a, "/_internal/shard/bulk", &text)
-                                })
+                    match res {
+                        Ok(mut v) => {
+                            // (its part of what was asked for)
+                            crate::memgov::granted(at.len() * LISTED);
+                            let items = match v["items"].take() {
+                                J::Array(items) => items,
+                                _ => vec![],
                             };
-                            match res {
-                                Ok(mut v) => {
-                                    // (its part of what was asked for)
-                                    crate::memgov::granted(at.len() * LISTED);
-                                    let items = match v["items"].take() {
-                                        J::Array(items) => items,
-                                        _ => vec![],
-                                    };
-                                    return at
-                                        .iter()
-                                        .zip(&body.ops)
-                                        .zip(items)
-                                        .map(|((pos, o), it)| (*pos, o.action.clone(), it))
-                                        .collect();
-                                }
-                                // (the primary has no memory for them: they were refused before the first of them)
-                                Err(e) if !sent && (e.status == 400 || e.typ == "circuit_breaking_exception") => {
-                                    return failed(&e)
-                                }
-                                Err(e) => {
-                                    sent = true;
-                                    last = e;
-                                }
-                            }
+                            return at
+                                .iter()
+                                .zip(&body.ops)
+                                .zip(items)
+                                .map(|((pos, o), it)| (*pos, o.action.clone(), it))
+                                .collect();
                         }
-                        std::thread::sleep(Duration::from_millis(250.min(50 * (attempt + 1))));
+                        // (the primary has no memory for them: they were refused before the first of them)
+                        Err(e) if !sent && (e.status == 400 || e.typ == "circuit_breaking_exception") => {
+                            return failed(&e)
+                        }
+                        Err(e) => {
+                            sent = true;
+                            last = e;
+                        }
                     }
-                    failed(&last)
-                })
-            })
-            .collect();
-        hs.into_iter()
-            .map(|h| h.join().map_err(|p| ended(p, "bulk worker panicked")))
-            .collect()
-    });
+                }
+                std::thread::sleep(Duration::from_millis(250.min(50 * (attempt + 1))));
+            }
+            failed(&last)
+        },
+    );
     let mut out = Vec::new();
     for r in results {
-        out.extend(r?);
+        out.extend(r.map_err(|p| ended(p, "bulk worker panicked"))?);
     }
     out.sort_by_key(|x| x.0);
     Ok(out)
@@ -6383,18 +6393,11 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     }
     let n_jobs = jobs.len();
     crate::memgov::commit();
-    let errs: Vec<EsError> = rdb_common::thread::scope(|sc| {
-        let hs: Vec<_> = jobs
-            .into_iter()
-            .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
-            .collect();
-        hs.into_iter()
-            .filter_map(|h| h.join().unwrap_or_else(|_| Err(err500("a shard gave no answer"))).err())
-            .collect()
-    });
-    if let Some(e) = errs.into_iter().next() {
-        return Err(e);
-    }
+    let post = |(a, b): (String, J)| n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT));
+    let done = rdb_common::thread::side_by_side(jobs, post).into_iter();
+    // (all of them have ended before one says that it failed)
+    done.map(|r| r.unwrap_or_else(|_| Err(err500("a shard gave no answer"))))
+        .try_for_each(|r| r.map(|_| ()))?;
     Ok(n_jobs)
 }
 
@@ -6989,8 +6992,7 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Pinned<'_>> {
         node: n,
         shards: Vec::with_capacity(shards.len()),
     };
-    for mut rs in shards {
-        let mut done = false;
+    let open = |mut rs: RShard| {
         for c in rs.copies.clone() {
             let Some(addr) = n.node_addr(&c) else { continue };
             if let Ok(v) = n.post(
@@ -6999,20 +7001,24 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Pinned<'_>> {
                 &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms}),
             ) {
                 rs.ctx = Some((c, v["id"].as_str().unwrap_or("").into()));
-                done = true;
-                break;
+                return Ok(rs);
             }
         }
-        if !done {
-            return Err(EsError::new(
-                503,
-                "no_shard_available_action_exception",
-                format!("[{}][{}] no copy to open a context", rs.index, rs.shard),
-            ));
+        Err(EsError::new(
+            503,
+            "no_shard_available_action_exception",
+            format!("[{}][{}] no copy to open a context", rs.index, rs.shard),
+        ))
+    };
+    // (those that were opened are closed again if one was not)
+    let mut failed = None;
+    for r in beside(shards, "a context was not opened", open) {
+        match r {
+            Ok(rs) => out.shards.push(rs),
+            Err(e) => failed = failed.or(Some(e)),
         }
-        out.shards.push(rs);
     }
-    Ok(out)
+    failed.map_or(Ok(out), Err)
 }
 
 /// `_cat/indices` in a cluster: health from the routing, documents and sizes from the nodes of the primaries.
@@ -7125,21 +7131,19 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
 }
 
 fn close_ctxs(n: &Node, shards: &[RShard]) -> usize {
-    let mut freed = 0;
-    for rs in shards {
-        if let Some((node, id)) = &rs.ctx {
-            if let Some(addr) = n.node_addr(node) {
-                if n.post(&addr, "/_internal/ctx/close", &json!({"id": id}))
-                    .ok()
-                    .and_then(|v| v["freed"].as_bool())
-                    == Some(true)
-                {
-                    freed += 1;
-                }
-            }
-        }
-    }
-    freed
+    let close = |(node, id): &(String, String)| {
+        let addr = n.node_addr(node);
+        Ok(addr.is_some_and(|a| {
+            let r = n.post(&a, "/_internal/ctx/close", &json!({"id": id}));
+            r.is_ok_and(|v| v["freed"] == true)
+        }))
+    };
+    let all = beside(
+        shards.iter().filter_map(|rs| rs.ctx.as_ref()).collect(),
+        "a context was not closed",
+        close,
+    );
+    all.into_iter().filter(|r| matches!(r, Ok(true))).count()
 }
 
 fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
