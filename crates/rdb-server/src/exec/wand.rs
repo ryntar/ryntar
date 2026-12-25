@@ -1703,6 +1703,10 @@ struct SumScorer<'a> {
     /// the sum of the greatest scores of all rows
     max: f64,
     thr: Option<f32>,
+    /// the parts by their greatest scores of all rows, descending, and how many of them a row above the threshold has to
+    /// have one of
+    all: Vec<usize>,
+    needed: usize,
     win: Window,
 }
 
@@ -1724,6 +1728,8 @@ impl<'a> SumScorer<'a> {
             ess: 0,
             max: 0.0,
             thr: None,
+            all: Vec::new(),
+            needed: n,
             win: Window {
                 lo: 0,
                 hi: 0,
@@ -1736,6 +1742,7 @@ impl<'a> SumScorer<'a> {
         };
         s.sort();
         s.max = s.prefix[n];
+        s.all = s.order.iter().rev().copied().collect();
         s.doc = s.find(from);
         s
     }
@@ -1767,7 +1774,9 @@ impl<'a> SumScorer<'a> {
             crate::util::paced(n);
             let wide = self.wide.is_some_and(|w| target <= w);
             let mut end = LAST_ROW;
-            for p in self.ps.iter_mut() {
+            // (the blocks of the parts that matter: those of a common word are short, and its bound hardly changes)
+            for &i in &self.all[..self.needed] {
+                let p = &mut self.ps[i];
                 end = end.min(if wide { p.block_end(target) } else { p.group_end(target) });
             }
             let mut sum = 0f64;
@@ -1957,6 +1966,17 @@ impl DocScorer for SumScorer<'_> {
         }
         self.thr = Some(thr);
         self.lead(thr);
+        let mut rest: f64 = self.all[self.needed..]
+            .iter()
+            .map(|&i| self.ps[i].max_score() as f64)
+            .sum();
+        while self.needed > 1 {
+            rest += self.ps[self.all[self.needed - 1]].max_score() as f64;
+            if loose(rest) > thr {
+                break;
+            }
+            self.needed -= 1;
+        }
     }
     fn block_end(&mut self, target: u32) -> u32 {
         self.ps
