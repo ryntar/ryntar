@@ -1694,6 +1694,16 @@ impl Bm25 {
         self.weight - self.weight / (1.0 + tf)
     }
 
+    /// For every norm a frequency below which no score is above `thr`.
+    pub fn least_freqs(&self, thr: f32, out: &mut [f32; 256]) {
+        // (the score is reckoned with a few roundings of its weight)
+        let (w, thr) = (self.weight as f64, thr as f64 - self.weight as f64 * 3e-7);
+        let tf = if thr < w { w / (w - thr) - 1.0 } else { f64::INFINITY };
+        for (o, ni) in out.iter_mut().zip(&self.cache) {
+            *o = (tf / *ni as f64 * (1.0 - 1e-6)) as f32;
+        }
+    }
+
     /// An upper bound of every score (the limit for an unbounded frequency).
     pub fn max(&self) -> f32 {
         self.weight.max(0.0)

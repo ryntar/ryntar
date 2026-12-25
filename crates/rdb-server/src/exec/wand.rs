@@ -979,7 +979,7 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             let ps: Vec<Box<dyn DocScorer + '_>> =
                 parts.iter().map(|p| scorer_from(p, from)).collect::<EsResult<_>>()?;
             if *min >= ps.len() {
-                Box::new(ConjScorer::new(ps, from))
+                Box::new(ConjScorer::new(ps, Vec::new(), from))
             } else {
                 Box::new(SumScorer::new(ps, *min, from))
             }
@@ -1003,12 +1003,14 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
         )?),
         // (its score is the sum of the parts, as that of a `match`)
         Bound::Bool { must, should, .. } => {
-            let of = if must.is_empty() { should } else { must };
-            let mut ps = scored_parts(of, from)?;
-            match (ps.len(), must.is_empty()) {
-                (1, _) => ps.remove(0),
-                (_, false) => Box::new(ConjScorer::new(ps, from)),
-                (_, true) => Box::new(SumScorer::new(ps, 1, from)),
+            let (mut of, opt) = match must.is_empty() {
+                true => (scored_parts(should, from)?, Vec::new()),
+                false => (scored_parts(must, from)?, scored_parts(should, from)?),
+            };
+            match (of.len(), must.is_empty()) {
+                (1, _) if opt.is_empty() => of.remove(0),
+                (_, false) => Box::new(ConjScorer::new(of, opt, from)),
+                (_, true) => Box::new(SumScorer::new(of, 1, from)),
             }
         }
     })
@@ -1022,7 +1024,8 @@ fn scored_parts(parts: &[BPart], from: u32) -> EsResult<Vec<Box<dyn DocScorer + 
     parts.iter().map(of).collect()
 }
 
-/// Whether a `bool` is nothing but clauses with scores that must all match, or of which one must.
+/// Whether a `bool` is nothing but clauses with scores: some that must match and perhaps optional ones, or some of which
+/// one must.
 fn plain_bool(
     must: &[BPart],
     should: &[BPart],
@@ -1035,7 +1038,7 @@ fn plain_bool(
     // (a scorer of one part takes the bounds of that part)
     let scored = |l: &[BPart]| l.iter().all(|p| matches!(p, BPart::Scored(_)));
     bare && match must.is_empty() {
-        false => should.is_empty() && min_should == 0 && scored(must),
+        false => min_should == 0 && scored(must) && scored(should),
         true => min_should == 1 && !should.is_empty() && scored(should),
     }
 }
@@ -1428,13 +1431,18 @@ impl DocScorer for DisMaxScorer<'_> {
 /// The `f64` sum of the scores of the parts on the row, in clause order, as `f32` (`Combiner`).
 #[inline]
 fn sum_in_order(on: &[bool], scores: &[f32]) -> f32 {
+    sum(on, scores) as f32
+}
+
+#[inline]
+fn sum(on: &[bool], scores: &[f32]) -> f64 {
     let mut acc = 0f64;
     for (o, s) in on.iter().zip(scores) {
         if *o {
             acc += *s as f64;
         }
     }
-    acc as f32
+    acc
 }
 
 /// A bound in `f64` made safe against the rounding of a sum in another order.
@@ -1443,9 +1451,10 @@ fn loose(b: f64) -> f32 {
     (b * (1.0 + 1e-6) + 1e-30) as f32
 }
 
-/// Every part on the row (a `match` with operator `and`): leapfrog led by the cheapest part. With a threshold the ranges
-/// of rows are passed over in which the bounds of the parts together do not beat it, and so are the rows where what is
-/// known of the parts read so far and the bounds of the others do not.
+/// Every part on the row (a `match` with operator `and`, the `must` of a `bool`): leapfrog led by the cheapest part. With
+/// a threshold the ranges of rows are passed over in which the bounds of the parts together do not beat it, and so are the
+/// rows where what is known of the parts read so far and the bounds of the others do not. Optional parts (the `should`
+/// of a `bool`) only add to the score; where the others alone cannot beat the threshold, one of them has to be there.
 struct ConjScorer<'a> {
     /// in the order of the query
     ps: Vec<Box<dyn DocScorer + 'a>>,
@@ -1459,10 +1468,17 @@ struct ConjScorer<'a> {
     end: Option<u32>,
     bounds: Vec<f32>,
     rest: Vec<f64>,
+    opt: Vec<Box<dyn DocScorer + 'a>>,
+    opt_on: Vec<bool>,
+    opt_scores: Vec<f32>,
+    /// the bound of the optional parts together in the range, and whether it takes one of them to beat the threshold
+    extra: f64,
+    needs_opt: bool,
+    score: f32,
 }
 
 impl<'a> ConjScorer<'a> {
-    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
+    fn new(ps: Vec<Box<dyn DocScorer + 'a>>, opt: Vec<Box<dyn DocScorer + 'a>>, from: u32) -> ConjScorer<'a> {
         let mut order: Vec<usize> = (0..ps.len()).collect();
         order.sort_by_key(|&i| (ps[i].cost(), i));
         let n = ps.len();
@@ -1476,6 +1492,12 @@ impl<'a> ConjScorer<'a> {
             end: None,
             bounds: vec![0.0; n],
             rest: vec![0.0; n + 1],
+            opt_on: vec![false; opt.len()],
+            opt_scores: vec![0.0; opt.len()],
+            opt,
+            extra: 0.0,
+            needs_opt: false,
+            score: 0.0,
         };
         s.doc = s.find(from);
         s
@@ -1485,7 +1507,7 @@ impl<'a> ConjScorer<'a> {
     fn in_range(&mut self, mut target: u32, thr: f32) -> u32 {
         loop {
             if let Some(end) = self.end.filter(|e| target <= *e) {
-                if loose(self.rest[0]) > thr {
+                if loose(self.rest[0] + self.extra) > thr {
                     return target;
                 }
                 if end >= LAST_ROW {
@@ -1501,7 +1523,7 @@ impl<'a> ConjScorer<'a> {
             // (a wide range first: many at once are passed over by it)
             let end = self.ps[lead].group_end(target);
             self.set_bounds(target, end);
-            if loose(self.rest[0]) > thr {
+            if loose(self.rest[0] + self.extra) > thr {
                 let end = self.ps[lead].block_end(target);
                 self.set_bounds(target, end);
             }
@@ -1514,6 +1536,8 @@ impl<'a> ConjScorer<'a> {
             self.bounds[i] = self.ps[i].bound_upto(target, end);
             self.rest[k] = self.rest[k + 1] + self.bounds[i] as f64;
         }
+        self.extra = self.opt.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum();
+        self.needs_opt = !self.opt.is_empty() && self.thr.is_some_and(|thr| loose(self.rest[0]) <= thr);
         self.end = Some(end);
     }
 
@@ -1533,6 +1557,14 @@ impl<'a> ConjScorer<'a> {
             if row == NO_MORE {
                 return NO_MORE;
             }
+            if self.needs_opt {
+                let at = self.opt.iter_mut().map(|p| p.advance(row)).min().unwrap_or(NO_MORE);
+                if at != row {
+                    // (in the next range it may do without)
+                    target = at.min(self.end.map_or(at, |e| e.saturating_add(1))).max(row + 1);
+                    continue;
+                }
+            }
             let mut known = 0f64;
             if let Some(thr) = self.thr {
                 if self.end.is_some_and(|e| row > e) {
@@ -1540,7 +1572,7 @@ impl<'a> ConjScorer<'a> {
                     continue;
                 }
                 known = self.ps[lead].bound_here() as f64;
-                if loose(known + self.rest[1]) <= thr {
+                if loose(known + self.rest[1] + self.extra) <= thr {
                     target = row + 1;
                     continue;
                 }
@@ -1550,7 +1582,7 @@ impl<'a> ConjScorer<'a> {
                 if let Some(thr) = self.thr {
                     // (the bound of the block the row would be in, before that block is read)
                     let b = self.ps[i].bound_upto(row, row) as f64;
-                    if loose(known + b + self.rest[k + 1]) <= thr {
+                    if loose(known + b + self.rest[k + 1] + self.extra) <= thr {
                         target = row + 1;
                         continue 'outer;
                     }
@@ -1562,17 +1594,38 @@ impl<'a> ConjScorer<'a> {
                 }
                 if let Some(thr) = self.thr {
                     known += self.ps[i].bound_here() as f64;
-                    if loose(known + self.rest[k + 1]) <= thr {
+                    if loose(known + self.rest[k + 1] + self.extra) <= thr {
                         target = row + 1;
                         continue 'outer;
                     }
                 }
             }
             if self.ps.iter_mut().all(|p| p.confirm()) {
-                return row;
+                if self.opt.is_empty() {
+                    return row;
+                }
+                for (i, p) in self.opt.iter_mut().enumerate() {
+                    self.opt_on[i] = p.advance(row) == row;
+                    self.opt_scores[i] = if self.opt_on[i] { p.score() } else { 0.0 };
+                }
+                self.score = self.total();
+                if self.thr.is_none_or(|thr| self.score > thr) {
+                    return row;
+                }
             }
             target = row + 1;
         }
+    }
+}
+
+impl ConjScorer<'_> {
+    /// The score of the row every part is on.
+    fn total(&mut self) -> f32 {
+        for (s, p) in self.scores.iter_mut().zip(&mut self.ps) {
+            *s = p.score();
+        }
+        // (without optional parts this is the sum of the others)
+        both(sum(&self.on, &self.scores), sum(&self.opt_on, &self.opt_scores))
     }
 }
 
@@ -1593,13 +1646,13 @@ impl DocScorer for ConjScorer<'_> {
         self.doc
     }
     fn score(&mut self) -> f32 {
-        for (i, p) in self.ps.iter_mut().enumerate() {
-            self.scores[i] = p.score();
+        match self.opt.is_empty() {
+            true => self.total(),
+            false => self.score,
         }
-        sum_in_order(&self.on, &self.scores)
     }
     fn max_score(&self) -> f32 {
-        loose(self.ps.iter().map(|p| p.max_score() as f64).sum())
+        loose(self.ps.iter().chain(&self.opt).map(|p| p.max_score() as f64).sum())
     }
     fn cost(&self) -> u64 {
         self.ps.iter().map(|p| p.cost()).min().unwrap_or(0)
@@ -1614,10 +1667,16 @@ impl DocScorer for ConjScorer<'_> {
         self.order.first().map_or(LAST_ROW, |&i| self.ps[i].group_end(target))
     }
     fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
-        loose(self.ps.iter_mut().map(|p| p.bound_upto(target, end) as f64).sum())
+        loose(
+            self.ps
+                .iter_mut()
+                .chain(&mut self.opt)
+                .map(|p| p.bound_upto(target, end) as f64)
+                .sum(),
+        )
     }
     fn status(&self) -> EsResult<()> {
-        self.ps.iter().try_for_each(|p| p.status())
+        self.ps.iter().chain(&self.opt).try_for_each(|p| p.status())
     }
 }
 

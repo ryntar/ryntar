@@ -120,8 +120,10 @@ pub(crate) struct PhraseScorer<'a> {
     /// scores at or below this are not wanted; the rows up to `end` may have others
     thr: Option<f32>,
     end: Option<u32>,
-    /// positions of the phrase by how often their words are in the row, and where the phrase may begin there
-    by_freq: Vec<usize>,
+    /// the frequency every word needs for a score above it, by the norm of the row
+    least: Box<[f32; 256]>,
+    /// (frequency in the row, word), and where the phrase may begin there
+    by_freq: Vec<(u32, usize)>,
     starts: Vec<i64>,
 }
 
@@ -187,7 +189,8 @@ impl<'a> PhraseScorer<'a> {
             looks: cs.iter().map(|_| Look::default()).collect(),
             thr: None,
             end: None,
-            by_freq: (0..word.len()).collect(),
+            least: Box::new([0.0; 256]),
+            by_freq: Vec::with_capacity(cs.len()),
             starts: Vec::new(),
             confirmed: false,
             cs,
@@ -238,8 +241,8 @@ impl<'a> PhraseScorer<'a> {
 
     /// The frequency of the phrase in the row every word is at.
     fn freq_here(&mut self) -> EsResult<f32> {
-        if self.exact && self.word.len() > 1 && !self.may_be_here()? {
-            return Ok(0.0);
+        if self.exact && self.word.len() > 1 {
+            return self.exact_freq();
         }
         for (p, c) in self.pos.iter_mut().zip(&mut self.cs) {
             c.positions(p)?;
@@ -260,36 +263,53 @@ impl<'a> PhraseScorer<'a> {
         })
     }
 
-    /// Whether an exact phrase is in the row, by the words with the fewest positions first: the many positions of a
+    /// How often an exact phrase is in the row, by the words with the fewest positions first: the many positions of a
     /// common word are read only where the others stand together.
-    fn may_be_here(&mut self) -> EsResult<bool> {
-        let (cs, word) = (&self.cs, &self.word);
-        self.by_freq.sort_by_key(|&j| (cs[word[j]].freq(), word[j]));
+    fn exact_freq(&mut self) -> EsResult<f32> {
+        self.by_freq.clear();
+        self.by_freq
+            .extend(self.cs.iter().enumerate().map(|(w, c)| (c.freq(), w)));
+        self.by_freq.sort_unstable();
         self.starts.clear();
-        let mut read = usize::MAX;
-        for (n, &j) in self.by_freq.iter().enumerate() {
-            let (w, off) = (self.word[j], self.offs[j] as i64);
-            if w != read {
-                self.cs[w].positions(&mut self.pos[w])?;
-                read = w;
-            }
-            let pos = &self.pos[w];
-            if n == 0 {
-                self.starts.extend(pos.iter().map(|&p| p as i64 - off));
-            } else {
+        let mut first = true;
+        for &(_, w) in &self.by_freq {
+            self.cs[w].positions(&mut self.pos[w])?;
+            let pos = self.pos[w].as_slice();
+            for (n, j) in (0..self.word.len()).filter(|j| self.word[*j] == w).enumerate() {
+                if n % 1024 == 1023 {
+                    crate::util::in_time();
+                }
+                let off = self.offs[j] as i64;
+                if first {
+                    self.starts.extend(pos.iter().map(|&p| p as i64 - off));
+                    self.starts.dedup();
+                    first = false;
+                    continue;
+                }
                 // (both ascend)
                 let mut at = 0;
                 self.starts.retain(|s| {
                     let p = s + off;
-                    at += pos[at..].partition_point(|&x| (x as i64) < p);
+                    at = seek(pos, at, p);
                     pos.get(at).is_some_and(|&x| x as i64 == p)
                 });
-            }
-            if self.starts.is_empty() {
-                return Ok(false);
+                if self.starts.is_empty() {
+                    return Ok(0.0);
+                }
             }
         }
-        Ok(true)
+        // (a place that has the first word twice counts twice)
+        let (pos, off) = (self.pos[self.word[0]].as_slice(), self.offs[0] as i64);
+        let (mut at, mut n) = (0, 0);
+        for s in &self.starts {
+            let p = s + off;
+            at = seek(pos, at, p);
+            while pos.get(at).is_some_and(|&x| x as i64 == p) {
+                at += 1;
+                n += 1;
+            }
+        }
+        Ok(n as f32)
     }
 
     /// The first row `>= target` in a range whose bound is above the threshold.
@@ -360,6 +380,16 @@ impl<'a> PhraseScorer<'a> {
             if target == NO_MORE {
                 return NO_MORE;
             }
+            // (a word that is there too rarely ends it before the others are looked for)
+            let least = match self.thr {
+                Some(_) => self.least[self.norms[target as usize] as usize],
+                None => 0.0,
+            };
+            let rare = |s: &Self, i: usize| s.thr.is_some() && (s.cs[i].freq() as f32) < least;
+            if rare(self, lead) {
+                target += 1;
+                continue;
+            }
             for k in 1..self.order.len() {
                 let i = self.order[k];
                 let d = self.advance_word(i, target);
@@ -367,10 +397,26 @@ impl<'a> PhraseScorer<'a> {
                     target = d;
                     continue 'outer;
                 }
+                if rare(self, i) {
+                    target += 1;
+                    continue 'outer;
+                }
             }
             return target;
         }
     }
+}
+
+/// The first place from `at` on that is not before `p`.
+#[inline]
+fn seek(pos: &[u32], mut at: usize, p: i64) -> usize {
+    for _ in 0..8 {
+        match pos.get(at) {
+            Some(&x) if (x as i64) < p => at += 1,
+            _ => return at,
+        }
+    }
+    at + pos[at..].partition_point(|&x| (x as i64) < p)
 }
 
 impl DocScorer for PhraseScorer<'_> {
@@ -403,7 +449,10 @@ impl DocScorer for PhraseScorer<'_> {
     }
 
     fn set_min_competitive(&mut self, thr: f32) {
-        self.thr = Some(thr).filter(|_| self.exact);
+        if self.exact && self.thr.is_none_or(|t| t < thr) {
+            self.thr = Some(thr);
+            self.sim.least_freqs(thr, &mut self.least);
+        }
     }
 
     fn block_end(&mut self, target: u32) -> u32 {

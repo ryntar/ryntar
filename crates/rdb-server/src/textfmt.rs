@@ -1261,16 +1261,30 @@ impl<'a> PostingsCursor<'a> {
             self.pos_at = self.last_pos_at;
             self.pos_i = self.i;
         }
-        while self.pos_i < self.i {
-            skip_vints(b, &mut self.pos_at, self.freqs[self.pos_i] as u64).ok_or_else(bad)?;
-            self.pos_i += 1;
+        if self.pos_i < self.i {
+            let n: u64 = self.freqs[self.pos_i..self.i].iter().map(|f| *f as u64).sum();
+            skip_vints(b, &mut self.pos_at, n).ok_or_else(bad)?;
+            self.pos_i = self.i;
         }
         self.last_pos_at = self.pos_at;
-        let mut p = 0u32;
-        for k in 0..self.freqs[self.i] {
-            let v = get_vint(b, &mut self.pos_at).ok_or_else(bad)? as u32;
-            p = if k == 0 { v } else { p.wrapping_add(v) };
+        let (mut p, mut left) = (0u32, self.freqs[self.i]);
+        while left > 0 {
+            // (eight of one byte at once: most words are less than 128 apart)
+            if let Some(eight) = b
+                .get(self.pos_at..self.pos_at + 8)
+                .filter(|e| left >= 8 && e.iter().all(|x| *x < 0x80))
+            {
+                out.extend(eight.iter().map(|x| {
+                    p = p.wrapping_add(*x as u32);
+                    p
+                }));
+                self.pos_at += 8;
+                left -= 8;
+                continue;
+            }
+            p = p.wrapping_add(get_vint(b, &mut self.pos_at).ok_or_else(bad)? as u32);
             out.push(p);
+            left -= 1;
         }
         self.pos_i += 1;
         Ok(())
@@ -1287,9 +1301,10 @@ impl<'a> PostingsCursor<'a> {
             self.pos_at = self.last_pos_at;
             self.pos_i = self.i;
         }
-        while self.pos_i < self.i {
-            skip_vints(b, &mut self.pos_at, self.freqs[self.pos_i] as u64).ok_or_else(bad)?;
-            self.pos_i += 1;
+        if self.pos_i < self.i {
+            let n: u64 = self.freqs[self.pos_i..self.i].iter().map(|f| *f as u64).sum();
+            skip_vints(b, &mut self.pos_at, n).ok_or_else(bad)?;
+            self.pos_i = self.i;
         }
         let start = self.pos_at;
         skip_vints(b, &mut self.pos_at, self.freqs[self.i] as u64).ok_or_else(bad)?;
