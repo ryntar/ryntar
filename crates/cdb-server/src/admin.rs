@@ -26,6 +26,8 @@ pub(crate) struct IndexNumbers {
     pub(crate) segments: u64,
     /// shards merging now
     merging: u64,
+    /// operations and bytes in the journal
+    journal: (u64, u64),
 }
 
 impl IndexNumbers {
@@ -35,6 +37,7 @@ impl IndexNumbers {
         bytes: 0,
         segments: 0,
         merging: 0,
+        journal: (0, 0),
     };
 
     fn add(&mut self, o: &IndexNumbers) {
@@ -43,6 +46,7 @@ impl IndexNumbers {
         self.bytes += o.bytes;
         self.segments += o.segments;
         self.merging += o.merging;
+        self.journal = (self.journal.0 + o.journal.0, self.journal.1 + o.journal.1);
     }
 }
 
@@ -60,6 +64,10 @@ pub(crate) fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
             }
             n.bytes = i.shard_store_bytes(s.id, &snap);
             n.merging = s.merging_now() as u64;
+            // (there is one for all shards of the index)
+            if s.id == 0 {
+                n.journal = i.journal_size();
+            }
             n
         })
         .collect()
@@ -199,7 +207,8 @@ fn stats_object(n: &IndexNumbers, shards: u64, metrics: &Option<Vec<&str>>) -> J
         (
             "translog",
             json!({
-                "operations": 0, "size_in_bytes": 0, "uncommitted_operations": 0, "uncommitted_size_in_bytes": 0,
+                "operations": n.journal.0, "size_in_bytes": n.journal.1, "uncommitted_operations": n.journal.0,
+                "uncommitted_size_in_bytes": n.journal.1,
                 "earliest_last_modified_age": 0
             }),
         ),
@@ -833,6 +842,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
         bytes: 0,
         segments: 0,
         merging: 0,
+        journal: (0, 0),
     };
     let mut shards = 0u64;
     let health = Index::health_of_all(&list);
@@ -926,6 +936,7 @@ pub(crate) fn node_stats(srv: &Server) -> J {
         bytes: 0,
         segments: 0,
         merging: 0,
+        journal: (0, 0),
     };
     let mut shards = 0u64;
     for i in &list {

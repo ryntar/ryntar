@@ -1133,7 +1133,7 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
             srv.cache.clone(),
         )?
         .into_shared();
-        index.load_local().map_err(|e| {
+        srv.open_index(&index).map_err(|e| {
             restore_err(format!(
                 "{} index [{}] cannot be opened: {}",
                 plan.at, p.target, e.reason
@@ -1256,6 +1256,7 @@ fn run_cluster(
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
                 let manifest = Manifest {
+                    next: None,
                     term: Some(0),
                     gen: Some(0),
                     seq: *seq,

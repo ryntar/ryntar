@@ -2542,6 +2542,35 @@ impl Settings {
         }
     }
 
+    fn journal_setting(&self, name: &str) -> Option<&str> {
+        self.raw.get(&format!("index.translog.{name}")).and_then(J::as_str)
+    }
+
+    /// `index.translog.durability`: a write is on the disk before it is acknowledged.
+    pub fn synced_writes(&self) -> bool {
+        self.journal_setting("durability")
+            .is_none_or(|d| !d.eq_ignore_ascii_case("async"))
+    }
+
+    /// `index.translog.sync_interval`: how long an asynchronous write may not be on the disk.
+    pub fn sync_interval(&self) -> std::time::Duration {
+        const DEFAULT: std::time::Duration = std::time::Duration::from_secs(5);
+        let text = self.journal_setting("sync_interval");
+        text.and_then(|t| {
+            crate::ixsettings::time("index.translog.sync_interval", t)
+                .ok()
+                .flatten()
+        })
+        .unwrap_or(DEFAULT)
+    }
+
+    /// `index.translog.flush_threshold_size`: the size of the journal at which the buffers are written out.
+    pub fn journal_most(&self) -> u64 {
+        const DEFAULT: u64 = 512 << 20;
+        let text = self.journal_setting("flush_threshold_size");
+        text.and_then(crate::datastream::byte_size).unwrap_or(DEFAULT)
+    }
+
     /// The settings as `GET _settings` shows them; `flat`: with dotted names (`flat_settings=true`).
     pub fn shown(&self, name: &str, flat: bool) -> J {
         let mut all: BTreeMap<String, J> = BTreeMap::new();

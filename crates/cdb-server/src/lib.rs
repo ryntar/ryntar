@@ -120,6 +120,9 @@ mod ixsettings;
 mod jmap;
 mod join;
 mod joinagg;
+mod journal;
+#[cfg(test)]
+mod journal_tests;
 mod jsheap;
 mod kstem;
 mod kuromoji;

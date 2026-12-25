@@ -69,8 +69,8 @@ is nested queries: 20.5 ms against 18.7 ms.
   [what is supported](https://ryntar.com/docs/compatibility/) and the [known limits](https://ryntar.com/docs/limits/).
 - **Security.** Without credentials the API is open to everyone who reaches the port. Set
   [users and TLS](https://ryntar.com/docs/security/) before you expose it.
-- **Durability.** A crash of a single server can lose the writes of the last second. A
-  [cluster](https://ryntar.com/docs/cluster/) with replicas keeps them.
+- **Durability.** A single server keeps every acknowledged write through a crash, but it has one copy of
+  the data. A [cluster](https://ryntar.com/docs/cluster/) with replicas also outlives the loss of a disk.
 
 ## Documentation
 

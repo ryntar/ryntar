@@ -1,0 +1,37 @@
+# ADR-0046: A journal for the writes of a single node
+
+**Status.** Accepted, 2026-12-25. Ends the limitation of ADR-0027.
+
+**Context.** A single node acknowledged a write once it was in the memory. It reached the disk with the next refresh: after
+a second, or after up to 30 for an index nobody searches. A crash lost those writes. Elasticsearch has them in its translog.
+
+**Decision.** Each index has a journal, `{uuid}/journal-{generation}.log` (`journal.rs`).
+
+* *Writing.* An operation (shard, number, version, id, routing, source) is put into the queue of the journal under the lock
+  of its shard, so the operations of a shard are in the order of their numbers. Before the answer of the request goes out
+  the queue is written as a batch with one checksum and synced. Requests that come during a sync wait for the next one,
+  which is for all of them. A request syncs once per index, whatever number of operations it has. One journal per index, not
+  per shard: a bulk over five shards needs one sync.
+* *The mapping goes first.* Documents may have brought new fields. The mapping is written before the operations: done again in
+  another order they could give a field another type, and be refused by it.
+* *The catalog.* A write that makes an index or a data stream saves the catalog before its answer.
+* *Reading.* The manifest of a shard says up to which number all operations are in its segments (`next`). At the start the
+  operations from there on are done again with their numbers and versions, the way a replica does them: a document that is
+  there in a later version stays. Then everything is written into segments and the files go.
+* *Trimming.* A file goes as a whole, the oldest first, once each of its operations is in a segment named by a manifest. At
+  4 MB a new file is begun; at `index.translog.flush_threshold_size` the buffers are written out.
+* *A torn end* is what a crash leaves of a batch that was being written; it was not acknowledged and is left out. A batch says
+  how far its file was synced before it, and a file how far the one before it was. So damage in front of that point is told
+  from a torn end: the index is unavailable (503), nothing is deleted, the other indices open. Damage to the last batch of
+  all looks like a torn end, and is logged.
+* *A failed write or sync* (a full disk): the requests get an error, the index takes no writes (429), and the file is not
+  written to again. Once its buffers could be written into segments it goes on with a new file.
+* *Versions.* One without a journal ignores the files and writes manifests without `next`. When such a manifest is found
+  beside a journal, the journal is older than the segments and is set aside as `*.stale`.
+
+`async` hands the operations to the system before the answer and syncs every `sync_interval`: only a crash of the machine
+loses something.
+
+**Consequences.** What a client is told is written outlives a crash. Writes of single documents wait for the disk, as they do
+in Elasticsearch; see `scripts/journal/speed.py`. `scripts/journal/kill.py` kills a server under load and compares every
+acknowledged document. In cluster mode nothing changes.

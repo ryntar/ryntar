@@ -772,6 +772,7 @@ impl Server {
         let single = cfg.cluster.is_none();
         if single {
             let t0 = Instant::now();
+            core.api.journaled.store(true, Ordering::SeqCst);
             let n = core
                 .api
                 .load_catalog()
@@ -882,6 +883,9 @@ impl Server {
                 // expired scrolls and points in time release the segments they pin
                 server.expire_contexts();
                 for i in server.indices() {
+                    if let Err(e) = unpanicked(|| i.tend_journal()) {
+                        cdb_common::log!(Module::Ingest, Level::Warn, "the journal cannot be written"; index = i.name.as_str(), error = e.reason.as_str());
+                    }
                     // (without a refresh of its own an index is written out all the same: what is acknowledged is in the
                     // memory only until then)
                     let every = i.settings.read().ok().and_then(|s| s.refresh_every());

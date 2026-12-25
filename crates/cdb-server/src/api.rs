@@ -171,6 +171,10 @@ pub struct Server {
     pub kv: cdb_common::sync::OnceLock<Arc<cdb_kv::Kv>>,
     /// hash and length of the catalog as it was last written to the disk
     saved: Mutex<Saved>,
+    /// `Catalog::changes` of that one
+    saved_changes: std::sync::atomic::AtomicU64,
+    /// the indices have journals: set before the first one is there, on a single node
+    pub journaled: std::sync::atomic::AtomicBool,
 }
 
 /// Consecutive parts of a bulk request of about `max` bytes of documents and `most` operations each (one at least): the documents of a
@@ -964,6 +968,8 @@ impl Server {
             cluster_uuid: util::uuid(),
             snaps: Default::default(),
             saved: Mutex::default(),
+            saved_changes: Default::default(),
+            journaled: Default::default(),
         }
         .started()
     }
@@ -1191,7 +1197,12 @@ impl Server {
         }
     }
 
+    /// What a request writes is on the disk before its answer goes out (see [`crate::journal`]).
     pub(crate) fn route(&self, req: &Request) -> EsResult<Response> {
+        crate::journal::held(|| self.route_now(req))
+    }
+
+    fn route_now(&self, req: &Request) -> EsResult<Response> {
         // dynamic cluster settings may have changed on another node (cluster state) or by a request
         crate::admin::sync_cluster_settings(self);
         // date math index names (`<logs-{now/d}>`) in the first segment
@@ -1221,7 +1232,11 @@ impl Server {
         if !matches!(req.method.as_str(), "GET" | "HEAD") && r.status < 300 {
             let segments = req.segments();
             let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-            if crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin {
+            // (a write changes it too, when it makes an index or a data stream)
+            let saved = self.saved_changes.load(std::sync::atomic::Ordering::SeqCst);
+            if crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
+                || (self.node.get().is_none() && self.cat().changes != saved)
+            {
                 self.keep_catalog();
             }
         }
@@ -1347,6 +1362,7 @@ impl Server {
         self.write_catalog(&mut now).map_err(failed)?;
         let now = now.into_inner().map_err(|e| failed(e.into_error()))?.end();
         if last.digest == Some(now) {
+            self.saved_changes.store(of.0, std::sync::atomic::Ordering::SeqCst);
             last.of = Some(of);
             return Ok(());
         }
@@ -1362,6 +1378,7 @@ impl Server {
         *last = Saved::default();
         self.storage.rename("catalog.json.tmp", "catalog.json")?;
         // (of what was written: it may have changed since it was looked at)
+        self.saved_changes.store(of.0, std::sync::atomic::Ordering::SeqCst);
         *last = Saved {
             digest: Some(done.digest.end()),
             of: Some(of),
@@ -1445,6 +1462,14 @@ impl Server {
         Ok(n)
     }
 
+    /// Opens what is on the disk of an index, and what its journal has.
+    pub(crate) fn open_index(&self, i: &Index) -> EsResult<()> {
+        match self.journaled.load(std::sync::atomic::Ordering::SeqCst) {
+            true => i.open_journaled(),
+            false => i.load_local(),
+        }
+    }
+
     /// Opens the index `n` as the catalog has it.
     fn load_index(&self, cat: &mut Catalog, n: String, text: &str) -> EsResult<()> {
         // (not by way of a tree of values: that of a mapping is some ten times as large)
@@ -1467,7 +1492,7 @@ impl Server {
             .with_generation(generation)
             .into_shared();
         // (an index that cannot be opened answers so itself, and the others are there)
-        if let Err(e) = idx.load_local() {
+        if let Err(e) = self.open_index(&idx) {
             cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Error, "an index cannot be opened: it is not available until its files are back, or it is deleted and restored"; index = n.as_str(), uuid = idx.uuid.as_str(), error = e.reason.as_str());
         }
         cat.indices.insert(n, idx);
@@ -2548,6 +2573,7 @@ impl Server {
             crate::nested::check_fields_limit(&mapping, &settings)?;
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
+            self.open_index(&idx)?;
             for (an, f) in aliases
                 .into_iter()
                 .flatten()

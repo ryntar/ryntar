@@ -438,7 +438,7 @@ pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
 }
 
 /// `1gb`, `10mb`, `512b`, ... in bytes.
-fn byte_size(s: &str) -> Option<u64> {
+pub(crate) fn byte_size(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
     let at = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let (n, u) = s.split_at(at);

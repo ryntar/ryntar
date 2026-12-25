@@ -981,12 +981,13 @@ time, error rate, store size and segment count are real.
 8. **Unknown query parameters** are ignored; Elasticsearch refuses them with 400.
 9. **`version` fields**: pre-release versions in which one identifier continues another with a hyphen
    (`1.0.0-a.b` and `1.0.0-a-b`) sort the other way round.
-10. **Durability**: data persists across restarts (catalog and shard manifests, ADR-0027); in cluster mode every
-   acknowledged bulk is journaled in the object store before the response (ADR-0032). A single node has no such journal:
-   it writes documents to the disk with the refresh of their index, every second while the index is searched and at
-   least every 30 seconds otherwise, also with `refresh_interval: -1` (they are then visible, too). A crash of the
-   process loses what came after the last refresh; `POST /_refresh` or `?refresh=true` writes at once, and an orderly
-   stop loses nothing.
+10. **Durability**: as in Elasticsearch, a write is on the disk before it is acknowledged. In cluster mode every
+   acknowledged bulk is journaled in the object store (ADR-0032); a single node keeps a journal for each index
+   (ADR-0046) and does the operations in it again after a crash. Of the settings `index.translog.*` these have an effect
+   on a single node: `durability` (`request`, or `async`: a crash of the machine may then lose the writes of the last
+   `sync_interval`, a crash of the process alone does not) and `flush_threshold_size` (512 MB). The buffers become
+   segments every 30 seconds at least, also with `refresh_interval: -1` (the documents are then visible, too).
+   A journal damaged before its end makes its index unavailable (503); its files stay as they are.
 
 11. **Dates with a space** (`2024-05-06 10:00:00`) are taken by a `date` field of the default format, which
    Elasticsearch refuses; dynamic mapping makes no date field of them, as in Elasticsearch.

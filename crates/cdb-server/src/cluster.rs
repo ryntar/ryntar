@@ -2396,7 +2396,7 @@ impl Node {
             out.push((seg, del));
         }
         there()?;
-        index.install_shared_segments(shard, out, upto)?;
+        index.install_shared_segments(shard, out, upto, upto + 1)?;
         self.drop_ahead(index, shard, m);
         let mut up = self.uploaded.lock().map_err(err500)?;
         // (the copy consists of the segments of this manifest: those before it are not asked for again)
@@ -2634,6 +2634,7 @@ impl Node {
         let gen = (util::now_ms() as u64).max(last_gen + 1);
         crate::obs::count("publishes_total", &[("index", &index.name)], 1);
         let manifest = Manifest {
+            next: None,
             term: Some(term),
             gen: Some(gen),
             seq,

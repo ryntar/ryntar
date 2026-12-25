@@ -9,7 +9,7 @@
 //! [`PackFs`] wraps a storage: a path `{base}.{suffix}` with no file of its own is read from the pack of
 //! `{base}` when the pack has it. Files written after the pack (a text index built on first use) stay files
 //! of their own; a member and a file of the same name do not occur together for long, and the file wins.
-use crate::storage::{Mapped, ReadAt, Storage, StorageWrite};
+use crate::storage::{Append, Mapped, ReadAt, Storage, StorageWrite};
 use cdb_common::sync::{Arc, RwLock};
 use cdb_common::{Error, Result};
 use std::collections::HashMap;
@@ -242,6 +242,9 @@ impl<S: Storage> PackFs<S> {
 }
 
 impl<S: Storage> Storage for PackFs<S> {
+    fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+        self.inner.append(path)
+    }
     fn open_read(&self, path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
         if !self.own(path)? {
             if let Some((_, off, len)) = self.member(path)? {

@@ -2524,6 +2524,8 @@ impl NewDoc {
 pub struct ShardWrite {
     /// seq_no up to which operations were published by the last refresh, inclusive
     published_seq: u64,
+    /// the operations below this number are in the segments of the manifest: the journal is not needed for them
+    settled: u64,
     pending: Vec<PendingDoc>,
     /// buffer memory estimate
     pending_bytes: usize,
@@ -2780,6 +2782,10 @@ pub struct Index {
     learning: cdb_common::sync::Turn,
     /// it is a copy that takes the new fields of a document (see [`Index::learner`])
     learns: bool,
+    /// on a single node: the writes that are not in segments yet
+    journal: cdb_common::sync::OnceLock<crate::journal::Journal>,
+    /// when the journal was last synced on its own, and looked at
+    journal_seen: Mutex<(std::time::Instant, std::time::Instant)>,
 }
 
 /// A file of the storage as a writer of `std`; the error of the storage is kept.
@@ -3426,6 +3432,7 @@ impl Index {
                 id,
                 write: Mutex::new(ShardWrite {
                     published_seq: 0,
+                    settled: 0,
                     tombs: Default::default(),
                     pending: Vec::new(),
                     pending_bytes: 0,
@@ -3471,6 +3478,8 @@ impl Index {
             this: cdb_common::sync::OnceLock::new(),
             learning: Default::default(),
             learns: false,
+            journal: Default::default(),
+            journal_seen: Mutex::new((std::time::Instant::now(), std::time::Instant::now())),
         })
     }
 
@@ -3499,6 +3508,8 @@ impl Index {
             this: cdb_common::sync::OnceLock::new(),
             learning: Default::default(),
             learns: true,
+            journal: Default::default(),
+            journal_seen: Mutex::new((std::time::Instant::now(), std::time::Instant::now())),
         }
     }
 
@@ -5167,7 +5178,152 @@ impl Index {
         let (w, out) = self.index_locked(w, sh, id, source, doc, create, if_seq, false);
         let out = out?;
         self.after_insert(shard, w)?;
+        self.keep_writes()?;
         Ok(out)
+    }
+
+    /// After operations, without the lock of a shard: they are in the journal on the disk when this returns, or, within
+    /// a request, before its answer goes out.
+    fn keep_writes(&self) -> EsResult<()> {
+        let Some(j) = self.journal.get() else { return Ok(()) };
+        if j.is_much() {
+            j.commit(false, &|| self.keep_mapping())?;
+        }
+        if self
+            .this
+            .get()
+            .and_then(|x| x.upgrade())
+            .is_some_and(|me| crate::journal::wait(&me))
+        {
+            return Ok(());
+        }
+        self.sync_journal()
+    }
+
+    /// Writes down what was done so far: on the disk, or (`index.translog.durability: async`) in the hands of the system,
+    /// which puts it there within `index.translog.sync_interval`.
+    pub fn sync_journal(&self) -> EsResult<()> {
+        let Some(j) = self.journal.get() else { return Ok(()) };
+        let sync = self.settings.read().map_or(true, |s| s.synced_writes());
+        j.commit(sync, &|| self.keep_mapping())
+    }
+
+    /// What the journal needs now and then: a sync of asynchronous writes, a refresh where it has grown too large or
+    /// could not be written, and an end of the files nobody needs.
+    pub fn tend_journal(&self) -> EsResult<()> {
+        let Some(j) = self.journal.get() else { return Ok(()) };
+        let (wait_for, every, most) = {
+            let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
+            (s.synced_writes(), s.sync_interval(), s.journal_most())
+        };
+        let (sync, look) = {
+            let mut seen = self.journal_seen.lock().unwrap_or_else(|p| p.into_inner());
+            let (sync, look) = (!wait_for && seen.0.elapsed() >= every, seen.1.elapsed().as_secs() >= 1);
+            let now = std::time::Instant::now();
+            *seen = (if sync { now } else { seen.0 }, if look { now } else { seen.1 });
+            (sync, look)
+        };
+        if sync {
+            j.commit(true, &|| self.keep_mapping())?;
+        }
+        if !look {
+            return Ok(());
+        }
+        if j.has_failed() {
+            // (everything acknowledged, and what was not, gets into segments: then the journal may begin anew)
+            self.refresh()?;
+            return j.restart();
+        }
+        if j.size().1 >= most {
+            self.refresh()?;
+        }
+        j.trim(false)
+    }
+
+    /// Operations and bytes in the journal.
+    pub fn journal_size(&self) -> (u64, u64) {
+        self.journal.get().map_or((0, 0), |j| j.size())
+    }
+
+    /// From here on the writes of the index are in a journal; those a crash has left in one are done again.
+    fn start_journal(&self) -> EsResult<()> {
+        let from: Vec<u64> = self
+            .shards
+            .iter()
+            .map(|s| s.write.lock().map_or(0, |w| w.settled))
+            .collect();
+        let mut again = 0u64;
+        let j = crate::memgov::acknowledged(|| {
+            crate::journal::Journal::open(self.storage.clone(), &self.uuid, self.shard_count(), &mut |op| {
+                let Some(from) = from.get(op.shard as usize) else {
+                    return Err(EsError::new(
+                        500,
+                        "translog_corrupted_exception",
+                        format!("an operation of shard [{}], which there is not", op.shard),
+                    ));
+                };
+                if op.seq_no < *from {
+                    return Ok(());
+                }
+                again += 1;
+                let (shard, id, seq_no, version) = (op.shard, String::from(op.id), op.seq_no, op.version);
+                let r = match op.doc {
+                    None => self.apply_replica_op(shard, &ReplicaOp::Delete { id, seq_no, version }),
+                    Some((source, routing)) => {
+                        self.redo(shard, &id, source, routing.map(String::from), seq_no, version)
+                    }
+                };
+                match r {
+                    // (as in Elasticsearch: a document that is refused now is left out, the others are not lost for it)
+                    Err(e) if e.status == 400 => {
+                        cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Error, "a write of the journal is refused and left out"; index = self.name.as_str(), seq_no = seq_no, error = e.reason.as_str());
+                        Ok(())
+                    }
+                    r => r,
+                }
+            })
+        })?;
+        from.iter().enumerate().for_each(|(s, n)| j.settle(s as u32, *n));
+        let _ = self.journal.set(j);
+        if again > 0 {
+            cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Info, "writes of the journal were done again"; index = self.name.as_str(), operations = again);
+            // (where that fails the files stay, and the next refresh tries again)
+            if let Err(e) = crate::memgov::acknowledged(|| self.refresh()) {
+                cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "the writes of the journal are not in segments yet"; index = self.name.as_str(), error = e.reason.as_str());
+            }
+        }
+        self.trim_journal(true);
+        Ok(())
+    }
+
+    fn trim_journal(&self, end: bool) {
+        if let Some(Err(e)) = self.journal.get().map(|j| j.trim(end)) {
+            cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "an old file of the journal stays"; index = self.name.as_str(), error = e.reason.as_str());
+        }
+    }
+
+    /// The index with its journal: a new one, or ([`Self::load_local`]) one that is on the disk.
+    pub fn open_journaled(&self) -> EsResult<()> {
+        let open = || {
+            // (a version without a journal has written to the index since: what the files hold is older than that)
+            if !crate::journal::files(&*self.storage, &self.uuid)?.is_empty() {
+                for sh in 0..self.shard_count() {
+                    let path = format!("{}/{sh}/manifest.json", self.uuid);
+                    if self.storage.exists(&path)?
+                        && StoredFile::json::<Manifest>(&*self.storage, &path)?.next.is_none()
+                    {
+                        cdb_common::log!(cdb_common::log::Module::Core, cdb_common::log::Level::Warn, "an older version has written to the index: its journal is set aside"; index = self.name.as_str());
+                        crate::journal::set_aside(&*self.storage, &self.uuid)?;
+                        break;
+                    }
+                }
+            }
+            self.load_local()?;
+            self.start_journal()
+        };
+        open().inspect_err(|e: &EsError| {
+            let _ = self.broken.set(e.reason.clone());
+        })
     }
 
     /// Index documents in order, taking the lock of each shard once for all of its documents (a bulk request).
@@ -5229,6 +5385,11 @@ impl Index {
                 }
             }
         }
+        if let Err(e) = self.keep_writes() {
+            out.iter_mut()
+                .filter(|r| matches!(r, Some(Ok(_))))
+                .for_each(|r| *r = Some(Err(e.clone())));
+        }
         out.into_iter()
             .map(|r| r.unwrap_or_else(|| Err(EsError::new(500, "exception", "shard lock"))))
             .collect()
@@ -5282,7 +5443,8 @@ impl Index {
         if_seq: Option<(u64, u64)>,
         auto_id: bool,
     ) -> (cdb_common::sync::MutexGuard<'g, ShardWrite>, EsResult<OpOutcome>) {
-        if let Err(e) = w.check_writable() {
+        let journal = self.journal.get();
+        if let Err(e) = w.check_writable().and_then(|()| journal.map_or(Ok(()), |j| j.check())) {
             return (w, Err(e));
         }
         let longest = crate::memgov::longest_doc();
@@ -5331,6 +5493,15 @@ impl Index {
             w.pending_deletes.push((s, r));
             w.replaced_by.insert((s, r), seq_no);
         }
+        if let Some(j) = journal {
+            j.add(crate::journal::Op {
+                shard: sh,
+                seq_no,
+                version,
+                id: id.as_str().into(),
+                doc: Some((source.clone(), doc.routing.as_deref().map(Box::from))),
+            });
+        }
         // (a previous version still in the buffer is skipped when the buffer is written out: checked by ids)
         let pi = w.next_pending();
         w.pending_bytes += PendingDoc::held(&id, &source, &doc);
@@ -5376,6 +5547,8 @@ impl Index {
             e
         })?;
         w.may_grow()?;
+        let journal = self.journal.get();
+        journal.map_or(Ok(()), |j| j.check())?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
         match prev {
@@ -5386,6 +5559,17 @@ impl Index {
                 let version = version_of(prev.as_ref(), if_seq);
                 w.bury(id, version, seq_no);
                 w.dirty = true;
+                if let Some(j) = journal {
+                    j.add(crate::journal::Op {
+                        shard: sh,
+                        seq_no,
+                        version,
+                        id: id.into(),
+                        doc: None,
+                    });
+                }
+                drop(w);
+                self.keep_writes()?;
                 Ok(OpOutcome {
                     result: OpResult::Deleted,
                     version,
@@ -5551,6 +5735,9 @@ impl Index {
                 g.seg.keep_files();
             }
         }
+        if let Some(j) = self.journal.get() {
+            j.keep_files();
+        }
     }
 
     /// Publish buffered changes of all shards (refresh).
@@ -5584,6 +5771,7 @@ impl Index {
         if let Ok(mut t) = self.last_refresh.lock() {
             *t = std::time::Instant::now();
         }
+        self.trim_journal(false);
         results.into_iter().collect()
     }
 
@@ -6004,8 +6192,19 @@ impl Index {
         let (segs, published, kept) = self.staged(shard, w);
         let version = shard.snapshot().version;
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
-        self.write_local_manifest(shard.id, &segs, published)?;
+        // (the first operation that is not in a segment yet)
+        let waiting = w
+            .inflight
+            .iter()
+            .flat_map(|(_, b, _, _)| b.iter())
+            .chain(w.pending.iter());
+        let next = waiting.map(|p| p.seq_no).min().unwrap_or(w.next_seq);
+        self.write_local_manifest(shard.id, &segs, published, next)?;
         w.published_seq = published;
+        w.settled = next;
+        if let Some(j) = self.journal.get() {
+            j.settle(shard.id, next);
+        }
         if kept.is_empty() {
             w.replaced_by.clear();
         } else {
@@ -7076,7 +7275,7 @@ impl Index {
         }
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it. And before
         // the buffer is changed: without the manifest there is no merge, and what is queued means the sources still
-        self.write_local_manifest(shard.id, &segs, w.published_seq)?;
+        self.write_local_manifest(shard.id, &segs, w.published_seq, w.settled)?;
         if let Some(seg) = &merged {
             let wr = &mut *w;
             for d in wr.pending_deletes.iter_mut() {
@@ -8386,7 +8585,7 @@ mod tests {
         std::fs::remove_file(&file).expect("remove");
         std::fs::create_dir_all(file.join("x")).expect("directory");
         assert!(index.merge_with_writes_between(0, &[0, 1, 2], || ()).is_err());
-        assert!(index.install_shared_segments(0, Vec::new(), 1000).is_err());
+        assert!(index.install_shared_segments(0, Vec::new(), 1000, 1001).is_err());
         std::fs::remove_dir_all(&file).expect("remove");
         std::fs::write(&file, kept).expect("write");
         index.refresh().expect("refresh");
@@ -8927,6 +9126,10 @@ pub struct Manifest {
     pub gen: Option<u64>,
     #[serde(default)]
     pub seq: u64,
+    /// the operations below this number are in the segments; of those from it on some may be missing, and are in the
+    /// journal. `None`: written by a version without a journal
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u64>,
     pub segs: Vec<SegFile>,
     /// of the pin of a snapshot
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9040,7 +9243,8 @@ impl Index {
         w.published_seq = 0;
         w.dirty = false;
         let ver = sh.snapshot().version + 1;
-        self.write_local_manifest(shard, &[], 0)?;
+        self.write_local_manifest(shard, &[], 0, 0)?;
+        w.settled = 0;
         *sh.snap
             .write()
             .map_err(|_| EsError::new(500, "exception", "snapshot lock"))? = Arc::new(ShardSnapshot::new(vec![], ver));
@@ -9053,6 +9257,7 @@ impl Index {
         shard: u32,
         segs: Vec<(Arc<Seg>, Option<RoaringBitmap>)>,
         upto: u64,
+        next: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut w = sh.lock_settled()?;
@@ -9118,7 +9323,8 @@ impl Index {
             .map(|(k, e)| (k.clone(), *e))
             .collect();
         // (first the manifest: if it cannot be written, this copy stays as it is, with its buffer and its segments)
-        self.write_local_manifest(shard, &states, upto)?;
+        self.write_local_manifest(shard, &states, upto, next)?;
+        w.settled = next;
         // (nothing fails from here on)
         // buffer operations newer than the manifest remain (the promoted copy will replay them)
         let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
@@ -9182,6 +9388,65 @@ impl Index {
         Ok(())
     }
 
+    /// Puts a document in with the numbers it had, unless a later version of it is there.
+    fn redo(
+        &self,
+        shard: u32,
+        id: &str,
+        source: Arc<[u8]>,
+        routing: Option<String>,
+        seq_no: u64,
+        version: u64,
+    ) -> EsResult<()> {
+        let sh = &self.shards[shard as usize];
+        let mut doc = crate::api::guarded_reading(|| {
+            let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+            self.parse_stored(&v)
+        })?;
+        doc.routing = routing;
+        // (a copy with no room for it says so, and is made anew once there is some)
+        let bytes = PendingDoc::held(id, &source, &doc);
+        crate::memgov::check_room(bytes, "<bulk>")?;
+        crate::memgov::granted(bytes);
+        let mut w = sh.lock_settled()?;
+        let prev = sh.lookup(&w, id);
+        if prev.is_some_and(|e| e.seq_no >= seq_no) {
+            return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
+        }
+        if let Some(IdEntry {
+            loc: Some(Loc::Seg(s, r)),
+            ..
+        }) = prev
+        {
+            w.pending_deletes.push((s, r));
+            w.replaced_by.insert((s, r), seq_no);
+        }
+        let pi = w.next_pending();
+        w.pending_bytes += bytes;
+        w.pending.push(PendingDoc {
+            id: id.to_string(),
+            source,
+            doc,
+            seq_no,
+            version,
+        });
+        w.ids.insert(
+            id.into(),
+            IdEntry {
+                version,
+                seq_no,
+                loc: Some(Loc::Pending(pi)),
+            },
+        );
+        w.next_seq = w.next_seq.max(seq_no + 1);
+        w.dirty = true;
+        w.sync_pending();
+        if over_pending_budget(&w) {
+            self.flush_locked(&mut w, shard)?;
+        }
+        Ok(())
+    }
+
     /// Apply an operation with the given seq_no/version (replica and journal replay after promotion).
     pub fn apply_replica_op(&self, shard: u32, op: &ReplicaOp) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
@@ -9203,51 +9468,7 @@ impl Index {
                 version,
                 ..
             } => {
-                let mut doc = crate::api::guarded_reading(|| {
-                    let v: J = serde_json::from_slice(source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                    self.parse_stored(&v)
-                })?;
-                doc.routing = routed.cloned();
-                // (a copy with no room for it says so, and is made anew once there is some)
-                let bytes = PendingDoc::held(id, source, &doc);
-                crate::memgov::check_room(bytes, "<bulk>")?;
-                crate::memgov::granted(bytes);
-                let mut w = sh.lock_settled()?;
-                let prev = sh.lookup(&w, id.as_str());
-                if prev.is_some_and(|e| e.seq_no >= *seq_no) {
-                    return Ok(()); // a stale (retried or reordered) operation: the newer one stays, as in ES
-                }
-                if let Some(IdEntry {
-                    loc: Some(Loc::Seg(s, r)),
-                    ..
-                }) = prev
-                {
-                    w.pending_deletes.push((s, r));
-                    w.replaced_by.insert((s, r), *seq_no);
-                }
-                let pi = w.next_pending();
-                w.pending_bytes += bytes;
-                w.pending.push(PendingDoc {
-                    id: id.clone(),
-                    source: Arc::from(&source[..]),
-                    doc,
-                    seq_no: *seq_no,
-                    version: *version,
-                });
-                w.ids.insert(
-                    id.clone().into_boxed_str(),
-                    IdEntry {
-                        version: *version,
-                        seq_no: *seq_no,
-                        loc: Some(Loc::Pending(pi)),
-                    },
-                );
-                w.next_seq = w.next_seq.max(seq_no + 1);
-                w.dirty = true;
-                w.sync_pending();
-                if over_pending_budget(&w) {
-                    self.flush_locked(&mut w, shard)?;
-                }
+                self.redo(shard, id, Arc::from(&source[..]), routed.cloned(), *seq_no, *version)?;
             }
             ReplicaOp::Delete { id, seq_no, version } => {
                 let mut w = sh.lock_settled()?;
@@ -9292,7 +9513,7 @@ impl Index {
     }
 
     /// Local shard manifest (`{uuid}/{shard}/manifest.json`): the node uses it to open segments after a restart.
-    pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64) -> EsResult<()> {
+    pub fn write_local_manifest(&self, shard: u32, segs: &[SegState], seq: u64, next: u64) -> EsResult<()> {
         self.keep_mapping()?;
         let mut list = Vec::new();
         for s in segs {
@@ -9314,6 +9535,7 @@ impl Index {
         }
         let manifest = Manifest {
             seq,
+            next: Some(next),
             segs: list,
             ..Manifest::default()
         };
@@ -9426,7 +9648,7 @@ impl Index {
                 segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
             self.sweep(sh, &segs);
-            self.install_shared_segments(sh, segs, m.seq)?;
+            self.install_shared_segments(sh, segs, m.seq, m.next.unwrap_or(m.seq + 1))?;
         }
         Ok(())
     }

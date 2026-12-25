@@ -42,7 +42,20 @@ pub enum Advice {
     Sequential,
 }
 
+/// A file that grows at its end: a journal.
+pub trait Append: Send {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()>;
+    /// What was written so far outlives a loss of power (if the storage is durable).
+    fn sync(&mut self) -> Result<()>;
+}
+
 pub trait Storage: Send + Sync + 'static {
+    /// Creates (overwrites) a file to append to. It is there after a restart, with what was synced of it.
+    fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+        Err(Error::Unavailable(format!(
+            "{path}: this storage has no files to append to"
+        )))
+    }
     /// Open an immutable file for repeated reads. `None` — the storage provides no separate handle,
     /// the reader will call `read_at(path, ..)`.
     fn open_read(&self, _path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
@@ -365,6 +378,34 @@ impl StorageWrite for LocalWriter {
     }
 }
 
+struct LocalAppend {
+    file: File,
+    path: PathBuf,
+    durable: bool,
+}
+impl Append for LocalAppend {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        io_ctx!(self.file.write_all(buf), "write {}", self.path.display())?;
+        METRICS.bytes_written_total.add(buf.len() as u64);
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        if self.durable {
+            io_ctx!(self.file.sync_data(), "fsync {}", self.path.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// Makes the entries of a directory durable, where the filesystem can.
+fn sync_dir(p: &Path) -> Result<()> {
+    match File::open(p).and_then(|d| d.sync_all()) {
+        // (a filesystem that cannot sync a directory: the entries are as durable as it makes them)
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
+        r => io_ctx!(r, "fsync dir {}", p.display()),
+    }
+}
+
 struct LocalFile {
     handle: Arc<Handle>,
     path: String,
@@ -408,6 +449,29 @@ impl ReadAt for LocalFile {
 }
 
 impl Storage for LocalFs {
+    fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+        let full = self.full(path)?;
+        let dir = full.parent().unwrap_or(&self.root);
+        let made = !dir.exists();
+        io_ctx!(std::fs::create_dir_all(dir), "mkdir {}", dir.display())?;
+        self.forget(path);
+        let file = io_ctx!(File::create(&full), "create {}", full.display())?;
+        if self.durable {
+            sync_dir(dir)?;
+            // (the directory itself is new: its entry, up to the root of the storage)
+            for up in dir.ancestors().skip(1).take_while(|_| made) {
+                if !up.starts_with(&self.root) {
+                    break;
+                }
+                sync_dir(up)?;
+            }
+        }
+        Ok(Box::new(LocalAppend {
+            file,
+            path: full,
+            durable: self.durable,
+        }))
+    }
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         LocalFile {
             handle: self.handle(path)?,
@@ -477,11 +541,7 @@ impl Storage for LocalFs {
         io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
         if self.durable {
             if let Some(p) = t.parent() {
-                match File::open(p).and_then(|d| d.sync_all()) {
-                    // (a filesystem that cannot sync a directory: the rename is as durable as it makes it)
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => {}
-                    r => io_ctx!(r, "fsync dir {}", p.display())?,
-                }
+                sync_dir(p)?;
             }
         }
         Ok(())
@@ -613,7 +673,34 @@ impl MemStorage {
             .ok_or_else(|| Error::NotFound(format!("file {path}")))
     }
 }
+struct MemAppend {
+    files: Arc<RwLock<BTreeMap<String, Arc<Vec<u8>>>>>,
+    path: String,
+}
+impl Append for MemAppend {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        let mut f = self
+            .files
+            .write()
+            .map_err(|_| Error::Unavailable("storage lock poisoned".into()))?;
+        // (a deleted file goes on taking what is written, as an open one of a disk does)
+        if let Some(b) = f.get_mut(&self.path) {
+            Arc::make_mut(b).extend_from_slice(buf);
+        }
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
 impl Storage for MemStorage {
+    fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+        self.put(path, b"")?;
+        Ok(Box::new(MemAppend {
+            files: self.files.clone(),
+            path: path.to_string(),
+        }))
+    }
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let f = self.get(path)?;
         let end = (offset as usize).checked_add(len).filter(|e| *e <= f.len());
@@ -739,6 +826,33 @@ impl FaultyStorage {
         Ok(())
     }
 }
+/// An append of a [`FaultyStorage`]: beyond the budget it stops in the middle of a write.
+struct FaultyAppend {
+    inner: Box<dyn Append>,
+    budget: Arc<AtomicI64>,
+    crashed: Arc<AtomicBool>,
+}
+impl Append for FaultyAppend {
+    fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        let refused = || Error::Injected("storage crashed or full".into());
+        if self.crashed.load(Ordering::SeqCst) {
+            return Err(refused());
+        }
+        let n = buf.len() as i64;
+        let left = self.budget.fetch_sub(n, Ordering::SeqCst);
+        if left < n {
+            self.inner.write_all(&buf[..left.max(0) as usize])?;
+            return Err(refused());
+        }
+        self.inner.write_all(buf)
+    }
+    fn sync(&mut self) -> Result<()> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Err(Error::Injected("storage crashed".into()));
+        }
+        self.inner.sync()
+    }
+}
 struct FaultyWriter {
     inner: Option<Box<dyn StorageWrite>>,
     budget: Arc<AtomicI64>,
@@ -815,6 +929,16 @@ impl StorageWrite for FullWriter {
 }
 
 impl Storage for FaultyStorage {
+    fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+        if !self.disk_full.load(Ordering::SeqCst) {
+            self.check(1)?;
+        }
+        Ok(Box::new(FaultyAppend {
+            inner: self.inner.append(path)?,
+            budget: self.budget.clone(),
+            crashed: self.crashed.clone(),
+        }))
+    }
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         let delay = self.read_delay_us.load(Ordering::Relaxed);
         if delay > 0 {
