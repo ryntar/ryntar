@@ -207,7 +207,7 @@ impl Mode {
     pub fn run<R>(self, f: impl FnOnce() -> R) -> R {
         #[cfg(test)]
         let _restore = Restore(OVERRIDE.with(|o| o.replace(self.legacy)));
-        self.clock.run(f)
+        crate::scorefn::apart(|| self.clock.run(f))
     }
 }
 
