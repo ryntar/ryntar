@@ -2593,6 +2593,13 @@ impl ShardWrite {
             .map(|(start, b, _, _)| &b[(n - start) as usize])
     }
 
+    /// The first operation that is not in a segment yet.
+    fn first_waiting(&self) -> u64 {
+        let taken = self.inflight.iter().flat_map(|(_, b, _, _)| b.iter());
+        let waiting = taken.chain(self.pending.iter());
+        waiting.map(|p| p.seq_no).min().unwrap_or(self.next_seq)
+    }
+
     /// The number the next buffered document gets.
     fn next_pending(&self) -> u32 {
         self.base + self.pending.len() as u32
@@ -2613,6 +2620,8 @@ pub struct Shard {
     snap: RwLock<Arc<ShardSnapshot>>,
 }
 
+/// The size of the journal from which unpublished segments get into the manifest ([`Index::keep_flushed`]).
+const KEEP_FROM: u64 = if cfg!(test) { 0 } else { 32 << 20 };
 /// A merge that was refused for want of memory filled it before: it is not tried again at once.
 const MERGE_AGAIN: std::time::Duration = std::time::Duration::from_secs(20);
 /// For how long merges are smaller after one there was no memory for: what took the memory may be gone.
@@ -5841,7 +5850,8 @@ impl Index {
             let Some((me, batch)) = job.lock().ok().and_then(|mut j| j.take()) else {
                 return;
             };
-            if let Err(e) = me.write_batch(&me.shards[sid], batch) {
+            let sh = &me.shards[sid];
+            if let Err(e) = me.write_batch(sh, batch).and_then(|()| me.keep_flushed(sh)) {
                 cdb_common::log!(cdb_common::log::Module::Ingest, cdb_common::log::Level::Warn, "writing out a batch failed"; index = me.name.as_str(), error = e.reason.as_str());
             }
         };
@@ -6099,34 +6109,62 @@ impl Index {
     /// far (`flushed`) with the queued deletes applied, the highest seq_no given out, and the deletes kept back
     /// because the document that replaces the row is still buffered. Changes nothing.
     fn staged(&self, shard: &Shard, w: &ShardWrite) -> (Vec<SegState>, u64, Vec<(u64, u32)>) {
+        self.staged_on(shard.snapshot().segs.clone(), w, |d| d)
+    }
+
+    /// [`Self::staged`] with these segments for the published ones; `now` says where a row is in them.
+    fn staged_on(
+        &self,
+        mut segs: Vec<SegState>,
+        w: &ShardWrite,
+        now: impl Fn((u64, u32)) -> (u64, u32),
+    ) -> (Vec<SegState>, u64, Vec<(u64, u32)>) {
         // (with documents left unpublished this is the highest seq_no given out, not a bound below which
         // everything is in segments: a restart must not give a seq_no out twice)
         let published = w.next_seq.saturating_sub(1);
-        let unpublished: Option<std::collections::HashSet<u64>> =
-            (!w.replaced_by.is_empty() && (!w.inflight.is_empty() || !w.pending.is_empty())).then(|| {
-                w.inflight
-                    .iter()
-                    .flat_map(|(_, b, _, _)| b.iter())
-                    .chain(w.pending.iter())
-                    .map(|p| p.seq_no)
-                    .collect()
-            });
-        let (kept, deletes): (Vec<(u64, u32)>, Vec<(u64, u32)>) = match &unpublished {
-            Some(u) => w
-                .pending_deletes
-                .iter()
-                .copied()
-                .partition(|d| w.replaced_by.get(d).is_some_and(|by| u.contains(by))),
-            None => (Vec::new(), w.pending_deletes.clone()),
-        };
-        let mut segs = shard.snapshot().segs.clone();
         // (batches written out side by side are installed as they finish: in the order they were taken)
         let mut flushed = w.flushed.clone();
         flushed.sort_by_key(|st| st.seg.id);
         segs.extend(flushed);
+        // Of a document whose last version is still buffered the last row stays until that is published: one, however many
+        // versions there are, as the batches of a later one may have been written out before that of an earlier one.
+        let buffered: HashMap<u64, &str> = if w.replaced_by.is_empty() {
+            HashMap::new()
+        } else {
+            let taken = w.inflight.iter().flat_map(|(_, b, _, _)| b.iter());
+            let docs = taken.chain(w.pending.iter());
+            docs.map(|p| (p.seq_no, p.id.as_str())).collect()
+        };
+        let mut last: HashMap<&str, (u64, (u64, u32))> = HashMap::new();
+        if !buffered.is_empty() {
+            let at: HashMap<u64, &SegState> = segs.iter().map(|s| (s.seg.id, s)).collect();
+            for d in &w.pending_deletes {
+                let Some(id) = w.replaced_by.get(d).and_then(|by| buffered.get(by)) else {
+                    continue;
+                };
+                let (seg, row) = now(*d);
+                let waits = matches!(
+                    w.ids.get(*id),
+                    Some(IdEntry {
+                        loc: Some(Loc::Pending(_)),
+                        ..
+                    })
+                );
+                if let Some(s) = at.get(&seg).filter(|s| waits && s.live(row)) {
+                    let seq = s.seg.idt.ver(row).1;
+                    let e = last.entry(id).or_insert((seq, *d));
+                    if seq > e.0 {
+                        *e = (seq, *d);
+                    }
+                }
+            }
+        }
+        let stay: std::collections::HashSet<(u64, u32)> = last.into_values().map(|x| x.1).collect();
+        let (kept, deletes): (Vec<(u64, u32)>, Vec<(u64, u32)>) =
+            w.pending_deletes.iter().copied().partition(|d| stay.contains(d));
         // deletes in published segments
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
-        for (s, r) in deletes {
+        for (s, r) in deletes.into_iter().map(now) {
             by_seg.entry(s).or_default().push(r);
         }
         for st in &mut segs {
@@ -6185,22 +6223,39 @@ impl Index {
         Ok((segs, seq))
     }
 
+    /// Once the journal has grown, the segments written out so far get into the manifest before a refresh publishes
+    /// them (as a flush in Elasticsearch, which does not make documents visible either). Else, under a bulk load without
+    /// refreshes, a crash left all of it to be done again: a server did not answer for a minute.
+    fn keep_flushed(&self, shard: &Shard) -> EsResult<()> {
+        let Some(j) = self.journal.get().filter(|j| j.size().1 >= KEEP_FROM) else {
+            return Ok(());
+        };
+        let mut w = shard
+            .write
+            .lock()
+            .map_err(|_| EsError::new(500, "exception", "shard lock"))?;
+        let next = w.first_waiting();
+        if w.flushed.is_empty() || next <= w.settled {
+            return Ok(());
+        }
+        crate::memgov::granted(250 * w.pending_deletes.len());
+        let (segs, seq, _) = self.staged(shard, &w);
+        self.write_local_manifest(shard.id, &segs, seq, next)?;
+        w.settled = next;
+        j.settle(shard.id, next);
+        Ok(())
+    }
+
     /// Publishes the segments written out so far (`flushed`) and the queued deletes. Documents still buffered or
     /// in a batch being written out stay unpublished, and so do the deletes of the rows they replace.
     fn publish_locked(&self, shard: &Shard, w: &mut ShardWrite) -> EsResult<()> {
         // (the rows that go are noted a few times until it is done, in a part of what the operations on them took)
-        crate::memgov::granted(100 * w.pending_deletes.len());
+        crate::memgov::granted(250 * w.pending_deletes.len());
         // (the buffered state is cleared only once the manifest is written: a storage error keeps it)
         let (segs, published, kept) = self.staged(shard, w);
         let version = shard.snapshot().version;
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it
-        // (the first operation that is not in a segment yet)
-        let waiting = w
-            .inflight
-            .iter()
-            .flat_map(|(_, b, _, _)| b.iter())
-            .chain(w.pending.iter());
-        let next = waiting.map(|p| p.seq_no).min().unwrap_or(w.next_seq);
+        let next = w.first_waiting();
         self.write_local_manifest(shard.id, &segs, published, next)?;
         w.published_seq = published;
         w.settled = next;
@@ -7277,7 +7332,15 @@ impl Index {
         }
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it. And before
         // the buffer is changed: without the manifest there is no merge, and what is queued means the sources still
-        self.write_local_manifest(shard.id, &segs, w.published_seq, w.settled)?;
+        if self.journal.get().is_some() {
+            // (with the unpublished segments that are in it: see `keep_flushed`)
+            let (all, seq, _) = self.staged_on(segs.clone(), w, |d| moved.get(&d).map_or(d, |row| (seg_id, *row)));
+            let next = w.first_waiting();
+            self.write_local_manifest(shard.id, &all, seq, next)?;
+            w.settled = next;
+        } else {
+            self.write_local_manifest(shard.id, &segs, w.published_seq, w.settled)?;
+        }
         if let Some(seg) = &merged {
             let wr = &mut *w;
             for d in wr.pending_deletes.iter_mut() {
@@ -8594,6 +8657,44 @@ mod tests {
         assert_eq!(index.doc_count(), 3);
         index.force_merge(1).expect("merge");
         assert_eq!(index.doc_count(), 3);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Batches written out in another order than taken: of the versions of a document one row stays, the newest there is,
+    /// for as long as the last version is buffered; the older ones used to stay beside it.
+    #[test]
+    fn one_row_of_a_document_stays_whatever_order_its_batches_end_in() {
+        let (index, dir) = plain_index("order");
+        let shard = &index.shards[0];
+        let take = |k: &str| {
+            put_k(&index, "a", k);
+            Index::take_batch(shard.write.lock().unwrap())
+        };
+        let rows = || {
+            let w = shard.write.lock().unwrap();
+            let (segs, _, _) = index.staged(shard, &w);
+            let of = |s: &SegState| {
+                (0..s.seg.rows)
+                    .filter(|r| s.live(*r))
+                    .map(|r| s.seg.idt.ver(r).0)
+                    .collect()
+            };
+            segs.iter().flat_map(|s| -> Vec<u64> { of(s) }).collect::<Vec<_>>()
+        };
+        put_k(&index, "a", "1");
+        index.refresh().expect("refresh");
+        let (second, third) = (take("2"), take("3"));
+        assert_eq!(rows(), [1]);
+        index.write_batch(shard, third).expect("write");
+        assert_eq!(rows(), [3]);
+        put_k(&index, "a", "4");
+        assert_eq!(rows(), [3], "the fourth is buffered");
+        index.write_batch(shard, second).expect("write");
+        assert_eq!(rows(), [3], "the second is older");
+        index.refresh().expect("refresh");
+        assert_eq!(rows(), [4]);
+        assert_eq!(index.doc_count(), 1);
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
     }

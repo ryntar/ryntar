@@ -16,21 +16,25 @@ impl Dir {
         Dir(std::env::temp_dir().join(format!("ryntar-journal-{}", crate::util::new_id())))
     }
 
-    /// What a crash leaves now.
+    /// What a crash leaves now. (Batches may be written out meanwhile, and a copy is not one moment: first the manifests,
+    /// then what they name, which is there before them.)
     fn crash(&self) -> Dir {
-        fn copy(from: &Path, to: &Path) {
+        fn copy(from: &Path, to: &Path, manifests: bool) {
             std::fs::create_dir_all(to).unwrap();
             for e in std::fs::read_dir(from).unwrap().flatten() {
-                let to = to.join(e.file_name());
+                let (name, to) = (e.file_name(), to.join(e.file_name()));
                 if e.path().is_dir() {
-                    copy(&e.path(), &to);
-                } else {
-                    std::fs::copy(e.path(), to).unwrap();
+                    copy(&e.path(), &to, manifests);
+                } else if (name == "manifest.json") == manifests {
+                    // (a file that is written beside its name and then renamed may be gone)
+                    let done = std::fs::copy(e.path(), to);
+                    assert!(done.is_ok() || !e.path().exists(), "{name:?}: {done:?}");
                 }
             }
         }
         let to = Dir::new();
-        copy(&self.0, &to.0);
+        copy(&self.0, &to.0, true);
+        copy(&self.0, &to.0, false);
         to
     }
 
@@ -90,6 +94,10 @@ impl S {
         let (st, r) = self.call(method, path, &body);
         assert!(st < 300, "{method} {path}: {st} {r}");
         r
+    }
+
+    fn index(&self, name: &str) -> Arc<crate::index::Index> {
+        self.0.indices().into_iter().find(|i| i.name == name).unwrap()
     }
 
     fn uuid(&self, index: &str) -> String {
@@ -174,6 +182,13 @@ fn every_acknowledged_write_outlives_a_crash() {
             "/t",
             json!({"settings": {"number_of_shards": shards, "refresh_interval": "-1"}}),
         );
+        // (in half of the runs the buffers are written out between the refreshes)
+        let small = |s: &S| {
+            if seed % 2 == 0 {
+                s.index("t").set_flush_bytes(3 << 10);
+            }
+        };
+        small(&s);
         let (mut m, mut gone): (Model, Vec<String>) = Default::default();
         for step in 0..160 {
             let id = rnd.next(40).to_string();
@@ -228,10 +243,62 @@ fn every_acknowledged_write_outlives_a_crash() {
                     // (goes on there: crashes after a crash)
                     s.0.close_data();
                     (s, dir) = (after, left);
+                    small(&s);
                 }
             }
         }
         s.0.close_data();
+    }
+}
+
+/// A load without refreshes: a crash leaves the last buffers to be done again, not all of it, and until then nobody sees
+/// what no refresh has published. A merge that is published in between keeps what is in the manifest.
+#[test]
+fn full_buffers_are_not_done_again() {
+    let dir = Dir::new();
+    let s = S::open(&dir);
+    s.ok(
+        "PUT",
+        "/t",
+        json!({"settings": {"number_of_shards": 1, "refresh_interval": "-1"}}),
+    );
+    let load = |from: usize, to: usize| {
+        for i in from..to {
+            s.ok("PUT", &format!("/t/_doc/{}", i % 700), json!({"n": i}));
+        }
+    };
+    let count = |s: &S| s.ok("GET", "/t/_count", J::Null)["count"].clone();
+    load(0, 20);
+    s.ok("POST", "/t/_refresh", J::Null);
+    load(20, 40);
+    s.ok("POST", "/t/_refresh", J::Null);
+    let i = s.index("t");
+    i.set_flush_bytes(16 << 10);
+    load(40, 1500);
+    let kept = |i: &crate::index::Index| {
+        let path = format!("{}/0/manifest.json", i.uuid);
+        let text = std::fs::read(dir.0.join(path)).unwrap();
+        let m: J = serde_json::from_slice(&text).unwrap();
+        (m["next"].as_u64().unwrap(), m["segs"].as_array().unwrap().len())
+    };
+    let t = std::time::Instant::now();
+    while kept(&i).0 < 1200 {
+        assert!(t.elapsed().as_secs() < 20, "{:?}", kept(&i));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(count(&s), json!(40), "nothing is published");
+    let before = kept(&i);
+    assert!(i.merge_with_writes_between(0, &[0, 1], || load(1500, 1510)).unwrap());
+    let after = kept(&i);
+    assert!(after.0 >= before.0 && after.1 > 2, "{before:?} {after:?}");
+    assert_eq!(count(&s), json!(40), "a merge publishes nothing of it");
+    let left = S::open(&dir.crash());
+    assert_eq!(count(&left), json!(700));
+    for (id, n) in [(0, 1400), (109, 1509), (110, 810), (699, 1399)] {
+        assert_eq!(
+            left.ok("GET", &format!("/t/_doc/{id}"), J::Null)["_source"]["n"],
+            json!(n)
+        );
     }
 }
 

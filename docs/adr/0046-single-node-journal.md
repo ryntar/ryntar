@@ -36,6 +36,11 @@ loses something.
 in Elasticsearch; see `scripts/journal/speed.py`. `scripts/journal/kill.py` kills a server under load and compares every
 acknowledged document. In cluster mode nothing changes.
 
+**The start.** What is done again is what no manifest names. Under a load without refreshes that was everything since the
+last one (2.7M documents, 27 to 47 s in which the server did not answer), so once the journal has 32 MB a buffer that was
+written out gets into the manifest at once, unpublished, as a flush does in Elasticsearch. A merge writes it down again.
+In the manifest a document has one row at most, whatever order the batches end in: the replay looks for the newest one only.
+
 **Measured** 2026-12-25 on `hp` (4 cores of 2012, a SATA SSD), documents of geonames, medians, `speed.py`:
 
 | Documents a second | without a journal (1.3.2) | journal | Elasticsearch 9.5.7 |
