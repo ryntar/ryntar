@@ -37,7 +37,7 @@ in Elasticsearch; see `scripts/journal/speed.py`. `scripts/journal/kill.py` kill
 acknowledged document. In cluster mode nothing changes.
 
 **The start.** What is done again is what no manifest names. Under a load without refreshes that was everything since the
-last one (2.7M documents, 27 to 47 s in which the server did not answer), so once the journal has 32 MB a buffer that was
+last one (2.7M documents, 27 to 47 s in which the server did not answer; now 0.7 s), so once the journal has 32 MB a buffer that was
 written out gets into the manifest at once, unpublished, as a flush does in Elasticsearch. A merge writes it down again.
 In the manifest a document has one row at most, whatever order the batches end in: the replay looks for the newest one only.
 
@@ -51,5 +51,6 @@ In the manifest a document has one row at most, whatever order the batches end i
 | bulk of 5000, 4 clients | 87938 | 82537 | 51704 |
 
 The first two columns are from one run in turns, 3 rounds; Elasticsearch ran in turns with the journal in another one, 4
-rounds, where the journal had 681, 2301, 30626 and 93720. Without the compression of the batches (lz4) the journal was
-slower in each of the four loads.
+rounds, where the journal had 681, 2301, 30626 and 93720. The disk is the limit here, and it varies: the same binary had 30
+to 55 thousand documents a second in bulks of 100 from run to run. Without the compression of the batches (lz4) the
+journal was slower in each of the four loads.
