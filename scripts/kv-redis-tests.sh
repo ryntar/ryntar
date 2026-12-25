@@ -19,6 +19,7 @@ docker rm -f kvsuite kvsuite-tcl >/dev/null 2>&1 || true
 docker run -d --rm --name kvsuite --network kvt -m 1g -v "$BIN":/kv:ro debian:bookworm-slim /kv 0.0.0.0:6379 >/dev/null
 docker run -d --rm --name kvsuite-tcl --network kvt -m 512m -v "$SRC":/src:ro -v "$SKIP":/skip.txt:ro \
   debian:bookworm-slim sleep infinity >/dev/null
+bad=0
 docker exec kvsuite-tcl sh -c 'apt-get -qq update >/dev/null && apt-get -qq install -y tcl procps >/dev/null && cp -r /src /r'
 for u in $UNITS; do
   log=/tmp/$(echo "$u" | tr / _).log
@@ -27,6 +28,9 @@ for u in $UNITS; do
       --tags -needs:debug --tags -needs:repl --tags -needs:config-maxmemory --tags -needs:save --timeout 30 \
       > $log 2>&1 || true
     printf '%-22s ok %4s  err %3s  exception %s\n' $u \$(grep -c '^\[ok\]' $log) \$(grep -c '^\[err\]' $log) \$(grep -c '^\[exception\]' $log)
-    grep -E '^\[err\]|^\[exception\]' -A2 $log | head -20"
+    grep -E '^\[err\]|^\[exception\]' -A2 $log | head -20
+    grep -q '^\[ok\]' $log && ! grep -qE '^\[err\]|^\[exception\]' $log" || bad=1
 done
 docker rm -f kvsuite kvsuite-tcl >/dev/null
+[ $bad = 0 ] || echo "some units failed, or ran no test" >&2
+exit $bad
