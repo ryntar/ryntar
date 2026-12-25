@@ -5564,8 +5564,6 @@ impl<'a> ShardCtx<'a> {
         transpositions: bool,
     ) -> Vec<NearTerm> {
         let q: Vec<char> = term.chars().collect();
-        // (nothing is left to change)
-        let edits = if prefix >= q.len() { 0 } else { edits };
         let max = max.min(limits::MAX_CLAUSE_COUNT);
         let pre: String = q.iter().take(prefix).collect();
         if q.len() < 64 && edits <= BitWalk::MAX {
@@ -7962,7 +7960,6 @@ mod fuzzy_walk_tests {
     /// The expansion as it was computed before the dictionary walk: every term on its own.
     fn reference(dicts: &[Vec<String>], term: &str, edits: u32, prefix: usize, trans: bool) -> Vec<(String, f32)> {
         let q: Vec<char> = term.chars().collect();
-        let edits = if prefix >= q.len() { 0 } else { edits };
         let pre: String = q.iter().take(prefix).collect();
         let mut found: HashMap<String, f32> = HashMap::new();
         let mut rows = EditRows::default();

@@ -1981,9 +1981,14 @@ mod tests {
         let (addr, _gate, stop) = listening(limits, None);
         let mut held: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
         let began = Instant::now();
+        for c in &held {
+            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        }
+        // (any of them: once one is gone there is room, and the others may stay)
         let mut b = [0u8; 1];
-        held[0].set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-        assert_eq!(held[0].read(&mut b).unwrap(), 0);
+        while !held.iter_mut().any(|c| matches!(c.read(&mut b), Ok(0))) {
+            assert!(began.elapsed() < Duration::from_secs(30));
+        }
         assert!((3..25).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
         stop.store(true, Ordering::Relaxed);
     }

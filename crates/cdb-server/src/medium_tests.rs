@@ -700,9 +700,15 @@ fn a_minimum_above_the_number_of_clauses_matches_nothing() {
                 json!({"query_string": {"query": "red green", "fields": ["t"], "minimum_should_match": "100%"}}),
                 &["1"],
             ),
-            // more edits than letters, and nothing left to change
+            // more edits than letters; a prefix as long as the word leaves what may follow it
             (json!({"fuzzy": {"t": {"value": "a", "fuzziness": 2}}}), &["2", "3"]),
             (fuzzy("abcd", json!({"prefix_length": 4})), &["1"]),
+            (fuzzy("abc", json!({"prefix_length": 3})), &["1"]),
+            (fuzzy("x", json!({"prefix_length": 7})), &["2"]),
+            (
+                json!({"match": {"t": {"query": "re", "fuzziness": 1, "prefix_length": 2}}}),
+                &["1", "2"],
+            ),
             (fuzzy("abcd", json!({})), &["1", "3"]),
             (json!({"match": {"k": {"query": "acbd", "fuzziness": 1}}}), &["1", "3"]),
             (
