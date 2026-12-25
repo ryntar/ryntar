@@ -520,6 +520,8 @@ pub struct Outline {
     bands: Vec<Vec<u32>>,
     /// edges across many bands
     tall: Vec<u32>,
+    /// the edges of a shape that is one small ring
+    plain: Vec<PlainEdge>,
 }
 
 /// An edge ((lon, lat), (lon, lat)) of a ring; a ring of one point is an edge of length 0.
@@ -575,6 +577,38 @@ impl std::fmt::Debug for QueryShape {
     }
 }
 
+/// An edge with what a point is compared to.
+struct PlainEdge {
+    a: (f64, f64),
+    /// from there to its end
+    d: (f64, f64),
+    /// west, east, south, north: its bounds, and [`MOVED`] around them
+    around: (f64, f64, f64, f64),
+    /// how much of a cross product with it a point has that is no farther than that
+    near: f64,
+}
+
+/// More than [`quantize`] moves a point, in degrees.
+const MOVED: f64 = 1e-6;
+
+impl PlainEdge {
+    fn new(a: (f64, f64), b: (f64, f64)) -> PlainEdge {
+        let d = (b.0 - a.0, b.1 - a.1);
+        PlainEdge {
+            a,
+            d,
+            around: (
+                a.0.min(b.0) - MOVED,
+                a.0.max(b.0) + MOVED,
+                a.1.min(b.1) - MOVED,
+                a.1.max(b.1) + MOVED,
+            ),
+            // (and more than the error of the product)
+            near: (d.0.abs() + d.1.abs()) * MOVED + 1e-10,
+        }
+    }
+}
+
 /// The vertices of a shape of which all edges are gone through.
 const FEW: usize = 32;
 
@@ -587,7 +621,15 @@ impl Outline {
             rings: Vec::new(),
             bands: Vec::new(),
             tall: Vec::new(),
+            plain: Vec::new(),
         };
+        if let ([p], Some(_)) = (shape, &o.few) {
+            if let ([r], false) = (&p[..], is_line(p)) {
+                if r.len() > 3 && r.first() == r.last() {
+                    o.plain = r.windows(2).map(|e| PlainEdge::new(e[0], e[1])).collect();
+                }
+            }
+        }
         for (part, p) in shape.iter().enumerate() {
             let line = is_line(p);
             for (i, r) in p.iter().enumerate() {
@@ -636,12 +678,45 @@ impl Outline {
         self.near(south, north).any(|e| f(e.a, e.b))
     }
 
-    /// Whether a point is so far from the shape that it is outside also when it is moved to the lattice ([`quantize`]).
+    /// Whether the shape holds a point once that is moved to the lattice ([`quantize`]). Most are so far from every edge
+    /// that this changes nothing, and are not moved.
     #[inline]
-    pub fn is_far(&self, lat: f64, lon: f64) -> bool {
-        const MOVED: f64 = 1e-6;
+    pub fn holds_moved(&self, lat: f64, lon: f64) -> bool {
         let (a, b, c, d) = self.bbox;
-        lat < a - MOVED || lat > b + MOVED || lon < c - MOVED || lon > d + MOVED
+        if lat < a - MOVED || lat > b + MOVED || lon < c - MOVED || lon > d + MOVED {
+            return false;
+        }
+        self.holds_clearly(lat, lon).unwrap_or_else(|| {
+            let (lat, lon) = quantize(lat, lon);
+            self.holds(lat, lon)
+        })
+    }
+
+    /// Whether the shape holds a point that is not close to an edge; `None`: it is, or the shape is no small ring.
+    #[inline]
+    fn holds_clearly(&self, lat: f64, lon: f64) -> Option<bool> {
+        if self.plain.is_empty() {
+            return None;
+        }
+        let mut inside = false;
+        for e in &self.plain {
+            let (west, east, south, north) = e.around;
+            if lat < south || lat > north || lon > east {
+                continue;
+            }
+            let below_a = lat < e.a.1;
+            let passes = below_a != (lat < e.a.1 + e.d.1);
+            if lon < west {
+                inside ^= passes;
+                continue;
+            }
+            let side = e.d.0 * (lat - e.a.1) - e.d.1 * (lon - e.a.0);
+            if side.abs() <= e.near || side.is_nan() {
+                return None;
+            }
+            inside ^= passes && (side > 0.0) == (e.d.1 > 0.0);
+        }
+        Some(inside)
     }
 
     /// [`point_in_shape`].
@@ -1200,6 +1275,50 @@ pub fn geohash_bounds(hash: &str) -> Option<(f64, f64, f64, f64)> {
 #[cfg(test)]
 mod distance_tests {
     use super::*;
+
+    #[test]
+    fn a_point_that_is_not_moved_has_the_same_answer() {
+        let mut x = 7u64;
+        let mut any = || {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut clear = 0;
+        for n in 0..300 {
+            // from a part of the world down to what is hardly larger than the lattice
+            let size = [40.0, 1.0, 1e-3, 1e-5, 2e-7][n % 5];
+            let (lon, lat) = (any() * 200.0 - 100.0, any() * 80.0 - 40.0);
+            let mut r: Vec<(f64, f64)> = (0..3 + n % 9)
+                .map(|_| (lon + any() * size, lat + any() * size))
+                .collect();
+            if n % 3 == 0 {
+                // edges along a latitude and a longitude
+                r[1].1 = r[0].1;
+                r[2].0 = r[1].0;
+            }
+            r.push(r[0]);
+            let shape = QueryShape::new(vec![vec![r.clone()]]);
+            let o = shape.outline();
+            for k in 0..400 {
+                let i = k % (r.len() - 1);
+                let (a, b, t) = (r[i], r[i + 1], any());
+                let on = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                let (x, y) = match k % 4 {
+                    0 => (lon + any() * size, lat + any() * size),
+                    1 => on,
+                    2 => (on.0 + (any() - 0.5) * 1e-6, on.1 + (any() - 0.5) * 1e-6),
+                    // beside a vertex, at its height
+                    _ => (a.0 + (any() - 0.5) * size, a.1),
+                };
+                let moved = quantize(y, x);
+                clear += usize::from(o.holds_clearly(y, x).is_some());
+                assert_eq!(o.holds_moved(y, x), o.holds(moved.0, moved.1), "{r:?}: {x} {y}");
+            }
+        }
+        assert!(clear > 20_000, "{clear}");
+    }
 
     #[test]
     fn an_outline_answers_as_the_shape() {

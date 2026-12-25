@@ -4634,11 +4634,16 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     ok(json!({"acknowledged": true}))
 }
 
-/// A settings change of one index through the cluster state, validated on the local copy first.
-pub(crate) fn update_settings(n: &Node, i: &Index, update: &J) -> EsResult<()> {
-    let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
-    s.update(update)?;
-    propose_settings(n, vec![i.name.clone()], update)?;
+/// A settings change of indices through the cluster state, validated on the local copies first.
+pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    for i in list {
+        let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
+        s.update(update)?;
+    }
+    propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), update)?;
     n.catch_up();
     Ok(())
 }

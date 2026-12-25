@@ -917,8 +917,9 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
 /// `POST <target>/_ilm/remove`: the indices leave their policies.
 pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
+    // (at once: after the first of many changes the request could not be refused any more)
+    srv.update_all_settings_shared(&indices, &json!({"index.lifecycle.name": null}))?;
     for i in &indices {
-        update(srv, i, json!({"index.lifecycle.name": null}))?;
         srv.meta_delete(STATE, &i.name)?;
     }
     Ok(json!({"has_failures": false, "failed_indexes": []}))

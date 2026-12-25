@@ -1487,7 +1487,7 @@ const ATTACKS: &[Attack] = &[
         t.json(
             "PUT",
             &format!("/{all}/_settings"),
-            json!({"index.x": "y".repeat(t.n(4_000_000))}),
+            json!({"index.routing.allocation.require.x": "y".repeat(t.n(4_000_000))}),
         );
         for i in 0..n {
             t.ok("DELETE", &format!("/{}-{i}", t.ix()), json!({}));
@@ -4480,6 +4480,7 @@ const ATTACKS: &[Attack] = &[
             t.send("POST", &format!("/A{name}/_bulk"), &b);
         }
         let id = "\\u0001".repeat(80);
+        t.few();
         let b = format!("{{\"delete\":{{\"_id\":\"{id}\"}}}}\n").repeat(t.n(20_000));
         t.send("POST", "/few/_bulk", &b);
     }),

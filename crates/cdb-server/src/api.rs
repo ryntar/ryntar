@@ -2644,9 +2644,14 @@ impl Server {
     /// Changes settings of an index for a feature of the server (index lifecycle): in cluster mode through
     /// the cluster state, so that every node holds them.
     pub(crate) fn update_settings_shared(&self, i: &Arc<Index>, v: &J) -> EsResult<()> {
+        self.update_all_settings_shared(std::slice::from_ref(i), v)
+    }
+
+    /// [`Server::update_settings_shared`] of several indices: all of them, or none.
+    pub(crate) fn update_all_settings_shared(&self, list: &[Arc<Index>], v: &J) -> EsResult<()> {
         match self.node.get() {
-            Some(n) => crate::cluster::update_settings(n, i, v),
-            None => Index::change_settings(std::slice::from_ref(i), v),
+            Some(n) => crate::cluster::update_settings(n, list, v),
+            None => Index::change_settings(list, v),
         }
     }
 
