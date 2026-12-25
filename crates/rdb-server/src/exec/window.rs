@@ -276,7 +276,14 @@ impl<'a> Matches<'a> {
             }
         }
         if counting == Count::Exact && need == 0 {
-            let n = self.all()?.len();
+            let direct = match self.cs[..] {
+                [c] => c.count(self.st.deletes.as_deref())?,
+                _ => None,
+            };
+            let n = match direct {
+                Some(n) => n,
+                None => self.all()?.len(),
+            };
             out.counted = n;
             out.any = n > 0;
             return Ok(out);

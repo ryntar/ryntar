@@ -6,8 +6,8 @@
 //! form the phrase are not matches. The last word of a `match_phrase_prefix` is any of the terms it expands to
 //! ([`AnyOf`], a merge of their cursors). Spans and intervals stay on whole postings lists.
 
-use super::leaf_text::TermDocs;
-use super::wand::DocScorer;
+use super::leaf_text::{Look, TermDocs};
+use super::wand::{DocScorer, LAST_ROW};
 use crate::error::{EsError, EsResult};
 use crate::phrasematch::Repeats;
 use crate::text::Bm25;
@@ -110,8 +110,19 @@ pub(crate) struct PhraseScorer<'a> {
     cost: u64,
     doc: u32,
     freq: f32,
+    /// `doc` was found to have the phrase (else only its words are there)
+    confirmed: bool,
     pos: Vec<Vec<u32>>,
     err: Option<EsError>,
+    /// every word at its place (slop 0, no prefix): a row has the phrase at most as often as any word of it
+    exact: bool,
+    looks: Vec<Look>,
+    /// scores at or below this are not wanted; the rows up to `end` may have others
+    thr: Option<f32>,
+    end: Option<u32>,
+    /// positions of the phrase by how often their words are in the row, and where the phrase may begin there
+    by_freq: Vec<usize>,
+    starts: Vec<i64>,
 }
 
 impl<'a> PhraseScorer<'a> {
@@ -170,8 +181,15 @@ impl<'a> PhraseScorer<'a> {
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| (df(i), i));
         let cost = df(order[0]);
-        let mut s = PhraseScorer {
+        Ok(PhraseScorer {
             pos: vec![Vec::new(); n],
+            exact: slop == 0 && any.is_none(),
+            looks: cs.iter().map(|_| Look::default()).collect(),
+            thr: None,
+            end: None,
+            by_freq: (0..word.len()).collect(),
+            starts: Vec::new(),
+            confirmed: false,
             cs,
             any,
             cost,
@@ -185,9 +203,7 @@ impl<'a> PhraseScorer<'a> {
             doc: 0,
             freq: 0.0,
             err: None,
-        };
-        s.doc = 0;
-        Ok(s)
+        })
     }
 
     /// Moves to the first match from row `from` on.
@@ -222,6 +238,9 @@ impl<'a> PhraseScorer<'a> {
 
     /// The frequency of the phrase in the row every word is at.
     fn freq_here(&mut self) -> EsResult<f32> {
+        if self.exact && self.word.len() > 1 && !self.may_be_here()? {
+            return Ok(0.0);
+        }
         for (p, c) in self.pos.iter_mut().zip(&mut self.cs) {
             c.positions(p)?;
         }
@@ -241,10 +260,98 @@ impl<'a> PhraseScorer<'a> {
         })
     }
 
-    /// The first document `>= target` where every term is and the positions form the phrase.
-    fn find(&mut self, mut target: u32) -> u32 {
+    /// Whether an exact phrase is in the row, by the words with the fewest positions first: the many positions of a
+    /// common word are read only where the others stand together.
+    fn may_be_here(&mut self) -> EsResult<bool> {
+        let (cs, word) = (&self.cs, &self.word);
+        self.by_freq.sort_by_key(|&j| (cs[word[j]].freq(), word[j]));
+        self.starts.clear();
+        let mut read = usize::MAX;
+        for (n, &j) in self.by_freq.iter().enumerate() {
+            let (w, off) = (self.word[j], self.offs[j] as i64);
+            if w != read {
+                self.cs[w].positions(&mut self.pos[w])?;
+                read = w;
+            }
+            let pos = &self.pos[w];
+            if n == 0 {
+                self.starts.extend(pos.iter().map(|&p| p as i64 - off));
+            } else {
+                // (both ascend)
+                let mut at = 0;
+                self.starts.retain(|s| {
+                    let p = s + off;
+                    at += pos[at..].partition_point(|&x| (x as i64) < p);
+                    pos.get(at).is_some_and(|&x| x as i64 == p)
+                });
+            }
+            if self.starts.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The first row `>= target` in a range whose bound is above the threshold.
+    fn in_range(&mut self, mut target: u32, thr: f32) -> u32 {
+        while self.end.is_none_or(|e| target > e) {
+            crate::util::paced(self.cs.len());
+            let lead = self.order[0];
+            let mut end = self.looks[lead].group_end(&self.cs[lead], target);
+            if self.range_bound(target, end) > thr {
+                end = self.looks[lead].block_end(&self.cs[lead], target);
+                if self.range_bound(target, end) > thr {
+                    self.end = Some(end);
+                    return target;
+                }
+            }
+            if end >= LAST_ROW {
+                return NO_MORE;
+            }
+            target = end + 1;
+        }
+        target
+    }
+
+    /// An upper bound of the scores in `target..=end`: of the word that allows least.
+    fn range_bound(&mut self, target: u32, end: u32) -> f32 {
+        if !self.exact {
+            return self.sim.max();
+        }
+        let mut least = f32::INFINITY;
+        for (l, c) in self.looks.iter_mut().zip(&self.cs) {
+            least = least.min(l.bound_upto(c, self.sim, self.sim.max(), target, end));
+        }
+        least
+    }
+
+    /// The first row `>= target` that has the phrase, and above the threshold if there is one.
+    fn find(&mut self, target: u32) -> u32 {
+        let mut row = self.approx(target);
+        while row != NO_MORE {
+            self.doc = row;
+            if self.thr.is_none_or(|t| self.bound_here() > t) && self.confirm() {
+                return row;
+            }
+            if self.err.is_some() {
+                return NO_MORE;
+            }
+            row = self.approx(row + 1);
+        }
+        NO_MORE
+    }
+
+    /// The first row `>= target` where every word is.
+    fn approx(&mut self, mut target: u32) -> u32 {
+        self.confirmed = false;
+        if self.err.is_some() {
+            return NO_MORE;
+        }
         'outer: loop {
             crate::util::paced(1 + self.word.len());
+            if let Some(thr) = self.thr {
+                target = self.in_range(target, thr);
+            }
             if target == NO_MORE {
                 return NO_MORE;
             }
@@ -261,19 +368,7 @@ impl<'a> PhraseScorer<'a> {
                     continue 'outer;
                 }
             }
-            // every term is in `target`: match the positions
-            let fr = match self.freq_here() {
-                Ok(f) => f,
-                Err(e) => {
-                    self.err = Some(e);
-                    return NO_MORE;
-                }
-            };
-            if fr > 0.0 {
-                self.freq = fr;
-                return target;
-            }
-            target += 1;
+            return target;
         }
     }
 }
@@ -305,6 +400,52 @@ impl DocScorer for PhraseScorer<'_> {
 
     fn max_score(&self) -> f32 {
         self.sim.max()
+    }
+
+    fn set_min_competitive(&mut self, thr: f32) {
+        self.thr = Some(thr).filter(|_| self.exact);
+    }
+
+    fn block_end(&mut self, target: u32) -> u32 {
+        match (self.exact, self.order[0]) {
+            (true, l) => self.looks[l].block_end(&self.cs[l], target),
+            _ => LAST_ROW,
+        }
+    }
+
+    fn group_end(&mut self, target: u32) -> u32 {
+        match (self.exact, self.order[0]) {
+            (true, l) => self.looks[l].group_end(&self.cs[l], target),
+            _ => LAST_ROW,
+        }
+    }
+
+    fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
+        self.range_bound(target, end)
+    }
+
+    fn approach(&mut self, target: u32) -> u32 {
+        if self.doc < target {
+            self.doc = self.approx(target);
+        }
+        self.doc
+    }
+
+    fn bound_here(&mut self) -> f32 {
+        match self.cs.iter().map(|c| c.freq()).min() {
+            Some(f) if self.exact && self.doc != NO_MORE => self.sim.score(f as f32, self.norms[self.doc as usize]),
+            _ => self.sim.max(),
+        }
+    }
+
+    fn confirm(&mut self) -> bool {
+        if !self.confirmed && self.err.is_none() {
+            match self.freq_here() {
+                Ok(f) => (self.freq, self.confirmed) = (f, f > 0.0),
+                Err(e) => self.err = Some(e),
+            }
+        }
+        self.confirmed
     }
 
     fn cost(&self) -> u64 {

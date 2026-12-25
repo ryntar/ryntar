@@ -109,6 +109,11 @@ pub trait Clause: Send + Sync {
     fn min_rows(&self) -> u64 {
         0
     }
+    /// The number of matches that are not in `deletes`, where the clause can tell it without a bitmap of them.
+    fn count(&self, _deletes: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+        Ok(None)
+    }
+
     /// Short name of the physical clause (profiles, tests).
     #[cfg_attr(not(test), allow(dead_code))] // (used by tests: they name the clause they report)
     fn name(&self) -> &'static str;

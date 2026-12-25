@@ -9,9 +9,12 @@
 //!     (`delta` = doc − previous doc − 1, the first doc as is);
 //!   - `df >= 128`: a skip table, per block of 128 documents [`SKIP_BYTES`] bytes: last doc `u32`, offset of the
 //!     block after the table `u32`, offset of the block's positions in the term's positions `u64`, maximum
-//!     frequency `u32`, minimum norm `u8`, 3 bytes padding; then the blocks: doc delta width `u8`, frequency
+//!     frequency `u32`, minimum norm `u8`, 1 when the bounds below are there `u8`, 2 bytes padding; then the blocks: doc delta width `u8`, frequency
 //!     width `u8`, the doc deltas bit-packed (`delta` as above, against the last doc of the previous block), the
-//!     frequencies − 1 bit-packed (width 0: every frequency is 1);
+//!     frequencies − 1 bit-packed (width 0: every frequency is 1); after the last block the bounds (since 1.4.0;
+//!     readers before it do not look there): the mean length of a document the writer reckoned with `f32`, then per
+//!     block the frequency `u16` (65535: the maximum of the block) and the norm `u8` of its document that scores
+//!     best with that mean, then the same per [`GROUP`] blocks, the frequency as `u32`;
 //! - positions, per term, per document in doc order: the first position, then the deltas, as vints (the gap
 //!   between the values of an array is `POSITION_GAP` = 100, as before);
 //! - dictionary: blocks of [`DICT_BLOCK`] terms, front-coded: per term `vint(shared prefix)`, `vint(suffix
@@ -25,6 +28,7 @@
 //! trailer is longer than that), which the reader checks once per block.
 
 use crate::error::{EsError, EsResult};
+use crate::text::Bm25;
 use rdb_common::sync::Arc;
 use rdb_format::storage::{Mapped, Storage, StorageWrite};
 use roaring::RoaringBitmap;
@@ -36,6 +40,10 @@ pub const BLOCK: usize = 128;
 /// Terms per dictionary block.
 pub const DICT_BLOCK: usize = 32;
 const SKIP_BYTES: usize = 24;
+/// Blocks that have a bound together.
+pub const GROUP: usize = 32;
+const BOUND_BYTES: usize = 3;
+const GROUP_BYTES: usize = 5;
 const TRAILER: usize = 8 + 11 * 8 + 8;
 /// No (more) document.
 pub const NO_MORE: u32 = u32::MAX;
@@ -176,6 +184,25 @@ pub fn encode_positions(pos: &[u32], out: &mut Vec<u8>) {
 
 // ------------------------------------------------------------------------------------------ writer
 
+/// The document of a block or of a group that scores best for its frequency and norm.
+#[derive(Clone, Copy, Default)]
+struct Best {
+    tf: f32,
+    freq: u32,
+    norm: u8,
+}
+
+impl Best {
+    #[inline]
+    fn or(self, o: Best) -> Best {
+        if o.tf > self.tf {
+            o
+        } else {
+            self
+        }
+    }
+}
+
 /// The postings of the term being written.
 #[derive(Default)]
 struct TermState {
@@ -188,10 +215,26 @@ struct TermState {
     prev: Option<u32>,
     blocks: Vec<u8>,
     skips: Vec<u8>,
+    /// the bounds of the blocks and of the groups written so far, and what the next ones are made of
+    bounds: Vec<u8>,
+    groups: Vec<u8>,
+    in_group: usize,
+    group: Best,
     /// positions offset (relative to the term's) of the block being filled
     block_pos: u64,
     /// positions bytes of the term written so far
     pos_len: u64,
+}
+
+impl TermState {
+    fn end_group(&mut self) {
+        if self.in_group > 0 {
+            self.groups.extend_from_slice(&self.group.freq.to_le_bytes());
+            self.groups.push(self.group.norm);
+            self.group = Best::default();
+            self.in_group = 0;
+        }
+    }
 }
 
 /// Streaming writer of a v3 text index: terms in byte order, each term's documents ascending.
@@ -235,6 +278,8 @@ pub struct TextWriter<'a> {
     sum_ttf: u64,
     scratch: Vec<u32>,
     vbuf: Vec<u8>,
+    /// the tokens of a document of the field, on the average
+    avgdl: f32,
 }
 
 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -290,6 +335,18 @@ impl<'a> TextWriter<'a> {
             sum_ttf: 0,
             scratch: Vec::with_capacity(BLOCK),
             vbuf: Vec::new(),
+            avgdl: {
+                // (a norm stands for the lengths up to the next one: the middle of them; any mean gives true bounds, one
+                // near that of the searches gives close ones)
+                let len = |n: u8| match n {
+                    0 => 0.0,
+                    u8::MAX => crate::text::byte4_to_int(n) as f64,
+                    n => (crate::text::byte4_to_int(n) as f64 + crate::text::byte4_to_int(n + 1) as f64 - 1.0) / 2.0,
+                };
+                let sum: f64 = norms.iter().map(|&n| len(n)).sum();
+                let docs = norms.iter().filter(|n| **n > 0).count();
+                ((sum / docs.max(1) as f64) as f32).max(1.0)
+            },
         };
         w.main_put(MAGIC)?;
         w.norms_off = w.main_len;
@@ -345,6 +402,10 @@ impl<'a> TextWriter<'a> {
         c.prev = None;
         c.blocks.clear();
         c.skips.clear();
+        c.bounds.clear();
+        c.groups.clear();
+        c.in_group = 0;
+        c.group = Best::default();
         c.block_pos = 0;
         c.pos_len = 0;
     }
@@ -386,18 +447,34 @@ impl<'a> TextWriter<'a> {
         let dw = width(s.iter().copied().max().unwrap_or(0));
         let max_f = c.freqs.iter().copied().max().unwrap_or(1);
         let fw = width(max_f - 1);
-        let min_norm = c
-            .docs
-            .iter()
-            .map(|&d| self.norms.get(d as usize).copied().unwrap_or(0))
-            .min()
-            .unwrap_or(0);
+        let mut min_norm = u8::MAX;
+        let mut best = Best::default();
+        for (&d, &f) in c.docs.iter().zip(&c.freqs) {
+            let n = self.norms.get(d as usize).copied().unwrap_or(0);
+            min_norm = min_norm.min(n);
+            best = best.or(Best {
+                tf: f as f32 * Bm25::inv_norm(self.avgdl, n),
+                freq: f,
+                norm: n,
+            });
+        }
+        if c.bounds.is_empty() {
+            c.bounds.extend_from_slice(&self.avgdl.to_le_bytes());
+        }
+        c.bounds
+            .extend_from_slice(&(best.freq.min(u16::MAX as u32) as u16).to_le_bytes());
+        c.bounds.push(best.norm);
+        c.group = c.group.or(best);
+        c.in_group += 1;
+        if c.in_group == GROUP {
+            c.end_group();
+        }
         let last = c.docs[n - 1];
         c.skips.extend_from_slice(&last.to_le_bytes());
         c.skips.extend_from_slice(&(c.blocks.len() as u32).to_le_bytes());
         c.skips.extend_from_slice(&c.block_pos.to_le_bytes());
         c.skips.extend_from_slice(&max_f.to_le_bytes());
-        c.skips.extend_from_slice(&[min_norm, 0, 0, 0]);
+        c.skips.extend_from_slice(&[min_norm, 1, 0, 0]);
         c.blocks.push(dw as u8);
         c.blocks.push(fw as u8);
         pack32(&mut c.blocks, s, dw);
@@ -438,12 +515,13 @@ impl<'a> TextWriter<'a> {
             if !self.cur.docs.is_empty() {
                 self.end_block();
             }
-            let skips = std::mem::take(&mut self.cur.skips);
-            let blocks = std::mem::take(&mut self.cur.blocks);
-            self.main_put(&skips)?;
-            self.main_put(&blocks)?;
-            self.cur.skips = skips;
-            self.cur.blocks = blocks;
+            self.cur.end_group();
+            let cur = std::mem::take(&mut self.cur);
+            self.main_put(&cur.skips)?;
+            self.main_put(&cur.blocks)?;
+            self.main_put(&cur.bounds)?;
+            self.main_put(&cur.groups)?;
+            self.cur = cur;
         }
         // dictionary entry
         let first = self.in_block == 0;
@@ -926,6 +1004,9 @@ pub struct PostingsCursor<'a> {
     /// bounds of a term without skip table (one block)
     one_max_freq: u32,
     one_min_norm: u8,
+    /// where the bounds of the blocks and of the groups are, when the file has them
+    bounds: Option<(usize, usize)>,
+    mean: f32,
     bad: bool,
 }
 
@@ -952,12 +1033,28 @@ impl<'a> PostingsCursor<'a> {
             last_pos_at: ti.pos as usize,
             one_max_freq: 0,
             one_min_norm: 0,
+            bounds: None,
+            mean: 1.0,
             bad: false,
         };
         if c.blocked {
             c.blocks_at = c.skip_at + c.nb * SKIP_BYTES;
             if c.blocks_at > f.pos_off as usize {
                 return Err(corrupt(&f.path, "skip table"));
+            }
+            if b[c.skip_at + 21] == 1 {
+                let last = c.skip_at + (c.nb - 1) * SKIP_BYTES;
+                let at = c.blocks_at + rd_u32(b, last + 4) as usize;
+                let n = c.df as usize - (c.nb - 1) * BLOCK;
+                let end = b
+                    .get(at..at + 2)
+                    .map(|w| at + 2 + packed_len(n, w[0] as u32) + packed_len(n, w[1] as u32));
+                let groups = end.map(|e| e + 4 + c.nb * BOUND_BYTES);
+                let whole = |g: &usize| g + c.nb.div_ceil(GROUP) * GROUP_BYTES <= f.pos_off as usize;
+                let groups = groups.filter(whole).ok_or_else(|| corrupt(&f.path, "bounds"))?;
+                let blocks = groups - c.nb * BOUND_BYTES;
+                c.bounds = Some((blocks, groups));
+                c.mean = f32::from_bits(rd_u32(b, blocks - 4));
             }
             c.load_block(0);
         } else {
@@ -998,6 +1095,11 @@ impl<'a> PostingsCursor<'a> {
 
     /// Decodes block `k` (of a term with a skip table) and moves to its first document.
     fn load_block(&mut self, k: usize) {
+        self.load::<true>(k)
+    }
+
+    /// `FREQS` false: without the frequencies, for who only wants the documents.
+    fn load<const FREQS: bool>(&mut self, k: usize) {
         let b = self.b;
         let e = self.skip_at + k * SKIP_BYTES;
         let doc_off = rd_u32(b, e + 4) as usize;
@@ -1023,15 +1125,17 @@ impl<'a> PostingsCursor<'a> {
         }
         let (dw, fw) = (b[at] as u32, b[at + 1] as u32);
         unpack32(b, at + 2, dw, &mut self.docs[..n]);
-        unpack32(b, at + 2 + packed_len(n, dw), fw, &mut self.freqs[..n]);
+        if FREQS {
+            unpack32(b, at + 2 + packed_len(n, dw), fw, &mut self.freqs[..n]);
+            for x in &mut self.freqs[..n] {
+                *x += 1;
+            }
+        }
         let mut d = base.wrapping_add(self.docs[0]);
         self.docs[0] = d;
         for j in 1..n {
             d = d.wrapping_add(1).wrapping_add(self.docs[j]);
             self.docs[j] = d;
-        }
-        for x in &mut self.freqs[..n] {
-            *x += 1;
         }
         if d != rd_u32(b, e) || d >= self.f.rows {
             self.fail();
@@ -1221,6 +1325,94 @@ impl<'a> PostingsCursor<'a> {
         (rd_u32(self.b, e), rd_u32(self.b, e + 16), self.b[e + 20])
     }
 
+    /// Whether the file has the bounds of blocks and of groups of [`GROUP`] blocks.
+    #[inline]
+    pub fn has_bounds(&self) -> bool {
+        self.bounds.is_some()
+    }
+
+    /// The last document of block `k` (of a term with a skip table).
+    #[inline]
+    pub fn last_of(&self, k: usize) -> u32 {
+        match self.blocked {
+            true => rd_u32(self.b, self.skip_at + k * SKIP_BYTES),
+            false => self.docs[self.n.max(1) - 1],
+        }
+    }
+
+    /// The first block from `k` on (`k` is the cursor's block or a later one) with a document `>= target`; the number of
+    /// blocks when there is none.
+    #[inline]
+    pub fn block_with(&self, mut k: usize, target: u32) -> usize {
+        let (mut step, nb) = (1, self.nb);
+        if k >= nb || self.last_of(k) >= target {
+            return k;
+        }
+        while k + step < nb && self.last_of(k + step) < target {
+            k += step;
+            step *= 2;
+        }
+        // (`k` ends before the target, `hi` does not or is past the end)
+        let mut hi = (k + step).min(nb);
+        let mut lo = k + 1;
+        while lo < hi {
+            let m = (lo + hi) / 2;
+            match self.last_of(m) < target {
+                true => lo = m + 1,
+                false => hi = m,
+            }
+        }
+        lo
+    }
+
+    /// An upper bound of the scores `sim` gives the documents of block `k`.
+    #[inline]
+    pub fn block_bound(&self, k: usize, sim: &Bm25) -> f32 {
+        let Some((at, _)) = self.bounds else {
+            let (_, max, least) = self.block_info(k);
+            return sim.score(max as f32, least);
+        };
+        let p = &self.b[at + k * BOUND_BYTES..][..BOUND_BYTES];
+        let freq = match u16::from_le_bytes([p[0], p[1]]) {
+            u16::MAX => self.block_info(k).1,
+            f => f as u32,
+        };
+        sim.bound(freq as f32, p[2], self.mean)
+    }
+
+    /// [`PostingsCursor::block_bound`] of the blocks of group `g`, where the file has it.
+    #[inline]
+    pub fn group_bound(&self, g: usize, sim: &Bm25) -> Option<f32> {
+        let at = self.bounds?.1 + g * GROUP_BYTES;
+        Some(sim.bound(rd_u32(self.b, at) as f32, self.b[at + 4], self.mean))
+    }
+
+    /// Sets bit `d - base` of `words` for the current document and the later ones before `hi`, where the cursor then is.
+    /// (It is good for nothing else after that: the frequencies are not read.)
+    pub fn set_bits(&mut self, base: u32, hi: u32, words: &mut [u64]) {
+        while self.doc < hi {
+            let docs = &self.docs[self.i..self.n];
+            let whole = docs[docs.len() - 1] < hi;
+            let k = if whole {
+                docs.len()
+            } else {
+                docs.partition_point(|&d| d < hi)
+            };
+            for &d in &docs[..k] {
+                let at = d - base;
+                words[(at / 64) as usize] |= 1 << (at % 64);
+            }
+            if !whole {
+                self.i += k;
+                self.doc = self.docs[self.i];
+            } else if self.blocked && self.blk + 1 < self.nb {
+                self.load::<false>(self.blk + 1);
+            } else {
+                self.doc = NO_MORE;
+            }
+        }
+    }
+
     /// Adds the current and all later documents to `out` (the cursor ends exhausted).
     pub fn add_all(&mut self, out: &mut Vec<u32>) {
         while self.doc != NO_MORE {
@@ -1234,6 +1426,84 @@ impl<'a> PostingsCursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bound of a block and of a group is what its best document scores at least, and not much more; the rows found by
+    /// bits are those found one by one.
+    #[test]
+    fn bounds_hold_for_every_document() {
+        let rows = 40_000u32;
+        let mut x = 11u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let norms: Vec<u8> = (0..rows).map(|_| 1 + rnd(50) as u8).collect();
+        let present: RoaringBitmap = (0..rows).collect();
+        let st = rdb_format::storage::MemStorage::new();
+        let mut w = TextWriter::create(&st, "x", &norms, &present, false).unwrap();
+        // (one in `every`, the last term with frequencies above what a pair holds)
+        let of: Vec<(u64, u64)> = vec![(1, 5), (3, 40), (7, 2), (200, 9), (310, 9), (5000, 3), (2, 700)];
+        let mut all: Vec<Vec<(u32, u32)>> = Vec::new();
+        for (t, &(every, most)) in of.iter().enumerate() {
+            w.start_term(format!("t{t}").as_bytes());
+            let mut docs = Vec::new();
+            for d in 0..rows {
+                if rnd(every) == 0 {
+                    let upto = 1 + rnd(most);
+                    let f = 1 + rnd(upto) as u32;
+                    let mut pb = Vec::new();
+                    encode_positions(&(0..f).collect::<Vec<_>>(), &mut pb);
+                    w.add_doc(d, f, &pb).unwrap();
+                    docs.push((d, f));
+                }
+            }
+            w.finish_term().unwrap();
+            all.push(docs);
+        }
+        let ttf = w.sum_ttf();
+        w.finish(rows as u64, ttf).unwrap();
+        let f = TextFile::open(&st, "x").unwrap().unwrap();
+        // (the mean of the writer, a little off it, and far off)
+        for mean in [30u64, 31, 29, 60, 9] {
+            let sim = Bm25::new(1.0, 1.0, 1, mean);
+            for (t, docs) in all.iter().enumerate() {
+                let ti = f.find(format!("t{t}").as_bytes()).unwrap().unwrap();
+                let c = f.postings(&ti).unwrap();
+                assert_eq!(c.has_bounds(), docs.len() >= BLOCK, "{t}");
+                let of = |d: &[(u32, u32)]| {
+                    d.iter()
+                        .map(|&(d, f)| sim.score(f as f32, norms[d as usize]))
+                        .fold(0f32, f32::max)
+                };
+                let mut loose = 0f64;
+                for (k, d) in docs.chunks(BLOCK).enumerate() {
+                    assert_eq!(c.last_of(k), d[d.len() - 1].0);
+                    let (bound, best) = (c.block_bound(k, &sim), of(d));
+                    assert!(bound >= best, "{t} {k}: {bound} {best}");
+                    loose = loose.max((bound / best) as f64);
+                }
+                assert!(
+                    !c.has_bounds() || mean.abs_diff(30) > 1 || loose < 1.02,
+                    "{t} {mean}: {loose}"
+                );
+                for (g, d) in docs.chunks(BLOCK * GROUP).enumerate().filter(|_| c.has_bounds()) {
+                    assert!(c.group_bound(g, &sim).unwrap() >= of(d), "{t} {g}");
+                }
+                for (lo, hi) in [(0, rows), (0, 1), (777, 21_003), (130, 131), (39_000, rows)] {
+                    let mut c = f.postings(&ti).unwrap();
+                    c.advance(lo);
+                    let mut words = vec![0u64; rows as usize / 64 + 1];
+                    c.set_bits(0, hi, &mut words);
+                    let got: Vec<u32> = (0..rows)
+                        .filter(|d| words[*d as usize / 64] >> (d % 64) & 1 == 1)
+                        .collect();
+                    let want: Vec<u32> = docs.iter().map(|d| d.0).filter(|d| (lo..hi).contains(d)).collect();
+                    assert_eq!(got, want, "{t} {lo}..{hi}");
+                    assert_eq!(c.doc(), docs.iter().map(|d| d.0).find(|d| *d >= hi).unwrap_or(NO_MORE));
+                }
+            }
+        }
+    }
 
     /// The bytes of an index file are pinned, for one whose positions and dictionary fit in memory and for one
     /// that goes through the scratch files (over 1 MB of each).

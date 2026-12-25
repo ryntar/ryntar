@@ -9,10 +9,10 @@
 //!   `term_res` computes them, and block-max skipping once a top-k collector says which score is competitive.
 
 use super::clause::{BitSink, Clause, Est, Verifier, Within};
-use super::wand::DocScorer;
+use super::wand::{DocScorer, LAST_ROW};
 use crate::error::{EsError, EsResult};
 use crate::text::{Bm25, TextField};
-use crate::textfmt::{PostingsCursor, TermInfo, NO_MORE};
+use crate::textfmt::{PostingsCursor, TermInfo, GROUP, NO_MORE};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 
@@ -201,6 +201,75 @@ impl Clause for TextTermLeaf {
     }
 }
 
+/// A look at the bounds of a term's postings ahead of its cursor. The rows asked for ascend.
+#[derive(Default)]
+pub(crate) struct Look {
+    /// the block of the row last asked for (the cursor's or a later one), and its bound once known
+    block: usize,
+    bound: Option<f32>,
+}
+
+impl Look {
+    /// The block that has the first row `>= target`; the number of blocks when there is none.
+    #[inline]
+    fn at(&mut self, c: &PostingsCursor, target: u32) -> usize {
+        let k = c.block_with(self.block.max(c.block()), target);
+        if k != self.block {
+            self.block = k;
+            self.bound = None;
+        }
+        k
+    }
+
+    #[inline]
+    pub(crate) fn block_end(&mut self, c: &PostingsCursor, target: u32) -> u32 {
+        match self.at(c, target) {
+            k if k < c.blocks() => c.last_of(k),
+            _ => LAST_ROW,
+        }
+    }
+
+    pub(crate) fn group_end(&mut self, c: &PostingsCursor, target: u32) -> u32 {
+        match self.at(c, target) {
+            k if k < c.blocks() => c.last_of((k / GROUP * GROUP + GROUP).min(c.blocks()) - 1),
+            _ => LAST_ROW,
+        }
+    }
+
+    /// The greatest score of a row in `target..=end`; `max`: of any row.
+    #[inline]
+    pub(crate) fn bound_upto(&mut self, c: &PostingsCursor, sim: &Bm25, max: f32, target: u32, end: u32) -> f32 {
+        let (k, nb) = (self.at(c, target), c.blocks());
+        if k >= nb {
+            return 0.0;
+        }
+        if c.last_of(k) >= end {
+            return *self.bound.get_or_insert_with(|| c.block_bound(k, sim));
+        }
+        Self::over(c, sim, max, k, c.block_with(k, end).min(nb - 1))
+    }
+
+    fn over(c: &PostingsCursor, sim: &Bm25, max: f32, mut k: usize, last: usize) -> f32 {
+        if !c.has_bounds() && last - k > GROUP {
+            return max;
+        }
+        let mut b = 0f32;
+        while k <= last {
+            // (a few blocks of a group by themselves, more by the bound of the group)
+            let stop = (k / GROUP * GROUP + GROUP).min(last + 1);
+            match Some(k / GROUP)
+                .filter(|_| stop - k > 4)
+                .and_then(|g| c.group_bound(g, sim))
+            {
+                Some(g) => b = b.max(g),
+                None => (k..stop).for_each(|k| b = b.max(c.block_bound(k, sim))),
+            }
+            k = stop;
+        }
+        b
+    }
+}
+
 /// BM25 scores of one term's postings (the legacy `term_res` arithmetic).
 pub(crate) struct TermScorer<'a> {
     c: PostingsCursor<'a>,
@@ -211,16 +280,18 @@ pub(crate) struct TermScorer<'a> {
     thr: Option<f32>,
     /// the block the cursor may stay in (its bound is above the threshold)
     checked_block: usize,
+    look: Look,
 }
 
 impl<'a> TermScorer<'a> {
     pub(crate) fn new(t: &'a TermDocs, sim: &'a Bm25) -> EsResult<TermScorer<'a>> {
         let c = t.cursor()?;
-        let mut max = 0f32;
-        for b in 0..c.blocks() {
-            let (_, mf, mn) = c.block_info(b);
-            max = max.max(sim.score(mf as f32, mn));
-        }
+        let max = match c.has_bounds() {
+            true => {
+                (0..c.blocks().div_ceil(GROUP)).fold(0f32, |m, g| m.max(c.group_bound(g, sim).unwrap_or(sim.max())))
+            }
+            false => (0..c.blocks()).fold(0f32, |m, b| m.max(c.block_bound(b, sim))),
+        };
         Ok(TermScorer {
             c,
             sim,
@@ -228,6 +299,7 @@ impl<'a> TermScorer<'a> {
             max,
             thr: None,
             checked_block: usize::MAX,
+            look: Look::default(),
         })
     }
 
@@ -248,8 +320,11 @@ impl<'a> TermScorer<'a> {
         let Some(thr) = self.thr else { return self.c.doc() };
         let nb = self.c.blocks();
         while k < nb {
-            let (_, mf, mn) = self.c.block_info(k);
-            if self.sim.score(mf as f32, mn) > thr {
+            if k % GROUP == 0 && self.c.group_bound(k / GROUP, self.sim).is_some_and(|b| b <= thr) {
+                k += GROUP;
+                continue;
+            }
+            if self.c.block_bound(k, self.sim) > thr {
                 break;
             }
             k += 1;
@@ -259,8 +334,7 @@ impl<'a> TermScorer<'a> {
         }
         if k > self.c.block() {
             // the first document of block `k` is the one after the last of block `k - 1`
-            let (prev_last, _, _) = self.c.block_info(k - 1);
-            self.c.advance(prev_last + 1);
+            self.c.advance(self.c.last_of(k - 1) + 1);
         }
         self.checked_block = k;
         self.c.doc()
@@ -306,6 +380,18 @@ impl DocScorer for TermScorer<'_> {
     fn set_min_competitive(&mut self, thr: f32) {
         self.thr = Some(thr);
         self.checked_block = usize::MAX;
+    }
+
+    fn block_end(&mut self, target: u32) -> u32 {
+        self.look.block_end(&self.c, target)
+    }
+
+    fn group_end(&mut self, target: u32) -> u32 {
+        self.look.group_end(&self.c, target)
+    }
+
+    fn bound_upto(&mut self, target: u32, end: u32) -> f32 {
+        self.look.bound_upto(&self.c, self.sim, self.max, target, end)
     }
 
     fn status(&self) -> EsResult<()> {
