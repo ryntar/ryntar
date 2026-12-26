@@ -1151,6 +1151,46 @@ fn conditions_joined_are_the_same() {
     assert!(answered > 2_000, "{answered}");
 }
 
+/// `TOP` keeps the first of all values in their order, those that are equal as they came, however they come; it takes no
+/// longer when each of them goes before all the others.
+#[test]
+fn top_of_many_values() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /tops",
+        r#"{"mappings":{"properties":{"v":{"type":"long"},"o":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..200)
+        .map(|d| {
+            let v: Vec<i64> = (0..1_000).map(|i| d * 1_000 + i).collect();
+            format!("{{\"index\":{{\"_id\":\"{d}\"}}}}\n{}\n", json!({"v": v, "o": d % 7}))
+        })
+        .collect();
+    good(&s, "POST /tops/_bulk?refresh=true", &docs);
+    let started = std::time::Instant::now();
+    for order in ["desc", "asc"] {
+        let r = esql(&s, &format!("FROM tops | STATS t = TOP(v, 100000, \"{order}\")")).unwrap();
+        let t = r[0][0].as_array().unwrap();
+        assert_eq!(t.len(), 100_000);
+        let want = |i: i64| if order == "desc" { 199_999 - i } else { i };
+        assert!(t.iter().zip(0..).all(|(v, i)| *v == json!(want(i))), "{order}");
+    }
+    // (22 s when it put each value into its place)
+    let took = started.elapsed();
+    assert!(took.as_secs() < 6, "{took:?}");
+    for most in [1, 2, 3, 30, 199, 200, 500] {
+        for order in ["desc", "asc"] {
+            let r = esql(&s, &format!("FROM tops | STATS t = TOP(o, {most}, \"{order}\")")).unwrap();
+            let mut all: Vec<i64> = (0..200).map(|d| d % 7).collect();
+            all.sort_by_key(|o| if order == "desc" { -o } else { *o });
+            all.truncate(most);
+            let want = if most == 1 { json!(all[0]) } else { json!(all) };
+            assert_eq!(r[0][0], want, "{most} {order}");
+        }
+    }
+}
+
 /// Thousands of conditions on one field are put into one without comparing each with all.
 #[test]
 fn many_conditions_become_one() {
