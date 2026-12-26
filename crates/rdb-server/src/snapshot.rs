@@ -1285,7 +1285,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
     if let Some(n) = cluster {
         missing_primaries(n, run)?;
     }
-    // (an index deleted meanwhile, which only `partial` allows, has no shards to offer)
+    // (an index deleted meanwhile, which only `partial` allows, is left out)
     for i in list {
         let mut shards = Vec::new();
         match (cluster, pins) {
@@ -1335,19 +1335,28 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                 }
             }
         }
-        let meta = match cluster {
+        let there = match cluster {
             Some(n) => match n.sm.get().indices.get(&i.name) {
-                Some(im) if im.uuid == i.uuid => Defined::Cluster(im.clone()),
-                _ => {
-                    return Err(snap_exc(
-                        &run.repo,
-                        &run.snap,
-                        &run.uuid,
-                        format!("index [{}] was deleted while the snapshot started", i.name),
-                    ))
-                }
+                Some(im) if im.uuid == i.uuid => Some(Defined::Cluster(im.clone())),
+                _ => None,
             },
-            None => local_meta(i)?,
+            None => match srv.cat().indices.get(&i.name) {
+                Some(x) if x.uuid == i.uuid => Some(local_meta(i)?),
+                _ => None,
+            },
+        };
+        let meta = match there {
+            Some(m) => m,
+            // (as in Elasticsearch: the others are what the snapshot is of)
+            None if run.partial => continue,
+            None => {
+                return Err(snap_exc(
+                    &run.repo,
+                    &run.snap,
+                    &run.uuid,
+                    format!("index [{}] was deleted while the snapshot started", i.name),
+                ))
+            }
         };
         let aliases: BTreeMap<String, J> = srv
             .cat()
@@ -2115,10 +2124,18 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let mut reg = Registered::new(srv, run.clone())?;
     repo::wait_no_gc(&*st, rname, snap)?;
     let ruuid = repo::ensure_repo_uuid(&*st)?;
-    if def["uuid"] != ruuid.as_str() {
-        let mut d = def.clone();
-        d["uuid"] = json!(ruuid);
-        crate::memgov::apart(|| save_repo(srv, rname, Some(d)))?;
+    // (since the snapshot is registered nobody changes the repository, but somebody may have before)
+    let mut now = repos(srv).remove(rname).ok_or_else(|| repo_missing(rname))?;
+    if (&now["type"], &now["settings"]) != (&def["type"], &def["settings"]) {
+        return Err(concurrent(
+            rname,
+            snap,
+            "the repository was changed while the snapshot started",
+        ));
+    }
+    if now["uuid"] != ruuid.as_str() {
+        now["uuid"] = json!(ruuid);
+        crate::memgov::apart(|| save_repo(srv, rname, Some(now)))?;
     }
     if global {
         doc["global"] = global_state(srv);
@@ -2140,6 +2157,11 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     // the moment of the snapshot is before the answer, whether or not the client waits for the end
     let pins = srv.node.get().map(|n| Pins::new(n.store.clone()));
     let copies = capture(srv, &run, &list, pins.as_ref())?;
+    if copies.len() < list.len() {
+        let taken: HashSet<&str> = copies.iter().map(|c| c.name.as_str()).collect();
+        locked(&run.shards).retain(|s| taken.contains(s.index.as_str()));
+        doc["indices"] = json!(copies.iter().map(|c| &c.name).collect::<Vec<_>>());
+    }
     drop(list);
     if wait {
         let res = crate::memgov::guarded(|| finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc));

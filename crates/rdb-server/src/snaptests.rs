@@ -220,6 +220,56 @@ impl ObjectStore for Dying {
     }
 }
 
+/// A store that calls `before` with the name of every object that is about to be written.
+struct Watched {
+    inner: Arc<dyn ObjectStore>,
+    before: Box<dyn Fn(&str) + Send + Sync>,
+}
+
+impl ObjectStore for Watched {
+    fn put(&self, n: &str, d: &[u8]) -> EsResult<()> {
+        (self.before)(n);
+        self.inner.put(n, d)
+    }
+    fn get(&self, n: &str) -> EsResult<Option<Vec<u8>>> {
+        self.inner.get(n)
+    }
+    fn list(&self, p: &str) -> EsResult<Vec<String>> {
+        self.inner.list(p)
+    }
+    fn delete(&self, n: &str) -> EsResult<()> {
+        self.inner.delete(n)
+    }
+    fn describe(&self) -> String {
+        "watched".into()
+    }
+    fn put_if_absent(&self, n: &str, d: &[u8]) -> EsResult<bool> {
+        (self.before)(n);
+        self.inner.put_if_absent(n, d)
+    }
+    fn head(&self, n: &str) -> EsResult<Option<u64>> {
+        self.inner.head(n)
+    }
+    fn put_stream(&self, n: &str, r: &mut dyn Read, len: u64) -> EsResult<()> {
+        (self.before)(n);
+        self.inner.put_stream(n, r, len)
+    }
+}
+
+/// A store whose files of segments are written only while the gate is open.
+fn gated(inner: Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<AtomicBool>) {
+    let open = Arc::new(AtomicBool::new(false));
+    let gate = open.clone();
+    let before = Box::new(move |n: &str| {
+        let end = Instant::now() + Duration::from_secs(120);
+        while n.starts_with("blobs/") && !gate.load(Ordering::SeqCst) {
+            assert!(Instant::now() < end, "nobody opened the gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    (Arc::new(Watched { inner, before }), open)
+}
+
 /// Makes every marker and lock of a repository look old, as after a quarter of an hour.
 fn age(st: &dyn ObjectStore) {
     for n in st.list("").unwrap() {
@@ -865,16 +915,13 @@ fn a_snapshot_is_one_moment_of_the_shard() {
 fn files_stay_until_they_are_copied() {
     let (d, rd) = (Dir::new("pin"), Dir::new("repo"));
     let s = server(&d.0);
-    let reg = Reg::new(fs(&rd.0));
-    let mut def = reg.def();
-    good(&s, "PUT", "/_snapshot/r", def.clone());
+    let (st, gate) = gated(fs(&rd.0));
+    let reg = Reg::new(st);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
     bulk(&s, "a", 0..2000, "one");
     good(&s, "POST", "/a/_refresh", J::Null);
     bulk(&s, "a", 2000..2500, "one");
     let want = contents(&s, "a");
-    // slow enough to outlive what follows
-    def["settings"]["max_snapshot_bytes_per_sec"] = json!("100kb");
-    good(&s, "PUT", "/_snapshot/r", def);
     good(&s, "PUT", "/_snapshot/r/s", json!({"partial": true}));
     bulk(&s, "a", 0..300, "two");
     good(&s, "POST", "/a/_forcemerge?max_num_segments=1", J::Null);
@@ -891,6 +938,7 @@ fn files_stay_until_they_are_copied() {
         .ends_with("already in-progress"));
     // `partial` allows the deletion
     good(&s, "DELETE", "/a", J::Null);
+    gate.store(true, Ordering::SeqCst);
     let end = Instant::now() + Duration::from_secs(60);
     while states(&s, "r")["s"] == "IN_PROGRESS" {
         assert!(Instant::now() < end);
@@ -904,7 +952,7 @@ fn files_stay_until_they_are_copied() {
 fn deleting_a_running_snapshot_aborts_it() {
     let (d, d2, rd) = (Dir::new("abort"), Dir::new("abort2"), Dir::new("repo"));
     let (s, other) = (server(&d.0), server(&d2.0));
-    let st = fs(&rd.0);
+    let (st, gate) = gated(fs(&rd.0));
     let reg = Reg::new(st.clone());
     let mut def = reg.def();
     def["settings"]["max_snapshot_bytes_per_sec"] = json!("20kb");
@@ -912,8 +960,10 @@ fn deleting_a_running_snapshot_aborts_it() {
     good(&other, "PUT", "/_snapshot/r", def);
     bulk(&s, "a", 0..3000, "one");
     for by in [&s, &other] {
+        gate.store(false, Ordering::SeqCst);
         good(&s, "PUT", "/_snapshot/r/s", J::Null);
         assert_eq!(bad(&s, "DELETE", "/a", J::Null).1, "snapshot_in_progress_exception");
+        gate.store(true, Ordering::SeqCst);
         let t = Instant::now();
         good(by, "DELETE", "/_snapshot/r/s", J::Null);
         assert!(t.elapsed() < Duration::from_secs(20));
@@ -1034,12 +1084,9 @@ fn a_restarted_server_removes_what_it_left() {
         st.put("blobs/u~u1_0_seg-1.seg", b"x").unwrap();
     }
     let s = server(&d.0);
-    rdb_common::thread::spawn(move || crate::snapshot::janitor(&s, &AtomicBool::new(false)));
-    let end = Instant::now() + Duration::from_secs(30);
-    while st.head("snap-x.json").unwrap().is_some() {
-        assert!(Instant::now() < end);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // (without a cluster it ends after its first round)
+    crate::snapshot::janitor(&s, &AtomicBool::new(false));
+    assert_eq!(st.head("snap-x.json").unwrap(), None);
     // the marker of another server may be alive: it stays, and so do the files
     assert!(st.head("snap-y.json").unwrap().is_some());
     assert_eq!(st.list("blobs/").unwrap().len(), 1);
@@ -1336,6 +1383,8 @@ struct FakeS3 {
     lose: AtomicU64,
     /// so many completions fail inside a 200 answer
     fail_complete: AtomicU64,
+    /// so many requests are refused as signed with a key that is not known (any more)
+    stale_keys: AtomicU64,
     /// `If-None-Match` is ignored
     unconditional: AtomicBool,
     log: Mutex<Vec<String>>,
@@ -1490,6 +1539,9 @@ impl FakeS3 {
             self.refused.fetch_add(1, Ordering::SeqCst);
             return answer("403 Forbidden", "", &error("SignatureDoesNotMatch"), all);
         }
+        if take(&self.stale_keys) {
+            return answer("403 Forbidden", "", &error("InvalidAccessKeyId"), all);
+        }
         let every = self.throttle.load(Ordering::SeqCst);
         if every > 0 && n.is_multiple_of(every) {
             return answer("503 Slow Down", "", &error("SlowDown"), all);
@@ -1510,8 +1562,20 @@ impl FakeS3 {
         };
         match (method.as_str(), key.is_empty()) {
             ("GET", true) if q.contains_key("uploads") => {
+                // pages of one
+                let of = |k: &str| q.get(k).cloned().unwrap_or_default();
+                let (prefix, after) = (of("prefix"), (of("key-marker"), of("upload-id-marker")));
+                let mut l: Vec<_> = uploads.iter().map(|(id, (key, _))| (key.clone(), id.clone())).collect();
+                l.retain(|u| u.0.starts_with(&prefix) && *u > after);
+                l.sort();
                 let mut x = String::from("<ListMultipartUploadsResult>");
-                for (id, (key, _)) in uploads.iter() {
+                if l.len() > 1 {
+                    x.push_str(&format!(
+                        "<IsTruncated>true</IsTruncated><NextKeyMarker>{}</NextKeyMarker><NextUploadIdMarker>{}</NextUploadIdMarker>",
+                        l[0].0, l[0].1
+                    ));
+                }
+                for (key, id) in l.iter().take(1) {
                     x.push_str(&format!(
                         "<Upload><Key>{key}</Key><UploadId>{id}</UploadId><Initiated>2020-01-01T00:00:00.000Z</Initiated></Upload>"
                     ));
@@ -1707,12 +1771,18 @@ fn s3_store_requests() {
     assert!(st.put_stream("short", &mut &big[..], big.len() as u64 + 1).is_err());
     assert_eq!(st.head("short").unwrap(), None);
     assert!(fake.uploads.lock().unwrap().is_empty());
-    // an upload nobody finished
-    fake.uploads
-        .lock()
-        .unwrap()
-        .insert("old".into(), ("some/where/blobs/x".into(), BTreeMap::new()));
-    assert_eq!(st.sweep_abandoned(Duration::from_secs(3600)).unwrap(), 1);
+    // uploads nobody finished, one of them of somebody else
+    for (id, key) in [
+        ("1", "some/where/blobs/x"),
+        ("2", "some/where/blobs/x"),
+        ("3", "some/where/kv/k-0.resp"),
+        ("4", "some/else"),
+    ] {
+        let u = (key.to_string(), BTreeMap::new());
+        fake.uploads.lock().unwrap().insert(id.into(), u);
+    }
+    assert_eq!(st.sweep_abandoned(Duration::from_secs(3600)).unwrap(), 3);
+    assert_eq!(fake.uploads.lock().unwrap().keys().collect::<Vec<_>>(), ["4"]);
     assert_eq!(fake.refused.load(Ordering::SeqCst), 0, "a signature was wrong");
     assert!(fake
         .objects
@@ -1747,6 +1817,12 @@ fn s3_store_survives_a_bad_service() {
     fake.lose.store(3, Ordering::SeqCst);
     st.put_stream("big3", &mut &big[..], big.len() as u64).unwrap();
     assert!(st.get("big3").unwrap().unwrap() == big);
+    // the pair of keys is refused once: they are read again
+    fake.stale_keys.store(1, Ordering::SeqCst);
+    assert_eq!(st.head("lock").unwrap(), Some(4));
+    fake.stale_keys.store(2, Ordering::SeqCst);
+    assert!(st.head("lock").is_err());
+    assert_eq!(fake.stale_keys.load(Ordering::SeqCst), 0);
     // a service that stays down: an error after the retries, not a hang
     fake.throttle.store(1, Ordering::SeqCst);
     let e = st.get("big").unwrap_err();
@@ -2151,6 +2227,61 @@ fn settings_with_dotted_names() {
     assert_eq!(node["settings"]["node.name"], "n");
 }
 
+/// What happens while a snapshot starts, after it has read the repository and the names of the indices.
+#[test]
+fn changes_while_a_snapshot_starts() {
+    let (d, repo) = (Dir::new("start"), Dir::new("start-repo"));
+    let s = server(&d.0);
+    for i in ["a", "b"] {
+        bulk(&s, i, 0..5, "x");
+    }
+    type Then = Box<dyn FnOnce() + Send>;
+    let then: Arc<Mutex<Option<Then>>> = Default::default();
+    let t = then.clone();
+    let before = Box::new(move |n: &str| {
+        if n.starts_with("snap-") {
+            if let Some(f) = t.lock().unwrap().take() {
+                rdb_common::thread::spawn(f).join().unwrap();
+            }
+        }
+    });
+    let reg = Reg::new(Arc::new(Watched {
+        inner: fs(&repo.0),
+        before,
+    }));
+    let during = |method: &'static str, path: &'static str, body: J| {
+        let s = s.clone();
+        *then.lock().unwrap() = Some(Box::new(move || drop(good(&s, method, path, body))));
+    };
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    // the repository gets other settings, or is removed: that stays so
+    let mut other = reg.def();
+    other["settings"]["max_snapshots"] = json!("7");
+    during("PUT", "/_snapshot/r", other.clone());
+    let e = bad(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    assert_eq!((e.0, e.1.as_str()), (503, "concurrent_snapshot_execution_exception"));
+    let now = good(&s, "GET", "/_snapshot/r", J::Null);
+    assert_eq!(now["r"]["settings"]["max_snapshots"], "7");
+    during("DELETE", "/_snapshot/r", J::Null);
+    let e = bad(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    assert_eq!((e.0, e.1.as_str()), (404, "repository_missing_exception"));
+    assert_eq!(bad(&s, "GET", "/_snapshot/r", J::Null).0, 404);
+    good(&s, "PUT", "/_snapshot/r", other);
+    assert!(states(&s, "r").is_empty());
+    // an index is deleted: only a `partial` snapshot goes on, without it
+    during("DELETE", "/a", J::Null);
+    let e = bad(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    assert_eq!(e.1, "snapshot_exception");
+    bulk(&s, "a", 0..5, "x");
+    during("DELETE", "/a", J::Null);
+    let body = json!({"partial": true});
+    let v = good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", body);
+    let v = &v["snapshot"];
+    assert_eq!((&v["state"], &v["indices"]), (&json!("SUCCESS"), &json!(["b"])));
+    assert_eq!(v["shards"], json!({"total": 1, "failed": 0, "successful": 1}));
+    assert_eq!(restored(&s, "r", "s", "b").len(), 5);
+}
+
 /// A server that stops gives up the snapshot it is making, and leaves nothing of it.
 #[test]
 fn a_stopping_server_gives_up_its_snapshot() {
@@ -2160,12 +2291,13 @@ fn a_stopping_server_gives_up_its_snapshot() {
         bulk(&s, "a", part * 500..(part + 1) * 500, "x");
         good(&s, "POST", "/a/_refresh", J::Null);
     }
-    let reg = Reg::new(Arc::new(FsStore::new(&repo.0).unwrap()));
-    let def = json!({"type": "test", "settings": {"location": reg.0, "max_snapshot_bytes_per_sec": "10kb"}});
-    good(&s, "PUT", "/_snapshot/r", def);
+    let (st, gate) = gated(fs(&repo.0));
+    let reg = Reg::new(st);
+    good(&s, "PUT", "/_snapshot/r", reg.def());
     good(&s, "PUT", "/_snapshot/r/s", J::Null);
     assert_eq!(crate::snapshot::in_flight(&s), 1);
     s.snaps.stop.get().unwrap().store(true, Ordering::Relaxed);
+    gate.store(true, Ordering::SeqCst);
     let t = Instant::now();
     while crate::snapshot::in_flight(&s) > 0 {
         assert!(t.elapsed() < Duration::from_secs(30), "the snapshot goes on");

@@ -49,11 +49,36 @@ pub const STALE_MS: u64 = 15 * 60 * 1000;
 /// The same for the snapshots that version 1.0.0 makes.
 const OLD_STALE_MS: u64 = 24 * 3600 * 1000;
 /// How long a snapshot creation waits for a running blob collection to finish.
-const GC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+/// (Elasticsearch lets it wait in a queue for as long as it takes. One of a large repository takes minutes; the end is
+/// for a request that nobody waits for any more.)
+const GC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 600 });
 pub const GC_LOCK: &str = "gc.lock";
 const REPO_FILE: &str = "repository.json";
-/// Descriptions read side by side (each is a request to the object store).
+/// Requests to the object store that are made side by side.
 const READERS: usize = 8;
+
+/// `f` of every item, in order, [`READERS`] at a time; the first error ends it. `f` may be ended where the caller may.
+fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> EsResult<R> + Sync) -> EsResult<Vec<R>> {
+    let may_end = crate::memgov::is_stoppable();
+    let failed = AtomicBool::new(false);
+    let all = rdb_common::thread::each_of(items, READERS, |x| {
+        if failed.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let r = crate::memgov::guarded(|| match may_end {
+            true => crate::memgov::stoppable(|| f(x)),
+            false => f(x),
+        });
+        failed.fetch_or(r.is_err(), Ordering::Relaxed);
+        r.map(Some)
+    });
+    let all = all
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|_| Err(EsError::new(500, "exception", "a request to the repository panicked"))));
+    // (an item that was left out has an error before or after it)
+    let all: Vec<Option<R>> = all.collect::<EsResult<_>>()?;
+    Ok(all.into_iter().flatten().collect())
+}
 
 /// Who holds a marker: the data directory it belongs to, and the run of the process.
 #[derive(Clone, Default)]
@@ -171,7 +196,13 @@ impl Claim {
         for _ in 0..3 {
             let t = Instant::now();
             doc["heartbeat_ms"] = json!(util::now_ms() as u64);
-            if st.put_if_absent(key, doc.to_string().as_bytes())? {
+            let text = doc.to_string();
+            let made = st.put_if_absent(key, text.as_bytes());
+            // (it may be there all the same, with nobody who would remove it before it is taken for dead)
+            if made.is_err() && matches!(st.get(key), Ok(Some(b)) if b == text.as_bytes()) {
+                let _ = st.delete(key);
+            }
+            if made? {
                 let i = Arc::new(ClaimInner {
                     st: st.clone(),
                     key: key.to_string(),
@@ -520,42 +551,23 @@ pub fn read_docs<T: Send>(st: &dyn ObjectStore, f: impl Fn(Doc) -> Option<T> + S
 
 fn read_each<T: Send>(st: &dyn ObjectStore, f: impl Fn(Doc) -> Option<T> + Sync) -> EsResult<Vec<T>> {
     let names = st.list_replaced("snap-")?;
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let out = Mutex::new(Vec::new());
-    let read = || -> EsResult<()> {
-        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-            let Some(b) = st.get(name)? else { continue };
-            match Doc::new(b) {
-                Ok(v) => {
-                    let key = (
-                        v.head["start_time_in_millis"].as_u64().unwrap_or(0),
-                        v.head["snapshot"].as_str().unwrap_or("").to_string(),
-                    );
-                    if let Some(t) = f(v) {
-                        out.lock().unwrap_or_else(|p| p.into_inner()).push((key, t));
-                    }
-                }
-                Err(e) => {
-                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "unreadable snapshot file"; file = name.as_str(), error = e.as_str())
-                }
+    let read = |name: &String| {
+        let Some(b) = st.get(name)? else { return Ok(None) };
+        Ok(match Doc::new(b) {
+            Ok(v) => {
+                let key = (
+                    v.head["start_time_in_millis"].as_u64().unwrap_or(0),
+                    v.head["snapshot"].as_str().unwrap_or("").to_string(),
+                );
+                f(v).map(|t| (key, t))
             }
-        }
-        Ok(())
+            Err(e) => {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "unreadable snapshot file"; file = name.as_str(), error = e.as_str());
+                None
+            }
+        })
     };
-    if names.len() < 2 {
-        read()?;
-    } else {
-        rdb_common::thread::scope(|s| {
-            let hs: Vec<_> = (0..READERS.min(names.len()))
-                .map(|_| s.spawn(crate::memgov::along(|| crate::memgov::guarded(read))))
-                .collect();
-            hs.into_iter().try_for_each(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(EsError::new(500, "exception", "reading the repository panicked")))
-            })
-        })?;
-    }
-    let mut v = out.into_inner().unwrap_or_else(|p| p.into_inner());
+    let mut v: Vec<_> = side_by_side(&names, read)?.into_iter().flatten().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(v.into_iter().map(|x| x.1).collect())
 }
@@ -617,16 +629,17 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
         ..Default::default()
     };
     let mut used = HashSet::new();
-    for name in st.list_replaced("snap-")? {
-        /// What a file says: nothing (it is gone), the marker of a creator that died, the blobs of a snapshot.
-        enum Said {
-            Gone,
-            Dead(Vec<u8>),
-            Uses(Option<HashSet<String>>),
-        }
-        // the file may have been deleted between list and get; every other failure aborts the collection
-        let said = guarded_reading(|| {
-            let Some(b) = st.get(&name)? else { return Ok(Said::Gone) };
+    /// What a file says: nothing (it is gone), the marker of a creator that died, the blobs of a snapshot.
+    enum Said {
+        Gone,
+        Dead(Vec<u8>),
+        Uses(Option<HashSet<String>>),
+    }
+    let names = st.list_replaced("snap-")?;
+    // the file may have been deleted between list and get; every other failure aborts the collection
+    let said = side_by_side(&names, |name| {
+        guarded_reading(|| {
+            let Some(b) = st.get(name)? else { return Ok(Said::Gone) };
             let Ok(doc) = Doc::new(b) else {
                 return Ok(Said::Uses(None));
             };
@@ -635,11 +648,13 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
             }
             let mut of = HashSet::new();
             Ok(Said::Uses(referenced(&doc, &mut of).map(|_| of)))
-        })?;
+        })
+    })?;
+    for (name, said) in names.iter().zip(said) {
         let blobs = match said {
             Said::Gone => continue,
             // it references nothing and would block collection forever
-            Said::Dead(b) if remove_dead(st, &name, &b)? => continue,
+            Said::Dead(b) if remove_dead(st, name, &b)? => continue,
             Said::Dead(_) => None,
             Said::Uses(b) => b,
         };
@@ -650,15 +665,16 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
             return Ok(skipped);
         }
     }
-    let mut out = Collected::default();
-    for (b, size) in blobs {
-        if !used.contains(&b) {
-            lock.check()?;
-            st.delete(&b)?;
-            out.blobs += 1;
-            out.bytes += size;
-        }
-    }
+    blobs.retain(|(b, _)| !used.contains(b));
+    side_by_side(&blobs, |(b, _)| {
+        lock.check()?;
+        st.delete(b)
+    })?;
+    let out = Collected {
+        blobs: blobs.len() as u64,
+        bytes: blobs.iter().map(|b| b.1).sum(),
+        skipped: false,
+    };
     // the leftovers of take-overs and aborts
     for prefix in ["takeover-", "abort-"] {
         for n in st.list(prefix)? {
@@ -1018,38 +1034,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A store whose `put_if_absent` does it, as asked or not, and answers with `.1`.
+    struct Plain(FsStore, EsResult<bool>);
+
+    impl ObjectStore for Plain {
+        fn put(&self, n: &str, d: &[u8]) -> EsResult<()> {
+            self.0.put(n, d)
+        }
+        fn get(&self, n: &str) -> EsResult<Option<Vec<u8>>> {
+            self.0.get(n)
+        }
+        fn list(&self, p: &str) -> EsResult<Vec<String>> {
+            self.0.list(p)
+        }
+        fn delete(&self, n: &str) -> EsResult<()> {
+            self.0.delete(n)
+        }
+        fn describe(&self) -> String {
+            String::new()
+        }
+        fn put_if_absent(&self, n: &str, d: &[u8]) -> EsResult<bool> {
+            self.0.put(n, d)?;
+            self.1.clone()
+        }
+        fn head(&self, n: &str) -> EsResult<Option<u64>> {
+            self.0.head(n)
+        }
+    }
+
+    #[test]
+    fn a_claim_without_an_answer_leaves_no_file() {
+        let (plain, d) = store();
+        let lost: Store = Arc::new(Plain(
+            FsStore::new(&d).unwrap(),
+            Err(EsError::new(503, "storage_exception", "no answer")),
+        ));
+        assert!(Claim::acquire(&lost, GC_LOCK, marker(), &Identity::default(), false).is_err());
+        assert!(acquire(&plain, GC_LOCK).is_some());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn verification_needs_conditional_writes() {
-        struct Plain(FsStore);
-        impl ObjectStore for Plain {
-            fn put(&self, n: &str, d: &[u8]) -> EsResult<()> {
-                self.0.put(n, d)
-            }
-            fn get(&self, n: &str) -> EsResult<Option<Vec<u8>>> {
-                self.0.get(n)
-            }
-            fn list(&self, p: &str) -> EsResult<Vec<String>> {
-                self.0.list(p)
-            }
-            fn delete(&self, n: &str) -> EsResult<()> {
-                self.0.delete(n)
-            }
-            fn describe(&self) -> String {
-                String::new()
-            }
-            // a service that ignores the condition
-            fn put_if_absent(&self, n: &str, d: &[u8]) -> EsResult<bool> {
-                self.0.put(n, d).map(|()| true)
-            }
-            fn head(&self, n: &str) -> EsResult<Option<u64>> {
-                self.0.head(n)
-            }
-        }
         let (st, d) = store();
         verify(&*st, "a").unwrap();
         end_verify(&*st, "a").unwrap();
         assert!(st.list("").unwrap().is_empty());
-        let e = verify(&Plain(FsStore::new(&d).unwrap()), "b").unwrap_err();
+        let e = verify(&Plain(FsStore::new(&d).unwrap(), Ok(true)), "b").unwrap_err();
         assert!(e.reason.contains("conditional writes"), "{}", e.reason);
         assert_eq!(ensure_repo_uuid(&*st).unwrap(), ensure_repo_uuid(&*st).unwrap());
         let _ = std::fs::remove_dir_all(d);

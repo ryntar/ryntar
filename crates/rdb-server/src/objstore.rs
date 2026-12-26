@@ -481,6 +481,16 @@ pub(crate) fn too_late() -> bool {
     UNTIL.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u)
 }
 
+/// A request with a body of `len` bytes. Within [`in_time`] it is given up at the end of that time, however slowly its bytes
+/// go; and before, when it stands still. (One limit takes the place of `step`, that of a single read or write: so it
+/// is that, and a second more for every 64 KB.)
+pub(crate) fn ending(r: ureq::Request, step: Duration, len: usize) -> ureq::Request {
+    let Some(end) = UNTIL.with(|u| u.get()) else { return r };
+    let left = end.saturating_duration_since(std::time::Instant::now());
+    let enough = step.saturating_add(Duration::from_secs(len as u64 >> 16));
+    r.timeout(left.min(enough).max(Duration::from_millis(1)))
+}
+
 /// The time before the end of a token in which another one is asked for.
 const RENEW: Duration = Duration::from_secs(60);
 
@@ -535,6 +545,9 @@ fn enc(s: &str) -> String {
     }
     o
 }
+
+/// The longest single read or write of a connection.
+const GCS_STEP: Duration = Duration::from_secs(30);
 
 /// The only origin that ever receives the service-account token.
 const GOOGLE_HOST: &str = "storage.googleapis.com";
@@ -641,8 +654,8 @@ impl GcsStore {
         }
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
+            .timeout_read(GCS_STEP)
+            .timeout_write(GCS_STEP)
             .max_idle_connections_per_host(16)
             .build();
         let emulator = !ep.google;
@@ -803,7 +816,7 @@ impl ObjectStore for GcsStore {
             enc(&self.full(name))
         );
         self.retry("put", || {
-            self.auth(self.agent.post(&url))?
+            ending(self.auth(self.agent.post(&url))?, GCS_STEP, data.len())
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(data)
                 .map_err(Fail::from)
