@@ -5768,19 +5768,10 @@ impl Index {
     fn refresh_now(&self) -> EsResult<()> {
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
         let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
-            rdb_common::thread::scope(|sc| {
-                let hs: Vec<_> = self
-                    .shards
-                    .iter()
-                    .map(|s| sc.spawn(move || self.refresh_shard(s)))
-                    .collect();
-                hs.into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked")))
-                    })
-                    .collect()
-            })
+            rdb_common::thread::side_by_side(self.shards.iter().collect(), |s| self.refresh_shard(s))
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked"))))
+                .collect()
         } else {
             self.shards.iter().map(|s| self.refresh_shard(s)).collect()
         };

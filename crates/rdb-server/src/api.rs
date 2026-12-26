@@ -802,14 +802,18 @@ pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -
 /// Shards a single node may hold (ES `cluster.max_shards_per_node`).
 pub(crate) const MAX_SHARDS: u64 = 1000;
 
+pub(crate) fn alias_name_taken(name: &str) -> EsError {
+    EsError::new(
+        400,
+        "invalid_alias_name_exception",
+        format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
+    )
+}
+
 /// An alias has the name of no index and no data stream: the index would hide it.
 pub(crate) fn check_alias_name(cat: &Catalog, name: &str) -> EsResult<()> {
     if cat.indices.contains_key(name) || crate::datastream::is_in(&cat.meta, name) {
-        return Err(EsError::new(
-            400,
-            "invalid_alias_name_exception",
-            format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
-        ));
+        return Err(alias_name_taken(name));
     }
     valid_alias_name(name)?;
     if name.len() > 255 {
@@ -3804,7 +3808,14 @@ impl Server {
                 let new = replaced.get(i).and_then(|r| r.as_ref());
                 let (idx, id) = new.map_or((idx, id), |(idx, id, _)| (idx, id));
                 if let (None, Some(id)) = (&ingest_errors[i], id) {
-                    let r = crate::scope::check_doc(self, idx, id, routings[i].as_deref(), &mut last);
+                    let r = crate::scope::check_doc(
+                        self,
+                        crate::auth::Role::Write,
+                        idx,
+                        id,
+                        routings[i].as_deref(),
+                        &mut last,
+                    );
                     ingest_errors[i] = r.err();
                 }
             }
@@ -4213,7 +4224,14 @@ impl Server {
         }
         // (the pipelines may have chosen a document that is not there for the one who asks)
         if let (true, Some(id)) = (rewritten.is_some(), &target.1) {
-            crate::scope::check_doc(self, &target.0, id, req.param("routing"), &mut None)?;
+            crate::scope::check_doc(
+                self,
+                crate::auth::Role::Write,
+                &target.0,
+                id,
+                req.param("routing"),
+                &mut None,
+            )?;
         }
         let index = self.write_target_op(
             &target.0,

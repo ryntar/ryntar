@@ -3175,7 +3175,7 @@ impl<'a> ShardCtx<'a> {
     /// A BM25 scorer as this index scores. The temporary index of a `percolate` query scores as Lucene's
     /// memory index does, without the `k1 + 1` multiplier Elasticsearch's own similarity adds.
     pub fn bm25(&self, boost: f32, idf: f32, doc_count: u64, sum_ttf: u64) -> Bm25 {
-        if self.index.name.starts_with(crate::percolate::TEMP_PREFIX) {
+        if crate::percolate::is_live(&self.index.name) {
             Bm25::plain(boost, idf, doc_count, sum_ttf)
         } else {
             Bm25::new(boost, idf, doc_count, sum_ttf)
@@ -4353,7 +4353,7 @@ impl<'a> ShardCtx<'a> {
         };
         // a keyword has no norms (every document counts as one term long), but the average length is that
         // of the field: its values per document
-        let plain = self.index.name.starts_with(crate::percolate::TEMP_PREFIX);
+        let plain = crate::percolate::is_live(&self.index.name);
         Ok(Bm25::score_once(boost, idf(df, dc), dc, values, plain, 1.0, 1))
     }
 

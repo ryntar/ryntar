@@ -441,6 +441,26 @@ struct WireAggs<A> {
     aggregations: A,
 }
 
+#[derive(Deserialize)]
+struct WireWhole {
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(rename = "_shards", default)]
+    shards: WireShards,
+}
+
+/// The error of an answer that lacks what some shards did not say, or say in time.
+fn whole(what: &str, timed_out: bool, failed: u64) -> Result<()> {
+    if !timed_out && failed == 0 {
+        return Ok(());
+    }
+    Err(Error::Server {
+        status: 503,
+        kind: "partial_result".into(),
+        reason: format!("{what} ({failed} failed shards, timed out: {timed_out})"),
+    })
+}
+
 impl Response {
     /// A response from bytes obtained elsewhere (a test, a cache).
     pub fn from_bytes(body: impl Into<Bytes>) -> Response {
@@ -467,7 +487,12 @@ impl Response {
     }
 
     /// The `aggregations` object read into `A`: a struct with one field per aggregation name.
+    ///
+    /// Totals that lack a shard, or stopped at the `timeout`, look like whole ones: they are the error `partial_result`
+    /// (503), as in [`Scan::next`]. ([`Response::bytes`] has them all the same.)
     pub fn aggs<'a, A: Deserialize<'a>>(&'a self) -> Result<A> {
+        let w: WireWhole = serde_json::from_slice(&self.body)?;
+        whole("the aggregations are incomplete", w.timed_out, w.shards.failed)?;
         let w: WireAggs<A> = serde_json::from_slice(&self.body)?;
         Ok(w.aggregations)
     }
@@ -530,18 +555,8 @@ impl Scan<'_> {
         let after = {
             // (only the sort values are read: the request may leave out `_source`)
             let page: WirePage = serde_json::from_slice(&resp.body)?;
-            let failed = page.shards.failed;
             // (documents would be left out without a word)
-            if page.timed_out || failed > 0 {
-                return Err(Error::Server {
-                    status: 503,
-                    kind: "partial_result".into(),
-                    reason: format!(
-                        "scan: a page is incomplete ({} failed shards, timed out: {})",
-                        failed, page.timed_out
-                    ),
-                });
-            }
+            whole("scan: a page is incomplete", page.timed_out, page.shards.failed)?;
             if page.hits.hits.len() < self.page_size {
                 self.done = true;
             }
@@ -626,6 +641,30 @@ mod tests {
             .map(|b| (b.key.as_ref(), b.doc_count, b.people.value))
             .collect();
         assert_eq!(rows, [("DE", 1, Some(3677000.0)), ("FR", 1, Some(1084000.0))]);
+    }
+
+    #[test]
+    fn totals_that_lack_a_shard_are_an_error() {
+        #[derive(Deserialize, Debug)]
+        struct Aggs {
+            s: Metric,
+        }
+        let of = |more: &str| {
+            let r = Response::from_bytes(format!(r#"{{"took":1{more},"aggregations":{{"s":{{"value":2.0}}}}}}"#));
+            r.aggs::<Aggs>().map(|a| a.s.value)
+        };
+        assert_eq!(of("").unwrap(), Some(2.0));
+        assert_eq!(of(r#","timed_out":false,"_shards":{"failed":0}"#).unwrap(), Some(2.0));
+        for bad in [
+            r#","timed_out":true"#,
+            r#","_shards":{"total":2,"successful":1,"failed":1}"#,
+        ] {
+            let e = of(bad).unwrap_err();
+            assert!(
+                matches!(&e, Error::Server { status: 503, kind, .. } if kind == "partial_result"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

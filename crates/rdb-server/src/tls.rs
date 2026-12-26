@@ -140,7 +140,25 @@ fn validity(cert: &[u8]) -> Option<(i64, i64)> {
     Some((asn1_time(tag, from)?, asn1_time(tag2, to)?))
 }
 
-fn build(conf: &TlsConfig, f: &Files) -> Result<Active, String> {
+/// Why files cannot be used.
+struct Unusable {
+    why: String,
+    /// The certificate is not of this time but of that: the same files are good then.
+    valid: Option<(i64, i64)>,
+}
+
+impl From<String> for Unusable {
+    fn from(why: String) -> Unusable {
+        Unusable { why, valid: None }
+    }
+}
+
+fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| d.as_secs() as i64)
+}
+
+fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     let chain = certificates(&f.cert, "certificate", &conf.cert)?;
     let key = PrivateKeyDer::from_pem_slice(&f.key).map_err(|e| {
         let encrypted = f.key.windows(21).any(|w| w == b"ENCRYPTED PRIVATE KEY");
@@ -154,14 +172,13 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, String> {
     })?;
     let path = conf.cert.display();
     let (from, to) = validity(&chain[0]).ok_or_else(|| format!("TLS: the certificate [{path}] is malformed"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    if now > to {
-        return Err(format!("TLS: the certificate [{path}] has expired"));
-    }
-    if now < from {
-        return Err(format!("TLS: the certificate [{path}] is not valid yet"));
+    let now = now();
+    if !(from..=to).contains(&now) {
+        let how = if now > to { "has expired" } else { "is not valid yet" };
+        return Err(Unusable {
+            why: format!("TLS: the certificate [{path}] {how}"),
+            valid: Some((from, to)),
+        });
     }
     let fail = |e: rustls::Error| match e {
         rustls::Error::InconsistentKeys(_) => format!(
@@ -206,10 +223,10 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, String> {
 
 impl Tls {
     /// Reads and checks the files.
-    fn load(conf: TlsConfig) -> Result<(Tls, Files), String> {
+    fn load(conf: TlsConfig) -> Result<(Tls, Seen), String> {
         let files = Files::read(&conf)?;
-        let active = RwLock::new(build(&conf, &files)?);
-        Ok((Tls { conf, active }, files))
+        let active = RwLock::new(build(&conf, &files).map_err(|e| e.why)?);
+        Ok((Tls { conf, active }, Seen { files, valid: None }))
     }
 
     fn server(&self) -> Arc<ServerConfig> {
@@ -222,36 +239,47 @@ impl Tls {
 
     /// Looks at the files once: `seen` is what they held the last time. New connections use the new files; what
     /// cannot be used is reported once and leaves the old ones in force.
-    fn refresh(&self, seen: &mut Files) {
+    fn refresh(&self, seen: &mut Seen) {
         let files = match Files::read(&self.conf) {
-            Ok(f) if f == *seen => return,
+            // (a certificate that came before its time, or before the clock was set right, is tried again in its time)
+            Ok(f) if f == seen.files && !seen.valid.is_some_and(|(from, to)| (from..=to).contains(&now())) => return,
             Ok(f) => f,
             Err(e) => {
                 // (an empty `seen` differs from every readable state: the next good read is taken)
-                if *seen != Files::default() {
+                if seen.files != Files::default() {
                     rdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str());
-                    *seen = Files::default();
+                    *seen = Seen::default();
                 }
                 return;
             }
         };
+        seen.valid = None;
         match build(&self.conf, &files) {
             Ok(a) => {
                 *self.active.write().unwrap_or_else(|p| p.into_inner()) = a;
                 rdb_common::log!(Module::Core, Level::Info, "TLS files reloaded"; cert = self.conf.cert.display().to_string().as_str());
             }
             Err(e) => {
-                rdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.as_str())
+                rdb_common::log!(Module::Core, Level::Warn, "TLS files not reloaded, the old ones stay in use"; error = e.why.as_str());
+                seen.valid = e.valid;
             }
         }
-        *seen = files;
+        seen.files = files;
     }
+}
+
+/// What the files held the last time.
+#[derive(Default)]
+struct Seen {
+    files: Files,
+    /// see [`Unusable`]: they were not taken, and will be then
+    valid: Option<(i64, i64)>,
 }
 
 /// The work of the thread that follows changes of the files.
 pub struct Follower {
     tls: Arc<Tls>,
-    seen: Files,
+    seen: Seen,
 }
 
 impl Follower {
@@ -706,6 +734,44 @@ mod tests {
         d.pair(&new);
         tls.refresh(&mut seen);
         assert!(!ok(&first) && ok(&second));
+    }
+
+    /// A certificate that was not of the time when it came is taken when it is, though the files stay as they are.
+    #[test]
+    fn a_certificate_is_taken_when_its_time_comes() {
+        let (first, second, d) = (ca(), ca(), Dir::new("early"));
+        let (tls, mut seen) = Tls::load(d.pair(&leaf(&first, (2020, 2090)))).unwrap();
+        let tls = Arc::new(tls);
+        let s = serve(tls.clone(), Limits::default());
+        let ok = |ca: &Ca| ask(&mut connect(s.addr, ca, BOTH, None), 1).is_ok();
+        let early = |after: i64| {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec!["localhost".into()]).unwrap();
+            p.not_before = SystemTime::now()
+                .checked_add(Duration::from_secs(after as u64))
+                .unwrap()
+                .into();
+            p.not_after = rcgen::date_time_ymd(2090, 1, 1);
+            (
+                p.signed_by(&key, &second.0, &second.1).unwrap().pem(),
+                key.serialize_pem(),
+            )
+        };
+        d.pair(&early(3));
+        tls.refresh(&mut seen);
+        let (from, _) = seen.valid.expect("it waits for its time");
+        // (looked at again before that, it is not even read)
+        tls.refresh(&mut seen);
+        assert!(seen.valid.is_some() && ok(&first) && !ok(&second));
+        while now() < from {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tls.refresh(&mut seen);
+        assert!(seen.valid.is_none() && !ok(&first) && ok(&second));
+        // files that are bad for another reason are not tried again
+        d.pair(&("nothing".into(), "nothing".into()));
+        tls.refresh(&mut seen);
+        assert!(seen.valid.is_none() && ok(&second));
     }
 
     #[test]
