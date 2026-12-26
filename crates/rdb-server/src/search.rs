@@ -1085,9 +1085,13 @@ fn aggs_need_scores(v: &J) -> bool {
     }
 }
 
+/// The order of `Double.compare`: `-0.0` before `0.0`, and one NaN after everything.
 fn cmp_f64(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+    rank_f64(a).cmp(&rank_f64(b))
 }
+
+/// A double as a number of the same order.
+use rdb_engine::segbuild::f64_key as rank_f64;
 
 /// Comparison of sort keys by spec (taking into account the order and the placement of missing values).
 pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
@@ -1222,6 +1226,15 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
             }
             _ => continue,
         };
+        // (asked of an empty shard, and for a page of no hits, as well)
+        if let Some(f) = ctx.mapping.get(name).filter(|_| ctx.runtime_field(name).is_none()) {
+            match f.ty {
+                _ if f.ty.is_text() && !crate::fielddata::enabled(f) => return Err(crate::fielddata::disabled(f, ctx)),
+                FType::Range(_) => return Err(crate::ranges::no_sort(name)),
+                FType::DenseVector(_) => return Err(crate::vectors::no_sort(name)),
+                _ => {}
+            }
+        }
         // (a key of a `flattened` field is mapped whether a document has it or not)
         let known = ctx.mapping.get(name).is_some()
             || META_FIELDS.contains(&name.as_str())
@@ -1374,22 +1387,7 @@ fn build_blocks(dv: &Dv) -> Option<Vec<Blk>> {
     let enc = |r: usize| -> u64 {
         match dv {
             Dv::I { vals, .. } => vals[r] as u64 ^ (1 << 63),
-            Dv::F { vals, .. } => {
-                let f = vals[r];
-                let f = if f == 0.0 {
-                    0.0
-                } else if f.is_nan() {
-                    f64::NAN
-                } else {
-                    f
-                };
-                let b = f.to_bits();
-                if b >> 63 == 1 {
-                    !b
-                } else {
-                    b | 1 << 63
-                }
-            }
+            Dv::F { vals, .. } => rank_f64(vals[r]),
             Dv::K { codes, .. } => codes[r] as u64,
             Dv::Missing => 0,
         }
@@ -1478,17 +1476,7 @@ impl<'a> Rank<'a> {
         let flip = |x: u64, desc: bool| if desc { !x } else { x };
         Some(Some(match (self, after) {
             (Rank::I(_, _, desc) | Rank::Dense(_, desc), SK::I(v)) => flip(*v as u64 ^ (1 << 63), *desc),
-            (Rank::F(_, _, desc), SK::F(v)) => {
-                let f = if *v == 0.0 {
-                    0.0
-                } else if v.is_nan() {
-                    f64::NAN
-                } else {
-                    *v
-                };
-                let b = f.to_bits();
-                flip(if b >> 63 == 1 { !b } else { b | 1 << 63 }, *desc)
-            }
+            (Rank::F(_, _, desc), SK::F(v)) => flip(rank_f64(*v), *desc),
             (Rank::K(Dv::K { dict, .. }, _, desc), SK::S(Some(v))) => {
                 let v = v.as_bytes();
                 if *desc {
@@ -1519,25 +1507,13 @@ impl<'a> Rank<'a> {
             Rank::I(_, m, desc) => (&|x| flip(x, *desc), flip(*m as u64 ^ (1 << 63), *desc)),
             Rank::Dense(_, desc) => (&|x| flip(x, *desc), u64::MAX),
             Rank::F(dv, m, desc) => {
-                let enc = |f: f64| {
-                    let f = if f == 0.0 {
-                        0.0
-                    } else if f.is_nan() {
-                        f64::NAN
-                    } else {
-                        f
-                    };
-                    let b = f.to_bits();
-                    if b >> 63 == 1 {
-                        !b
-                    } else {
-                        b | 1 << 63
-                    }
-                };
-                let missing = flip(enc(*m), *desc);
+                let missing = flip(rank_f64(*m), *desc);
                 if matches!(dv, Dv::I { .. }) {
                     // the bounds of a long column, as the doubles the sort compares
-                    (&move |x: u64| flip(enc((x ^ (1 << 63)) as i64 as f64), *desc), missing)
+                    (
+                        &move |x: u64| flip(rank_f64((x ^ (1 << 63)) as i64 as f64), *desc),
+                        missing,
+                    )
                 } else {
                     (&|x| flip(x, *desc), missing)
                 }
@@ -1562,19 +1538,7 @@ impl<'a> Rank<'a> {
         let (x, desc) = match self {
             Rank::Dense(vals, desc) => (vals[r] as u64 ^ (1 << 63), *desc),
             Rank::I(dv, m, desc) => (dv.i64(r).unwrap_or(*m) as u64 ^ (1 << 63), *desc),
-            Rank::F(dv, m, desc) => {
-                let f = dv.f64(r).unwrap_or(*m);
-                // the order `cmp_f64` gives: -0 equals 0, NaN after everything
-                let f = if f == 0.0 {
-                    0.0
-                } else if f.is_nan() {
-                    f64::NAN
-                } else {
-                    f
-                };
-                let b = f.to_bits();
-                (if b >> 63 == 1 { !b } else { b | 1 << 63 }, *desc)
-            }
+            Rank::F(dv, m, desc) => (rank_f64(dv.f64(r).unwrap_or(*m)), *desc),
             Rank::Score(s, desc) => {
                 let f = s[r];
                 // (-0 equals 0; a NaN is caught by `saw_nan`)
@@ -6371,6 +6335,24 @@ thread_local! {
 /// Whether there is a highest score: negative infinity is that of no hits. (An infinite one is written, see `score_json`.)
 fn has_max(max_score: f32) -> bool {
     max_score > f32::NEG_INFINITY
+}
+
+/// The time that the work this thread does for somebody still has ([`until`]), `None` where nobody waits.
+pub(crate) fn time_left() -> Option<std::time::Duration> {
+    UNTIL.get().map(|end| end.saturating_duration_since(Instant::now()))
+}
+
+/// An error once that time is over: asked between the steps of work that goes on for long, none of which is left half
+/// done.
+pub(crate) fn check_time(what: &str) -> EsResult<()> {
+    match time_left() {
+        Some(t) if t.is_zero() => Err(EsError::new(
+            504,
+            "timeout_exception",
+            format!("the time of the request is over: {what}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Runs `f`: the searches it makes on this thread stop at `end`, or before it where the work around this one ends.

@@ -42,7 +42,7 @@ use rdb_format::SortedKeys;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
 
-/// Key of a double value (`-0.0` and `+0.0` are both stored; comparisons treat them as one value).
+/// Key of a double value (`-0.0` and `0.0` are two values, as points are in Lucene).
 #[inline]
 fn fkey(v: f64) -> i64 {
     f64_key(v)
@@ -175,12 +175,7 @@ fn points(col: &Col, vs: &[Value], keys: Option<&SortedKeys>) -> EsResult<Option
                 if x.is_nan() {
                     continue;
                 }
-                if x == 0.0 {
-                    out.push((fkey(-0.0), fkey(-0.0)));
-                    out.push((fkey(0.0), fkey(0.0)));
-                } else {
-                    out.push((fkey(x), fkey(x)));
-                }
+                out.push((fkey(x), fkey(x)));
             }
         }
     }
@@ -245,12 +240,8 @@ fn range(col: &Col, lo: Option<&Bound>, hi: Option<&Bound>) -> EsResult<Option<I
                 Some(b) => match num(b) {
                     None => return Ok(None),
                     Some(x) if x.is_nan() => return Ok(Some(vec![])),
-                    Some(x) => match (x == 0.0, b.inclusive) {
-                        (true, true) => fkey(-0.0),
-                        (true, false) => fkey(0.0) + 1,
-                        (false, true) => fkey(x),
-                        (false, false) => fkey(x).saturating_add(1),
-                    },
+                    Some(x) if b.inclusive => fkey(x),
+                    Some(x) => fkey(x).saturating_add(1),
                 },
             };
             let z = match hi {
@@ -258,12 +249,8 @@ fn range(col: &Col, lo: Option<&Bound>, hi: Option<&Bound>) -> EsResult<Option<I
                 Some(b) => match num(b) {
                     None => return Ok(None),
                     Some(x) if x.is_nan() => return Ok(Some(vec![])),
-                    Some(x) => match (x == 0.0, b.inclusive) {
-                        (true, true) => fkey(0.0),
-                        (true, false) => fkey(-0.0) - 1,
-                        (false, true) => fkey(x),
-                        (false, false) => fkey(x).saturating_sub(1),
-                    },
+                    Some(x) if b.inclusive => fkey(x),
+                    Some(x) => fkey(x).saturating_sub(1),
                 },
             };
             let (a, z) = (a.max(min), z.min(max));
@@ -465,8 +452,11 @@ impl ColLeaf {
             vx.rows_many(&self.ivs, &mut out)?;
             return Ok(out);
         }
-        // (many ranges: each value is looked up among them, not the column scanned for each)
-        if matches!(*self.pred, Pred::Or(_)) {
+        // (many ranges: each value is looked up among them, not the column scanned for each. And the scan of the core
+        // takes the two zeros for one value)
+        let one_zero = self.col.as_ref().is_some_and(|c| c.ty() == ColType::F64)
+            && in_ivs(&self.ivs, fkey(-0.0)) != in_ivs(&self.ivs, fkey(0.0));
+        if one_zero || matches!(*self.pred, Pred::Or(_)) {
             return self.window(0..self.rows);
         }
         // the core block scan of the column (the legacy evaluator's own scan), then the further values

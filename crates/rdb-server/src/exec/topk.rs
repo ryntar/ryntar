@@ -45,7 +45,6 @@ use crate::error::EsResult;
 use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
-use crate::vix::f64_key;
 use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
@@ -656,13 +655,6 @@ impl<'a> SegRank<'a> {
         let floor = self.floor();
         let bound = self.bound;
         let mut miss_pending = ck.has_missing && range.is_none() && floor.is_none_or(|f| ck.miss_rank >= f);
-        // the two zero keys of a double column, in walk order
-        let zeros = if ck.desc {
-            (f64_key(0.0), f64_key(-0.0))
-        } else {
-            (f64_key(-0.0), f64_key(0.0))
-        };
-        let is_f = ck.kind == ColKind::F;
         while let Some((key, rows)) = cur.next_group() {
             let r = ck.rank_of_vix_key(key);
             if let Some((lo, hi)) = range {
@@ -697,9 +689,8 @@ impl<'a> SegRank<'a> {
                 continue;
             }
             w.eq = self.starts.iter().any(|s| s.0 == r);
-            let zero = is_f && key == zeros.0;
             let with_missing = miss_pending && ck.miss_rank == r;
-            if !zero && !with_missing {
+            if !with_missing {
                 // the common case: the group's rows as they come
                 let mut flow = Flow::More;
                 for row in rows {
@@ -718,24 +709,13 @@ impl<'a> SegRank<'a> {
                 }
                 continue;
             }
-            // one group of several sources: collected, merged in row order
+            // the rows without a value belong to this group: collected, merged in row order
             let mut all: Vec<u32> = rows.collect();
-            if zero {
-                // the other zero key follows directly in the walk, if the segment has it
-                cur.seek(zeros.1, None);
-                match cur.next_group() {
-                    Some((k2, rows2)) if k2 == zeros.1 => all.extend(rows2),
-                    Some((k2, _)) => cur.seek(k2, None),
-                    None => {}
-                }
-            }
-            if with_missing {
-                miss_pending = false;
-                self.missing_rows(ck, |row| {
-                    all.push(row);
-                    Ok(true)
-                })?;
-            }
+            miss_pending = false;
+            self.missing_rows(ck, |row| {
+                all.push(row);
+                Ok(true)
+            })?;
             all.sort_unstable();
             all.dedup();
             for row in all {

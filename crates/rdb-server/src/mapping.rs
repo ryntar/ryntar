@@ -224,6 +224,14 @@ impl FieldDef {
         matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
     }
 
+    /// The analyzer a text of the field goes through when it is indexed; `None`: the field has none.
+    pub fn index_analyzer(&self) -> Option<&str> {
+        match &self.ty {
+            FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => Some(analyzer),
+            _ => None,
+        }
+    }
+
     /// The analyzer a text searched in the field goes through; `None`: the field has none.
     pub fn search_analyzer(&self) -> Option<&str> {
         match &self.ty {

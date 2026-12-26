@@ -130,6 +130,7 @@ mod kvglue;
 mod langstem;
 mod lattice;
 mod layout;
+mod longest;
 mod mapping;
 mod marks;
 mod masks;

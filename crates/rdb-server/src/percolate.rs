@@ -285,7 +285,7 @@ impl Alike {
         };
         // (the index is part of this search alone, which may be ended at any allocation after each of these steps:
         // `_guard` deletes it)
-        crate::memgov::apart(|| srv.create_index_like(&temp, &self.create, self.analysis.clone()))?;
+        crate::memgov::apart(|| srv.create_index_like(&temp, &self.create, self.analysis.clone(), true))?;
         crate::scope::with_names([temp.clone()], || {
             for (slot, d) in docs.iter().enumerate() {
                 let path = format!("/{temp}/_doc/{slot}");

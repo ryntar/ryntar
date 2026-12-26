@@ -820,11 +820,9 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
     // the prefix as a regular expression over whole terms
     let mut pattern = String::new();
     for c in prefix.chars() {
-        if case_insensitive && c.is_alphabetic() {
-            pattern.push('[');
-            pattern.extend(c.to_lowercase());
-            pattern.extend(c.to_uppercase());
-            pattern.push(']');
+        // (only ASCII letters have two cases, as in Elasticsearch)
+        if case_insensitive && c.is_ascii_alphabetic() {
+            pattern.extend(['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']);
         } else {
             if !c.is_alphanumeric() {
                 pattern.push('\\');

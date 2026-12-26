@@ -263,9 +263,6 @@ impl TermFilter {
 
     fn accepts_number(&self, key: &TKey) -> bool {
         let has = |s: &TermSet| match (s, key) {
-            (TermSet::Keys(k), TKey::F(bits)) if f64::from_bits(*bits) == 0.0 => {
-                k.contains(&TKey::F(0.0f64.to_bits())) || k.contains(&TKey::F((-0.0f64).to_bits()))
-            }
             (TermSet::Keys(k), _) => k.contains(key),
             _ => false,
         };
@@ -6366,7 +6363,6 @@ fn collect_primary(
                 }
             }
             if let Some(k) = key_of(p, r) {
-                // -0.0 and +0.0 are the same value (unlike hashing the long bits of a sortable double in ES — there they differ)
                 set.insert(k);
             }
         }

@@ -8,6 +8,7 @@
 use crate::analysis::{DictAttr, Token};
 use crate::kuromoji::is_punctuation as is_general_punctuation;
 use crate::lattice::{partition, trace, Lattice, Link};
+use crate::longest::{Longest, Run};
 use icu_properties::props::Script;
 use icu_properties::CodePointMapData;
 use std::io::Read;
@@ -62,10 +63,8 @@ const NNG: u8 = 18;
 #[derive(PartialEq, Eq, Debug)]
 pub struct UserDict {
     entries: Vec<(Vec<u16>, Vec<usize>)>,
-    /// surface → its entry
-    places: std::collections::HashMap<Vec<u16>, usize>,
-    /// first unit → the lengths of the surfaces that start with it, the longest first
-    starts: std::collections::HashMap<u16, Vec<usize>>,
+    /// the surfaces
+    places: Longest,
 }
 
 impl UserDict {
@@ -98,32 +97,13 @@ impl UserDict {
             }
             entries.push((word.encode_utf16().collect::<Vec<u16>>(), lens));
         }
-        let mut places = std::collections::HashMap::new();
-        let mut starts: std::collections::HashMap<u16, Vec<usize>> = Default::default();
-        for (i, (s, _)) in entries.iter().enumerate() {
-            if let Some(first) = s.first() {
-                places.entry(s.clone()).or_insert(i);
-                starts.entry(*first).or_default().push(s.len());
-            }
-        }
-        for l in starts.values_mut() {
-            l.sort_unstable_by(|a, b| b.cmp(a));
-            l.dedup();
-        }
-        Ok(UserDict {
-            entries,
-            places,
-            starts,
-        })
+        let places = Longest::new(entries.iter().map(|e| e.0.as_slice()));
+        Ok(UserDict { entries, places })
     }
 
     /// The longest entry that starts at `pos`.
     fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
-        let lens = self.starts.get(text.get(pos)?)?;
-        lens.iter()
-            .filter_map(|n| text.get(pos..pos + n))
-            .inspect(|w| crate::analysis::work(2 * w.len()))
-            .find_map(|w| self.places.get(w).copied())
+        self.places.find(text, pos)
     }
 }
 
@@ -427,6 +407,9 @@ fn segment(text: &[u16], d: &Dict, user: Option<&UserDict>) -> Vec<(usize, Arc)>
     let mut commit = |arcs: &mut [Vec<Arc>], committed: usize, end: usize, index: usize| {
         trace(arcs, committed, end, index, &mut path)
     };
+    let mut run = Run::default();
+    // the script of the run, where it begins, and the class of the character there
+    let mut run_script = (Script::Common, 0, 0);
     let mut pos = 0;
     while pos < n {
         if lattice.arcs[pos].is_empty() {
@@ -497,25 +480,34 @@ fn segment(text: &[u16], d: &Dict, user: Option<&UserDict>) -> Vec<(usize, Arc)>
             let mut len = 1;
             if flags & 0x80 != 0 {
                 // the run of one script; punctuation and digits never mix with the rest
-                let mut script = scripts.get32(u as u32);
+                let mine = scripts.get32(u as u32);
                 let (punct, digit) = (is_punctuation(u), is_digit(u));
-                while pos + len < n && len < MAX_UNKNOWN_WORD_LENGTH {
-                    let c = text[pos + len];
+                // (the places before the first script of the run, and those of that script, have the same run: the rest of
+                // it is not looked at again)
+                if pos >= run.end || pos > run_script.1 && mine != run_script.0 {
+                    run = Run::default();
+                    run_script = (mine, if common_or_inherited(mine) { usize::MAX } else { pos }, class);
+                }
+                let (script, at, of) = &mut run_script;
+                len = run.end_from(pos, n, MAX_UNKNOWN_WORD_LENGTH, |i| {
+                    let c = text[i];
                     let sc = scripts.get32(c as u32);
-                    let same = sc == script
-                        || common_or_inherited(script)
+                    let same = sc == *script
+                        || common_or_inherited(*script)
                         || common_or_inherited(sc)
                         // marks take the script of their base character
                         || category(c) == Some(GeneralCategory::NonspacingMark);
                     if !(same && is_punctuation(c) == punct && is_digit(c) == digit && d.chars[c as usize] & 0x80 != 0)
                     {
-                        break;
+                        return false;
                     }
-                    len += 1;
-                    if common_or_inherited(script) && !common_or_inherited(sc) {
-                        script = sc;
-                        class = d.chars[c as usize] & 0x3F;
+                    if common_or_inherited(*script) && !common_or_inherited(sc) {
+                        (*script, *at, *of) = (sc, i, d.chars[c as usize] & 0x3F);
                     }
+                    true
+                }) - pos;
+                if common_or_inherited(mine) && !common_or_inherited(*script) {
+                    class = *of;
                 }
             }
             if let Some(list) = d.unknown.get(class as usize) {
