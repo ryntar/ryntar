@@ -2037,7 +2037,11 @@ fn esql_keeps_the_warnings_it_gives() {
     let s = crate::oracle::server();
     let long = "x".repeat(5000);
     for i in 0..50 {
-        good(&s, &format!("PUT /q/_doc/{i}"), &json!({"k": long}).to_string());
+        good(
+            &s,
+            &format!("PUT /q/_doc/{i}"),
+            &json!({"k": format!("{i}{long}")}).to_string(),
+        );
     }
     good(&s, "POST /q/_refresh", "");
     let b = json!({"query": "FROM q | EVAL p = TO_GEOPOINT(k) | STATS COUNT(p)"}).to_string();
@@ -2049,7 +2053,8 @@ fn esql_keeps_the_warnings_it_gives() {
         body: b.into_bytes(),
     });
     let warnings: Vec<_> = r.headers.iter().filter(|(k, _)| k == "Warning").collect();
-    assert_eq!(warnings.len(), 21);
+    // (one tells of the limit, one of the failure, the rest why)
+    assert_eq!(warnings.len(), 22);
     assert!(warnings.iter().all(|(_, w)| w.len() < 1200));
 }
 

@@ -1727,6 +1727,8 @@ impl Server {
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
             ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
+            (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
+            (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
@@ -1847,8 +1849,8 @@ impl Server {
                 "number": self.conf.version,
                 "build_flavor": "default",
                 "build_type": "ryntar",
-                "build_hash": "ryntar",
-                "build_date": "2026-12-01T00:00:00.000Z",
+                "build_hash": BUILD_HASH,
+                "build_date": BUILD_DATE,
                 "build_snapshot": false,
                 "lucene_version": "10.5.2",
                 "minimum_wire_compatibility_version": "8.19.0",
@@ -2684,6 +2686,7 @@ impl Server {
                     format!("Invalid index name [{name}], already exists as alias"),
                 ));
             }
+            crate::esql::view::name_taken(&cat.meta, name)?;
             if crate::datastream::is_in(&cat.meta, name) {
                 return Err(crate::datastream::name_taken(&format!(
                     "data stream [{name}] conflicts with index"
@@ -5802,6 +5805,18 @@ pub(crate) fn clear_scroll_ids(req: &Request, path_id: Option<&str>) -> EsResult
 }
 
 /// `\x14include_context_uuid` in base64: how the ids of Elasticsearch start, and those of a single node here.
+const BUILD_HASH: &str = "ryntar";
+const BUILD_DATE: &str = "2026-12-01T00:00:00.000Z";
+
+/// What `SHOW INFO` tells of the server.
+pub(crate) fn build_facts(srv: &Server) -> [(&'static str, String); 3] {
+    [
+        ("version", srv.conf.version.clone()),
+        ("date", BUILD_DATE.into()),
+        ("hash", BUILD_HASH.into()),
+    ]
+}
+
 const SCROLL_PREFIX: &str = "FGluY2x1ZGVfY29udGV4dF91dWlk";
 
 fn scroll_id_encode(id: &str) -> String {

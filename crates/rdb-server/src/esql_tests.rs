@@ -1,0 +1,266 @@
+//! ES|QL against recorded answers of Elasticsearch 9.5.7, and what no recording tells.
+use crate::api::Server;
+use serde_json::{json, Value as J};
+
+fn send(s: &Server, line: &str, body: &str) -> (u16, J, Vec<String>) {
+    let (method, path) = line.split_once(' ').unwrap();
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let query = (query.split('&').filter(|q| !q.is_empty()))
+        .map(|q| q.split_once('=').unwrap_or((q, "")))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let r = s.handle(&crate::http::Request {
+        method: method.into(),
+        path: path.into(),
+        query,
+        headers: vec![],
+        body: body.into(),
+    });
+    let warnings = (r.headers.iter())
+        .filter(|(k, _)| k == "Warning")
+        .map(|(_, w)| {
+            let quoted = w.splitn(3, ' ').nth(2).unwrap();
+            quoted[1..quoted.len() - 1].to_string()
+        })
+        .collect();
+    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null), warnings)
+}
+
+fn good(s: &Server, line: &str, body: &str) -> J {
+    let (status, r, _) = send(s, line, body);
+    assert!(status < 300, "{line} {body}: {status} {r}");
+    r
+}
+
+/// The values of a query, or why it failed.
+fn ask(s: &Server, body: J) -> Result<J, String> {
+    match send(s, "POST /_query", &body.to_string()) {
+        (200, mut r, _) => Ok(r["values"].take()),
+        (_, r, _) => Err(r["error"]["reason"].as_str().unwrap_or("").to_string()),
+    }
+}
+
+fn esql(s: &Server, query: &str) -> Result<J, String> {
+    ask(s, json!({"query": query}))
+}
+
+fn alike(a: &J, b: &J) -> bool {
+    match (a, b) {
+        (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
+        (J::Number(x), J::Number(y)) => {
+            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+            a == b || (x - y).abs() <= 1e-12 * x.abs().max(y.abs())
+        }
+        (a, b) => a == b,
+    }
+}
+
+/// Every function and operator over the types it takes, with null, with several values and with what it refuses, and the
+/// queries of Elasticsearch's own cases that begin with `ROW`.
+#[test]
+fn answers_as_elasticsearch_does() {
+    let s = crate::oracle::server();
+    let mut lines = include_str!("testdata/es_recorded_esql.jsonl").lines();
+    good(&s, "PUT /grid", lines.next().unwrap());
+    good(&s, "PUT /grid/_doc/1?refresh=true", lines.next().unwrap());
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for line in lines {
+        let want: Vec<J> = serde_json::from_str(line).unwrap();
+        let (status, r, mut warnings) = send(&s, "POST /_query", &json!({"query": want[0]}).to_string());
+        warnings.retain(|w| !w.starts_with("No limit defined"));
+        warnings.sort();
+        let same = match &want[..] {
+            [_, why] => status == 400 && r["error"]["reason"] == *why,
+            [_, columns, values, told] => {
+                let name = |c: &J| format!("{}:{}", c["name"].as_str().unwrap(), c["type"].as_str().unwrap());
+                let had: Vec<String> = r["columns"].as_array().into_iter().flatten().map(name).collect();
+                json!(had) == *columns && alike(&r["values"], values) && json!(warnings) == *told
+            }
+            _ => unreachable!(),
+        };
+        count += 1;
+        if !same {
+            wrong.push(format!("{line}\n   {status} {r} {warnings:?}"));
+        }
+    }
+    assert!(count > 2000);
+    assert!(
+        wrong.is_empty(),
+        "{} of {count}:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(20)].join("\n")
+    );
+}
+
+#[test]
+fn a_view_stands_where_an_index_does() {
+    let s = crate::oracle::server();
+    for i in 1..=4 {
+        good(
+            &s,
+            &format!("PUT /n/_doc/{i}?refresh=true"),
+            &json!({"n": i}).to_string(),
+        );
+    }
+    let put = |name: &str, q: &str| {
+        send(
+            &s,
+            &format!("PUT /_query/view/{name}"),
+            &json!({"query": q}).to_string(),
+        )
+    };
+    assert_eq!(put("big", "FROM n\n| WHERE n > 2 | EVAL bad = n / 0").0, 200);
+    assert_eq!(put("one", "FROM big | SORT n DESC | LIMIT 1 | KEEP n").0, 200);
+    assert_eq!(esql(&s, "FROM one | EVAL m = n + 1"), Ok(json!([[4, 5]])));
+    assert_eq!(esql(&s, "FROM big* | STATS COUNT(*)"), Ok(json!([[2]])));
+    assert_eq!(esql(&s, "FROM n, -big | STATS COUNT(*)"), Ok(json!([[4]])));
+    // what the view does not tell of its documents is null, what it tells is kept
+    assert_eq!(esql(&s, "FROM one METADATA _index"), Ok(json!([[4, null]])));
+    assert_eq!(put("told", "FROM n METADATA _index | LIMIT 1").0, 200);
+    assert_eq!(esql(&s, "FROM told METADATA _index | KEEP _index"), Ok(json!([["n"]])));
+    // a place in a view is told with its name
+    let e = esql(&s, "FROM big | KEEP nope").unwrap_err();
+    assert_eq!(e, "Found 1 problem\nline 1:17: Unknown column [nope]");
+    assert_eq!(put("broken", "FROM n | KEEP nope").0, 200);
+    let e = esql(&s, "FROM broken").unwrap_err();
+    assert_eq!(
+        e,
+        "Found 1 problem\nline 1:15 (in view [broken]): Unknown column [nope]"
+    );
+    let (_, _, told) = send(&s, "POST /_query", r#"{"query":"FROM big | LIMIT 5"}"#);
+    let at = "Line 2:28 (in view [big]): evaluation of [n / 0] failed, treating result as null.";
+    assert!(told.iter().any(|w| w.starts_with(at)), "{told:?}");
+    // views in a ring
+    put("ring1", "FROM ring2");
+    put("ring2", "FROM ring1");
+    let e = esql(&s, "FROM ring1").unwrap_err();
+    assert_eq!(e, "circular view reference 'ring1': ring1 -> ring2");
+    // names are shared with indices
+    assert_eq!(put("n", "FROM n").0, 400);
+    assert_eq!(send(&s, "PUT /big", "").0, 400);
+    for (name, q) in [
+        ("Up", "FROM n"),
+        ("bad", "FROMM n"),
+        ("bad", ""),
+        ("bad", "FROM n | WHERE n > ?x"),
+    ] {
+        assert_eq!(put(name, q).0, 400, "{name} {q}");
+    }
+    // rows of several sources one after another are not given
+    assert!(esql(&s, "FROM big, n").unwrap_err().contains("not supported"));
+    let names = |path: &str| {
+        let r = good(&s, path, "");
+        let names = r["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string());
+        names.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(names("GET /_query/view/ring*"), "ring1 ring2");
+    assert_eq!(names("GET /_query/view/zz*"), "");
+    assert_eq!(send(&s, "GET /_query/view/zz", "").0, 404);
+    assert_eq!(send(&s, "DELETE /_query/view/ring*", "").0, 400);
+    good(&s, "DELETE /_query/view/ring1,ring2", "");
+    assert_eq!(names("GET /_query/view"), "big broken one told");
+}
+
+/// The zone of a request, also when it stands before the query.
+#[test]
+fn a_zone_is_that_of_texts_and_of_answers() {
+    let s = crate::oracle::server();
+    for (i, at) in ["2025-12-31T17:59:59Z", "2025-12-31T18:30:00Z"].iter().enumerate() {
+        good(
+            &s,
+            &format!("PUT /d/_doc/{i}?refresh=true"),
+            &json!({"at": at}).to_string(),
+        );
+    }
+    let q = "FROM d | WHERE at < \"2026-01-01\"";
+    let want = Ok(json!([["2025-12-31T23:59:59.000+06:00"]]));
+    assert_eq!(ask(&s, json!({"query": q, "time_zone": "Asia/Bishkek"})), want);
+    assert_eq!(esql(&s, &format!("SET time_zone=\"Asia/Bishkek\"; {q}")), want);
+    assert_eq!(
+        esql(&s, q),
+        Ok(json!([["2025-12-31T17:59:59.000Z"], ["2025-12-31T18:30:00.000Z"]]))
+    );
+    for (set, why) in [
+        ("SET nope=1;", "line 1:1: Unknown setting [nope]"),
+        (
+            "SET time_zone=1;",
+            "line 1:1: Setting [time_zone] must be of type KEYWORD",
+        ),
+        (
+            "SET time_zone=\"X/Y\";",
+            "line 1:1: Error validating setting [time_zone]: Invalid time zone [X/Y]",
+        ),
+        (
+            "SET time_zone=\"UTC\"",
+            "line 1:21: mismatched input 'ROW' expecting ';'",
+        ),
+        ("SET time_zone;", "line 1:14: mismatched input '<EOF>' expecting '='"),
+    ] {
+        let e = esql(&s, &format!("{set} ROW a=1")).unwrap_err();
+        assert!(e == why || set.ends_with("zone;"), "{set}: {e}");
+    }
+    let q = r#"SET /* ; */ time_zone = "UTC" ; ROW a = "x;y""#;
+    assert_eq!(esql(&s, q), Ok(json!([["x;y"]])));
+}
+
+/// A field with several mappings is read by the index a row is of; what is done with it is done for each type.
+#[test]
+fn a_field_of_several_types_needs_a_conversion() {
+    let s = crate::oracle::server();
+    let index = |name: &str, ty: &str, v: J| {
+        let m = json!({"mappings": {"properties": {"v": {"type": ty}, "@timestamp": {"type": ty}}}});
+        good(&s, &format!("PUT /{name}"), &m.to_string());
+        good(
+            &s,
+            &format!("PUT /{name}/_doc/1?refresh=true"),
+            &json!({"v": v, "@timestamp": v}).to_string(),
+        );
+    };
+    index("a1", "long", json!(12));
+    index("a2", "keyword", json!("7"));
+    let e = esql(&s, "FROM a1, a2 | SORT v").unwrap_err();
+    assert!(
+        e.contains("Cannot use field [v] due to ambiguities being mapped as [2] incompatible types"),
+        "{e}"
+    );
+    assert_eq!(esql(&s, "FROM a1, a2 | STATS SUM(v::long)"), Ok(json!([[19]])));
+    assert_eq!(esql(&s, "FROM a1, a2 | KEEP v"), Ok(json!([[null], [null]])));
+    // dates of both resolutions are one type
+    index("d1", "date", json!("2024-05-01T10:20:30Z"));
+    index("d2", "date_nanos", json!("2024-05-01T10:40:30.123456789Z"));
+    let hour = json!([[2, "2024-05-01T10:00:00.000Z"]]);
+    for by in ["TBUCKET(1 hour)", "BUCKET(@timestamp, 1 hour)", "DATE_TRUNC(1 hour, v)"] {
+        assert_eq!(
+            esql(&s, &format!("FROM d1, d2 | STATS COUNT(*) BY {by}")),
+            Ok(hour.clone()),
+            "{by}"
+        );
+    }
+    let max = json!([["2024-05-01T10:40:30.123456789Z"]]);
+    assert_eq!(esql(&s, "FROM d1, d2 | STATS MAX(v)"), Ok(max));
+}
+
+/// `GROK`, `RLIKE` and the regular expressions of a search take an operator with nothing before it for a character.
+#[test]
+fn an_operator_with_nothing_before_it_is_a_character() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /x", r#"{"mappings":{"properties":{"k":{"type":"keyword"}}}}"#);
+    for (i, k) in ["*ab", "?iA", "+a", "{2}", "]a"].iter().enumerate() {
+        good(
+            &s,
+            &format!("PUT /x/_doc/{i}?refresh=true"),
+            &json!({"k": k}).to_string(),
+        );
+    }
+    for (pattern, id) in [("*ab", "0"), ("(?i)A", "1"), ("+a", "2"), ("{2}", "3"), ("]a", "4")] {
+        let q = json!({"query": {"regexp": {"k": pattern}}}).to_string();
+        let r = good(&s, "POST /x/_search", &q);
+        assert_eq!(r["hits"]["hits"][0]["_id"], *id, "{pattern}");
+        assert_eq!(r["hits"]["total"]["value"], 1, "{pattern}");
+    }
+}

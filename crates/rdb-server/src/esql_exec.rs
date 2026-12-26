@@ -23,7 +23,7 @@
 //! Anything else (other field types, multi-valued points, request filters, aliases, wildcards) stays on the
 //! legacy source: `prepare` says no and `esql.rs` scrolls.
 
-use super::{call, geohash_value, quantized, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
+use super::{geohash_value, quantized, shaped, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
 use crate::api::Server;
 use crate::col::Col;
 use crate::error::EsResult;
@@ -328,7 +328,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
     Some(vec![match e {
         E::Lit(V::B(true)) => return Some(vec![]),
         E::Lit(V::B(false)) | E::Lit(V::Null) => Exact::Never,
-        E::Fun(Fun::StRel(rel), a) if a.len() == 2 => {
+        E::Fun(Fun::StRel(rel, None), a, _) if a.len() == 2 => {
             let (field, lit, field_first) = match (&a[0], &a[1]) {
                 (x, E::Lit(v)) if is_geo(x) => (col(x), v, true),
                 (E::Lit(v), y) if is_geo(y) => (col(y), v, false),
@@ -381,10 +381,10 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                 _ => return None,
             });
         }
-        E::Cmp(op, l, r) => {
+        E::Cmp(op, l, r, _) => {
             let (args, num, op) = match (&**l, &**r) {
-                (E::Fun(Fun::StDistance, a), E::Lit(v)) => (a, v, *op),
-                (E::Lit(v), E::Fun(Fun::StDistance, a)) => (a, v, flip(op)),
+                (E::Fun(Fun::StDistance, a, _), E::Lit(v)) => (a, v, *op),
+                (E::Lit(v), E::Fun(Fun::StDistance, a, _)) => (a, v, flip(op)),
                 _ => return None,
             };
             let num = match num {
@@ -427,21 +427,34 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
 fn quiet(e: &E) -> bool {
     match e {
         E::Lit(_) | E::Col(_) => true,
-        E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => quiet(a) && quiet(b),
-        E::Not(a) | E::IsNull(a, _) | E::Neg(a) => quiet(a),
-        E::Fun(f, a) => {
+        E::Cmp(_, a, b, _) | E::And(a, b) | E::Or(a, b) => quiet(a) && quiet(b),
+        // (what is computed of distances and coordinates stays far below the largest number)
+        E::Arith(op, a, b, Ty::Double, _) => {
+            let divides = matches!(*op, "/" | "%");
+            let small = |e: &E| !matches!(e, E::Lit(v) if v.f64().is_none_or(|d| d.abs() > 1e9));
+            quiet(a)
+                && quiet(b)
+                && small(a)
+                && small(b)
+                && (!divides || matches!(&**b, E::Lit(v) if v.f64().is_some_and(|d| d.abs() >= 1e-9)))
+        }
+        E::Not(a, _) | E::IsNull(a, _) | E::Neg(a, Ty::Double, _) => quiet(a),
+        E::Fun(f, a, _) => {
             a.iter().all(quiet)
                 && match f {
-                    Fun::StDistance | Fun::StRel(_) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::CellString(_) => {
+                    Fun::StDistance | Fun::StRel(_, None) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::StSide(_) => {
                         true
                     }
                     // (a string literal would be folded; a column is a point or null)
-                    Fun::ToString | Fun::ToGeopoint | Fun::ToGeoshape => !matches!(a.first(), Some(E::Lit(V::S(_)))),
+                    Fun::ToString(_) | Fun::ToGeopoint | Fun::ToGeoshape(_) => {
+                        !matches!(a.first(), Some(E::Lit(V::S(_))))
+                    }
                     Fun::StGeohash => matches!(a.get(1), Some(E::Lit(V::I(p))) if (1..=12).contains(p)),
                     Fun::StGeotile => matches!(a.get(1), Some(E::Lit(V::I(p))) if (0..=29).contains(p)),
                     _ => false,
                 }
         }
+        _ => false,
     }
 }
 
@@ -992,7 +1005,7 @@ fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
     // the field each aggregate reads: None for COUNT(*)
     let field_of = |e: &E| match e {
         E::Col(i) if src.geo[*i] => Some(*i),
-        E::Fun(Fun::ToGeopoint, a) if a.len() == 1 => match a[0] {
+        E::Fun(Fun::ToGeopoint, a, _) if a.len() == 1 => match a[0] {
             E::Col(i) if src.geo[i] => Some(i),
             _ => None,
         },
@@ -1108,7 +1121,7 @@ impl std::hash::Hasher for CellHasher {
 
 /// `STATS COUNT(*), ... BY ST_GEOHASH|ST_GEOTILE|ST_GEOHEX(field, precision[, bounds])`.
 fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analysis) -> EsResult<Option<Out>> {
-    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args)] = groups else {
+    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args, at)] = groups else {
         return Ok(None);
     };
     if !aggs.iter().all(|(k, _)| matches!(k, AggKind::CountStar)) || !(2..=3).contains(&args.len()) {
@@ -1241,7 +1254,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             Some(_) => {
                 let mut a = vec![V::P(la, lo), V::I(prec)];
                 a.extend(third.iter().cloned());
-                call(f, &a, &mut w)
+                shaped(f, &a, *at, &mut w)
             }
         };
         let key = super::group_key(&v);
@@ -1411,7 +1424,7 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
     if k > super::MAX_LIMIT {
         return Ok(None);
     }
-    let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else {
+    let (E::Fun(Fun::StDistance, a, _), false, false) = &keys[0] else {
         return Ok(None);
     };
     let mut key = match (&a[0], &a[1]) {

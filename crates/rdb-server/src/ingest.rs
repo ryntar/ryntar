@@ -2099,7 +2099,7 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
 
 /// Whether an address is in one of the internal networks of a `network_direction` processor: CIDR ranges
 /// or the named classes of addresses ES knows.
-fn network_internal(networks: &[String], ip: &str) -> EsResult<bool> {
+pub(crate) fn network_internal(networks: &[String], ip: &str) -> EsResult<bool> {
     use std::net::IpAddr;
     let addr: IpAddr = ip
         .parse()

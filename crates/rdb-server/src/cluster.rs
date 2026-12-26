@@ -4438,6 +4438,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
             format!("Invalid index name [{name}], already exists as alias"),
         ));
     }
+    crate::esql::view::name_taken(&n.sm.get().meta, name)?;
     let r = create_index_cmd(n, name, &b, None)?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));

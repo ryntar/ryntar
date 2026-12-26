@@ -95,6 +95,8 @@ mod embed;
 mod eql;
 mod error;
 mod esql;
+#[cfg(test)]
+mod esql_tests;
 mod exec;
 mod expandrep;
 mod fielddata;

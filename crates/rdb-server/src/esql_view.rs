@@ -1,0 +1,254 @@
+//! Views (`_query/view`): queries kept under a name that stands where the name of an index does. The commands of the
+//! view come before those of the query that names it.
+use super::parse::{Cmd, Parser};
+use super::*;
+use crate::http::{Request, Response};
+
+pub(super) const SECTION: &str = "esql_views";
+const MOST: usize = 500;
+const LONGEST: usize = 10_000;
+/// how many views may stand in one another
+const DEEPEST: usize = 10;
+
+thread_local! {
+    /// where the text of each view begins in the text of the query, and its name
+    static TEXTS: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The view that has the place `at`, and where its text begins.
+pub(super) fn at(at: usize) -> Option<(usize, String)> {
+    TEXTS.with(|t| t.borrow().iter().rfind(|t| t.0 <= at).cloned())
+}
+
+pub(super) fn none_yet() {
+    TEXTS.with(|t| t.borrow_mut().clear());
+}
+
+fn query_of(srv: &Server, name: &str) -> Option<String> {
+    srv.meta_doc(SECTION, name)?["query"].as_str().map(String::from)
+}
+
+/// The error that says an index can not have the name of a view.
+pub(crate) fn name_taken(meta: &crate::index::MetaDocs, name: &str) -> EsResult<()> {
+    match meta.get(SECTION).is_some_and(|s| s.contains_key(name)) {
+        true => Err(EsError::new(
+            400,
+            "invalid_index_name_exception",
+            format!("Invalid index name [{name}], already exists as an ESQL view"),
+        )),
+        false => Ok(()),
+    }
+}
+
+/// The query with the views its first command names put before it: the texts one after another, and the commands.
+pub(super) fn expand(srv: &Server, text: &str, mut cmds: Vec<Cmd>, mut spans: Vec<Src>) -> EsResult<Expanded> {
+    let mut text = text.to_string();
+    let mut seen: Vec<String> = Vec::new();
+    let any = |srv: &Server| srv.with_meta(SECTION, |m| m.is_some_and(|m| !m.is_empty()));
+    while let Some(Cmd::From(names, metas)) = cmds.first().filter(|_| any(srv)) {
+        let Some(name) = the_one(srv, names)? else { break };
+        if seen.contains(&name) {
+            let chain = seen.join(" -> ");
+            return Err(refused(format!("circular view reference '{name}': {chain}")));
+        }
+        let Some(query) = query_of(srv, &name) else { break };
+        seen.push(name.clone());
+        if seen.len() > DEEPEST {
+            let chain = seen.join(" -> ");
+            return Err(refused(format!(
+                "The maximum allowed view depth of {DEEPEST} has been exceeded: {chain}"
+            )));
+        }
+        let metas = metas.clone();
+        text.push('\n');
+        let from = text.len();
+        text.push_str(&query);
+        TEXTS.with(|t| t.borrow_mut().push((from, name)));
+        let params = Params::default();
+        let mut parser = Parser::after(&text, from, &params)?;
+        let mut all = parser.query()?;
+        let mut places = std::mem::take(&mut parser.spans);
+        // (what the view does not tell of its documents is not known after it)
+        if !metas.is_empty() {
+            all.push(Cmd::Absent(metas));
+            places.push(spans[0]);
+        }
+        all.extend(cmds.drain(1..));
+        places.extend(spans.drain(1..));
+        (cmds, spans) = (all, places);
+    }
+    Ok((text, cmds, spans))
+}
+
+pub(super) type Expanded = (String, Vec<Cmd>, Vec<Src>);
+
+fn refused(why: String) -> EsError {
+    EsError::new(400, "verification_exception", why)
+}
+
+/// The view that the names of a `FROM` stand for. `None`: they are of indices.
+fn the_one(srv: &Server, names: &[String]) -> EsResult<Option<String>> {
+    let mut found: Vec<String> = Vec::new();
+    let mut others: Vec<&str> = Vec::new();
+    for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
+        let pattern = name.strip_prefix('-').unwrap_or(name);
+        let all: Vec<String> = srv.with_meta(SECTION, |m| match pattern.contains('*') {
+            true => (m.into_iter().flat_map(|m| m.keys()))
+                .filter(|v| crate::util::wildcard(pattern, v))
+                .cloned()
+                .collect(),
+            false => m
+                .and_then(|m| m.get_key_value(pattern))
+                .map(|v| v.0.clone())
+                .into_iter()
+                .collect(),
+        });
+        if name.starts_with('-') {
+            found.retain(|v| !all.contains(v));
+            others.push(name);
+            continue;
+        }
+        // (a view the caller may not read is not there)
+        let all: Vec<String> = all.into_iter().filter(|v| !crate::scope::denies(srv, v)).collect();
+        if all.is_empty() || pattern.contains('*') {
+            others.push(name);
+        }
+        for v in all {
+            if !found.contains(&v) {
+                found.push(v);
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    // (a pattern that no index matches is not in the way)
+    let more = others.iter().any(|n| !n.starts_with(['-', '*']) && !n.contains('*'))
+        || others.iter().any(|n| !n.starts_with('-')) && !srv.cat().resolve(&others.join(","), true)?.is_empty();
+    if more || found.len() > 1 {
+        return Err(unsupported(
+            "FROM of a view together with other views or indices is not supported by this server",
+        ));
+    }
+    Ok(found.pop())
+}
+
+fn answer(body: J) -> Response {
+    Response::json(200, crate::util_fmt::to_vec(&body))
+}
+
+/// `_query/view` and `_query/view/{name}`.
+pub(crate) fn route(srv: &Server, req: &Request, name: Option<&str>) -> EsResult<Response> {
+    let not_found = |name: &str| EsError::new(404, "resource_not_found_exception", format!("view [{name}] not found"));
+    match (req.method.as_str(), name) {
+        ("GET", asked) => {
+            let all = srv.meta(SECTION);
+            let mut out: crate::btree::BTreeMap<&String, J> = Default::default();
+            for part in asked.unwrap_or("*").split(',') {
+                let matching = |n: &&String| match part {
+                    "_all" => true,
+                    p if p.contains('*') => crate::util::wildcard(p, n),
+                    p => p == n.as_str(),
+                };
+                let before = out.len();
+                for n in all.keys().filter(matching) {
+                    out.insert(n, json!({"name": n, "query": all[n]["query"]}));
+                }
+                if out.len() == before && !part.contains('*') && part != "_all" && !all.contains_key(part) {
+                    return Err(not_found(part));
+                }
+            }
+            Ok(answer(json!({"views": out.into_values().collect::<Vec<_>>()})))
+        }
+        ("PUT", Some(name)) => {
+            let body = crate::api::body_json(req)?;
+            if body.is_null() {
+                return Err(EsError::new(
+                    400,
+                    "parse_exception",
+                    "request body or source parameter is required",
+                ));
+            }
+            if let Some(k) = body.as_object().and_then(|o| o.keys().find(|k| *k != "query")) {
+                return Err(EsError::x_content(format!("[{{pos}}] [view] unknown field [{k}]")).at_key(k));
+            }
+            let query = match body.get("query") {
+                Some(J::String(q)) => q.clone(),
+                _ => return Err(EsError::illegal("Required [query]")),
+            };
+            let invalid = |why: String| {
+                EsError::new(
+                    400,
+                    "action_request_validation_exception",
+                    format!("Validation Failed: 1: {why};"),
+                )
+            };
+            if name.chars().any(char::is_uppercase) {
+                return Err(invalid(format!("invalid view name [{name}], must be lowercase")));
+            }
+            if let Err(e) = crate::api::valid_index_name(name) {
+                let why = match name.starts_with(['_', '-', '+']) {
+                    true => "must not start with '_', '-', or '+'",
+                    false => e.reason.split_once("], ").map_or(e.reason.as_str(), |w| w.1),
+                };
+                return Err(invalid(format!("invalid view name [{name}], {why}")));
+            }
+            if query.trim().is_empty() {
+                return Err(invalid("view query is missing or empty".into()));
+            }
+            let length = query.chars().count();
+            if length > LONGEST {
+                return Err(EsError::illegal(format!(
+                    "view query is too large: {length} characters, the maximum allowed is {LONGEST}"
+                )));
+            }
+            let all = srv.meta(SECTION);
+            if !all.contains_key(name) && all.len() >= MOST {
+                return Err(EsError::illegal(format!(
+                    "cannot add view, the maximum number of views is reached: {MOST}"
+                )));
+            }
+            let other = {
+                let cat = srv.cat();
+                match () {
+                    () if cat.indices.contains_key(name) => Some("concrete index"),
+                    () if cat.aliases.contains_key(name) => Some("alias"),
+                    () => None,
+                }
+            };
+            if let Some(what) = other.or_else(|| crate::datastream::get(srv, name).map(|_| "data stream")) {
+                return Err(EsError::new(
+                    400,
+                    "resource_already_exists_exception",
+                    format!("view [{name}] cannot be created, an existing {what} with that name is present"),
+                ));
+            }
+            none_yet();
+            Parser::new(&query, &Params::default())?.query()?;
+            srv.meta_put(SECTION, name, json!({"query": query}))?;
+            Ok(answer(json!({"acknowledged": true})))
+        }
+        ("DELETE", Some(names)) => {
+            if names.contains('*') || names.split(',').any(|n| n == "_all") {
+                return Err(EsError::illegal("Wildcard expressions or all indices are not allowed"));
+            }
+            let all = srv.meta(SECTION);
+            if let Some(n) = names.split(',').find(|n| !all.contains_key(*n)) {
+                return Err(not_found(n));
+            }
+            for n in names.split(',') {
+                srv.meta_delete(SECTION, n)?;
+            }
+            Ok(answer(json!({"acknowledged": true})))
+        }
+        (_, name) => {
+            let allowed = if name.is_some() { "GET, PUT, DELETE" } else { "GET" };
+            let error = format!(
+                "Incorrect HTTP method for uri [{}] and method [{}], allowed: [{allowed}]",
+                req.path, req.method
+            );
+            let body = json!({"error": error, "status": 405});
+            Ok(Response::json(405, crate::util_fmt::to_vec(&body)))
+        }
+    }
+}

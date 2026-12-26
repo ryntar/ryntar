@@ -206,6 +206,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_async_search"] => FIRST,
         ["_async_search", _] | ["_async_search", "status", _] => Handler,
         ["_query", "async"] | ["_query", "async", _] => Handler,
+        ["_query", "view"] | ["_query", "view", _] => cluster,
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
             Insert(0, Any)
