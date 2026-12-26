@@ -583,8 +583,7 @@ script gets each of its values as `_value`), are taken by every aggregation wher
 `rare_terms`, `multi_terms`, `composite` sources, `histogram`, `date_histogram`, `range`, `date_range`, `missing`,
 `diversified_sampler`, the metrics from `min` to `median_absolute_deviation`, `string_stats`, `rate`, `weighted_avg`
 and `t_test`; `value_type` too. `scripted_metric` keeps lists, maps and sets as its state. The answers and errors to some
-500 requests were compared (`testdata/es_recorded_agg_scripts.jsonl`); see "Painless" for what a script may do. Different: the
-`script_stack` and `position` of an error; `_score` in the script of an aggregation under one that collects its
+500 requests were compared (`testdata/es_recorded_agg_scripts.jsonl`); see "Painless" for what a script may do. Different: `_score` in the script of an aggregation under one that collects its
 documents afterwards (`sampler` and others) is refused; `value_type: ip`, a script over an `ip` field and maps whose
 keys are numbers in the answer of a `scripted_metric` are answered, where the reference drops the connection.
 
@@ -623,37 +622,41 @@ until segments merge. The `script_fields` of a
 `top_hits` are computed for every document collected, not only for the hits returned, so a script that fails on
 some document of the bucket fails the request.
 
-## Painless (subset)
+## Painless
 
-A single expression: numbers, strings, `true/false/null`, arithmetic `+ - * / %` (`+` concatenates strings),
-comparisons, `&& || !`, ternary operator, `params.x` / `params['x']`, `doc['f'].value` / `doc.f.value` (numbers,
-booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), `doc['f'].size()`, `doc['f'].empty`,
-`doc.containsKey('f')`, `_score`, `bucket_script` path variables,
-`Math.abs/min/max/round/floor/ceil/sqrt/cbrt/pow/log/log10/log1p/exp/expm1/sin/cos/tan/asin/acos/atan/sinh/cosh/tanh/toRadians/toDegrees`,
-`Math.PI`, `Math.E`, the first value of a field as `doc['f'][0]`,
-`doc['f'].get(0)` or `((List)doc.f).get(0)` (another index is refused), `doc['f'].lat` / `.lon` of a `geo_point`
-(also after `.value`), `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, the vector functions (see
-"Vectors and kNN search"; a parameter may be a list of numbers).
-Two integers divide as integers (`7 / 2` is 3), and an integer divided by zero fails the request. A long keeps all of its
-digits, also above 2^53. A result that is no
-finite number is shown as `"Infinity"`, `"-Infinity"` or `"NaN"`. A script that filters runs last, on the documents the
-other clauses leave.
-`"lang": "expression"` is the same grammar where `doc['f']` is the value itself, a document without a value gives
+The language of the reference as a whole, in every context of a search (`script` and `script_score` queries,
+`function_score`, `_script` sorting, `script_fields`, runtime fields, aggregations, `scripted_metric`, `bucket_script` /
+`bucket_selector`, `terms_set`, the `script` filter of `intervals`) and of a change (`_update`, `_update_by_query`,
+`_reindex`, the ingest `script` processor and `if` of a processor), and `_scripts/painless/_execute`:
+
+* types and their compile errors: `def` and static types, `int` / `long` / `float` / `double` / `short` / `byte` / `char`
+  with the promotion, the overflow and the integer division of Java, casts, boxes, constants folded (`1 / 0` does not
+  compile), `instanceof`, arrays (`new int[n]`, initializers), list and map literals;
+* statements: `if`, all loops, `try` / `catch` / `throw`, functions of the script's own, lambdas and method
+  references, ternaries, `?:`, `?.`;
+* the classes and methods each context allows (`painless/allow.txt`, taken from
+  `GET _scripts/painless/_context`), streams, `String.format`, `StringBuilder`, `java.time`, `BigDecimal`, and
+  `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes;
+* regular expressions (`=~`, `==~`, `/re/`, `Pattern`, `Matcher`) with the reference's `script.painless.regex.limit-factor`
+  of 6; the work of a match is bounded too;
+* `HashMap` / `HashSet` in the order of Java; `position` and `script_stack` of an error.
+
+A script is held to a number of steps, to what it makes in memory, to a depth and to sizes of strings and collections;
+the time limit and the cancelling of a search reach into it. It is limited to 65535 characters
+(`script.max_size_in_bytes`). Scripts stored and pipelines made with versions before 1.4 keep running where they
+relied on what the reference refuses; the same script inline is refused.
+
+About 1,300 scripts and 1,100 requests were compared (`testdata/es_recorded_painless.jsonl`,
+`testdata/es_recorded_script_requests.jsonl`). Different: the values of a range field cannot be read (the
+reference gives their binary form); a lone half of a surrogate pair becomes U+FFFD where a string is cut there; the order
+in which a comparator is asked; lists that are views or cannot be changed in Java are copies here
+(`subList`, `Collections.unmodifiableList`); a stream is at most 500 steps long; `Spliterator`, `Calendar`,
+`Collator` and the rarer calendars of `java.time.chrono` are not there; the texts of some parse errors; and the frames of Java in a
+`script_stack`.
+
+`"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
 functions of the expression language are refused.
-Used by `script_fields`, `_script` sorting, `bucket_script`, the `script` and `script_score` queries,
-`function_score` and `terms_set`. Anything else is a "not supported" error. A script is limited to 65535 characters
-(`script.max_size_in_bytes`) and 200 levels of nesting.
-
-Scripts that change a document (`_update`, `_update_by_query`, `_reindex`, the ingest `script` processor) are a
-separate, statement-level implementation: declarations, assignment, `if` / `for` / `while`, list and map
-literals and methods, `ctx._source`, `ctx.op`, `params`; the module comment of `painless.rs` has the full list. The
-scripts of aggregations and of `scripted_metric` run on it too, with `doc`, `_value`, `_score`, `state` and `states`, the
-functions of `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes, dates as `ZonedDateTime`,
-and `HashMap` / `HashSet` in the order of Java. Not there: regular expressions (`/re/`, `=~`, `Matcher`), streams,
-`try` / `catch`, functions of the script's own, arrays, `String.format`, `StringBuilder`. Types are not checked before a
-script runs, and there is one integer type of 64 bits: an `int` does not overflow at 32, and `1` and `1L` are equal in a
-list or a set.
 
 ## Ingest pipelines
 

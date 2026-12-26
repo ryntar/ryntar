@@ -2,7 +2,7 @@
 //! a shard and the merge of the shards, there or on another node.
 use super::table::{Key, Order, Table};
 use super::time::Time;
-use super::{err, V};
+use super::V;
 use crate::error::{EsError, EsResult};
 use crate::tz::Zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -19,6 +19,9 @@ pub enum Frozen {
     Null,
     Bool(bool),
     Int(i64),
+    I32(i32),
+    /// a `Short`, a `Byte`, a `Character` or a `Float` (its bits)
+    Small(Small, u32),
     Big(u64),
     Num(f64),
     Str(Box<str>),
@@ -29,12 +32,33 @@ pub enum Frozen {
     Date(i64, u32, Zone, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Small {
+    I16,
+    I8,
+    Char,
+    F32,
+}
+
 impl Key {
     fn freeze(&self) -> EsResult<Frozen> {
         Ok(match self {
             Key::Null => Frozen::Null,
             Key::Bool(b) => Frozen::Bool(*b),
             Key::Int(i) => Frozen::Int(*i),
+            Key::I32(i) => Frozen::I32(*i),
+            Key::I16(i) => Frozen::Small(Small::I16, *i as u32),
+            Key::I8(i) => Frozen::Small(Small::I8, *i as u32),
+            Key::Char(c) => Frozen::Small(Small::Char, *c as u32),
+            Key::F32(b) => Frozen::Small(Small::F32, *b),
+            Key::Map(m) => Frozen::Map(
+                Order::Put,
+                m.iter()
+                    .map(|(k, v)| Ok((k.freeze()?, v.freeze()?)))
+                    .collect::<EsResult<_>>()?,
+            ),
+            Key::Set(l) => Frozen::Set(Order::Put, l.iter().map(Key::freeze).collect::<EsResult<_>>()?),
+            Key::Obj(_) => return Err(foreign(&V::from_key(self))),
             Key::Big(u) => Frozen::Big(*u),
             Key::Num(x) => Frozen::Num(f64::from_bits(*x)),
             Key::Str(s) => Frozen::Str((**s).into()),
@@ -57,11 +81,16 @@ impl V {
             V::Null => Frozen::Null,
             V::Bool(b) => Frozen::Bool(*b),
             V::Int(i) => Frozen::Int(*i),
+            V::I32(i) => Frozen::I32(*i),
+            V::I16(i) => Frozen::Small(Small::I16, *i as u32),
+            V::I8(i) => Frozen::Small(Small::I8, *i as u32),
+            V::Char(c) => Frozen::Small(Small::Char, *c as u32),
+            V::F32(x) => Frozen::Small(Small::F32, x.to_bits()),
             V::Big(u) => Frozen::Big(*u),
             V::Num(x) => Frozen::Num(*x),
             V::Str(s) => Frozen::Str((**s).into()),
             V::Time(t) => date(t)?,
-            V::List(l) => Frozen::List(l.borrow().iter().map(V::frozen).collect::<EsResult<_>>()?),
+            V::List(l) | V::Arr(l, _) => Frozen::List(l.borrow().iter().map(V::frozen).collect::<EsResult<_>>()?),
             V::Vals(d) => Frozen::List(d.list().iter().map(V::frozen).collect::<EsResult<_>>()?),
             V::Map(m) => {
                 let m = m.borrow();
@@ -73,16 +102,17 @@ impl V {
                 crate::memgov::check_room(s.len() * std::mem::size_of::<Frozen>(), "script")?;
                 Frozen::Set(s.order(), s.all().map(|(k, _)| k.freeze()).collect::<EsResult<_>>()?)
             }
-            V::Entry(e) => Frozen::Map(
-                Order::Put,
-                vec![
-                    (Frozen::Str("key".into()), e.0.frozen()?),
-                    (Frozen::Str("value".into()), e.1.frozen()?),
-                ],
-            ),
-            V::Rng(_) | V::Doc(_) => return Err(err(format!("Cannot write type [{}] to stream", self.type_name()))),
+            V::Entry(_) | V::Rng(_) | V::Doc(_) | V::View(..) | V::Fn(_) | V::Obj(_) => return Err(foreign(self)),
         })
     }
+}
+
+/// `StreamOutput.writeGenericValue` knows no such one.
+fn foreign(v: &V) -> EsError {
+    super::thrown(
+        "illegal_argument_exception",
+        format!("Cannot write type [{}] to stream", v.java_name()),
+    )
 }
 
 impl Frozen {
@@ -91,6 +121,8 @@ impl Frozen {
             Frozen::Null => V::Null,
             Frozen::Bool(b) => V::Bool(b),
             Frozen::Int(i) => V::Int(i),
+            Frozen::I32(i) => V::I32(i),
+            Frozen::Small(..) => V::from_key(&self.key()),
             Frozen::Big(u) => V::Big(u),
             Frozen::Num(x) => V::Num(x),
             Frozen::Str(s) => V::Str(Rc::from(s)),
@@ -115,9 +147,16 @@ impl Frozen {
 
     fn key(self) -> Key {
         match self {
-            Frozen::Null | Frozen::Map(..) | Frozen::Set(..) => Key::Null,
+            Frozen::Null => Key::Null,
+            Frozen::Map(_, l) => Key::Map(Rc::new(l.into_iter().map(|(k, v)| (k.key(), v.key())).collect())),
+            Frozen::Set(_, l) => Key::Set(Rc::new(l.into_iter().map(Frozen::key).collect())),
             Frozen::Bool(b) => Key::Bool(b),
             Frozen::Int(i) => Key::Int(i),
+            Frozen::I32(i) => Key::I32(i),
+            Frozen::Small(Small::I16, n) => Key::I16(n as i16),
+            Frozen::Small(Small::I8, n) => Key::I8(n as i8),
+            Frozen::Small(Small::Char, n) => Key::Char(n as u16),
+            Frozen::Small(Small::F32, n) => Key::F32(n),
             Frozen::Big(u) => Key::Big(u),
             Frozen::Num(x) => Key::Num(x.to_bits()),
             Frozen::Str(s) => Key::Str(Rc::from(s)),
@@ -133,6 +172,8 @@ impl Frozen {
             Frozen::Map(_, l) => J::Object(l.iter().map(|(k, v)| (k.text(), v.older())).collect()),
             Frozen::Date(s, n, ..) => json!(s * 1000 + (*n / 1_000_000) as i64),
             Frozen::Num(x) if !x.is_finite() => json!(crate::util_fmt::java_double_string(*x)),
+            Frozen::Int(i) => json!(i),
+            Frozen::Small(..) => self.clone().thaw().json(),
             v => serde_json::to_value(v).unwrap_or(J::Null),
         }
     }
@@ -155,7 +196,8 @@ impl Frozen {
             J::Null => Frozen::Null,
             J::Bool(b) => Frozen::Bool(b),
             J::Number(n) => match (n.as_i64(), n.as_u64()) {
-                (Some(i), _) => Frozen::Int(i),
+                // (a small one is an `Integer`, as those of a document are; a `Long` is marked)
+                (Some(i), _) => i32::try_from(i).map_or(Frozen::Int(i), Frozen::I32),
                 (_, Some(u)) => Frozen::Big(u),
                 _ => Frozen::Num(n.as_f64().unwrap_or(f64::NAN)),
             },
@@ -165,7 +207,7 @@ impl Frozen {
                 let what = o.iter().next().filter(|_| o.len() == 1);
                 let what = what.and_then(|(k, _)| k.strip_prefix(MARK)).map(str::to_string);
                 let Some(what) = what else {
-                    let room = natural(o.len());
+                    let room = super::table::grown(o.len());
                     return Frozen::Map(
                         Order::Hash(room),
                         o.into_iter()
@@ -179,6 +221,17 @@ impl Frozen {
                     _ => Vec::new(),
                 };
                 match what.as_str() {
+                    "long" => Frozen::Int(v.as_i64().unwrap_or(0)),
+                    "longs" => Frozen::List(list(v).iter().map(|v| Frozen::Int(v.as_i64().unwrap_or(0))).collect()),
+                    "short" | "byte" | "char" | "float" => {
+                        let kind = match what.as_str() {
+                            "short" => Small::I16,
+                            "byte" => Small::I8,
+                            "char" => Small::Char,
+                            _ => Small::F32,
+                        };
+                        Frozen::Small(kind, v.as_u64().unwrap_or(0) as u32)
+                    }
                     "num" => Frozen::Num(f64::from_bits(v.as_u64().unwrap_or(0))),
                     "date" => {
                         let int = |i: usize| v[i].as_i64().unwrap_or(0);
@@ -210,10 +263,7 @@ impl Frozen {
 fn date(t: &Time) -> EsResult<Frozen> {
     match t {
         Time::Zoned(s, n, z, offset) => Ok(Frozen::Date(*s, *n, z.clone(), *offset)),
-        t => Err(EsError::illegal(format!(
-            "Cannot write type [{}] to stream",
-            t.type_name()
-        ))),
+        t => Err(foreign(&V::time(t.clone()))),
     }
 }
 
@@ -260,11 +310,35 @@ impl Serialize for Frozen {
         match self {
             Frozen::Null => s.serialize_unit(),
             Frozen::Bool(b) => s.serialize_bool(*b),
+            Frozen::I32(i) => s.serialize_i32(*i),
+            Frozen::Int(i) if i32::try_from(*i).is_ok() => Mark("long", i).serialize(s),
             Frozen::Int(i) => s.serialize_i64(*i),
+            Frozen::Small(k, n) => {
+                let name = match k {
+                    Small::I16 => "short",
+                    Small::I8 => "byte",
+                    Small::Char => "char",
+                    Small::F32 => "float",
+                };
+                Mark(name, n).serialize(s)
+            }
             Frozen::Big(u) => s.serialize_u64(*u),
             Frozen::Num(x) if x.is_finite() => s.serialize_f64(*x),
             Frozen::Num(x) => Mark("num", x.to_bits()).serialize(s),
             Frozen::Str(t) => s.serialize_str(t),
+            // (one mark for all of them)
+            Frozen::List(l) if l.len() > 1 && l.iter().all(|v| matches!(v, Frozen::Int(_))) => {
+                struct Longs<'a>(&'a [Frozen]);
+                impl Serialize for Longs<'_> {
+                    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        s.collect_seq(self.0.iter().map(|v| match v {
+                            Frozen::Int(i) => *i,
+                            _ => 0,
+                        }))
+                    }
+                }
+                Mark("longs", Longs(l)).serialize(s)
+            }
             Frozen::List(l) => s.collect_seq(l),
             Frozen::Map(o, l) if plain(*o, l) => s.collect_map(l.iter().map(|(k, v)| (k, v))),
             Frozen::Map(o, l) => Mark("map", (order(o), Flat(l))).serialize(s),
@@ -281,20 +355,11 @@ impl<'de> Deserialize<'de> for Frozen {
     }
 }
 
-/// The table of a `HashMap` that got `n` keys one by one.
-fn natural(n: usize) -> u32 {
-    let mut room = 16u32;
-    while n as u64 * 4 > room as u64 * 3 && room < 1 << 30 {
-        room *= 2;
-    }
-    room
-}
-
 /// A map that an object of JSON tells all of.
 fn plain(o: Order, l: &[(Frozen, Frozen)]) -> bool {
     let texts = l.iter().all(|(k, _)| matches!(k, Frozen::Str(_)));
     let single = matches!(l, [(Frozen::Str(k), _)] if k.starts_with(MARK));
-    texts && !single && (o == Order::Hash(natural(l.len())) || l.is_empty() && o == Order::Hash(0))
+    texts && !single && (o == Order::Hash(super::table::grown(l.len())) || l.is_empty() && o == Order::Hash(0))
 }
 
 #[cfg(test)]
@@ -303,10 +368,10 @@ mod tests {
 
     #[test]
     fn what_goes_to_another_node_comes_back() {
-        let p = crate::painless::compile(
-            "def h = new HashMap(); h.put(3L, 'x'); h.put([1, 'a'], new TreeSet([5, 2])); \
+        let p = crate::painless::tried(
+            "def h = new HashMap(); h.put(3L, 'x'); def t = new TreeSet(); t.add(5); t.add(2); h.put([1, 'a'], t); \
              def big = new HashSet(); for (int i = 0; i < 30; i++) { big.add('k' + i) } \
-             return [1, 2.5, null, true, 'a', ['p': 1], h, big, new LinkedHashMap(), \
+             return [1, 2L, 7000000000L, [1L, 2L], (short) 3, (byte) -4, (char) 65, 1.5f, 2.5, null, true, 'a', ['p': 1], h, big, new LinkedHashMap(), \
              ZonedDateTime.parse('2020-01-01T05:06:07.089Z'), 1.0 / 0.0, ['\u{1}set': 1], 18446744073709551615.0]",
         )
         .unwrap();
@@ -320,7 +385,7 @@ mod tests {
 
     #[test]
     fn what_older_versions_know_is_not_marked() {
-        let p = crate::painless::compile("def m = [:]; m.put('b', [1, 2]); m.put('a', 'x'); return [m, 3]").unwrap();
+        let p = crate::painless::tried("def m = [:]; m.put('b', [1, 2]); m.put('a', 'x'); return [m, 3]").unwrap();
         let v = p.run(vec![]).unwrap().freeze(1 << 20).unwrap();
         let known = json!([{"b": [1, 2], "a": "x"}, 3]);
         assert_eq!(serde_json::to_value(&v).unwrap(), known);

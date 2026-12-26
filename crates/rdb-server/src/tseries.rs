@@ -146,7 +146,7 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
                     Dv::K { codes, .. } => (true, codes[row] as u64),
                     Dv::I { vals, .. } => (true, vals[row] as u64),
                     Dv::F { vals, .. } => (true, vals[row].to_bits()),
-                    Dv::Missing => (false, 0),
+                    Dv::Part { .. } | Dv::Missing => (false, 0),
                 };
             }
             let code = match seen.get(&combo[..]) {

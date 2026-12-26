@@ -21,6 +21,7 @@ enum Col {
     /// text has no doc values
     Text,
     Num(Arc<Dv>, Option<Arc<MultiCol>>),
+    Date(Arc<Dv>, Option<Arc<MultiCol>>),
     Bool(Arc<Dv>, Option<Arc<MultiCol>>),
     Str(Arc<Dv>, Option<Arc<MultiCol>>),
     /// `ip` keys, read as the addresses they stand for
@@ -66,6 +67,7 @@ impl SegBinding {
                             ))
                         }
                         FType::Boolean => Col::Bool(dv, mv),
+                        FType::Date { .. } => Col::Date(dv, mv),
                         _ => Col::Num(dv, mv),
                     }
                 }
@@ -83,6 +85,7 @@ impl SegBinding {
     pub fn fast_col(&self, field: &str) -> Option<crate::script::FastCol> {
         match self.cols.iter().find(|(n, _)| n == field)?.1 {
             Col::Num(ref dv, _) => Some(crate::script::FastCol::Num(dv.clone())),
+            Col::Date(ref dv, _) => Some(crate::script::FastCol::Date(dv.clone())),
             Col::Geo(ref la, ref lo, _) => Some(crate::script::FastCol::Geo(la.clone(), lo.clone())),
             Col::Vector(ref v) => v.fast_col().map(crate::script::FastCol::Vector),
             _ => None,
@@ -115,7 +118,7 @@ impl DocView for RowDoc<'_> {
     fn value(&self, field: &str) -> EsResult<Val> {
         let r = self.row as usize;
         Ok(match self.b.col(field)? {
-            Col::Num(dv, _) => match &**dv {
+            Col::Num(dv, _) | Col::Date(dv, _) => match &**dv {
                 crate::index::Dv::I { .. } => dv.i64(r).map_or(Val::Null, Val::long),
                 _ => dv.f64(r).map_or(Val::Null, Val::Num),
             },
@@ -155,7 +158,7 @@ impl DocView for RowDoc<'_> {
 
     fn count(&self, field: &str) -> EsResult<usize> {
         Ok(match self.b.col(field)? {
-            Col::Num(dv, mv) | Col::Bool(dv, mv) | Col::Str(dv, mv) | Col::Ip(dv, mv) => {
+            Col::Num(dv, mv) | Col::Date(dv, mv) | Col::Bool(dv, mv) | Col::Str(dv, mv) | Col::Ip(dv, mv) => {
                 if dv.has(self.row as usize) {
                     1 + mv.as_ref().map_or(0, |m| m.range(self.row).len())
                 } else {
@@ -439,6 +442,23 @@ impl HitFields {
     }
 
     /// The value of the collapsed field or of a script, unless the name is taken.
+    /// The values a script gives; `quiet`: none where it fails.
+    pub fn scripted<S>(
+        &mut self,
+        name: &str,
+        script: &S,
+        quiet: bool,
+        run: impl FnOnce(&S) -> EsResult<Vec<J>>,
+    ) -> EsResult<()> {
+        match run(script) {
+            Ok(l) if l.is_empty() => {}
+            Ok(l) => self.direct(name, J::Array(l)),
+            Err(e) if quiet && e.status != 429 => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
     pub fn direct(&mut self, name: &str, v: J) {
         if !self.direct.contains_key(name) {
             self.direct.insert(name.to_string(), v);

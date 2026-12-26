@@ -3,7 +3,8 @@
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, GeoPts, MultiCol, MvVals, SegState};
 use crate::mapping::FType;
-use crate::painless::{DocReads, Name, Order, Program, Row, Table, Time, V};
+use crate::painless::plan::{self, Plain, Plan};
+use crate::painless::{self, DocReads, Name, Program, Row, Time, V};
 use crate::query::ShardCtx;
 use serde_json::Value as J;
 use std::cell::Cell;
@@ -13,20 +14,84 @@ use std::sync::Arc;
 /// The row the scripts are at.
 pub type Cursor = Rc<Cell<u32>>;
 
-pub struct SegDoc {
-    at: Cursor,
-    fields: Vec<(Box<str>, Col)>,
+/// The fields a script may read in a segment. (Threads share them.)
+pub struct SegCols {
+    salt: u32,
+    fields: Vec<(Box<str>, Col, Classes)>,
     /// the names in `fields` are all the script can ask for
     all: bool,
+}
+
+pub struct SegDoc {
+    at: Cursor,
+    cols: Arc<SegCols>,
     /// (`lang: expression`: every value is a double, and a field without one is 0)
     plain: bool,
 }
 
+/// What `doc['f']` and `field('f')` are.
+type Classes = (&'static str, &'static str);
+
+macro_rules! classes {
+    ($doc:expr, $field:literal) => {
+        ($doc, concat!("org.elasticsearch.script.field.", $field))
+    };
+}
+
+/// The classes of the values of a field, as its mapper makes them.
+fn classes(ty: &FType) -> Classes {
+    use painless::{BOOLEANS, DATES, DOUBLES, LONGS, POINTS, STRINGS};
+    match ty {
+        FType::Integer => classes!(LONGS, "IntegerDocValuesField"),
+        FType::Short => classes!(LONGS, "ShortDocValuesField"),
+        FType::Byte => classes!(LONGS, "ByteDocValuesField"),
+        FType::Double => classes!(DOUBLES, "DoubleDocValuesField"),
+        FType::Float => classes!(DOUBLES, "FloatDocValuesField"),
+        FType::HalfFloat => classes!(DOUBLES, "HalfFloatDocValuesField"),
+        FType::Date { .. } => classes!(DATES, "DateMillisDocValuesField"),
+        FType::Boolean => classes!(BOOLEANS, "BooleanDocValuesField"),
+        FType::GeoPoint => classes!(POINTS, "GeoPointDocValuesField"),
+        FType::Ip => classes!(STRINGS, "IpDocValuesField"),
+        FType::Version => (
+            "org.elasticsearch.xpack.versionfield.VersionScriptDocValues",
+            "org.elasticsearch.xpack.versionfield.VersionStringDocValuesField",
+        ),
+        FType::Range(_) => classes!(
+            "org.elasticsearch.index.fielddata.ScriptDocValues$BytesRefs",
+            "BinaryDocValuesField"
+        ),
+        FType::DenseVector(_) => classes!(
+            "org.elasticsearch.index.mapper.vectors.DenseVectorScriptDocValues",
+            "vectors.DenseVectorDocValuesField"
+        ),
+        FType::Keyword { .. } | FType::Text { .. } | FType::SearchAsYouType { .. } | FType::GeoShape => {
+            classes!(STRINGS, "KeywordDocValuesField")
+        }
+        FType::Long => classes!(LONGS, "LongDocValuesField"),
+    }
+}
+
+/// The type of a runtime field as that of a mapped one.
+fn runtime_type(typ: &str) -> FType {
+    match typ {
+        "long" => FType::Long,
+        "double" => FType::Double,
+        "boolean" => FType::Boolean,
+        "ip" => FType::Ip,
+        "geo_point" => FType::GeoPoint,
+        "date" => FType::Date { format: String::new() },
+        _ => FType::Keyword { ignore_above: None },
+    }
+}
+
 enum Col {
+    Vector(crate::vectors::ScriptVec),
+    /// the ranges of a row are one value, in a form of Lucene's that no script reads
+    Range(crate::ranges::RangeCols),
     Values(As, Arc<Dv>, Option<Arc<MultiCol>>),
     Geo(GeoPts),
     /// `_index`: one value for all rows
-    One(Rc<str>),
+    One(Arc<str>),
     Unmapped,
     /// `_seq_no` (`true`) or `_version`
     Written(Arc<crate::index::Seg>, bool),
@@ -45,73 +110,107 @@ enum As {
     Version,
 }
 
-impl SegDoc {
+impl SegCols {
     /// The fields `names` of a segment.
-    pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState, at: Cursor, plain: bool) -> EsResult<SegDoc> {
+    pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegCols> {
         let mut fields = Vec::with_capacity(names.fields.len());
         for name in &names.fields {
-            fields.push((name.as_str().into(), SegDoc::col(name, ctx, st)?));
+            let (col, of) = SegCols::col(name, ctx, st)?;
+            fields.push((name.as_str().into(), col, of));
         }
-        Ok(SegDoc {
-            at,
+        // (what makes the numbers of `randomScore` others in every shard)
+        let index = ctx
+            .index
+            .name
+            .encode_utf16()
+            .fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+        let shard = st.seg.base.split('/').nth(1).and_then(|s| s.parse::<u32>().ok());
+        Ok(SegCols {
+            salt: index << 10 | shard.unwrap_or(0),
             fields,
             all: !names.others,
-            plain,
         })
     }
 
-    fn col(name: &str, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Col> {
+    fn col(name: &str, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
+        let keyword = FType::Keyword { ignore_above: None };
+        let refused = |e| Ok((Col::Refused(e), classes(&keyword)));
         if name == "_index" {
-            return Ok(Col::One(Rc::from(ctx.index.name.as_str())));
+            return Ok((
+                Col::One(Arc::from(ctx.index.name.as_str())),
+                classes!(painless::STRINGS, "DelegateDocValuesField"),
+            ));
         }
         if name == "_id" {
-            return Ok(Col::Refused(crate::search::id_fielddata()));
+            return refused(crate::search::id_fielddata());
         }
         if let Some(rf) = ctx.runtime_field(name) {
-            let how = match rf.typ.as_str() {
-                "keyword" => As::Text,
-                "date" => As::Date,
-                "boolean" => As::Bool,
-                _ => As::Number,
-            };
+            let ty = runtime_type(&rf.typ);
             let (dv, multi) = rf.column(st, ctx)?;
-            return Ok(Col::Values(how, dv, Some(multi)));
+            return Ok((Col::Values(SegDoc::kind(&ty), dv, Some(multi)), classes(&ty)));
         }
         let Some(f) = ctx.mapping.get(name).filter(|f| !crate::aggs::scripts::is_computed(f)) else {
             return Ok(match name {
-                "_seq_no" | "_version" if st.seg.child.is_none() => Col::Written(st.seg.clone(), name == "_seq_no"),
-                _ => Col::Unmapped,
+                "_seq_no" if st.seg.child.is_none() => (
+                    Col::Written(st.seg.clone(), true),
+                    classes!(painless::LONGS, "SeqNoDocValuesField"),
+                ),
+                "_version" if st.seg.child.is_none() => (
+                    Col::Written(st.seg.clone(), false),
+                    classes!(painless::LONGS, "VersionDocValuesField"),
+                ),
+                _ => (Col::Unmapped, classes(&keyword)),
             });
         };
         if crate::fielddata::enabled(f) {
             let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
-            return Ok(Col::Values(As::Text, dv, Some(multi)));
+            return Ok((Col::Values(As::Text, dv, Some(multi)), classes(&keyword)));
         }
-        let how = match &f.ty {
-            t if t.is_text() => return Ok(Col::Refused(crate::fielddata::disabled(f, ctx))),
-            FType::GeoPoint => return Ok(Col::Geo(GeoPts::open(&st.seg, f.col)?)),
-            FType::Range(_) => return Ok(Col::Refused(crate::ranges::no_script_values(&f.path))),
-            FType::GeoShape | FType::DenseVector(_) => {
-                return Ok(Col::Refused(EsError::unsupported(format!(
-                    "a field of type [{}] in the script of an aggregation",
+        let col = match &f.ty {
+            t if t.is_text() => return refused(crate::fielddata::disabled(f, ctx)),
+            FType::GeoPoint => Col::Geo(GeoPts::open(&st.seg, f.col)?),
+            FType::Range(_) => Col::Range(crate::ranges::RangeCols::open(st, f)?),
+            FType::DenseVector(spec) => Col::Vector(crate::vectors::ScriptVec::new(f, spec, st)?),
+            FType::GeoShape => {
+                return refused(EsError::unsupported(format!(
+                    "a field of type [{}] in a script",
                     f.type_name()
-                ))))
+                )))
             }
+            ty => {
+                if matches!(ty, FType::Ip) {
+                    crate::ip::check_doc_values(f)?;
+                }
+                Col::Values(SegDoc::kind(ty), st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())
+            }
+        };
+        Ok((col, classes(&f.ty)))
+    }
+}
+
+impl SegDoc {
+    /// The fields `names` of a segment.
+    pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState, at: Cursor, plain: bool) -> EsResult<SegDoc> {
+        Ok(SegDoc {
+            at,
+            cols: Arc::new(SegCols::bind(names, ctx, st)?),
+            plain,
+        })
+    }
+
+    fn kind(ty: &FType) -> As {
+        match ty {
             FType::Boolean => As::Bool,
             FType::Date { .. } => As::Date,
-            FType::Ip => {
-                crate::ip::check_doc_values(f)?;
-                As::Ip
-            }
+            FType::Ip => As::Ip,
             FType::Version => As::Version,
             FType::Keyword { .. } => As::Text,
             _ => As::Number,
-        };
-        Ok(Col::Values(how, st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()))
+        }
     }
 
     fn text(how: As, s: &str) -> V {
-        V::Str(match how {
+        V::read(match how {
             As::Ip => Rc::from(crate::ip::key_text(s)),
             As::Version => Rc::from(crate::version::text(s)),
             _ => Rc::from(s),
@@ -128,19 +227,68 @@ impl SegDoc {
     }
 }
 
+impl plan::Known for SegDoc {
+    fn field(&self, name: &str) -> Option<u32> {
+        let i = self.cols.fields.iter().position(|f| *f.0 == *name)?;
+        match &self.cols.fields[i].1 {
+            Col::Values(As::Text, dv, _) if matches!(dv.whole(), Dv::K { .. } | Dv::Missing) => Some(i as u32),
+            Col::Values(As::Number | As::Bool | As::Date, dv, _) if !matches!(dv.whole(), Dv::K { .. }) => {
+                Some(i as u32)
+            }
+            _ => None,
+        }
+    }
+
+    fn mapped(&self, name: &str) -> Option<bool> {
+        self.has(name).ok()
+    }
+}
+
+impl plan::Row for SegDoc {
+    #[inline]
+    fn first(&self, field: u32) -> Option<Plain<'_>> {
+        let r = self.at.get() as usize;
+        let Col::Values(how, dv, _) = &self.cols.fields[field as usize].1 else {
+            return None;
+        };
+        let none = if self.plain { Plain::Num(0.0) } else { Plain::Null };
+        Some(match &**dv {
+            Dv::I { .. } => match (dv.i64(r), how) {
+                (None, _) => none,
+                (Some(n), _) if self.plain => Plain::Num(n as f64),
+                (Some(n), As::Bool) => Plain::Bool(n != 0),
+                (Some(n), As::Date) => Plain::Date(n),
+                (Some(n), _) => Plain::Long(n),
+            },
+            Dv::F { .. } => dv.f64(r).map_or(none, Plain::Num),
+            Dv::K { .. } => dv.str(r).map_or(none, Plain::Text),
+            Dv::Missing => none,
+            Dv::Part { .. } => return None,
+        })
+    }
+
+    fn count(&self, field: u32) -> usize {
+        self.len(field)
+    }
+}
+
 impl Row for SegDoc {
+    fn salt(&self) -> u32 {
+        self.cols.salt
+    }
+
     fn plain(&self) -> bool {
         self.plain
     }
 
     fn field(&self, name: &str) -> EsResult<Option<u32>> {
-        match self.fields.iter().position(|(n, _)| **n == *name) {
-            Some(i) => match &self.fields[i].1 {
+        match self.cols.fields.iter().position(|f| *f.0 == *name) {
+            Some(i) => match &self.cols.fields[i].1 {
                 Col::Unmapped => Ok(None),
                 Col::Refused(e) => Err(e.clone()),
                 _ => Ok(Some(i as u32)),
             },
-            None if self.all => Ok(None),
+            None if self.cols.all => Ok(None),
             None => Err(EsError::unsupported(format!(
                 "reading the field [{name}] through [doc] by a name that is neither in the script nor in its parameters"
             ))),
@@ -148,15 +296,41 @@ impl Row for SegDoc {
     }
 
     fn has(&self, name: &str) -> EsResult<bool> {
-        match self.fields.iter().find(|(n, _)| **n == *name) {
-            Some((_, c)) => Ok(!matches!(c, Col::Unmapped)),
+        match self.cols.fields.iter().find(|f| *f.0 == *name) {
+            Some(f) => Ok(!matches!(f.1, Col::Unmapped)),
             None => self.field(name).map(|f| f.is_some()),
+        }
+    }
+
+    fn classes(&self, field: u32) -> Classes {
+        self.cols.fields[field as usize].2
+    }
+
+    fn name(&self, field: u32) -> Option<String> {
+        Some(self.cols.fields[field as usize].0.to_string())
+    }
+
+    fn usual(&self, name: &str) -> Option<V> {
+        let f = plan::Known::field(self, name).filter(|_| !self.plain)?;
+        match plan::Row::first(self, f)? {
+            Plain::Null => None,
+            v => Some(v.value()),
+        }
+    }
+
+    fn check(&self, field: u32) -> EsResult<()> {
+        let (name, col, _) = &self.cols.fields[field as usize];
+        match col {
+            Col::Range(_) => Err(EsError::unsupported(format!(
+                "the values of the range field [{name}] in a script"
+            ))),
+            _ => Ok(()),
         }
     }
 
     fn len(&self, field: u32) -> usize {
         let row = self.at.get();
-        match &self.fields[field as usize].1 {
+        match &self.cols.fields[field as usize].1 {
             Col::Values(_, dv, multi) => match dv.has(row as usize) {
                 true => 1 + multi.as_ref().map_or(0, |m| m.range(row).len()),
                 false => self.plain as usize,
@@ -167,6 +341,8 @@ impl Row for SegDoc {
                 n
             }
             Col::One(_) | Col::Written(..) => 1,
+            Col::Vector(v) => v.has(row) as usize,
+            Col::Range(r) => r.has(row) as usize,
             Col::Unmapped | Col::Refused(_) => 0,
         }
     }
@@ -174,12 +350,12 @@ impl Row for SegDoc {
     fn value(&self, field: u32, i: usize) -> V {
         let row = self.at.get();
         let r = row as usize;
-        match &self.fields[field as usize].1 {
-            Col::Values(how, dv, _) if i == 0 => match &**dv {
+        match &self.cols.fields[field as usize].1 {
+            Col::Values(how, dv, _) if i == 0 => match dv.whole() {
                 Dv::K { .. } => dv.str(r).map(|s| SegDoc::text(*how, s)),
                 Dv::I { .. } => dv.i64(r).map(|n| self.of_int(*how, n)),
                 Dv::F { .. } => dv.f64(r).map(V::Num),
-                Dv::Missing => None,
+                Dv::Part { .. } | Dv::Missing => None,
             }
             .unwrap_or(if self.plain { V::Num(0.0) } else { V::Null }),
             Col::Values(how, dv, multi) => {
@@ -194,17 +370,17 @@ impl Row for SegDoc {
                     _ => V::Null,
                 }
             }
+            Col::Vector(v) => v
+                .values(row)
+                .map_or(V::Null, |(v, elem)| painless::vector_value(v, elem)),
+            Col::Range(_) => V::Null,
             Col::Geo(pts) => {
                 let mut all = Vec::new();
                 pts.each(row, |lat, lon| all.push(crate::geo::quantize(lat, lon)));
                 let Some((lat, lon)) = all.get(i) else { return V::Null };
-                // (sorted: by that it prints as a point)
-                let mut p = Table::new(Order::Sorted);
-                p.insert("lat", V::Num(*lat));
-                p.insert("lon", V::Num(*lon));
-                V::map(p)
+                painless::point_of(*lat, *lon)
             }
-            Col::One(s) => V::Str(s.clone()),
+            Col::One(s) => V::read(Rc::from(&**s)),
             Col::Written(seg, seq) => {
                 let (version, no) = seg.idt.ver(row);
                 V::Int(if *seq { no } else { version } as i64)
@@ -214,11 +390,158 @@ impl Row for SegDoc {
     }
 }
 
+/// A document that is given by its source, or by the values another node sent: a row without a segment.
+pub struct Record {
+    fields: Vec<(String, Vec<V>, Classes)>,
+    /// (that cannot be read, and why)
+    refused: Vec<(String, EsError)>,
+    /// the names there may be, where not every one is known to be asked for or not
+    asked: Option<Arc<[String]>>,
+}
+
+impl Record {
+    /// Values as they are; `asked`: another name is one that nothing is known of.
+    pub fn of(fields: Vec<(String, Vec<V>)>, asked: Arc<[String]>) -> Record {
+        let long = classes(&FType::Long);
+        let of = |v: &V| match v {
+            V::Num(_) => classes(&FType::Double),
+            V::Bool(_) => classes(&FType::Boolean),
+            V::Str(_) => classes(&FType::Keyword { ignore_above: None }),
+            _ => long,
+        };
+        let fields = fields.into_iter().map(|(name, l)| {
+            let c = l.first().map_or(long, of);
+            (name, l, c)
+        });
+        Record {
+            fields: fields.collect(),
+            refused: Vec::new(),
+            asked: Some(asked),
+        }
+    }
+
+    /// The fields `names` of a document of an index.
+    pub fn read(names: &Names, source: &J, mapping: &crate::mapping::Mapping, index: &str) -> Record {
+        let mut out = Record {
+            fields: Vec::new(),
+            refused: Vec::new(),
+            asked: names.others.then(|| names.fields.clone().into()),
+        };
+        for name in &names.fields {
+            let Some(f) = mapping.get(name) else { continue };
+            let mut found = Vec::new();
+            crate::runtime::collect(source, &f.source_path, &mut found);
+            if f.ty.is_text() {
+                let e = crate::fielddata::disabled_in(&f.path, index);
+                out.refused.push((name.clone(), e));
+                continue;
+            }
+            let mut l: Vec<V> = found.iter().filter_map(|v| Record::value_of(f, v)).collect();
+            if !matches!(f.ty, FType::GeoPoint) {
+                l.sort_by(|a, b| painless::natural(a, b).unwrap_or(std::cmp::Ordering::Equal));
+            }
+            if matches!(f.ty, FType::Keyword { .. } | FType::Ip | FType::Version) {
+                l.dedup_by(|a, b| painless::natural(a, b).is_ok_and(|o| o.is_eq()));
+            }
+            out.fields.push((name.clone(), l, classes(&f.ty)));
+        }
+        out
+    }
+
+    /// A value of a document as its field has it.
+    fn value_of(f: &crate::mapping::FieldDef, v: &J) -> Option<V> {
+        let number = || match v {
+            J::Number(n) => n.as_f64(),
+            J::String(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        };
+        let text = || match v {
+            J::String(s) => Some(s.clone()),
+            J::Number(_) | J::Bool(_) => Some(crate::mustache::text_of(v)),
+            _ => None,
+        };
+        Some(match &f.ty {
+            FType::Long | FType::Integer | FType::Short | FType::Byte => {
+                let whole = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
+                V::Int(whole.or_else(|| number().map(|x| x as i64))?)
+            }
+            FType::Double => V::Num(number()?),
+            FType::Float | FType::HalfFloat => V::Num(number()? as f32 as f64),
+            FType::Boolean => V::Bool(match v {
+                J::Bool(b) => *b,
+                J::String(s) => s == "true",
+                _ => return None,
+            }),
+            FType::Date { format } => {
+                let s = text()?;
+                V::time(Time::of_millis(crate::datemath::parse_date(
+                    &s,
+                    format,
+                    &crate::tz::Zone::UTC,
+                )?))
+            }
+            FType::GeoPoint => {
+                let (lat, lon) = crate::geo::parse_point(v)?;
+                let (lat, lon) = crate::geo::quantize(lat, lon);
+                painless::point_of(lat, lon)
+            }
+            FType::Ip => V::str(crate::ip::format(&crate::ip::parse(&text()?)?)),
+            FType::Version | FType::Text { .. } | FType::SearchAsYouType { .. } => V::str(text()?),
+            FType::Keyword { ignore_above } => {
+                let s = text()?;
+                if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                    return None;
+                }
+                V::str(&*f.normalize(&s))
+            }
+            FType::GeoShape | FType::Range(_) | FType::DenseVector(_) => return None,
+        })
+    }
+}
+
+impl Row for Record {
+    fn field(&self, name: &str) -> EsResult<Option<u32>> {
+        if let Some((_, e)) = self.refused.iter().find(|f| f.0 == name) {
+            return Err(e.clone());
+        }
+        let at = self.fields.iter().position(|f| f.0 == name);
+        match (&self.asked, at) {
+            (Some(asked), None) if !asked.iter().any(|f| f == name) => Err(painless::unseen(name)),
+            _ => Ok(at.map(|i| i as u32)),
+        }
+    }
+
+    fn has(&self, name: &str) -> EsResult<bool> {
+        Ok(self.refused.iter().any(|f| f.0 == name) || self.field(name)?.is_some())
+    }
+
+    fn len(&self, field: u32) -> usize {
+        self.fields[field as usize].1.len()
+    }
+
+    fn value(&self, field: u32, i: usize) -> V {
+        self.fields[field as usize].1.get(i).cloned().unwrap_or(V::Null)
+    }
+
+    fn classes(&self, field: u32) -> Classes {
+        self.fields[field as usize].2
+    }
+
+    fn name(&self, field: u32) -> Option<String> {
+        Some(self.fields[field as usize].0.clone())
+    }
+}
+
 /// A script over the rows of a segment, with the variables it has there.
 pub struct Bound {
     prog: Rc<Program>,
+    /// (a script may ask for it by [`field`](crate::painless) alone)
+    doc: V,
     vars: Vec<(Name, V)>,
-    room: Vec<(Name, V)>,
+    room: painless::Room,
+    /// the shorter way, once it was looked for
+    plan: Option<Option<Plan>>,
+    row: SegDoc,
     at: Cursor,
     score: Option<Name>,
     /// the parameters, when the script reads the document through them (`params._source`)
@@ -226,32 +549,57 @@ pub struct Bound {
     seg: Arc<crate::index::Seg>,
 }
 
+/// (tests: every script by the interpreter alone; how many rows had an answer of a plan)
+#[cfg(test)]
+pub static NO_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub static PLANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Bound {
-    /// `text`: the source of the script, `plain`: see [`SegDoc`].
+    /// `plain`: see [`SegDoc`].
     pub fn new(
-        (prog, text): (Rc<Program>, &str),
+        prog: Rc<Program>,
         params: V,
         names: &Names,
         ctx: &ShardCtx<'_>,
         st: &SegState,
         plain: bool,
     ) -> EsResult<Bound> {
-        prog.resolved(&["params", "state", "_value", "_score", "ctx"])?;
+        let cols = Arc::new(SegCols::bind(names, ctx, st)?);
+        Ok(Bound::over(prog, params, cols, st.seg.clone(), plain))
+    }
+
+    /// The same with the fields of a segment that are there already.
+    pub fn over(prog: Rc<Program>, params: V, cols: Arc<SegCols>, seg: Arc<crate::index::Seg>, plain: bool) -> Bound {
         let at = Rc::new(Cell::new(0));
-        let doc = SegDoc::bind(names, ctx, st, at.clone(), plain)?;
+        let doc = SegDoc {
+            at: at.clone(),
+            cols: cols.clone(),
+            plain,
+        };
+        let row = SegDoc {
+            at: at.clone(),
+            cols,
+            plain,
+        };
         let mut out = Bound {
-            source: text.contains("_source").then(|| params.clone()),
+            // (a filter has only its own parameters)
+            source: (prog.source().contains("_source") && prog.context().name != "filter").then(|| params.clone()),
             score: prog.name("_score"),
             prog,
+            doc: V::doc(doc),
             vars: Vec::new(),
             room: Vec::new(),
+            plan: None,
+            row,
             at,
-            seg: st.seg.clone(),
+            seg,
         };
+        out.also_in(&params);
         out.set(out.prog.name("params"), params);
-        out.set(out.prog.name("doc"), V::doc(doc));
+        out.set(out.prog.name("doc"), out.doc.clone());
         out.set(out.score, V::Num(0.0));
-        Ok(out)
+        out
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -271,16 +619,66 @@ impl Bound {
         let Some(name) = name else { return };
         match self.vars.iter_mut().find(|x| x.0 == name) {
             Some(slot) => slot.1 = v,
-            None => self.vars.push((name, v)),
+            None => {
+                self.vars.push((name, v));
+                self.plan = None;
+            }
         }
     }
 
     /// The parameters for the runs that follow.
     pub fn set_params(&mut self, params: V) {
+        let name = self.prog.name("params");
+        let same = |v: &V| matches!((v, &params), (V::Map(a), V::Map(b)) if a.ptr() == b.ptr());
+        if self.vars.iter().any(|v| Some(v.0) == name && same(&v.1)) {
+            return;
+        }
         if let Some(source) = &mut self.source {
             *source = params.clone();
         }
-        self.set(self.prog.name("params"), params);
+        self.also_in(&params);
+        self.set(name, params);
+        // (the values in them are part of it)
+        self.plan = None;
+    }
+
+    /// Gives the parameters of a script that reads the documents through them what it reads there.
+    fn also_in(&self, params: &V) {
+        if let (true, V::Map(m)) = (in_params(&self.prog), params) {
+            let mut m = m.borrow_mut();
+            m.insert("doc", self.doc.clone());
+            m.insert("_doc", self.doc.clone());
+            // (of the fields the mapping stores: there are none)
+            m.insert("_fields", V::from_json(&J::Object(Default::default())));
+        }
+    }
+
+    /// What the script gives at the row it is at, where that needs no more than a [`Plan`].
+    #[inline]
+    pub fn plain(&mut self) -> Option<Plain<'_>> {
+        #[cfg(test)]
+        if NO_PLANS.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let plan = match &mut self.plan {
+            Some(p) => p,
+            p => p.insert(match self.source.is_none() && !in_params(&self.prog) {
+                true => {
+                    let params = self.prog.name("params");
+                    let params = self
+                        .vars
+                        .iter()
+                        .find(|v| Some(v.0) == params)
+                        .map_or(&V::Null, |v| &v.1);
+                    Plan::of(&self.prog, params, &self.vars, &self.row)
+                }
+                false => None,
+            }),
+        };
+        let v = plan.as_ref()?.run(&self.row, &self.vars);
+        #[cfg(test)]
+        PLANNED.fetch_add(v.is_some() as usize, std::sync::atomic::Ordering::Relaxed);
+        v
     }
 
     /// Goes to a row.
@@ -296,16 +694,28 @@ impl Bound {
 
     /// Runs the script there. (The caller guards it: [`Program::step`].)
     pub fn step(&mut self) -> EsResult<V> {
-        self.prog
-            .step(&self.vars, &mut self.room)
-            .map_err(|e| match e.typ.as_str() {
-                // (a field that cannot be read: an exception inside the script)
-                "illegal_argument_exception" if !e.reason.starts_with("not supported by") => {
-                    EsError::new(400, "script_exception", format!("runtime error: {}", e.reason))
-                }
-                _ => e,
-            })
+        if let Some(v) = self.plain() {
+            return Ok(v.value());
+        }
+        self.prog.step(&self.vars, &self.doc, &mut self.room, None)
     }
+
+    /// The same of a script that gives its values with `emit`.
+    pub fn emitted(&mut self) -> EsResult<Vec<V>> {
+        let V::List(l) = V::list(Vec::new()) else {
+            return Ok(Vec::new());
+        };
+        self.prog.step(&self.vars, &self.doc, &mut self.room, Some(l.clone()))?;
+        Ok(l.take())
+    }
+}
+
+/// Whether a script may read the documents through its parameters.
+fn in_params(prog: &Program) -> bool {
+    let has = |s: &str| prog.source().contains(s);
+    has("params")
+        && (has("_doc") || has("_fields") || has("params.doc") || has("params['doc']"))
+        && prog.context().name != "filter"
 }
 
 /// The names of fields a script may ask `doc` for.
@@ -317,6 +727,13 @@ pub struct Names {
 }
 
 impl Names {
+    /// Those of a script. (`params._doc` is `doc` by another name.)
+    pub fn of_program(prog: &Program, params: &[&J]) -> Names {
+        let mut reads = prog.doc_reads();
+        reads.others |= in_params(prog);
+        Names::of(reads, params)
+    }
+
     pub fn of(reads: DocReads, params: &[&J]) -> Names {
         let mut fields = reads.fields;
         if reads.others {
@@ -341,40 +758,4 @@ impl Names {
             others: reads.others,
         }
     }
-}
-
-/// A script error as Elasticsearch prints it, but for the place in the script: with the script and the Java exception
-/// behind it.
-pub fn explained(e: EsError, source: &str, lang: &str) -> EsError {
-    let shown = |what: &str| -> Option<String> { e.reason.strip_prefix(what).map(str::to_string) };
-    let (what, reason) = match (shown("runtime error: "), shown("compile error: ")) {
-        // (what the aggregation says of a value, and one that is explained)
-        _ if e.typ != "script_exception" || !e.extra.is_empty() => return e,
-        (Some(r), _) => ("runtime error", r),
-        (_, Some(r)) => ("compile error", r),
-        _ => return e,
-    };
-    let has = |s: &str| reason.contains(s);
-    let cause = match () {
-        _ if has("A document doesn't have a value for a field!") => "illegal_state_exception",
-        _ if reason == "/ by zero" || reason == "long overflow" => "arithmetic_exception",
-        _ if has("null value") || has("\" is null") => "null_pointer_exception",
-        _ if has("out of bounds") || has("at position [") || has("fromIndex") || has("toIndex") => {
-            "index_out_of_bounds_exception"
-        }
-        _ if has("annot cast") || has("annot apply") || has("cannot compare") => "class_cast_exception",
-        _ if has("Unknown time-zone") || has("Unsupported unit") => "zone_rules_exception",
-        _ if has("could not be parsed at") => "date_time_parse_exception",
-        _ if has("aliases is required; received [") => "invalid_argument_exception",
-        _ if has("Cannot compute [") => "ql_illegal_argument_exception",
-        _ => "illegal_argument_exception",
-    };
-    let mut out = EsError::new(400, "script_exception", what);
-    out.extra = vec![
-        ("script_stack".into(), serde_json::json!([])),
-        ("script".into(), J::String(source.to_string())),
-        ("lang".into(), J::String(lang.to_string())),
-        ("caused_by".into(), serde_json::json!({"type": cause, "reason": reason})),
-    ];
-    out
 }

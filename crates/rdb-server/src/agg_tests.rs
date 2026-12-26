@@ -1,7 +1,7 @@
 //! Aggregations whose parameters are read by the type of the field, as Elasticsearch 9.5.7 answered them.
 use crate::api::Server;
 use crate::medium_tests::{call, good, refused};
-use serde_json::{json, Value as J};
+use serde_json::{json, Map, Value as J};
 
 fn server() -> Server {
     let s = crate::oracle::server();
@@ -355,6 +355,415 @@ fn long_work_over_buckets_ends_in_time() {
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
 }
 
+/// The columns of scripts have some rows of a segment at a time (in the tests few of them): the answers are those of the
+/// columns of the index.
+#[test]
+fn scripts_over_rows_in_pieces() {
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"n":{"type":"integer"},"i":{"type":"integer"},"k":{"type":"keyword"},"f":{"type":"double"},"d":{"type":"date"},"is":{"type":"integer"},"ks":{"type":"keyword"},"ip":{"type":"ip"}}}}"#;
+    good(&s, "PUT /p", map);
+    let mut bulk = String::new();
+    for n in 0..700u32 {
+        let r = n.wrapping_mul(2654435761) >> 7;
+        let mut doc = json!({"n": n, "i": r % 50, "is": [r % 7, r % 11], "ks": [format!("k{}", r % 5), format!("k{}", r % 3)],
+            "ip": format!("10.0.{}.{}", r % 3, r % 200)});
+        if n % 5 > 0 {
+            doc["k"] = format!("w{}", r % 40).into();
+            doc["d"] = json!(1_577_836_800_000u64 + (r % 5000) as u64 * 3_600_000);
+        }
+        // (none for whole pieces)
+        if n / 100 != 3 {
+            doc["f"] = json!((r % 1000) as f64 / 4.0);
+        }
+        bulk += &format!("{{\"index\":{{\"_id\":\"{n}\"}}}}\n{doc}\n");
+    }
+    good(&s, "POST /p/_bulk?refresh=true", &bulk);
+    good(&s, "POST /p/_forcemerge?max_num_segments=1", "");
+    let v = |f: &str| json!({"field": f});
+    // (a script that gives the values of the field)
+    let of = |f: &str| match f {
+        "is" | "ks" => format!("doc['{f}']"),
+        _ => format!("if (doc['{f}'].size() == 0) {{ return null }} return doc['{f}'].value"),
+    };
+    let sums =
+        json!({"a": {"sum": v("i")}, "b": {"avg": v("f")}, "c": {"cardinality": v("k")}, "e": {"stats": v("is")}});
+    let with = |mut a: J, subs: &J| {
+        a["aggs"] = subs.clone();
+        a
+    };
+    let cases = [
+        json!({"stats": v("f")}),
+        json!({"extended_stats": v("i")}),
+        json!({"sum": v("is")}),
+        json!({"min": {"field": "f", "missing": -3}}),
+        json!({"percentiles": {"field": "i", "percents": [1, 50, 99]}}),
+        json!({"cardinality": v("k")}),
+        json!({"cardinality": v("i")}),
+        json!({"cardinality": v("ks")}),
+        json!({"missing": v("k")}),
+        json!({"value_count": v("ks")}),
+        json!({"terms": {"field": "k", "size": 100}}),
+        json!({"terms": {"field": "k", "size": 7, "missing": "none"}}),
+        json!({"terms": {"field": "k", "size": 100, "min_doc_count": 0}}),
+        with(json!({"terms": {"field": "i", "size": 100}}), &sums),
+        with(json!({"terms": {"field": "ks", "size": 100}}), &sums),
+        with(json!({"terms": {"field": "k", "size": 100}}), &sums),
+        with(json!({"histogram": {"field": "f", "interval": 20}}), &sums),
+        with(
+            json!({"histogram": {"field": "f", "interval": 20, "missing": 5}}),
+            &sums,
+        ),
+        json!({"histogram": {"field": "is", "interval": 2}}),
+        with(
+            json!({"range": {"field": "f", "ranges": [{"to": 50}, {"from": 50, "to": 100}, {"from": 90}]}}),
+            &sums,
+        ),
+        json!({"range": {"field": "is", "ranges": [{"to": 3}, {"from": 2}]}}),
+        with(
+            json!({"filters": {"filters": {"x": {"range": {"i": {"lt": 20}}}, "y": {"exists": v("k")}}}}),
+            &sums,
+        ),
+        with(json!({"filter": {"range": {"i": {"gte": 45}}}}), &sums),
+        with(
+            json!({"composite": {"size": 1000, "sources": [{"i": {"terms": v("i")}}, {"k": {"terms": {"field": "k", "missing_bucket": true}}}]}}),
+            &sums,
+        ),
+        with(json!({"global": {}}), &sums),
+    ];
+    fn scripted(a: &J, of: &dyn Fn(&str) -> String) -> J {
+        match a {
+            J::Object(o) => J::Object(
+                o.iter()
+                    .map(|(k, v)| match (k.as_str(), v) {
+                        ("field", J::String(f)) => ("script".to_string(), json!(of(f))),
+                        ("exists", v) => (k.clone(), v.clone()),
+                        _ => (k.clone(), scripted(v, of)),
+                    })
+                    .collect(),
+            ),
+            J::Array(l) => l.iter().map(|x| scripted(x, of)).collect(),
+            x => x.clone(),
+        }
+    }
+    // (the values of a script are not typed: numbers of doubles, keys of texts)
+    fn plain(a: &J) -> J {
+        match a {
+            J::Object(o) => o
+                .iter()
+                .map(|(k, v)| (k.clone(), if k == "key" { json!(plain_key(v)) } else { plain(v) }))
+                .collect(),
+            J::Array(l) => l.iter().map(plain).collect(),
+            J::Number(n) => json!(n.as_f64()),
+            x => x.clone(),
+        }
+    }
+    fn plain_key(v: &J) -> J {
+        match v {
+            J::String(s) => s.parse::<f64>().map_or(v.clone(), |x| json!(x)),
+            v => plain(v),
+        }
+    }
+    for query in [
+        json!({"match_all": {}}),
+        json!({"range": {"i": {"lt": 9}}}),
+        json!({"ids": {"values": ["130", "131", "400", "699"]}}),
+        json!({"bool": {"must_not": {"exists": {"field": "f"}}}}),
+    ] {
+        for a in &cases {
+            let ask = |a: &J| {
+                let body = json!({"size": 0, "query": query, "aggs": {"r": a}});
+                plain(&good(&s, "POST /p/_search", &body.to_string())["aggregations"]["r"])
+            };
+            let mut by_script = scripted(a, &of);
+            // (the keys of a composite are texts unless it is told what they are)
+            if let Some(t) = by_script.pointer_mut("/composite/sources/0/i/terms") {
+                t["value_type"] = json!("long");
+            }
+            let (mut want, mut is) = (ask(a), ask(&by_script));
+            // (of buckets with one count the order is that of their keys, as numbers or as texts)
+            for r in [&mut want, &mut is] {
+                if let (true, Some(b)) = (
+                    a.get("terms").is_some_and(|t| t["size"] == 100),
+                    r["buckets"].as_array_mut(),
+                ) {
+                    b.sort_by_key(|b| b["key"].to_string());
+                }
+            }
+            assert_eq!(is, want, "{query} {a}");
+        }
+    }
+    // a script that fails for one row far in the segment
+    let body =
+        json!({"size": 0, "aggs": {"r": {"sum": {"script": "doc['i'].value / (doc['n'].value == 650 ? 0 : 1)"}}}});
+    let (status, r) = call(&s, "POST /p/_search", &body.to_string());
+    assert_eq!(status, 400, "{r}");
+    assert!(r.to_string().contains("/ by zero"), "{r}");
+    let body = json!({"size": 0, "aggs": {"f": {"filter": {"bool": {"must_not": {"ids": {"values": ["650"]}}}}, "aggs": body["aggs"]}}});
+    good(&s, "POST /p/_search", &body.to_string());
+}
+
+/// The tests that turn plans off or count them.
+static PLANS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a `scripted_metric` most often does for a row, to add a value to a set or a list of its state, has a short way.
+#[test]
+fn adding_to_a_state_is_planned() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /a",
+        r#"{"mappings":{"properties":{"l":{"type":"long"},"k":{"type":"keyword"}}}}"#,
+    );
+    for i in 0..60 {
+        let doc = match i % 7 {
+            0 => json!({"k": format!("t{}", i % 5)}),
+            1 => json!({"l": [i % 11, 3]}),
+            _ => json!({"l": i % 11, "k": format!("t{}", i % 5)}),
+        };
+        good(&s, "POST /a/_doc", &doc.to_string());
+    }
+    good(&s, "POST /a/_refresh", "");
+    let ask = |state: &str, map: &str| {
+        let of = json!({"init_script": format!("state.x = {state}"), "map_script": map,
+            "combine_script": "return state.x", "reduce_script": "def r = []; for (x in states) { r.addAll(x) } return r"});
+        let q = json!({"size": 0, "query": {"exists": {"field": "k"}}, "aggs": {"m": {"scripted_metric": of},
+            "t": {"terms": {"field": "k"}, "aggs": {"m": {"scripted_metric": of}}}}});
+        let (_, mut r) = call(&s, "POST /a/_search", &q.to_string());
+        r["took"] = J::Null;
+        r
+    };
+    for state in [
+        "new HashSet()",
+        "new TreeSet()",
+        "[]",
+        "new LinkedHashSet()",
+        "[:]",
+        "null",
+        "'t'",
+    ] {
+        for value in [
+            "doc['k'].value",
+            "doc['l'].value",
+            "doc['l'].size() == 0 ? null : doc['l'].value",
+            "doc['l'].size()",
+            "doc['l'].size() == 0 ? 0L : doc['l'].value * 2",
+        ] {
+            for map in [
+                format!("state.x.add({value})"),
+                format!("state['x'].add({value})"),
+                format!("state.y.add({value})"),
+            ] {
+                let before = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed);
+                let is = ask(state, &map);
+                let planned = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed) > before;
+                // (the same with a statement no plan has)
+                let want = ask(state, &format!("for (int i = 0; i < 1; i++) {{ {map} }}"));
+                if is["error"].is_null() && want["error"].is_null() {
+                    assert_eq!(is, want, "{state} {map}");
+                    assert!(planned, "{state} {map}");
+                }
+                assert_eq!(is["error"]["type"], want["error"]["type"], "{state} {map}");
+            }
+        }
+    }
+}
+
+/// The short way a script takes ([`crate::painless::plan`]) gives what the interpreter gives: values, types and errors.
+#[test]
+fn plans_give_what_the_interpreter_gives() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"i":{"type":"integer"},"f":{"type":"double"},"h":{"type":"float"},"d":{"type":"date"},"b":{"type":"boolean"},"k":{"type":"keyword"},"u":{"type":"unsigned_long"},"ip":{"type":"ip"},"v":{"type":"version"}}}}"#;
+    good(&s, "PUT /q", map);
+    let docs = [
+        r#"{"l":9223372036854775807,"i":7,"f":0.5,"h":0.1,"d":"2020-02-29T23:59:59.999Z","b":true,"k":"Apple \u00a0","u":9223372036854775807,"ip":"::1","v":"1.2.3"}"#,
+        r#"{"l":-9223372036854775808,"i":-7,"f":-0.0,"h":3.5,"d":"1969-12-31T23:59:59.999Z","b":false,"k":"","u":5,"ip":"1.2.3.4","v":"1.10"}"#,
+        r#"{"l":0,"i":0,"f":1e300,"h":-2,"d":0,"b":true,"k":"\ud83d\ude00 b \u001c"}"#,
+        r#"{"l":[3,1,2],"i":[5,5],"f":[2.5,1.5],"d":["2024-12-31T00:00:00Z","2001-01-01T10:20:30Z"],"b":[true,false],"k":["b","a"]}"#,
+        r#"{"i":1}"#,
+        r#"{"l":4611686018427387904,"f":3,"k":"null"}"#,
+        r#"{}"#,
+    ];
+    for (id, doc) in docs.iter().enumerate() {
+        let doc = doc.replacen('{', &format!("{{\"n\":{id}{}", if *doc == "{}" { "" } else { "," }), 1);
+        good(&s, &format!("PUT /q/_doc/{id}"), &doc);
+    }
+    good(&s, "POST /q/_forcemerge?max_num_segments=1", "");
+    good(&s, "POST /q/_refresh", "");
+    let mut scripts: Vec<String> = Vec::new();
+    let mut add = |s: &str| scripts.push(s.to_string());
+    let values = [
+        "doc['l'].value",
+        "doc['i'].value",
+        "doc.f.value",
+        "doc['h'].value",
+        "doc['b'].value",
+        "doc['k'].value",
+        "doc['d'].value",
+        "doc[params.f].value",
+        "params.n",
+        "params.x",
+        "params.none",
+        "params['t']",
+        "1",
+        "2L",
+        "2.5",
+        "0",
+        "null",
+        "'a'",
+        "true",
+        "doc['u'].value",
+        "doc['ip'].value",
+        "doc['v'].value",
+    ];
+    for a in values {
+        add(a);
+        for op in ["+", "-", "*", "/", "%", "==", "!=", "<", ">=", "==="] {
+            for b in values {
+                add(&format!("return {a} {op} {b}"));
+            }
+        }
+        for t in ["int", "long", "double", "boolean", "String", "float", "short"] {
+            add(&format!("{t} x = {a}; return x"));
+            add(&format!("return ({t}) {a}"));
+        }
+        for x in [
+            format!("-{a}"),
+            format!("!{a}"),
+            format!("{a} ?: 5"),
+            format!("{a} ? 1 : 2.0"),
+            format!("{a} && {a}"),
+            format!("{a} || true"),
+            format!("Math.log({a})"),
+            format!("Math.max({a}, 3)"),
+            format!("Math.abs({a})"),
+            format!("Math.round({a})"),
+            format!("{a}.length()"),
+            format!("{a}.getYear()"),
+            format!("{a}.hour"),
+            format!("{a}.toInstant().toEpochMilli()"),
+            format!("{a}.monthValue"),
+            format!("{a}.dayOfMonth"),
+            format!("{a}.second"),
+            format!("{a}.getMinute()"),
+            format!("{a} == null"),
+            format!("null != {a}"),
+        ] {
+            add(&x);
+        }
+        for f in ["isNull", "isNotNull", "not", "nullSafeFilter", "neg", "abs", "length"] {
+            add(&format!("InternalSqlScriptUtils.{f}({a})"));
+        }
+        for f in [
+            "add", "sub", "mul", "div", "mod", "eq", "neq", "lt", "gte", "and", "or", "nulleq",
+        ] {
+            for b in [
+                "1",
+                "doc['i'].value",
+                "2.5",
+                "null",
+                "InternalQlScriptUtils.docValue(doc, 'l')",
+                "true",
+            ] {
+                add(&format!("InternalSqlScriptUtils.{f}({a}, {b})"));
+            }
+        }
+        for p in [
+            "MINUTE_OF_HOUR",
+            "HOUR_OF_DAY",
+            "SECOND_OF_MINUTE",
+            "MINUTE_OF_DAY",
+            "YEAR",
+            "DAY_OF_YEAR",
+            "ISO_DAY_OF_WEEK",
+            "ISO_WEEK_OF_YEAR",
+            "MONTH_OF_YEAR",
+            "DAY_OF_MONTH",
+            "NOPE",
+        ] {
+            add(&format!("InternalSqlScriptUtils.dateTimeExtract({a}, 'Z', '{p}')"));
+        }
+        add(&format!(
+            "InternalSqlScriptUtils.dateTimeExtract({a}, 'Europe/Paris', 'HOUR_OF_DAY')"
+        ));
+        for u in ["second", "minute", "hour", "Day", "week", "year", "x"] {
+            add(&format!("InternalSqlScriptUtils.dateTrunc('{u}', {a}, 'Z')"));
+        }
+    }
+    for f in ["l", "i", "f", "b", "k", "d", "u", "ip", "zz"] {
+        for x in [
+            format!("doc['{f}'].size()"),
+            format!("doc['{f}'].length"),
+            format!("doc['{f}'].empty"),
+            format!("doc['{f}'].isEmpty() ? 0 : 1"),
+            format!("doc.containsKey('{f}')"),
+            format!("if (doc['{f}'].size() == 0) {{ return -1 }} return doc['{f}'].value"),
+            format!("InternalQlScriptUtils.docValue(doc, '{f}')"),
+            "InternalSqlScriptUtils.length(InternalQlScriptUtils.docValue(doc, params.t))".to_string(),
+            format!("InternalSqlScriptUtils.dateTimeExtract(InternalQlScriptUtils.docValue(doc, '{f}'), 'Z', 'YEAR')"),
+            format!("InternalSqlScriptUtils.add(InternalQlScriptUtils.docValue(doc, '{f}'), 1)"),
+            format!("field('{f}').get(3)"),
+            format!("field('{f}').get(null)"),
+            format!("def x = doc['{f}']; return x.value"),
+        ] {
+            add(&x);
+        }
+    }
+    for x in [
+        "def x = doc['i'].value; def y = x * 2; if (y > 5) { return y } else if (y < 0) { return 0 } return x",
+        "def x = doc['l'].value; return 1",
+        "def x = 1 / (doc['i'].value - 7); return 2",
+        "int x = 5; if (doc['i'].value > 3) { x = 6 } return x",
+        "int x = 5; x += 2; return x",
+        "def x = doc['i'].value; if (x > 0) { def y = 3; return x + y } def y = 4; return x - y",
+        "if (doc['i'].value > 3) { return 1 }",
+        "for (int i = 0; i < 3; i++) { return i } return 9",
+        "def a = params.n; params = [:]; return params.n",
+        "def f = x -> x + doc['i'].value; return f(3)",
+        "long x = 2147483647 + 1; return x",
+        "2147483647 + doc['i'].value",
+        "doc['i'].value > 0 && doc['l'].value > 0 || doc['f'].value < 1",
+        "Math.PI * doc['i'].value",
+        "Math.pow(doc['i'].value, 2) + Math.sqrt(2)",
+        "doc['i'].value + ''",
+        "'' + doc['f'].value",
+        "return",
+        "true ? doc['i'].value : doc['zz'].value",
+    ] {
+        add(x);
+    }
+    let ask = |one: &str| {
+        // (a row at a time, or one that fails hides the others)
+        let mut out = Vec::new();
+        for id in 0..docs.len() {
+            let script = json!({"source": one, "params": {"n": 3, "x": 1.5, "t": "k", "f": "i"}});
+            let body = json!({"query": {"term": {"n": id}}, "script_fields": {"x": {"script": script}},
+                "aggs": {"t": {"terms": {"script": script, "size": 5}}}});
+            let (_, mut r) = call(&s, "POST /q/_search", &body.to_string());
+            r["took"] = J::Null;
+            out.push(r.to_string());
+        }
+        out
+    };
+    let (mut planned, mut wrong) = (0, Vec::new());
+    for one in &scripts {
+        let before = crate::scriptdoc::PLANNED.load(Relaxed);
+        let is = ask(one);
+        planned += (crate::scriptdoc::PLANNED.load(Relaxed) > before) as usize;
+        crate::scriptdoc::NO_PLANS.store(true, Relaxed);
+        let want = ask(one);
+        crate::scriptdoc::NO_PLANS.store(false, Relaxed);
+        if is != want {
+            let k = (0..is.len()).find(|k| is[*k] != want[*k]).unwrap_or(0);
+            wrong.push(format!("{one} [{k}]\n  plan {}\n  run  {}", is[k], want[k]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(planned > scripts.len() / 4, "{planned} of {}", scripts.len());
+}
+
 /// The requests of `testdata/es_recorded_agg_scripts.jsonl` (body, status, answer) get the recorded answers of
 /// Elasticsearch 9.5.7. Of an error: what a shard said, without its script and positions.
 #[test]
@@ -388,6 +797,181 @@ fn scripts_answer_as_elasticsearch_did() {
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The scripts of `testdata/es_recorded_painless.jsonl` (source, status, answer) through `_scripts/painless/_execute`,
+/// and the requests of `testdata/es_recorded_script_requests.jsonl` (request, body, answer; `null`: known to differ, only
+/// run, for what comes after it) say what Elasticsearch 9.5.7 said, with the places of errors.
+#[test]
+fn painless_answers_as_elasticsearch_did() {
+    let s = crate::oracle::server();
+    let mut wrong = Vec::new();
+    let params =
+        r#"{"n": 3, "s": "str", "d": 1.5, "l": [1, 2, 3], "m": {"a": 1, "b": "x"}, "b": true, "big": 5000000000}"#;
+    let params: J = serde_json::from_str(params).unwrap();
+    for line in include_str!("testdata/es_recorded_painless.jsonl").lines() {
+        let case: J = serde_json::from_str(line).unwrap();
+        let body = json!({"script": {"source": case[0], "params": params}});
+        let (status, r) = call(&s, "POST /_scripts/painless/_execute", &body.to_string());
+        let r = match status {
+            200 => r,
+            _ => json!({"error": answered(&r["error"])}),
+        };
+        if json!(status) != case[1] || !alike(&r, &case[2]) {
+            wrong.push(format!("{}\n  ES {} {}\n  is {status} {r}", case[0], case[1], case[2]));
+        }
+    }
+    let map = r#"{"settings": {"number_of_shards": 1, "number_of_replicas": 0}, "mappings": {"properties": {"n": {"type": "long"}, "i": {"type": "integer"}, "f": {"type": "float"}, "x": {"type": "double"}, "b": {"type": "boolean"}, "k": {"type": "keyword"}, "ks": {"type": "keyword"}, "is": {"type": "integer"}, "d": {"type": "date"}, "g": {"type": "geo_point"}, "r": {"type": "integer_range"}, "dr": {"type": "date_range"}, "v": {"type": "dense_vector", "dims": 3, "index": false}, "ip": {"type": "ip"}, "ver": {"type": "version"}, "t": {"type": "text"}, "msm": {"type": "long"}}}}"#;
+    good(&s, "PUT /ctx", map);
+    let docs = [
+        r#"{"n": 1, "i": 3, "f": 1.5, "x": 0.1, "b": true, "k": "a", "ks": ["red", "blue"], "is": [3, 1, 2], "d": "2020-01-02T03:04:05Z", "g": {"lat": 10, "lon": 20}, "r": {"gte": 1, "lte": 5}, "dr": {"gte": "2020-01-01", "lte": "2020-01-31"}, "v": [1, 2, 3], "ip": "1.2.3.4", "ver": "1.10.0", "t": "quick brown fox", "msm": 2, "o": {"p": [1, 2]}}"#,
+        r#"{"n": 20, "i": 7, "f": 2.25, "x": 2.5, "b": false, "k": "bb", "ks": ["green"], "is": [9], "d": "2021-06-15T12:00:00Z", "g": {"lat": -5, "lon": 100}, "r": {"gte": 10, "lt": 20}, "v": [-1, 0.5, 2], "ip": "10.0.0.1", "ver": "1.9.0", "t": "lazy dog quick", "msm": 1}"#,
+        r#"{"n": 300, "i": -2, "f": -0.5, "x": 10000000000.0, "b": true, "k": "ccc", "ks": ["blue", "green", "red"], "is": [5, 5], "d": "1969-12-31T23:59:59.999Z", "ver": "1.10.0-beta", "t": "brown bear", "msm": 3, "v": [0, 0, 1]}"#,
+        r#"{"n": 4, "k": "d", "t": "quick quick quick"}"#,
+    ];
+    for (id, doc) in docs.iter().enumerate() {
+        good(&s, &format!("PUT /ctx/_doc/{}", id + 1), doc);
+    }
+    good(&s, "POST /ctx/_refresh", "");
+    good(&s, "POST /ctx/_forcemerge?max_num_segments=1", "");
+    for line in include_str!("testdata/es_recorded_script_requests.jsonl").lines() {
+        let case: J = serde_json::from_str(line).unwrap();
+        let (status, r) = call(&s, case[0].as_str().unwrap(), case[1].as_str().unwrap());
+        let r = match (status >= 400, r["error"].is_object()) {
+            (true, true) => match r.pointer("/error/failed_shards/0/reason") {
+                Some(why) => json!({"status": status, "SHARD": answered(why)}),
+                None => json!({"status": status, "E": answered(&r["error"])}),
+            },
+            _ => json!({"status": status, "R": answered(&r)}),
+        };
+        if !case[2].is_null() && !alike(&r, &case[2]) {
+            wrong.push(format!("{} {}\n  ES {}\n  is {r}", case[0], case[1], case[2]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What would go on for ever, or take all memory or stack, ends with an error soon, and the server goes on.
+#[test]
+fn scripts_without_an_end_are_ended() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /e",
+        r#"{"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"}}}}"#,
+    );
+    good(
+        &s,
+        "PUT /e/_doc/1?refresh=true",
+        &format!(r#"{{"n":1,"k":"{}"}}"#, "a".repeat(5000)),
+    );
+    let scripts = [
+        "int i = 0; while (i < 10) { i += 0 } return i",
+        "for (;;) { doc['n'].value; if (params.x == 1) { return 1 } }",
+        "int f(int x) { return f(x + 1) } return f(0)",
+        "int f(int x) { try { return f(x + 1) } catch (Exception e) { return f(x) } } return f(0)",
+        "int i = 0; while (true) { try { while (true) { i++; if (i < 0) { break } } } catch (Exception e) { i = 0 } if (i == -7) { return i } }",
+        "def l = []; for (int i = 0; i < 1000000000; i++) { l.add('abc' + i) } return l.size()",
+        "String x = 'ab'; for (int i = 0; i < 60; i++) { x += x } return x.length()",
+        "def b = new StringBuilder('ab'); for (int i = 0; i < 60; i++) { b.append(b.toString()) } return b.length()",
+        "return new int[2000000000].length",
+        "return new long[100000][100000].length",
+        "def l = []; l.add(l); return l.hashCode()",
+        "def l = []; l.add(l); return l.toString()",
+        "def m = [:]; for (int i = 0; i < 100000; i++) { m = ['a': m] } return m.toString()",
+        "return doc['k'].value + 'b' ==~ /(a+)+/",
+        "return doc['k'].value + 'b' ==~ /(a|aa)*c/",
+        "return doc['k'].value + 'b' =~ /(a*)*(a*)*(a*)*x\\1/",
+        "return /(.*)(.*)(.*)(.*)(.*)(.*)y/.matcher(doc['k'].value).find()",
+        "return doc['k'].value.replaceAll(/a/, m -> m.group() * 1000)",
+        "return IntStream.range(0, 2000000000).map(x -> x * 2).sum()",
+        "return IntStream.iterate(0, x -> x + 1).filter(x -> x < 0).findFirst()",
+        "return Stream.generate(() -> 1).count()",
+        "return String.format('%2000000000d', new def[] {1})",
+        "return new BigDecimal('1e2000000000').toPlainString()",
+        "return new BigInteger('9').pow(2000000000)",
+        "def x = new BigDecimal('1.1'); for (int i = 0; i < 100; i++) { x = x.multiply(x) } return x",
+    ];
+    for one in scripts {
+        for body in [
+            json!({"query": {"script": {"script": {"source": format!("{one} == null"), "params": {"x": 2}}}}}),
+            json!({"script_fields": {"f": {"script": {"source": one, "params": {"x": 2}}}}}),
+            // (these may go on as long as the request)
+            json!({"size": 0, "timeout": "1s", "aggs": {"s": {"scripted_metric": {"map_script": {"source": one.replace("return ", "state.x = "), "params": {"x": 2}},
+                "combine_script": "return 1", "reduce_script": "return 1"}}}}),
+        ] {
+            let at = std::time::Instant::now();
+            let (status, r) = call(&s, "POST /e/_search", &body.to_string());
+            let took = at.elapsed();
+            assert!(took.as_secs() < 30, "{one}: {took:?}");
+            let cut = r["timed_out"] == true || r["_shards"]["failed"] == 1;
+            assert!(
+                status != 200 || cut || one.contains("==~") || one.contains("=~") || one.contains("matcher"),
+                "{body}: {r}"
+            );
+            assert!(status == 200 || r["error"]["type"].is_string(), "{body}: {status} {r}");
+        }
+    }
+    good(
+        &s,
+        "POST /e/_search",
+        r#"{"query":{"script":{"script":"doc['n'].value == 1"}}}"#,
+    );
+}
+
+/// The same answer, where `1` and `1.0` are the same number.
+fn alike(a: &J, b: &J) -> bool {
+    match (a, b) {
+        (J::Number(x), J::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (J::Array(x), J::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| alike(a, b)),
+        (J::Object(x), J::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, a)| y.get(k).is_some_and(|b| alike(a, b)))
+        }
+        _ => a == b,
+    }
+}
+
+/// An answer without what is another every time, and without the frames of Java in a `script_stack`.
+fn answered(x: &J) -> J {
+    const LEFT: &[&str] = &[
+        "took",
+        "_shards",
+        "timed_out",
+        "node",
+        "root_cause",
+        "_seq_no",
+        "_primary_term",
+        "index_uuid",
+        "timestamp",
+        "throttled_millis",
+        "requests_per_second",
+        "throttled_until_millis",
+        "grouped",
+    ];
+    match x {
+        J::Object(o) => {
+            let mut out: Map<String, J> = Map::new();
+            for (k, v) in o.iter().filter(|(k, _)| !LEFT.contains(&k.as_str())) {
+                let v = match (k.as_str(), v) {
+                    ("script_stack", J::Array(l)) => {
+                        let java = |s: &J| {
+                            s.as_str()
+                                .is_some_and(|s| s.starts_with("org.") || s.starts_with("java."))
+                        };
+                        l.iter().filter(|s| !java(s)).cloned().collect()
+                    }
+                    _ => answered(v),
+                };
+                out.insert(k.clone(), v);
+            }
+            if let Some(J::Array(f)) = x.pointer("/_shards/failures") {
+                out.insert("SHF".into(), f.iter().map(|f| answered(&f["reason"])).collect());
+            }
+            J::Object(out)
+        }
+        J::Array(l) => l.iter().map(answered).collect(),
+        x => x.clone(),
+    }
 }
 
 /// An error as the recorded answers have it.

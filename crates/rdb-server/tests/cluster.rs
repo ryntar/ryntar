@@ -1886,6 +1886,80 @@ fn the_scripts_of_aggregations_run_on_all_nodes() {
     );
 }
 
+/// Scripts of queries, sorts, runtime fields and updates give the same from every node, their errors with places too.
+#[test]
+fn scripts_run_on_all_nodes_alike() {
+    let c = Cluster::start("all-scripts");
+    c.call(
+        0,
+        "PUT",
+        "/sc",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":1},"mappings":{"properties":{"n":{"type":"integer"},"k":{"type":"keyword"}}}}"#,
+    );
+    let docs: String = (0..120)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"k\":\"a-{}\"}}\n",
+                i % 7
+            )
+        })
+        .collect();
+    c.call(1, "POST", "/sc/_bulk?refresh=true", &docs);
+    let q = json!({"size": 5, "track_scores": true, "fields": ["last"], "_source": false,
+        "aggs": {"last": {"terms": {"field": "last"}}},
+        "runtime_mappings": {"last": {"type": "long", "script": "Matcher m = /-(\\d)/.matcher(doc['k'].value); if (m.find()) { emit(Integer.parseInt(m.group(1))) }"}},
+        "query": {"bool": {
+            "must": {"script_score": {"query": {"match_all": {}}, "script": "int twice(int x) { return x * 2 } return twice((int) doc['n'].value)"}},
+            "filter": [{"script": {"script": "try { return 60 / (doc['n'].value - 4) >= 0 } catch (ArithmeticException e) { return true }"}},
+                {"terms": {"last": [1, 4]}}]}},
+        "sort": [{"_script": {"type": "string", "order": "desc", "script": "String.format('%03d', new def[] {doc['n'].value})"}}],
+        "script_fields": {"s": {"script": "[3, 1, 2].stream().map(x -> x * doc['n'].value).sorted().collect(Collectors.toList())"}}});
+    let bad = json!({"query": {"script": {"script": "def x = doc['n'].value; return x.foo > 1"}}});
+    let mut all = Vec::new();
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/sc/_search", &q.to_string());
+        assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+        let h = &r["hits"]["hits"];
+        assert_eq!(
+            (&h[0]["_id"], &h[0]["_score"], &h[0]["sort"], &h[0]["fields"]["s"]),
+            (&json!("116"), &json!(232.0), &json!(["116"]), &json!([116, 232, 348])),
+            "{r}"
+        );
+        assert_eq!(
+            (&h[0]["fields"]["last"], &h[0]["_source"]),
+            (&json!([4]), &J::Null),
+            "{r}"
+        );
+        let last = &r["aggregations"]["last"]["buckets"];
+        // (60 / (1 - 4) is below nothing)
+        assert_eq!(
+            last,
+            &json!([{"key": 4, "doc_count": 17}, {"key": 1, "doc_count": 16}]),
+            "{r}"
+        );
+        let (status, e) = c.try_call(n, "POST", "/sc/_search", &bad.to_string()).unwrap();
+        let why = &e["error"]["failed_shards"][0]["reason"];
+        assert_eq!((status, &why["type"]), (400, &json!("script_exception")), "{e}");
+        assert!(
+            why["position"]["offset"].is_number() && why["script_stack"].is_array() && why["caused_by"].is_object(),
+            "{e}"
+        );
+        all.push((r["hits"].clone(), why["position"].clone()));
+    }
+    assert!(all.iter().all(|a| *a == all[0]));
+    let wrong = json!({"runtime_mappings": {"r": {"type": "long", "script": "emit("}}, "fields": ["r"]});
+    let (status, e) = c.try_call(1, "POST", "/sc/_search", &wrong.to_string()).unwrap();
+    assert_eq!((status, &e["status"]), (400, &json!(400)), "{e}");
+    for n in 0..3 {
+        let up = r#"{"script":{"source":"int[] a = new int[] {1, 2, params.x}; for (v in a) { ctx._source.n += v }","params":{"x":3}}}"#;
+        c.call(n, "POST", &format!("/sc/_update/{}?refresh=true", n * 10), up);
+    }
+    for n in 0..3 {
+        let r = c.call(n, "GET", &format!("/sc/_doc/{}", n * 10), "");
+        assert_eq!(r["_source"]["n"], json!(n * 10 + 6), "{r}");
+    }
+}
+
 /// The first writes to a stream, from every node at once, all go to it.
 #[test]
 fn first_writes_to_a_stream_at_once_all_arrive() {
