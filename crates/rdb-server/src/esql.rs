@@ -337,8 +337,8 @@ enum V {
     R(i64, i64),
     /// years, months and days
     Period(i32, i32, i32),
-    /// milliseconds
-    Span(i64),
+    /// a length of time
+    Span(time::Length),
     /// two values or more
     M(Vec<V>),
     /// the value of a field that is not the same type in every index, with the type it has in its own
@@ -975,6 +975,10 @@ impl Warnings {
     /// The bytes of all the headers: clients and proxies refuse an answer with much more than that.
     const HEADERS: usize = 32 << 10;
 
+    fn none(&self) -> bool {
+        self.of.is_empty() && self.notes.is_empty()
+    }
+
     fn failed(&mut self, at: Src, t: fun::Thrown) {
         self.failed_as(at, t, "null");
     }
@@ -1210,7 +1214,7 @@ impl<'a> Ctx<'a> {
                 if !(t.numeric() || t.span() || t == Ty::Null) {
                     return Err(self.type_err(n, "", e, t, "numeric, date_period or time_duration"));
                 }
-                (E::Neg(Box::new(x), t, Src::of(n)), t)
+                self.length(n, E::Neg(Box::new(x), t, Src::of(n)), t)?
             }
             Ast::Cast(e, to) => self.cast(n, e, to, cols)?,
             Ast::Bin("or", ..) => self.either(n, cols)?,
@@ -1404,7 +1408,7 @@ impl<'a> Ctx<'a> {
         if ta.span() || tb.span() || ta.instant() || tb.instant() {
             let sign = if op == "+" { 1 } else { -1 };
             return Ok(match (ta, tb) {
-                (a, b) if a.span() && a == b => (E::Arith(op, Box::new(l.0), Box::new(r.0), a, at), a),
+                (a, b) if a.span() && a == b => self.length(n, E::Arith(op, Box::new(l.0), Box::new(r.0), a, at), a)?,
                 (a, b) if a.instant() && b.span() => (E::Shift(Box::new(l.0), Box::new(r.0), sign, a, at), a),
                 (a, b) if a.span() && b.instant() && sign > 0 => {
                     (E::Shift(Box::new(r.0), Box::new(l.0), sign, b, at), b)
@@ -1437,6 +1441,27 @@ impl<'a> Ctx<'a> {
             (a, b) => fun::wider(a, b),
         };
         Ok((E::Arith(op, Box::new(l.0), Box::new(r.0), t, at), t))
+    }
+
+    /// The value of an expression whose type is a span: always a constant, and one that cannot be is an error.
+    fn length(&self, n: &Node, e: E, t: Ty) -> EsResult<(E, Ty)> {
+        if !t.span() || !e.parts().iter().all(|e| matches!(e, E::Lit(_))) {
+            return Ok((e, t));
+        }
+        let mut w = Warnings::default();
+        let v = eval(&e, &[], &mut w);
+        if w.none() {
+            return Ok((E::Lit(v), t));
+        }
+        let why = match t {
+            Ty::DatePeriod => "integer overflow",
+            _ => "long overflow",
+        };
+        Err(EsError::new(
+            400,
+            "verification_exception",
+            format!("arithmetic exception in expression [{}]: [{why}]", self.text(n)),
+        ))
     }
 
     /// Conditions joined by `OR`. Those that ask whether one expression is one of some constants become one condition,
@@ -2132,8 +2157,13 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                 V::U(0) => Ok(V::U(0)),
                 V::U(_) => Err(fun::arithmetic("unsigned_long overflow")),
                 V::D(d) => Ok(V::D(-d)),
-                V::Period(y, m, d) => Ok(V::Period(-y, -m, -d)),
-                V::Span(ms) => Ok(V::Span(-ms)),
+                V::Period(y, m, d) => match (y.checked_neg(), m.checked_neg(), d.checked_neg()) {
+                    (Some(y), Some(m), Some(d)) => Ok(V::Period(y, m, d)),
+                    _ => Err(fun::arithmetic("integer overflow")),
+                },
+                V::Span(l) => time::Length::of(-l.ms())
+                    .map(V::Span)
+                    .ok_or_else(|| fun::arithmetic("long overflow")),
                 V::M(_) => Err(fun::many_values()),
                 _ => Ok(V::Null),
             };
@@ -2274,12 +2304,10 @@ fn arith(op: &str, x: &V, y: &V, t: Ty) -> fun::R {
             };
         }
         (V::Span(a), V::Span(b)) => {
-            let r = if op == "+" {
-                a.checked_add(*b)
-            } else {
-                a.checked_sub(*b)
-            };
-            return r.map(V::Span).ok_or_else(|| arithmetic("long overflow"));
+            let r = if op == "+" { a.ms() + b.ms() } else { a.ms() - b.ms() };
+            return time::Length::of(r)
+                .map(V::Span)
+                .ok_or_else(|| arithmetic("long overflow"));
         }
         (V::U(x), V::U(y)) => {
             let r = match op {
@@ -2330,17 +2358,29 @@ fn shift(x: &V, by: &V, sign: i64, t: Ty) -> fun::R {
     };
     let far = || fun::arithmetic("long overflow");
     match (by, t) {
-        (V::Span(ms), Ty::DateNanos) => {
-            let ns = ms
-                .checked_mul(sign * 1_000_000)
-                .and_then(|by| i.checked_add(by))
-                .ok_or_else(nanos_end)?;
-            nanos_kept(ns)
+        (V::Span(l), Ty::DateNanos) => {
+            let ns = i128::from(i) + i128::from(sign) * l.ms() * 1_000_000;
+            nanos_kept(i64::try_from(ns).map_err(|_| nanos_end())?)
         }
-        (V::Span(ms), _) => i.checked_add(sign * ms).map(V::I).ok_or_else(far),
+        (V::Span(l), _) => {
+            let ms = i128::from(i) + i128::from(sign) * l.ms();
+            let day = ms.div_euclid(i128::from(time::DAY));
+            // (the days of java.time)
+            if !(-365_243_219_162..=365_241_780_471).contains(&day) {
+                return Err(fun::out_of_time(format!(
+                    "Invalid value for EpochDay (valid values -365243219162 - 365241780471): {day}"
+                )));
+            }
+            i64::try_from(ms).map(V::I).map_err(|_| far())
+        }
         (V::Period(y, m, d), _) => {
             let (ms, rest) = fun::instant(x, t);
-            let ms = with_zone(|z| time::shifted(ms, (*y, *m, *d), sign, z)).ok_or_else(far)?;
+            let ms = with_zone(|z| time::shifted(ms, (*y, *m, *d), sign, z)).map_err(|year| match year {
+                Some(y) => fun::out_of_time(format!(
+                    "Invalid value for Year (valid values -999999999 - 999999999): {y}"
+                )),
+                None => far(),
+            })?;
             if t != Ty::DateNanos {
                 return Ok(V::I(ms));
             }
@@ -3272,7 +3312,7 @@ fn group_key(v: &V) -> String {
         V::Cell(c) => format!("c{c}"),
         V::R(from, to) => format!("r{from}:{to}"),
         V::Period(y, m, d) => format!("y{y}:{m}:{d}"),
-        V::Span(ms) => format!("t{ms}"),
+        V::Span(l) => format!("t{}", l.ms()),
         V::M(all) => format!("m{}", group_keys(all)),
         V::Of(_, v) => group_key(v),
     }
@@ -4206,7 +4246,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
     let mut last_limit: Option<Src> = None;
     let mut late: Vec<String> = Vec::new();
     for (cmd, span) in it.zip(&spans[1..]) {
-        crate::memgov::check_search("esql")?;
+        go_on()?;
         match (&cmd, last_limit) {
             (Cmd::Limit(_) | Cmd::LimitBy(..), _) => last_limit = Some(*span),
             (Cmd::InlineStats(..), Some(limit)) => {
@@ -4681,6 +4721,7 @@ impl Groups {
     fn add(&mut self, aggs: &[Agg], groups: &[E], row: &[V], w: &mut Warnings) {
         let keys: Vec<V> = groups.iter().map(|g| eval(g, row, w)).collect();
         Self::each(&keys, |keys| {
+            crate::util::paced(4 + aggs.len());
             let key = group_keys(keys);
             let next = self.all.len();
             let i = *self.by.entry(key).or_insert(next);
@@ -4700,6 +4741,7 @@ impl Groups {
             all.push((vec![], Self::state(aggs)));
         }
         all.into_iter()
+            .inspect(|_| crate::util::paced(4 + aggs.len()))
             .map(|(keys, st)| (aggs.iter().zip(st).map(|(a, s)| a.result(s, w)).collect(), keys))
             .collect()
     }
@@ -4785,7 +4827,7 @@ impl<'a> Exec<'a> {
             self.handled += 1;
             crate::util::paced(8);
             if self.handled.is_multiple_of(16) {
-                if let Err(e) = crate::memgov::check_search("esql") {
+                if let Err(e) = go_on() {
                     (self.done, self.refused) = (true, Some(e));
                     self.work.clear();
                     return;
@@ -4910,7 +4952,7 @@ impl<'a> Exec<'a> {
             if let Some(e) = self.refused {
                 return Err(e);
             }
-            crate::memgov::check_search("esql")?;
+            go_on()?;
             match (step, std::mem::replace(&mut self.states[i], State::None)) {
                 (Step::Stats(aggs, keys), State::Groups(g)) => {
                     for (mut row, keys) in g.results(aggs, !keys.is_empty(), &mut self.w) {
@@ -4931,6 +4973,7 @@ impl<'a> Exec<'a> {
                         let of: Vec<V> = keys.iter().map(|k| eval(k, &row, &mut self.w)).collect();
                         let mut found: Vec<Vec<V>> = vec![vec![]; outs.len()];
                         Groups::each(&of, |keys| {
+                            crate::util::paced(4);
                             if let Some(i) = by.get(&group_keys(keys)) {
                                 for (f, v) in found.iter_mut().zip(&results[*i]) {
                                     f.extend(v.copy().into_each());
@@ -5023,11 +5066,13 @@ fn sort_rows(rows: &mut [Vec<V>], keys: &[(E, bool, bool)], w: &mut Warnings) {
         .iter()
         .enumerate()
         .map(|(i, r)| {
+            crate::util::paced(1);
             let of = |(e, desc, _): &(E, bool, bool)| sort_key(eval(e, r, w), *desc);
             (keys.iter().map(of).collect(), i)
         })
         .collect();
     keyed.sort_by(|a, b| {
+        crate::util::paced(1);
         for (k, (_, desc, nulls_first)) in keys.iter().enumerate() {
             let (x, y) = (&a.0[k], &b.0[k]);
             let o = match (x.is_null(), y.is_null()) {
@@ -5396,11 +5441,25 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Whether the work goes on: there is memory for it, and the time of the request ([`crate::util::in_time`]) is not over.
+/// Every loop over rows, segments or pages asks this or counts its steps with [`crate::util::paced`].
+fn go_on() -> EsResult<()> {
+    crate::util::in_time();
+    crate::memgov::check_search("esql")
+}
+
 pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
-    /// What looks at the clock is work on a few values that may be very large (shapes of many points), not on many rows.
-    const MOST: std::time::Duration = std::time::Duration::from_secs(600);
-    crate::util::finished_by(std::time::Instant::now() + MOST, || answer(srv, req)).unwrap_or_else(|| {
-        let reason = format!("the query took longer than [{}s]", MOST.as_secs());
+    handle_within(srv, req, std::time::Duration::from_secs(600))
+}
+
+/// [`handle`] for a query that may take so long.
+pub(crate) fn handle_within(
+    srv: &Server,
+    req: &crate::http::Request,
+    most: std::time::Duration,
+) -> EsResult<crate::http::Response> {
+    crate::util::finished_by(std::time::Instant::now() + most, || answer(srv, req)).unwrap_or_else(|| {
+        let reason = format!("the query took longer than [{}s]", most.as_secs());
         Err(EsError::new(429, "timeout_exception", reason))
     })
 }

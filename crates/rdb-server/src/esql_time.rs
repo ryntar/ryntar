@@ -2,10 +2,30 @@
 //! the query, the fields and the texts of a date.
 
 use super::{Ty, V};
-use crate::datemath::{civil_ms, civil_of};
+use crate::datemath::{civil_ms, civil_of, days_from_civil};
 use crate::tz::Zone;
 
-const DAY: i64 = 86_400_000;
+pub(super) const DAY: i64 = 86_400_000;
+
+/// A length of time as `java.time.Duration` has it: whole seconds of 64 bits and the rest, here in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Length {
+    secs: i64,
+    rest: u16,
+}
+
+impl Length {
+    pub fn of(ms: i128) -> Option<Length> {
+        Some(Length {
+            secs: ms.div_euclid(1000).try_into().ok()?,
+            rest: ms.rem_euclid(1000) as u16,
+        })
+    }
+
+    pub fn ms(self) -> i128 {
+        i128::from(self.secs) * 1000 + i128::from(self.rest)
+    }
+}
 
 /// Why a number with a unit is not a span.
 pub(super) enum BadSpan {
@@ -21,8 +41,8 @@ pub(super) fn span(n: i64, unit: &str) -> Result<(V, Ty), BadSpan> {
             .ok_or(BadSpan::Range)
     };
     let ms = |by: i64| {
-        n.checked_mul(by)
-            .map(|n| (V::Span(n), Ty::TimeDuration))
+        Length::of(i128::from(n) * i128::from(by))
+            .map(|l| (V::Span(l), Ty::TimeDuration))
             .ok_or(BadSpan::Range)
     };
     let period = |y: i32, m: i32, d: i32| Ok((V::Period(y, m, d), Ty::DatePeriod));
@@ -74,29 +94,29 @@ fn start_of(local: i64, zone: &Zone) -> i64 {
 
 fn month_len(y: i64, m: i64) -> i64 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (civil_ms(ny, nm, 1) - civil_ms(y, m, 1)) / DAY
+    days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)
 }
 
-/// An instant moved by a period of the calendar, `sign` times.
-pub(super) fn shifted(ms: i64, (y, m, d): (i32, i32, i32), sign: i64, zone: &Zone) -> Option<i64> {
+/// An instant moved by a period of the calendar, `sign` times. The error: a year there is not, if it is that.
+pub(super) fn shifted(ms: i64, (y, m, d): (i32, i32, i32), sign: i64, zone: &Zone) -> Result<i64, Option<i64>> {
     let local = zone.to_local(ms);
     let (cy, cm, cd, rest) = civil_of(local);
-    let months = (cy * 12 + cm - 1).checked_add(sign * (i64::from(y) * 12 + i64::from(m)))?;
+    let months = cy * 12 + cm - 1 + sign * (i64::from(y) * 12 + i64::from(m));
     let (ny, nm) = (months.div_euclid(12), months.rem_euclid(12) + 1);
     // (the years of java.time)
-    if !(-999_999_999..=999_999_999).contains(&ny) || ny.abs() > 290_000_000 {
-        return None;
+    if !(-999_999_999..=999_999_999).contains(&ny) {
+        return Err(Some(ny));
     }
+
     let day = cd.min(month_len(ny, nm));
-    let moved = civil_ms(ny, nm, day)
-        .checked_add(rest)?
-        .checked_add(i64::from(d).checked_mul(sign * DAY)?)?;
+    let moved = i128::from(days_from_civil(ny, nm, day) + sign * i64::from(d)) * i128::from(DAY);
+    let moved = i64::try_from(moved + i128::from(rest)).map_err(|_| None)?;
     // (what stays at the same time of the clock keeps the offset it had where both are possible)
-    let same = moved.checked_sub(zone.offset_at(ms))?;
+    let same = moved.checked_sub(zone.offset_at(ms)).ok_or(None)?;
     if zone.to_local(same) == moved {
-        return Some(same);
+        return Ok(same);
     }
-    Some(zone.to_utc(moved))
+    Ok(zone.to_utc(moved))
 }
 
 /// A unit dates are rounded down to.
@@ -129,8 +149,9 @@ impl Unit {
                     _ => Err("Time interval with multiple periods is not supported"),
                 }
             }
-            V::Span(ms) if ms <= 0 => Err(NOT_POSITIVE),
-            V::Span(ms) => Ok(Unit::Fixed(ms)),
+            V::Span(l) if l.ms() <= 0 => Err(NOT_POSITIVE),
+            // (an end of time: everything is in one of two units)
+            V::Span(l) => Ok(Unit::Fixed(l.ms().try_into().unwrap_or(i64::MAX))),
             _ => Err("Time interval is not supported"),
         }
     }
@@ -612,7 +633,7 @@ pub(super) fn fitting(of: usize, into: usize, ms: i64, zone: &Zone) -> Result<i6
         }
     };
     let start = unit.floor(ms, zone);
-    let end = shifted(start, next, 1, zone).ok_or("long overflow")?;
+    let end = shifted(start, next, 1, zone).map_err(|_| "long overflow")?;
     let ns = |ms: i64| i128::from(ms) * 1_000_000;
     difference(of, ns(start), ns(end), zone)
 }

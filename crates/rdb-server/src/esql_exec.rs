@@ -1216,7 +1216,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             m.entry(key).or_insert((0, base + r as u64, p.unwrap_or((0.0, 0.0)))).0 += 1;
             // (small cells: there may be one for every document)
             if m.len() > before && m.len().is_multiple_of(CELLS) {
-                short = crate::memgov::check_search("esql").err();
+                short = super::go_on().err();
             }
         })?;
         match short {
@@ -1232,7 +1232,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             for (k, (n, doc, pt)) in m {
                 documents += n;
                 if cells.len() % CELLS == CELLS - 1 {
-                    crate::memgov::check_search("esql")?;
+                    super::go_on()?;
                 }
                 let e = cells.entry(k).or_insert((0, (doc, si), pt));
                 e.0 += n;
@@ -1257,7 +1257,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (k, (n, pos, (la, lo))) in cells {
         if groups_out.len() % CELLS == CELLS - 1 {
-            crate::memgov::check_search("esql")?;
+            super::go_on()?;
         }
         let v = match k {
             None => V::Null,
@@ -1344,6 +1344,7 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
     let mut kth = f64::INFINITY;
     let mut out: Vec<(f64, u32)> = Vec::new();
     while let Some(nd) = heap.pop() {
+        crate::util::paced(8);
         if nd.lb > kth {
             break;
         }
@@ -1699,7 +1700,7 @@ impl<'a> ShardRows<'a> {
                     }
                 }
             }
-            crate::memgov::check_search("esql")?;
+            super::go_on()?;
             let end = self.next.saturating_add(self.window).min(rows);
             let b = match &self.clause {
                 _ if self.exacts.is_some() => {
@@ -1824,6 +1825,7 @@ fn stream(
             }
         }
         let Some((_, i)) = best else { break };
+        crate::util::paced(shards.len());
         let row = shards[i].pop(&mut values)?;
         documents += 1;
         ex.push(row);

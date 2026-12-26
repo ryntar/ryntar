@@ -170,6 +170,170 @@ fn a_view_stands_where_an_index_does() {
     assert_eq!(names("GET /_query/view"), "big broken one told");
 }
 
+/// Nothing else gets the name of a view, and a view no name of something (the texts are of Elasticsearch 9.5.7).
+#[test]
+fn a_name_is_of_one_thing() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /i1", "");
+    good(&s, "PUT /_query/view/v1", r#"{"query":"ROW a = 1"}"#);
+    good(&s, "PUT /_query/view/w1", r#"{"query":"ROW a = 1"}"#);
+    let template = r#"{"index_patterns":["v*"],"data_stream":{}}"#;
+    good(&s, "PUT /_index_template/t", template);
+    let alias = "Invalid alias name [v1]: an index, data stream, ESQL view, or ESQL dataset exists with the same name as the alias";
+    let actions = r#"{"actions":[{"add":{"index":"i1","alias":"v1"}}]}"#;
+    for (line, body, typ, why) in [
+        ("PUT /i1/_alias/v1", "", "invalid_alias_name_exception", alias),
+        ("POST /_aliases", actions, "invalid_alias_name_exception", alias),
+        (
+            "PUT /i2",
+            r#"{"aliases":{"v1":{}}}"#,
+            "invalid_alias_name_exception",
+            alias,
+        ),
+        (
+            "PUT /w1",
+            "",
+            "invalid_index_name_exception",
+            "Invalid index name [w1], already exists as an ESQL view",
+        ),
+        (
+            "PUT /_data_stream/v1",
+            "",
+            "resource_already_exists_exception",
+            "data_stream [v1] already exists as an ESQL view",
+        ),
+    ] {
+        let (status, r, _) = send(&s, line, body);
+        let e = &r["error"];
+        assert_eq!(
+            (status, &e["type"], &e["reason"]),
+            (400, &json!(typ), &json!(why)),
+            "{line}"
+        );
+    }
+    assert_eq!(send(&s, "GET /i2", "").0, 404);
+    good(&s, "PUT /i1/_alias/a1", "");
+    for (name, what) in [("i1", "concrete index"), ("a1", "alias")] {
+        let (_, r, _) = send(&s, &format!("PUT /_query/view/{name}"), r#"{"query":"ROW a = 1"}"#);
+        let why = format!("view [{name}] cannot be created, an existing {what} with that name is present");
+        assert_eq!(r["error"]["reason"], why);
+    }
+}
+
+/// Lengths of time have the range of `java.time.Duration`, periods that of three whole numbers (recorded from
+/// Elasticsearch 9.5.7).
+#[test]
+fn spans_have_ends() {
+    let s = crate::oracle::server();
+    let at = |by: &str| {
+        send(
+            &s,
+            "POST /_query",
+            &json!({"query": format!("ROW x = {by}")}).to_string(),
+        )
+    };
+    let date = "TO_DATETIME(\"2024-01-01\")";
+    let day = |n: i64| {
+        format!(
+            "java.time.DateTimeException: Invalid value for EpochDay (valid values -365243219162 - 365241780471): {n}"
+        )
+    };
+    let long = "java.lang.ArithmeticException: long overflow".to_string();
+    let nanos = "java.time.DateTimeException: Date nanos out of range.  Must be between 1970-01-01T00:00:00Z and 2262-04-11T23:47:16.854775807".to_string();
+    let year = "java.time.DateTimeException: Invalid value for Year (valid values -999999999 - 999999999): 2147485671";
+    for (by, why) in [
+        (format!("{date} + (- (-9223372036854775808 milliseconds))"), &long),
+        (format!("{date} - (-9223372036854775808 milliseconds)"), &long),
+        (
+            format!("{date} + (9223372036854775807 milliseconds + 1 millisecond)"),
+            &long,
+        ),
+        (
+            format!("{date} + (9223372036854775807 seconds)"),
+            &day(106_751_991_187_023),
+        ),
+        (format!("{date} + (2147483647 years)"), &year.to_string()),
+        (
+            "TO_DATE_NANOS(\"2024-01-01\") + (- (-9223372036854775808 milliseconds))".into(),
+            &nanos,
+        ),
+    ] {
+        let (_, r, told) = at(&by);
+        assert_eq!(r["values"], json!([[null]]), "{by}: {r}");
+        assert!(told.len() == 3 && told[2].ends_with(why.as_str()), "{by}: {told:?}");
+    }
+    for (by, want) in [
+        (
+            "(-9223372036854775807 milliseconds - 2 milliseconds)",
+            "-292275001-05-16T16:47:04.191Z",
+        ),
+        ("(- (5 days - 3 days))", "2023-12-30T00:00:00.000Z"),
+    ] {
+        assert_eq!(at(&format!("{date} + {by}")).1["values"], json!([[want]]), "{by}");
+    }
+    for (by, why) in [
+        (
+            "(- (-2147483648 days))",
+            "arithmetic exception in expression [- (-2147483648 days)]: [integer overflow]",
+        ),
+        (
+            "(2147483647 days + 1 day)",
+            "arithmetic exception in expression [2147483647 days + 1 day]: [integer overflow]",
+        ),
+        (
+            "(9223372036854775807 minutes)",
+            "line 1:38: Number [9223372036854775807] outside of [minutes] range",
+        ),
+    ] {
+        let (status, r, _) = at(&format!("{date} + {by}"));
+        assert_eq!((status, &r["error"]["reason"]), (400, &json!(why)));
+    }
+    // (a number of a query is not one of JSON: `-0` is whole, `-0.0` is not)
+    assert_eq!(
+        esql(&s, "ROW x = -0, y = -0.0, z = 0 * -1").unwrap().to_string(),
+        "[[0,-0.0,0]]"
+    );
+}
+
+/// The time a query may take is over in every operator, whatever multiplies the rows.
+#[test]
+fn a_query_ends_in_every_operator() {
+    let s = crate::oracle::server();
+    let many = (0..40).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let fields: Vec<String> = (0..9).map(|i| format!("c{i} = [{many}]")).collect();
+    let expand: String = (0..9).map(|i| format!(" | MV_EXPAND c{i}")).collect();
+    let row = format!("ROW {}{expand}", fields.join(", "));
+    let keys = "c0, c1, c2, c3, c4, c5";
+    for last in [
+        "STATS c = COUNT(*)".to_string(),
+        "WHERE c8 == 77 | LIMIT 1".into(),
+        "EVAL s = CONCAT(TO_STRING(c0), \"-\") | DISSECT s \"%{a}-%{b}\" | WHERE a == \"x\"".into(),
+        "EVAL s = CONCAT(TO_STRING(c0), \"-\") | GROK s \"%{NUMBER:n}-\" | WHERE n == \"x\"".into(),
+        format!("STATS c = COUNT(*) BY {keys}"),
+        "SORT c8 | LIMIT 10 | STATS COUNT(*)".into(),
+        "INLINE STATS m = MAX(c8) BY c0 | STATS COUNT(*)".into(),
+    ] {
+        let body = json!({"query": format!("{row} | {last}")}).to_string();
+        let req = crate::http::Request {
+            method: "POST".into(),
+            path: "/_query".into(),
+            query: vec![],
+            headers: vec![],
+            body: body.into(),
+        };
+        let begun = std::time::Instant::now();
+        let r = crate::esql::handle_within(&s, &req, std::time::Duration::from_millis(300));
+        let e = r.map(|r| String::from_utf8_lossy(&r.body).into_owned()).unwrap_err();
+        assert_eq!(
+            (e.status, e.typ.as_str()),
+            (429, "timeout_exception"),
+            "{last}: {}",
+            e.reason
+        );
+        assert!(begun.elapsed().as_secs() < 20, "{last}: {:?}", begun.elapsed());
+    }
+}
+
 /// The zone of a request, also when it stands before the query.
 #[test]
 fn a_zone_is_that_of_texts_and_of_answers() {

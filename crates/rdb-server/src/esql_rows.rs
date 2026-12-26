@@ -458,8 +458,7 @@ impl Reader {
     /// Looks for more rows until there are some; none: the shard has no more.
     fn find(&mut self) -> EsResult<()> {
         while self.rows.is_empty() && self.seg < self.of.snap.segs.len() {
-            crate::memgov::check_search("esql")?;
-            crate::util::in_time();
+            super::go_on()?;
             let snap = self.of.snap.clone();
             let st = &snap.segs[self.seg];
             let rows = st.seg.rows;
@@ -765,7 +764,7 @@ impl Rows<'_> {
         let mut out: Vec<usize> = (0..parts.len()).collect();
         while !ex.done {
             while !out.is_empty() {
-                crate::memgov::check_search("esql")?;
+                super::go_on()?;
                 let low = parts.iter().enumerate().filter(|(_, p)| p.low());
                 let wanted = low.map(|(i, p)| (i, p.after, p.most)).collect();
                 for (i, page) in self.pages(wanted) {
