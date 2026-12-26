@@ -530,9 +530,11 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     while from < keys.len() {
         // (all of it is read, and its records are made, before anything changes; a stream that is named twice is read
         // again after the first time)
-        let to = (from + 1..keys.len())
-            .find(|&i| keys[from..i].contains(&keys[i]))
+        let mut named = rustc_hash::FxHashSet::default();
+        let to = (from..keys.len())
+            .find(|&i| !named.insert(&keys[i]))
             .unwrap_or(keys.len());
+        drop(named);
         let (told, made) = (out.len(), recs.len());
         // (each time may be refused by itself, then the reply has what the times before it gave)
         let done = c.step(|c| {

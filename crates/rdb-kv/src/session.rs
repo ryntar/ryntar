@@ -3617,16 +3617,21 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
             let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
                 "get" if a.len() >= 3 => {
+                    // (each is told once: what no pattern has asked for yet, which is soon nothing if there are many)
+                    let mut left = config_names();
                     let mut m = Vec::new();
                     for p in &a[2..] {
+                        if left.is_empty() {
+                            break;
+                        }
                         let p = cmd::word(p);
-                        for c in config_names() {
-                            if crate::glob::matches(p.as_bytes(), c.as_bytes())
-                                && !m.iter().any(|(k, _): &(Reply, Reply)| *k == Reply::str(c))
-                            {
+                        left.retain(|c| {
+                            let asked = crate::glob::matches(p.as_bytes(), c.as_bytes());
+                            if asked {
                                 m.push((Reply::str(c), Reply::str(&config_get(kv, c))));
                             }
-                        }
+                            !asked
+                        });
                     }
                     Reply::Map(m)
                 }

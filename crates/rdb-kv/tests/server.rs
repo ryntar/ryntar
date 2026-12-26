@@ -3739,3 +3739,31 @@ fn a_routed_call_waits_for_a_slot_that_moves() {
         s.stop();
     }
 }
+
+/// A command that names very many things looks at each a few times, not at each for every other one.
+#[test]
+fn commands_that_name_very_many_things_take_time_by_their_number() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let mut ask = vec!["CONFIG", "GET"];
+    ask.extend(std::iter::repeat_n("*", 300_000));
+    let once = c.cmd(&["CONFIG", "GET", "*"]);
+    let t0 = std::time::Instant::now();
+    assert_eq!(c.cmd(&ask), once);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(4), "{:?}", t0.elapsed());
+    let make = "for i = 0, 99999 do redis.call('XGROUP', 'CREATE', 'k' .. i, 'g', '0', 'MKSTREAM') end";
+    c.cmd(&["EVAL", make, "0"]);
+    let keys: Vec<String> = (0..100_000).map(|i| format!("k{i}")).collect();
+    let mut ask = vec!["XREADGROUP", "GROUP", "g", "me", "STREAMS"];
+    ask.extend(keys.iter().map(String::as_str));
+    ask.extend(std::iter::repeat_n(">", keys.len()));
+    let t1 = std::time::Instant::now();
+    assert_eq!(c.cmd(&ask), V::Nil);
+    assert!(t1.elapsed() < std::time::Duration::from_secs(4), "{:?}", t1.elapsed());
+    c.cmd(&["XADD", "k0", "1-1", "a", "1"]);
+    // (a stream that is named again is read again: the second time there is nothing new)
+    let mut ask = vec!["XREADGROUP", "GROUP", "g", "me", "STREAMS"];
+    ask.extend(std::iter::repeat_n("k0", 1000));
+    ask.extend(std::iter::repeat_n(">", 1000));
+    assert!(matches!(c.cmd(&ask), V::A(a) if a.len() == 1));
+}
