@@ -392,10 +392,7 @@ impl GridDef {
                 if seen.len() as u64 > MAX_SHAPE_CELLS {
                     return Err(too_many());
                 }
-                let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
-                ring.push(ring[0]);
-                let r = vec![vec![ring]];
-                if !meets(&r) {
+                if !meets(&geo::hex_rings(c)) {
                     continue;
                 }
                 let centre = h3o::LatLng::from(c);

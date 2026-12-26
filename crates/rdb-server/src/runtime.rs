@@ -371,7 +371,7 @@ impl Pred {
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
     pub fn parse(kind: &str, body: &J, field: &str) -> EsResult<(Pred, f32)> {
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = crate::query::boost_of;
+        let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),

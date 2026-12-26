@@ -6365,6 +6365,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     if let Some(o) = b.as_object_mut() {
         o.remove("pit");
     }
+    if pit.is_some() {
+        search::break_ties(&mut b);
+    }
     // a search with a `knn` section and a query scores the query with the statistics of all shards, as
     // `dfs_query_then_fetch` does
     let dfs = match req.param("search_type") {
@@ -6373,7 +6376,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
     };
     let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
-    let sreq = SearchReq::parse(&b, &params)?;
+    let sreq = SearchReq::parse(&b, &params);
     let shards = match &pit {
         Some(p) => {
             if idx.is_some() {
@@ -6391,6 +6394,10 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
     };
+    let sreq = sreq.map_err(|e| match crate::api::made_on_shards(&e) {
+        true => crate::api::shard_error_in(e, shards.first().map(|s| (s.index.as_str(), s.uuid.as_str()))),
+        false => e,
+    })?;
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
     {
         let cat = n.server.cat();

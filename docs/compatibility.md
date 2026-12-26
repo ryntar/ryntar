@@ -266,7 +266,11 @@ wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite point
 (`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
 `radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash`, `geotile` and `geohex` cells; H3 through the `h3o` crate). A `geo_shape` `shape` may be
 given as a WKT string.
-A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
+A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON. A point beyond the
+globe is refused by `geo_distance` and `geo_bounding_box`, as `validation_method` says (`STRICT`, `COERCE`,
+`IGNORE_MALFORMED`), and an `envelope` beyond it by `geo_shape`; what lies on an edge of a box is inside.
+
+An option a query does not know is refused, and one of the wrong kind too; numbers and booleans may be written as text.
 
 Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
 `script_score`, `random_score`, decay `gauss` / `exp` / `linear` over numbers, dates and points (`multi_value_mode` `min` / `max` / `avg` /
@@ -284,7 +288,8 @@ Positional queries: `span_term`, `span_near`, `span_or`, `span_not` (`pre`, `pos
 `contained_by`, `not_containing`, `not_contained_by`, `overlapping`, `not_overlapping`, `before`, `after`).
 
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / sum / avg / median, `_doc`,
-`_shard_doc`, `_score`, `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
+`_shard_doc` (added to every sort of a search in a point in time), `_score` (alone and descending it is no sort: the
+hits have scores and no sort values), `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
 type number or string, multiple keys),
 `_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
@@ -602,8 +607,7 @@ on a field type that takes none, fails as in the reference; `cardinality`, `mult
 matched).
 
 Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
-aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
-`bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
+aggregation is computed where ES refuses it; `bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
 an index with a number and another with a string in the field is always refused, where ES in some
 orders of the indices answers with a part of the documents; the page of a `composite` with `missing_order: last` and
 `after` ends with the bucket without a value, which ES leaves out of it; the `_doc` sort values
@@ -623,7 +627,8 @@ booleans, keywords; a date is its epoch milliseconds, also as `.value.millis`), 
 `doc['f'].get(0)` or `((List)doc.f).get(0)` (another index is refused), `doc['f'].lat` / `.lon` of a `geo_point`
 (also after `.value`), `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, the vector functions (see
 "Vectors and kNN search"; a parameter may be a list of numbers).
-Two integers divide as integers (`7 / 2` is 3), and an integer divided by zero fails the request. A result that is no
+Two integers divide as integers (`7 / 2` is 3), and an integer divided by zero fails the request. A long keeps all of its
+digits, also above 2^53. A result that is no
 finite number is shown as `"Infinity"`, `"-Infinity"` or `"NaN"`. A script that filters runs last, on the documents the
 other clauses leave.
 `"lang": "expression"` is the same grammar where `doc['f']` is the value itself, a document without a value gives
@@ -904,7 +909,8 @@ Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`
 `TO_INTEGER`, `TO_BOOLEAN`, `TO_DATETIME`, `TO_IP`, `TO_VERSION`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
 `ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
 `MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
-name gets ES's "did you mean" suggestions. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
+name gets ES's "did you mean" suggestions. A conversion or an operation that fails for a value gives null and a `Warning`
+header, each text once. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
 Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
 
 `WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,

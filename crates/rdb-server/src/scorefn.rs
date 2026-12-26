@@ -188,12 +188,13 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     Some("reciprocal") => Modifier::Reciprocal,
                     Some(other) => return Err(EsError::illegal(format!("Illegal modifier [{other}]"))),
                 };
+                let double = |k: &str| v.get(k).map(|x| number(x, k)).transpose();
                 set(
                     FuncKind::FieldValue {
                         field,
-                        factor: v.get("factor").and_then(|x| x.as_f64()).unwrap_or(1.0),
+                        factor: double("factor")?.unwrap_or(1.0),
                         modifier,
-                        missing: v.get("missing").and_then(|x| x.as_f64()),
+                        missing: double("missing")?,
                     },
                     k,
                 )?;
@@ -226,7 +227,11 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     .get("scale")
                     .cloned()
                     .ok_or_else(|| bad(format!("[{k}] requires [scale]")))?;
-                let decay = params.get("decay").and_then(|x| x.as_f64()).unwrap_or(0.5);
+                let decay = params
+                    .get("decay")
+                    .map(|d| number(d, "decay"))
+                    .transpose()?
+                    .unwrap_or(0.5);
                 let mode = match spec.get("multi_value_mode") {
                     None => DecayMode::Min,
                     Some(m) => match m.as_str().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -268,7 +273,10 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
             }
         }
     }
-    let weight = o.get("weight").and_then(|x| x.as_f64()).map(|w| w as f32);
+    let weight = match o.get("weight") {
+        None => None,
+        Some(w) => crate::query::float_option("function_score", &serde_json::json!({ "weight": w }), "weight")?,
+    };
     if weight.is_some_and(|w| w < 0.0) {
         return Err(EsError::illegal("[weight] cannot be negative for a filtering function"));
     }
@@ -343,6 +351,7 @@ impl FunctionScore {
             (None, Some(f)) => functions.push(f),
             (None, None) => {}
         }
+        let number = |k: &str| crate::query::float_option("function_score", body, k);
         Ok(FunctionScore {
             query: match o.get("query") {
                 Some(q) => crate::query::parse_inner(q)?,
@@ -351,15 +360,9 @@ impl FunctionScore {
             functions,
             score_mode: parse_mode(o.get("score_mode"), "score_mode", Mode::Multiply, false)?,
             boost_mode: parse_mode(o.get("boost_mode"), "boost_mode", Mode::Multiply, true)?,
-            max_boost: o
-                .get("max_boost")
-                .and_then(|x| x.as_f64())
-                .map_or(f32::MAX, |x| x as f32),
-            min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
-            boost: crate::query::valid_boost(
-                o.get("boost").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                "function_score",
-            )?,
+            max_boost: number("max_boost")?.unwrap_or(f32::MAX),
+            min_score: number("min_score")?,
+            boost: crate::query::valid_boost(number("boost")?.unwrap_or(1.0), "function_score")?,
         })
     }
 }
@@ -1226,15 +1229,28 @@ pub fn eval_distance_feature(
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .ok_or_else(|| EsError::illegal("[pivot] must be greater than 0"))?;
             let dv = st.seg.dv(fd.col)?;
+            let multi = st.seg.multi.get(&fd.col);
             for row in 0..rows {
                 if let (true, Some(v)) = (st.live(row), dv.f64(row as usize)) {
-                    put(row, (v - o).abs(), p);
+                    // (the nearest value of the document)
+                    let mut near = (v - o).abs();
+                    if let Some(m) = multi {
+                        if let crate::index::MvVals::I(x) = m.vals() {
+                            let more = x.slice(m.range(row)).map(|v| (v as f64 - o).abs());
+                            near = more.fold(near, f64::min);
+                        }
+                    }
+                    put(row, near, p);
                 }
             }
         }
         FType::GeoPoint => {
             let o = crate::geo::parse_point(origin)
                 .ok_or_else(|| EsError::illegal("failed to parse [origin] of [distance_feature] as a geo point"))?;
+            if let Some(why) = crate::geo::invalid_point(o.0, o.1) {
+                let why = format!("failed to create query: {why}");
+                return Err(EsError::new(400, "query_shard_exception", why));
+            }
             let p = Some(meters(pivot, "pivot")?)
                 .filter(|p| p.is_finite() && *p > 0.0)
                 .ok_or_else(|| EsError::illegal("[pivot] must be greater than 0"))?;
@@ -1293,13 +1309,14 @@ pub fn eval_pinned(
     ctx: &ShardCtx<'_>,
     ids: &[(String, Option<String>)],
     organic: &Q,
+    boost: f32,
     st: &SegState,
     need: bool,
 ) -> EsResult<Res> {
     let mut res = ctx.eval(organic, st, need)?;
     if let Some(s) = res.scores.as_mut() {
         for row in &res.docs {
-            s[row as usize] = s[row as usize].min(MAX_ORGANIC_SCORE);
+            s[row as usize] = s[row as usize].min(MAX_ORGANIC_SCORE) * boost;
         }
     }
     let mut score = f32::MAX;
@@ -1309,7 +1326,7 @@ pub fn eval_pinned(
             if st.live(row) {
                 res.docs.insert(row);
                 if let Some(s) = res.scores.as_mut() {
-                    s[row as usize] = score;
+                    s[row as usize] = score * boost;
                 }
             }
         }
@@ -1422,6 +1439,7 @@ pub fn eval_terms_set(
             params.insert("num_terms".into(), Val::Num(n as f64));
             Box::new(move |row| match binding.prog.eval(&params, &binding.row(row, 0.0))? {
                 Val::Num(x) => Ok(x as i64),
+                Val::Int(x) => Ok(x),
                 other => Err(EsError::new(
                     400,
                     "script_exception",

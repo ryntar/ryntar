@@ -467,11 +467,6 @@ pub fn parse_query(body: &J) -> EsResult<Q> {
             )))
         }
     };
-    let flag = |k: &str| match o.get(k) {
-        Some(J::Bool(b)) => *b,
-        Some(J::String(s)) => s == "true",
-        _ => false,
-    };
     let inner_hits = match o.get("inner_hits") {
         None => None,
         Some(def) => Some(parse_inner_hits(def, &path, &query)?),
@@ -480,8 +475,8 @@ pub fn parse_query(body: &J) -> EsResult<Q> {
         path,
         query,
         mode,
-        ignore_unmapped: flag("ignore_unmapped"),
-        boost: crate::query::boost_of(body)?,
+        ignore_unmapped: crate::query::bool_option("nested", body, "ignore_unmapped")?.unwrap_or(false),
+        boost: crate::query::boost_of("nested", body)?,
         inner_hits,
     })))
 }

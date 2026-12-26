@@ -178,8 +178,8 @@ pub struct BoxRegion {
 impl BoxRegion {
     /// `geo::point_in_box(.., top, left, bottom, right)` over encoded points.
     pub fn bbox(top: f64, left: f64, bottom: f64, right: f64) -> BoxRegion {
-        let lat = (geo::enc_lat_ceil(bottom), geo::enc_lat(top));
-        let (w, e) = (geo::enc_lon_ceil(left), geo::enc_lon(right));
+        let lat = (geo::enc_lat(bottom), geo::enc_lat(top));
+        let (w, e) = (geo::enc_lon(left), geo::enc_lon(right));
         let lons = if left <= right {
             vec![(w, e)]
         } else {

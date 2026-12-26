@@ -702,11 +702,15 @@ pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
 
 /// Elasticsearch parses some queries on the shards (`query_string`): their syntax errors fail the shards.
 fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
-    if e.typ == "query_shard_exception" && e.reason.starts_with("Failed to parse query [") {
-        shard_error(e, targets)
-    } else {
-        e
+    match made_on_shards(&e) {
+        true => shard_error(e, targets),
+        false => e,
     }
+}
+
+/// Whether Elasticsearch finds the error of a request only when a shard makes the query or the sort.
+pub(crate) fn made_on_shards(e: &EsError) -> bool {
+    e.typ == "query_shard_exception" || e.typ == "parse_exception" && e.reason.contains("[GeoDistanceSort]")
 }
 
 /// The error of a shard as one of its index: a query names it in its errors.
@@ -761,7 +765,8 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
             | "query_shard_exception"
             | "null_pointer_exception"
             | "unsupported_operation_exception"
-    ) {
+    ) && !made_on_shards(&e)
+    {
         return e;
     }
     // (the error of a shard names its index: the first one of the request may be another)
@@ -4525,6 +4530,9 @@ impl Server {
         let pit = body.get("pit").cloned();
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
+        }
+        if pit.is_some() {
+            crate::search::break_ties(&mut body);
         }
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "rewrite"}));
         let c = crate::obs::clock(&trace);
