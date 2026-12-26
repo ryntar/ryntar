@@ -273,7 +273,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("http-max-inflight", "requests that run at once, 64"),
     ("http-queue", "requests that wait for a place, 1000"),
     ("http-queue-timeout-ms", "how long they wait, 30000"),
-    ("http-idle-timeout-s", "how long a connection may be idle, 300"),
+    ("http-idle-timeout-s", "how long a connection may be idle, 3600"),
     ("http-max-connections", "open connections, 4096"),
     ("http-header-timeout-s", "time for the headers of a request, 30"),
     ("http-body-timeout-s", "time for a body beside its size, 30"),
@@ -561,7 +561,7 @@ impl Config {
             queue_timeout: Duration::from_millis(
                 num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64
             ),
-            idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 300) as u64),
+            idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 3600) as u64),
             max_connections: num("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
             header_timeout: Duration::from_secs(num("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64),
             body_timeout: Duration::from_secs(num("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
@@ -785,7 +785,7 @@ mod tests {
         assert_eq!(c.http_addr, "127.0.0.1:0");
         assert_eq!(c.memory_limit, Some(64 << 20));
         assert_eq!((c.http.max_body, c.http.max_queue), (1024, 7));
-        assert_eq!(c.http.idle_timeout, Duration::from_secs(300));
+        assert_eq!(c.http.idle_timeout, Duration::from_secs(3600));
         assert_eq!(c.slowlog_ms, Some(0));
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
