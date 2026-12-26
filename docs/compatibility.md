@@ -672,7 +672,10 @@ reference gives their binary form); a lone half of a surrogate pair becomes U+FF
 in which a comparator is asked; lists that are views or cannot be changed in Java are copies here
 (`subList`, `Collections.unmodifiableList`); a stream is at most 500 steps long; `Spliterator`, `Calendar`,
 `Collator` and the rarer calendars of `java.time.chrono` are not there; the texts of some parse errors; and the frames of Java in a
-`script_stack`.
+`script_stack`. Also: a stored script without `lang` is accepted (the reference refuses it), as are `runtime` in the mappings
+of an index and `script` in an ordinary field of them, without a warning; a `BigDecimal` beyond the range of a double is
+`null` in the answer; and `too_many_buckets` that is found when the parts of an answer are put together is not wrapped in
+another error.
 
 `"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
