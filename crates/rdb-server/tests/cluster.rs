@@ -500,7 +500,8 @@ fn an_index_is_closed_and_opened_on_every_node() {
     for n in 0..3 {
         status(&c, n, "GET", "/x/_doc/29", 200);
     }
-    c.call(0, "POST", "/x/_refresh", "");
+    // (a primary of the node that began again may still start)
+    status(&c, 0, "POST", "/x/_refresh", 200);
     assert_eq!(c.call(1, "GET", "/x/_count", "")["count"], json!(30));
     let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
     let r = c.try_call(0, "POST", restore, r#"{"indices":"x"}"#).expect("an answer");
@@ -994,6 +995,57 @@ fn join_queries_give_inner_hits_on_every_node() {
         assert_eq!(got, [("q1".into(), 1), ("q2".into(), 2), ("q3".into(), 3)], "{r}");
         let r = c.call(
             n,
+/// Changes of templates that wait for one another do not wait for one who is not there: with the majority of the masters
+/// gone all of them are told so when the first one is, or when their own time is over.
+#[test]
+fn templates_without_a_master_are_refused_in_time() {
+    let mut c = Cluster::start("templatesalone");
+    for n in 1..3 {
+        let _ = c.nodes[n].kill();
+        let _ = c.nodes[n].wait();
+    }
+    let put = |k: usize, limit: &str| {
+        let started = Instant::now();
+        let body = format!(r#"{{"index_patterns":["a{k}-*"]}}"#);
+        let (status, r) = c
+            .try_call(0, "PUT", &format!("/_index_template/a{k}{limit}"), &body)
+            .expect("an answer");
+        (started.elapsed(), status, r)
+    };
+    std::thread::sleep(Duration::from_secs(4));
+    let put = &put;
+    let limits = [
+        "",
+        "?master_timeout=2s",
+        "",
+        "?master_timeout=500ms",
+        "",
+        "?master_timeout=2s",
+        "",
+        "",
+    ];
+    let took: Vec<_> = rdb_common::thread::scope(|s| {
+        let all: Vec<_> = (limits.iter().enumerate())
+            .map(|(k, limit)| (*limit, s.spawn(move || put(k, limit))))
+            .collect();
+        all.into_iter()
+            .map(|(limit, t)| (limit, t.join().expect("a request")))
+            .collect()
+    });
+    for (limit, (took, status, r)) in took {
+        assert_eq!(status, 503, "{r}");
+        assert_eq!(r["error"]["type"], "master_not_discovered_exception", "{r}");
+        // (they were answered after 15 s, 30 s, 45 s, ...)
+        let most = if limit.is_empty() { 20 } else { 5 };
+        assert!(took < Duration::from_secs(most), "{limit}: {took:?}");
+    }
+    // a change of anything else waits as long as it says, too
+    let started = Instant::now();
+    let r = c.try_call(0, "PUT", "/other?master_timeout=1s", "").expect("an answer");
+    assert_eq!(r.0, 503, "{}", r.1);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
             "POST",
             "/j/_search",
             r#"{"query":{"has_parent":{"parent_type":"q","query":{"term":{"t":"q2"}},"inner_hits":{}}}}"#,

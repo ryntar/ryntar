@@ -321,6 +321,8 @@ pub struct Raft {
     stop: Arc<AtomicBool>,
     /// peers with an append on its way: the next goes when it is answered or given up
     sending: Mutex<HashSet<String>>,
+    /// whether there is something to send, or to apply, before the next heartbeat
+    more: (Mutex<bool>, Condvar),
     /// the number of the last journal
     journals: std::sync::atomic::AtomicU64,
     #[cfg(test)]
@@ -373,6 +375,33 @@ fn heard(all: &mut HashMap<String, Instant>, pid: &str, at: Instant) {
 thread_local! {
     /// The term in which this thread decides for the cluster.
     static LED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Until when the request of this thread waits for a master.
+    static MASTER_BY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs a request that waits for a master no longer than `limit` (`master_timeout`); without one as long as any other.
+pub fn patient<T>(limit: Option<Duration>, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<Instant>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            MASTER_BY.set(self.0);
+        }
+    }
+    let Some(end) = limit.and_then(|t| Instant::now().checked_add(t)) else {
+        return f();
+    };
+    let _back = Back(MASTER_BY.replace(Some(end)));
+    f()
+}
+
+/// Until when this request waits for a master, `usually` if it does not say.
+pub fn master_by(usually: Duration) -> Instant {
+    MASTER_BY.get().unwrap_or_else(|| Instant::now() + usually)
+}
+
+/// The error of a request for which there is no master.
+pub fn no_master() -> EsError {
+    EsError::new(503, "master_not_discovered_exception", "no elected master")
 }
 
 /// While it lives, what this thread proposes is a decision of the leader of one term. It is made from the state that node
@@ -488,6 +517,7 @@ impl Raft {
             agent,
             stop,
             sending: Mutex::default(),
+            more: Default::default(),
             journals: std::sync::atomic::AtomicU64::new(number),
             #[cfg(test)]
             fail_persist: AtomicBool::new(false),
@@ -732,7 +762,8 @@ impl Raft {
 
     fn run(self: Arc<Self>) {
         while !self.stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+            let leads = self.lock().role == Role::Leader;
+            self.nap(if leads { HEARTBEAT } else { Duration::from_millis(50) });
             let (role, expired) = {
                 let i = self.lock();
                 (i.role, Instant::now() > i.deadline)
@@ -896,7 +927,20 @@ impl Raft {
         }
         self.advance_commit();
         self.check_majority();
-        std::thread::sleep(HEARTBEAT.saturating_sub(Duration::from_millis(50)));
+    }
+
+    /// Sleeps for `most`, or until there is something to do.
+    fn nap(&self, most: Duration) {
+        let more = self.more.0.lock().unwrap_or_else(|p| p.into_inner());
+        let woken = self.more.1.wait_timeout_while(more, most, |more| !*more);
+        *woken.unwrap_or_else(|p| p.into_inner()).0 = false;
+    }
+
+    /// Ends the [`Raft::nap`]: an entry goes to the followers, and they hear that it is decided, without waiting for the
+    /// heartbeats.
+    fn wake(&self) {
+        *self.more.0.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.more.1.notify_all();
     }
 
     fn sending(&self) -> rdb_common::sync::MutexGuard<'_, HashSet<String>> {
@@ -1041,6 +1085,7 @@ impl Raft {
         if n > i.commit && i.term_at(n) == Some(i.p.term) {
             i.commit = n;
             self.cv.notify_all();
+            self.wake();
         }
     }
 
@@ -1312,6 +1357,7 @@ impl Raft {
         if c > i.commit {
             i.commit = c;
             self.cv.notify_all();
+            self.wake();
         }
         json!({"term": i.p.term, "ok": true, "match": last_new.max(i.p.snap_index)})
     }
@@ -1320,7 +1366,8 @@ impl Raft {
     /// It is refused before it is appended, or not at all: every master has to hold and apply it then.
     pub fn propose(&self, cmd: Arc<RawValue>) -> EsResult<J> {
         check_size(&cmd)?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        const AT_MOST: Duration = Duration::from_secs(15);
+        let found_by = master_by(AT_MOST);
         let mut admitted = false;
         let led = LED.get();
         loop {
@@ -1361,6 +1408,8 @@ impl Raft {
                 // the leader counts itself only now that the entry is on its disk
                 i.matched.insert(self.id.clone(), idx);
                 i.waiting.insert(idx, t);
+                self.wake();
+                let deadline = Instant::now() + AT_MOST;
                 while i.applied < idx {
                     // leadership of term `t` held without interruption is what ties `idx` to this command
                     if Instant::now() > deadline || i.role != Role::Leader || i.p.term != t {
@@ -1422,12 +1471,8 @@ impl Raft {
                     }
                 }
             }
-            if Instant::now() > deadline {
-                return Err(EsError::new(
-                    503,
-                    "master_not_discovered_exception",
-                    "no elected master",
-                ));
+            if Instant::now() > found_by || rdb_common::holders::is_over() {
+                return Err(no_master());
             }
             std::thread::sleep(Duration::from_millis(100));
         }

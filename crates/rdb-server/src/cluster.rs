@@ -1181,7 +1181,9 @@ pub struct Node {
     ahead_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
     /// One request of this node at a time changes the templates: all of them are written, over those the change was made
     /// from, so many at once would only spoil each other's work ([`Server::templates_update`]).
-    pub(crate) templates_turn: rdb_common::sync::Turn,
+    templates_turn: rdb_common::sync::Turn,
+    /// when a request of this node last failed for want of a master
+    masterless: Mutex<Option<Instant>>,
     /// objects that nothing referred to when the garbage collection last looked
     unreferenced: Mutex<HashMap<(String, u32), HashSet<String>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
@@ -1232,6 +1234,22 @@ fn nothing_kept(e: &EsError) -> bool {
     matches!(
         e.typ.as_str(),
         "master_not_discovered_exception" | "node_closed_exception"
+    )
+}
+
+/// How long a request waits for a master, unless it says so itself (`master_timeout`).
+const MASTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The header that tells a master how many milliseconds the request of another node waits for a leader. (One of 1.3 does not
+/// know it, and waits as long as it always did.)
+const MASTER_WAIT: &str = "x-ryntar-master-wait";
+
+/// The error of a request whose turn to change the state of the cluster did not come in time.
+pub(crate) fn too_late() -> EsError {
+    EsError::new(
+        503,
+        "process_cluster_event_timeout_exception",
+        "failed to process cluster event within the time the request waits for the master",
     )
 }
 
@@ -1386,6 +1404,7 @@ impl Node {
             ahead: Mutex::default(),
             ahead_locks: Mutex::default(),
             templates_turn: rdb_common::sync::Turn::new(),
+            masterless: Mutex::new(None),
             unreferenced: Mutex::default(),
             gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(CtxTable::new()),
@@ -1540,6 +1559,34 @@ impl Node {
 
     /// Has the masters do `cmd`. An error of the memory comes before anybody has seen it.
     pub fn propose<T: Serialize>(&self, cmd: T) -> EsResult<J> {
+        let r = self.proposed(cmd);
+        if r.as_ref().is_err_and(|e| e.typ == "master_not_discovered_exception") {
+            *self.masterless.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        }
+        r
+    }
+
+    /// The turn of a request that changes the templates. It waits no longer than it would for a master, and not at all once
+    /// there is none for those before it.
+    pub(crate) fn templates_turn(&self) -> EsResult<rdb_common::sync::Taken<'_>> {
+        let (began, end) = (Instant::now(), crate::raft::master_by(MASTER_TIMEOUT));
+        self.templates_turn.wait_while(|| {
+            crate::util::in_time();
+            let masterless = *self.masterless.lock().unwrap_or_else(|p| p.into_inner());
+            if masterless.is_some_and(|t| t >= began) || rdb_common::holders::is_over() {
+                return Err(crate::raft::no_master());
+            }
+            if Instant::now() < end {
+                return Ok(());
+            }
+            Err(match self.raft.as_ref().is_some_and(|r| r.leader().is_none()) {
+                true => crate::raft::no_master(),
+                false => too_late(),
+            })
+        })
+    }
+
+    fn proposed<T: Serialize>(&self, cmd: T) -> EsResult<J> {
         let cmd: Arc<serde_json::value::RawValue> = crate::api::guarded_reading(move || {
             let text = serde_json::value::to_raw_value(&cmd).map_err(err500)?;
             drop(cmd);
@@ -1554,11 +1601,16 @@ impl Node {
                 let mut out = None;
                 let again = may_come_twice(&cmd);
                 // (a master without a leader looks for one for a while before it answers)
-                let end = Instant::now() + Duration::from_secs(30);
-                while last.is_none() || Instant::now() < end {
+                let end = crate::raft::master_by(MASTER_TIMEOUT);
+                while last.is_none() || Instant::now() < end && !rdb_common::holders::is_over() {
                     for (_, addr) in &self.conf.masters {
+                        // (each of them for a while, or one that knows no leader would be asked all the time)
+                        let left = end
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(15));
                         let r = self
                             .req(addr, "/_internal/raft/propose")
+                            .set(MASTER_WAIT, &left.as_millis().to_string())
                             .send_string(cmd.get())
                             .map_err(Box::new);
                         // (it never reached a master)
@@ -1690,6 +1742,15 @@ impl Node {
                     _ => std::thread::sleep(Duration::from_millis(10)),
                 }
             }
+        }
+    }
+
+    /// Waits until this node has the state the masters have: the next change is made from it.
+    pub(crate) fn hears_of_it(&self) {
+        let target = self.remote_version();
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.sm.version() < target && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -4236,7 +4297,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 "propose" => crate::api::guarded_reading(|| {
                     util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
                 })
-                .and_then(|cmd| raft.propose(cmd))
+                .and_then(|cmd| {
+                    let limit = req.header(MASTER_WAIT).and_then(|ms| ms.parse().ok());
+                    crate::raft::patient(limit.map(Duration::from_millis), || raft.propose(cmd))
+                })
                 .map(|r| json!({"result": r}))
                 .and_then(ok),
                 _ => return None,
