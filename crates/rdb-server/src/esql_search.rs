@@ -918,15 +918,36 @@ fn unasked<'e>(e: &'e E, out: &mut Vec<&'e E>) {
 /// Whether Elasticsearch gives the condition to Lucene as a whole. (Over the places of `origins`.)
 pub(super) fn light(e: &E, origins: &[Origin]) -> bool {
     let field = |e: &E| matches!(e, E::Col(i) if matches!(origins[*i], Origin::Field(..)));
-    let plain = |e: &E| matches!(e, E::Lit(_));
+    given_to_index(e, &field, &|e| matches!(e, E::Lit(_)))
+}
+
+/// The same with what is a field the index has, and what a constant.
+pub(super) fn given_to_index(e: &E, column: &dyn Fn(&E) -> bool, plain: &dyn Fn(&E) -> bool) -> bool {
+    // (a date that is compared with nanoseconds is still the field)
+    let field = |e: &E| column(e) || matches!(e, E::Arith("ns", x, ..) if column(x));
+    let whole = |e: &E| given_to_index(e, column, plain);
     match e {
-        E::Asked(..) | E::Lit(_) => true,
-        E::And(a, b) | E::Or(a, b) => light(a, origins) && light(b, origins),
-        E::Not(x, _) => light(x, origins),
-        E::Cmp(_, a, b, _) => field(a) && plain(b) || plain(a) && field(b),
+        E::Asked(..) | E::Answer(..) | E::Lit(_) => true,
+        E::And(a, b) | E::Or(a, b) => whole(a) && whole(b),
+        E::Not(x, _) | E::Quiet(x) => whole(x),
+        E::Cmp(op, a, b, _) => {
+            // (a text compared in one case)
+            let cased = |e: &E| match e {
+                E::Call(c, args) => {
+                    matches!(*op, "==" | "!=") && matches!(c.name(), "to_lower" | "to_upper") && field(&args[0])
+                }
+                _ => false,
+            };
+            (field(a) || cased(a)) && plain(b) || plain(a) && (field(b) || cased(b))
+        }
         E::In(x, all, _) => field(x) && all.iter().all(plain),
         E::IsNull(x, _) | E::Like(x, ..) => field(x),
         E::Fun(Fun::StRel(..), args, _) => args.iter().all(|a| field(a) || plain(a)),
+        E::Call(c, args) => {
+            matches!(c.name(), "starts_with" | "ends_with" | "contains" | "cidr_match")
+                && field(&args[0])
+                && args[1..].iter().all(plain)
+        }
         _ => false,
     }
 }
