@@ -235,6 +235,10 @@ pub struct Run<'p> {
     worked: u64,
     /// steps the clock was not told of
     pace: usize,
+    /// the long texts it goes over
+    pub long: Vec<super::text::Long>,
+    /// what the clock was when it was looked at
+    seen: u32,
     limits: super::Limits,
     /// the lowest place on the stack where there is no need to ask
     floor: usize,
@@ -266,12 +270,24 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Before a method of the library, a call, a statement: whether the time of the script is over. How long the one before
+    /// took does not matter, nor whether it was counted.
+    #[inline]
+    pub fn look(&mut self) {
+        let now = crate::util::ticks();
+        if self.seen != now {
+            self.seen = now;
+            crate::util::in_time();
+        }
+    }
+
     pub fn tick(&mut self) -> EsResult<()> {
         self.steps += 1;
         self.pace += 4;
         if self.pace >= 1 << 10 {
             crate::util::paced(std::mem::take(&mut self.pace));
         }
+        self.look();
         // (one step can go over a large list or string: that counts too)
         let limits = &self.limits;
         if self.steps + (self.worked + WORK.get()) / WORK_PER_STEP > limits.steps {
@@ -1056,6 +1072,8 @@ impl Program {
             steps: 0,
             worked: 0,
             pace: 0,
+            long: Vec::new(),
+            seen: crate::util::ticks(),
             limits: limits(),
             floor: super::stack_floor(),
             fail: NOWHERE,

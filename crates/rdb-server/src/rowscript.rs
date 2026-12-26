@@ -56,7 +56,12 @@ impl RowScript {
         let def = match def {
             J::String(s) => json!({ "source": s }),
             J::Object(_) => def.clone(),
-            _ => return Err(EsError::parsing("[script] malformed")),
+            // (what it is not is told where Painless reads it)
+            _ => {
+                return Err(painless::parsed_for(def, context)
+                    .err()
+                    .unwrap_or_else(|| EsError::parsing("[script] malformed")))
+            }
         };
         let score = std::ptr::eq(context, &painless::context::SCORES);
         let small = || match score {
@@ -168,12 +173,8 @@ impl RowScript {
         ctx.mapping.get(field).is_some_and(|f| f.ty.is_float())
     }
 
-    /// What the script gives for a row, as a hit shows it: the values of a list are the values of the field.
-    pub fn field(self: &Arc<Self>, ctx: &ShardCtx<'_>, st: &SegState, row: u32, score: f32) -> EsResult<Vec<J>> {
-        self.shown(&self.bind(ctx, st)?, ctx, row, score)
-    }
-
-    /// The same of the script as it is bound to the segment.
+    /// What the script, bound to a segment, gives for a row, as a hit shows it: the values of a list are the values of
+    /// the field.
     pub fn shown(&self, s: &SegScript, ctx: &ShardCtx<'_>, row: u32, score: f32) -> EsResult<Vec<J>> {
         if self.lang == Lang::Expression {
             let v = s.old_value(row, score)?;
@@ -192,6 +193,13 @@ impl RowScript {
         }
     }
 }
+
+/// (tests: the scripts [`SegScript::numbers`] ran, and whether as arithmetic alone)
+#[cfg(test)]
+pub static RAN: rdb_common::sync::Mutex<Vec<(String, bool)>> = rdb_common::sync::Mutex::new(Vec::new());
+
+/// How many rows a thread takes at once.
+pub const PIECE: usize = 4096;
 
 /// A script over a segment. (It may be asked from several threads: each has the variables of its own.)
 pub struct SegScript {
@@ -263,6 +271,57 @@ impl SegScript {
             Some((b, params)) => b.prog.eval(params, &b.row(row, score)),
             None => Ok(Val::Null),
         }
+    }
+
+    /// [`SegScript::number`] for many rows, of the scores `score`: the numbers up to the first row the script fails on,
+    /// and why it does.
+    pub fn numbers(&self, rows: &[u32], score: impl Fn(u32) -> f32) -> (Vec<f64>, Option<EsError>) {
+        let mut ok = vec![self.fast.is_some(); rows.len()];
+        let mut out = match &self.fast {
+            Some(f) => {
+                let scores: Vec<f64> = match self.of.scores {
+                    true => rows.iter().map(|r| score(*r) as f64).collect(),
+                    false => Vec::new(),
+                };
+                f.eval_many(rows, &scores, &mut ok)
+            }
+            None => vec![0.0; rows.len()],
+        };
+        let all = ok.iter().all(|x| *x);
+        #[cfg(test)]
+        RAN.lock().unwrap().push((self.of.def["source"].to_string(), all));
+        if all {
+            return (out, None);
+        }
+        let mut done = 0;
+        let failed = self.on(|b| {
+            for (i, row) in rows.iter().enumerate() {
+                if i % 64 == 0 {
+                    crate::util::in_time();
+                }
+                if !ok[i] {
+                    out[i] = self.number(b, *row, score(*row))?;
+                }
+                done = i + 1;
+            }
+            Ok(())
+        });
+        out.truncate(done);
+        (out, failed.err())
+    }
+
+    /// [`SegScript::numbers`] in pieces of [`PIECE`] rows, on all threads where there are many rows.
+    pub fn numbers_apart(&self, rows: &[u32], score: impl Fn(u32) -> f32 + Sync) -> Vec<(Vec<f64>, Option<EsError>)> {
+        use rayon::prelude::*;
+        // (a script that is run row by row takes some ten times as long as one that is arithmetic)
+        let many = if self.fast.is_some() { 1 << 15 } else { 2 * PIECE };
+        if rows.len() < many {
+            return rows.chunks(PIECE).map(|r| self.numbers(r, &score)).collect();
+        }
+        let mode = crate::exec::Mode::current();
+        rows.par_chunks(PIECE)
+            .map(|r| mode.run(|| self.numbers(r, &score)))
+            .collect()
     }
 
     /// What the script returns for a row.

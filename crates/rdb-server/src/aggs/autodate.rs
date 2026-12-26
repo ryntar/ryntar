@@ -306,7 +306,15 @@ fn round(idx: usize, local: i64) -> i64 {
     match idx {
         4 => crate::util_fmt::month_floor(local, 1),
         5 => crate::util_fmt::month_floor(local, 12),
-        _ => local.div_euclid(LADDER[idx].rough_ms) * LADDER[idx].rough_ms,
+        // (the start of the first unit is before the first `long`: it goes around, see `reduce`)
+        _ => {
+            let len = LADDER[idx].rough_ms;
+            let start = |t: i64| t.div_euclid(len).wrapping_mul(len);
+            match start(i64::MIN) {
+                first if local == first => first,
+                _ => start(local),
+            }
+        }
     }
 }
 
@@ -316,7 +324,7 @@ fn next(idx: usize, local: i64) -> i64 {
     match idx {
         4 => crate::util_fmt::add_months(start, 1),
         5 => crate::util_fmt::add_months(start, 12),
-        _ => start + LADDER[idx].rough_ms,
+        _ => start.wrapping_add(LADDER[idx].rough_ms),
     }
 }
 
@@ -612,6 +620,16 @@ impl AutoSt {
         }
         heads.clear();
         (list, idx) = merge_if_needed(list, idx);
+        if let (Some(first), Some(last)) = (list.first().map(|b| b.0), list.last().map(|b| b.0)) {
+            // (Elasticsearch prepares its rounding for two units more on both sides, which go around at the ends)
+            let more = 2 * LADDER[idx].rough_ms;
+            let (from, to) = (first.wrapping_sub(more), last.wrapping_add(more));
+            if from > to {
+                crate::memgov::raise(EsError::reduce_failure(EsError::illegal(format!(
+                    "[{from}] must be <= [{to}]"
+                ))));
+            }
+        }
         // the gaps are filled at the rounding the span of the data asks for
         if let (Some(first), Some(last)) = (list.first().map(|b| b.0), list.last().map(|b| b.0)) {
             idx = appropriate_rounding(def, first, last, idx);

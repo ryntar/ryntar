@@ -824,6 +824,7 @@ pub(crate) fn window_error(e: EsError, index: &str) -> EsError {
 
 /// An alias filter must be a valid query.
 pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
+    crate::painless::from_client(f)?;
     SearchReq::parse(&json!({ "query": f }), &[])
         .map(|_| ())
         .map_err(|mut e| {
@@ -3696,7 +3697,8 @@ impl Server {
 
     /// A script definition with a stored script (`{"id": ...}`) replaced by its source.
     pub(crate) fn script_def(&self, def: &J) -> EsResult<J> {
-        let Some(id) = def.get("id").and_then(|x| x.as_str()) else {
+        crate::painless::shape(def)?;
+        let Some(id) = def.get("id").or(def.get("stored")).and_then(|x| x.as_str()) else {
             return Ok(def.clone());
         };
         let stored = self.meta_doc("scripts", id).ok_or_else(|| {
@@ -3706,12 +3708,19 @@ impl Server {
                 format!("unable to find script [{id}] in cluster state"),
             )
         })?;
-        let mut out = (*stored).clone();
+        // (it may have been given with more than it takes)
+        let mut out = json!({"lang": stored["lang"], "source": stored["source"]});
         out[crate::painless::STORED] = J::Bool(true);
         if let Some(p) = def.get("params") {
             out["params"] = p.clone();
         }
         Ok(out)
+    }
+
+    fn script_of_update(&self, def: &J) -> EsResult<J> {
+        crate::painless::shape(def)
+            .map_err(|e| EsError::wrapped(e, "[UpdateRequest] failed to parse field [script]"))?;
+        self.script_def(def)
     }
 
     /// `_update` with a script: the script changes `ctx._source` and may turn the update into a deletion or
@@ -3724,7 +3733,7 @@ impl Server {
         body: &J,
         script: &J,
     ) -> EsResult<Update> {
-        let def = self.script_def(script)?;
+        let def = self.script_of_update(script)?;
         let current = index.get_doc(id, routing, true)?;
         let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
@@ -3825,6 +3834,11 @@ impl Server {
                     EsError::parsing("[script] is required: {\"script\": {\"lang\": ..., \"source\": ...}}")
                 })?;
                 let lang = script.get("lang").and_then(|x| x.as_str()).unwrap_or("painless");
+                if let Some(o) = script.get("options").filter(|_| lang != "mustache") {
+                    let mut of = json!({"source": ""});
+                    of["options"] = o.clone();
+                    crate::painless::shape(&of)?;
+                }
                 // (a search template may be given as the body itself)
                 let as_text = match script.get("source") {
                     Some(o @ J::Object(_)) if lang == "mustache" => Some(o.to_string()),
@@ -4034,7 +4048,7 @@ impl Server {
             meta.push(("_version", json!(version)));
         }
         match crate::painless::run_update(
-            &self.script_def(script)?,
+            &self.script_of_update(script)?,
             &crate::painless::context::UPDATE,
             source,
             &meta,
@@ -5116,6 +5130,8 @@ impl Server {
         });
         // a request relative to `now` gives a different answer every millisecond: its text is not a cache key
         let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k) && !runtime && suggest.is_none());
+        // (nor is one that asks for chance, whatever `request_cache` says)
+        let cache_key = cache_key.filter(|k| !crate::datemath::leaves_to_chance(k));
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         // (what `inner_hits` ask and the slots of a `percolate` left the request: the shards do not need them)
         let whole = inner.is_empty() && rewritten.slots.is_empty();
@@ -10563,7 +10579,7 @@ mod server_tests {
             (vec!["6".to_string(), "5".to_string()], &json!(12.0))
         );
         assert_eq!(
-            search(json!({"query": {"script_score": {"query": {"match_all": {}}, "script": "0 - doc['n'].value"}}})).0,
+            search(json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "0 - doc['n'].value"}}}})).0,
             400
         );
         assert_eq!(

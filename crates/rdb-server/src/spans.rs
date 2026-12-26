@@ -394,7 +394,8 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         .filter(|_| fo.len() == 1)
         .ok_or_else(|| bad("an intervals [filter] must hold exactly one relation"))?;
     if fk == "script" {
-        let script = crate::rowscript::RowScript::of_query(fv, &crate::painless::context::INTERVAL)?;
+        let script = crate::rowscript::RowScript::of_query(fv, &crate::painless::context::INTERVAL)
+            .map_err(|e| EsError::wrapped(e, &format!("[{kind}] failed to parse field [filter]")))?;
         return Ok(SpanQ::Script(Box::new(base), script));
     }
     let (rel, negate) = match fk.as_str() {

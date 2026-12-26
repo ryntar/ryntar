@@ -246,6 +246,19 @@ impl plan::Known for SegDoc {
     fn mapped(&self, name: &str) -> Option<bool> {
         self.has(name).ok()
     }
+
+    fn type_of(&self, field: u32) -> Option<plan::Given> {
+        use plan::Given;
+        let of = self.cols.fields[field as usize].2 .1.rsplit('.').next()?;
+        Some(match of {
+            "IntegerDocValuesField" => Given::Int,
+            "LongDocValuesField" => Given::Long,
+            "DoubleDocValuesField" => Given::Double,
+            "BooleanDocValuesField" | "KeywordDocValuesField" => Given::Other,
+            // (a `byte`, a `short`, a `float`: what is done with them is for the interpreter)
+            _ => return None,
+        })
+    }
 }
 
 impl plan::Row for SegDoc {

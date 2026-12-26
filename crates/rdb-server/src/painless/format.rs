@@ -116,6 +116,7 @@ pub fn format(f: &str, args: &V) -> EsResult<String> {
                     return Err(bad("missing_format_width_exception", s.text));
                 }
                 out.push_str(&padded("%".into(), &s));
+                check_len(out.len())?;
                 continue;
             }
             _ => {}
@@ -148,6 +149,7 @@ pub fn format(f: &str, args: &V) -> EsResult<String> {
 
 fn padded(text: String, s: &Spec) -> String {
     let n = text::len(&text);
+    wrote(s.width.unwrap_or(0));
     let fill = " ".repeat(s.width.unwrap_or(0).saturating_sub(n));
     match s.flags.contains('-') {
         true => text + &fill,

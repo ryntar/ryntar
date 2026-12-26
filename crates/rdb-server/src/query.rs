@@ -462,9 +462,19 @@ impl Q {
         }
     }
 
-    /// Whether a script chooses documents in it, which must run last ([`crate::scorefn::among`]).
+    /// Whether a script chooses or scores documents in it, which must run last ([`crate::scorefn::among`]).
     pub fn has_script(&self) -> bool {
-        matches!(self, Q::Script { .. } | Q::Runtime { .. }) || self.children().into_iter().any(Q::has_script)
+        let own = match self {
+            Q::Script { .. } | Q::Runtime { .. } | Q::ScriptScore { .. } => true,
+            Q::TermsSet { required, .. } => matches!(**required, crate::scorefn::Required::Script(_)),
+            // (a function that reads a field refuses a document without it)
+            Q::FunctionScore(fs) => fs.functions.iter().any(|f| {
+                use crate::scorefn::FuncKind;
+                matches!(f.kind, FuncKind::Script(_) | FuncKind::FieldValue { .. })
+            }),
+            _ => false,
+        };
+        own || self.children().into_iter().any(Q::has_script)
     }
 
     /// Named queries inside this one (and itself), outermost first.
@@ -2802,10 +2812,15 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     EsError::illegal("[script_score] requires [query]: script_score: query must not be null")
                 })?)?),
                 script: crate::rowscript::RowScript::of_query(
-                    o.get("script")
-                        .ok_or_else(|| EsError::illegal("script_score: script must not be null"))?,
+                    match o.get("script") {
+                        Some(s @ J::Object(_)) => s,
+                        // (not its bare text, which other places take)
+                        Some(s) => return Err(no_such_kind(name, "script", s, "")),
+                        None => return Err(EsError::illegal("script_score: script must not be null")),
+                    },
                     &crate::painless::context::SCORES,
-                )?,
+                )
+                .map_err(|e| EsError::wrapped(e, "[script_score] failed to parse field [script]"))?,
                 min_score: float_option(name, body, "min_score")?,
                 boost: boost_of(name, body)?,
             }

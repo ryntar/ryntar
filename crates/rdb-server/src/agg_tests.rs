@@ -1011,7 +1011,8 @@ fn columns_give_what_rows_give() {
     use std::sync::atomic::Ordering::Relaxed;
     let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
     let s = crate::oracle::server();
-    let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"m":{"type":"long"},"i":{"type":"integer"},"d":{"type":"double"},"t":{"type":"date"}}}}"#;
+    let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"m":{"type":"long"},"i":{"type":"integer"},"d":{"type":"double"},"t":{"type":"date"},
+        "s":{"type":"short"},"b":{"type":"byte"},"f":{"type":"float"},"h":{"type":"half_float"}}}}"#;
     good(&s, "PUT /cr", map);
     let edges: Vec<i64> = [0, 31, 32, 52, 53, 54, 62, 63]
         .iter()
@@ -1031,7 +1032,15 @@ fn columns_give_what_rows_give() {
         let (l, m) = (edges[id % edges.len()], edges[any(edges.len())]);
         let i = edges[any(edges.len())] as i32;
         let d = [0.5, -1.5, 9007199254740993.0, 1e300, 3.0, -0.0][any(6)];
-        let doc = json!({"n": id, "l": l, "m": m, "i": i, "d": d, "t": any(1 << 40)});
+        let mut doc = json!({"n": id, "l": l, "m": m, "i": i, "d": d, "t": any(1 << 40)});
+        doc["s"] = json!([32767, -32768, 0, 300][any(4)]);
+        doc["b"] = json!([127, -128, 0, 5][any(4)]);
+        doc["f"] = json!([0.1, 16777217.0, -0.0, 3e38][any(4)]);
+        doc["h"] = json!([0.1, 65504.0, -1.5][any(3)]);
+        // (some have none of one)
+        if let (Some(d), 0) = (doc.as_object_mut(), any(4)) {
+            d.remove(["i", "s", "b", "f", "h", "d", "l"][any(7)]);
+        }
         good(&s, &format!("PUT /cr/_doc/{id}"), &doc.to_string());
     }
     good(&s, "POST /cr/_refresh", "");
@@ -1039,7 +1048,7 @@ fn columns_give_what_rows_give() {
     let mut one = |depth: usize| {
         let mut out: Vec<String> = Vec::new();
         for _ in 0..1 + depth {
-            out.push(match any(12) {
+            out.push(match any(15) {
                 0..=2 => "doc['l'].value".into(),
                 3 | 4 => "doc['m'].value".into(),
                 5 => "doc['i'].value".into(),
@@ -1047,8 +1056,59 @@ fn columns_give_what_rows_give() {
                 7 => "doc['t'].value.toInstant().toEpochMilli()".into(),
                 8 => ["params.p", "params.q", "params.r"][any(3)].into(),
                 9 => format!("{}L", edges[any(edges.len())].max(i64::MIN + 1)),
-                10 => ["1", "2", "10", "-3", "2147483647", "7L"][any(6)].into(),
-                _ => ["0.5", "3.0", "1e18", "-2.25"][any(4)].into(),
+                10 => [
+                    "1",
+                    "2",
+                    "10",
+                    "-3",
+                    "2147483647",
+                    "7L",
+                    "-2147483648",
+                    "5l",
+                    "0x7fffffff",
+                    "010",
+                    "-2147483648L",
+                ][any(11)]
+                .into(),
+                11 => [
+                    "0.5",
+                    "3.0",
+                    "1e18",
+                    "-2.25",
+                    "0.1f",
+                    "1D",
+                    "2f",
+                    "1e3f",
+                    ".5",
+                    "0.1d",
+                    "16777217F",
+                    "1e400",
+                ][any(12)]
+                .into(),
+                _ => {
+                    let f = ["i", "s", "b", "l", "f", "h", "d"][any(7)];
+                    let or = [
+                        "0",
+                        "0L",
+                        "1.5",
+                        "0.1f",
+                        "2147483647",
+                        "(byte) 3",
+                        "(short) 3",
+                        "'a'",
+                        "true",
+                        "null",
+                    ];
+                    // (mostly of a type it takes)
+                    let or = match any(4) {
+                        0 => or[any(or.len())],
+                        _ => ["0", "7", "-1"][any(3)],
+                    };
+                    match any(4) {
+                        0 => format!("doc['{f}'].value"),
+                        _ => format!("field('{f}').get({or})"),
+                    }
+                }
             });
         }
         while out.len() > 1 {
@@ -1072,10 +1132,23 @@ fn columns_give_what_rows_give() {
         "Math.pow(doc['l'].value, 2)",
         "Math.pow(doc['l'].value, 0.5)",
         "params.p % 10",
+        "field('i').get(0) + 1",
+        "field('s').get(0) * 70000",
+        "field('b').get(0) * 20000000",
+        "field('l').get(0) + 1",
+        "field('f').get(0.0)",
+        "field('f').get(0) * 2",
+        "field('h').get(0.0) + 1",
+        "field('i').get(0L)",
+        "field('b').get(1000)",
+        "doc['d'].value * 0.1f",
+        "(-2147483648 * params.q) * params.q",
+        "-2147483648 - doc['l'].value",
+        "010 * doc['d'].value",
     ]
     .map(String::from)
     .into_iter()
-    .chain((0..600).map(|k| one(1 + k % 3)))
+    .chain((0..900).map(|k| one(1 + k % 3)))
     .collect();
     let ask = |script: &str| {
         let by = json!({"type": "number", "script": {"source": script, "params": {"p": 9007199254740993i64, "q": 3, "r": 1.5}}});
@@ -1215,4 +1288,425 @@ fn scripts_tell_the_zeros_apart() {
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Numbers at the ends of their types, `NaN` and the infinities, dates far off, sorted maps, malformed scripts: requests
+/// of `testdata/es_recorded_script_edges.jsonl` (request, body, status and answer of Elasticsearch 9.5.7; `null`: only
+/// run, for what comes after it or as it is known to differ).
+#[test]
+fn scripts_at_the_edges_answer_as_elasticsearch_did() {
+    let s = crate::oracle::server();
+    let causes = |e: &J| {
+        let mut all = Vec::new();
+        let mut at = e;
+        while at.is_object() {
+            let of = |k: &str| at[k].as_str().unwrap_or("None").to_string();
+            all.push(format!("{}: {}", of("type"), of("reason")));
+            at = &at["caused_by"];
+        }
+        all[all.len().saturating_sub(2)..].join(" <- ")
+    };
+    let mut wrong = Vec::new();
+    for line in include_str!("testdata/es_recorded_script_edges.jsonl").lines() {
+        let case: J = crate::jsonin::from_str(line).unwrap();
+        let (request, body) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+        let (status, r) = call(&s, request, body);
+        let Some(want) = case[2].as_str() else { continue };
+        let is = if status >= 400 && r["error"].is_object() {
+            let shard = r.pointer("/error/failed_shards/0/reason");
+            format!("{status} {}", causes(shard.unwrap_or(&r["error"])))
+        } else if body.contains("\"script_fields\": {\"x\": {\"script\": {\"source\"") && want.starts_with(['[', 'n']) {
+            r["hits"]["hits"][0]["fields"]["x"].to_string()
+        } else if r["hits"].is_object() {
+            let mut out = json!({});
+            if r["aggregations"].is_object() {
+                out["aggs"] = r["aggregations"].clone();
+            }
+            let hits = r["hits"]["hits"].as_array().into_iter().flatten().map(|h| {
+                let kept = |k: &&str| !h[*k].is_null();
+                let all = ["_id", "sort", "fields", "_score"].iter().filter(|k| kept(k));
+                J::Object(all.map(|k| (k.to_string(), h[*k].clone())).collect())
+            });
+            out["hits"] = hits.collect();
+            format!("{status} {out}")
+        } else {
+            format!("{status} {r}")
+        };
+        // (as text: 0.0 and -0.0 are equal numbers)
+        let plain = |t: &str| -> String {
+            let (status, rest) = t.split_once(' ').unwrap_or(("", t));
+            let (status, rest) = if t.starts_with('[') { ("", t) } else { (status, rest) };
+            match crate::jsonin::from_str::<J>(rest) {
+                Ok(j) => format!("{status} {j}"),
+                Err(_) => t.to_string(),
+            }
+        };
+        if plain(&is) != plain(want) {
+            wrong.push(format!("{request} {body}\n  ES {want}\n  is {is}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Scripts of scores that are arithmetic over columns are computed for many rows at once, not run row by row.
+#[test]
+fn arithmetic_is_not_run_row_by_row() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /ar",
+        r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"n":{"type":"long"},"f":{"type":"float"},"d":{"type":"date"},"g":{"type":"geo_point"},"v":{"type":"dense_vector","dims":3},"few":{"type":"long"}}}}"#,
+    );
+    for i in 0..50 {
+        let mut doc = json!({"n": i * 100, "f": i as f64 / 4.0, "d": 1_000_000_000_000i64 + i * 1000, "g": [i, i + 1], "v": [1, i, 2]});
+        if i % 2 == 0 {
+            doc["few"] = json!(i);
+        }
+        good(&s, &format!("PUT /ar/_doc/{i}"), &doc.to_string());
+    }
+    good(&s, "POST /ar/_refresh", "");
+    let geo =
+        json!({"origin": "52.37, 4.8951", "scale": "500km", "offset": "0km", "decay": 0.1, "q": [1, 2, 3], "a": 2});
+    let decay =
+        |f: &str| format!("decayGeo{f}(params.origin, params.scale, params.offset, params.decay, doc['g'].value)");
+    let of = |f: &str| format!("{f}(params.q, 'v') + 1.0");
+    let painless = [
+        "Math.abs(Math.log(Math.abs((int)((List)doc.n).get(0)) + 1) + (double)(doc.g.lon) * (double)(doc.g.lat))/_score",
+        "Math.abs(Math.log(Math.abs(doc['n'].value) + 1) + doc['g'].lon * doc['g'].lat)/_score",
+        "Math.log10(doc['n'].value * 1.2 + 2)",
+        "doc['f'].value * params.a + 1",
+        "doc['d'].value.toInstant().toEpochMilli() / 1000.0",
+        "Math.max(doc['n'].value, doc['f'].value)",
+        &decay("Gauss"),
+        &decay("Exp"),
+        &decay("Linear"),
+        &of("cosineSimilarity"),
+        &of("dotProduct"),
+        &of("l1norm"),
+        &of("l2norm"),
+    ]
+    .map(|s| (s.to_string(), "painless"));
+    let expressions = [
+        "abs(ln(abs(doc['n']) + 1) + doc['g'].lon + doc['g'].lat) * _score",
+        "doc['few'] + 1",
+    ]
+    .map(|s| (s.to_string(), "expression"));
+    for (i, (src, lang)) in painless.iter().chain(&expressions).enumerate() {
+        for whole in [true, false] {
+            // (a source no other test has)
+            let src = format!("{src}{}", " ".repeat(101 + 2 * i + whole as usize));
+            let script = json!({"source": src, "lang": lang, "params": geo});
+            let q = match whole {
+                true => json!({"script_score": {"query": {"match_all": {}}, "script": script}}),
+                false => {
+                    json!({"function_score": {"query": {"match_all": {}}, "functions": [{"script_score": {"script": script}}]}})
+                }
+            };
+            let r = good(&s, "POST /ar/_search", &json!({ "query": q }).to_string());
+            assert_eq!(r["hits"]["total"]["value"], json!(50), "{r}");
+            let ran = crate::rowscript::RAN.lock().unwrap();
+            let key = json!(src).to_string();
+            let how: Vec<bool> = ran.iter().filter(|r| r.0 == key).map(|r| r.1).collect();
+            assert!(!how.is_empty() && how.iter().all(|all| *all), "{src}: {how:?}");
+        }
+    }
+}
+
+/// A script a client sends cannot say of itself that it is a stored one (those from before 1.4 are read less strictly),
+/// wherever a script may stand; nor may it have keys that mean nothing.
+#[test]
+fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /m",
+        r#"{"mappings":{"properties":{"n":{"type":"long"},"q":{"type":"percolator"}}}}"#,
+    );
+    good(&s, "PUT /m/_doc/1?refresh=true", r#"{"n":1}"#);
+    let mut open = Vec::new();
+    for (key, value) in [("__stored", json!(true)), ("foo", json!(1))] {
+        let sc = |src: &str| {
+            let mut o = json!({ "source": src });
+            o[key] = value.clone();
+            o
+        };
+        let filter = json!({"script": {"script": sc("true")}});
+        let agg = |a: J| json!({"size": 0, "aggs": {"a": a}});
+        let bulk = format!(
+            "{}\n{}\n",
+            json!({"update": {"_index": "m", "_id": "1"}}),
+            json!({"script": sc("ctx._source.x = 1")})
+        );
+        let msearch = format!("{}\n{}\n", json!({"index": "m"}), json!({ "query": filter }));
+        let cases = [
+            ("POST /m/_search", json!({ "query": filter }).to_string()),
+            (
+                "POST /m/_search",
+                json!({"query": {"bool": {"must_not": [{"bool": {"filter": [filter]}}]}}}).to_string(),
+            ),
+            ("POST /m/_search", json!({ "post_filter": filter }).to_string()),
+            (
+                "POST /m/_search",
+                json!({"query": {"script_score": {"query": {"match_all": {}}, "script": sc("1")}}}).to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"query": {"function_score": {"script_score": {"script": sc("1")}}}}).to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"query": {"terms_set": {"n": {"terms": [1], "minimum_should_match_script": sc("1")}}}})
+                    .to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"sort": {"_script": {"type": "number", "script": sc("1")}}}).to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"script_fields": {"x": {"script": sc("1")}}}).to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"runtime_mappings": {"r": {"type": "long", "script": sc("emit(1)")}}, "fields": ["r"]})
+                    .to_string(),
+            ),
+            (
+                "POST /m/_search",
+                agg(json!({"terms": {"script": sc("1")}})).to_string(),
+            ),
+            (
+                "POST /m/_search",
+                agg(json!({"scripted_metric": {"map_script": sc("1"), "combine_script": "1", "reduce_script": "1"}}))
+                    .to_string(),
+            ),
+            (
+                "POST /m/_search",
+                agg(json!({"scripted_metric": {"map_script": "1", "combine_script": "1", "reduce_script": sc("1")}}))
+                    .to_string(),
+            ),
+            (
+                "POST /m/_search",
+                json!({"rescore": {"window_size": 1, "query": {"rescore_query": filter}}}).to_string(),
+            ),
+            ("POST /m/_count", json!({ "query": filter }).to_string()),
+            ("POST /m/_validate/query", json!({ "query": filter }).to_string()),
+            ("POST /m/_explain/1", json!({ "query": filter }).to_string()),
+            (
+                "POST /m/_update/1",
+                json!({"script": sc("ctx._source.x = 1")}).to_string(),
+            ),
+            ("POST /_bulk", bulk),
+            ("POST /_msearch", msearch),
+            (
+                "POST /m/_update_by_query",
+                json!({"script": sc("ctx._source.x = 1")}).to_string(),
+            ),
+            ("POST /m/_update_by_query", json!({ "query": filter }).to_string()),
+            ("POST /m/_delete_by_query", json!({ "query": filter }).to_string()),
+            (
+                "POST /_reindex",
+                json!({"source": {"index": "m"}, "dest": {"index": "m2"}, "script": sc("ctx._source.x = 1")})
+                    .to_string(),
+            ),
+            (
+                "POST /_reindex",
+                json!({"source": {"index": "m", "query": filter}, "dest": {"index": "m2"}}).to_string(),
+            ),
+            ("PUT /m/_alias/f", json!({ "filter": filter }).to_string()),
+            (
+                "POST /_aliases",
+                json!({"actions": [{"add": {"index": "m", "alias": "f", "filter": filter}}]}).to_string(),
+            ),
+            ("PUT /m/_doc/q", json!({ "q": filter }).to_string()),
+            (
+                "PUT /_ingest/pipeline/p",
+                json!({"processors": [{"script": sc("ctx.x = 1")}]}).to_string(),
+            ),
+            (
+                "POST /_scripts/painless/_execute",
+                json!({"script": sc("1")}).to_string(),
+            ),
+        ];
+        for (request, body) in cases {
+            let (status, r) = call(&s, request, &body);
+            let text = r.to_string();
+            let refused = status >= 400
+                || text.contains("\"errors\":true")
+                || text.contains("\"status\":400")
+                || r["valid"] == json!(false);
+            if !refused {
+                open.push(format!("{request} {body}\n  {status} {text}"));
+            }
+        }
+    }
+    assert!(open.is_empty(), "{} are taken:\n{}", open.len(), open.join("\n"));
+    let (status, r) = call(&s, "GET /m/_doc/1", "");
+    assert_eq!((status, &r["_source"]), (200, &json!({"n": 1})));
+    // (of a stored one ES passes over what it does not know: nothing of it is kept)
+    for key in ["__stored", "foo"] {
+        let mut of = json!({"lang": "painless", "source": "1"});
+        of[key] = json!(true);
+        good(&s, "PUT /_scripts/s", &json!({ "script": of }).to_string());
+        let kept = good(&s, "GET /_scripts/s", "");
+        assert_eq!(kept["script"], json!({"lang": "painless", "source": "1"}));
+    }
+}
+
+/// Text a script makes without a statement for each byte counts as what it takes.
+#[test]
+fn text_that_grows_in_one_step_counts() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /tg", r#"{"mappings":{"dynamic":false}}"#);
+    good(&s, "PUT /tg/_doc/1?refresh=true", r#"{"a":1}"#);
+    for src in [
+        "def j = new StringJoiner(','); String t = 'x'; for (int i = 0; i < 20; i++) { t += t } for (int i = 0; i < 100000; i++) { j.add(t) } return j.length()",
+        "def l = []; for (int i = 0; i < 100000; i++) { l.add(String.format('%100000%', new def[0])) } return l.size()",
+        "def l = []; for (int i = 0; i < 100000; i++) { l.add(String.format('%-100000d', new def[] {1})) } return l.size()",
+    ] {
+        let t = std::time::Instant::now();
+        let (status, r) = call(&s, "POST /_scripts/painless/_execute", &json!({"script": src}).to_string());
+        assert!((400..500).contains(&status), "{src}: {status} {}", r.to_string().chars().take(300).collect::<String>());
+        assert!(t.elapsed().as_secs() < 30, "{src}: {:?}", t.elapsed());
+    }
+    // (a path of 200000 names makes as many maps, one in the other)
+    let src = "String p = 'a'; for (int i = 0; i < 200000; i++) { p += '.a' } field(p).set(1)"
+        .replace("p += '.a'", "if (i < 17) { p = p + '.' + p }");
+    let (status, r) = call(&s, "POST /tg/_update/1", &json!({"script": src}).to_string());
+    assert!(
+        (400..500).contains(&status),
+        "{status} {}",
+        r.to_string().chars().take(300).collect::<String>()
+    );
+    assert_eq!(call(&s, "GET /tg/_doc/1", "").1["_source"], json!({"a": 1}));
+}
+
+/// Nothing that is kept of one request is seen by another: columns a script computed, programs, parameters, runtime
+/// fields, whole answers; nor what the filter of an alias hides.
+#[test]
+fn what_is_kept_is_kept_apart() {
+    let s = crate::oracle::server();
+    let filter = |of: &str| json!({"filter": {"script": {"script": {"source": "doc['n'].value % 2 == params.p", "params": {"p": of.parse::<i64>().unwrap()}}}}});
+    good(
+        &s,
+        "PUT /k",
+        &json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"n": {"type": "long"}}}, "aliases": {"even": filter("0"), "odd": filter("1")}}).to_string(),
+    );
+    let docs: String = (0..200)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    good(&s, "POST /k/_bulk?refresh=true", &docs);
+    let sum = |on: &str, body: &J| {
+        good(&s, &format!("POST /{on}/_search?request_cache=true"), &body.to_string())["aggregations"]["a"]["value"]
+            .clone()
+    };
+    for _ in 0..3 {
+        // the same request through two filters
+        let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": "doc['n'].value * 2"}}}});
+        assert_eq!(
+            (sum("k", &q), sum("even", &q), sum("odd", &q)),
+            (json!(39800.0), json!(19800.0), json!(20000.0))
+        );
+        // the same script with other parameters
+        for by in [3, 5] {
+            let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": {"source": "doc['n'].value * params.x", "params": {"x": by}}}}}});
+            assert_eq!(sum("k", &q), json!(19900.0 * by as f64));
+            // the same name for another runtime field, read by the same script
+            let q = json!({"size": 0, "runtime_mappings": {"r": {"type": "long", "script": {"source": "emit(doc['n'].value * params.x)", "params": {"x": by}}}},
+                "aggs": {"a": {"sum": {"script": "doc['r'].value + 1"}}}});
+            assert_eq!(sum("k", &q), json!(19900.0 * by as f64 + 200.0));
+        }
+        // a script does not see a row the filter hides: it fails on the odd ones
+        let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": "if (doc['n'].value % 2 == 1) { throw new Exception('odd') } return doc['n'].value"}}}});
+        assert_eq!(sum("even", &q), json!(9900.0));
+        assert_eq!(call(&s, "POST /odd/_search", &q.to_string()).0, 400);
+        for body in [
+            json!({"sort": {"_script": {"type": "number", "script": "if (doc['n'].value % 2 == 1) { throw new Exception('odd') } return doc['n'].value"}}}),
+            json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": "if (doc['n'].value % 2 == 1) { throw new Exception('odd') } return doc['n'].value"}}}}),
+            json!({"query": {"function_score": {"query": {"match_all": {}}, "script_score": {"script": "if (doc['n'].value % 2 == 1) { throw new Exception('odd') } return doc['n'].value"}}}}),
+            json!({"query": {"function_score": {"query": {"match_all": {}}, "script_score": {"script": "doc['n'].value % 2 == 1 ? -1 : 1"}}}}),
+            json!({"query": {"bool": {"should": [{"script_score": {"query": {"match_all": {}}, "script": {"source": "doc['n'].value % 2 == 1 ? -1 : 1"}}}]}}}),
+        ] {
+            assert_eq!(
+                good(&s, "POST /even/_search", &body.to_string())["hits"]["total"]["value"],
+                json!(100)
+            );
+            assert_eq!(call(&s, "POST /odd/_search", &body.to_string()).0, 400);
+        }
+    }
+    // a stored script that is another now
+    for by in [2, 7] {
+        good(
+            &s,
+            "PUT /_scripts/st",
+            &json!({"script": {"lang": "painless", "source": format!("doc['n'].value * {by}")}}).to_string(),
+        );
+        let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": {"id": "st"}}}}});
+        assert_eq!(sum("k", &q), json!(19900.0 * by as f64));
+        assert_eq!(sum("k", &q), json!(19900.0 * by as f64));
+    }
+    // and chance is another each time
+    for src in [
+        "Math.random()",
+        "new Random().nextDouble()",
+        "def l = [1, 2, 3, 4, 5, 6, 7, 8]; Collections.shuffle(l); return l.hashCode()",
+    ] {
+        let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": src}}}});
+        assert_ne!(sum("k", &q), sum("k", &q), "{src}");
+        good(
+            &s,
+            "PUT /_scripts/st",
+            &json!({"script": {"lang": "painless", "source": src}}).to_string(),
+        );
+        let q = json!({"size": 0, "aggs": {"a": {"sum": {"script": {"id": "st"}}}}});
+        assert_ne!(sum("k", &q), sum("k", &q), "{src}");
+    }
+}
+
+/// Which error is told, and in which order equal ones come, does not depend on which thread is done first.
+#[test]
+fn many_threads_say_the_same_each_time() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /mt",
+        r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    for part in 0..4 {
+        let docs: String = (part * 10_000..(part + 1) * 10_000)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+            .collect();
+        good(&s, "POST /mt/_bulk", &docs);
+    }
+    good(&s, "POST /mt/_forcemerge?max_num_segments=1", "");
+    good(&s, "POST /mt/_refresh", "");
+    let fails = "if (doc['n'].value > 5000) { throw new Exception('at ' + doc['n'].value) } return 1";
+    let same = "def x = doc['n'].value; if (x < 0) { return 7 } return x % 3";
+    let bodies = |src: &str| {
+        [
+            json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": src}}}}),
+            json!({"query": {"function_score": {"query": {"match_all": {}}, "functions": [{"script_score": {"script": src}}]}}}),
+            json!({"sort": {"_script": {"type": "number", "order": "desc", "script": src}}}),
+            json!({"sort": {"_script": {"type": "string", "order": "desc", "script": format!("def f = 0; {}", src.replace("return ", "return '' + "))}}}),
+            json!({"size": 3, "aggs": {"a": {"terms": {"script": src}}}}),
+        ]
+    };
+    for (of, status) in [(fails, 400), (same, 200)] {
+        for body in bodies(of) {
+            let told: Vec<String> = (0..6)
+                .map(|_| {
+                    let (got, mut r) = call(&s, "POST /mt/_search?request_cache=false", &body.to_string());
+                    assert_eq!(got, status, "{body}: {r}");
+                    if let Some(o) = r.as_object_mut() {
+                        o.remove("took");
+                    }
+                    r.to_string()
+                })
+                .collect();
+            assert!(told.iter().all(|t| *t == told[0]), "{body}: {}\n{}", told[0], told[1]);
+            if status == 400 && body["aggs"].is_null() {
+                assert!(told[0].contains("at 5001"), "{body}: {}", told[0]);
+            }
+        }
+    }
 }

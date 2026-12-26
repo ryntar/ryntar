@@ -32,6 +32,14 @@ pub struct Digest {
     compression: f64,
 }
 
+/// A value a digest cannot take: only a script gives one.
+#[cold]
+#[inline(never)]
+fn refused(v: f64) -> ! {
+    let text = crate::util_fmt::java_double_string(v);
+    crate::memgov::raise(crate::error::EsError::illegal(format!("Invalid value: {text}")))
+}
+
 impl Digest {
     pub fn new(compression: f64) -> Digest {
         Digest {
@@ -50,8 +58,8 @@ impl Digest {
 
     #[inline]
     pub fn add(&mut self, v: f64) {
-        if v.is_nan() {
-            return;
+        if !v.is_finite() {
+            refused(v);
         }
         self.min = self.min.min(v);
         self.max = self.max.max(v);
@@ -69,8 +77,8 @@ impl Digest {
         let limit = self.exact_limit();
         let (mut min, mut max) = (self.min, self.max);
         for v in vals {
-            if v.is_nan() {
-                continue;
+            if !v.is_finite() {
+                refused(v);
             }
             min = min.min(v);
             max = max.max(v);
@@ -591,7 +599,7 @@ mod tests {
                 vals.push(match seed % 8 {
                     0 => 0.0,
                     1 => -0.0,
-                    2 => f64::NAN,
+                    2 => 7.0,
                     _ => ((seed >> 11) % 5000) as f64 - 1000.0,
                 });
             }

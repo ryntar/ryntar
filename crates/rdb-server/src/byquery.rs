@@ -510,10 +510,18 @@ fn script_of(
     srv: &Server,
     body: &J,
     context: &'static crate::painless::Context,
+    of: Option<&str>,
 ) -> EsResult<Option<crate::painless::Updates>> {
     match body.get("script") {
         None | Some(J::Null) => Ok(None),
-        Some(def) => crate::painless::Updates::new(&srv.script_def(def)?, context).map(Some),
+        Some(def) => {
+            match of {
+                Some(of) => crate::painless::shape(def)
+                    .map_err(|e| EsError::wrapped(e, &format!("[{of}] failed to parse field [script]")))?,
+                None => crate::painless::shape_in_map(def)?,
+            }
+            crate::painless::Updates::new(&srv.script_def(def)?, context).map(Some)
+        }
     }
 }
 
@@ -574,7 +582,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let script = script_of(srv, &body, &crate::painless::context::UPDATE_BY_QUERY)?;
+    let script = script_of(srv, &body, &crate::painless::context::UPDATE_BY_QUERY, None)?;
     let query = crate::querystring::from_url(&req.query)
         .or_else(|| body.get("query").cloned())
         .unwrap_or_else(|| json!({"match_all": {}}));
@@ -654,7 +662,7 @@ fn concrete_target(srv: &Server, name: &str) -> EsResult<Option<rdb_common::sync
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let script = script_of(srv, &body, &crate::painless::context::REINDEX)?;
+    let script = script_of(srv, &body, &crate::painless::context::REINDEX, Some("reindex"))?;
     let missing = |what: &str| {
         EsError::new(
             400,

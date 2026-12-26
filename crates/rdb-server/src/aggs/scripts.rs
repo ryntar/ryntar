@@ -136,7 +136,7 @@ fn stored_in(v: &mut J, get: &dyn Fn(&J) -> EsResult<J>) -> EsResult<()> {
                 k.as_str(),
                 "script" | "init_script" | "map_script" | "combine_script" | "reduce_script"
             );
-            match script && v.get("id").is_some_and(J::is_string) {
+            match script && ["id", "stored"].iter().any(|k| v.get(k).is_some_and(J::is_string)) {
                 true => {
                     *v = get(v)?;
                     Ok(())

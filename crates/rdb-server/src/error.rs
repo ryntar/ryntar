@@ -151,6 +151,10 @@ impl EsError {
         }
         let mut w = Self::x_content(format!("[{{pos}}] {what}"));
         w.extra.push(("caused_by".into(), J::Object(e.cause())));
+        // (that a field is unknown is said once its value was read)
+        if let Some((k, Spot::Key)) = e.at.as_deref().filter(|_| e.reason.contains("] unknown field [")) {
+            w.at = Some(Box::new((k.clone(), Spot::Value)));
+        }
         w.inner = Some(Box::new(e));
         w.wrap = true;
         w
@@ -276,14 +280,15 @@ impl EsError {
     /// it; otherwise the error as it is.
     pub fn at_under(mut self, key: &str, outer: &str) -> Result<Self, Self> {
         fn put(e: &mut EsError, key: &str, outer: &str) -> bool {
-            match (&mut e.at, &mut e.inner) {
-                (Some(at), _) if at.0.split('\0').next() == Some(key) => {
+            let own = match &mut e.at {
+                Some(at) if at.0.split('\0').next() == Some(key) => {
                     at.0 = format!("{outer}\0{}", at.0);
                     true
                 }
-                (_, Some(inner)) => put(inner, key, outer),
                 _ => false,
-            }
+            };
+            let below = e.inner.as_deref_mut().is_some_and(|i| put(i, key, outer));
+            own || below
         }
         match put(&mut self, key, outer) {
             true => Ok(self),

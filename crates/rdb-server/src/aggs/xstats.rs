@@ -714,7 +714,8 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             let script = |key: &str, java: &str, which: Which| -> EsResult<J> {
                 match v.get(key) {
                     Some(x) if !x.is_null() => {
-                        crate::painless::parsed_for(x, which.context())?;
+                        crate::painless::parsed_for(x, which.context())
+                            .map_err(|e| EsError::wrapped(e, &format!("[{kind}] failed to parse field [{key}]")))?;
                         Ok(x.clone())
                     }
                     _ => Err(EsError::illegal(format!("[{java}] must not be null: [{name}]"))),
@@ -973,7 +974,7 @@ pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
     match x {
         SDef::Scripted(_) => {}
         SDef::Str { field, .. } => {
-            if let Some(f) = ctx.mapping.get(field) {
+            if let Some(f) = known(ctx, field).as_deref() {
                 if f.ty.is_text() {
                     return Err(ext::fielddata_error(f, ctx));
                 }
@@ -985,12 +986,12 @@ pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
         SDef::Matrix { fields, missing, .. } => {
             for name in fields {
                 // (to Elasticsearch a field there is not, with a value for it, is one of strings)
-                if ctx.mapping.get(name).is_none() && missing.contains_key(name) {
+                if known(ctx, name).is_none() && missing.contains_key(name) {
                     return Err(EsError::illegal(format!(
                         "ValuesSource type [anon ValuesSource.Bytes.WithOrdinals of [org.elasticsearch.search.aggregations.support.MissingValues]] is not supported for aggregation [{agg}]"
                     )));
                 }
-                if let Some(f) = ctx.mapping.get(name) {
+                if let Some(f) = known(ctx, name).as_deref() {
                     if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)) {
                         return Err(EsError::illegal(format!(
                             "ValuesSource type [org.elasticsearch.search.aggregations.support.ValuesSource$Bytes$WithOrdinals$FieldData] is not supported for aggregation [{agg}]"
@@ -1005,7 +1006,7 @@ pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
                     "The rate aggregation can only be used inside a date histogram aggregation or composite aggregation with one date histogram value source",
                 ));
             };
-            if let Some(f) = r.field.as_deref().and_then(|f| ctx.mapping.get(f)) {
+            if let Some(f) = r.field.as_deref().and_then(|f| known(ctx, f)).as_deref() {
                 if !f.ty.is_numeric() {
                     return Err(ext::unsupported_field(f, "rate"));
                 }

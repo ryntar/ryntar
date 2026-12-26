@@ -11,9 +11,6 @@ pub struct Exact {
     pub scale: i32,
 }
 
-/// Java allows a scale of 32 bits; a script could write out as many zeros.
-const SCALES: i64 = 100_000;
-
 pub const MODES: [&str; 8] = [
     "UP",
     "DOWN",
@@ -58,14 +55,9 @@ fn quotient(a: &Whole, b: &Whole, mode: u8) -> EsResult<Whole> {
     }
 }
 
-fn scale(s: i64) -> EsResult<i32> {
-    if s.abs() > SCALES {
-        return Err(thrown(
-            "arithmetic_exception",
-            if s > 0 { "Underflow" } else { "Overflow" },
-        ));
-    }
-    Ok(s as i32)
+/// `checkScale`
+pub fn scale(s: i64) -> EsResult<i32> {
+    i32::try_from(s).map_err(|_| thrown("arithmetic_exception", if s > 0 { "Underflow" } else { "Overflow" }))
 }
 
 impl Exact {
@@ -77,7 +69,19 @@ impl Exact {
     pub fn parse(s: &str) -> EsResult<Exact> {
         let bad = || thrown("number_format_exception", super::fault::NO_REASON);
         let (digits, exp) = match s.find(['e', 'E']) {
-            Some(i) => (&s[..i], s[i + 1..].parse::<i64>().map_err(|_| bad())?),
+            Some(i) => {
+                let exp = &s[i + 1..];
+                let n = exp.strip_prefix(['-', '+']).unwrap_or(exp);
+                if n.is_empty() || !n.bytes().all(|c| c.is_ascii_digit()) {
+                    return Err(bad());
+                }
+                let n = n.trim_start_matches('0');
+                if n.len() > 10 {
+                    return Err(thrown("number_format_exception", "Too many nonzero exponent digits."));
+                }
+                let n = n.parse::<i64>().unwrap_or(0);
+                (&s[..i], if exp.starts_with('-') { -n } else { n })
+            }
             None => (s, 0),
         };
         let (whole, part) = digits.split_once('.').unwrap_or((digits, ""));
@@ -86,7 +90,11 @@ impl Exact {
             return Err(bad());
         }
         let n = Whole::parse(&format!("{whole}{part}"), 10).ok_or_else(bad)?;
-        Ok(Exact::of(n, scale(part.len() as i64 - exp)?))
+        let scale = i32::try_from(part.len() as i64 - exp);
+        Ok(Exact::of(
+            n,
+            scale.map_err(|_| thrown("number_format_exception", "Exponent overflow."))?,
+        ))
     }
 
     /// `BigDecimal.valueOf(double)`
@@ -114,8 +122,9 @@ impl Exact {
     }
 
     fn at(&self, to: i32) -> EsResult<Whole> {
-        match to - self.scale {
+        match to as i64 - self.scale as i64 {
             0 => Ok(self.n.clone()),
+            _ if self.n.is_zero() => Ok(Whole::default()),
             by => self.n.mul(&Whole::ten(by.max(0) as u32)?),
         }
     }
@@ -152,8 +161,13 @@ impl Exact {
         if to >= self.scale {
             return Ok(Exact::of(self.at(to)?, to));
         }
-        let by = Whole::ten((self.scale - to) as u32)?;
-        Ok(Exact::of(quotient(&self.n, &by, mode)?, to))
+        let by = self.scale as i64 - to as i64;
+        if by > self.precision() + 1 {
+            // (all of it is less than half of the last place, and is rounded as any such number is)
+            let least = Whole::from(self.n.sign() as i64);
+            return Ok(Exact::of(quotient(&least, &Whole::from(100u64), mode)?, to));
+        }
+        Ok(Exact::of(quotient(&self.n, &Whole::ten(by as u32)?, mode)?, to))
     }
 
     fn zero(o: &Exact, this: &Exact) -> Option<EsError> {
@@ -179,7 +193,7 @@ impl Exact {
     pub fn strip(&self) -> EsResult<Exact> {
         match self.n.is_zero() {
             true => Ok(Exact::of(Whole::default(), 0)),
-            false => self.clone().stripped(-SCALES),
+            false => self.clone().stripped(i32::MIN as i64),
         }
     }
 
@@ -234,9 +248,20 @@ impl Exact {
         if let Some(e) = Exact::zero(o, self) {
             return Err(e);
         }
-        let (a, b, _) = self.level(o)?;
-        let q = Exact::of(a.div(&b)?.0, 0);
         let wanted = self.scale as i64 - o.scale as i64;
+        // (of one that is less nothing is taken, however far the two are from each other)
+        let less = self.n.is_zero() || self.size() < o.size();
+        let q = match less {
+            true => Exact::of(Whole::default(), 0),
+            false => {
+                let (a, b, _) = self.level(o)?;
+                Exact::of(a.div(&b)?.0, 0)
+            }
+        };
+        if less {
+            let near = wanted.clamp(i32::MIN as i64, i32::MAX as i64);
+            return Ok((Exact::of(q.n, near as i32), self.clone()));
+        }
         let q = match q.n.is_zero() {
             true => Exact::of(q.n, scale(wanted)?),
             false if wanted > 0 => q.scaled(wanted, UNNECESSARY)?,
@@ -246,7 +271,21 @@ impl Exact {
         Ok((q, r))
     }
 
+    /// The place of its first digit.
+    fn size(&self) -> i64 {
+        self.precision() - self.scale as i64
+    }
+
     pub fn order(&self, o: &Exact) -> Ordering {
+        // (by their size first: to write one with the places of the other may take more than there is)
+        let (a, b) = (self.n.sign(), o.n.sign());
+        if a != b || a == 0 {
+            return a.cmp(&b);
+        }
+        if self.size() != o.size() {
+            let more = self.size().cmp(&o.size());
+            return if a > 0 { more } else { more.reverse() };
+        }
         match self.level(o) {
             Ok((a, b, _)) => a.order(&b),
             Err(_) => {
@@ -269,7 +308,7 @@ impl Exact {
         match s {
             _ if s <= 0 => match self.n.is_zero() {
                 true => "0".into(),
-                false => format!("{sign}{digits}{}", "0".repeat(-s as usize)),
+                false => format!("{sign}{digits}{}", "0".repeat(s.unsigned_abs() as usize)),
             },
             _ if digits.len() > s as usize => {
                 let (a, b) = digits.split_at(digits.len() - s as usize);

@@ -3254,7 +3254,8 @@ impl AutoPlan {
         if def.target() > autodate::MAX_TARGET {
             return Ok(None);
         }
-        let Some(f) = ctx.mapping.get(&def.field) else {
+        let mapped = ctx.mapping.get(&def.field);
+        let Some(f) = mapped.filter(|_| ctx.runtime_field(&def.field).is_none()) else {
             return Ok(None);
         };
         // (booleans are read row by row: their two values make one bucket)

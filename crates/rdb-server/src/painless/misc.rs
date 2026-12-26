@@ -410,7 +410,11 @@ impl Obj {
             Obj::Matcher(m) => 256 + m.re.pattern.len() + 3 * m.text.len(),
             Obj::Fail(e, _) => 128 + e.reason.len(),
             Obj::Whole(w) => 2 + w.bits() / 3,
-            Obj::Exact(e) => 32 + e.n.bits() / 3 + e.scale.unsigned_abs() as usize,
+            Obj::Exact(e) => {
+                // (one that is less than 10^-6 or has a scale below zero is written with an exponent)
+                let plain = (0..=e.precision() + 6).contains(&(e.scale as i64));
+                32 + e.n.bits() / 3 + if plain { e.scale as usize } else { 0 }
+            }
             Obj::Joiner { ends, empty, text, .. } => {
                 let of = |t: &Option<String>| t.as_ref().map_or(0, String::len);
                 ends.0.len() + ends.1.len() + of(empty) + of(text)
@@ -824,6 +828,22 @@ fn inverse(w: &Whole, m: &Whole) -> EsResult<Whole> {
     }
 }
 
+/// The scale `s` for the digits of `e`. (Zero takes the nearest there is.)
+fn placed(e: &Exact, s: i64) -> EsResult<i32> {
+    match e.n.is_zero() {
+        true => Ok(s.clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+        false => super::exact::scale(s),
+    }
+}
+
+/// The low 64 bits of its whole part. (Those of a multiple of 10^64 are zero.)
+fn low(e: &Exact) -> EsResult<i64> {
+    match e.scale <= -64 {
+        true => Ok(0),
+        false => Ok(e.whole(false)?.low()),
+    }
+}
+
 fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
     let int = |i: usize| a.get(i).and_then(num::int).unwrap_or(0);
     let other = || exact_of(&a[0]);
@@ -850,10 +870,7 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         }
         "pow" => match int(0) {
             n if !(0..=999_999_999).contains(&n) => return Err(thrown("arithmetic_exception", "Invalid operation")),
-            n => done(Exact::of(
-                e.n.pow(n as u32)?,
-                i32::try_from(e.scale as i64 * n).map_err(|_| thrown("arithmetic_exception", "Underflow"))?,
-            ))?,
+            n => done(Exact::of(e.n.pow(n as u32)?, super::exact::scale(e.scale as i64 * n)?))?,
         },
         "min" => match e.order(&other()?).is_le() {
             true => exact(e.clone()),
@@ -865,13 +882,13 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         },
         "movePointLeft" | "movePointRight" => {
             let by = if name == "movePointLeft" { int(0) } else { -int(0) };
-            let x = Exact::of(e.n.clone(), (e.scale as i64 + by).clamp(-100_000, 100_000) as i32);
+            let x = match by {
+                0 => return Ok(Some(exact(e.clone()))),
+                _ => Exact::of(e.n.clone(), placed(e, e.scale as i64 + by)?),
+            };
             exact(if x.scale < 0 { x.scaled(0, 7)? } else { x })
         }
-        "scaleByPowerOfTen" => exact(Exact::of(
-            e.n.clone(),
-            (e.scale as i64 - int(0)).clamp(-100_000, 100_000) as i32,
-        )),
+        "scaleByPowerOfTen" => exact(Exact::of(e.n.clone(), placed(e, e.scale as i64 - int(0))?)),
         "setScale" => exact(e.scaled(int(0), mode(a.get(1)).unwrap_or(7))?),
         "stripTrailingZeros" => exact(e.strip()?),
         "ulp" => exact(Exact::of(Whole::from(1u64), e.scale)),
@@ -888,10 +905,10 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "byteValueExact" => V::I8(whole(i8::MIN as i64, i8::MAX as i64)? as i8),
         "doubleValue" => V::Num(e.double()),
         "floatValue" => V::F32(e.double() as f32),
-        "intValue" => V::I32(e.whole(false)?.low() as i32),
-        "longValue" => V::Int(e.whole(false)?.low()),
-        "shortValue" => V::I16(e.whole(false)?.low() as i16),
-        "byteValue" => V::I8(e.whole(false)?.low() as i8),
+        "intValue" => V::I32(low(e)? as i32),
+        "longValue" => V::Int(low(e)?),
+        "shortValue" => V::I16(low(e)? as i16),
+        "byteValue" => V::I8(low(e)? as i8),
         _ => return Ok(None),
     }))
 }
@@ -1099,9 +1116,13 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                     (V::Null, _) => "null".into(),
                     _ => text::seq(a, 0)?.to_string(),
                 };
+                let len = sep.len() + more.len();
+                work_checked(1 + len / PIECE)?;
+                made(len);
+                check_made()?;
                 match text {
                     Some(t) => {
-                        check_len(t.len() + sep.len() + more.len())?;
+                        check_len(t.len() + len)?;
                         t.push_str(sep);
                         t.push_str(&more);
                     }
@@ -1310,8 +1331,8 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
         (Obj::Vector(v, _), "isEmpty") => return flag(v.is_empty()),
         (Obj::Vector(v, _), "getMagnitude") => V::F32(host::magnitude(v) as f32),
         (Obj::Vector(v, _), "getVector") => host::floats(v)?,
-        (Obj::Vector(v, _), "cosineSimilarity" | "dotProduct" | "l1Norm" | "l2Norm") => {
-            V::Num(host::between(name, v, &host::vector(&a[0], v.len())?))
+        (Obj::Vector(v, elem), "cosineSimilarity" | "dotProduct" | "l1Norm" | "l2Norm") => {
+            V::Num(host::between(name, v, &host::vector(&a[0], v.len())?, *elem != 0))
         }
         (Obj::Interval(from, ..), "getStart") => V::I32(*from),
         (Obj::Interval(_, to, _), "getEnd") => V::I32(*to),

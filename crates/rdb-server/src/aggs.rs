@@ -1231,12 +1231,12 @@ impl CompSource {
     #[inline]
     fn key(&self, dv: &Dv, row: usize) -> Option<TKey> {
         match &self.kind {
-            CompKind::Terms => match dv {
+            // (each reads the row of a part itself)
+            CompKind::Terms => match dv.whole() {
                 Dv::K { .. } => dv.str_arc(row).map(TKey::S),
                 Dv::I { .. } => dv.i64(row).map(TKey::I),
                 Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
-                Dv::Part { .. } => dv.place(row).and_then(|(dv, r)| self.key(dv, r)),
-                Dv::Missing => None,
+                Dv::Part { .. } | Dv::Missing => None,
             },
             _ => dv.f64(row).and_then(|v| self.key_of(v)),
         }
@@ -3613,10 +3613,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         _ => return Err(EsError::parsing("[bucket_script] requires buckets_path object")),
                     };
                     let script = match v.get("script") {
-                        Some(s) => Arc::new(crate::rowscript::BucketScript::parse(
-                            s,
-                            &crate::painless::context::BUCKET_SCRIPT,
-                        )?),
+                        Some(s) => Arc::new(
+                            crate::rowscript::BucketScript::parse(s, &crate::painless::context::BUCKET_SCRIPT)
+                                .map_err(|e| EsError::wrapped(e, "[bucket_script] failed to parse field [script]"))?,
+                        ),
                         None => return Err(EsError::parsing("[bucket_script] requires script")),
                     };
                     Kind::BucketScript {
@@ -4502,6 +4502,9 @@ fn values_of(
     if !scripts::is_computed(f) {
         return Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()));
     }
+    if let Some(rf) = ctx.runtime_field(&f.path).filter(|_| f.col == RUNTIME) {
+        return rf.column(st, ctx).map(|(dv, multi)| (dv, Some(multi)));
+    }
     let left = scripts::left(ctx, st, f).filter(|_| !all);
     let (column, failed) = left.map_or_else(|| scripts::column(ctx, st, f, all), Ok)?;
     if let Some(rows) = failed {
@@ -5195,6 +5198,48 @@ fn fast_collect(d: &AggDef, p: &mut Prep, s: &mut St, docs: &RoaringBitmap, rows
     } else {
         fast_inner(d, p, s, docs.iter(), None)
     }
+}
+
+type RangeDef = (Option<String>, Option<f64>, Option<f64>);
+
+/// The ranges a document falls into that has a number that is none (only a script gives such): as Elasticsearch looks
+/// for them, by halving. Infinity is not below the end of a range without one; `NaN` is neither before nor after any, so
+/// it is in the range the search comes to first, unless ranges overlap: there each is asked once more.
+#[cold]
+#[inline(never)]
+fn odd_ranges(ranges: &[RangeDef], values: &[f64]) -> Vec<usize> {
+    let from = |j: usize| ranges[j].1.unwrap_or(f64::NEG_INFINITY);
+    let to = |j: usize| ranges[j].2.unwrap_or(f64::INFINITY);
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by(|a, b| from(*a).total_cmp(&from(*b)).then(to(*a).total_cmp(&to(*b))));
+    let overlap = order.windows(2).any(|w| from(w[1]) < to(w[0]));
+    let mut out = Vec::new();
+    let mut values = values.to_vec();
+    values.sort_by(f64::total_cmp);
+    let mut low = 0;
+    for v in values {
+        if overlap {
+            out.extend(order.iter().filter(|j| v >= from(**j) && v < to(**j)));
+            continue;
+        }
+        let mut high = order.len();
+        while low < high {
+            // (the middle of the first and the last)
+            let mid = (low + high - 1) / 2;
+            if v < from(order[mid]) {
+                high = mid;
+            } else if v >= to(order[mid]) {
+                low = mid + 1;
+            } else {
+                out.push(order[mid]);
+                low = mid + 1;
+                break;
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// The values of `rows` of a column into a digest, in row order. A column without gaps is read straight, without
@@ -6423,12 +6468,27 @@ fn collect_extra(
                 |v: f64, from: &Option<f64>, to: &Option<f64>| from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t);
             let first = p.dv.as_ref().and_then(|dv| dv.f64(r));
             crate::util::paced(ranges.len().saturating_mul(range.len()));
-            for (j, (_, from, to)) in ranges.iter().enumerate() {
-                // the first value already counted the document in the ranges it falls into
-                if first.is_some_and(|v| within(v, from, to)) {
-                    continue;
+            let odd = |v: f64| !v.is_finite();
+            let odd = match first.is_some_and(odd) || range.clone().filter_map(num).any(odd) {
+                true => {
+                    let all: Vec<f64> = first.into_iter().chain(range.clone().filter_map(num)).collect();
+                    let had = odd_ranges(ranges, first.as_slice());
+                    let mut new = odd_ranges(ranges, &all);
+                    new.retain(|j| !had.contains(j));
+                    Some(new)
                 }
-                if range.clone().filter_map(num).any(|v| within(v, from, to)) {
+                false => None,
+            };
+            for (j, (_, from, to)) in ranges.iter().enumerate() {
+                let new = match &odd {
+                    Some(new) => new.contains(&j),
+                    // the first value already counted the document in the ranges it falls into
+                    None => {
+                        !first.is_some_and(|v| within(v, from, to))
+                            && range.clone().filter_map(num).any(|v| within(v, from, to))
+                    }
+                };
+                if new {
                     bs[j].count += 1;
                     for (i, sd) in d.subs.iter().enumerate() {
                         collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
@@ -6708,8 +6768,13 @@ fn collect_primary(
         (Kind::Range { ranges, .. }, St::Many(bs)) => {
             if let Some(v) = p.dv.as_ref().and_then(|dv| dv.f64(r)) {
                 crate::util::paced(ranges.len());
+                let odd = (!v.is_finite()).then(|| odd_ranges(ranges, &[v]));
                 for (j, (_, from, to)) in ranges.iter().enumerate() {
-                    if from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t) {
+                    let within = match &odd {
+                        Some(l) => l.contains(&j),
+                        None => from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t),
+                    };
+                    if within {
                         bs[j].count += 1;
                         for (i, sd) in d.subs.iter().enumerate() {
                             collect_one(sd, &mut p.subs[i], &mut bs[j].subs[i], row, score, ctx, st)?;
@@ -6759,6 +6824,18 @@ fn collect_primary(
         (_, s) => return collect_rare(d, p, s, row, score, ctx, st),
     }
     Ok(())
+}
+
+/// The column number of a runtime field of the request: it has one that is made ([`values_of`]).
+const RUNTIME: u32 = u32::MAX;
+
+/// A field of a search, a runtime field included, which goes before a mapped one.
+fn known<'a>(ctx: &'a ShardCtx<'_>, name: &str) -> Option<std::borrow::Cow<'a, FieldDef>> {
+    use std::borrow::Cow;
+    match ctx.runtime_field(name) {
+        None => ctx.mapping.get(name).map(Cow::Borrowed),
+        Some(_) => field_type(ctx, name).map(|t| Cow::Owned(FieldDef::computed(name.to_string(), t, RUNTIME))),
+    }
 }
 
 /// The type of a field of a search, a runtime field included.
@@ -8543,7 +8620,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 MetricKind::ValueCount => json!({"value": m.count}),
                 MetricKind::Min | MetricKind::Max => {
                     let v = if *kind == MetricKind::Min { m.min } else { m.max };
-                    if !some {
+                    if !some || v.is_infinite() {
                         json!({"value": null})
                     } else if date {
                         json!({"value": v, "value_as_string": fmt_date(v)})
@@ -8601,11 +8678,17 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         (Kind::ExtStats { sigma, .. }, St::Ext(m)) => {
             // (only a script gives such values)
             let nan = m.count > 0 && m.sum.value.is_nan();
-            let opt = |v: Option<f64>| match nan {
-                true => J::String("NaN".into()),
-                false => v.filter(|x| x.is_finite()).map_or(J::Null, num_json),
+            let far = m.count > 0 && m.sum.value.is_infinite();
+            let opt = |v: Option<f64>| match v {
+                _ if nan => J::String("NaN".into()),
+                Some(x) if far && x.is_nan() => J::String("NaN".into()),
+                v => v.filter(|x| far || x.is_finite()).map_or(J::Null, num_json),
             };
             let (avg, var, var_s) = (m.avg(), m.variance(), m.variance_sampling());
+            let (var, var_s) = match far {
+                true => (Some(f64::NAN), Some(f64::NAN)),
+                false => (var, var_s),
+            };
             let (std, std_s) = (var.map(f64::sqrt), var_s.map(f64::sqrt));
             let bound = |std: Option<f64>, sign: f64| opt(avg.zip(std).map(|(a, s)| a + sign * sigma * s));
             // the sampling variance of a single value divides by zero: Elasticsearch prints the NaN
@@ -9169,6 +9252,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let keys: Vec<f64> = h.keys().map(|k| key2f(*k)).collect();
             let mut entries: Vec<(f64, Bucket)> = keys.into_iter().zip(h.into_values()).collect();
             entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // (only a script gives numbers that are none. Elasticsearch passes over this one: it stands for no key yet)
+            entries.retain(|e| e.0 != f64::NEG_INFINITY);
             let utc_zone = crate::tz::Zone::UTC;
             let zone = zone.as_ref().unwrap_or(&utc_zone);
             // the bucket a value falls into (as in collection: on the wall clock of the zone)
@@ -9186,6 +9271,17 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 (Some((a, _)), Some((z, _))) => Some((low.map_or(*a, |lo| a.min(lo)), high.map_or(*z, |hi| z.max(hi)))),
                 // (nothing was found: the bounds alone, when both are given)
                 _ => low.zip(high),
+            };
+            // (nor has `NaN` anything between it and the others)
+            let nan = match entries.last() {
+                Some((k, _)) if k.is_nan() => entries.pop(),
+                _ => None,
+            };
+            let range = match &nan {
+                Some(_) => entries.last().map_or(low.zip(high), |z| {
+                    range.map(|(a, _)| (a, high.map_or(z.0, |hi| z.0.max(hi))))
+                }),
+                None => range,
             };
             if let Some((first, last)) = range.filter(|(a, z)| *min_doc_count == 0 && (a < z || entries.is_empty())) {
                 let half = if *months > 0 { 0.5 } else { interval / 2.0 };
@@ -9212,6 +9308,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 filled.extend(it);
                 entries = filled;
             }
+            entries.extend(nan);
             if let Some(order) = order {
                 // (a stable sort: buckets that compare equal stay in key order)
                 entries.retain(|(_, b)| b.count >= *min_doc_count);
@@ -9277,7 +9374,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 } else if number_dates {
                     o.insert("key".into(), json!(zone.to_utc(k as i64) + *shift as i64));
                 } else {
-                    o.insert("key".into(), json!(k));
+                    o.insert("key".into(), if k.is_nan() { json!("NaN") } else { num_json(k) });
                 }
                 o.insert("doc_count".into(), json!(b.count));
                 let outer = cx.span.replace(if *date { Some(k) } else { cx.span.get() });
@@ -9883,8 +9980,8 @@ impl ShardAggs {
                 }
                 if let Kind::X(x) = &d.kind {
                     for f in x.fields() {
-                        if let Some(fd) = ctx.mapping.get(f) {
-                            out.insert(f.to_string(), fd.ty.clone());
+                        if let Some(t) = field_type(ctx, f) {
+                            out.insert(f.to_string(), t);
                         }
                     }
                 }

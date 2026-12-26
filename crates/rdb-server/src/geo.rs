@@ -1048,6 +1048,29 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
+/// [`haversine_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
+#[derive(Clone, Copy)]
+pub struct HaversineFrom {
+    lat: f64,
+    lon: f64,
+    cos: f64,
+}
+
+impl HaversineFrom {
+    pub fn new(lat: f64, lon: f64) -> HaversineFrom {
+        let cos = lat.to_radians().cos();
+        HaversineFrom { lat, lon, cos }
+    }
+
+    #[inline]
+    pub fn m(&self, lat: f64, lon: f64) -> f64 {
+        let dp = (lat - self.lat).to_radians();
+        let dl = (lon - self.lon).to_radians();
+        let a = (dp / 2.0).sin().powi(2) + self.cos * lat.to_radians().cos() * (dl / 2.0).sin().powi(2);
+        2.0 * EARTH_MEAN_RADIUS_M * a.sqrt().min(1.0).asin()
+    }
+}
+
 /// Lucene's `SloppyMath.haversinMeters`: the `arc` distance Elasticsearch sorts, scores and aggregates by. Its
 /// cosine and arcsine come from tables (built with fdlibm, as Java's `StrictMath`), so the results match to the bit.
 pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
@@ -1521,9 +1544,25 @@ mod distance_tests {
                 (x / LON_DECODE).floor() as i64
             }
         };
+        // many at once are what each is
+        let many = |all: &[f64]| {
+            for lat in [true, false] {
+                let mut got = all.to_vec();
+                quantize_all(&mut got, lat);
+                for (x, got) in all.iter().zip(got) {
+                    let one = if lat { quantize(*x, 0.0).0 } else { quantize(0.0, *x).1 };
+                    assert_eq!(got.to_bits(), one.to_bits(), "{lat} {x:e} ({:#x})", x.to_bits());
+                }
+            }
+        };
+        let seen = std::cell::RefCell::new(Vec::new());
         let check = |x: f64| {
             assert_eq!(enc_lat(x), old_lat(x), "lat {x:e} ({:#x})", x.to_bits());
             assert_eq!(enc_lon(x), old_lon(x), "lon {x:e} ({:#x})", x.to_bits());
+            seen.borrow_mut().push(x);
+            if seen.borrow().len() == 4099 {
+                many(&seen.take());
+            }
         };
         let around = |x: f64, check: &dyn Fn(f64)| {
             let mut a = x;
@@ -1591,6 +1630,7 @@ mod distance_tests {
             check(a);
             check(b);
         }
+        many(&seen.take());
     }
 
     #[test]
@@ -1648,6 +1688,39 @@ pub fn doc_value(lat: f64, lon: f64) -> i64 {
 #[inline]
 pub fn quantize(lat: f64, lon: f64) -> (f64, f64) {
     (enc_lat(lat) as f64 * LAT_DECODE, enc_lon(lon) as f64 * LON_DECODE)
+}
+
+/// [`quantize`] of the latitudes (or longitudes) of many points: the same numbers, without a branch for each.
+pub fn quantize_all(v: &mut [f64], lat: bool) {
+    let (inv, step) = if lat {
+        (LAT_INV, LAT_DECODE)
+    } else {
+        (LON_INV, LON_DECODE)
+    };
+    const EPS: f64 = 1.0 / 4096.0;
+    const ROUND: f64 = (3u64 << 51) as f64;
+    for part in v.chunks_mut(16) {
+        let mut out = [0f64; 16];
+        let mut odd = false;
+        for (o, x) in out.iter_mut().zip(part.iter()) {
+            // (see `floor_div`: `q` tells the floor of the quotient, or that `x` is on the lattice)
+            let q = x * inv;
+            // the whole number next to it: what is added leaves no room for a fraction
+            let whole = (q + ROUND) - ROUND;
+            let near = whole * step;
+            let on = near == *x;
+            odd |= !((q.abs() < i32::MAX as f64) & (on | ((q - whole).abs() > EPS)));
+            let below = if whole > q { step } else { 0.0 };
+            // (`(whole - 1) * step`: a product and a difference without rounding)
+            *o = if on { near } else { near - below };
+        }
+        if odd {
+            for (o, x) in out.iter_mut().zip(part.iter()) {
+                *o = if lat { quantize(*x, 0.0).0 } else { quantize(0.0, *x).1 };
+            }
+        }
+        part.copy_from_slice(&out[..part.len()]);
+    }
 }
 
 /// The vertices of a shape as Lucene indexes them ([`quantize`]).

@@ -41,7 +41,7 @@ enum E {
     DocList(String),
     /// latitude (`true`) or longitude of a `geo_point` field; the last flag: 0 when the document has none
     DocGeo(String, bool, bool),
-    /// `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`
+    /// `decayGeoGauss(origin, scale, offset, decay, doc['f'].value)`, or `Exp`, or `Linear`
     GeoDecay(Box<GeoDecay>),
     /// number of values of a field in the document
     DocSize(String),
@@ -62,6 +62,7 @@ enum E {
 
 #[derive(Clone, Debug)]
 struct GeoDecay {
+    name: &'static str,
     /// origin, scale, offset, decay
     args: [E; 4],
     field: String,
@@ -70,13 +71,16 @@ struct GeoDecay {
     resolved: rdb_common::sync::Arc<rdb_common::sync::OnceLock<GeoDecayConsts>>,
 }
 
-/// Origin (latitude, longitude), offset in meters and the scaling `0.5 * scale^2 / ln(decay)`.
+const GEO_DECAYS: [&str; 3] = ["decayGeoGauss", "decayGeoExp", "decayGeoLinear"];
+
+/// Origin (latitude, longitude), offset and scale in meters, and the decay there.
 #[derive(Clone, Copy, Debug)]
 struct GeoDecayConsts {
     lat: f64,
     lon: f64,
     offset: f64,
-    scaling: f64,
+    scale: f64,
+    decay: f64,
 }
 
 /// A binary operator, resolved when the script is compiled.
@@ -136,6 +140,8 @@ pub struct Program {
     open: bool,
     /// the parameters that are integers
     whole: Vec<String>,
+    /// there is a literal whose type is more than whether it is whole (`0.1f`)
+    typed: bool,
 }
 
 /// Numbers here are all `f64`, while Painless divides two integers as integers: marks the divisions of integers in `e`.
@@ -251,12 +257,13 @@ enum T {
 
 /// The tokens of a script, for each token whether it is an integer literal (`2`, `3L`, not `2.0`), and where
 /// it starts (in characters).
-fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>)> {
+fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>, bool)> {
     let c: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
     let mut ints = Vec::new();
     let mut at = Vec::new();
+    let mut typed = false;
     while i < c.len() {
         // (blanks start no token: their place is replaced)
         at.truncate(out.len());
@@ -276,10 +283,13 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>)> {
                 i += 1;
             }
             let txt: String = c[st..i].iter().collect();
+            // (`-2147483648` is an `int`, and `010` is eight)
+            typed |= txt == "2147483648" || txt.len() > 1 && txt.starts_with('0') && !txt.contains('.');
             let mut int = !txt.contains(['.', 'e', 'E']);
             // type suffixes (1L, 2.0d, 3f)
             if i < c.len() && matches!(c[i], 'L' | 'l' | 'd' | 'D' | 'f' | 'F') {
                 int &= matches!(c[i], 'L' | 'l');
+                typed |= matches!(c[i], 'f' | 'F');
                 i += 1;
             }
             ints.resize(out.len(), false);
@@ -328,7 +338,7 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>)> {
     }
     ints.resize(out.len(), false);
     at.truncate(out.len());
-    Ok((out, ints, at))
+    Ok((out, ints, at, typed))
 }
 
 struct Parser {
@@ -494,19 +504,20 @@ impl Parser {
         }
     }
     // (the two below are out of line: `unary_inner` recurses, and its frame must stay small)
-    /// The arguments of `decayGeoGauss`, after its name.
+    /// The arguments of a geo decay function, after its name.
     #[inline(never)]
-    fn geo_decay(&mut self) -> EsResult<Parsed> {
+    fn geo_decay(&mut self, name: &'static str) -> EsResult<Parsed> {
         let (args, h) = self.args()?;
         let Ok([origin, scale, offset, decay, E::Doc(field)]) = <[E; 5]>::try_from(args) else {
             return Err(unsupported(
-                "decayGeoGauss other than (origin, scale, offset, decay, doc['field'].value)",
+                "a decay function other than (origin, scale, offset, decay, doc['field'].value)",
             ));
         };
         let args = [origin, scale, offset, decay];
         let constant = args.iter().all(|a| matches!(a, E::Param(_) | E::Num(..) | E::Str(_)));
         node(
             E::GeoDecay(Box::new(GeoDecay {
+                name,
                 args,
                 field,
                 constant,
@@ -777,7 +788,10 @@ impl Parser {
                         self.expect(")")?;
                         return node(E::VecFn(func, Box::new(query), field), h + 1);
                     }
-                    _ if other == "decayGeoGauss" && self.peek_op("(") => return self.geo_decay(),
+                    _ if GEO_DECAYS.contains(&other) && self.peek_op("(") => {
+                        let name = GEO_DECAYS.iter().find(|n| **n == other).copied().unwrap_or_default();
+                        return self.geo_decay(name);
+                    }
                     _ if self.expression && self.peek_op("(") => return self.expression_call(other),
                     _ => Err(unsupported(&format!("identifier [{other}]"))),
                 },
@@ -803,6 +817,7 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
         e: expression_of(src, expression, Marks::None)?,
         // (the `expression` language computes in doubles only)
         open: !expression,
+        typed: lex(src)?.3,
         whole: Vec::new(),
     };
     out.settle(&|_| false);
@@ -817,7 +832,7 @@ fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
             src.len()
         )));
     }
-    let (mut t, ints, at) = lex(src)?;
+    let (mut t, ints, at, _) = lex(src)?;
     while matches!(t.last(), Some(T::Op(o)) if o == ";") {
         t.pop();
     }
@@ -966,6 +981,9 @@ impl Program {
         cols: &dyn Fn(&str) -> Option<FastCol>,
         exact: bool,
     ) -> Option<Fast> {
+        if exact && self.typed {
+            return None;
+        }
         let whole = |p: &str| self.whole.iter().any(|w| w == p);
         let made = Quick {
             params,
@@ -1507,9 +1525,9 @@ fn no_value(f: &str) -> EsError {
     )
 }
 
-/// The arguments of `decayGeoGauss` as the numbers the curve needs.
+/// The arguments of a geo decay function as the numbers the curve needs.
 fn geo_decay_consts(args: &[E; 4], p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<GeoDecayConsts> {
-    let bad = |what: &str| EsError::illegal(format!("decayGeoGauss: malformed [{what}]"));
+    let bad = |what: &str| EsError::illegal(format!("decay function: malformed [{what}]"));
     let meters = |v: Val, what: &str| -> EsResult<f64> {
         match v {
             Val::Num(x) => Ok(x),
@@ -1529,11 +1547,12 @@ fn geo_decay_consts(args: &[E; 4], p: &HashMap<String, Val>, doc: &dyn DocView) 
         lat,
         lon,
         offset,
-        scaling: 0.5 * scale * scale / decay.ln(),
+        scale,
+        decay,
     })
 }
 
-/// `decayGeoGauss` of a document (out of line: `ev` recurses, and its frame must stay small).
+/// A geo decay function of a document (out of line: `ev` recurses, and its frame must stay small).
 #[inline(never)]
 fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
     let c = match g.resolved.get() {
@@ -1548,7 +1567,7 @@ fn geo_decay_value(g: &GeoDecay, p: &HashMap<String, Val>, doc: &dyn DocView) ->
     };
     let (la, lo) = doc.geo(&g.field)?.ok_or_else(|| no_value(&g.field))?;
     let distance = (crate::geo::haversine_m(c.lat, c.lon, la, lo) - c.offset).max(0.0);
-    Ok(Val::Num((0.5 * distance * distance / c.scaling).exp()))
+    Ok(Val::Num(crate::painless::decayed(g.name, distance, c.scale, c.decay)))
 }
 
 /// A column a [`Fast`] script reads.
@@ -1586,11 +1605,31 @@ enum F {
         bool,
         bool,
     ),
+    /// a geo decay function of the points of a field
+    Decay(
+        Box<Decay>,
+        rdb_common::sync::Arc<crate::index::Dv>,
+        rdb_common::sync::Arc<crate::index::Dv>,
+    ),
     Neg(Box<F>),
     Bin(Op, Box<F>, Box<F>),
     Call(Math, Vec<F>),
     /// a vector function of a constant query vector
     Vec(Box<crate::vectors::FastVec>),
+}
+
+struct Decay {
+    name: &'static str,
+    from: crate::geo::HaversineFrom,
+    c: GeoDecayConsts,
+}
+
+impl Decay {
+    #[inline]
+    fn at(&self, lat: f64, lon: f64) -> f64 {
+        let distance = (self.from.m(lat, lon) - self.c.offset).max(0.0);
+        crate::painless::decayed(self.name, distance, self.c.scale, self.c.decay)
+    }
 }
 
 /// The functions a [`Fast`] script calls.
@@ -1721,6 +1760,33 @@ impl Quick<'_> {
                 FastCol::Geo(la, lo) => (F::Geo(la, lo, *lat, *or_zero), Whole::No),
                 _ => return None,
             },
+            E::GeoDecay(g) => match (self.cols)(&g.field)? {
+                FastCol::Geo(la, lo) => {
+                    // (Painless takes texts and then a number, the other languages have no such function)
+                    let [a, b, c, d] = &g.args;
+                    let text = |e: &E| match e {
+                        E::Str(s) => Some(s.clone()),
+                        E::Param(n) => match self.params.get(n) {
+                            Some(Val::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let meters = |e: &E| crate::geo::parse_distance(&J::String(text(e)?));
+                    let (lat, lon) = crate::geo::parse_point(&J::String(text(a)?))?;
+                    let (F::C(decay), _) = sub(d)? else { return None };
+                    let c = GeoDecayConsts {
+                        lat,
+                        lon,
+                        offset: meters(c)?,
+                        scale: meters(b)?,
+                        decay,
+                    };
+                    let from = crate::geo::HaversineFrom::new(lat, lon);
+                    (F::Decay(Box::new(Decay { name: g.name, from, c }), la, lo), Whole::No)
+                }
+                _ => return None,
+            },
             E::VecFn(func, q, f) => match (&**q, (self.cols)(f)?) {
                 (E::Param(n), FastCol::Vector(col)) => match self.params.get(n) {
                     Some(Val::List(q)) => (
@@ -1788,12 +1854,19 @@ impl Fast {
 
 impl Fast {
     /// [`Fast::eval`] for many rows at once, node by node over the whole batch: the same numbers, without
-    /// walking the tree for every row. `score[i]` is the score of `rows[i]`.
-    pub fn eval_many(&self, rows: &[u32], score: &[f64]) -> Vec<Option<f64>> {
-        let mut ok = vec![true; rows.len()];
-        let v = vec_ev(&self.0, rows, score, &mut ok);
-        v.into_iter().zip(ok).map(|(x, o)| o.then_some(x)).collect()
+    /// walking the tree for every row. `score[i]` is the score of `rows[i]` (there need be none for a script that does not
+    /// ask); where there is no number `ok[i]` is taken away.
+    pub fn eval_many(&self, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
+        vec_ev(&self.0, rows, score, ok)
     }
+}
+
+/// The coordinate of the points of the rows, as [`crate::geo::quantize`] gives it; as [`vec_col`]. (One a document has it
+/// has both of.)
+fn vec_geo(dv: &crate::index::Dv, lat: bool, rows: &[u32], or_zero: bool, ok: &mut [bool]) -> Vec<f64> {
+    let mut out = vec_col(dv, rows, or_zero, ok);
+    crate::geo::quantize_all(&mut out, lat);
+    out
 }
 
 /// The values of a column for the rows; a row without one is 0 when `or_zero`, otherwise marked not `ok`.
@@ -1834,28 +1907,32 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
         F::C(x) => vec![*x; rows.len()],
         F::Score => score.to_vec(),
         F::Col(dv, or_zero) => vec_col(dv, rows, *or_zero, ok),
-        F::Geo(la, lo, lat, or_zero) => rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| match (la.f64(*r as usize), lo.f64(*r as usize)) {
-                (Some(a), Some(o)) => {
-                    let (a, o) = crate::geo::quantize(a, o);
-                    if *lat {
-                        a
-                    } else {
-                        o
-                    }
-                }
-                _ => {
-                    ok[i] &= *or_zero;
-                    0.0
-                }
-            })
-            .collect(),
+        F::Geo(la, lo, lat, or_zero) => vec_geo(if *lat { la } else { lo }, *lat, rows, *or_zero, ok),
+        F::Decay(d, la, lo) => {
+            let mut a = vec_geo(la, true, rows, false, ok);
+            let o = vec_geo(lo, false, rows, false, ok);
+            a.iter_mut().zip(o).for_each(|(a, o)| *a = d.at(*a, o));
+            a
+        }
         F::Within(most, x) => {
-            let v = vec_ev(x, rows, score, ok);
+            let (x, signed) = match &**x {
+                F::Unsigned(x) => (x, false),
+                _ => (x, true),
+            };
+            let mut v = vec_ev(x, rows, score, ok);
             // (no number is not within either)
-            v.iter().zip(ok).for_each(|(x, ok)| *ok &= x.abs() <= *most);
+            let mut all = true;
+            if signed {
+                v.iter().for_each(|x| all &= x.abs() <= *most);
+            } else {
+                v.iter_mut().for_each(|x| {
+                    *x += 0.0;
+                    all &= x.abs() <= *most;
+                });
+            }
+            if !all {
+                v.iter().zip(ok).for_each(|(x, ok)| *ok &= x.abs() <= *most);
+            }
             v
         }
         F::Unsigned(x) => {
@@ -1935,6 +2012,10 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
             _ if *or_zero => 0.0,
             _ => return None,
         },
+        F::Decay(d, la, lo) => {
+            let (a, o) = crate::geo::quantize(la.f64(r)?, lo.f64(r)?);
+            d.at(a, o)
+        }
         F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)?,
         F::Unsigned(x) => fast_ev(x, r, score)? + 0.0,
         F::Neg(x) => -fast_ev(x, r, score)?,

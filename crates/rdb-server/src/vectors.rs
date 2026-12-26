@@ -4402,7 +4402,7 @@ impl ScriptVec {
                             aa += a * a;
                             bb += b * b;
                         }
-                        (ab as f32 / ((aa as f64).sqrt() as f32 * (bb as f64).sqrt() as f32)) as f64
+                        ab as f64 / ((aa as f64).sqrt() as f32 * (bb as f64).sqrt() as f32) as f64
                     }
                     VecFn::L1 => pairs.map(|(a, b)| (a - b).abs()).sum::<i32>() as f64,
                     VecFn::L2 => (pairs.map(|(a, b)| (a - b) * (a - b)).sum::<i32>() as f64).sqrt(),

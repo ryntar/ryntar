@@ -2167,7 +2167,7 @@ fn scripts_run_on_all_nodes_alike() {
         "aggs": {"last": {"terms": {"field": "last"}}},
         "runtime_mappings": {"last": {"type": "long", "script": "Matcher m = /-(\\d)/.matcher(doc['k'].value); if (m.find()) { emit(Integer.parseInt(m.group(1))) }"}},
         "query": {"bool": {
-            "must": {"script_score": {"query": {"match_all": {}}, "script": "int twice(int x) { return x * 2 } return twice((int) doc['n'].value)"}},
+            "must": {"script_score": {"query": {"match_all": {}}, "script": {"source": "int twice(int x) { return x * 2 } return twice((int) doc['n'].value)"}}},
             "filter": [{"script": {"script": "try { return 60 / (doc['n'].value - 4) >= 0 } catch (ArithmeticException e) { return true }"}},
                 {"terms": {"last": [1, 4]}}]}},
         "sort": [{"_script": {"type": "string", "order": "desc", "script": "String.format('%03d', new def[] {doc['n'].value})"}}],

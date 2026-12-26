@@ -199,7 +199,8 @@ impl VwhDef {
     /// source registry, `doCreateInternal`), in its order. Done for every shard, documents or not.
     pub fn check(&self, ctx: &ShardCtx<'_>) -> EsResult<()> {
         let name = &self.name;
-        let f = ctx.mapping.get(&self.field);
+        let f = known(ctx, &self.field);
+        let f = f.as_deref();
         if let Some(f) = f {
             if f.ty.is_text() {
                 return Err(ext::fielddata_error(f, ctx));

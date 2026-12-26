@@ -5,7 +5,7 @@ use crate::index::{Dv, SegState};
 use crate::mapping::FType;
 use crate::painless::context;
 use crate::query::{Res, ShardCtx, Q};
-use crate::rowscript::{RowScript, SegScript};
+use crate::rowscript::{RowScript, SegScript, PIECE};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::Value as J;
@@ -746,7 +746,9 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
 }
 
 pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState, need: bool) -> EsResult<Res> {
-    let base = ctx.eval(&fs.query, st, true)?;
+    let mut base = ctx.eval(&fs.query, st, true)?;
+    // (a function may read, or refuse, what only the rows have that count)
+    base.docs = only_among(st, base.docs);
     if !need && fs.min_score.is_none() {
         return Ok(Res {
             docs: base.docs,
@@ -777,7 +779,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     let mut docs = base.docs;
     let mut scores = vec![0f32; rows];
     let mut dropped: Vec<u32> = Vec::new();
-    // the rows go in batches: the scripts that compile to arithmetic are computed a batch at a time
+    // the rows go in batches: the scripts are run for a batch at a time
     let (mut rows_it, mut chunk) = (docs.iter(), Vec::with_capacity(512));
     loop {
         chunk.clear();
@@ -789,13 +791,21 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         let chunk = &chunk[..];
         let pre: Vec<Vec<Option<f64>>> = bound
             .iter()
-            .map(|(_, _, b)| match b {
-                Bound::Script(SegScript { fast: Some(f), .. }) => {
-                    let qs: Vec<f64> = chunk
-                        .iter()
-                        .map(|r| base.scores.as_ref().map_or(1.0, |s| s[*r as usize]) as f64)
-                        .collect();
-                    f.eval_many(chunk, &qs)
+            .enumerate()
+            .map(|(i, (filter, _, b))| match b {
+                // (a function after the first that counts is asked only where that one is not)
+                Bound::Script(s) if i == 0 || fs.score_mode != Mode::First => {
+                    let of = |r: u32| base.scores.as_ref().map_or(1.0, |s| s[r as usize]);
+                    let Some(filter) = filter else {
+                        let mut values: Vec<_> = s.numbers(chunk, of).0.into_iter().map(Some).collect();
+                        values.resize(chunk.len(), None);
+                        return values;
+                    };
+                    let has = |r: &u32| filter.contains(*r);
+                    let rows: Vec<u32> = chunk.iter().copied().filter(has).collect();
+                    // (a row that has no value gives the error when its turn comes)
+                    let mut values = s.numbers(&rows, of).0.into_iter();
+                    chunk.iter().map(|r| has(r).then(|| values.next()).flatten()).collect()
                 }
                 _ => Vec::new(),
             })
@@ -853,8 +863,8 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
 }
 
 /// The scores of `function_score` over all rows of a segment with one function and no filter, a
-/// `field_value_factor` or a script that compiles to arithmetic: as the general loop has them, in parallel parts. `None`
-/// also where a row needs the interpreter or an error.
+/// `field_value_factor` or a script: as the general loop has them, in parallel parts. `None`
+/// also where a row has an error.
 fn arithmetic_only(
     fs: &FunctionScore,
     bound: &[(Option<RoaringBitmap>, Option<f32>, Bound<'_>)],
@@ -867,26 +877,35 @@ fn arithmetic_only(
     let [(None, weight, one)] = bound else {
         return None;
     };
-    if !matches!(
-        one,
-        Bound::Script(SegScript { fast: Some(_), .. }) | Bound::Field { .. }
-    ) {
+    if !matches!(one, Bound::Script(_) | Bound::Field { .. }) {
         return None;
     }
-    if fs.min_score.is_some() || docs.len() != rows as u64 || rows < 4 * PART {
+    if fs.min_score.is_some() || docs.len() < 4 * PART as u64 {
         return None;
     }
+    let whole = docs.len() == rows as u64;
     let w = weight.unwrap_or(1.0) as f64;
     let mut scores = vec![0f32; rows];
     let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
         let mut known = Known::new();
         for (i, out) in out.chunks_mut(512).enumerate() {
             let from = p * PART + i * 512;
+            let within = from as u32..(from + out.len()) as u32;
+            let some: Vec<u32> = match whole {
+                true => Vec::new(),
+                false => docs.range(within.clone()).collect(),
+            };
+            if !whole && some.is_empty() {
+                continue;
+            }
             let of = |row: usize| base.map_or(1.0, |s| s[row]);
-            let qs: Vec<f64> = (from..from + out.len()).map(|r| of(r) as f64).collect();
-            let vals: Vec<Option<f64>> = match one {
-                Bound::Script(SegScript { fast: Some(f), .. }) => {
-                    f.eval_many(&(from as u32..(from + out.len()) as u32).collect::<Vec<u32>>(), &qs)
+            let vals: Vec<f64> = match one {
+                Bound::Script(s) => {
+                    let all: Vec<u32> = if whole { within.collect() } else { Vec::new() };
+                    match s.numbers(if whole { &all } else { &some }, |r| of(r as usize)) {
+                        (v, None) => v,
+                        _ => return None,
+                    }
                 }
                 Bound::Field {
                     dv,
@@ -894,19 +913,36 @@ fn arithmetic_only(
                     modifier,
                     missing,
                     ..
-                } => (from..from + out.len())
-                    .map(|r| dv.f64(r).or(*missing).map(|v| known.of(*modifier, v * factor)))
-                    .collect(),
+                } => {
+                    let mut all = true;
+                    let one = |r| match dv.f64(r).or(*missing) {
+                        Some(v) => known.of(*modifier, v * factor),
+                        None => {
+                            all = false;
+                            0.0
+                        }
+                    };
+                    let values = match whole {
+                        true => (from..from + out.len()).map(one).collect(),
+                        false => some.iter().map(|r| *r as usize).map(one).collect(),
+                    };
+                    if !all {
+                        return None;
+                    }
+                    values
+                }
                 _ => return None,
             };
-            for ((s, v), qs) in out.iter_mut().zip(vals).zip(qs) {
+            for (i, v) in vals.into_iter().enumerate() {
+                let r = if whole { from + i } else { some[i] as usize };
+                let (s, qs) = (&mut out[r - from], of(r) as f64);
                 // one function: score_mode combines nothing (`avg` divides by its own weight)
                 let factor = match fs.score_mode {
-                    Mode::Avg if w != 0.0 => v? * w / w,
-                    _ => v? * w,
+                    Mode::Avg if w != 0.0 => v * w / w,
+                    _ => v * w,
                 };
                 // (the general loop tells what is wrong with a value or a score)
-                if v? < 0.0 || factor.is_nan() {
+                if v < 0.0 || factor.is_nan() {
                     return None;
                 }
                 *s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
@@ -977,20 +1013,21 @@ fn geo_decay_only(
     };
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
-    if docs.len() == rows as u64 {
-        let mode = crate::exec::Mode::current();
-        scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
-            mode.run(|| {
+    let (mode, whole) = (crate::exec::Mode::current(), docs.len() == rows as u64);
+    scores.par_chunks_mut(PART).enumerate().for_each(|(p, out)| {
+        mode.run(|| {
+            let from = p * PART;
+            if whole {
                 for (i, s) in out.iter_mut().enumerate() {
-                    *s = one(p * PART + i);
+                    *s = one(from + i);
                 }
-            })
-        });
-    } else {
-        for row in docs {
-            scores[row as usize] = one(row as usize);
-        }
-    }
+                return;
+            }
+            for row in docs.range(from as u32..(from + out.len()) as u32) {
+                out[row as usize - from] = one(row as usize);
+            }
+        })
+    });
     Some(scores)
 }
 
@@ -1004,7 +1041,8 @@ pub fn eval_script_score(
     st: &SegState,
     need: bool,
 ) -> EsResult<Res> {
-    let base = ctx.eval(query, st, true)?;
+    let mut base = ctx.eval(query, st, true)?;
+    base.docs = only_among(st, base.docs);
     if !need && min_score.is_none() {
         return Ok(Res {
             docs: base.docs,
@@ -1012,71 +1050,31 @@ pub fn eval_script_score(
         });
     }
     let script = script.bind(ctx, st)?;
-    let fast = &script.fast;
     let mut docs = base.docs;
     let mut scores = vec![0f32; st.seg.rows as usize];
     let mut dropped: Vec<u32> = Vec::new();
-    // a compiled script over many documents: computed for all of them by the pool's threads first
-    const PAR_ROWS: u64 = 1 << 15;
-    let (all, all_pre): (Vec<u32>, Vec<Option<f64>>) = match fast {
-        Some(f) if docs.len() >= PAR_ROWS => {
-            use rayon::prelude::*;
-            let all: Vec<u32> = docs.iter().collect();
-            let mode = crate::exec::Mode::current();
-            let pre = all
-                .par_chunks(4096)
-                .flat_map_iter(|rows| {
-                    let qs: Vec<f64> = rows
-                        .iter()
-                        .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
-                        .collect();
-                    mode.run(|| f.eval_many(rows, &qs))
-                })
-                .collect();
-            (all, pre)
-        }
-        _ => (Vec::new(), Vec::new()),
-    };
-    let (mut rows_it, mut chunk) = (docs.iter(), Vec::with_capacity(512));
-    let mut pre: Vec<Option<f64>> = Vec::new();
-    let mut done = 0usize;
-    loop {
-        chunk.clear();
-        chunk.extend(rows_it.by_ref().take(512));
-        if chunk.is_empty() {
-            break;
-        }
-        crate::util::in_time();
-        if !all_pre.is_empty() {
-            debug_assert_eq!(all.get(done), chunk.first());
-            pre.clear();
-            pre.extend_from_slice(&all_pre[done..done + chunk.len()]);
-            done += chunk.len();
-        } else if let Some(f) = fast {
-            let qs: Vec<f64> = chunk
-                .iter()
-                .map(|r| base.scores.as_ref().map_or(0.0, |s| s[*r as usize]) as f64)
-                .collect();
-            pre = f.eval_many(&chunk, &qs);
-        }
-        for (j, &row) in chunk.iter().enumerate() {
-            let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
-            let quick = pre.get(j).copied().flatten();
-            let v = match quick {
-                Some(x) => x,
-                None => script.on(|b| script.number(b, row, qs))?,
-            };
-            if v < 0.0 || v.is_nan() {
-                return Err(EsError::illegal(format!(
-                    "script_score script returned an invalid score [{}] for doc [{row}]. Must be a non-negative score!",
-                    crate::painless::float_text(v as f32)
-                )));
+    let of = |row: u32| base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
+    let all: Vec<u32> = docs.iter().collect();
+    // (some at a time: an error ends it, and their values are not kept)
+    for rows in all.chunks(64 * PIECE) {
+        for (rows, (values, failed)) in rows.chunks(PIECE).zip(script.numbers_apart(rows, of)) {
+            crate::util::in_time();
+            for (&row, v) in rows.iter().zip(values) {
+                if v < 0.0 || v.is_nan() {
+                    return Err(EsError::illegal(format!(
+                        "script_score script returned an invalid score [{}] for doc [{row}]. Must be a non-negative score!",
+                        crate::painless::float_text(v as f32)
+                    )));
+                }
+                let score = v as f32 * boost;
+                if min_score.is_some_and(|m| score < m) {
+                    dropped.push(row);
+                } else {
+                    scores[row as usize] = score;
+                }
             }
-            let score = v as f32 * boost;
-            if min_score.is_some_and(|m| score < m) {
-                dropped.push(row);
-            } else {
-                scores[row as usize] = score;
+            if let Some(e) = failed {
+                return Err(e);
             }
         }
     }

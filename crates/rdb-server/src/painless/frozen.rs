@@ -2,7 +2,7 @@
 //! a shard and the merge of the shards, there or on another node.
 use super::table::{Key, Order, Table};
 use super::time::Time;
-use super::V;
+use super::{Kind, V};
 use crate::error::{EsError, EsResult};
 use crate::tz::Zone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -28,6 +28,8 @@ pub enum Frozen {
     List(Vec<Frozen>),
     Map(Order, Vec<(Frozen, Frozen)>),
     Set(Order, Vec<Frozen>),
+    /// a `GeoPoint`
+    Point(f64, f64),
     /// a `ZonedDateTime`: seconds, nanoseconds, the zone, and whether it is an offset
     Date(i64, u32, Zone, bool),
 }
@@ -94,15 +96,22 @@ impl V {
             V::Time(t) => date(t)?,
             V::List(l) | V::Arr(l, _) => Frozen::List(l.borrow().iter().map(V::frozen).collect::<EsResult<_>>()?),
             V::Vals(d) => Frozen::List(d.list().iter().map(V::frozen).collect::<EsResult<_>>()?),
+            V::Map(m) if m.kind() == Kind::Point => {
+                let (lat, lon) = super::point(&m.borrow()).unwrap_or_default();
+                Frozen::Point(lat, lon)
+            }
             V::Map(m) => {
                 let m = m.borrow();
-                let l = m.all().map(|(k, v)| Ok((k.freeze()?, v.frozen()?)));
+                let l = m.as_they_came().map(|(k, v)| Ok((k.freeze()?, v.frozen()?)));
                 Frozen::Map(m.order(), l.collect::<EsResult<_>>()?)
             }
             V::Set(s) => {
                 let s = s.borrow();
                 crate::memgov::check_room(s.len() * std::mem::size_of::<Frozen>(), "script")?;
-                Frozen::Set(s.order(), s.all().map(|(k, _)| k.freeze()).collect::<EsResult<_>>()?)
+                Frozen::Set(
+                    s.order(),
+                    s.as_they_came().map(|(k, _)| k.freeze()).collect::<EsResult<_>>()?,
+                )
             }
             V::Entry(_) | V::Rng(_) | V::Doc(_) | V::View(..) | V::Fn(_) | V::Obj(_) => return Err(foreign(self)),
         })
@@ -128,6 +137,7 @@ impl Frozen {
             Frozen::Big(u) => V::Big(u),
             Frozen::Num(x) => V::Num(x),
             Frozen::Str(s) => V::Str(Rc::from(s)),
+            Frozen::Point(lat, lon) => super::point_of(lat, lon),
             Frozen::Date(s, n, z, offset) => V::time(Time::Zoned(s, n, z, offset)),
             Frozen::List(l) => V::list(l.into_iter().map(Frozen::thaw).collect()),
             Frozen::Map(order, l) => {
@@ -162,6 +172,10 @@ impl Frozen {
             Frozen::Big(u) => Key::Big(u),
             Frozen::Num(x) => Key::Num(x.to_bits()),
             Frozen::Str(s) => Key::Str(Rc::from(s)),
+            Frozen::Point(lat, lon) => {
+                let of = |k: &str, x: f64| (Key::from(k), Key::Num(x.to_bits()));
+                Key::map([of("lat", lat), of("lon", lon)].into_iter().collect())
+            }
             Frozen::Date(s, n, z, offset) => Key::Time(Rc::new(Time::Zoned(s, n, z, offset))),
             Frozen::List(l) => Key::list(l.into_iter().map(Frozen::key).collect()),
         }
@@ -172,7 +186,8 @@ impl Frozen {
         match self {
             Frozen::List(l) | Frozen::Set(_, l) => J::Array(l.iter().map(Frozen::older).collect()),
             Frozen::Map(_, l) => J::Object(l.iter().map(|(k, v)| (k.text(), v.older())).collect()),
-            Frozen::Date(s, n, ..) => json!(s * 1000 + (*n / 1_000_000) as i64),
+            Frozen::Date(s, n, ..) => json!(s.saturating_mul(1000).saturating_add((*n / 1_000_000) as i64)),
+            Frozen::Point(lat, lon) => json!({"lat": lat, "lon": lon}),
             Frozen::Num(x) if !x.is_finite() => json!(crate::util_fmt::java_double_string(*x)),
             Frozen::Int(i) => json!(i),
             Frozen::Small(..) => self.clone().thaw().json(),
@@ -235,13 +250,25 @@ impl Frozen {
                         Frozen::Small(kind, v.as_u64().unwrap_or(0) as u32)
                     }
                     "num" => Frozen::Num(f64::from_bits(v.as_u64().unwrap_or(0))),
+                    "point" => {
+                        let real = |i: usize| f64::from_bits(v[i].as_u64().unwrap_or(0));
+                        Frozen::Point(real(0), real(1))
+                    }
+                    // (it goes by what a date can be, whoever wrote it)
                     "date" => {
-                        let int = |i: usize| v[i].as_i64().unwrap_or(0);
+                        const DAY: i64 = 86_400_000;
+                        let int = |i: usize, from: i64, to: i64| v[i].as_i64().unwrap_or(0).clamp(from, to);
                         let zone = match &v[2] {
                             J::String(id) => Zone::parse(id).unwrap_or(Zone::UTC),
-                            _ => Zone::Fixed(int(2)),
+                            _ => Zone::Fixed(int(2, -DAY, DAY)),
                         };
-                        Frozen::Date(int(0), int(1) as u32, zone, v[3] == json!(true))
+                        let nanos = int(1, 0, 999_999_999) as u32;
+                        Frozen::Date(
+                            int(0, super::time::FIRST_INSTANT, super::time::LAST_INSTANT),
+                            nanos,
+                            zone,
+                            v[3] == json!(true),
+                        )
                     }
                     _ => {
                         let mut parts = list(v).into_iter();
@@ -345,6 +372,8 @@ impl Serialize for Frozen {
             Frozen::Map(o, l) if plain(*o, l) => s.collect_map(l.iter().map(|(k, v)| (k, v))),
             Frozen::Map(o, l) => Mark("map", (order(o), Flat(l))).serialize(s),
             Frozen::Set(o, l) => Mark("set", (order(o), l)).serialize(s),
+            // (`-0.0` and all the digits)
+            Frozen::Point(lat, lon) => Mark("point", (lat.to_bits(), lon.to_bits())).serialize(s),
             Frozen::Date(at, n, Zone::Named(id, _), offset) => Mark("date", (at, n, &**id, offset)).serialize(s),
             Frozen::Date(at, n, Zone::Fixed(ms), offset) => Mark("date", (at, n, ms, offset)).serialize(s),
         }
@@ -383,6 +412,55 @@ mod tests {
         let back: Frozen = crate::jsonin::from_str(&sent).unwrap();
         assert_eq!(back, v);
         assert_eq!(back.clone().thaw().to_json(), v.thaw().to_json());
+    }
+
+    /// What another node says need not be true, and what an older one takes has no end to its years.
+    #[test]
+    fn whatever_another_node_says_is_a_value() {
+        let m = MARK;
+        for (text, said) in [
+            (
+                format!(r#"{{"{m}date":[9223372036854775807,4294967295,9223372036854775807,true]}}"#),
+                None,
+            ),
+            (format!(r#"{{"{m}date":[-9223372036854775808,-1,"no/such",3]}}"#), None),
+            (format!(r#"{{"{m}date":"x"}}"#), Some("1970-01-01T00:00Z[UTC]")),
+            (format!(r#"{{"{m}map":[4294967296,["a",1]]}}"#), Some("{a=1}")),
+            (
+                format!(r#"{{"{m}map":[-2,["a",1,5,2,null,3,[1],4,{{"{m}byte":300}},5]]}}"#),
+                Some("{null=3, 44=5, 5=2, a=1, [1]=4}"),
+            ),
+            (format!(r#"{{"{m}set":[4294967295,[1,1,2]]}}"#), Some("[1, 2]")),
+            (format!(r#"{{"{m}set":7}}"#), Some("[]")),
+            (format!(r#"{{"{m}short":70000}}"#), Some("4464")),
+            (format!(r#"{{"{m}longs":["x",1.5,3]}}"#), Some("[0, 0, 3]")),
+            (format!(r#"{{"{m}point":[1]}}"#), None),
+            (format!(r#"{{"{m}num":"x"}}"#), Some("0.0")),
+            (format!(r#"{{"{m}none such":1}}"#), Some("{}")),
+        ] {
+            let v: Frozen = crate::jsonin::from_str(&text.replace(m, "\\u0001")).unwrap();
+            let _ = written(true, || serde_json::to_string(&v).unwrap());
+            let v = v.thaw();
+            let is = v.text().unwrap();
+            assert!(said.is_none_or(|s| s == is), "{text}: {is}");
+            let _ = (v.to_json(), crate::painless::lib::hash(&v).unwrap(), v.key().map(drop));
+        }
+        let far = Frozen::Date(31_556_889_864_403_199, 999_999_999, Zone::UTC, true);
+        assert_eq!(written(true, || serde_json::to_value(&far).unwrap()), json!(i64::MAX));
+    }
+
+    #[test]
+    fn a_point_stays_one() {
+        let p = crate::painless::tried(
+            "def t = new TreeMap(); t.put('lat', 1.5); t.put('lon', 2.5); return [new GeoPoint(1.5, -0.0), t]",
+        );
+        let v = p.unwrap().run(vec![]).unwrap();
+        assert_eq!(v.text().unwrap(), "[1.5, -0.0, {lat=1.5, lon=2.5}]");
+        let v = v.freeze(1 << 20).unwrap();
+        let back: Frozen = crate::jsonin::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back.thaw().text().unwrap(), "[1.5, -0.0, {lat=1.5, lon=2.5}]");
+        let known = json!([{"lat": 1.5, "lon": -0.0}, {"lat": 1.5, "lon": 2.5}]);
+        assert_eq!(written(true, || serde_json::to_value(&v).unwrap()), known);
     }
 
     #[test]

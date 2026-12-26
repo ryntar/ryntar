@@ -339,6 +339,13 @@ impl Table {
         found.or_else(|| mine(self.known.object.0))
     }
 
+    /// Whether a class that extends `of` has such a method.
+    pub fn below(&self, of: Ty, name: &str, args: usize, ctx: u64) -> bool {
+        let all = (0..self.classes.len() as u16).map(|c| Ty(c, 0));
+        all.filter(|c| self.extends(*c, of))
+            .any(|c| self.method(c, name, args, ctx).is_some())
+    }
+
     pub fn fixed(&self, of: Ty, name: &str, args: usize, ctx: u64) -> Option<&Member> {
         let l = &of.class()?.statics;
         l.iter()

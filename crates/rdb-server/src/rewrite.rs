@@ -66,7 +66,7 @@ pub struct Rewritten {
 
 /// `{"script": {"id": "..."}}` somewhere in a part of a search.
 fn is_stored(k: &str, v: &J) -> bool {
-    k == "script" && v.get("id").is_some_and(J::is_string) && v.get("source").is_none()
+    k == "script" && ["id", "stored"].iter().any(|k| v.get(k).is_some_and(J::is_string))
 }
 
 fn has_stored(v: &J) -> bool {
@@ -95,10 +95,13 @@ fn stored(v: &mut J, srv: &Server) -> EsResult<()> {
 
 pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsResult<Rewritten> {
     let mut out = Rewritten::default();
+    crate::painless::from_client(body)?;
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
-            crate::aggs::scripts::stored(a, &|def| srv.script_def(def))
-                .map_err(|e| EsError::shard_failure(e, default_index.unwrap_or_default()))?;
+            crate::aggs::scripts::stored(a, &|def| srv.script_def(def)).map_err(|e| match e.at.is_some() {
+                true => e,
+                false => EsError::shard_failure(e, default_index.unwrap_or_default()),
+            })?;
         }
     }
     for key in [
@@ -115,6 +118,10 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     ] {
         if let Some(v) = body.get_mut(key).filter(|v| has_stored(v)) {
             stored(v, srv).map_err(|e| {
+                // (how it is written, which is read before any shard is asked)
+                if e.at.is_some() {
+                    return e;
+                }
                 let e = match key {
                     "query" | "post_filter" => crate::rowscript::no_query(e),
                     _ => e,

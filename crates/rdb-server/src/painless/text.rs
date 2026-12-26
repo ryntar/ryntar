@@ -50,6 +50,93 @@ pub fn len(s: &str) -> usize {
     }
 }
 
+/// What a run remembers of a long text it asked something of: a script goes over one letter by letter, and what is asked
+/// of it (`length()`, `charAt(i)`) must not go over the whole each time.
+pub struct Long {
+    of: std::rc::Weak<str>,
+    /// `None`: all of it is ASCII
+    units: Option<Vec<u16>>,
+}
+
+/// From so many bytes on it is remembered.
+const LONG: usize = 256;
+
+/// How many texts of a run are.
+const LONGS: usize = 4;
+
+impl Long {
+    fn of<'r>(run: &'r mut Run, s: &Rc<str>) -> EsResult<&'r Long> {
+        // (one that is only known of keeps its place: no other text is there)
+        let there = run.long.iter().position(|l| std::ptr::eq(l.of.as_ptr(), Rc::as_ptr(s)));
+        let i = match there {
+            Some(i) => i,
+            None => {
+                work_checked(s.len() / PIECE)?;
+                let units = match s.is_ascii() {
+                    true => None,
+                    false => {
+                        made(2 * s.len());
+                        check_made()?;
+                        Some(units(s))
+                    }
+                };
+                if run.long.len() == LONGS {
+                    let old = run.long.remove(0);
+                    dropped_bytes(old.units.map_or(0, |u| 2 * u.len()));
+                }
+                run.long.push(Long {
+                    of: Rc::downgrade(s),
+                    units,
+                });
+                run.long.len() - 1
+            }
+        };
+        Ok(&run.long[i])
+    }
+}
+
+/// The methods of a long text that ask for a small part of it.
+fn on_long(run: &mut Run, s: &Rc<str>, name: &str, a: &[V]) -> EsResult<Option<V>> {
+    let known = Long::of(run, s)?;
+    let len = known.units.as_ref().map_or(s.len(), Vec::len);
+    Ok(Some(match name {
+        "length" => V::I32(len as i32),
+        "charAt" => {
+            let i = int(a, 0);
+            let at = usize::try_from(i)
+                .ok()
+                .filter(|i| *i < len)
+                .ok_or_else(|| outside(i, len))?;
+            V::Char(match &known.units {
+                Some(u) => u[at],
+                None => s.as_bytes()[at] as u16,
+            })
+        }
+        "substring" | "subSequence" => {
+            let to = if a.len() > 1 { int(a, 1) } else { len as i64 };
+            let (from, to) = range(int(a, 0), to, len)?;
+            work_checked((to - from) / PIECE)?;
+            V::str(match &known.units {
+                Some(u) => String::from_utf16_lossy(&u[from..to]),
+                None => s[from..to].to_string(),
+            })
+        }
+        _ => match (&known.units, name) {
+            (Some(u), _) => return point(u, name, a),
+            // (the character at a place is there or just before)
+            (None, "codePointAt" | "codePointBefore") => {
+                let i = int(a, 0) - (name == "codePointBefore") as i64;
+                let at = usize::try_from(i)
+                    .ok()
+                    .filter(|i| *i < len)
+                    .ok_or_else(|| outside(i, len))?;
+                V::I32(s.as_bytes()[at] as i32)
+            }
+            _ => return Ok(None),
+        },
+    }))
+}
+
 /// A part, by units.
 pub fn part(s: &str, from: usize, to: usize) -> String {
     match s.is_ascii() {
@@ -195,6 +282,7 @@ fn point(s: &[u16], name: &str, a: &[V]) -> EsResult<Option<V>> {
             if from < 0 || from > to || to > s.len() as i64 {
                 return Err(thrown("index_out_of_bounds_exception", NO_REASON));
             }
+            work_checked((to - from) as usize / PIECE)?;
             V::I32(points(&s[from as usize..to as usize]) as i32)
         }
         "offsetByCodePoints" => {
@@ -205,6 +293,7 @@ fn point(s: &[u16], name: &str, a: &[V]) -> EsResult<Option<V>> {
             if i < 0 || i > s.len() as i64 {
                 return Err(bad());
             }
+            work_checked(n.unsigned_abs().min(s.len() as u64) as usize / PIECE)?;
             while n > 0 {
                 if i >= s.len() as i64 {
                     return Err(bad());
@@ -227,6 +316,7 @@ fn point(s: &[u16], name: &str, a: &[V]) -> EsResult<Option<V>> {
                 return Err(null(NO_REASON));
             };
             let start = int(a, 3);
+            work_checked((to - from) / PIECE)?;
             let mut l = l.changing()?;
             if start < 0 || start as usize + to - from > l.len() {
                 let n = l.len();
@@ -256,8 +346,19 @@ fn point(s: &[u16], name: &str, a: &[V]) -> EsResult<Option<V>> {
 
 /// A method of a text.
 pub fn call(run: &mut Run, s: &Rc<str>, name: &str, a: &[V]) -> EsResult<Option<V>> {
-    if name != "length" && name != "isEmpty" {
-        work_checked(s.len() / PIECE)?;
+    if s.len() >= LONG {
+        let part = matches!(
+            name,
+            "length" | "charAt" | "substring" | "subSequence" | "codePointAt" | "codePointBefore"
+        );
+        if part {
+            if let Some(v) = on_long(run, s, name, a)? {
+                return Ok(Some(v));
+            }
+        }
+        if name != "isEmpty" {
+            work_checked(s.len() / PIECE)?;
+        }
     }
     let flag = |b: bool| Ok(Some(V::Bool(b)));
     let whole = |i: i64| Ok(Some(V::I32(i as i32)));
@@ -312,10 +413,18 @@ pub fn call(run: &mut Run, s: &Rc<str>, name: &str, a: &[V]) -> EsResult<Option<
         "contentEquals" => return flag(**s == *seq(a, 0)?),
         "equalsIgnoreCase" => match a.first() {
             Some(V::Null) => return flag(false),
-            _ => return flag(folded(s).eq(folded(&seq(a, 0)?))),
+            _ => {
+                let t = seq(a, 0)?;
+                // (each letter is looked up)
+                work_checked((s.len() + t.len()) / 4)?;
+                return flag(folded(s).eq(folded(&t)));
+            }
         },
         "compareTo" | "compareToIgnoreCase" => {
             let t = seq(a, 0)?;
+            if name != "compareTo" {
+                work_checked((s.len() + t.len()) / 4)?;
+            }
             let apart = |x: Vec<u16>, y: Vec<u16>| match x.iter().zip(&y).find(|(x, y)| x != y) {
                 Some((x, y)) => *x as i64 - *y as i64,
                 None => x.len() as i64 - y.len() as i64,

@@ -451,6 +451,19 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         .map(String::as_str)
         .filter(|k| !COMMON.contains(k) && !known.contains(k))
         .collect();
+    if let ("script", [k, ..]) = (kind, &unknown[..]) {
+        let why = crate::painless::shape(&serde_json::json!({ *k: 1 })).err();
+        let mut why = why.unwrap_or_else(|| EsError::x_content(""));
+        why.at = None;
+        why.reason = why.reason.replace("{pos}", "1:2");
+        let mut e = EsError::new(
+            500,
+            "exception",
+            format!("org.elasticsearch.xcontent.XContentParseException: {}", why.reason),
+        );
+        e.extra.push(("caused_by".into(), J::Object(why.cause())));
+        return Err(e);
+    }
     if !unknown.is_empty() {
         return Err(EsError::new(
             400,

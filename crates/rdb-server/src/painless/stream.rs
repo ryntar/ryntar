@@ -23,7 +23,8 @@ enum From {
     /// it was used, or is at work
     Used,
     Iter(Iter),
-    Range(i64, i64),
+    /// (the end is not in it, and may be one more than a `long` is)
+    Range(i128, i128),
     Concat(Box<Stream>, Box<Stream>),
     /// the function, and what its results have to be
     Map(Box<Stream>, V, N),
@@ -142,7 +143,7 @@ impl Stream {
             From::Iter(i) => i.next(run)?,
             From::Range(i, end) => (*i < *end).then(|| {
                 *i += 1;
-                num::to(prim(of).unwrap_or(Prim::Long), &V::Int(*i - 1))
+                num::to(prim(of).unwrap_or(Prim::Long), &V::Int((*i - 1) as i64))
             }),
             From::Concat(a, b) => match a.next(run)? {
                 Some(v) => Some(v),
@@ -485,8 +486,8 @@ pub fn fixed(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "empty" => of(n, Vec::new()),
         "of" => of(n, a[0].items()?.ok_or_else(coll::null)?),
         "builder" => Obj::Builder(n, Vec::new()).into(),
-        "range" => new(From::Range(int(0), int(1)), 0),
-        "rangeClosed" => new(From::Range(int(0), int(1).saturating_add(1)), 0),
+        "range" => new(From::Range(int(0) as i128, int(1) as i128), 0),
+        "rangeClosed" => new(From::Range(int(0) as i128, int(1) as i128 + 1), 0),
         "concat" => {
             let (x, y) = (taken(&a[0])?, taken(&a[1])?);
             let steps = x.steps.max(y.steps) + 1;
@@ -697,6 +698,7 @@ impl Collector {
                         None => V::list(l),
                     };
                     grown(m.borrow().len(), "map")?;
+                    m.borrow().takes(&k, true)?;
                     m.putting(false, [&v])?.insert(k, v);
                 }
                 to.clone()
@@ -735,6 +737,7 @@ impl Collector {
                         return Err(coll::null());
                     }
                     let k = k.key()?;
+                    m.borrow().takes(&k, true)?;
                     let old = m.borrow().at(&k).cloned();
                     let v = match (old, join) {
                         (None, _) => v,

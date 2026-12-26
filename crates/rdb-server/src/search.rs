@@ -472,7 +472,8 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         ScriptKey::Text => &crate::painless::context::STRING_SORT,
         ScriptKey::Version => &crate::painless::context::VERSION_SORT,
     };
-    let script = crate::rowscript::RowScript::of(script, context)?;
+    let script = crate::rowscript::RowScript::of(script, context)
+        .map_err(|e| EsError::wrapped(e, "[_script] failed to parse field [script]"))?;
     Ok(SortSpec {
         field: SortField::Script(Arc::new(ScriptSort { script, kind })),
         desc: parse_order(m, false)?,
@@ -2031,15 +2032,9 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                     Some(x) => Ok(SK::F(x)),
                     None => script.on(|b| script.number(b, row, score)).map(SK::F),
                 },
-                _ => script.on(|b| script.value(b, row, score)).and_then(|v| match v {
-                    V::Null => Err(EsError::new(
-                        500,
-                        "null_pointer_exception",
-                        "Cannot invoke \"java.lang.CharSequence.length()\" because \"text\" is null",
-                    )),
-                    v if *kind == ScriptKey::Version => Ok(SK::S(Some(Arc::from(crate::version::key(&v.said()?))))),
-                    v => Ok(SK::S(Some(Arc::from(v.said()?)))),
-                }),
+                _ => script
+                    .on(|b| script.value(b, row, score))
+                    .and_then(|v| text_key(*kind, v)),
             };
             key.unwrap_or_else(|e| {
                 if let Ok(mut slot) = err.lock() {
@@ -2052,6 +2047,64 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
             })
         }
         _ => SK::S(None),
+    }
+}
+
+/// The keys a script gives for rows, in pieces of `rowscript::PIECE`, on all threads where there are many. A piece is
+/// shorter where its keys got long or the script failed: [`make_key`] gives the others.
+fn script_keys(k: &KeySrc, rows: &[u32], scores: Option<&[f32]>) -> Vec<Vec<SK>> {
+    use rayon::prelude::*;
+    const MOST: usize = 1 << 20;
+    let KeySrc::Script(script, kind, _) = k else {
+        return Vec::new();
+    };
+    let of = |r: u32| scores.map_or(f32::NAN, |s| s[r as usize]);
+    if *kind == ScriptKey::Number {
+        let parts = script.numbers_apart(rows, of).into_iter();
+        return parts.map(|(l, _)| l.into_iter().map(SK::F).collect()).collect();
+    }
+    let part = |rows: &[u32]| {
+        let mut out = Vec::with_capacity(rows.len());
+        let mut long = 0;
+        // (what fails here fails again where its turn is, and is told there)
+        let _ = script.on(|b| {
+            for (i, row) in rows.iter().enumerate() {
+                if i % 64 == 0 {
+                    crate::util::in_time();
+                }
+                let key = text_key(*kind, script.value(b, *row, of(*row))?)?;
+                long += match &key {
+                    SK::S(Some(s)) => s.len(),
+                    _ => 0,
+                };
+                out.push(key);
+                if long > MOST {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        out
+    };
+    let piece = crate::rowscript::PIECE;
+    if rows.len() < 2 * piece {
+        return rows.chunks(piece).map(part).collect();
+    }
+    let mode = crate::exec::Mode::current();
+    rows.par_chunks(piece).map(|r| mode.run(|| part(r))).collect()
+}
+
+/// The key of a script that gives texts.
+fn text_key(kind: ScriptKey, v: V) -> EsResult<SK> {
+    match v {
+        V::Null => Err(EsError::new(
+            500,
+            "null_pointer_exception",
+            "Cannot invoke \"java.lang.CharSequence.length()\" because \"text\" is null",
+        )),
+        v if kind == ScriptKey::Version => Ok(SK::S(Some(Arc::from(crate::version::key(&v.said()?))))),
+        V::Str(s) => Ok(SK::S(Some(Arc::from(&*s)))),
+        v => Ok(SK::S(Some(Arc::from(v.said()?)))),
     }
 }
 
@@ -3519,6 +3572,10 @@ fn legacy_rank(
         key_errors(&srcs)?;
         return Ok(());
     }
+    // (a script that gives the first key is run on every row: on many at once)
+    let mut ahead = matches!(srcs.first(), Some(KeySrc::Script(..))).then(|| docs.iter());
+    let (mut made, mut at) = (Vec::new(), 0usize);
+    const AHEAD: usize = 16 * crate::rowscript::PIECE;
     for row in docs {
         if presorted && taken >= k {
             break;
@@ -3531,6 +3588,19 @@ fn legacy_rank(
             *max_score = score;
         }
         let doc = doc_base + row as i64;
+        let first = match &mut ahead {
+            None => None,
+            Some(rows) => {
+                if at % AHEAD == 0 {
+                    let rows: Vec<u32> = rows.by_ref().take(AHEAD).collect();
+                    made = script_keys(&srcs[0], &rows, scores);
+                }
+                let (part, i) = (at % AHEAD / crate::rowscript::PIECE, at % crate::rowscript::PIECE);
+                at += 1;
+                let key = made.get_mut(part).and_then(|l: &mut Vec<SK>| l.get_mut(i));
+                key.map(|k| std::mem::replace(k, SK::S(None)))
+            }
+        };
         // cheap rejection: the first key is strictly worse than the worst of the best k — the row is not needed, keys are not built
         if let (Some(w), None, false) = (&lr.worst, after, costly(&srcs[0])) {
             let k0 = make_key(&srcs[0], row, score, doc, ((shard_idx as i64) << 32) | doc);
@@ -3538,7 +3608,22 @@ fn legacy_rank(
                 continue;
             }
         }
-        let keys = make_keys(&srcs, row, score, doc, ((shard_idx as i64) << 32) | doc);
+        let shard_doc = ((shard_idx as i64) << 32) | doc;
+        let keys = match first {
+            None => make_keys(&srcs, row, score, doc, shard_doc),
+            Some(first) => {
+                // (most rows are not among the best by the script alone)
+                if let (Some(w), None) = (&lr.worst, after) {
+                    if cmp_keys(&specs[..1], std::slice::from_ref(&first), &w[..1]) == Ordering::Greater {
+                        continue;
+                    }
+                }
+                let mut keys = Vec::with_capacity(srcs.len());
+                keys.push(first);
+                keys.extend(srcs[1..].iter().map(|s| make_key(s, row, score, doc, shard_doc)));
+                keys
+            }
+        };
         if let Some(a) = &after_seg {
             if cmp_keys(specs, &keys, a) != Ordering::Greater {
                 continue;
@@ -5062,6 +5147,8 @@ fn fetch_part(
         .map(|t| req.names.of(t.index, &t.index.mapping()))
         .collect();
     let likes: Vec<crate::query::Expanded> = targets.iter().map(|_| Default::default()).collect();
+    // the scripts of `script_fields` over the segments of the hits
+    let mut bound: std::collections::HashMap<(usize, usize, &str), crate::rowscript::SegScript> = Default::default();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
     // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
@@ -5283,6 +5370,7 @@ fn fetch_part(
                 h.insert("_explanation".into(), e.take());
             }
             if !req.script_fields.is_empty() {
+                use std::collections::hash_map::Entry;
                 // (a runtime field a script reads is computed for the hits only, and for all of them at once)
                 let hits = match req.runtime.is_empty() {
                     true => std::iter::once(c.row).collect(),
@@ -5295,7 +5383,14 @@ fn fetch_part(
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                     crate::scorefn::among(st, &hits, || {
                         for (name, sc) in &req.script_fields {
-                            out.scripted(name, &sc.0, sc.1, |s| s.field(ctx, st, c.row, c.score))?;
+                            let key = (c.shard_idx, c.seg, name.as_str());
+                            out.scripted(name, &sc.0, sc.1, |s| {
+                                let bound = match bound.entry(key) {
+                                    Entry::Occupied(e) => e.into_mut(),
+                                    Entry::Vacant(e) => e.insert(s.bind(ctx, st)?),
+                                };
+                                s.shown(bound, ctx, c.row, c.score)
+                            })?;
                         }
                         Ok(())
                     })

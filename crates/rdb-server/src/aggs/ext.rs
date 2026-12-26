@@ -867,11 +867,19 @@ pub(super) fn prep(
         p.ip = matches!(f.ty, FType::Ip);
         Ok(())
     };
+    // (those that count the terms of all documents, or read points and shapes, have no runtime fields)
+    if let XDef::SigTerms(_) | XDef::GeoDistance(_) | XDef::GeoGrid(_) = x {
+        if let Some(name) = x.fields().into_iter().find(|f| ctx.runtime_field(f).is_some()) {
+            let what = x.type_name();
+            return Err(EsError::unsupported(format!("[{what}] on the runtime field [{name}]")));
+        }
+    }
     match x {
         XDef::RareTerms {
             field, missing, filter, ..
         } => {
-            let f = ctx.mapping.get(field);
+            let f = known(ctx, field);
+            let f = f.as_deref();
             if let Some(f) = f {
                 if f.ty.is_text() && !crate::fielddata::enabled(f) {
                     return Err(fielddata_error(f, ctx));
@@ -901,7 +909,7 @@ pub(super) fn prep(
                 SortField::Doc | SortField::ShardDoc => {
                     return Err(EsError::illegal("sorting by _doc is not supported"))
                 }
-                SortField::Field(name) => match ctx.mapping.get(name) {
+                SortField::Field(name) => match known(ctx, name).as_deref() {
                     None if sort[0].unmapped.is_some() => {}
                     None => {
                         return Err(EsError::new(
@@ -934,7 +942,7 @@ pub(super) fn prep(
             let base: i64 = before.map(|s| s.seg.rows as i64).sum();
             p.keys = Some((SegKeys::new(sort, ctx, st)?, base));
             for name in metrics {
-                p.metrics.push(match ctx.mapping.get(name) {
+                p.metrics.push(match known(ctx, name).as_deref() {
                     None => (Arc::new(Dv::Missing), None, MetricCol::Long),
                     Some(f) if f.ty.is_text() => return Err(fielddata_error(f, ctx)),
                     Some(f) => {
@@ -947,7 +955,8 @@ pub(super) fn prep(
                             t if t.is_numeric() => MetricCol::Long,
                             _ => return Err(unsupported_field(f, x.type_name())),
                         };
-                        (st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned(), how)
+                        let (dv, multi) = super::values_of(ctx, st, f, false, bad)?;
+                        (dv, multi, how)
                     }
                 });
             }
@@ -976,7 +985,7 @@ pub(super) fn prep(
                 p.map = Some(Box::new(def.bind(ctx, st)?));
             }
             for name in def.fields() {
-                p.cols.push(match ctx.mapping.get(name) {
+                p.cols.push(match known(ctx, name).as_deref() {
                     Some(f) => Some(super::values_of(ctx, st, f, false, bad)?),
                     None => None,
                 });
@@ -985,7 +994,7 @@ pub(super) fn prep(
         XDef::AutoDate(def) => {
             auto_date_target(def.target())?;
             p.unmapped = true;
-            if let Some(f) = ctx.mapping.get(&def.field) {
+            if let Some(f) = known(ctx, &def.field).as_deref() {
                 if f.ty.is_text() {
                     return Err(fielddata_error(f, ctx));
                 }
@@ -1007,7 +1016,7 @@ pub(super) fn prep(
             def.check(ctx)?;
             p.missing_f64 = def.missing_value()?;
             p.unmapped = true;
-            if let Some(f) = ctx.mapping.get(&def.field) {
+            if let Some(f) = known(ctx, &def.field).as_deref() {
                 p.unmapped = false;
                 column(&mut p, f)?;
             }
@@ -1062,7 +1071,7 @@ pub(super) fn prep(
         XDef::Sampler { diverse, .. } => {
             if let Some(Diverse { field, hint, .. }) = diverse {
                 p.unmapped = true;
-                if let Some(f) = ctx.mapping.get(field) {
+                if let Some(f) = known(ctx, field).as_deref() {
                     if f.ty.is_text() && !crate::fielddata::enabled(f) {
                         return Err(fielddata_error(f, ctx));
                     }

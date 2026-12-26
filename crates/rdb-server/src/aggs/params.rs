@@ -483,14 +483,10 @@ pub(super) fn script(parser: &str, v: &J) -> EsResult<()> {
             .at_value("script"));
         }
     };
-    if let Some(k) = o
-        .keys()
-        .find(|k| !["source", "id", "lang", "params", "options"].contains(&k.as_str()))
-    {
-        let why = EsError::x_content(format!("[{{pos}}] [script] unknown field [{k}]")).at_key(k);
-        return Err(failed(parser, "script", why));
+    if !o.contains_key(crate::painless::STORED) {
+        crate::painless::shape(v).map_err(|e| under(parser, "script", e))?;
     }
-    if !o.contains_key("source") {
+    if !o.contains_key("source") && !o.contains_key("inline") {
         let why = "must specify either [source] for an inline script or [id] for a stored script";
         return Err(failed(parser, "script", EsError::illegal(why)));
     }

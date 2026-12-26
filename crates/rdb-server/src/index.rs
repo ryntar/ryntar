@@ -1258,31 +1258,76 @@ impl Dv {
         }
     }
 
-    #[inline]
-    pub fn has(&self, row: usize) -> bool {
+    // Reading a row is inlined into the loops over rows. So what is in a part is asked for elsewhere: a function that
+    // calls itself is not inlined at all.
+    #[inline(always)]
+    fn has_here(&self, row: usize) -> bool {
         match self {
             Dv::F { valid, .. } | Dv::I { valid, .. } | Dv::K { valid, .. } => {
                 valid.as_ref().is_none_or(|v| v.get(row))
             }
-            Dv::Part { .. } => self.place(row).is_some_and(|(dv, r)| dv.has(r)),
-            Dv::Missing => false,
+            Dv::Part { .. } | Dv::Missing => false,
+        }
+    }
+    #[inline(always)]
+    fn f64_here(&self, row: usize) -> Option<f64> {
+        match self {
+            Dv::F { vals, .. } if self.has_here(row) => Some(vals[row]),
+            Dv::I { vals, .. } if self.has_here(row) => Some(vals[row] as f64),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn i64_here(&self, row: usize) -> Option<i64> {
+        match self {
+            Dv::I { vals, .. } if self.has_here(row) => Some(vals[row]),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn code_here(&self, row: usize) -> Option<u32> {
+        match self {
+            Dv::K { codes, .. } if self.has_here(row) => Some(codes[row]),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn has_part(&self, row: usize) -> bool {
+        self.place(row).is_some_and(|(dv, r)| dv.has_here(r))
+    }
+    #[inline(never)]
+    fn f64_part(&self, row: usize) -> Option<f64> {
+        self.place(row).and_then(|(dv, r)| dv.f64_here(r))
+    }
+    #[inline(never)]
+    fn i64_part(&self, row: usize) -> Option<i64> {
+        self.place(row).and_then(|(dv, r)| dv.i64_here(r))
+    }
+    #[inline(never)]
+    fn code_part(&self, row: usize) -> Option<u32> {
+        self.place(row).and_then(|(dv, r)| dv.code_here(r))
+    }
+
+    #[inline]
+    pub fn has(&self, row: usize) -> bool {
+        match self {
+            Dv::Part { .. } => self.has_part(row),
+            dv => dv.has_here(row),
         }
     }
     #[inline]
     pub fn f64(&self, row: usize) -> Option<f64> {
         match self {
-            Dv::F { vals, .. } if self.has(row) => Some(vals[row]),
-            Dv::I { vals, .. } if self.has(row) => Some(vals[row] as f64),
-            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.f64(r)),
-            _ => None,
+            Dv::Part { .. } => self.f64_part(row),
+            dv => dv.f64_here(row),
         }
     }
     #[inline]
     pub fn i64(&self, row: usize) -> Option<i64> {
         match self {
-            Dv::I { vals, .. } if self.has(row) => Some(vals[row]),
-            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.i64(r)),
-            _ => None,
+            Dv::Part { .. } => self.i64_part(row),
+            dv => dv.i64_here(row),
         }
     }
     #[inline]
@@ -1304,24 +1349,29 @@ impl Dv {
     #[inline]
     pub fn str_arc(&self, row: usize) -> Option<Arc<str>> {
         match self {
-            Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).cloned(),
-            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.str_arc(r)),
+            Dv::K { codes, dict, .. } if self.has_here(row) => dict.get(codes[row] as usize).cloned(),
+            Dv::Part { dv, .. } => match (&**dv, self.code_part(row)) {
+                (Dv::K { dict, .. }, Some(c)) => dict.get(c as usize).cloned(),
+                _ => None,
+            },
             _ => None,
         }
     }
     pub fn str(&self, row: usize) -> Option<&str> {
         match self {
-            Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).map(|s| &**s),
-            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.str(r)),
+            Dv::K { codes, dict, .. } if self.has_here(row) => dict.get(codes[row] as usize).map(|s| &**s),
+            Dv::Part { dv, .. } => match (&**dv, self.code_part(row)) {
+                (Dv::K { dict, .. }, Some(c)) => dict.get(c as usize).map(|s| &**s),
+                _ => None,
+            },
             _ => None,
         }
     }
     #[inline]
     pub fn code(&self, row: usize) -> Option<u32> {
         match self {
-            Dv::K { codes, .. } if self.has(row) => Some(codes[row]),
-            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.code(r)),
-            _ => None,
+            Dv::Part { .. } => self.code_part(row),
+            dv => dv.code_here(row),
         }
     }
 }
@@ -4502,6 +4552,7 @@ impl Index {
             }
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`
+                crate::painless::from_client(v)?;
                 crate::percolate::check_query(self, root, v)?;
                 return self.index_value(root, &J::String(String::new()), out);
             }

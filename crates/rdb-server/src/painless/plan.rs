@@ -82,6 +82,17 @@ pub trait Known {
     /// The place of a field all rows can be asked for.
     fn field(&self, name: &str) -> Option<u32>;
     fn mapped(&self, name: &str) -> Option<bool>;
+    /// The type `field('f').get(x)` gives and wants (`doc['f'].value` has fewer), if it is one of [`Plain`].
+    fn type_of(&self, field: u32) -> Option<Given>;
+}
+
+/// See [`Known::type_of`].
+#[derive(Clone, Copy, PartialEq)]
+pub enum Given {
+    Int,
+    Long,
+    Double,
+    Other,
 }
 
 pub enum Node {
@@ -92,8 +103,8 @@ pub enum Node {
     First(u32),
     /// `docValue(doc, 'f')`: `null` where there is none
     Maybe(u32),
-    /// `field('f').get(x)`
-    Else(u32, Box<Node>),
+    /// `field('f').get(x)`; `true`: an `int`
+    Else(u32, bool, Box<Node>),
     Count(u32),
     Empty(u32),
     Math(Op, N, Box<Node>, Box<Node>),
@@ -198,6 +209,8 @@ impl Plan {
                     P::Long(n) if s.has_long(n) => return Some(P::Null),
                     v => v.value().key().ok()?,
                 };
+                // (a sorted one compares it with those there)
+                s.takes(&key, true).ok()?;
                 grown(s.len(), "set").ok()?;
                 s.insert(key, ());
             }
@@ -423,7 +436,9 @@ impl<'a> Maker<'a> {
         }
         if let (Xk::Host("field", f), "get", [or]) = (&of.bare().k, name, args) {
             let f = self.name(f.first()?)?;
-            return Some(Node::Else(self.known.field(&f)?, self.one(or)?));
+            let f = self.known.field(&f)?;
+            let whole = self.known.type_of(f)? == Given::Int;
+            return Some(Node::Else(f, whole, self.one(or)?));
         }
         if !args.is_empty() {
             return None;
@@ -703,8 +718,12 @@ impl Node {
             Node::Maybe(f) => row.first(*f)?,
             // (what there is instead has to be of the type of the field: looked at first, and where it is taken by
             // the interpreter)
-            Node::Else(f, or) => match (row.first(*f)?, get(or)?) {
-                (v @ (P::Long(_) | P::Int(_) | P::Num(_)), P::Int(_)) => v,
+            Node::Else(f, true, or) => match (row.first(*f)?, get(or)?) {
+                (P::Long(n), P::Int(_)) => P::Int(n as i32),
+                _ => return None,
+            },
+            Node::Else(f, false, or) => match (row.first(*f)?, get(or)?) {
+                (v @ (P::Long(_) | P::Num(_)), P::Int(_)) => v,
                 (v @ P::Long(_), P::Long(_)) => v,
                 (v @ P::Num(_), P::Num(_)) => v,
                 (v @ P::Text(_), P::Text(_)) => v,

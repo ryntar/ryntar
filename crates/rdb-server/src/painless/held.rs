@@ -30,6 +30,8 @@ pub enum Kind {
     Heap,
     Hashtable,
     IdentityMap,
+    /// a `GeoPoint`: `lat` and `lon`, in order
+    Point,
 }
 
 #[derive(Default)]
@@ -216,7 +218,14 @@ impl V {
             return Ok(());
         }
         let mut todo: Vec<V> = vec![self.clone()];
+        // (one that is there many times is looked at once; for a few it is not worth to remember them)
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut n = 0;
         while let Some(v) = todo.pop() {
+            n += 1;
+            if n > 16 && v.home().is_some_and(|p| !seen.insert(p)) {
+                continue;
+            }
             work_checked(match &v {
                 V::List(l) | V::Arr(l, _) => 1 + l.borrow().len(),
                 V::Map(m) | V::View(m, _) => 1 + m.borrow().len(),
@@ -255,7 +264,10 @@ impl Watch {
         let mut all = rustc_hash::FxHashSet::default();
         let mut next = vec![of.clone()];
         while let Some(v) = next.pop() {
-            all.extend(v.home().map(|p| p as usize));
+            super::work(1);
+            if v.home().is_some_and(|p| !all.insert(p as usize)) {
+                continue;
+            }
             v.inner(|x| next.push(x.clone()));
         }
         Watch { of, all }

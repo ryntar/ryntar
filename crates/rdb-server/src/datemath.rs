@@ -767,6 +767,18 @@ pub fn mentions_now(body: &str) -> bool {
         .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c)))
 }
 
+/// Whether the answer to the request may be another each time: a script in it may ask for chance or for the time, by
+/// the names Painless has for that, or `random_score` does. (As in [`mentions_now`], one too many skips the cache.)
+pub fn leaves_to_chance(body: &str) -> bool {
+    let date = || {
+        let before = |i: usize| i > 0 && matches!(body.as_bytes()[i - 1], b' ' | b'n' | b't' | b'/' | b'.');
+        body.match_indices("Date").any(|(i, _)| before(i))
+    };
+    // (`script`, `map_script`, `minimum_should_match_script`)
+    let asked = body.contains("script\"") && (["andom", "shuffle"].iter().any(|w| body.contains(w)) || date());
+    asked || body.contains("\"random_score\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,6 +789,29 @@ mod tests {
         assert!(mentions_now(r#"{"range":{"t":{"gte":"now-1h"}}}"#));
         assert!(mentions_now(r#"{"query_string":{"query":"t:[now-1h TO now]"}}"#));
         assert!(!mentions_now(r#"{"match":{"f":"known nowhere"}}"#));
+    }
+
+    #[test]
+    fn what_is_left_to_chance() {
+        for s in [
+            "Math.random()",
+            "new Random().nextInt()",
+            "UUID.randomUUID()",
+            "new Date()",
+            "new\nDate()",
+            "Collections.shuffle(l)",
+        ] {
+            assert!(leaves_to_chance(&json!({"script": s}).to_string()), "{s}");
+            assert!(
+                leaves_to_chance(&json!({"map_script": {"source": s}}).to_string()),
+                "{s}"
+            );
+        }
+        assert!(leaves_to_chance(r#"{"function_score":{"random_score":{}}}"#));
+        assert!(!leaves_to_chance(
+            r#"{"script":"ZonedDateTime.parse(params.d).getYear()"}"#
+        ));
+        assert!(!leaves_to_chance(r#"{"match":{"random":"Date"}}"#));
     }
 
     fn ms(date: &str) -> i64 {

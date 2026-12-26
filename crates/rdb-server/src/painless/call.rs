@@ -183,10 +183,8 @@ pub fn class(v: &V) -> Ty {
             (Kind::Fixed, _) => u.map,
             (Kind::Usual, Order::Hash(_)) => u.hash_map,
             (Kind::Usual, Order::Put) => u.linked_map,
-            (Kind::Usual, Order::Sorted) => match point(&m.borrow()) {
-                Some(_) => table().full(POINT),
-                None => u.tree_map,
-            },
+            (Kind::Usual, Order::Sorted) => u.tree_map,
+            (Kind::Point, _) => table().full(POINT),
             _ => table().full(v.class_name()),
         },
         V::Set(s) => match (s.kind(), s.borrow().order()) {
@@ -703,7 +701,11 @@ fn wrong_type(m: &Member, types: &[Ty]) -> EsError {
         n.rsplit('.').next().unwrap_or_default().to_string()
     };
     let list = |l: &[Ty]| l.iter().map(|t| short(*t)).collect::<Vec<_>>().join(",");
-    let of = short(Ty(m.of, 0));
+    let of = match short(Ty(m.of, 0)) {
+        // (which has it from the class above)
+        s if s == "LongDocValuesField" => "AbstractLongDocValuesField".into(),
+        s => s,
+    };
     let sep = if m.params.is_empty() { "" } else { "," };
     thrown(
         "wrong_method_type_exception",
@@ -722,7 +724,7 @@ pub fn get(run: &mut Run, v: &V, name: &Rc<str>, site: Option<&Site>) -> EsResul
     match v {
         V::Null => return Err(null_def(name)),
         // (no map has such a getter but `isEmpty`)
-        V::Map(m) if &**name != "empty" && !is_point(m) => return Ok(entry(m, &Key::Str(name.clone()))),
+        V::Map(m) if &**name != "empty" && !is_point(m) => return entry(m, &Key::Str(name.clone())),
         V::Doc(d) if &**name != "empty" => return doc_field(d, name),
         V::Arr(l, _) if &**name == "length" => return Ok(V::I32(l.borrow().len() as i32)),
         V::Arr(..) => return kept_get(run, v, name),
@@ -745,7 +747,7 @@ pub fn get(run: &mut Run, v: &V, name: &Rc<str>, site: Option<&Site>) -> EsResul
         return lib::method(run, v, m, &[], false);
     }
     match v {
-        V::Map(m) => Ok(entry(m, &Key::Str(name.clone()))),
+        V::Map(m) => entry(m, &Key::Str(name.clone())),
         V::Doc(d) => doc_field(d, name),
         _ if is(v, usual().list) => match name.parse::<i32>() {
             Ok(i) => at(run, v, &V::I32(i)),
@@ -762,7 +764,7 @@ pub fn get(run: &mut Run, v: &V, name: &Rc<str>, site: Option<&Site>) -> EsResul
 }
 
 fn is_point(m: &Shared<Table<V>>) -> bool {
-    m.borrow().order() == Order::Sorted && point(&m.borrow()).is_some()
+    m.kind() == Kind::Point
 }
 
 fn kept_get(run: &mut Run, v: &V, name: &Rc<str>) -> EsResult<V> {
@@ -778,8 +780,10 @@ fn kept_get(run: &mut Run, v: &V, name: &Rc<str>) -> EsResult<V> {
 }
 
 /// The value of `k` in the map `m`.
-pub fn entry(m: &Shared<Table<V>>, k: &Key) -> V {
-    m.borrow().at(k).cloned().unwrap_or(V::Null)
+pub fn entry(m: &Shared<Table<V>>, k: &Key) -> EsResult<V> {
+    let m = m.borrow();
+    m.takes(k, false)?;
+    Ok(m.at(k).cloned().unwrap_or(V::Null))
 }
 
 pub fn unseen(name: &str) -> EsError {
@@ -871,7 +875,7 @@ pub fn indexed(v: &V, i: &V, ty: Ty, kept: bool) -> EsResult<()> {
 /// `v[i]`
 pub fn at(run: &mut Run, v: &V, i: &V) -> EsResult<V> {
     match v {
-        V::Map(m) => Ok(entry(m, &i.key()?)),
+        V::Map(m) => entry(m, &i.key()?),
         V::List(l) => {
             let i = index_of(run, i)?;
             let l = l.borrow();
@@ -922,6 +926,7 @@ pub fn put(run: &mut Run, v: &V, key: &V, x: V, named: bool, var: bool) -> EsRes
             m.open()?;
             grown(m.borrow().len(), "map")?;
             let key = key.key()?;
+            m.borrow().takes(&key, true)?;
             host::ctx_put(run, m, &key, &x)?;
             let mut m = m.putting(v.alone(var), [&x])?;
             m.insert(key, x);

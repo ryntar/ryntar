@@ -2721,10 +2721,12 @@ fn validate(def: &J) -> EsResult<()> {
                     crate::painless::compile(c, &crate::painless::context::CONDITION)?;
                 }
                 Some(def @ J::Object(o)) => {
-                    let known = ["source", "id", "params", "lang", "options"];
-                    if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
-                        return Err(EsError::x_content(format!("[script] unknown field [{k}]")));
-                    }
+                    crate::painless::shape(def).map_err(|mut e| {
+                        // (it is written anew before it is read)
+                        e.at = None;
+                        e.reason = e.reason.replace("{pos}", "1:2");
+                        e
+                    })?;
                     if !o.contains_key("id") {
                         crate::painless::parse(def, &crate::painless::context::CONDITION)?;
                     }

@@ -91,7 +91,7 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             if name == "hamming" && *elem == 0 {
                 return Err(wrong("hamming distance is only supported for byte or bit vectors"));
             }
-            V::Num(between(name, v, &q))
+            V::Num(between(name, v, &q, *elem != 0))
         }
         "decayNumericLinear" | "decayNumericExp" | "decayNumericGauss" => {
             let d = (num(4) - num(0)).abs() - num(2);
@@ -140,11 +140,15 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
 }
 
 /// The curve of a decay function `distance` from the origin.
-fn decayed(name: &str, distance: f64, scale: f64, decay: f64) -> f64 {
+pub(crate) fn decayed(name: &str, distance: f64, scale: f64, decay: f64) -> f64 {
     match name {
         n if n.ends_with("Linear") => {
             let s = scale / (1.0 - decay);
-            ((s - distance) / s).max(0.0)
+            // (no number stays none, as `Math.max` has it)
+            match (s - distance) / s {
+                x if x.is_nan() => x,
+                x => x.max(0.0),
+            }
         }
         n if n.ends_with("Exp") => (decay.ln() / scale * distance).exp(),
         _ => (0.5 * distance * distance / (0.5 * scale * scale / decay.ln())).exp(),
@@ -219,7 +223,7 @@ pub fn point_of(lat: f64, lon: f64) -> V {
     let mut t = Table::new(Order::Sorted);
     t.insert("lat", V::Num(lat));
     t.insert("lon", V::Num(lon));
-    V::map(t)
+    V::Map(Shared::new(t).of_kind(Kind::Point))
 }
 
 /// `field('f')`
@@ -355,9 +359,16 @@ pub fn floats(v: &[f32]) -> EsResult<V> {
 }
 
 /// A function of two vectors.
-pub fn between(name: &str, a: &[f32], b: &[f32]) -> f64 {
+pub fn between(name: &str, a: &[f32], b: &[f32], bytes: bool) -> f64 {
     let pairs = a.iter().zip(b);
+    let sum = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| *a as i32 * *b as i32).sum::<i32>();
     match name {
+        // (sums of whole numbers, and lengths in single precision)
+        "dotProduct" if bytes => sum(a, b) as f64,
+        "cosineSimilarity" if bytes => {
+            let len = |v: &[f32]| (sum(v, v) as f64).sqrt() as f32;
+            sum(a, b) as f64 / (len(b) * len(a)) as f64
+        }
         "dotProduct" => pairs.fold(0f32, |s, (a, b)| s + a * b) as f64,
         "l1norm" | "l1Norm" => pairs.fold(0f64, |s, (a, b)| s + (a - b).abs() as f64),
         "l2norm" | "l2Norm" => (pairs.fold(0f32, |s, (a, b)| s + (a - b) * (a - b)) as f64).sqrt(),
@@ -446,6 +457,7 @@ fn found(doc: &V, path: &str) -> Option<(Shared<Table<V>>, String)> {
     let mut at = m.clone();
     let mut rest = path;
     while let Some((head, tail)) = rest.split_once('.') {
+        super::must(super::work_checked(1 + head.len() / PIECE));
         let next = match at.borrow().get(head) {
             Some(V::Map(m)) => m.clone(),
             // (what is left may be a name with points)
@@ -465,6 +477,7 @@ fn made_for(doc: &V, path: &str) -> EsResult<(Shared<Table<V>>, String)> {
     let V::Map(m) = doc else { return Err(coll::null()) };
     let mut at = m.clone();
     let parts: Vec<&str> = path.split('.').collect();
+    copied(parts.len())?;
     for (i, p) in parts[..parts.len() - 1].iter().enumerate() {
         let there = at.borrow().get(p).cloned();
         let next = match there {
@@ -472,6 +485,9 @@ fn made_for(doc: &V, path: &str) -> EsResult<(Shared<Table<V>>, String)> {
             None | Some(V::Null) => {
                 let new = Shared::new(Table::hashed());
                 grown(at.borrow().len(), "map")?;
+                stack()?;
+                made(size_of::<Table<V>>() + STR + p.len());
+                check_made()?;
                 at.changing()?.insert(Key::from(*p), V::Map(new.clone()));
                 new
             }
@@ -937,7 +953,7 @@ pub fn processor(name: &str, a: &[V]) -> EsResult<Option<V>> {
                         return Err(wrong("cannot add non-map fields to root of document"));
                     };
                     grown(m.borrow().len() + new.borrow().len(), "map")?;
-                    new.borrow().pour(&mut *m.changing()?);
+                    new.borrow().pour(&mut *m.changing()?)?;
                     V::Null
                 }
                 _ => return Err(thrown("null_pointer_exception", NO_REASON)),

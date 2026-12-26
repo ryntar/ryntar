@@ -1674,6 +1674,16 @@ impl Checker<'_> {
             of
         };
         let (k, out) = if ty.is_def() {
+            // (what `field('f')` is may have what some field has)
+            if let (Xk::Host("field", _), false) = (&of.k, self.free) {
+                let field = t.full("org.elasticsearch.script.field.Field");
+                if !t.below(field, name, n, self.mask) {
+                    return Err(Fault::illegal(
+                        format!("member method [{}, {name}/{n}] not found", field.name()),
+                        at,
+                    ));
+                }
+            }
             let (args, types) = self.loose(args)?;
             (
                 Xk::CallDef(boxed(of), name.clone(), args, types, Site::default()),

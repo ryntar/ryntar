@@ -28,6 +28,7 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     }
     let def = body.get("script").filter(|s| !s.is_null());
     let def = def.ok_or_else(|| EsError::illegal("Required [script]"))?;
+    shape(def).map_err(|e| EsError::wrapped(e, &format!("[{of}] failed to parse field [script]")))?;
     let name = body["context"].as_str().unwrap_or("painless_test");
     let context = context_of(name).ok_or_else(|| {
         let mut e = EsError::x_content(format!("Failed to build [{of}] after last required field arrived"));

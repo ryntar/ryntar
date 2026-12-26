@@ -48,6 +48,7 @@ pub use context::Context;
 pub use fault::thrown;
 pub use frozen::{written, Frozen};
 pub use held::{Holds, Kind, Known, Shared, Watch};
+pub(crate) use host::decayed;
 pub use host::{of_field, point_of, vector_value};
 pub use num::float_text;
 pub use run::Room;
@@ -225,7 +226,18 @@ impl Vals {
         }
     }
     fn at(&self, i: usize) -> V {
-        self.0 .0.value(self.1, i)
+        let v = self.0 .0.value(self.1, i);
+        if self.2 != Read::Field {
+            return v;
+        }
+        // (a field gives its values as it has them, `doc` as `long` and `double`)
+        match (self.0 .0.classes(self.1).1.rsplit('.').next(), v) {
+            (Some("IntegerDocValuesField"), V::Int(n)) => V::I32(n as i32),
+            (Some("ShortDocValuesField"), V::Int(n)) => V::I16(n as i16),
+            (Some("ByteDocValuesField"), V::Int(n)) => V::I8(n as i8),
+            (Some("FloatDocValuesField" | "HalfFloatDocValuesField"), V::Num(x)) => V::F32(x as f32),
+            (_, v) => v,
+        }
     }
     pub fn list(&self) -> Vec<V> {
         (0..self.len()).map(|i| self.at(i)).collect()
@@ -319,6 +331,53 @@ impl JavaRandom {
 
     fn long(&self) -> i64 {
         ((self.next(32) as i64) << 32).wrapping_add(self.next(32) as i64)
+    }
+
+    /// (as `RandomSupport.boundedNextInt` does it)
+    fn int_between(&self, from: i32, to: i32) -> i32 {
+        let mut r = self.next(32);
+        let n = to.wrapping_sub(from);
+        let m = n.wrapping_sub(1);
+        if n & m == 0 {
+            return (r & m).wrapping_add(from);
+        }
+        if n > 0 {
+            loop {
+                let u = (r as u32 >> 1) as i32;
+                r = u % n;
+                if u.wrapping_add(m).wrapping_sub(r) >= 0 {
+                    return r.wrapping_add(from);
+                }
+                r = self.next(32);
+            }
+        }
+        while r < from || r >= to {
+            r = self.next(32);
+        }
+        r
+    }
+
+    fn long_between(&self, from: i64, to: i64) -> i64 {
+        let mut r = self.long();
+        let n = to.wrapping_sub(from);
+        let m = n.wrapping_sub(1);
+        if n & m == 0 {
+            return (r & m).wrapping_add(from);
+        }
+        if n > 0 {
+            loop {
+                let u = (r as u64 >> 1) as i64;
+                r = u % n;
+                if u.wrapping_add(m).wrapping_sub(r) >= 0 {
+                    return r.wrapping_add(from);
+                }
+                r = self.long();
+            }
+        }
+        while r < from || r >= to {
+            r = self.long();
+        }
+        r
     }
 
     fn double(&self) -> f64 {
@@ -525,6 +584,11 @@ impl V {
                 .map(J::Number)
                 .unwrap_or_else(|| J::String(crate::util_fmt::java_double_string(*x))),
             V::Str(s) => J::String(s.to_string()),
+            V::Arr(l, t) if t.item().prim() == Some(types::Prim::Byte) => {
+                let l = l.borrow();
+                let bytes: Vec<u8> = l.iter().map(|v| num::int(v).unwrap_or(0) as u8).collect();
+                J::String(crate::auth::base64_encode(&bytes))
+            }
             V::List(l) | V::Arr(l, _) => J::Array(l.borrow().iter().map(V::json).collect()),
             V::View(..) => J::Array(self.viewed().iter().map(V::json).collect()),
             V::Map(m) => J::Object(m.borrow().iter().map(|(k, v)| (key_text(k), v.json())).collect()),
@@ -611,12 +675,12 @@ impl V {
                 stack()?;
                 copied_map(&m.borrow())?;
                 let m = m.borrow();
-                let all = m.all().map(|(k, v)| Ok((k.clone(), v.key()?)));
+                let all = m.as_they_came().map(|(k, v)| Ok((k.clone(), v.key()?)));
                 Key::map(all.collect::<EsResult<_>>()?).fits()?
             }
             V::Set(s) => {
                 copied_map(&s.borrow())?;
-                Key::set(s.borrow().all().map(|(k, _)| k.clone()).collect()).fits()?
+                Key::set(s.borrow().as_they_came().map(|(k, _)| k.clone()).collect()).fits()?
             }
             V::Obj(o) if o.borrow().is_value() => Key::Obj(o.clone()),
             V::Entry(e) => {
@@ -669,7 +733,10 @@ impl V {
                 copied_map(&m.borrow())?;
                 self.viewed()
             }
-            V::Vals(d) => d.list(),
+            V::Vals(d) => {
+                work_checked(d.len())?;
+                d.list()
+            }
             V::Obj(o) => match &*o.borrow() {
                 misc::Obj::Vector(v, _) => v.iter().map(|x| V::F32(*x)).collect(),
                 _ => return Ok(None),
@@ -737,7 +804,12 @@ impl V {
     /// The document of a condition: neither it nor anything in it can be changed.
     pub fn sealed(self) -> V {
         let mut todo = vec![self.clone()];
+        let mut seen = rustc_hash::FxHashSet::default();
         while let Some(v) = todo.pop() {
+            work(1);
+            if v.home().is_some_and(|p| !seen.insert(p)) {
+                continue;
+            }
             match &v {
                 V::List(l) => drop(l.clone().of_kind(Kind::Ingest)),
                 V::Map(m) => drop(m.clone().of_kind(Kind::Ingest)),
@@ -864,7 +936,7 @@ impl V {
                 Kind::Heap => "java.util.PriorityQueue",
                 _ => "java.util.ArrayList",
             },
-            V::Map(m) if m.borrow().order() == Order::Sorted && point(&m.borrow()).is_some() => POINT,
+            V::Map(m) if m.kind() == Kind::Point => POINT,
             V::Map(m) => match (m.kind(), m.borrow().order()) {
                 (Kind::Fixed, _) => "java.util.Collections$UnmodifiableMap",
                 (Kind::Hashtable, _) => "java.util.Hashtable",
@@ -977,7 +1049,7 @@ impl V {
                 }
                 out.push(']');
             }
-            V::Map(m) if m.borrow().order() == Order::Sorted && point(&m.borrow()).is_some() => {
+            V::Map(m) if m.kind() == Kind::Point => {
                 let (lat, lon) = point(&m.borrow()).unwrap_or_default();
                 let of = crate::util_fmt::java_double_string;
                 out.push_str(&format!("{}, {}", of(lat), of(lon)));
@@ -1086,7 +1158,7 @@ fn printed(s: &str) -> usize {
     s.len() + 2 + s.bytes().map(more).sum::<usize>()
 }
 
-/// A `geo_point`: a script reads it as a sorted map, which no other value it is given is, and prints it as Java does.
+/// The `lat` and `lon` of a map.
 fn point(m: &Table<V>) -> Option<(f64, f64)> {
     let of = |k: &str| m.at(&Key::Str(k.into())).and_then(as_f64);
     (m.len() == 2).then(|| of("lat").zip(of("lon"))).flatten()
@@ -1165,9 +1237,12 @@ fn stack_low() -> bool {
     rdb_common::thread::stack_left() < SPARE
 }
 
-/// The limits on the depth say how tall a script is; whether the stack of the thread holds that is looked at.
+/// The limits on the depth say how tall a script is; whether the stack of the thread holds that is looked at. Whoever goes
+/// from a value to those in it asks here for each: so each visit counts, also of one that is empty or was visited before
+/// (one that is in another twice, and this again in another twice... is small, but takes long to go over).
 #[inline]
 fn stack() -> EsResult<()> {
+    work_checked(1)?;
     if stack_low() {
         return Err(fault::thrown(OVERFLOW, fault::NO_REASON));
     }
@@ -1197,12 +1272,14 @@ struct Counted(u64, usize);
 
 impl Counted {
     fn new() -> Counted {
+        RUNS.set(RUNS.get() + 1);
         Counted(WORK.replace(0), MADE.replace((0, MADE.get().1)).0)
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
+        RUNS.set(RUNS.get() - 1);
         WORK.set(self.0);
         MADE.set((self.1, MADE.get().1));
     }
@@ -1403,6 +1480,8 @@ const PIECE: usize = 16;
 thread_local! {
     /// Work of the script under way that its steps do not show.
     static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The scripts under way, one for the other.
+    static RUNS: Cell<u32> = const { Cell::new(0) };
     /// Statements of all scripts this thread ran.
     static DONE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1572,6 +1651,7 @@ fn wrote(n: usize) {
     must(check_made());
 }
 
+#[inline]
 fn work(n: usize) {
     // (also what is done one by one, a value in another, is looked at: only so can it be stopped where there is no limit)
     let steps = WORK.with(|w| {
@@ -1584,10 +1664,12 @@ fn work(n: usize) {
     }
 }
 
-/// [`work`], or an error once a script may do no more.
+/// [`work`], or an error once a script may do no more. (Outside of a run nothing says where the work of one began: the
+/// clock ends it.)
+#[inline]
 fn work_checked(n: usize) -> EsResult<()> {
     work(n);
-    if WORK.with(|w| w.get()) / WORK_PER_STEP > limits().steps {
+    if WORK.with(|w| w.get()) / WORK_PER_STEP > limits().steps && RUNS.get() > 0 {
         return Err(thrown(
             "painless_error",
             "The maximum number of statements that can be executed in a loop has been reached.",
@@ -1754,8 +1836,106 @@ impl Updates {
     }
 }
 
-/// What [`crate::api::Server::script_def`] adds to a script it took from the stored ones.
+/// What [`crate::api::Server::script_def`] adds to a script it took from the stored ones, for the nodes that run it. (A
+/// client has no such word: see [`from_client`].)
 pub const STORED: &str = "__stored";
+
+/// Refuses what only [`crate::api::Server::script_def`] says of a script, wherever in the part `v` of a request of a client
+/// one is. (What is a script otherwise is looked at where it is read.)
+pub fn from_client(v: &J) -> EsResult<()> {
+    match v {
+        J::Object(o) => o.iter().try_for_each(|(k, v)| {
+            if k == "params" {
+                return Ok(());
+            }
+            let script = k == "script" || k.ends_with("_script");
+            if script && v.get(STORED).is_some() {
+                shape(v)?;
+            }
+            from_client(v)
+        }),
+        J::Array(a) => a.iter().try_for_each(from_client),
+        _ => Ok(()),
+    }
+}
+
+/// Whether a client may write a script so, in the words of Elasticsearch.
+pub fn shape(def: &J) -> EsResult<()> {
+    let J::Object(o) = def else { return Ok(()) };
+    let mut said = false;
+    for (k, v) in o {
+        let fits = match k.as_str() {
+            "source" | "inline" => v.is_string() || v.is_object(),
+            "id" | "stored" | "lang" => v.is_string(),
+            "params" | "options" => v.is_object(),
+            _ => {
+                let near =
+                    crate::query::did_you_mean(k, &["source", "inline", "id", "stored", "lang", "params", "options"]);
+                return Err(EsError::x_content(format!("[{{pos}}] [script] unknown field [{k}]{near}")).at_key(k));
+            }
+        };
+        if !fits {
+            let token = crate::vectors::token_name(v);
+            let why = format!("[{{pos}}] [script] {k} doesn't support values of type: {token}");
+            return Err(EsError::x_content(why).at_value(k));
+        }
+        if matches!(k.as_str(), "source" | "inline" | "id" | "stored") {
+            if said {
+                let why = EsError::illegal("must only use one of [source, id] when specifying a script");
+                let mut e = EsError::x_content(format!("[{{pos}}] [script] failed to parse field [{k}]"));
+                e.extra.push(("caused_by".into(), J::Object(why.cause())));
+                return Err(e.at_value(k));
+            }
+            said = true;
+        }
+    }
+    let options = o.get("options").and_then(J::as_object).filter(|o| !o.is_empty());
+    let kept = o.contains_key("id") || o.contains_key("stored");
+    if kept && o.contains_key("lang") {
+        return Err(EsError::illegal("illegally specified <lang> for a stored script"));
+    }
+    if kept && options.is_some() {
+        return Err(EsError::illegal(
+            "field [options] cannot be specified using a stored script",
+        ));
+    }
+    if options.is_some_and(|o| o.len() > 1 || !o.contains_key("content_type")) {
+        let said = V::from_json(&o["options"]).text()?;
+        return Err(EsError::illegal(format!("illegal compiler options [{said}] specified")));
+    }
+    // (such a source is a template)
+    let kind = match (options, o.get("source").or(o.get("inline"))) {
+        (Some(o), _) => o["content_type"].as_str().unwrap_or_default().to_string(),
+        (None, Some(J::Object(_))) => "application/json;charset=utf-8".into(),
+        _ => return Ok(()),
+    };
+    if o.get("lang").and_then(J::as_str).is_some_and(|l| l != "painless") {
+        return Ok(());
+    }
+    let src = match o.get("source").or(o.get("inline")) {
+        Some(J::String(s)) => s.clone(),
+        v => v.map(J::to_string).unwrap_or_default(),
+    };
+    let mut e = EsError::new(
+        400,
+        "general_script_exception",
+        format!("Failed to compile inline script [{src}] using lang [painless]"),
+    );
+    let why = format!("Unrecognized compile-time parameter(s): {{content_type={kind}}}");
+    e.extra
+        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+    Err(e)
+}
+
+/// [`shape`] where Elasticsearch has read the request into a map before (`Script.parse(Object)`).
+pub fn shape_in_map(def: &J) -> EsResult<()> {
+    const KNOWN: [&str; 7] = ["source", "inline", "id", "stored", "lang", "params", "options"];
+    let mut keys = def.as_object().into_iter().flat_map(|o| o.keys());
+    match keys.find(|k| !KNOWN.contains(&k.as_str()) && *k != STORED) {
+        Some(k) => Err(EsError::new(400, "parse_exception", format!("Unsupported field [{k}]"))),
+        None => Ok(()),
+    }
+}
 
 /// As [`parse`] or [`parsed_kept`], as the script is stored or not; the program is kept too.
 pub fn parsed_for(def: &J, context: &'static Context) -> EsResult<(Rc<Program>, J)> {
@@ -1802,6 +1982,9 @@ fn source_of(def: &J) -> EsResult<(&str, J)> {
     Ok(match def {
         J::String(s) => (s.as_str(), J::Object(Map::new())),
         J::Object(o) => {
+            if !o.contains_key(STORED) {
+                shape(def)?;
+            }
             if let Some(lang) = o.get("lang").and_then(|x| x.as_str()) {
                 if lang != "painless" {
                     return Err(EsError::illegal(format!("script_lang not supported [{lang}]")));
@@ -1819,7 +2002,14 @@ fn source_of(def: &J) -> EsResult<(&str, J)> {
                 o.get("params").cloned().unwrap_or(J::Object(Map::new())),
             )
         }
-        _ => return Err(EsError::parsing("[script] malformed")),
+        J::Array(_) | J::Null => {
+            let token = crate::vectors::token_name(def);
+            return Err(EsError::parsing(format!("Unknown key for a {token} in [script].")));
+        }
+        _ => {
+            let why = "[{pos}] [script] Expected START_OBJECT but was: END_OBJECT";
+            return Err(EsError::x_content(why).at_value("script"));
+        }
     })
 }
 
@@ -1851,32 +2041,220 @@ mod tests {
 
     /// Two that have the same in them twice, a hundred levels deep, are more than anyone can go over: also where a script
     /// has no limit of steps, each way through them ends with the request.
+    /// One in another twice, a hundred times over, takes no memory and is not deep: whatever goes over the values in a value
+    /// ends by the limit of the script, or with the request where there is none.
     #[test]
     fn what_a_script_goes_over_ends_with_the_request() {
-        for more in [
-            "o = [o, o]",
-            "o = new AbstractMap.SimpleEntry(o, o)",
-            "o = ['a': o, 'b': o]",
-            "o = Optional.of([o, o])",
-        ] {
-            for done in [
-                "o.hashCode()",
-                "o == q",
-                "o.equals(q)",
-                "[o].contains(q)",
-                "[o].indexOf(q)",
-                "Objects.equals(o, q)",
-            ] {
-                let made = |x: &str| format!("o = 1; for (int i = 0; i < 100; i++) {{ {more} }} {x}");
-                let p = tried(&format!("def o; {} {} return {done}", made("def q = o;"), made(""))).unwrap();
-                let _wide = widened(WIDE);
-                let t = std::time::Instant::now();
-                let end = t + std::time::Duration::from_millis(100);
-                let out = crate::util::finished_by(end, || p.run(vec![]).map(|v| v.to_json()));
-                assert!(out.is_none_or(|r| r.is_err()), "{more} {done}");
-                assert!(t.elapsed().as_secs() < 20, "{more} {done}: {:?}", t.elapsed());
+        use std::time::{Duration, Instant};
+        let shapes = [
+            ("1", "o = [o, o]"),
+            ("[]", "o = [o, o]"),
+            ("1", "o = new AbstractMap.SimpleEntry(o, o)"),
+            ("1", "o = ['a': o, 'b': o]"),
+            ("[:]", "o = ['a': o, 'b': o]"),
+            ("[:]", "o = ['a': o, 'b': o].values()"),
+            ("1", "o = Optional.of([o, o])"),
+            ("new Object[]{}", "o = new Object[]{o, o}"),
+            ("new Object[]{1}", "o = new Object[]{o, o}"),
+            ("new int[0]", "o = new Object[]{o, o}"),
+            ("[]", "o = new Object[]{[o, o]}"),
+            ("[]", "o = new ArrayDeque([o, o])"),
+        ];
+        let ops = [
+            "o.hashCode()",
+            "o == q",
+            "o.equals(q)",
+            "[o].contains(q)",
+            "[o].indexOf(q)",
+            "Objects.equals(o, q)",
+            "Objects.deepEquals(o, q)",
+            "Objects.hashCode(o)",
+            "Objects.hash(new Object[]{o})",
+            "Arrays.deepHashCode(new Object[]{o})",
+            "Arrays.deepEquals(new Object[]{o}, new Object[]{q})",
+            "Arrays.deepToString(new Object[]{o})",
+            "Collections.frequency([o], q)",
+            "new HashSet().add(o)",
+            "[:].containsKey(o)",
+            "o.toString()",
+            "String.valueOf(o)",
+            "'' + o",
+            "[1].add(o)",
+            "q.equals(o) || [o, q].hashCode() == 1",
+            "[o, q].stream().distinct().count()",
+            "o",
+        ];
+        for (first, more) in shapes {
+            for done in ops {
+                let made = |x: &str| format!("o = {first}; for (int i = 0; i < 60; i++) {{ {more} }} {x}");
+                let src = format!("def o; {} {} return {done}", made("def q = o;"), made(""));
+                let p = tried(&src).unwrap();
+                for wide in [false, true] {
+                    let _wide = wide.then(|| widened(WIDE));
+                    let t = Instant::now();
+                    let end = t + Duration::from_millis(if wide { 30 } else { 60_000 });
+                    let out = crate::util::finished_by(end, || p.run(vec![]).and_then(|v| v.checked_json()));
+                    // (an array is equal to itself only, and has no text)
+                    let ends = out.is_none() || t.elapsed().as_millis() < 5_000;
+                    assert!(ends && t.elapsed().as_secs() < 20, "{src} {wide}: {:?}", t.elapsed());
+                }
             }
         }
+    }
+
+    /// Much is done in one step with many entries, whatever the order they go in.
+    #[test]
+    fn what_goes_out_of_a_large_one_takes_as_long_as_it_is() {
+        let t = std::time::Instant::now();
+        let fill = "for (int i = 0; i < 100000; i++) { x.put(i, i) }";
+        let set = "for (int i = 0; i < 100000; i++) { x.add(i) }";
+        for class in ["HashMap", "LinkedHashMap", "TreeMap"] {
+            for done in [
+                "x.keySet().removeIf(y -> true)",
+                "x.values().removeIf(y -> true)",
+                "x.entrySet().removeIf(y -> true)",
+                "x.keySet().removeIf(y -> y < 99999); if (x.size() != 1 || !x.containsKey(99999)) { return 0 } x.remove(99999)",
+                "for (def i = x.keySet().iterator(); i.hasNext();) { i.next(); i.remove() } int z = 0",
+                "for (def i = x.entrySet().iterator(); i.hasNext();) { i.next(); i.remove() } int z = 0",
+                "for (int i = 0; i < 100000; i++) { x.remove(i) } int z = 0",
+            ] {
+                let v = value(&format!("def x = new {class}(); {fill} {done}; return x.isEmpty()"));
+                assert_eq!(v, json!(true), "{class} {done}");
+            }
+        }
+        for class in ["HashSet", "LinkedHashSet", "TreeSet"] {
+            for done in [
+                "x.removeIf(y -> true)",
+                "def y = new ArrayList(x); x.removeAll(y)",
+                "x.retainAll([-1])",
+                "for (def i = x.iterator(); i.hasNext();) { i.next(); i.remove() } int z = 0",
+            ] {
+                let v = value(&format!("def x = new {class}(); {set} {done}; return x.isEmpty()"));
+                assert_eq!(v, json!(true), "{class} {done}");
+            }
+        }
+        let polled =
+            "int n = 0; while (!x.isEmpty()) { if (x.pollFirst() != n++) { return false } } return n == 100000";
+        assert_eq!(value(&format!("def x = new TreeSet(); {set} {polled}")), json!(true));
+        let asked = "for (int i = 0; i < 100000; i++) { if (x.firstKey() != 0 || x.lastKey() != 99999) { return i } } \
+                     return x.floorKey(100001) + x.ceilingKey(-5)";
+        assert_eq!(value(&format!("def x = new TreeMap(); {fill} {asked}")), json!(99999));
+        assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+    }
+
+    /// After some went, the others are as they came, and in the order of Java.
+    #[test]
+    fn what_stays_keeps_its_order() {
+        for (class, wanted) in [
+            ("LinkedHashMap", "{q=1, b=2, x=4, a=5, c=9, q2=7}"),
+            ("HashMap", "{q=1, a=5, q2=7, b=2, c=9, x=4}"),
+            ("TreeMap", "{a=5, b=2, c=9, q=1, q2=7, x=4}"),
+        ] {
+            let src = format!(
+                "def m = new {class}(); m.put('q', 1); m.put('z', 0); m.put('b', 2); m.put('c', 3); m.put('x', 4); \
+                 m.put('a', 5); m.remove('z'); m.remove('c'); m.put('c', 9); m.put('q2', 7); m.remove('none'); \
+                 def n = new {class}(m); n.keySet().removeIf(k -> k == 'q9'); \
+                 if (m.toString() != n.toString() || !m.equals(n) || m.hashCode() != n.hashCode()) {{ return 'copy' }} \
+                 return m.toString()"
+            );
+            let src = src.replace("new TreeMap(m)", "new TreeMap(); n.putAll(m)");
+            assert_eq!(value(&src), json!(wanted), "{class}");
+        }
+        // (against one that moves all that stays: any order of puts and removals)
+        let mut rnd = 12345u64;
+        let mut next = |n: u64| {
+            rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rnd >> 33) % n
+        };
+        for order in [Order::Put, Order::Hash(16), Order::Sorted] {
+            let mut t: Table<u64> = Table::new(order);
+            let mut all: Vec<(i32, u64)> = Vec::new();
+            for n in 0..4000 {
+                let k = next(60) as i32;
+                match next(if n % 1000 < 500 { 3 } else { 2 }) {
+                    0 => {
+                        let old = all.iter().position(|x| x.0 == k).map(|i| all.remove(i).1);
+                        assert_eq!(t.remove(&Key::I32(k)), old);
+                    }
+                    _ => {
+                        match all.iter_mut().find(|x| x.0 == k) {
+                            Some(x) => x.1 = n,
+                            None => all.push((k, n)),
+                        }
+                        t.insert(Key::I32(k), n);
+                    }
+                }
+                if n % 97 == 0 {
+                    t.retain(|k, _| *k != Key::I32(7));
+                    all.retain(|x| x.0 != 7);
+                }
+                let mut wanted = all.clone();
+                if order != Order::Put {
+                    // (the places of so small numbers are their order, as the table has room for all)
+                    wanted.sort_by_key(|x| if order == Order::Sorted { x.0 } else { 0 });
+                }
+                let there: Vec<(i32, u64)> = t
+                    .iter()
+                    .map(|(k, v)| (if let Key::I32(k) = k { *k } else { -1 }, *v))
+                    .collect();
+                match order {
+                    Order::Hash(_) => {
+                        let mut t = Table::new(t.order());
+                        for (k, v) in &all {
+                            t.insert(Key::I32(*k), *v);
+                        }
+                        assert!(there.iter().map(|x| Key::I32(x.0)).eq(t.keys().cloned()), "{n}");
+                    }
+                    _ => assert_eq!(there, wanted, "{n}"),
+                }
+            }
+        }
+    }
+
+    /// What takes long is not counted everywhere; the time is seen all the same, before the next step.
+    #[test]
+    fn a_script_ends_with_its_time_whatever_it_calls() {
+        use std::time::{Duration, Instant};
+        let long = "String s = '\u{e9}'; for (int i = 0; i < 20; i++) { s += s }";
+        for each in [
+            "s.length()",
+            "s.codePointCount(0, s.length())",
+            "s.offsetByCodePoints(0, 1000000)",
+            "s.equalsIgnoreCase(t)",
+            "m.hashCode()",
+            "k.hashCode()",
+            "k.toString()",
+            "tree.firstKey()",
+            "tree.headMap(90000).size()",
+            "r.nextBytes(b)",
+            "s.isEmpty(); s.sha256()",
+            "Character.codePointCount(s, 0, 5)",
+            "m.containsKey(t)",
+            "l.sort(null)",
+        ] {
+            let calls = vec![each; 50].join("; ");
+            let src = format!(
+                "{long} String t = s + ''; def m = [s: 1]; m.put(s, 2); def k = new HashSet(); k.add(s); def l = []; \
+                 def tree = new TreeMap(); for (int i = 0; i < 100000; i++) {{ tree.put(i, i); l.add(-i) }} \
+                 def b = new byte[1000000]; def r = new Random(1); for (int i = 0; i < 1000000; i++) {{ {calls} }} return 1"
+            );
+            let p = tried(&src).unwrap();
+            let _wide = widened(WIDE);
+            let t = Instant::now();
+            let out = crate::util::finished_by(t + Duration::from_millis(1500), || p.run(vec![]));
+            assert!(out.is_none_or(|r| r.is_err()), "{each}");
+            assert!(t.elapsed().as_millis() < 4000, "{each}: {:?}", t.elapsed());
+        }
+        // (what is asked of a long text again and again takes no longer than of a short one)
+        let t = Instant::now();
+        for letter in ["x", "\u{e9}", "\u{1f600}"] {
+            let src = format!(
+                "String s = '{letter}'; for (int i = 0; i < 17; i++) {{ s += s }} int n = 0; \
+                 for (int i = 0; i < s.length(); i++) {{ if (s.charAt(i) == s.charAt(0)) {{ n++ }} }} return n"
+            );
+            assert_eq!(value(&src), json!(1 << 17), "{letter}");
+        }
+        assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
     }
 
     #[test]

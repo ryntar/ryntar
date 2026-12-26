@@ -1,6 +1,9 @@
 //! The maps and sets of a script: their keys, and the order Java goes over them in.
 use super::time::Time;
 use crate::error::EsResult;
+use rdb_common::btree::BTreeSet;
+use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -329,41 +332,96 @@ impl Key {
         }
     }
 
-    /// The order of a `TreeMap`. (Keys of different types cannot be together in one: here they go by type.)
-    pub fn natural(&self, other: &Key) -> std::cmp::Ordering {
+    /// The order of a `TreeMap`. Keys of different types are not together in one ([`Table::takes`]); where they are all the
+    /// same, as another node may say, they go by type: whatever comes, it is an order.
+    pub fn natural(&self, other: &Key) -> Ordering {
         let rank = |k: &Key| match k {
             Key::Null => 0,
             Key::Bool(_) => 1,
-            Key::Int(_) | Key::Big(_) | Key::Num(_) | Key::I32(_) | Key::I16(_) | Key::I8(_) | Key::F32(_) => 2,
-            Key::Char(_) => 6,
-            Key::Map(_) | Key::Set(_) | Key::Obj(_) => 7,
-            Key::Str(_) => 3,
-            Key::Time(_) => 4,
-            Key::List(_) => 5,
+            Key::I8(_) => 2,
+            Key::I16(_) => 3,
+            Key::I32(_) => 4,
+            Key::Int(_) => 5,
+            Key::Big(_) => 6,
+            Key::F32(_) => 7,
+            Key::Num(_) => 8,
+            Key::Char(_) => 9,
+            Key::Str(_) => 10,
+            Key::Time(_) => 11,
+            Key::Obj(_) => 12,
+            Key::List(_) => 13,
+            Key::Map(_) => 14,
+            Key::Set(_) => 15,
         };
-        let num = |k: &Key| match k {
-            Key::Int(i) => *i as f64,
-            Key::I32(i) => *i as f64,
-            Key::I16(i) => *i as f64,
-            Key::I8(i) => *i as f64,
-            Key::F32(b) => f32::from_bits(*b) as f64,
-            Key::Big(u) => *u as f64,
-            Key::Num(b) => f64::from_bits(*b),
-            _ => 0.0,
+        let fraction = |a: f64, b: f64| match (a.is_nan(), b.is_nan()) {
+            (false, false) => a.total_cmp(&b),
+            (a, b) => a.cmp(&b),
         };
         match (self, other) {
-            (Key::Bool(a), Key::Bool(b)) => a.cmp(b),
             (Key::Int(a), Key::Int(b)) => a.cmp(b),
             (Key::I32(a), Key::I32(b)) => a.cmp(b),
+            (Key::Str(a), Key::Str(b)) => {
+                super::work(a.len().min(b.len()) / super::PIECE);
+                super::text::order(a, b)
+            }
+            (Key::Num(a), Key::Num(b)) => fraction(f64::from_bits(*a), f64::from_bits(*b)),
+            (Key::F32(a), Key::F32(b)) => fraction(f32::from_bits(*a) as f64, f32::from_bits(*b) as f64),
+            (Key::Bool(a), Key::Bool(b)) => a.cmp(b),
+            (Key::I16(a), Key::I16(b)) => a.cmp(b),
+            (Key::I8(a), Key::I8(b)) => a.cmp(b),
+            (Key::Big(a), Key::Big(b)) => a.cmp(b),
             (Key::Char(a), Key::Char(b)) => a.cmp(b),
-            (Key::Obj(a), Key::Obj(b)) => a.borrow().order(&b.borrow()).unwrap_or(std::cmp::Ordering::Equal),
-            (Key::Str(a), Key::Str(b)) => super::text::order(a, b),
-            (Key::Time(a), Key::Time(b)) => a.order(b),
-            (a, b) if rank(a) == 2 && rank(b) == 2 => num(a).total_cmp(&num(b)),
-            (a, b) => rank(a).cmp(&rank(b)),
+            (Key::Time(a), Key::Time(b)) => a.variant().cmp(b.variant()).then_with(|| a.order(b)),
+            (Key::Obj(a), Key::Obj(b)) => {
+                let (a, b) = (a.borrow(), b.borrow());
+                (a.class_name().cmp(b.class_name())).then_with(|| a.order(&b).unwrap_or(Ordering::Equal))
+            }
+            (a, b) => rank(a).cmp(&rank(b)).then_with(|| a.java_hash().cmp(&b.java_hash())),
+        }
+    }
+
+    /// Whether a `TreeMap` can have it: it is `Comparable`.
+    fn is_ordered(&self) -> bool {
+        match self {
+            Key::Obj(o) => o.borrow().order(&o.borrow()).is_some(),
+            Key::Null | Key::List(_) | Key::Map(_) | Key::Set(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Whether both are of one class.
+    fn is_like(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Time(a), Key::Time(b)) => a.variant() == b.variant(),
+            (Key::Obj(a), Key::Obj(b)) => a.borrow().class_name() == b.borrow().class_name(),
+            (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
         }
     }
 }
+
+/// A key where [`Key::natural`] puts it.
+#[derive(Clone, Debug)]
+struct Placed(Key);
+
+impl Ord for Placed {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.natural(&other.0)
+    }
+}
+
+impl PartialOrd for Placed {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Placed {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Placed {}
 
 /// The order a map or set is gone over in.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -383,6 +441,16 @@ pub enum Order {
 pub struct Table<T> {
     order: Order,
     m: indexmap::IndexMap<Key, T, foldhash::fast::RandomState>,
+    /// when each came, once they are not in `m` as they came: the last one takes the place of one that is removed
+    came: Option<Came>,
+    /// the keys of a [`Order::Sorted`] one in order, once somebody asked for them
+    sorted: OnceCell<BTreeSet<Placed>>,
+}
+
+#[derive(Clone, Debug)]
+struct Came {
+    of: Vec<u64>,
+    next: u64,
 }
 
 impl<T> Default for Table<T> {
@@ -411,6 +479,8 @@ impl<T> Table<T> {
         Table {
             order,
             m: indexmap::IndexMap::default(),
+            came: None,
+            sorted: OnceCell::new(),
         }
     }
 
@@ -443,12 +513,79 @@ impl<T> Table<T> {
         self.m.contains_key(&Long(n))
     }
 
+    #[inline]
     pub fn at(&self, k: &Key) -> Option<&T> {
-        self.m.get(k)
+        match self.other_of(k) {
+            Some(k) => self.m.get(k),
+            None => self.m.get(k),
+        }
+    }
+
+    /// Whether a sorted one can be asked for `k`, or be given it (`put`): Java compares it with those that are there, and
+    /// has an error where they are of another class.
+    pub fn takes(&self, k: &Key, put: bool) -> EsResult<()> {
+        match self.order {
+            Order::Sorted => self.compares(k, put && self.is_empty()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether it can be compared with the keys of a sorted one, by those that begin with that (`headMap`, `floorKey`).
+    pub fn compared(&self, k: &Key) -> EsResult<()> {
+        self.compares(k, true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compares(&self, k: &Key, first: bool) -> EsResult<()> {
+        use super::{call, fault, thrown, V};
+        const FIRST: &str = "Cannot invoke \"java.lang.Comparable.compareTo(Object)\" because \"k1\" is null";
+        let class = |k: &Key| V::from_key(k).java_name();
+        if matches!(k, Key::Null) {
+            let why = if first { FIRST } else { fault::NO_REASON };
+            return Err(thrown("null_pointer_exception", why));
+        }
+        if !k.is_ordered() {
+            return Err(call::class_cast_name(&class(k), "java.lang.Comparable"));
+        }
+        // (they are all like the first)
+        match self.m.first() {
+            Some((x, _)) if !x.is_like(k) => {
+                let to = match k {
+                    Key::Time(t) => t.compared_as().map(str::to_string),
+                    _ => None,
+                };
+                Err(call::class_cast_name(&class(x), &to.unwrap_or_else(|| class(k))))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The key there is in a sorted one for `k`, if it is not the same: `1.0` and `1.00` are one for a `TreeMap`.
+    #[inline]
+    fn other_of(&self, k: &Key) -> Option<&Key> {
+        match (self.order, k) {
+            (Order::Sorted, Key::Obj(_)) => self.sorted().get(&Placed(k.clone())).map(|p| &p.0),
+            _ => None,
+        }
     }
 
     pub fn insert(&mut self, k: impl Into<Key>, v: T) -> Option<T> {
-        let old = self.m.insert(k.into(), v);
+        let mut k = k.into();
+        if let Some(there) = self.other_of(&k) {
+            k = there.clone();
+        }
+        let placed = self.sorted.get().is_some().then(|| Placed(k.clone()));
+        let old = self.m.insert(k, v);
+        if old.is_none() {
+            if let Some(c) = &mut self.came {
+                c.of.push(c.next);
+                c.next += 1;
+            }
+            if let (Some(all), Some(k)) = (self.sorted.get_mut(), placed) {
+                all.insert(k);
+            }
+        }
         if let Order::Hash(room) = &mut self.order {
             *room = (*room).max(16);
             while self.m.len() as u64 * 4 > *room as u64 * 3 && *room < 1 << 30 {
@@ -472,35 +609,71 @@ impl<T> Table<T> {
 
     /// Its entries for another table: in the order of Java where that decides on their order there. (In a table no smaller
     /// than this one, two of one place were together here too, and are as they came.)
-    pub fn in_place_for<U>(&self, other: &Table<U>) -> Box<dyn Iterator<Item = (&Key, &T)> + '_> {
+    pub fn in_place_for<U>(&self, other: &Table<U>) -> Entries<'_, T> {
         match (self.order, other.order) {
             // (its table will be large enough for all that come, whatever it is now)
-            (Order::Hash(here), Order::Hash(there)) if here <= there.max(grown(self.len())) => Box::new(self.m.iter()),
-            _ => Box::new(self.iter()),
+            (Order::Hash(here), Order::Hash(there)) if here <= there.max(grown(self.len())) => self.as_they_came(),
+            _ => self.iter(),
         }
     }
 
     /// `putAll` into `other`.
-    pub fn pour(&self, other: &mut Table<T>)
+    pub fn pour(&self, other: &mut Table<T>) -> EsResult<()>
     where
         T: Clone,
     {
         other.expect(self.len());
         for (k, v) in self.in_place_for(other) {
+            other.takes(k, true)?;
             other.insert(k.clone(), v.clone());
         }
+        Ok(())
     }
 
+    /// (what stays is not moved: a script may take one after the other out of a large one)
     pub fn remove(&mut self, k: &Key) -> Option<T> {
-        self.m.shift_remove(k)
+        let other = self.other_of(k).cloned();
+        let (i, k, v) = self.m.swap_remove_full(other.as_ref().unwrap_or(k))?;
+        if let Some(all) = self.sorted.get_mut() {
+            all.remove(&Placed(k));
+        }
+        let n = self.m.len();
+        match &mut self.came {
+            _ if n == 0 => self.came = None,
+            Some(c) => drop(c.of.swap_remove(i)),
+            // (the last one, or there is no such order)
+            None if i == n || self.order == Order::Sorted => {}
+            None => {
+                super::work(n);
+                let mut of: Vec<u64> = (0..=n as u64).collect();
+                of.swap_remove(i);
+                self.came = Some(Came { of, next: n as u64 + 1 });
+            }
+        }
+        Some(v)
     }
 
-    pub fn retain(&mut self, f: impl FnMut(&Key, &mut T) -> bool) {
-        self.m.retain(f);
+    pub fn retain(&mut self, mut f: impl FnMut(&Key, &mut T) -> bool) {
+        self.sorted.take();
+        match self.came.take() {
+            None => self.m.retain(f),
+            Some(mut c) => {
+                let mut kept = Vec::with_capacity(c.of.len());
+                self.m.retain(|k, v| {
+                    kept.push(f(k, v));
+                    kept.last() == Some(&true)
+                });
+                let mut kept = kept.into_iter();
+                c.of.retain(|_| kept.next() == Some(true));
+                self.came = Some(c);
+            }
+        }
     }
 
     pub fn clear(&mut self) {
         self.m.clear();
+        self.came = None;
+        self.sorted.take();
     }
 
     /// Everything in it, in no order that means something.
@@ -509,46 +682,90 @@ impl<T> Table<T> {
     }
 
     pub fn drain(&mut self) -> impl Iterator<Item = (Key, T)> + '_ {
+        self.came = None;
+        self.sorted.take();
         self.m.drain(..)
     }
 
-    /// The places of the entries in the order Java goes over them; `None`: as they are.
-    fn places(&self) -> Option<Vec<u32>> {
-        if self.m.len() < 2 {
-            return None;
-        }
-        match self.order {
-            Order::Put => None,
-            Order::Hash(room) => {
-                let mask = room.max(1) - 1;
-                let mut l: Vec<u64> = Vec::with_capacity(self.m.len());
-                for (i, k) in self.m.keys().enumerate() {
-                    let h = k.java_hash() as u32;
-                    l.push((((h ^ (h >> 16)) & mask) as u64) << 32 | i as u64);
-                }
-                l.sort_unstable();
-                Some(l.into_iter().map(|x| x as u32).collect())
-            }
-            Order::Sorted => {
-                let mut l: Vec<u32> = (0..self.m.len() as u32).collect();
-                l.sort_by(
-                    |&a, &b| match (self.m.get_index(a as usize), self.m.get_index(b as usize)) {
-                        (Some((a, _)), Some((b, _))) => a.natural(b),
-                        _ => std::cmp::Ordering::Equal,
-                    },
-                );
-                Some(l)
-            }
-        }
+    /// The keys of a sorted one in their order. (Once made they are kept in it, whatever comes and goes.)
+    fn sorted(&self) -> &BTreeSet<Placed> {
+        self.sorted.get_or_init(|| {
+            super::work(self.m.len().saturating_mul(self.m.len().max(2).ilog2() as usize));
+            self.m.keys().map(|k| Placed(k.clone())).collect()
+        })
+    }
+
+    /// The first key of a sorted one, or the last.
+    pub fn end(&self, first: bool) -> Option<&Key> {
+        let all = self.sorted();
+        let k = if first { all.first() } else { all.last() };
+        k.map(|k| &k.0)
+    }
+
+    /// The keys of a sorted one between two, each with whether it is in itself.
+    pub fn between(&self, from: Option<(Key, bool)>, to: Option<(Key, bool)>) -> impl DoubleEndedIterator<Item = &Key> {
+        use std::ops::Bound;
+        let bound = |of: Option<(Key, bool)>| match of {
+            Some((k, true)) => Bound::Included(Placed(k)),
+            Some((k, false)) => Bound::Excluded(Placed(k)),
+            None => Bound::Unbounded,
+        };
+        // (the library has no answer where there is nothing between them)
+        let nothing = match (&from, &to) {
+            (Some(a), Some(b)) => match a.0.natural(&b.0) {
+                Ordering::Greater => true,
+                Ordering::Equal => !a.1 || !b.1,
+                Ordering::Less => false,
+            },
+            _ => false,
+        };
+        let all = (!nothing).then(|| self.sorted().range((bound(from), bound(to))));
+        all.into_iter().flatten().map(|k| &k.0)
+    }
+
+    /// Everything in it, in the order it was put there. (Those of a sorted one have only their own.)
+    pub fn as_they_came(&self) -> Entries<'_, T> {
+        let Some(c) = &self.came else {
+            return Entries::All(self.m.iter());
+        };
+        super::work(self.m.len());
+        let mut l: Vec<(u64, u32)> = c.of.iter().copied().zip(0..).collect();
+        l.sort_unstable();
+        Entries::Places(l.into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter(), &self.m)
     }
 
     /// Everything in it, in the order of Java.
-    pub fn iter(&self) -> impl Iterator<Item = (&Key, &T)> {
-        let places = self.places();
-        (0..self.m.len()).filter_map(move |i| {
-            let i = places.as_ref().map_or(i, |p| p[i] as usize);
-            self.m.get_index(i)
-        })
+    pub fn iter(&self) -> Entries<'_, T> {
+        if self.m.len() < 2 {
+            return Entries::All(self.m.iter());
+        }
+        match self.order {
+            Order::Put => self.as_they_came(),
+            Order::Sorted => Entries::Sorted(self.sorted().iter(), &self.m),
+            Order::Hash(room) => {
+                let mask = room.max(1) - 1;
+                let place = |k: &Key| {
+                    super::work(1 + k.text_len() / super::PIECE);
+                    let h = k.java_hash() as u32;
+                    (h ^ (h >> 16)) & mask
+                };
+                let places: Vec<u32> = match &self.came {
+                    None => {
+                        let of = self.m.keys().zip(0u64..);
+                        let mut l: Vec<u64> = of.map(|(k, i)| (place(k) as u64) << 32 | i).collect();
+                        l.sort_unstable();
+                        l.into_iter().map(|x| x as u32).collect()
+                    }
+                    Some(c) => {
+                        let of = self.m.keys().zip(&c.of).zip(0u32..);
+                        let mut l: Vec<(u32, u64, u32)> = of.map(|((k, c), i)| (place(k), *c, i)).collect();
+                        l.sort_unstable();
+                        l.into_iter().map(|x| x.2).collect()
+                    }
+                };
+                Entries::Places(places.into_iter(), &self.m)
+            }
+        }
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
@@ -560,11 +777,43 @@ impl<T> Table<T> {
     }
 }
 
+/// See [`Table::iter`].
+pub enum Entries<'a, T> {
+    All(indexmap::map::Iter<'a, Key, T>),
+    Places(std::vec::IntoIter<u32>, &'a indexmap::IndexMap<Key, T, Hashed>),
+    #[allow(private_interfaces)]
+    Sorted(
+        std::collections::btree_set::Iter<'a, Placed>,
+        &'a indexmap::IndexMap<Key, T, Hashed>,
+    ),
+}
+
+impl<'a, T> Iterator for Entries<'a, T> {
+    type Item = (&'a Key, &'a T);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Entries::All(i) => i.next(),
+            Entries::Places(l, m) => m.get_index(l.next()? as usize),
+            Entries::Sorted(l, m) => l.find_map(|k| m.get_key_value(&k.0)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Entries::All(i) => i.size_hint(),
+            Entries::Places(l, _) => l.size_hint(),
+            Entries::Sorted(l, _) => l.size_hint(),
+        }
+    }
+}
+
 impl<T> FromIterator<(Key, T)> for Table<T> {
     fn from_iter<I: IntoIterator<Item = (Key, T)>>(it: I) -> Self {
         Table {
             order: Order::Put,
             m: it.into_iter().collect(),
+            came: None,
+            sorted: OnceCell::new(),
         }
     }
 }

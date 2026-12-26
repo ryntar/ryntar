@@ -1,5 +1,6 @@
 //! Small helpers: name patterns, murmur3 (routing as in ES), time, identifiers.
 use crate::error::{EsError, EsResult};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// Pattern with `*` (and `?`).
 pub fn wildcard(pattern: &str, s: &str) -> bool {
@@ -340,6 +341,71 @@ thread_local! {
     static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Moves on about every [`TICK`] while there is a clock to look at ([`Ticking`]): who compares it with what it was sees
+/// without a count of its own work, which may miss some, that it is time to look.
+static TICKS: AtomicU32 = AtomicU32::new(0);
+const TICK: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The threads that have a clock.
+static CLOCKS: AtomicUsize = AtomicUsize::new(0);
+/// The thread that moves [`TICKS`]; `None`: there could be none (then the counts of [`paced`] and [`Pace`] are all).
+static TICKER: rdb_common::sync::OnceLock<Option<std::thread::Thread>> = rdb_common::sync::OnceLock::new();
+/// It sleeps until it is woken.
+static ASLEEP: AtomicBool = AtomicBool::new(false);
+
+/// Held by a thread as long as it has a clock.
+struct Ticking;
+
+impl Ticking {
+    fn new() -> Ticking {
+        CLOCKS.fetch_add(1, Ordering::SeqCst);
+        let ticker = TICKER.get_or_init(|| {
+            let run = rdb_common::thread::Builder::new().name("ticker".into()).spawn(tick);
+            run.ok().map(|t| t.thread().clone())
+        });
+        // (most of the time it is awake: see [`tick`])
+        if let (true, Some(t)) = (ASLEEP.load(Ordering::SeqCst), ticker) {
+            t.unpark();
+        }
+        Ticking
+    }
+}
+
+impl Drop for Ticking {
+    fn drop(&mut self) {
+        CLOCKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn tick() {
+    // (one request after the other does not wake it each time)
+    const IDLE: u32 = 100;
+    let mut idle = 0;
+    loop {
+        std::thread::sleep(TICK);
+        TICKS.fetch_add(1, Ordering::Relaxed);
+        idle = match CLOCKS.load(Ordering::SeqCst) {
+            0 => idle + 1,
+            _ => 0,
+        };
+        if idle == IDLE {
+            idle = 0;
+            ASLEEP.store(true, Ordering::SeqCst);
+            // (a thread that came before that has not seen it asleep)
+            while CLOCKS.load(Ordering::SeqCst) == 0 {
+                std::thread::park();
+            }
+            ASLEEP.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What the time is for those who only ask whether it went on.
+#[inline(always)]
+pub fn ticks() -> u32 {
+    TICKS.load(Ordering::Relaxed)
+}
+
 /// To look asks the system: not more often than this.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -369,12 +435,23 @@ impl Clock {
                 CLIENT.set(self.0 .2);
             }
         }
-        let _back = Back(Clock(
+        let before = Clock(
             BY.with(|u| u.replace(self.0)),
             STEPS_OF.replace(self.1),
             CLIENT.replace(self.2),
-        ));
+        );
+        let first = !before.is_on() && self.is_on();
+        let _back = Back(before);
+        let _ticking = first.then(|| {
+            // (it has not worked yet)
+            SEEN.set(ticks());
+            Ticking::new()
+        });
         f()
+    }
+
+    fn is_on(&self) -> bool {
+        self.0.is_some() || self.2.is_some()
     }
 
     /// The same work with another end.
@@ -405,6 +482,7 @@ pub fn for_client<T>(only_reads: bool, f: impl FnOnce() -> T) -> T {
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
     // (little work is done whatever the time: it does not count what came before it)
     PACED.set(0);
+    SEEN.set(ticks());
     cut_short(|| Clock::current().until(Some(end)).run(f))
 }
 
@@ -459,28 +537,38 @@ fn look(by: Option<std::time::Instant>, client: Option<u64>) {
 
 thread_local! {
     static PACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`TICKS`] when this thread looked last.
+    static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts the steps of work done in small pieces on this thread, and looks at the clock ([`in_time`]) once in a while.
+/// Counts the steps of work done in small pieces on this thread, and looks at the clock ([`in_time`]) once in a while:
+/// when it went on, and after so many steps.
 #[inline]
 pub fn paced(n: usize) {
-    let n = PACED.get().saturating_add(n);
-    PACED.set(if n < 1 << 14 { n } else { 0 });
-    if n >= 1 << 14 {
+    let (n, now) = (PACED.get().saturating_add(n), ticks());
+    let look = n >= 1 << 14 || SEEN.get() != now;
+    PACED.set(if look { 0 } else { n });
+    if look {
+        SEEN.set(now);
         in_time();
     }
 }
 
-/// Counts the steps of a loop that looks at the clock ([`in_time`]) once in a while.
-#[derive(Default)]
-pub struct Pace(usize);
+/// Counts the steps of a loop that looks at the clock ([`in_time`]) once in a while, as [`paced`] does.
+pub struct Pace(usize, u32);
+
+impl Default for Pace {
+    fn default() -> Self {
+        Pace(0, ticks())
+    }
+}
 
 impl Pace {
     #[inline]
     pub fn step(&mut self, n: usize) {
         self.0 += n;
-        if self.0 >= 1 << 14 {
-            self.0 = 0;
+        if self.0 >= 1 << 14 || self.1 != ticks() {
+            *self = Pace::default();
             in_time();
         }
     }
@@ -1510,6 +1598,28 @@ mod tests {
         assert!(done.is_none() && end.elapsed() < std::time::Duration::from_secs(3));
         // (the threads have nothing of it left)
         (0..64).into_par_iter().for_each(|_| in_time());
+    }
+
+    /// However little is counted for what takes long.
+    #[test]
+    fn the_clock_is_looked_at_as_time_goes_on() {
+        use std::time::{Duration, Instant};
+        for pace in [false, true] {
+            let from = Instant::now();
+            let done = finished_by(from + Duration::from_millis(40), || {
+                let mut p = Pace::default();
+                for _ in 0..3000 {
+                    std::thread::sleep(Duration::from_millis(1));
+                    match pace {
+                        true => p.step(1),
+                        false => paced(1),
+                    }
+                }
+            });
+            assert!(done.is_none() && from.elapsed() < Duration::from_secs(2), "{pace}");
+            // (it goes to sleep when there is nothing to look at, and is woken)
+            std::thread::sleep(Duration::from_millis(1500));
+        }
     }
 
     #[test]

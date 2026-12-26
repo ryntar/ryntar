@@ -219,7 +219,8 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             Op::MovingFn {
                 window: window as usize,
                 shift: v.get("shift").and_then(|x| x.as_i64()).unwrap_or(0),
-                script: BucketScript::parse(script, &context::MOVING_FN)?,
+                script: BucketScript::parse(script, &context::MOVING_FN)
+                    .map_err(|e| EsError::wrapped(e, "[moving_fn] failed to parse field [script]"))?,
             }
         }
         "bucket_selector" => {
@@ -238,7 +239,8 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
                 _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
             };
-            let script = BucketScript::parse(script, &context::BUCKET_SELECTOR)?;
+            let script = BucketScript::parse(script, &context::BUCKET_SELECTOR)
+                .map_err(|e| EsError::wrapped(e, "[bucket_selector] failed to parse field [script]"))?;
             return Ok(Some(Pipe {
                 op: Op::Selector(script),
                 path: String::new(),

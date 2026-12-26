@@ -31,6 +31,13 @@ fn returned(v: V, m: &Member) -> V {
     }
 }
 
+fn hash_keys<T>(t: &Table<T>) -> EsResult<i32> {
+    t.all().try_fold(0i32, |h, (k, _)| {
+        work_checked(1 + k.text_len() / PIECE)?;
+        Ok(h.wrapping_add(k.java_hash()))
+    })
+}
+
 /// `hashCode`, of a value and all that is in it.
 pub fn hash(v: &V) -> EsResult<i32> {
     stack()?;
@@ -47,19 +54,18 @@ pub fn hash(v: &V) -> EsResult<i32> {
             let m = m.borrow();
             let mut h = 0i32;
             for (k, x) in m.all() {
+                work_checked(1 + k.text_len() / PIECE)?;
                 h = h.wrapping_add(k.java_hash() ^ hash(x)?);
             }
             h
         }
         V::Set(s) => {
             let s = s.borrow();
-            work_checked(s.len())?;
-            s.all().fold(0i32, |h, (k, _)| h.wrapping_add(k.java_hash()))
+            hash_keys(&s)?
         }
         V::View(m, Part::Keys) => {
             let m = m.borrow();
-            work_checked(m.len())?;
-            m.all().fold(0i32, |h, (k, _)| h.wrapping_add(k.java_hash()))
+            hash_keys(&m)?
         }
         V::Entry(e) => {
             let e = e.borrow();
@@ -82,9 +88,10 @@ pub fn array_of(class: &str, l: Vec<V>) -> V {
 
 /// Calls the method `m` of `v`; its arguments are of the types it wants. `var`: `v` is what a variable holds.
 pub fn method(run: &mut Run, v: &V, m: &Member, a: &[V], var: bool) -> EsResult<V> {
+    run.look();
     // (what is done for every row of a segment is not looked for among all the names)
     match (v, m.name, a) {
-        (V::Map(t), "get", [k]) if t.kind() == Kind::Usual => return Ok(returned(call::entry(t, &k.key()?), m)),
+        (V::Map(t), "get", [k]) if t.kind() == Kind::Usual => return Ok(returned(call::entry(t, &k.key()?)?, m)),
         (V::Set(s), "add", [x]) if s.kind() == Kind::Usual => return coll::add(run, v, x.clone()).map(V::Bool),
         _ => {}
     }
@@ -191,8 +198,9 @@ fn on_random(r: &Rc<JavaRandom>, name: &str, a: &[V]) -> EsResult<Option<V>> {
     match name {
         "ints" | "longs" | "doubles" => {
             let bounds = (a.get(1).and_then(as_f64), a.get(2).and_then(as_f64));
+            let ends = whole(1).zip(whole(2));
             if let (Some(x), Some(y)) = bounds {
-                if x >= y {
+                if ends.map_or(x >= y, |(x, y)| x >= y) {
                     return Err(thrown(
                         "illegal_argument_exception",
                         "bound must be greater than origin",
@@ -203,29 +211,34 @@ fn on_random(r: &Rc<JavaRandom>, name: &str, a: &[V]) -> EsResult<Option<V>> {
                 "doubles" => many(ir::N::Double, &|| {
                     let x = r.double();
                     Ok(V::Num(match bounds {
-                        (Some(from), Some(to)) => x * (to - from) + from,
+                        (Some(from), Some(to)) => match x * (to - from) + from {
+                            x if x >= to => to.next_down(),
+                            x => x,
+                        },
                         _ => x,
                     }))
                 }),
-                _ => many(if name == "ints" { ir::N::Int } else { ir::N::Long }, &|| {
-                    let n = match (whole(1), whole(2)) {
-                        (Some(from), Some(to)) => {
-                            let wide = (to as i128 - from as i128) as u128;
-                            (from as i128 + (r.long() as u64 as u128 % wide) as i128) as i64
-                        }
-                        _ => r.long(),
-                    };
-                    Ok(match name {
-                        "ints" => V::I32(n as i32),
-                        _ => V::Int(n),
-                    })
+                "ints" => many(ir::N::Int, &|| {
+                    Ok(V::I32(match ends {
+                        Some((from, to)) => r.int_between(from as i32, to as i32),
+                        None => r.next(32),
+                    }))
+                }),
+                _ => many(ir::N::Long, &|| {
+                    Ok(V::Int(match ends {
+                        Some((from, to)) => r.long_between(from, to),
+                        None => r.long(),
+                    }))
                 }),
             }
         }
         "nextBytes" => {
             let V::Arr(l, _) = &a[0] else { return Err(coll::null()) };
-            for x in l.changing()?.iter_mut() {
-                *x = V::I8(r.long() as i8);
+            let mut l = l.changing()?;
+            work_checked(l.len())?;
+            for four in l.chunks_mut(4) {
+                let n = r.next(32).to_le_bytes();
+                four.iter_mut().zip(n).for_each(|(x, b)| *x = V::I8(b as i8));
             }
             Ok(Some(V::Null))
         }
@@ -272,7 +285,7 @@ fn on_fun(run: &mut Run, v: &V, f: &Shared<Fun>, m: &Member, a: &[V]) -> EsResul
 /// `new Class(a)`
 pub fn made(run: &mut Run, m: &Member, a: &[V], at: u32) -> EsResult<V> {
     let class = class_of(m);
-    let _ = run;
+    run.look();
     let out = match class {
         "java.util.Random" => Some(V::Rng(Rc::new(match a.first().and_then(num::int) {
             Some(seed) => JavaRandom::new(seed),
@@ -295,6 +308,7 @@ pub fn made(run: &mut Run, m: &Member, a: &[V], at: u32) -> EsResult<V> {
 pub fn fixed(run: &mut Run, m: &Member, a: &[V]) -> EsResult<V> {
     let class = class_of(m);
     let name = m.name;
+    run.look();
     let out = match class {
         "java.lang.Math" | "java.lang.StrictMath" => math(name, a),
         "java.lang.Integer" | "java.lang.Long" | "java.lang.Short" | "java.lang.Byte" => whole(class, name, a)?,

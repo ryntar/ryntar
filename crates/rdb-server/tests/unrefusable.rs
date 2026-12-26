@@ -163,6 +163,7 @@ const THREADS: &[(&str, usize, &str)] = &[
         "jobs; and the manifest of one shard at a time",
     ),
     ("rdb-server/src/tasks.rs", 1, "a job"),
+    ("rdb-server/src/util.rs", 1, "a number goes on"),
     ("rdb-server/src/vectors.rs", 1, "a graph asks for its memory"),
     ("rdb-server/src/main.rs", 1, "a signal"),
 ];

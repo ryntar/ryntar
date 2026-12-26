@@ -71,6 +71,41 @@ pub fn refused(name: &str) -> Option<EsError> {
     })
 }
 
+/// A `double` as the values of a runtime field are kept: JSON has no number for some of them, which are the texts a hit
+/// shows.
+fn double(x: f64) -> J {
+    match x.is_finite() {
+        true => json!(x),
+        false => J::String(crate::util_fmt::java_double_string(x)),
+    }
+}
+
+/// `Double.parseDouble`
+fn parse_double(s: &str) -> Option<f64> {
+    let s = s.trim_matches(|c| c <= ' ');
+    match s.strip_prefix(['+', '-']).unwrap_or(s) {
+        "NaN" => Some(f64::NAN),
+        "Infinity" if s.starts_with('-') => Some(f64::NEG_INFINITY),
+        "Infinity" => Some(f64::INFINITY),
+        _ => {
+            let s = s.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(s);
+            let plain = s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+            s.parse().ok().filter(|_| plain)
+        }
+    }
+}
+
+/// The number [`double`] made this of.
+fn real(v: &J) -> Option<f64> {
+    match v.as_str() {
+        None => v.as_f64(),
+        Some("NaN") => Some(f64::NAN),
+        Some("Infinity") => Some(f64::INFINITY),
+        Some("-Infinity") => Some(f64::NEG_INFINITY),
+        Some(_) => None,
+    }
+}
+
 /// The field over the rows of a segment.
 pub struct Rows<'f> {
     field: &'f RuntimeField,
@@ -116,6 +151,7 @@ impl RuntimeField {
         }
         let script = o.get("script").cloned();
         if let Some(s) = &script {
+            crate::painless::shape_in_map(s)?;
             crate::painless::parsed_for(s, emits(typ))?;
         }
         Ok(RuntimeField {
@@ -158,12 +194,14 @@ impl RuntimeField {
             return vals;
         }
         let format = format.or(self.format.as_deref());
-        let one = |v: J| {
-            J::String(crate::datemath::format_date(
+        let one = |v: J| match v.as_i64() {
+            // (what stands for no value there is printed as none)
+            Some(i64::MAX) => J::Null,
+            ms => J::String(crate::datemath::format_date(
                 format,
-                v.as_i64().unwrap_or(0),
+                ms.unwrap_or(0),
                 &crate::tz::Zone::UTC,
-            ))
+            )),
         };
         vals.into_iter().map(one).collect()
     }
@@ -184,19 +222,7 @@ impl RuntimeField {
                 Err(_) if s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b)) => whole(s.parse().ok()?),
                 Err(_) => None,
             },
-            ("double", J::String(s)) => {
-                let s = s.trim_matches(|c| c <= ' ');
-                match s.trim_start_matches(['+', '-']) {
-                    "NaN" => Some(json!("NaN")),
-                    "Infinity" => Some(json!(if s.starts_with('-') { "-Infinity" } else { "Infinity" })),
-                    _ => {
-                        let s = s.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(s);
-                        let plain = s.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b));
-                        let x = s.parse::<f64>().ok().filter(|x| plain && x.is_finite())?;
-                        Some(json!(x))
-                    }
-                }
-            }
+            ("double", J::String(s)) => parse_double(s).map(double),
             _ => self.convert(v).ok(),
         }
     }
@@ -299,7 +325,7 @@ impl RuntimeField {
                 let mut out = vec![0f64; rows];
                 let mut vals = Vec::new();
                 for (row, v) in per.iter().enumerate() {
-                    let mut xs: Vec<f64> = v.iter().filter_map(|x| x.as_f64()).collect();
+                    let mut xs: Vec<f64> = v.iter().filter_map(real).collect();
                     xs.sort_by(|a, b| a.total_cmp(b));
                     if let Some((first, rest)) = xs.split_first() {
                         out[row] = *first;
@@ -341,8 +367,8 @@ impl RuntimeField {
                 _ => return Err(bad()),
             },
             "double" => match v {
-                J::Number(n) => json!(n.as_f64().unwrap_or(0.0)),
-                J::String(s) => json!(s.parse::<f64>().map_err(|_| bad())?),
+                J::Number(n) => double(n.as_f64().unwrap_or(0.0)),
+                J::String(s) => double(parse_double(s).ok_or_else(bad)?),
                 _ => return Err(bad()),
             },
             _ => match v {
@@ -380,7 +406,11 @@ impl RuntimeField {
         let b = self.convert(b).ok()?;
         match self.typ.as_str() {
             "date" => Some(a.as_i64()?.cmp(&b.as_i64()?)),
-            "long" | "double" => a.as_f64()?.partial_cmp(&b.as_f64()?),
+            // (`NaN` is above all numbers, and no bound is above it; zero is above the one below zero)
+            "double" => {
+                let (a, b) = (real(a)?, real(&b)?);
+                (!a.is_nan() && !b.is_nan()).then(|| a.total_cmp(&b))
+            }
             "boolean" => Some(a.as_bool()?.cmp(&b.as_bool()?)),
             _ => Some(a.as_str()?.cmp(b.as_str()?)),
         }
@@ -430,8 +460,12 @@ impl Rows<'_> {
                     bound.go(row, 0.0)?;
                     bound.emitted()
                 })?;
-                let given = raw.iter().map(V::json).filter(|v| !v.is_null());
-                given.map(|v| field.convert(&v)).collect::<EsResult<_>>()?
+                let given = raw.iter().filter(|v| !matches!(v, V::Null));
+                let one = |v: &V| match crate::painless::as_f64(v).filter(|_| field.typ == "double") {
+                    Some(x) => Ok(double(x)),
+                    None => field.convert(&v.json()),
+                };
+                given.map(one).collect::<EsResult<_>>()?
             }
         };
         if out.len() > MAX_VALUES {
@@ -442,6 +476,7 @@ impl Rows<'_> {
             )));
         }
         out.sort_by(|a, b| match (a, b) {
+            _ if field.typ == "double" => real(a).unwrap_or(0.0).total_cmp(&real(b).unwrap_or(0.0)),
             (J::String(a), J::String(b)) => a.cmp(b),
             (J::Bool(a), J::Bool(b)) => a.cmp(b),
             _ => match (a.as_i64(), b.as_i64()) {
@@ -522,8 +557,12 @@ impl Wanted {
                 Wanted::Long(set)
             }
             "double" => {
-                let bits = |v: &J| Ok((read(v)?.as_f64().unwrap_or(0.0) + 0.0).to_bits());
-                Wanted::Double(terms.iter().map(bits).collect::<EsResult<_>>()?)
+                let mut set = HashSet::new();
+                for v in terms {
+                    // (`NaN` is equal to nothing)
+                    set.extend(real(&read(v)?).filter(|x| !x.is_nan()).map(|x| (x + 0.0).to_bits()));
+                }
+                Wanted::Double(set)
             }
             "boolean" => {
                 let bit = |v: &J| Ok(read(v)? == J::Bool(true));
@@ -540,7 +579,7 @@ impl Wanted {
         match self {
             Wanted::Text(s) => v.as_str().is_some_and(|v| s.contains(v)),
             Wanted::Long(s) => v.as_i64().is_some_and(|v| s.contains(&v)),
-            Wanted::Double(s) => v.as_f64().is_some_and(|v| s.contains(&(v + 0.0).to_bits())),
+            Wanted::Double(s) => real(v).is_some_and(|v| s.contains(&(v + 0.0).to_bits())),
             Wanted::Bool(s) => v.as_bool().is_some_and(|v| s.contains(&v)),
         }
     }
@@ -716,14 +755,15 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
             }
         }
     }
-    for key in ["docvalue_fields", "highlight", "collapse", "script_fields", "rescore"] {
+    for key in ["highlight", "collapse", "script_fields", "rescore"] {
         if let Some(n) = o.get(key).and_then(|v| unsupported_in(v, key, &known)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }
     }
     // `fields`: the runtime ones are computed where the hits are read
     let mut wanted = Map::new();
-    if let Some(J::Array(list)) = o.get_mut("fields") {
+    for key in ["fields", "docvalue_fields"] {
+        let Some(J::Array(list)) = o.get_mut(key) else { continue };
         list.retain(|f| {
             let pat = f
                 .as_str()
