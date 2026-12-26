@@ -2225,7 +2225,7 @@ impl Node {
         }
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
-            let _g = (lock.wait(), rdb_common::sync::Firm::new());
+            let _g = lock.wait();
             // (a recovery of the copy that went ends first)
             let installs = self.install_lock(&uuid, shard);
             let _i = installs.wait();
@@ -2238,7 +2238,7 @@ impl Node {
                 continue;
             }
             if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == uuid).cloned() {
-                let _ = i.reset_shard(shard);
+                let _ = crate::memgov::unstoppable(|| i.reset_shard(shard));
             }
         }
         for (name, uuid, shard, primary, alloc) in start_recovery {
@@ -2777,7 +2777,13 @@ impl Node {
         // (what fails there fails here again, once the documents can be found on this node)
         let _ = self.send_ahead(index, shard);
         let lock = self.shard_lock(&index.uuid, shard);
-        let _g = (lock.wait(), rdb_common::sync::Firm::new());
+        let _g = lock.wait();
+        // (it ends where it says so, not at any allocation: a manifest that is stored is that of this copy)
+        crate::memgov::unstoppable(|| self.publish_held(index, shard))
+    }
+
+    /// [`Node::publish`], while the shard is held.
+    fn publish_held(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
@@ -3515,7 +3521,7 @@ struct ShardCtx {
     keep_alive: Duration,
     of: Holder,
     /// where the reader of ES|QL is in it
-    rows: Arc<Mutex<Option<crate::esql::Reader>>>,
+    rows: Arc<crate::esql::Parked>,
 }
 
 /// What a context was opened for.
@@ -4085,15 +4091,10 @@ impl Node {
         };
         let after = b["after"].as_u64().unwrap_or(0);
         let most = b["most"].as_u64().unwrap_or(1) as usize;
-        let mut rows = rows.lock().unwrap_or_else(|p| p.into_inner());
-        // (what an error leaves behind is not gone on with)
-        let mut reader = match rows.take() {
-            Some(r) => r,
-            None => crate::esql::Reader::asked(index, shard, snap, &b["asked"])?,
-        };
-        let page = reader.page(after, most)?;
-        *rows = Some(reader);
-        Ok(page)
+        // (told by a node since 1.4)
+        let limit = b["bytes"].as_u64().map_or(crate::esql::PAGE_BYTES, |n| n as usize);
+        let make = || crate::esql::Reader::asked(index, shard, snap, &b["asked"]);
+        rows.page(make, (after, most, limit))
     }
 
     fn shard_rows_wire(&self, b: &J) -> EsResult<Vec<u8>> {
@@ -5946,7 +5947,10 @@ impl Replicas<'_> {
     /// What fails stays in `at`, to be sent again.
     fn send(&mut self, n: &Node, at: &mut Unfinished) -> EsResult<()> {
         // (nothing but the network may keep them from the replicas)
-        let _firm = rdb_common::sync::Firm::new();
+        crate::memgov::unstoppable(|| self.send_held(n, at))
+    }
+
+    fn send_held(&mut self, n: &Node, at: &mut Unfinished) -> EsResult<()> {
         if at.journal.is_none() {
             if at.rops.is_empty() {
                 return Ok(());
@@ -7434,11 +7438,11 @@ impl ShardPages<'_> {
     }
 
     /// See [`crate::esql::Reader::page`].
-    pub(crate) fn page(&self, i: usize, after: u64, most: usize) -> EsResult<crate::esql::Page> {
+    pub(crate) fn page(&self, i: usize, (after, most, limit): (u64, usize, usize)) -> EsResult<crate::esql::Page> {
         let rs = &self.pinned.shards[i];
         let n = self.pinned.node;
         let (node, id) = rs.ctx.as_ref().ok_or_else(|| err500("a shard without a context"))?;
-        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most});
+        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most, "bytes": limit});
         let page = match *node == n.conf.id {
             true => crate::api::guarded_reading(|| reading_part(|| n.shard_rows(&body))),
             false => {

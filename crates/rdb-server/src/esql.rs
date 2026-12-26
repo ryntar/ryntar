@@ -25,7 +25,7 @@ use crate::index::Index;
 
 use agg::{is_aggregate, kahan, Agg, AggKind, AggState};
 use parse::{Ast, Cmd, Field, Node, Params, Parser, STAR};
-pub(crate) use rows::{Asked, Page, Reader, WIRE as ROWS_WIRE};
+pub(crate) use rows::{Asked, Page, Parked, Reader, MOST_BYTES as PAGE_BYTES, WIRE as ROWS_WIRE};
 
 /// The `LIMIT` Elasticsearch adds to a query without one, and the largest it accepts.
 const DEFAULT_LIMIT: usize = 1000;

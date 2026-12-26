@@ -27,7 +27,22 @@ impl Drop for Cluster {
             let _ = n.kill();
             let _ = n.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // (a panic of a node is told, whatever the test failed of)
+        for i in 0..3 {
+            let log = std::fs::read_to_string(self.dir.join(format!("n{i}.log"))).unwrap_or_default();
+            let lines: Vec<&str> = log.lines().collect();
+            for (at, _) in lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.contains("panicked at"))
+                .take(5)
+            {
+                eprintln!("n{i}: {}", lines[at..lines.len().min(at + 2)].join(" "));
+            }
+        }
+        if std::env::var_os("KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 

@@ -302,6 +302,31 @@ impl Target {
         self.json("POST", "/_query", json!({ "query": q }));
     }
 
+    /// Every step of ES|QL that keeps rows or values, over the column `c` of `from`.
+    #[track_caller]
+    fn keeps(&self, from: &str, c: &str) {
+        for step in [
+            "EVAL z = LENGTH(@::string) | STATS MAX(z)",
+            "KEEP @",
+            "SORT @ | LIMIT 1000",
+            "EVAL z = @ | SORT z DESC | LIMIT 1000",
+            "STATS COUNT(*) BY @",
+            "STATS z = VALUES(@)",
+            "STATS z = TOP(@, 1000, \"desc\")",
+            "STATS z = SAMPLE(@, 1000)",
+            "STATS z = COUNT_DISTINCT(@), y = MAX(@)",
+            "INLINE STATS z = MAX(@) | STATS COUNT(z)",
+            "LIMIT 3 BY @ | STATS COUNT(*)",
+            "MV_EXPAND @ | STATS COUNT(*)",
+            "MV_EXPAND @ | STATS COUNT(*) BY @",
+            "EVAL z = CONCAT(@::string, \"a\"), y = CONCAT(z, z) | SORT y",
+            "EVAL z = @::string | DISSECT z \"%{a} %{b}\" | STATS COUNT(b)",
+            "EVAL z = @::string | GROK z \"%{WORD:a} %{GREEDYDATA:b}\" | STATS MAX(b)",
+        ] {
+            self.esql(format!("{from} | {}", step.replace('@', c)));
+        }
+    }
+
     /// An index with one document, `few`.
     fn few(&self) {
         self.ok("PUT", "/few/_doc/1?refresh=true", json!({"n": 1, "t": "a b"}));
@@ -2483,6 +2508,118 @@ const ATTACKS: &[Attack] = &[
             "FROM {i} | STATS {} BY ST_GEOHASH(loc,12)",
             many("COUNT(*)", t.n(100_000))
         ));
+    }),
+    ("large sources of ES|QL", |t| {
+        let i = t.ix();
+        let no = json!({"type": "text", "index": false});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"t": no, "id": {"type": "long"}}}}),
+        );
+        for id in 0..25 {
+            t.docs(&i, std::iter::once(json!({"id": id, "t": "a b ".repeat(t.n(2 << 20))})));
+        }
+        t.send_from("=", "POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.keeps(&format!("FROM {i}"), "t");
+        t.keeps(
+            &format!("FROM {i} METADATA _source | EVAL s = JSON_EXTRACT(_source, \"t\")"),
+            "s",
+        );
+        t.esql(format!("FROM {i} METADATA _source, _id | SORT _id"));
+        t.wipe(&i);
+    }),
+    ("keywords of ES|QL without doc values", |t| {
+        let i = t.ix();
+        let k = json!({"type": "keyword", "doc_values": false, "index": false});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {"k": k, "id": {"type": "long"}}}}),
+        );
+        let text = "a b ".repeat(8000);
+        t.many_docs(
+            &i,
+            (0..t.n(6000)).map(|id| (id.to_string(), json!({"id": id, "k": format!("{id} {text}")}))),
+        );
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        t.keeps(&format!("FROM {i}"), "k");
+        t.wipe(&i);
+    }),
+    ("keywords of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"k": {"type": "keyword"}, "id": {"type": "long"}}}}),
+        );
+        let text = "a b ".repeat(8000);
+        t.many_docs(
+            &i,
+            (0..t.n(6000)).map(|id| (id.to_string(), json!({"id": id, "k": format!("{id} {text}")}))),
+        );
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        t.keeps(&format!("FROM {i}"), "k");
+        t.wipe(&i);
+    }),
+    ("long lists of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {
+                "k": {"type": "keyword"}, "n": {"type": "long"}, "x": {"type": "double"}, "id": {"type": "long"},
+                "f": {"type": "long", "doc_values": false},
+            }}}),
+        );
+        for id in 0..40 {
+            let of = |n: usize| (0..t.n(n)).map(move |k| k * 40 + id);
+            let k: Vec<String> = of(50_000).map(|n| format!("key {n}")).collect();
+            let (n, x): (Vec<usize>, Vec<f64>) = of(200_000).map(|n| (n, n as f64 / 2.0)).unzip();
+            t.docs(&i, std::iter::once(json!({"id": id, "k": k, "n": n, "x": x, "f": n})));
+        }
+        for c in ["k", "n", "x", "f"] {
+            t.keeps(&format!("FROM {i}"), c);
+        }
+        t.wipe(&i);
+    }),
+    ("small documents of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {
+                "k": {"type": "keyword"}, "t": {"type": "text"}, "l": {"type": "keyword"}, "id": {"type": "long"},
+            }}}),
+        );
+        let doc = |id: usize| json!({"id": id, "k": format!("key {id}"), "t": format!("word {id}"), "l": ["a", "b", format!("c {id}")]});
+        t.many_docs(&i, (0..t.n(200_000)).map(|id| (id.to_string(), doc(id))));
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        for c in ["k", "t", "l"] {
+            t.keeps(&format!("FROM {i}"), c);
+        }
+        t.keeps(
+            &format!("FROM {i} METADATA _score, _id | WHERE MATCH(t, \"word\")"),
+            "_id",
+        );
+        t.keeps(&format!("FROM {i} | EVAL s = SCORE(MATCH(t, \"word\"))::string"), "s");
+        t.wipe(&i);
+    }),
+    ("shapes of ES|QL from documents", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"g": {"type": "geo_shape", "index": false, "doc_values": false}}}}),
+        );
+        for id in 0..20 {
+            let shape = format!("LINESTRING({}1 1)", "1 1,".repeat(t.n(500_000)));
+            t.docs(&i, std::iter::once(json!({"id": id, "g": shape})));
+        }
+        t.keeps(&format!("FROM {i} | EVAL s = g::string"), "s");
+        t.esql(format!("FROM {i} | KEEP g"));
+        t.esql(format!("FROM {i} | STATS ST_EXTENT_AGG(g)"));
+        t.wipe(&i);
     }),
     // --- EQL
     ("long sequences", |t| {

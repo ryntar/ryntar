@@ -35,6 +35,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     ("rdb-kv/src/lib.rs", "refuse::whole(", 1, "the keys of a snapshot in the place of others: one record at a time"),
     ("rdb-kv/src/lib.rs", "accepted(", 1, "records of a primary: they were accepted there"),
+    ("rdb-kv/src/pubsub.rs", "firm(", 1, "one short message, that the primary is another one"),
     ("rdb-kv/src/replica.rs", "accepted(", 1, "the copy of a primary"),
     ("rdb-kv/src/script.rs", "Firm::new(", 1, "the records of a script, as in `lib.rs`"),
     (
@@ -44,7 +45,6 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "nothing is thrown through Lua: it has a limit of its own, texts leave it by `taken` and `said`, its replies by \
          `from_lua`, lists of those by `more_room`",
     ),
-    ("rdb-kv/src/sentinel.rs", "Firm::new(", 1, "a thread is noted"),
     // server
     ("rdb-server/src/byquery.rs", "unstoppable(", 5, "the numbers of an answer, a refresh, one error"),
     ("rdb-server/src/embed.rs", "unstoppable(", 1, "code of the program; its requests run on their own"),
@@ -71,11 +71,18 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     (
         "rdb-server/src/cluster.rs",
         "Firm::new(",
-        6,
-        "a shard is published or reset; operations that are done go to the replicas, asked for in `shard_bulk`; the ids \
-         of contexts",
+        3,
+        "the ids of contexts, the outcome of a bulk request",
+    ),
+    (
+        "rdb-server/src/cluster.rs",
+        "unstoppable(",
+        3,
+        "a shard is published or reset, but the manifest it reads may be refused; operations that are done go to the \
+         replicas, asked for in `shard_bulk`",
     ),
     ("rdb-server/src/index.rs", "accepted(", 1, "a stored document"),
+    ("rdb-server/src/index.rs", "unstoppable(", 1, "the refresh of an index that nobody searched for long"),
     (
         "rdb-server/src/index.rs",
         "acknowledged(",

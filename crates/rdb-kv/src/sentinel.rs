@@ -66,19 +66,19 @@ impl crate::Kv {
         if let Some(p) = g.as_ref().and_then(|v| v.primary.clone()) {
             *last = Some(p);
         }
-        if let Some(new) = v.as_ref() {
-            if let (Some(a), Some(b)) = (&*last, &new.primary) {
-                if a != b {
-                    let msg = format!("{} {} {} {} {}", new.name, a.host, a.port, b.host, b.port);
-                    // (said once: it is not refused for want of memory)
-                    let _firm = rdb_common::sync::Firm::new();
-                    let _ = self.ps.publish(b"+switch-master", msg.as_bytes());
-                }
+        let moved = match (&*last, v.as_ref().and_then(|new| Some((new, new.primary.as_ref()?)))) {
+            (Some(a), Some((new, b))) if a != b => {
+                Some(format!("{} {} {} {} {}", new.name, a.host, a.port, b.host, b.port))
             }
-        }
+            _ => None,
+        };
         drop(last);
         *g = v;
         self.sentinel_on.store(g.is_some(), Ordering::Release);
+        drop(g);
+        if let Some(msg) = moved {
+            self.ps.announce(b"+switch-master", msg.as_bytes());
+        }
     }
 }
 

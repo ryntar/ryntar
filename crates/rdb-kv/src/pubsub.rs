@@ -450,6 +450,11 @@ impl PubSub {
         crate::refuse::run(|| self.publish_in(ch, msg))
     }
 
+    /// Says what is said once: it is not refused for want of memory.
+    pub(crate) fn announce(&self, ch: &[u8], msg: &[u8]) {
+        rdb_common::sync::firm(|| self.publish_in(ch, msg));
+    }
+
     fn publish_in(&self, ch: &[u8], msg: &[u8]) -> i64 {
         let direct: Vec<Arc<Conn>> = self
             .channels

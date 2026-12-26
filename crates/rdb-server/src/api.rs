@@ -174,7 +174,7 @@ pub struct Server {
     /// `Catalog::changes` of that one
     saved_changes: std::sync::atomic::AtomicU64,
     /// Rollovers of aliases of a single node, one after another: the new index and the move of the alias are two steps.
-    pub(crate) rollovers: rdb_common::sync::Mutex<()>,
+    pub(crate) rollovers: rdb_common::sync::Turn,
     /// entries of the catalog that this version cannot read: the names that lead to them, and their text. They are
     /// written back as they were, so that the version that wrote them has them again.
     unread: rdb_common::sync::Mutex<Vec<(Vec<String>, RawJson)>>,

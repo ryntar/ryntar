@@ -60,6 +60,20 @@ pub(crate) struct Page {
     last: bool,
 }
 
+impl Page {
+    /// Whether it is an answer to what was asked: rows in their order from `after` on, each with all `width` columns.
+    /// Another node made it, and what is done with it relies on that.
+    fn fits(&self, after: u64, width: usize) -> bool {
+        let n = self.docs.len();
+        let ordered = self.docs.windows(2).all(|d| d[0] < d[1]) && self.docs.first().is_none_or(|d| *d >= after);
+        ordered
+            && self.docs.last().is_none_or(|d| *d < u64::MAX)
+            && (n > 0 || self.last)
+            && (n == 0 || self.cols.len() == width)
+            && self.cols.iter().all(|c| c.len().is_none_or(|have| have == n))
+    }
+}
+
 /// A column of a page.
 #[derive(Serialize, Deserialize)]
 enum Cells {
@@ -82,6 +96,45 @@ impl Cells {
             Cells::Text(all, of) => all.get(of[i] as usize).map_or(V::Null, |s| V::S(s.clone())),
             Cells::Any(all) => std::mem::replace(&mut all[i], V::Null),
         }
+    }
+
+    /// How many rows it has; `None`: the same for any number.
+    fn len(&self) -> Option<usize> {
+        match self {
+            Cells::Same(_) => None,
+            Cells::Whole(all) => Some(all.len()),
+            Cells::Double(all) => Some(all.len()),
+            Cells::Bool(all) => Some(all.len()),
+            Cells::Text(_, of) => Some(of.len()),
+            Cells::Any(all) => Some(all.len()),
+        }
+    }
+
+    fn truncate(&mut self, n: usize) {
+        match self {
+            Cells::Same(_) => {}
+            Cells::Whole(all) => all.truncate(n),
+            Cells::Double(all) => all.truncate(n),
+            Cells::Bool(all) => all.truncate(n),
+            Cells::Text(_, of) => of.truncate(n),
+            Cells::Any(all) => all.truncate(n),
+        }
+    }
+
+    /// The values of rows, until they take more than `most` bytes: those of the first row in any case.
+    fn up_to(most: usize, rows: &[u32], mut of: impl FnMut(u32) -> EsResult<V>) -> EsResult<Cells> {
+        let (mut out, mut had) = (Vec::new(), 0);
+        for r in rows {
+            let v = of(*r)?;
+            let n = v.heap();
+            crate::memgov::try_made(n, "esql")?;
+            had += n;
+            out.push(v);
+            if had > most {
+                break;
+            }
+        }
+        Ok(Cells::Any(out))
     }
 
     fn heap(&self) -> usize {
@@ -262,15 +315,14 @@ impl Column {
         Ok(V::many(all))
     }
 
-    fn cells(&mut self, rows: &[u32]) -> EsResult<Cells> {
+    /// The values of rows, or of the first of them if all take more than `most` bytes.
+    fn cells(&mut self, rows: &[u32], most: usize) -> EsResult<Cells> {
         let several = self
             .multi
             .as_ref()
             .is_some_and(|m| rows.iter().any(|r| !m.range(*r).is_empty()));
         if several || self.how == How::Unsigned {
-            return Ok(Cells::Any(
-                rows.iter().map(|r| self.value(*r)).collect::<EsResult<_>>()?,
-            ));
+            return Cells::up_to(most, rows, |r| self.value(r));
         }
         Ok(match self.how {
             How::Double => {
@@ -289,8 +341,12 @@ impl Column {
             }
             How::Key => {
                 let mut out = Vec::with_capacity(rows.len());
-                let (mut texts, mut had) = (Vec::new(), HashMap::new());
+                let (mut texts, mut had) = (Vec::<String>::new(), HashMap::new());
+                let mut bytes = 0;
                 for r in rows {
+                    if bytes > most {
+                        break;
+                    }
                     let Some(i) = self.place(*r)? else {
                         out.push(u32::MAX);
                         continue;
@@ -299,7 +355,10 @@ impl Column {
                     out.push(match had.get(&code) {
                         Some(n) => *n,
                         None => {
-                            texts.push(self.col.dict().get_str(code)?);
+                            let text = self.col.dict().get_str(code)?;
+                            crate::memgov::try_made(text.len() + 48, "esql")?;
+                            bytes += text.len();
+                            texts.push(text);
                             let n = texts.len() as u32 - 1;
                             had.insert(code, n);
                             n
@@ -367,7 +426,7 @@ const LARGEST: u32 = 1 << 20;
 type Whole = (Option<RoaringBitmap>, Option<Vec<f32>>, Vec<Res>);
 
 /// What a page may take, about.
-const MOST_BYTES: usize = 8 << 20;
+pub(crate) const MOST_BYTES: usize = 8 << 20;
 
 /// The most rows of a page.
 const MOST_ROWS: usize = 32 << 10;
@@ -434,7 +493,10 @@ impl Reader {
 
     /// The reader of what another node asks.
     pub(crate) fn asked(index: Arc<Index>, shard: u32, snap: Arc<ShardSnapshot>, asked: &J) -> EsResult<Reader> {
-        let asked = Asked::deserialize(asked).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let asked = Asked::deserialize(asked).map_err(|e| EsError::illegal(e.to_string()))?;
+        if asked.own.len() != asked.fields.len() || asked.metas > asked.fields.len() {
+            return Err(EsError::illegal("a query for rows whose columns are not whole"));
+        }
         Reader::new(index, shard, snap, asked)
     }
 
@@ -453,7 +515,8 @@ impl Reader {
         self.after = after;
         self.seg = self.bases.partition_point(|b| *b <= after).saturating_sub(1);
         self.begin();
-        self.next = (after - self.bases.get(self.seg).copied().unwrap_or(0)) as u32;
+        let place = after - self.bases.get(self.seg).copied().unwrap_or(0);
+        self.next = place.min(u32::MAX as u64) as u32;
     }
 
     /// Nothing of a segment is known yet.
@@ -538,8 +601,27 @@ impl Reader {
         Ok((Some(docs), scores, answers))
     }
 
-    /// The next rows from `after` on: `most` of them at most, all of one segment.
-    pub(crate) fn page(&mut self, after: u64, most: usize) -> EsResult<Page> {
+    /// How many of the next `n` rows a page has whose sources are read: they take `most` bytes, or are one. (The size of
+    /// a block is told with it, and one block at a time is there. So a block counts whole for the first row in it.)
+    fn read_together(&self, n: usize, most: usize) -> usize {
+        let seg = &self.of.snap.segs[self.seg].seg;
+        let (mut block, mut bytes) = (usize::MAX, 0usize);
+        for (i, r) in self.rows.iter().take(n).enumerate() {
+            let (b, size) = seg.source_block(*r);
+            if b != block {
+                block = b;
+                bytes = bytes.saturating_add(size);
+            }
+            if bytes > most && i > 0 {
+                return i;
+            }
+        }
+        n
+    }
+
+    /// The next rows from `after` on: `most` of them at most, all of one segment, and no more than take about `limit`
+    /// bytes (but one).
+    pub(crate) fn page(&mut self, after: u64, most: usize, limit: usize) -> EsResult<Page> {
         self.seek(after);
         self.find()?;
         if self.rows.is_empty() {
@@ -550,42 +632,36 @@ impl Reader {
         }
         let from_hits = self.cols.iter().any(|c| matches!(c, From::Written(..) | From::Told));
         let most = most.clamp(1, if from_hits { PAGE } else { MOST_ROWS });
-        let n = most.min(self.rows.len());
-        let rows: Vec<u32> = self.rows.drain(..n).collect();
+        let mut n = most.min(self.rows.len());
+        if from_hits && !matches!(self.searches[0].req.source, crate::search::SourceFilter::None) {
+            n = self.read_together(n, limit);
+        }
+        let mut rows: Vec<u32> = self.rows.iter().take(n).copied().collect();
         let hits = match from_hits {
             true => self.hits(&rows)?,
             false => vec![],
         };
-        let sources: Vec<J> = match self.cols.iter().any(|c| matches!(c, From::Written(..))) {
-            true => hits.iter().map(crate::util::source_of).collect(),
-            false => vec![],
-        };
-        let mut cols = Vec::with_capacity(self.cols.len());
         let mut bytes = 8 * n;
+        let mut written = self.written(&hits, &mut rows, limit)?;
+        bytes += written.iter().flatten().map(V::heap).sum::<usize>();
+        let mut cols: Vec<Cells> = Vec::with_capacity(self.cols.len());
         for (i, c) in self.cols.iter().enumerate() {
-            crate::util::paced(n);
+            crate::util::paced(rows.len());
+            // (what the columns before this one take is taken)
+            let left = limit.saturating_sub(bytes);
             let cells = match c {
                 From::Nothing => Cells::Same(V::Null),
                 From::Same(v) => Cells::Same(v.clone()),
                 From::Plain(_) => match &mut self.columns[i] {
-                    Some(c) => c.cells(&rows)?,
+                    Some(c) => c.cells(&rows, left)?,
                     None => Cells::Same(V::Null),
                 },
-                From::Told => Cells::Any(hits.iter().map(|h| meta_value(&self.asked.fields[i].0, h)).collect()),
-                From::Written(ty, _) => {
-                    let has = &self.held[i];
-                    let reader = crate::present::Reader {
-                        mapping: &self.mapping,
-                        analyzers: &self.of.index.analyzers,
-                        index: &self.of.index.name,
-                    };
-                    let name = &self.asked.fields[i].0;
-                    let of = |(src, r): (&J, &u32)| match has {
-                        Some(has) if !has.contains(*r) => Ok(V::Null),
-                        _ => field_value(&reader, name, *ty, src),
-                    };
-                    Cells::Any(sources.iter().zip(&rows).map(of).collect::<EsResult<_>>()?)
+                From::Told => {
+                    let mut hits = hits.iter();
+                    let one = |_| Ok(hits.next().map_or(V::Null, |h| meta_value(&self.asked.fields[i].0, h)));
+                    Cells::up_to(left, &rows, one)?
                 }
+                From::Written(..) => Cells::Any(std::mem::take(&mut written[i])),
                 From::Score => {
                     let score = |r: &u32| self.scores.as_ref().map_or(0.0, |s| s[*r as usize]);
                     Cells::Double(rows.iter().map(|r| Some(score(r) as f64)).collect())
@@ -606,7 +682,8 @@ impl Reader {
                 }
             };
             // (what is of several types carries its own)
-            let cells = match (c, self.asked.own[i]) {
+            let n = cells.len().unwrap_or(rows.len()).min(rows.len());
+            let mut cells = match (c, self.asked.own[i]) {
                 (From::Plain(_) | From::Written(..), true) => {
                     let ty = self.mapping.get(&self.asked.fields[i].0);
                     let ty = ty.map_or(Ty::Unsupported, |f| Ty::of_mapping(f.type_name()));
@@ -619,13 +696,20 @@ impl Reader {
                 }
                 _ => cells,
             };
+            // (a page is as long as the shortest of its columns)
+            if n < rows.len() {
+                rows.truncate(n);
+                cols.iter_mut().for_each(|c| c.truncate(n));
+            }
+            cells.truncate(n);
             let size = cells.heap();
             crate::memgov::try_made(size, "esql")?;
             bytes += size;
             cols.push(cells);
         }
         let base = self.bases[self.seg];
-        self.after = base + rows[n - 1] as u64 + 1;
+        self.rows.drain(..rows.len());
+        self.after = base + rows.last().map_or(0, |r| *r as u64) + 1;
         let last = self.rows.is_empty() && self.next >= self.of.snap.segs[self.seg].seg.rows;
         Ok(Page {
             docs: rows.iter().map(|r| base + *r as u64).collect(),
@@ -633,6 +717,41 @@ impl Reader {
             bytes,
             last: last && self.seg + 1 == self.of.snap.segs.len(),
         })
+    }
+
+    /// The columns that come from `_source`, by column: a document after another, each parsed once. `rows` ends with the
+    /// one that fills the page.
+    fn written(&self, hits: &[J], rows: &mut Vec<u32>, limit: usize) -> EsResult<Vec<Vec<V>>> {
+        let mut out: Vec<Vec<V>> = self.cols.iter().map(|_| Vec::new()).collect();
+        if !self.cols.iter().any(|c| matches!(c, From::Written(..))) {
+            return Ok(out);
+        }
+        let reader = crate::present::Reader {
+            mapping: &self.mapping,
+            analyzers: &self.of.index.analyzers,
+            index: &self.of.index.name,
+        };
+        let mut bytes = 0;
+        for (k, (h, r)) in hits.iter().zip(rows.iter()).enumerate() {
+            crate::util::paced(1);
+            let src = crate::util::source_of(h);
+            for (i, c) in self.cols.iter().enumerate() {
+                let From::Written(ty, _) = c else { continue };
+                let v = match &self.held[i] {
+                    Some(has) if !has.contains(*r) => V::Null,
+                    _ => field_value(&reader, &self.asked.fields[i].0, *ty, &src)?,
+                };
+                let n = v.heap();
+                crate::memgov::try_made(n, "esql")?;
+                bytes += n;
+                out[i].push(v);
+            }
+            if bytes > limit {
+                rows.truncate(k + 1);
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// Which of these rows of the segment match.
@@ -658,6 +777,34 @@ impl Reader {
     }
 }
 
+/// A [`Reader`] between two pages. It is taken out for the time a page is made: a page may be ended at any allocation,
+/// which it could not be under a lock, and the reader it was made by is gone then. The next page has a new one, that
+/// goes to its place.
+#[derive(Default)]
+pub(crate) struct Parked(Mutex<Option<Box<Reader>>>);
+
+impl Parked {
+    fn new(r: Reader) -> Parked {
+        Parked(Mutex::new(Some(Box::new(r))))
+    }
+
+    /// See [`Reader::page`]; `make`: the reader, if there is none.
+    pub(crate) fn page(
+        &self,
+        make: impl FnOnce() -> EsResult<Reader>,
+        (after, most, limit): (u64, usize, usize),
+    ) -> EsResult<Page> {
+        let there = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let mut reader = match there {
+            Some(r) => r,
+            None => Box::new(make()?),
+        };
+        let page = reader.page(after, most, limit)?;
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = Some(reader);
+        Ok(page)
+    }
+}
+
 // ---------------------------------------------------------------- all shards
 
 /// The shards of a query.
@@ -665,17 +812,19 @@ pub(super) struct Rows<'a> {
     from: Shards<'a>,
     /// as in [`Asked`]
     metas: usize,
+    /// how many columns there are
+    width: usize,
     pool: Arc<rayon::ThreadPool>,
 }
 
 enum Shards<'a> {
-    Here(Vec<Mutex<Reader>>),
+    Here(Vec<(Target, Parked)>, Asked),
     There(crate::cluster::ShardPages<'a>),
 }
 
 /// The shards that `expr` (as the caller may read it) stands for; `None`: a node among them has no pages.
 pub(super) fn open<'a>(srv: &'a Server, expr: &str, mut asked: Asked) -> EsResult<Option<Rows<'a>>> {
-    let metas = asked.metas;
+    let (metas, width) = (asked.metas, asked.fields.len());
     let main = std::mem::take(&mut asked.search);
     asked.search = prepared(srv, expr, main)?;
     srv.cat().apply_alias_filters(expr, &mut asked.search);
@@ -697,13 +846,17 @@ pub(super) fn open<'a>(srv: &'a Server, expr: &str, mut asked: Asked) -> EsResul
         },
         None => {
             let targets = srv.routed_targets(expr, &req)?;
-            let of = |t: Target| Reader::new(t.index, t.shard, t.snap, asked.clone()).map(Mutex::new);
-            Shards::Here(targets.into_iter().map(of).collect::<EsResult<_>>()?)
+            let of = |t: Target| {
+                let r = Reader::new(t.index.clone(), t.shard, t.snap.clone(), asked.clone())?;
+                Ok((t, Parked::new(r)))
+            };
+            Shards::Here(targets.into_iter().map(of).collect::<EsResult<_>>()?, asked)
         }
     };
     Ok(Some(Rows {
         from,
         metas,
+        width,
         pool: srv.pool.clone(),
     }))
 }
@@ -720,29 +873,35 @@ fn prepared(srv: &Server, expr: &str, mut body: J) -> EsResult<J> {
 impl Rows<'_> {
     fn count(&self) -> usize {
         match &self.from {
-            Shards::Here(all) => all.len(),
+            Shards::Here(all, _) => all.len(),
             Shards::There(all) => all.count(),
         }
+    }
+
+    /// The bytes a page may take, about: of every shard there are two.
+    fn limit(&self) -> usize {
+        (8 * MOST_BYTES / self.count().max(1)).clamp(256 << 10, MOST_BYTES)
     }
 
     /// The next pages of these shards: which, from where on, and how many rows at most.
     fn pages(&self, wanted: Vec<(usize, u64, usize)>) -> Vec<(usize, EsResult<Page>)> {
         use rayon::prelude::*;
+        let limit = self.limit();
         match &self.from {
-            Shards::Here(all) => {
+            Shards::Here(all, asked) => {
                 let mode = exec::Mode::current();
                 let one = |(i, after, most): (usize, u64, usize)| {
-                    let page = || {
-                        let mut r = all[i].lock().unwrap_or_else(|p| p.into_inner());
-                        crate::memgov::guarded(|| crate::memgov::stoppable(|| r.page(after, most)))
-                    };
+                    let (t, r) = &all[i];
+                    let make = || Reader::new(t.index.clone(), t.shard, t.snap.clone(), asked.clone());
+                    let page = || crate::api::guarded_reading(|| r.page(make, (after, most, limit)));
                     (i, mode.run(page))
                 };
                 self.pool.install(|| wanted.into_par_iter().map(one).collect())
             }
             Shards::There(all) => {
                 let at: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-                let pages = rdb_common::thread::side_by_side(wanted, |(i, after, most)| all.page(i, after, most));
+                let pages =
+                    rdb_common::thread::side_by_side(wanted, |(i, after, most)| all.page(i, (after, most, limit)));
                 let lost = |_| Err(EsError::new(500, "exception", "a page of a shard panicked"));
                 at.into_iter()
                     .zip(pages.into_iter().map(|p| p.unwrap_or_else(lost)))
@@ -790,11 +949,18 @@ impl Rows<'_> {
                 let wanted = low.map(|(i, p)| (i, p.after, p.most)).collect();
                 for (i, page) in self.pages(wanted) {
                     let (page, p) = (page?, &mut parts[i]);
+                    if !page.fits(p.after, self.width) {
+                        return Err(EsError::new(
+                            500,
+                            "exception",
+                            "a node answered with other rows than it was asked for",
+                        ));
+                    }
                     p.over = page.last;
                     let Some(doc) = page.docs.last() else { continue };
                     p.after = doc + 1;
                     let each = page.bytes / page.docs.len() + 1;
-                    p.most = (4 * p.most).min(MOST_ROWS).min(MOST_BYTES / each).max(1);
+                    p.most = (4 * p.most).min(MOST_ROWS).min(self.limit() / each).max(1);
                     p.pages.push_back(page);
                 }
                 out.retain(|&i| match parts[i].doc() {
@@ -830,5 +996,58 @@ impl Rows<'_> {
             ex.push(row);
         }
         Ok((documents, values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_of_another_node_is_looked_at() {
+        let page = |docs: &[u64], cols: Vec<Cells>, last| Page {
+            docs: docs.to_vec(),
+            cols,
+            bytes: 0,
+            last,
+        };
+        let whole = |n: i64| Cells::Whole((0..n).map(Some).collect());
+        let text = |of: &[u32]| Cells::Text(vec!["a".into()], of.to_vec());
+        assert!(page(
+            &[5, 6, 9],
+            vec![whole(3), text(&[0, 1, 77]), Cells::Same(V::Null)],
+            false
+        )
+        .fits(5, 3));
+        assert!(page(&[], vec![], true).fits(5, 3));
+        for (wrong, why) in [
+            (page(&[], vec![], false), "nothing, and more to come"),
+            (page(&[4, 6], vec![whole(2)], true), "a row from before"),
+            (page(&[6, 6], vec![whole(2)], true), "a row twice"),
+            (page(&[7, 6], vec![whole(2)], true), "another order"),
+            (page(&[u64::MAX], vec![whole(1)], true), "a row with none after it"),
+            (page(&[6, 7], vec![whole(1)], true), "a short column"),
+            (page(&[6, 7], vec![text(&[0])], true), "a short column of texts"),
+            (page(&[6, 7], vec![Cells::Any(vec![])], true), "an empty column"),
+            (page(&[6], vec![], true), "no columns"),
+            (page(&[6], vec![whole(1), whole(1)], true), "too many columns"),
+        ] {
+            assert!(!wrong.fits(5, 1), "{why}");
+        }
+        // (whatever bytes come, they are a page or an error)
+        let good = bincode::serialize(&page(&[5, 6], vec![whole(2), text(&[0, 1])], true)).unwrap();
+        for at in 0..good.len() {
+            for with in [0u8, 1, 0x7f, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = with;
+                if let Ok(mut p) = bincode::deserialize::<Page>(&bad) {
+                    if p.fits(5, 2) {
+                        let rows = p.docs.len();
+                        p.cols.iter_mut().for_each(|c| (0..rows).for_each(|i| drop(c.take(i))));
+                    }
+                }
+            }
+            assert!(bincode::deserialize::<Page>(&good[..at]).is_err());
+        }
     }
 }

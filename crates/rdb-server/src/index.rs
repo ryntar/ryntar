@@ -1986,6 +1986,12 @@ impl Seg {
         self.cache.get_as::<SrcBlock>(&self.src_key(bi)).is_none().then_some(bi)
     }
 
+    /// The `_source` block of a row, and its bytes when it is decoded: they are told with it, it is not read for that.
+    pub fn source_block(&self, row: u32) -> (usize, usize) {
+        let bi = self.src.block_of(row);
+        (bi, self.src.stored(bi).map_or(0, compress::unwrapped_len))
+    }
+
     /// Decodes a `_source` block into the cache.
     pub fn warm_source(&self, bi: usize) -> EsResult<()> {
         self.src_block(bi).map(|_| ())
@@ -2426,7 +2432,7 @@ impl Shard {
 
     /// Whether a merge of the shard runs now (index stats: `merges.current`).
     pub fn merging_now(&self) -> bool {
-        matches!(self.merging.try_lock(), Err(rdb_common::sync::TryLockError::WouldBlock))
+        self.merging.is_taken()
     }
 
     /// [`lookup_in`] over the written-out and the published segments of the shard.
@@ -2670,9 +2676,10 @@ pub struct Shard {
     /// signalled when a batch written out without the lock is installed
     settled: rdb_common::sync::Condvar,
     /// held while a merge of the shard runs: a forced merge and a background one do not merge the same segments
-    /// side by side (one of them would be thrown away, its sources kept on disk until it is). In it: before when the
-    /// background ones are not tried again, after one that did not fit into the memory
-    merging: Mutex<Option<std::time::Instant>>,
+    /// side by side (one of them would be thrown away, its sources kept on disk until it is)
+    merging: rdb_common::sync::Turn,
+    /// before when the background ones are not tried again, after one that did not fit into the memory
+    merge_pause: Mutex<Option<std::time::Instant>>,
     /// After a merge there was no memory for: the most rows of the next ones, and until when.
     fewer: Mutex<Option<(u64, std::time::Instant)>>,
     snap: RwLock<Arc<ShardSnapshot>>,
@@ -2832,7 +2839,7 @@ pub struct Index {
     /// when the index was last searched (or created), in milliseconds since the epoch: see `search_idle`
     last_search: AtomicU64,
     /// held by the search that refreshes an idle index: see `note_search`
-    waking: Mutex<()>,
+    waking: rdb_common::sync::Turn,
     /// why the index cannot be used: see `load_local`
     broken: rdb_common::sync::OnceLock<String>,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
@@ -3592,7 +3599,8 @@ impl Index {
                     inflight: Vec::new(),
                 }),
                 settled: rdb_common::sync::Condvar::new(),
-                merging: Mutex::new(None),
+                merging: rdb_common::sync::Turn::new(),
+                merge_pause: Mutex::new(None),
                 fewer: Mutex::new(None),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
@@ -3610,7 +3618,7 @@ impl Index {
             _series: crate::obs::Series(series),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
-            waking: Mutex::new(()),
+            waking: Default::default(),
             broken: Default::default(),
             has_vectors: Arc::new(std::sync::atomic::AtomicBool::new(has_vectors)),
             names: Default::default(),
@@ -3640,7 +3648,7 @@ impl Index {
             _series: crate::obs::Series(String::new()),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(0),
-            waking: Mutex::new(()),
+            waking: Default::default(),
             broken: Default::default(),
             has_vectors: self.has_vectors.clone(),
             names: Default::default(),
@@ -5841,9 +5849,10 @@ impl Index {
         let seen = || self.last_search.store(crate::util::now_ms() as u64, Ordering::Relaxed);
         if self.search_idle() {
             // (every search that comes meanwhile waits for the same refresh)
-            let _one = self.waking.lock().unwrap_or_else(|p| p.into_inner());
+            let _one = self.waking.wait();
             if self.search_idle() {
-                if let Err(e) = self.refresh() {
+                // (the refresh is not of this search, which may be ended)
+                if let Err(e) = crate::memgov::unstoppable(|| self.refresh()) {
                     rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "refresh of a search-idle index failed"; index = self.name.as_str(), error = e.reason.as_str());
                 }
                 seen();
@@ -7348,7 +7357,7 @@ impl Index {
             }
             // the merge runs without the shard lock (writes and realtime GETs go on); the lock is taken only to
             // publish it. A background merge that replaced a source meanwhile makes the commit fail: start over.
-            let _merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
+            let _merging = shard.merging.wait();
             loop {
                 let cur = shard.snapshot();
                 let Some(picked) = self.forced_pick(&cur.segs, how) else {
@@ -7601,11 +7610,14 @@ impl Index {
         let Some(shard) = self.shards.get(shard_id as usize) else {
             return Ok(false);
         };
-        let mut merging = shard.merging.lock().unwrap_or_else(|p| p.into_inner());
-        if !asked && merging.is_some_and(|t| std::time::Instant::now() < t) {
+        let _merging = shard.merging.wait();
+        let pause = |until: Option<std::time::Instant>| {
+            std::mem::replace(&mut *shard.merge_pause.lock().unwrap_or_else(|p| p.into_inner()), until)
+        };
+        if let Some(until) = pause(None).filter(|t| !asked && std::time::Instant::now() < *t) {
+            pause(Some(until));
             return Ok(false);
         }
-        *merging = None;
         let snap = shard.snapshot();
         let fewer = if asked { u64::MAX } else { shard.fewer_rows() };
         let max_rows = self.merge_rows_max(&snap.segs).min(fewer);
@@ -7674,7 +7686,7 @@ impl Index {
         match first_err {
             Some(e) => {
                 if e.status == 429 {
-                    *merging = Some(std::time::Instant::now() + MERGE_AGAIN);
+                    pause(Some(std::time::Instant::now() + MERGE_AGAIN));
                     // (the same one again would be refused again, and all it had read would be read for nothing)
                     // (memory may have been short for any other reason: small ones go on, or segments would pile up)
                     let less = ((most / 2).max(always), std::time::Instant::now() + MERGE_LESS);
@@ -7975,7 +7987,7 @@ impl<'a> ColRows<'a> {
 pub struct CatalogWrite<'a> {
     new: Catalog,
     at: &'a RwLock<Arc<Catalog>>,
-    _turn: std::sync::MutexGuard<'a, ()>,
+    _turn: rdb_common::sync::Taken<'a>,
 }
 
 impl<'a> CatalogWrite<'a> {

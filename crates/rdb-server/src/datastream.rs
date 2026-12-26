@@ -871,7 +871,7 @@ pub fn rollover_alias(
     const TRIES: usize = 50;
     let catch_up = || srv.node.get().into_iter().for_each(|n| n.catch_up());
     let alone = srv.node.get().is_none() && !dry_run;
-    let _one = alone.then(|| srv.rollovers.lock().unwrap_or_else(|p| p.into_inner()));
+    let _one = alone.then(|| srv.rollovers.wait());
     for _ in 0..TRIES {
         match rollover_once(srv, alias, new_name, body, dry_run, conditions) {
             Err(e) if e.typ == MOVED_ON => catch_up(),
