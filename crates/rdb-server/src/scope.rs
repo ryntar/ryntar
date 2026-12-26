@@ -212,6 +212,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
             Insert(0, Any)
         }
+        // (they take no request without names)
+        ["_close" | "_open"] => cluster,
         ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
         ["_stats", _] | ["_cache", "clear"] | ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
         // ---- one expression in front (a name does not start with `_`)
@@ -230,7 +232,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_reload_search_analyzers"] => FIRST,
         [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
-        [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_ryntar", "termstats"] => FIRST,
+        [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_close" | "_open"] => FIRST,
+        [_, "_ryntar", "termstats"] => FIRST,
         [_, "_doc"] | [_, "_doc" | "_create" | "_update" | "_source" | "_explain", _] => FIRST_ONE,
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
@@ -358,6 +361,8 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_alias" | "_aliases" => ("indices:admin/aliases", MANAGE),
             "_analyze" => ("indices:admin/analyze", MANAGE),
             "_block" => ("indices:admin/block/add", MANAGE),
+            "_close" => ("indices:admin/close", MANAGE),
+            "_open" => ("indices:admin/open", MANAGE),
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),

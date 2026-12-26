@@ -18,6 +18,8 @@ pub struct IndicesOptions {
     pub open: bool,
     pub closed: bool,
     pub hidden: bool,
+    /// a closed index can not be used: one that is named is an error, or left out with `ignore_unavailable`
+    pub forbid_closed: bool,
 }
 
 impl IndicesOptions {
@@ -28,11 +30,18 @@ impl IndicesOptions {
         open: true,
         closed: false,
         hidden: false,
+        forbid_closed: true,
     };
     /// All indices there are.
     pub const ALL: IndicesOptions = IndicesOptions {
         closed: true,
         hidden: true,
+        forbid_closed: false,
+        ..IndicesOptions::STRICT
+    };
+    /// Work of the server itself: what it names is there for it, closed or not.
+    pub const OWN: IndicesOptions = IndicesOptions {
+        forbid_closed: false,
         ..IndicesOptions::STRICT
     };
 
@@ -43,6 +52,14 @@ impl IndicesOptions {
     /// Whether a wildcard leaves out `name`, which is `hidden`: one that begins with a dot finds hidden names that do.
     pub fn leaves_out(&self, pattern: &str, name: &str, hidden: bool) -> bool {
         hidden && !self.hidden && !(pattern.starts_with('.') && name.starts_with('.'))
+    }
+
+    /// Whether wildcards stand for an index that is `closed` or not.
+    pub fn finds(&self, closed: bool) -> bool {
+        match closed {
+            true => self.closed,
+            false => self.open,
+        }
     }
 
     /// `expand_wildcards` as a list of words.
@@ -77,7 +94,13 @@ impl IndicesOptions {
 fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
     const STRICT: IndicesOptions = IndicesOptions::STRICT;
     const ALL: IndicesOptions = IndicesOptions::ALL;
-    let open_closed = IndicesOptions { closed: true, ..STRICT };
+    let open_closed = IndicesOptions {
+        closed: true,
+        forbid_closed: false,
+        ..STRICT
+    };
+    // (what an index is may be asked of a closed one that is named)
+    let about = IndicesOptions::OWN;
     let lenient = IndicesOptions {
         ignore_unavailable: true,
         ..STRICT
@@ -96,17 +119,34 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
             ..ALL
         },
         (_, ["_cluster", "state"] | ["_cluster", "state", _]) => ALL,
-        (_, ["_cluster", "state", ..]) => lenient,
-        (_, [.., "_search_shards"]) => lenient,
+        (_, ["_cluster", "state", ..]) => IndicesOptions {
+            forbid_closed: false,
+            ..lenient
+        },
+        (_, [.., "_search_shards"]) => IndicesOptions {
+            forbid_closed: false,
+            ..lenient
+        },
+        ("POST", [_, "_close"]) => about,
+        ("POST", [_, "_open"]) => IndicesOptions {
+            open: false,
+            ..open_closed
+        },
         ("GET" | "HEAD", ["_cat", "aliases" | "shards" | "recovery", ..]) => ALL,
         ("GET" | "HEAD", ["_alias" | "_aliases", ..] | [_, "_alias" | "_aliases", ..]) => ALL,
         (_, [.., "_recovery"]) => open_closed,
         (_, ["_cat", "indices", ..]) => open_closed,
         ("PUT" | "POST", [_, "_mapping" | "_settings"] | ["_settings"]) => some,
-        ("GET", [.., "_settings"] | [_, "_settings", _]) => open_closed,
+        ("GET", [.., "_settings"] | [_, "_settings", _]) => about,
         ("PUT" | "DELETE", [_, "_block", _]) => open_closed,
         ("DELETE", [i]) if !i.starts_with('_') || *i == "_all" => open_closed,
         ("PUT", [_]) => return None,
+        ("GET" | "HEAD", [i]) if !i.starts_with('_') => about,
+        ("GET", [.., "_mapping"] | [_, "_mapping", "field", _] | ["_mapping", "field", _]) => about,
+        ("GET", [_, "_ilm" | "_lifecycle", "explain"] | ["_resolve", ..] | ["_data_stream", ..]) => about,
+        ("POST", ["_aliases"] | [_, "_rollover", ..]) => about,
+        ("PUT" | "POST" | "DELETE", [_, "_alias" | "_aliases", ..]) => about,
+        ("POST", [_, "_disk_usage"]) => about,
         _ => STRICT,
     })
 }
@@ -117,7 +157,7 @@ thread_local! {
 
 /// The options of the request this thread works on, those of a search where there are none.
 pub fn now() -> IndicesOptions {
-    NOW.with(Cell::get).unwrap_or(IndicesOptions::STRICT)
+    NOW.with(Cell::get).unwrap_or(IndicesOptions::OWN)
 }
 
 /// The options of the request before, back when it is dropped.

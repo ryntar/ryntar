@@ -1078,6 +1078,69 @@ fn a_restore_is_all_or_nothing() {
     assert_eq!((contents(&s, "a").len(), contents(&s, "b").len()), (50, 50));
 }
 
+/// A closed index is replaced by the one of the snapshot (recorded from Elasticsearch 9.5.7); the files of the old one go.
+#[test]
+fn a_restore_takes_the_place_of_a_closed_index() {
+    let (d, rd) = (Dir::new("resclosed"), Dir::new("repo"));
+    let s = server(&d.0);
+    let reg = Reg::new(fs(&rd.0));
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    bulk(&s, "a", 0..50, "one");
+    good(&s, "PUT", "/a/_alias/then", J::Null);
+    let two = json!({"settings": {"number_of_shards": 2}});
+    good(&s, "PUT", "/two", two);
+    good(&s, "POST", "/two/_close", J::Null);
+    // (a wildcard of a snapshot stands for closed indices, too, unless it is told otherwise)
+    let taken = |snap: &str, body: J| {
+        let r = good(
+            &s,
+            "PUT",
+            &format!("/_snapshot/r/{snap}?wait_for_completion=true"),
+            body,
+        );
+        let mut l: Vec<String> = serde_json::from_value(r["snapshot"]["indices"].clone()).unwrap();
+        l.sort();
+        l
+    };
+    assert_eq!(taken("s", J::Null), ["a", "two"]);
+    assert_eq!(
+        taken("open", json!({"indices": "*", "expand_wildcards": "open"})),
+        ["a"]
+    );
+    assert_eq!(
+        taken("closed", json!({"indices": "*", "expand_wildcards": "closed"})),
+        ["two"]
+    );
+    bulk(&s, "a", 50..70, "two");
+    good(&s, "POST", "/a/_close", J::Null);
+    good(&s, "DELETE", "/a/_alias/then", J::Null);
+    good(&s, "PUT", "/a/_alias/now", J::Null);
+    let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    let e = bad(
+        &s,
+        "POST",
+        restore,
+        json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "two"}),
+    );
+    assert_eq!(e.0, 500);
+    let why = "cannot restore index [two] with [2] shards from a snapshot of index [a] with [1] shards";
+    assert!(e.2.contains(why), "{}", e.2);
+    let old = s.cat().indices["a"].uuid.clone();
+    good(&s, "POST", restore, json!({"indices": "a", "include_aliases": false}));
+    assert_eq!(contents(&s, "a").len(), 50);
+    let names = |s: &Server| -> Vec<String> { s.cat().aliases.keys().cloned().collect() };
+    assert_eq!(names(&s), ["now"]);
+    // (as after its deletion: two small descriptions stay)
+    let left = s.storage.list(&old).unwrap();
+    let left: Vec<_> = left.iter().filter(|f| f.contains("/seg-")).collect();
+    assert!(left.is_empty(), "the files of the closed index stayed: {left:?}");
+    good(&s, "POST", "/a/_close", J::Null);
+    good(&s, "POST", restore, json!({"indices": "a,two"}));
+    assert_eq!(names(&s), ["then"]);
+    assert_eq!(contents(&s, "a").len(), 50);
+    assert!(!s.cat().indices["two"].is_closed(), "what is restored is open");
+}
+
 /// The process is killed while it restores: the next start removes the files.
 #[test]
 fn a_restore_cut_short_is_removed_at_the_next_start() {

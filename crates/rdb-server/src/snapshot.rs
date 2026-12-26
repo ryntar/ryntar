@@ -1157,7 +1157,7 @@ const MOST_PATTERNS: usize = 65_536;
 fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String>)> {
     let ignore = body_bool(b, "ignore_unavailable", false)?;
     let allow_none = body_bool(b, "allow_no_indices", true)?;
-    let (mut open, mut hidden) = (true, true);
+    let (mut open, mut closed, mut hidden) = (true, true, true);
     let states: Vec<String> = match &b["expand_wildcards"] {
         J::Null => vec![],
         J::String(s) => s.split(',').map(|s| s.trim().to_string()).collect(),
@@ -1169,14 +1169,14 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
         }
     };
     if !states.is_empty() {
-        (open, hidden) = (false, false);
+        (open, closed, hidden) = (false, false, false);
         for s in &states {
             match s.as_str() {
-                "all" => (open, hidden) = (true, true),
+                "all" => (open, closed, hidden) = (true, true, true),
                 "open" => open = true,
                 "hidden" => hidden = true,
-                "closed" => {}
-                "none" => (open, hidden) = (false, false),
+                "closed" => closed = true,
+                "none" => (open, closed, hidden) = (false, false, false),
                 _ => return Err(EsError::illegal(format!("No valid expand wildcard value [{s}]"))),
             }
         }
@@ -1236,24 +1236,25 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
         }
         if p.contains('*') {
             wild = true;
-            if !open {
+            if !open && !closed {
                 continue;
             }
+            let state = |i: &Index| if i.is_closed() { closed } else { open };
             for (n, i) in &indices {
-                if util::named(p, n) && (hidden || !is_hidden(i)) {
+                if util::named(p, n) && (hidden || !is_hidden(i)) && state(i) {
                     picked.insert(n.clone(), i.clone());
                 }
             }
             for (a, m) in &aliases {
                 if util::named(p, a) {
-                    for i in m.iter().filter_map(|n| indices.get(n)) {
+                    for i in m.iter().filter_map(|n| indices.get(n)).filter(|i| state(i)) {
                         picked.insert(i.name.clone(), i.clone());
                     }
                 }
             }
             for d in streams.keys().filter(|d| util::named(p, d)) {
                 ds.insert(d.clone());
-                picked.extend(backing(d).into_iter().map(|i| (i.name.clone(), i)));
+                picked.extend(backing(d).into_iter().filter(|i| state(i)).map(|i| (i.name.clone(), i)));
             }
             continue;
         }

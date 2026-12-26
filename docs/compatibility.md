@@ -101,7 +101,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
-| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends, and are lost on restart; a search shows its result when it is done, not in parts |
+| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
@@ -115,6 +115,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `metadata` as settings and through `PUT/DELETE <index>/_block/<block>`, with Elasticsearch's
   `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion.
   The `read` block is refused.
+* `POST <index>/_close` and `_open`, with the answers and errors of Elasticsearch: no document of a closed index is read
+  or written (400 `index_closed_exception`; 403 `cluster_block_exception` for `_update`, `_query` and `_eql`), wildcards
+  leave it out unless `expand_wildcards` has `closed`, scrolls and points in time on it end. Its definition can be read
+  and changed, static settings such as `codec` too, but not `index.analysis.*` (400). That it is closed is a setting
+  (`index.verified_before_close`), so it lasts over restarts and is known to every node of a cluster. An index cannot be
+  closed while a node older than 1.4.0 is in the cluster (400), and none should join while one is closed: it would
+  answer from it. A closed index stays in memory as an open one does: closing frees nothing. `wait_for_active_shards` is
+  taken and not waited for;
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
@@ -187,7 +195,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
   private and ill-typed ones are 400, and so are those an open index cannot change (`?reopen=true` allows the static ones,
-  but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
+  and so does a closed index; but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
   supported, 400: a `similarity` other than BM25 with its default parameters, `char_filter` of a normalizer.
   `preserve_existing` is not read;
 * sharding: `_id` → shard via murmur3 as in ES 9.5.7; results do not depend on the number of shards where they do not
@@ -214,7 +222,7 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
-| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index cannot be restored over (there are no closed indices) |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
 | `_clone`, `_mount`, `_slm/*` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the

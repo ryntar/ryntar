@@ -560,6 +560,8 @@ struct RestoreIndex {
     sources: HashMap<String, String>,
     /// shards the snapshot does not have
     failed: usize,
+    /// the closed index it takes the place of
+    instead: Option<String>,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -660,6 +662,7 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
         aliases,
         sources,
         failed,
+        instead: None,
     })
 }
 
@@ -794,9 +797,31 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         }
         changes.apply(&at, &mut p.meta)?;
         if let Some(s) = p.meta.body["settings"].as_object_mut() {
+            // (what is restored is open)
+            s.remove(crate::mapping::CLOSED);
             s.entry("index.provided_name").or_insert_with(|| json!(name));
         }
-        check_target(&at, &target, &srv.cat())?;
+        {
+            let cat = srv.cat();
+            check_target(&at, &target, &cat)?;
+            if let Some(old) = cat.indices.get(&target) {
+                if old.shard_count() != p.meta.shards {
+                    return Err(restore_err(format!(
+                        "{at} cannot restore index [{target}] with [{}] shards from a snapshot of index [{name}] with [{}] shards",
+                        old.shard_count(),
+                        p.meta.shards
+                    )));
+                }
+                p.instead = Some(old.uuid.clone());
+                if !include_aliases {
+                    let of = cat
+                        .aliases
+                        .iter()
+                        .filter_map(|(a, m)| Some((a.clone(), m.get(&target)?.clone())));
+                    p.aliases = of.collect();
+                }
+            }
+        }
         // (a setting this mode does not support is refused before anything is written)
         let s = settings_for(&p.meta)?;
         if s.analysis_version > crate::analysis::VERSION {
@@ -839,7 +864,7 @@ fn is_stream(cat: &crate::index::Catalog, name: &str) -> bool {
 
 /// Whether an index may get this name.
 fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> {
-    if cat.indices.contains_key(t) {
+    if cat.indices.get(t).is_some_and(|i| !i.is_closed()) {
         return Err(restore_err(format!("{at} cannot restore index [{t}] because an open index with same name already exists in the cluster. Either close or delete the existing index or restore the index under a different name by providing a rename pattern and replacement name")));
     }
     check_name(t)?;
@@ -861,6 +886,13 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
     let targets: HashSet<&str> = plan.indices.iter().map(|p| p.target.as_str()).collect();
     for p in &plan.indices {
         check_target(&plan.at, &p.target, cat)?;
+        // (the one that was there when the restore began, or none)
+        if cat.indices.get(&p.target).map(|i| &i.uuid) != p.instead.as_ref() {
+            return err(format!(
+                "cannot restore index [{}] because it was made, deleted or restored meanwhile",
+                p.target
+            ));
+        }
     }
     for a in plan.indices.iter().flat_map(|p| p.aliases.iter().map(|x| x.0.as_str())) {
         if cat.indices.contains_key(a) || targets.contains(a) {
@@ -883,7 +915,8 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
     }
     if srv.node.get().is_none() {
         let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
-        let add: u64 = plan.indices.iter().map(|p| p.meta.shards as u64).sum();
+        let new = plan.indices.iter().filter(|p| p.instead.is_none());
+        let add: u64 = new.map(|p| p.meta.shards as u64).sum();
         let max = crate::api::MAX_SHARDS;
         if open + add > max {
             return Err(EsError::new(
@@ -1153,9 +1186,17 @@ fn register_local(
     open: Vec<rdb_common::sync::Arc<Index>>,
     staged: &mut StagedLocal,
 ) -> EsResult<()> {
+    // (the closed indices these take the place of: their files go when nobody holds them any more)
+    let (mut before, mut aliases_before) = (Vec::new(), Vec::new());
     {
         let mut cat = srv.cat_mut();
         check_conflicts(srv, plan, &cat)?;
+        let taken: Vec<_> = plan
+            .indices
+            .iter()
+            .filter_map(|p| cat.indices.get(&p.target).cloned())
+            .collect();
+        crate::snapshot::check_not_in_snapshot(srv, &taken)?;
         let streams = cat.meta.entry("data_streams".into()).or_default();
         if let Some((name, _)) = plan.streams.iter().find(|(n, _)| streams.contains_key(n)) {
             return Err(restore_err(format!(
@@ -1164,6 +1205,15 @@ fn register_local(
             )));
         }
         streams.extend(plan.streams.iter().cloned());
+        for old in taken {
+            for (a, m) in cat.aliases.iter_mut() {
+                if let Some(meta) = m.remove(&old.name) {
+                    aliases_before.push((a.clone(), old.name.clone(), meta));
+                }
+            }
+            before.push(old);
+        }
+        cat.aliases.retain(|_, m| !m.is_empty());
         for (p, i) in plan.indices.iter().zip(open) {
             for (a, m) in &p.aliases {
                 cat.aliases
@@ -1190,6 +1240,12 @@ fn register_local(
             }
         }
         cat.aliases.retain(|_, m| !m.is_empty());
+        for old in before {
+            cat.indices.entry(old.name.clone()).or_insert(old);
+        }
+        for (a, name, meta) in aliases_before {
+            cat.aliases.entry(a).or_default().insert(name, meta);
+        }
         for (n, _) in &plan.streams {
             if let Some(m) = cat.meta.get_mut("data_streams") {
                 m.remove(n);
@@ -1248,6 +1304,9 @@ fn run_cluster(
         /// (the names may have been taken since they were looked at)
         #[serde(skip_serializing_if = "Option::is_none")]
         unique: Option<bool>,
+        /// (the closed index whose place it takes)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instead: Option<&'a str>,
     }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
@@ -1273,6 +1332,11 @@ fn run_cluster(
             }
         }
         check_conflicts(srv, plan, &srv.cat())?;
+        let taken = plan.indices.iter().filter(|p| p.instead.is_some());
+        let taken: Vec<_> = taken
+            .filter_map(|p| srv.cat().indices.get(&p.target).cloned())
+            .collect();
+        crate::snapshot::check_not_in_snapshot(srv, &taken)?;
         crate::memgov::reserve(plan.room);
         for p in &plan.indices {
             claim.check()?;
@@ -1287,6 +1351,7 @@ fn run_cluster(
                     false => J::Null,
                 },
                 unique,
+                instead: p.instead.as_deref(),
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {
@@ -1319,6 +1384,11 @@ fn run_cluster(
         // that one is in, the files can go. Otherwise they stay, with the note, for the sweep)
         let mut sure = true;
         for p in created {
+            // (the one it took the place of is gone, and this one is whole: it stays)
+            let there = || srv.cat().indices.get(&p.target).is_some_and(|i| i.uuid == p.meta.uuid);
+            if p.instead.is_some() && there() {
+                continue;
+            }
             let op = json!({"op": "delete_index", "name": p.target, "uuid": p.meta.uuid});
             sure &= n.propose_sync(op).is_ok();
         }

@@ -3275,8 +3275,48 @@ impl Index {
         ))
     }
 
-    /// Writes of documents are refused under a write or read-only block.
+    /// The blocks of the index as the state of the cluster shows them: the number of each, and what it keeps out.
+    pub fn blocks_shown(&self) -> serde_json::Map<String, J> {
+        let Ok(s) = self.settings.read() else {
+            return Default::default();
+        };
+        let shown = |id: u8, what: &str, levels: &[&str]| {
+            let b = serde_json::json!({"description": what, "retryable": false, "levels": levels});
+            (id.to_string(), b)
+        };
+        let set = BLOCKS.iter().filter(|(_, key, _, _)| block_set(&s.raw, key));
+        let set = set.map(|(name, _, id, what)| {
+            let levels: &[&str] = match *name {
+                "read_only" => &["write", "metadata_write"],
+                "read_only_allow_delete" => &["write", "metadata_write"],
+                "metadata" => &["metadata_read", "metadata_write"],
+                "read" => &["read"],
+                _ => &["write"],
+            };
+            shown(*id, what, levels)
+        });
+        let closed = s.is_closed().then(|| shown(4, "index closed", &["read", "write"]));
+        set.chain(closed).collect()
+    }
+
+    /// Whether the index is closed (`_close`): what it has stays, no document is read or written.
+    pub fn is_closed(&self) -> bool {
+        self.settings.read().is_ok_and(|s| s.is_closed())
+    }
+
+    /// `open` or `close`, as the listings of indices tell it.
+    pub fn state(&self) -> &'static str {
+        match self.is_closed() {
+            true => "close",
+            false => "open",
+        }
+    }
+
+    /// Writes of documents are refused by a closed index and under a write or read-only block.
     pub fn check_write_block(&self) -> EsResult<()> {
+        if self.is_closed() {
+            return Err(EsError::index_closed(&self.name, &self.uuid));
+        }
         self.check_whole()?;
         self.check_blocks(&["write", "read_only", "read_only_allow_delete"])
     }
@@ -8009,9 +8049,18 @@ impl Catalog {
 
     /// The indices that a pattern finds by their own names.
     pub fn indices_like<'a>(&'a self, pattern: &'a str, o: &'a IndicesOptions) -> impl Iterator<Item = &'a String> {
-        let of = self.indices.iter().filter(|_| o.open);
-        of.filter(move |(n, i)| util::named(pattern, n) && !o.leaves_out(pattern, n, i.is_hidden()))
+        self.indices
+            .iter()
+            .filter(move |(n, i)| {
+                util::named(pattern, n) && !o.leaves_out(pattern, n, i.is_hidden()) && o.finds(i.is_closed())
+            })
             .map(|(n, _)| n)
+    }
+
+    /// Whether one of the wildcards of a list finds an index, whatever its state.
+    pub fn any_like(&self, expr: &str) -> bool {
+        let mut wild = expr.split(',').filter(|p| p.contains('*') && !p.starts_with('-'));
+        wild.any(|p| self.indices_like(p, &IndicesOptions::ALL).next().is_some())
     }
 
     /// The aliases that a pattern finds, with their indices.
@@ -8020,7 +8069,7 @@ impl Catalog {
         pattern: &'a str,
         o: &'a IndicesOptions,
     ) -> impl Iterator<Item = (&'a String, &'a BTreeMap<String, AliasMeta>)> {
-        let of = self.aliases.iter().filter(|_| o.open);
+        let of = self.aliases.iter().filter(|_| o.expands());
         of.filter(move |(a, m)| {
             let hidden = || m.values().any(|m| m.is_hidden(a));
             util::named(pattern, a) && (o.hidden || !o.leaves_out(pattern, a, hidden()))
@@ -8033,7 +8082,12 @@ impl Catalog {
         pattern: &'a str,
         o: &'a IndicesOptions,
     ) -> impl Iterator<Item = (&'a String, &'a Arc<J>)> {
-        let of = self.meta.get("data_streams").into_iter().flatten().filter(|_| o.open);
+        let of = self
+            .meta
+            .get("data_streams")
+            .into_iter()
+            .flatten()
+            .filter(|_| o.expands());
         of.filter(move |(n, ds)| {
             util::named(pattern, n) && !o.leaves_out(pattern, n, crate::datastream::is_hidden(n, ds))
         })
@@ -8062,12 +8116,13 @@ impl Catalog {
             for n in self.indices_like(pattern, o) {
                 each(n);
             }
+            let found = |n: &str| self.indices.get(n).is_some_and(|i| o.finds(i.is_closed()));
             for (_, members) in self.aliases_like(pattern, o) {
                 util::name_steps(4 * members.len());
-                members.keys().for_each(|m| each(m));
+                members.keys().filter(|m| found(m)).for_each(|m| each(m));
             }
             for (_, ds) in self.streams_like(pattern, o) {
-                backing(ds).iter().for_each(|b| each(b));
+                backing(ds).iter().filter(|b| found(b)).for_each(|b| each(b));
             }
         };
         // One part after another, as Elasticsearch does: a part that begins with `-` takes away what those before it
@@ -8123,10 +8178,17 @@ impl Catalog {
             }
         }
         let mut out: Vec<Arc<Index>> = all.iter().filter_map(|n| self.indices.get(n).cloned()).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        if o.forbid_closed {
+            match out.iter().find(|i| i.is_closed()) {
+                Some(i) if !o.ignore_unavailable => return Err(EsError::index_closed(&i.name, &i.uuid)),
+                Some(_) => out.retain(|i| !i.is_closed()),
+                None => {}
+            }
+        }
         if out.is_empty() && !o.allow_no_indices {
             return Err(EsError::index_not_found(expr));
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 

@@ -367,6 +367,15 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         "create_index" => {
             // (`unique`: from masters that all look at it)
             let taken = (c["unique"] == true).then(|| name_taken(s, &name, &c["aliases"]));
+            // (`instead`: the closed index that a restore takes the place of)
+            if let Some(old) = c["instead"].as_str() {
+                if s.indices.get(&name).is_some_and(|i| i.uuid == old) {
+                    // (a data stream it is a part of stays as it is)
+                    s.indices.remove(&name);
+                    s.aliases.values_mut().for_each(|m| drop(m.remove(&name)));
+                    s.aliases.retain(|_, m| !m.is_empty());
+                }
+            }
             if s.indices.contains_key(&name) {
                 json!({"error": "exists", "uuid": s.indices[&name].uuid})
             } else if let Some(what) = taken.flatten() {
@@ -1670,6 +1679,27 @@ impl Node {
         };
         self.all_know.store(!away && least >= STATE_FORM, Ordering::Relaxed);
         least
+    }
+
+    /// The nodes that are there and may be of a version that does not know what a closed index is: one would answer
+    /// from it and write to it as before.
+    pub(crate) fn without_closing(&self) -> Vec<String> {
+        const FORM: u64 = 4;
+        let nodes = self.sm.get();
+        let others = nodes.nodes.iter().filter(|(id, n)| n.alive && **id != self.conf.id);
+        let knows = |addr: &str| {
+            let form = self
+                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
+                .timeout(Duration::from_secs(2))
+                .call();
+            let form = form.ok().and_then(|r| r.into_string().ok());
+            form.and_then(|t| t.trim().parse::<u64>().ok())
+                .is_some_and(|f| f >= FORM)
+        };
+        others
+            .filter(|(_, n)| !knows(&n.addr))
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -3840,6 +3870,7 @@ impl Node {
                 let mut m = self.ctxs.lock().map_err(err500)?;
                 let x = m
                     .touch(c, b["keep_alive_ms"].as_u64().map(Duration::from_millis))
+                    .filter(|x| !x.index.is_closed())
                     .ok_or_else(|| {
                         EsError::new(
                             404,
@@ -3851,6 +3882,9 @@ impl Node {
             }
             None => {
                 let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+                if i.is_closed() {
+                    return Err(EsError::index_closed(&i.name, &i.uuid));
+                }
                 let sh = b["shard"].as_u64().unwrap_or(0) as u32;
                 let started = self
                     .copies
@@ -4919,10 +4953,11 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     if list.is_empty() {
         return crate::api::no_blocks(on);
     }
-    let told = |i: &Arc<Index>| json!({"name": i.name, (if on { "blocked" } else { "unblocked" }): true});
-    let out: Vec<J> = list.iter().map(told).collect();
-    propose_settings(n, &list, &update)?;
-    n.catch_up();
+    let (list, out) = crate::api::blocked_each(list, on);
+    if !list.is_empty() {
+        propose_settings(n, &list, &update)?;
+        n.catch_up();
+    }
     if on {
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))
     } else {
@@ -5446,6 +5481,10 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
         return Err(not_primary());
     }
     let index = n.index_by_uuid(&uuid)?;
+    // (the node that sent them did not know yet, or is of a version that has no closed indices. What has begun is ended)
+    if index.is_closed() && at.done == 0 && at.outcome.is_none() {
+        return Err(EsError::index_closed(&index.name, &index.uuid));
+    }
     crate::memgov::check_room(b.ops.len() * ANSWER, "<bulk>")?;
     crate::memgov::granted(b.ops.len() * ANSWER);
     // dynamic fields: agreed through the masters before anything is written (under the shard lock only what the
@@ -6330,7 +6369,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
     n.server
         .check_required(idx, crate::api::Server::required(req, &J::Null))?;
-    let index = write_index(n, idx, false, None)?;
+    let index = write_index(n, idx, false, None).map_err(EsError::closed_is_a_block)?;
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),
@@ -7163,18 +7202,21 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
         } else {
             pri
         };
+        // (of a closed one nothing is told but that it is there)
+        let open = !i.is_closed();
+        let told = |c: crate::cat::Cell| -> crate::cat::Cell { open.then_some(c).into() };
         rows.push(vec![
             health.into(),
-            "open".into(),
+            i.state().into(),
             i.name.clone().into(),
             im.uuid.clone().into(),
             im.shards.to_string().into(),
             im.replicas.to_string().into(),
-            shown(sum(|x| x.docs)).into(),
-            shown(sum(|x| x.deleted)).into(),
-            crate::cat::size(total),
-            crate::cat::size(pri),
-            crate::cat::size(pri),
+            told(shown(sum(|x| x.docs)).into()),
+            told(shown(sum(|x| x.deleted)).into()),
+            told(crate::cat::size(total)),
+            told(crate::cat::size(pri)),
+            told(crate::cat::size(pri)),
         ]);
     }
     rows.sort_by(|a, b| a[2].cmp(&b[2]));

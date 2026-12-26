@@ -433,6 +433,72 @@ fn an_index_block_holds_on_every_node() {
     }
 }
 
+/// An index closed through one node is closed on all of them, also on one that starts again; what was acknowledged is
+/// there when it is opened, and a snapshot takes the place of a closed index and of no open one.
+#[test]
+fn an_index_is_closed_and_opened_on_every_node() {
+    let mut c = Cluster::start("closed");
+    let made = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1},"aliases":{"was":{}}}"#;
+    c.call(0, "PUT", "/x", made);
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    for i in 0..20 {
+        c.call(i % 3, "PUT", &format!("/x/_doc/{i}"), r#"{"n":1}"#);
+    }
+    c.call(
+        0,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"indices":"x"}"#,
+    );
+    for i in 20..30 {
+        c.call(i % 3, "PUT", &format!("/x/_doc/{i}"), r#"{"n":2}"#);
+    }
+    let status = |c: &Cluster, node: usize, method: &str, path: &str, want: u16| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = c.try_call(node, method, path, r#"{"n":3}"#);
+            if r.as_ref().is_some_and(|r| r.0 == want) {
+                return r.expect("an answer").1;
+            }
+            assert!(
+                Instant::now() < end,
+                "node {node}: {method} {path} is not {want}: {r:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let r = c.call(1, "POST", "/x/_close", "");
+    assert_eq!(r["indices"], json!({"x": {"closed": true}}), "{r}");
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    c.nodes[2] = c.spawn(2);
+    for n in 0..3 {
+        let r = status(&c, n, "GET", "/x/_doc/1", 400);
+        assert_eq!(r["error"]["type"], json!("index_closed_exception"), "{r}");
+        status(&c, n, "PUT", "/x/_doc/99", 400);
+        status(&c, n, "POST", "/x/_update/1", 403);
+        let r = c.call(n, "GET", "/_cat/indices/x?format=json", "");
+        assert_eq!(r[0]["status"], json!("close"), "{r}");
+    }
+    c.call(2, "POST", "/x/_open", "");
+    for n in 0..3 {
+        status(&c, n, "GET", "/x/_doc/29", 200);
+    }
+    c.call(0, "POST", "/x/_refresh", "");
+    assert_eq!(c.call(1, "GET", "/x/_count", "")["count"], json!(30));
+    let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    let r = c.try_call(0, "POST", restore, r#"{"indices":"x"}"#).expect("an answer");
+    assert_eq!(r.0, 500, "{}", r.1);
+    c.call(0, "POST", "/x/_close", "");
+    c.call(0, "POST", restore, r#"{"indices":"x"}"#);
+    for n in 0..3 {
+        status(&c, n, "GET", "/x/_doc/1", 200);
+        status(&c, n, "GET", "/x/_doc/29", 404);
+    }
+    assert_eq!(c.call(1, "GET", "/was/_count", "")["count"], json!(20));
+}
+
 /// The blocks of the metadata hold in a cluster, whatever node is asked.
 #[test]
 fn metadata_blocks_hold_in_a_cluster() {

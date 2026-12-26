@@ -402,6 +402,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     if endpoint == "_application" && parts.len() == 4 && matches!(parts[3], "_search" | "_render_query") {
         return Role::Read;
     }
+    // (what a view says is for all who read it)
+    if parts.starts_with(&["_query", "view"]) {
+        return Role::Admin;
+    }
     if READ_POST.contains(&endpoint) {
         return Role::Read;
     }

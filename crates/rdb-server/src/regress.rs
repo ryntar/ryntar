@@ -4,7 +4,7 @@ use crate::auth::{required_role, Credential, Role};
 use crate::http::Request;
 use serde_json::{json, Value as J};
 
-fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
+pub(crate) fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
     let (method, url) = line.split_once(' ').unwrap();
     let (path, q) = url.split_once('?').unwrap_or((url, ""));
     let query = q.split('&').filter(|x| !x.is_empty());
@@ -21,7 +21,7 @@ fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
     (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
 }
 
-fn good(s: &Server, line: &str, body: &str) -> J {
+pub(crate) fn good(s: &Server, line: &str, body: &str) -> J {
     let (status, v) = call(s, line, body);
     assert!(status < 300, "{line}: {status} {v}");
     v

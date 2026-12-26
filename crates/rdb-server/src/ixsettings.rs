@@ -532,6 +532,8 @@ fn check_similarity(name: &str, value: &J) -> EsResult<()> {
 /// Checks a change of the settings of these indices. `reopen`: as if they were closed for it.
 pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate::index::Index>]) -> EsResult<()> {
     let flat = by_name(settings);
+    let all_closed = !indices.is_empty() && indices.iter().all(|i| i.is_closed());
+    let reopen = reopen || all_closed;
     let removes = |name: &str, value: &J| value.is_null() && (name.contains('*') || name.starts_with("archived."));
     let (mut fixed, mut closed) = (Vec::new(), Vec::new());
     for (name, value) in flat.iter().filter(|(n, v)| !removes(n, v)) {
@@ -559,17 +561,27 @@ pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate
     if fixed.is_empty() && closed.is_empty() {
         return Ok(());
     }
-    let named = |l: &[&str]| l.iter().map(|n| format!("[{n}]")).collect::<Vec<_>>().join(", ");
-    let of: Vec<String> = indices.iter().map(|i| format!("[{}/{}]", i.name, i.uuid)).collect();
+    if let (true, Some(name), Some(i)) = (all_closed, fixed.first(), indices.first()) {
+        return Err(EsError::illegal(format!(
+            "final {} setting [{name}], not updateable",
+            i.name
+        )));
+    }
+    let named = |l: &[&str]| format!("[{}]", l.join(", "));
+    let of: Vec<String> = indices
+        .iter()
+        .filter(|i| !i.is_closed())
+        .map(|i| format!("[{}/{}]", i.name, i.uuid))
+        .collect();
     let all: Vec<&str> = flat
         .keys()
         .map(String::as_str)
         .filter(|n| fixed.contains(n) || closed.contains(n))
         .collect();
     let advice = if fixed.is_empty() {
-        "You can either resubmit the update with `?reopen=true`, or create a new index with the desired setting(s) and reindex your data.".to_string()
+        "You can either resubmit the update with `?reopen=true`, or create a new index with the desired setting(s) and reindex your data. See https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex".to_string()
     } else {
-        format!("The setting(s) [{}] cannot be modified on an index once it is created. You will need to create a new index with the desired setting(s) and reindex your data.", named(&fixed))
+        format!("The setting(s) [{}] cannot be modified on an index once it is created. You will need to create a new index with the desired setting(s) and reindex your data. See https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex", named(&fixed))
     };
     Err(EsError::illegal(format!(
         "Can't update non dynamic setting(s) [{}] for open indices [{}]. {advice}",

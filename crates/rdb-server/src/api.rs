@@ -911,6 +911,29 @@ pub(crate) fn check_block_names(expr: &str) -> EsResult<()> {
     Ok(())
 }
 
+/// Whether none of what a context reads was closed since.
+fn all_open(targets: &[Target]) -> bool {
+    !targets.iter().any(|t| t.index.is_closed())
+}
+
+/// The indices a block is set for or taken from, and what is told of each: a closed one keeps the blocks it has.
+pub(crate) fn blocked_each(mut list: Vec<Arc<Index>>, on: bool) -> (Vec<Arc<Index>>, Vec<J>) {
+    let told = |i: &Arc<Index>| match on {
+        true => json!({"name": i.name, "blocked": true}),
+        false if i.is_closed() => {
+            let mut e = EsError::index_closed(&i.name, &i.uuid).to_json();
+            if let Some(o) = e.as_object_mut() {
+                o.remove("status");
+            }
+            json!({"name": i.name, "exception": e})
+        }
+        false => json!({"name": i.name, "unblocked": true}),
+    };
+    let out = list.iter().map(told).collect();
+    list.retain(|i| on || !i.is_closed());
+    (list, out)
+}
+
 /// The answer to a block of no index at all.
 pub(crate) fn no_blocks(on: bool) -> EsResult<Response> {
     match on {
@@ -1697,6 +1720,10 @@ impl Server {
             ("GET", ["_settings"]) => self.get_settings(req, "_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
             ("POST" | "GET", [idx, "_reload_search_analyzers"]) => self.reload_analyzers(idx),
+            ("POST", ["_close"]) => crate::openclose::route(self, req, None, true),
+            ("POST", ["_open"]) => crate::openclose::route(self, req, None, false),
+            ("POST", [idx, "_close"]) => crate::openclose::route(self, req, Some(idx), true),
+            ("POST", [idx, "_open"]) => crate::openclose::route(self, req, Some(idx), false),
             ("PUT", [idx, "_block", block]) => self.set_block(idx, block, true),
             ("DELETE", [idx, "_block", block]) => self.set_block(idx, block, false),
             ("PUT" | "POST", [idx, "_doc", id]) => self.index_one(req, idx, Some(id), false),
@@ -1730,10 +1757,13 @@ impl Server {
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate_index(name)?),
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
-            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
+            ("POST" | "GET", [target, "_eql", "search"]) => {
+                let found = crate::eql::in_time(self, target, &body_json(req)?);
+                ok(found.map_err(EsError::closed_is_a_block)?)
+            }
             (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
             (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
-            ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
+            ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req).map_err(EsError::closed_is_a_block),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
             ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
@@ -1818,6 +1848,7 @@ impl Server {
                     [.., "_search" | "_count" | "_msearch" | "_mget" | "_field_caps" | "_validate"] => {
                         Some("GET, POST")
                     }
+                    [i, "_close" | "_open"] if !i.starts_with('_') => Some("POST"),
                     _ => None,
                 };
                 let (status, error) = match allowed {
@@ -1933,18 +1964,21 @@ impl Server {
             let bytes: u64 = numbers.iter().map(|n| n.bytes).sum();
             let deleted: u64 = numbers.iter().map(|n| n.deleted).sum();
             let size = crate::cat::size(bytes);
+            // (of a closed one nothing is told but that it is there)
+            let open = !i.is_closed();
+            let told = |c: crate::cat::Cell| -> crate::cat::Cell { open.then_some(c).into() };
             rows.push(vec![
                 i.health().into(),
-                "open".into(),
+                i.state().into(),
                 i.name.clone().into(),
                 i.uuid.clone().into(),
                 i.shard_count().to_string().into(),
                 reps.to_string().into(),
-                i.doc_count().to_string().into(),
-                deleted.to_string().into(),
-                size.clone(),
-                size.clone(),
-                size,
+                told(i.doc_count().to_string().into()),
+                told(deleted.to_string().into()),
+                told(size.clone()),
+                told(size.clone()),
+                told(size),
             ]);
         }
         rows.sort_by(|a, b| a[2].cmp(&b[2]));
@@ -3081,8 +3115,7 @@ impl Server {
         if list.is_empty() {
             return no_blocks(on);
         }
-        let done = if on { "blocked" } else { "unblocked" };
-        let out: Vec<J> = list.iter().map(|i| json!({"name": i.name, done: true})).collect();
+        let (list, out) = blocked_each(list, on);
         let answer = match on {
             true => ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))?,
             false => ok(json!({"acknowledged": true, "indices": out}))?,
@@ -4572,7 +4605,7 @@ impl Server {
         Self::check_id(Some(id))?;
         let cas = Self::cas_param(req, "update", Some(id))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
-        let index = self.write_target(idx)?;
+        let index = self.write_target(idx).map_err(EsError::closed_is_a_block)?;
         let body = update_body(req)?;
         let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let routing = self.write_routing(idx, req.param("routing"))?;
@@ -4810,7 +4843,7 @@ impl Server {
                     .lock()
                     .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
                 self.expire(&mut pits);
-                let own = |p: &&mut Pit| p.owner == crate::scope::caller();
+                let own = |p: &&mut Pit| p.owner == crate::scope::caller() && all_open(&p.targets);
                 let entry = pits.get_mut(id).filter(own).ok_or_else(|| {
                     EsError::new(
                         404,
@@ -5078,7 +5111,7 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
             self.expire(&mut sc);
-            let own = |s: &&mut Scroll| s.owner == crate::scope::caller();
+            let own = |s: &&mut Scroll| s.owner == crate::scope::caller() && all_open(&s.targets);
             let s = sc.get_mut(&id).filter(own).ok_or_else(|| {
                 EsError::new(
                     404,

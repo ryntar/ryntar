@@ -178,7 +178,7 @@ impl Job {
                 let e =
                     json!({"type": "status_exception", "reason": "error while executing search", "caused_by": cause});
                 head.push_str(&format!(
-                    "\"is_partial\":true,\"is_running\":false,{times},\"completion_time_in_millis\":{at},\"error\":{e}}}"
+                    "\"is_partial\":true,\"is_running\":false,{times},\"error\":{e}}}"
                 ));
             }
         }
@@ -191,7 +191,18 @@ impl Job {
             Some(d) if d.error.is_some() => Response::json(d.status, d.text.clone().into_bytes()),
             Some(d) => {
                 head.push_str("\"is_running\":false,");
-                head.push_str(d.text.trim_start().strip_prefix('{').unwrap_or("}"));
+                let rest = d.text.trim_start().strip_prefix('{').unwrap_or("}");
+                // (the statistics, with the time it is kept until, stand before the columns)
+                const UNTIL: &str = "\"expiration_time_in_millis\":";
+                let stats = rest.find("columns\"").unwrap_or(0);
+                match rest[..stats].find(UNTIL).map(|at| at + UNTIL.len()) {
+                    Some(at) => {
+                        let expires = self.expires.load(Ordering::Relaxed);
+                        head.push_str(&format!("{}{expires}", &rest[..at]));
+                        head.push_str(rest[at..].trim_start_matches(|c: char| c.is_ascii_digit()));
+                    }
+                    None => head.push_str(rest),
+                }
                 Response::json(d.status, head.into_bytes())
             }
             None => {
@@ -243,6 +254,9 @@ struct Asked {
     keep_done: bool,
 }
 
+/// The least time Elasticsearch keeps an asynchronous search. (It has no such rule for ES|QL.)
+const SHORTEST_KEEP: Duration = Duration::from_secs(1);
+
 /// `POST [/<target>]/_async_search`.
 pub(crate) fn search(srv: &Server, req: &Request, target: Option<&str>) -> EsResult<Response> {
     let mut asked = Asked {
@@ -254,7 +268,17 @@ pub(crate) fn search(srv: &Server, req: &Request, target: Option<&str>) -> EsRes
     for (k, v) in &req.query {
         match k.as_str() {
             "wait_for_completion_timeout" => asked.wait = duration(k, v)?,
-            "keep_alive" => asked.keep = duration(k, v)?,
+            "keep_alive" => {
+                asked.keep = duration(k, v)?;
+                if asked.keep < SHORTEST_KEEP || v.trim() == "-1" {
+                    let v = if v.trim() == "0" { "0s" } else { v.trim() };
+                    return Err(EsError::new(
+                        400,
+                        "action_request_validation_exception",
+                        format!("Validation Failed: 1: [keep_alive] must be greater or equals than 1 second, got:{v};"),
+                    ));
+                }
+            }
             "keep_on_completion" => asked.keep_done = crate::snapshot::boolean(v)?,
             // (how the parts of an answer are put together: it is the same answer)
             "batched_reduce_size" | "ccs_minimize_roundtrips" | "pre_filter_shard_size" => {}
@@ -327,7 +351,7 @@ fn while_running(e: &EsError) -> bool {
     e.status >= 429
         || matches!(
             e.typ.as_str(),
-            "index_not_found_exception" | "search_phase_execution_exception"
+            "index_not_found_exception" | "index_closed_exception" | "search_phase_execution_exception"
         )
 }
 

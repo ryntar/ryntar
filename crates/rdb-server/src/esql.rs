@@ -3496,6 +3496,10 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
             e
         }
     })?;
+    // (a wildcard that stands for closed indices only is no error)
+    if indices.is_empty() && srv.cat().any_like(&expr) {
+        return Ok((expr, vec![Col::new("<no-fields>", Ty::Null)], Missing::new()));
+    }
     if indices.is_empty() {
         return Err(EsError::new(
             400,

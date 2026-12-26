@@ -11,11 +11,27 @@ use crate::http::{Request, Response};
 pub struct Cell {
     text: String,
     size: Option<u64>,
+    /// `null` in JSON
+    unknown: bool,
+}
+
+impl From<Option<Cell>> for Cell {
+    /// (what is not known is nothing)
+    fn from(of: Option<Cell>) -> Cell {
+        of.unwrap_or_else(|| Cell {
+            unknown: true,
+            ..Cell::from("")
+        })
+    }
 }
 
 impl From<String> for Cell {
     fn from(text: String) -> Cell {
-        Cell { text, size: None }
+        Cell {
+            text,
+            size: None,
+            unknown: false,
+        }
     }
 }
 
@@ -30,6 +46,7 @@ pub fn size(bytes: u64) -> Cell {
     Cell {
         text: shown_bytes(bytes),
         size: Some(bytes),
+        unknown: false,
     }
 }
 
@@ -139,7 +156,11 @@ pub fn table<C: Into<Cell>>(req: &Request, cols: &[&str], right: usize, rows: Ve
         let row = |r: &Vec<Cell>| -> Map<String, J> {
             let cells = shown.iter().map(|(i, name)| {
                 crate::memgov::made(64 + name.len() + r[*i].text.len(), "_cat");
-                (name.to_string(), J::String(r[*i].text.clone()))
+                let of = match r[*i].unknown {
+                    true => J::Null,
+                    false => J::String(r[*i].text.clone()),
+                };
+                (name.to_string(), of)
             });
             cells.collect()
         };

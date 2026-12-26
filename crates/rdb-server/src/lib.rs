@@ -157,6 +157,9 @@ mod new_functions_tests;
 mod nori;
 mod objstore;
 mod obs;
+mod openclose;
+#[cfg(test)]
+mod openclose_tests;
 #[cfg(test)]
 mod oracle;
 mod painless;
