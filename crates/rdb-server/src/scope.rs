@@ -1584,6 +1584,40 @@ mod tests {
         good(&s, None, "POST /open1/_analyze", &words(3));
     }
 
+    /// A search that goes on without its client sees what that client may see, and is told, and deleted, to it alone.
+    #[test]
+    fn async_searches_belong_to_who_sent_them() {
+        let s = Arc::new(seeded());
+        let _ = s.me.set(Arc::downgrade(&s));
+        // (one that reads everything, and one that reads the same names)
+        let (r, all, same) = (reader(), cred(Credential::new("o", "x", Role::Read)), {
+            let mut c = reader().unwrap().clone();
+            c.name = "same".into();
+            cred(c)
+        });
+        let wait = "wait_for_completion_timeout=10s&keep_on_completion=true";
+        let v = good(&s, r, &format!("POST /_async_search?{wait}"), "");
+        let of = |v: &J| v["response"]["hits"].clone();
+        let seen = of(&v);
+        // (of `secret` what the alias shows, no more)
+        assert_eq!(names(&v["response"]), ["open1/1", "open2/1", "secret/2"]);
+        assert_eq!(seen, good(&s, r, "POST /_search", "")["hits"]);
+        refused(&s, r, &format!("POST /secret/_async_search?{wait}"), "");
+        let id = v["id"].as_str().unwrap();
+        for who in [all, same, None] {
+            for line in [
+                "GET /_async_search/",
+                "GET /_async_search/status/",
+                "DELETE /_async_search/",
+            ] {
+                assert_eq!(call(&s, who, &format!("{line}{id}"), "").0, 404, "{line}");
+            }
+        }
+        assert_eq!(of(&good(&s, r, &format!("GET /_async_search/{id}"), "")), seen);
+        good(&s, r, &format!("DELETE /_async_search/{id}"), "");
+        assert_eq!(call(&s, r, &format!("GET /_async_search/{id}"), "").0, 404);
+    }
+
     #[test]
     fn contexts_belong_to_who_opened_them() {
         let s = seeded();
@@ -1614,8 +1648,10 @@ mod tests {
     }
 
     /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
-    const ODD_ROLES: &str = "Write DELETE /_kv/x
+    const ODD_ROLES: &str = "Read DELETE /_async_search/x
+        Write DELETE /_kv/x
         Read DELETE /_pit
+        Read DELETE /_query/async/x
         Read DELETE /_search/scroll
         Read DELETE /_search/scroll/x
         Write DELETE /x/_doc/x
@@ -1631,6 +1667,7 @@ mod tests {
         Write GET /x/_refresh
         Admin GET /x/_reload_search_analyzers
         Admin HEAD /_security
+        Read POST /_async_search
         Read POST /_analyze
         Read POST /_application/search_application/x/_render_query
         Read POST /_application/search_application/x/_search
@@ -1643,6 +1680,7 @@ mod tests {
         Read POST /_mget
         Read POST /_msearch
         Read POST /_query
+        Read POST /_query/async
         Write POST /_queue/x
         Write POST /_queue/x/_pop
         Write POST /_refresh
@@ -1659,6 +1697,7 @@ mod tests {
         Read POST /_sql
         Read POST /_sql/x
         Read POST /_validate/query
+        Read POST /x/_async_search
         Read POST /x/_analyze
         Write POST /x/_bulk
         Read POST /x/_count

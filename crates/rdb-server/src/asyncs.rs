@@ -40,6 +40,8 @@ struct Done {
 
 struct Job {
     kind: Kind,
+    /// who sent it ([`crate::scope::caller`]): to another one it is not there
+    owner: Option<String>,
     start: u64,
     expires: AtomicU64,
     done: Mutex<Option<Arc<Done>>>,
@@ -312,6 +314,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     let start = now();
     let job = Arc::new(Job {
         kind,
+        owner: crate::scope::caller().map(String::from),
         start,
         expires: AtomicU64::new(start.saturating_add(millis(asked.keep))),
         done: Mutex::new(None),
@@ -353,9 +356,8 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         return Err(EsError::new(500, "exception", format!("cannot start a thread: {e}")));
     }
     let done = job.wait(asked.wait);
-    let sealed = crate::scope::seal(id.clone());
     let Some(d) = done else {
-        return job.answer(Some(&sealed), None);
+        return job.answer(Some(&id), None);
     };
     // (a request that is wrong was never a search)
     if d.error.is_some() && (kind == Kind::Esql || d.at == 0) {
@@ -366,7 +368,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     if !kept {
         jobs().remove(&id);
     }
-    job.answer(kept.then_some(sealed.as_str()), Some(&d))
+    job.answer(kept.then_some(id.as_str()), Some(&d))
 }
 
 /// What the answers kept on this node may take together (as the results cache).
@@ -430,20 +432,20 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
     let wait = time("wait_for_completion_timeout")?.unwrap_or(Duration::ZERO);
     let keep = time("keep_alive")?;
     let missing = || EsError::new(404, "resource_not_found_exception", id);
-    let own = crate::scope::unseal(id).ok_or_else(missing)?;
-    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(own);
+    let owner = crate::scope::caller();
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id);
     let text = text.ok().and_then(|t| String::from_utf8(t).ok());
     let node = text.as_deref().and_then(|t| t.split_once(':')).map(|t| t.1);
     let Some(node) = node else {
         return Err(EsError::illegal(format!("invalid id: [{id}]")));
     };
     if node == srv.node_name_of_ids() {
-        return act_here(kind, op, own, id, wait, keep);
+        return act_here(kind, op, id, owner, wait, keep);
     }
     let Some(n) = srv.node.get() else { return Err(missing()) };
     let wait = wait.min(Duration::from_secs(3600));
     let body = json!({
-        "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": own, "shown": id, "wait": millis(wait),
+        "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
         "keep": keep.map(millis)
     });
     let r = crate::cluster::async_search_of(n, node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
@@ -467,13 +469,12 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
         Some("Status") => Op::Status,
         _ => Op::Delete,
     };
-    let (own, shown) = (b["id"].as_str().unwrap_or(""), b["shown"].as_str().unwrap_or(""));
     let wait = Duration::from_millis(b["wait"].as_u64().unwrap_or(0));
     let r = act_here(
         kind,
         op,
-        own,
-        shown,
+        b["id"].as_str().unwrap_or(""),
+        b["owner"].as_str(),
         wait,
         b["keep"].as_u64().map(Duration::from_millis),
     )?;
@@ -481,18 +482,25 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
     ok(json!({"status": r.status, "body": body, "headers": r.headers}))
 }
 
-fn act_here(kind: Kind, op: Op, own: &str, id: &str, wait: Duration, keep: Option<Duration>) -> EsResult<Response> {
+fn act_here(
+    kind: Kind,
+    op: Op,
+    id: &str,
+    owner: Option<&str>,
+    wait: Duration,
+    keep: Option<Duration>,
+) -> EsResult<Response> {
     expire();
     let missing = || EsError::new(404, "resource_not_found_exception", id);
     let job = jobs()
-        .get(own)
-        .filter(|j| j.kind == kind)
+        .get(id)
+        .filter(|j| j.kind == kind && j.owner.as_deref() == owner)
         .cloned()
         .ok_or_else(missing)?;
     match op {
         Op::Delete => {
             job.cancelled.store(true, Ordering::Relaxed);
-            jobs().remove(own);
+            jobs().remove(id);
             ok(json!({"acknowledged": true}))
         }
         Op::Status => {
@@ -540,6 +548,7 @@ mod tests {
     fn job(id: &str) -> Arc<Job> {
         let j = Arc::new(Job {
             kind: Kind::Search,
+            owner: None,
             start: now(),
             expires: AtomicU64::new(u64::MAX),
             done: Mutex::new(None),
