@@ -101,6 +101,7 @@ const VALUES: &[Ty] = &[
     Geotile,
     Geohex,
     DateRange,
+    Flattened,
 ];
 const ORDERED: &[Ty] = &[
     Boolean,
@@ -422,6 +423,31 @@ static FUNCTIONS: &[Fx] = &[
         |c, a| match &c.ready {
             Ready::Path(path) => json_extract(text(&a[0]), path, c.path_text(a)),
             _ => json_extract(text(&a[0]), &json_path(text(&a[1]))?, text(&a[1])),
+        },
+    ),
+    fx(
+        &["field_extract"],
+        (2, 2),
+        Takes::One,
+        &[p(&[Flattened], "flattened"), STRING],
+        KEYWORD,
+        |_, a| {
+            let key = text(&a[1]);
+            subfield(key).map_err(illegal)?;
+            let gone = || illegal(format!("path [{key}] does not exist"));
+            let mut fields: J = serde_json::from_str(text(&a[0])).map_err(|_| illegal("invalid JSON input"))?;
+            match fields.get_mut(key).map(J::take).ok_or_else(gone)? {
+                J::String(s) => Ok(V::S(s)),
+                J::Array(all) => Ok(V::many(
+                    all.into_iter()
+                        .filter_map(|v| match v {
+                            J::String(s) => Some(V::S(s)),
+                            _ => None,
+                        })
+                        .collect(),
+                )),
+                _ => Ok(V::Null),
+            }
         },
     ),
     // dates
@@ -968,6 +994,12 @@ impl Ctx<'_> {
                 return Err(self.not_constant_there(n, "second ", a));
             }
         }
+        // (Elasticsearch does not look into a column that is compared with itself, though it may have no value)
+        if let ("mv_intersects", [(E::Col(a), t, _), (E::Col(b), ..)]) = (f.names[0], &args[..]) {
+            if a == b && *t != Ty::Null {
+                return Ok((E::Lit(V::B(true)), Boolean));
+            }
+        }
         let ty = match (f.names[0], f.gives) {
             ("date_trunc", _) if args[1].1 == DateNanos => DateNanos,
             (_, Gives::Is(t)) => t,
@@ -1003,6 +1035,11 @@ impl Ctx<'_> {
                     if let Ok(path) = json_path(s) {
                         ready = Ready::Path(path);
                     }
+                }
+            }
+            "field_extract" => {
+                if let Some(V::S(s)) = literal(1) {
+                    subfield(s).map_err(|why| self.err(n, why.to_string()))?;
                 }
             }
             "date_extract" => {
@@ -2499,6 +2536,15 @@ impl<'a> Json<'a> {
             }
         }
         self.s.get(from..self.i).ok_or_else(Self::bad)
+    }
+}
+
+/// Whether this can be the name of a key of a `flattened`.
+fn subfield(key: &str) -> Result<(), &'static str> {
+    match key {
+        "" => Err("field_extract path must not be empty"),
+        k if k.contains(['[', ']']) => Err("field_extract path must be a literal flattened sub-field name. Brackets and array indices are not supported"),
+        _ => Ok(()),
     }
 }
 

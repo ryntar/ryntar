@@ -439,3 +439,41 @@ fn columns_and_source_tell_the_same() {
     let none = good(&s, "POST /p1/_count", r#"{"query":{"term":{"t.k":"none"}}}"#);
     assert_eq!(none["count"], 58);
 }
+
+/// A `flattened` and what may be done with it, against recorded answers of Elasticsearch 9.5.7.
+#[test]
+fn a_flattened_is_an_object_of_keywords() {
+    let s = crate::oracle::server();
+    let mut lines = include_str!("testdata/es_recorded_esql_flattened.jsonl").lines();
+    good(&s, "PUT /fl1", lines.next().unwrap());
+    let docs: Vec<J> = serde_json::from_str(lines.next().unwrap()).unwrap();
+    for (i, d) in docs.iter().enumerate() {
+        good(&s, &format!("PUT /fl1/_doc/{}?refresh=true", i + 1), &d.to_string());
+    }
+    let mut wrong = Vec::new();
+    for line in lines {
+        let want: J = serde_json::from_str(line).unwrap();
+        let (status, r, _) = send(&s, "POST /_query", &json!({"query": want[0]}).to_string());
+        let had = match status {
+            200 => json!([want[0], r["columns"], r["values"]]),
+            _ => json!([want[0], r["error"]["reason"]]),
+        };
+        if had != want {
+            wrong.push(format!("{line}\n   {had}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What `JSON_EXTRACT` takes out of `_source` is written as it was sent.
+#[test]
+fn an_object_of_the_source_keeps_its_text() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /sp/_doc/1?refresh=true",
+        r#"{ "a" : { "b": 1.50,  "c":"x" } }"#,
+    );
+    let q = "FROM sp METADATA _source | EVAL j = JSON_EXTRACT(_source, \"$.a\"), n = JSON_EXTRACT(_source, \"$.a.b\") | KEEP j, n";
+    assert_eq!(esql(&s, q), Ok(json!([[r#"{ "b": 1.50,  "c":"x" }"#, "1.50"]])));
+}

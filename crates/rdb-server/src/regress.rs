@@ -1998,7 +1998,7 @@ fn esql_reads_fields_as_they_are_indexed() {
         assert_eq!(rows(q), want, "{q}");
     }
     for (q, why) in [
-        ("FROM q", "[flattened]"),
+        ("FROM q | SORT fl", "cannot sort on flattened"),
         ("FROM q | SORT r", "unsupported type [integer_range]"),
         ("FROM q | WHERE d > \"x\"", "Cannot convert string [x] to [DATETIME]"),
         ("FROM q | WHERE ip == t", "second argument must also be [ip]"),

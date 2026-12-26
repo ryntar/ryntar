@@ -527,6 +527,7 @@ impl Ctx<'_> {
                             | Ty::Geotile
                             | Ty::Geohex
                             | Ty::Source
+                            | Ty::Flattened
                             | Ty::DateRange
                     )
                 {

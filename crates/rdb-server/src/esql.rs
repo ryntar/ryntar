@@ -118,6 +118,8 @@ enum Ty {
     Geotile,
     Geohex,
     DateRange,
+    /// the text of an object with a list of keywords for every key (see [`flattened`])
+    Flattened,
     /// spans of time: only constants are
     DatePeriod,
     TimeDuration,
@@ -148,6 +150,7 @@ impl Ty {
             Ty::Geotile => "geotile",
             Ty::Geohex => "geohex",
             Ty::DateRange => "date_range",
+            Ty::Flattened => "flattened",
             Ty::DatePeriod => "date_period",
             Ty::TimeDuration => "time_duration",
             Ty::Source => "_source",
@@ -205,6 +208,7 @@ impl Ty {
             "boolean" => Ty::Boolean,
             "geo_point" => Ty::GeoPoint,
             "geo_shape" => Ty::GeoShape,
+            "flattened" => Ty::Flattened,
             _ => Ty::Unsupported,
         }
     }
@@ -1534,7 +1538,7 @@ impl<'a> Ctx<'a> {
                 || t.string()
                 || t.instant()
                 || matches!(t, Ty::Null | Ty::Ip | Ty::Version)
-                || equal && (t.spatial() || t.grid() || matches!(t, Ty::Boolean | Ty::DateRange));
+                || equal && (t.spatial() || t.grid() || matches!(t, Ty::Boolean | Ty::DateRange | Ty::Flattened));
             if !fits {
                 return Err(self.type_err(n, which, a, *t, wanted));
             }
@@ -3604,11 +3608,10 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
 }
 
 /// The types Elasticsearch has values of in ES|QL and this server has not.
-const READ_ELSEWHERE: [&str; 6] = [
+const READ_ELSEWHERE: [&str; 5] = [
     "aggregate_metric_double",
     "date_range",
     "dense_vector",
-    "flattened",
     "histogram",
     "shape",
 ];
@@ -3643,7 +3646,7 @@ const METADATA: [(&str, Ty); 7] = [
 fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<bool>> {
     use crate::mapping::FType;
     let mut out: Vec<bool> = (cols.iter())
-        .map(|c| c.ty != Ty::Unsupported && c.union.is_none())
+        .map(|c| !matches!(c.ty, Ty::Unsupported | Ty::Flattened) && c.union.is_none())
         .collect();
     if crate::scope::is_limited() && crate::scope::is_nothing(expr) {
         return Ok(vec![false; cols.len()]);
@@ -4281,7 +4284,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                 let mut keys = Vec::new();
                 for o in orders {
                     let (e, t) = cx.compile(&o.expr, &s.cols)?;
-                    if t.spatial() || t.grid() || t.span() || matches!(t, Ty::Source | Ty::DateRange) {
+                    if t.spatial() || t.grid() || t.span() || matches!(t, Ty::Source | Ty::DateRange | Ty::Flattened) {
                         return Err(cx.err(&o.expr, format!("cannot sort on {}", t.name())));
                     }
                     keys.push((e, o.desc, o.nulls_first));
@@ -5104,6 +5107,9 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         flat.retain(|v| !v.is_null());
         flat
     };
+    if ty == Ty::Flattened {
+        return Ok(flattened(r, f, src));
+    }
     if ty.spatial() {
         let mut raw = Vec::new();
         for path in crate::present::paths(r.mapping, f) {
@@ -5165,6 +5171,63 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         }
     }
     Ok(V::many(out))
+}
+
+/// A `flattened` as its doc values have it: every key with the names of the objects around it, and the texts of its
+/// values, in order and each once.
+fn flattened(r: &crate::present::Reader<'_>, f: &crate::mapping::FieldDef, src: &J) -> V {
+    use crate::btree::{BTreeMap, BTreeSet};
+    type Keys = BTreeMap<String, BTreeSet<String>>;
+    fn take(at: &mut String, v: &J, null: Option<&str>, out: &mut Keys) {
+        let value = match v {
+            J::Object(o) => {
+                let up = at.len();
+                for (k, v) in o {
+                    if up > 0 {
+                        at.push('.');
+                    }
+                    at.push_str(k);
+                    take(at, v, null, out);
+                    at.truncate(up);
+                }
+                return;
+            }
+            J::Array(a) => return a.iter().for_each(|v| take(at, v, null, out)),
+            J::Null => match null {
+                Some(null) => null.to_string(),
+                None => return,
+            },
+            J::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        crate::memgov::made(at.len() + value.len() + 2 * std::mem::size_of::<String>(), "esql");
+        out.entry(at.clone()).or_default().insert(value);
+    }
+    let mut raw = Vec::new();
+    for path in crate::present::paths(r.mapping, f) {
+        crate::hitfields::source_holders(src, path, &mut raw);
+    }
+    let mut keys = Keys::new();
+    for v in raw {
+        // (only the leaves of an object have a key)
+        if v.is_object() || v.is_array() {
+            take(
+                &mut String::new(),
+                v,
+                f.null_value.as_ref().and_then(J::as_str),
+                &mut keys,
+            );
+        }
+    }
+    if keys.is_empty() {
+        return V::Null;
+    }
+    let one = |all: BTreeSet<String>| match all.len() {
+        1 => all.into_iter().next().map_or(J::Null, J::String),
+        _ => J::Array(all.into_iter().map(J::String).collect()),
+    };
+    let object: serde_json::Map<String, J> = keys.into_iter().map(|(k, all)| (k, one(all))).collect();
+    V::S(J::Object(object).to_string())
 }
 
 /// The points or shapes a value of `_source` stands for.
@@ -5269,7 +5332,7 @@ fn render(v: &V, ty: Ty) -> J {
     match (v, ty) {
         (V::Null, _) => J::Null,
         (V::M(all), _) => J::Array(all.iter().map(|v| render(v, ty)).collect()),
-        (V::S(s), Ty::Source) => serde_json::from_str(s).unwrap_or(J::Null),
+        (V::S(s), Ty::Source | Ty::Flattened) => serde_json::from_str(s).unwrap_or(J::Null),
         (V::I(i), Ty::Integer | Ty::Long) => json!(i),
         (V::U(u), _) => json!(u),
         (V::B(b), _) => J::Bool(*b),
@@ -5526,6 +5589,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                 &[],
                 search,
                 PAGE,
+                whole,
                 |_| true,
                 |hits| {
                     for h in hits {
