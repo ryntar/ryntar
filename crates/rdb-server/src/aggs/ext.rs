@@ -1944,7 +1944,7 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
             _ => {}
         }
     }
-    let Ok(src) = serde_json::from_slice::<J>(raw) else {
+    let Ok(src) = crate::jsonin::from_slice::<J>(raw) else {
         return Vec::new();
     };
     let mut seen = std::collections::HashSet::new();

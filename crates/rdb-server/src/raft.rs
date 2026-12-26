@@ -1114,7 +1114,7 @@ impl Raft {
                 ureq::Error::Transport(_) => None,
             })?;
         let text = r.into_string().map_err(|_| None)?;
-        serde_json::from_str(&text).map_err(|_| None)
+        crate::jsonin::from_str(&text).map_err(|_| None)
     }
 
     /// Sends an [`Append`]. The text of a snapshot goes out as it is: one for each master, beside the one that is kept,
@@ -1140,7 +1140,7 @@ impl Raft {
             .set("content-length", &len.to_string())
             .send(head.as_bytes().chain(state).chain(tail.as_bytes()))
             .ok()?;
-        serde_json::from_str(&r.into_string().ok()?).ok()
+        crate::jsonin::from_str(&r.into_string().ok()?).ok()
     }
 
     // ------------------------------------------------------------ RPC handlers
@@ -1393,7 +1393,7 @@ impl Raft {
                     .send_string(cmd.get())
                 {
                     Ok(r) => {
-                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        let v: J = crate::jsonin::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
                         return Ok(v["result"].clone());
                     }
                     // the request never reached the leader: nothing was appended, retrying is safe
@@ -1402,7 +1402,7 @@ impl Raft {
                     // the leader answered with an error: report it, the command may already be in its log,
                     // so re-proposing could apply it twice
                     Err(ureq::Error::Status(code, r)) => {
-                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        let v: J = crate::jsonin::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
                         let e = &v["error"];
                         return Err(EsError::new(
                             code,
@@ -1447,7 +1447,7 @@ mod tests {
             text_of(&*self.0.lock().unwrap())
         }
         fn restore(&self, snap: &str) {
-            *self.0.lock().unwrap() = serde_json::from_str(snap).unwrap();
+            *self.0.lock().unwrap() = crate::jsonin::from_str(snap).unwrap();
         }
     }
 
@@ -1637,7 +1637,7 @@ mod tests {
         // and one that stops leaves a file that older versions read, also with what comes after
         r.close();
         let list = |n: usize| {
-            let f: J = serde_json::from_slice(&file()).unwrap();
+            let f: J = crate::jsonin::from_slice(&file()).unwrap();
             assert_eq!(f["log"].as_array().unwrap().len(), n);
         };
         list(3);
@@ -1704,7 +1704,9 @@ mod tests {
             .map(|e| {
                 (
                     e.term,
-                    serde_json::from_str::<J>(e.cmd.get()).unwrap()["v"].as_u64().unwrap(),
+                    crate::jsonin::from_str::<J>(e.cmd.get()).unwrap()["v"]
+                        .as_u64()
+                        .unwrap(),
                 )
             })
             .collect()

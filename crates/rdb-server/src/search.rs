@@ -5178,7 +5178,7 @@ fn fetch_part(
             }
             // (a nested object is put back at its path: field names and source patterns are full paths)
             let parse = |raw: &[u8]| -> EsResult<J> {
-                let v: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                let v: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 Ok(match nest {
                     Some(level) => level.wrap(v),
                     None => v,
@@ -5192,7 +5192,9 @@ fn fetch_part(
                 match nest {
                     None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
                     Some(level) => {
-                        let whole = level.wrap(serde_json::from_slice(raw).unwrap_or(J::Null)).to_string();
+                        let whole = level
+                            .wrap(crate::jsonin::from_slice(raw).unwrap_or(J::Null))
+                            .to_string();
                         crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
                             .map(|v| level.unwrap(Some(v)))
                     }
@@ -5206,7 +5208,7 @@ fn fetch_part(
                 match &req.source {
                     // (the source of a nested object is written anew in Elasticsearch)
                     SourceFilter::All if nest.is_some() => {
-                        let v = serde_json::from_slice(raw);
+                        let v = crate::jsonin::from_slice(raw);
                         h.insert(
                             "_source".into(),
                             v.map_err(|e| EsError::new(500, "exception", e.to_string()))?,
@@ -5880,7 +5882,7 @@ mod request_limit_tests {
             body: body.as_bytes().to_vec(),
         };
         let r = s.handle(&req);
-        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+        (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
     }
 
     /// One shard, two segments: docs d0..d19 with k = g{i % 5}, n = i, v = i + 0.25, t = text.
@@ -6398,7 +6400,7 @@ mod serialized_hits_tests {
             TREE_ONLY.with(|c| c.set(false));
             assert_eq!(fast.0, tree.0, "{target} {text}");
             assert_eq!(comparable(&fast.1), comparable(&tree.1), "{target} {text}");
-            serde_json::from_slice::<J>(&fast.1).expect("valid JSON");
+            crate::jsonin::from_slice::<J>(&fast.1).expect("valid JSON");
             let text = String::from_utf8_lossy(&fast.1);
             for (p, hit) in seen.iter_mut() {
                 *hit |= text.contains(*p);
@@ -6422,7 +6424,7 @@ mod serialized_hits_tests {
                 assert_eq!(st, 200);
                 let mut out = Vec::new();
                 for _ in 0..50 {
-                    let v: J = serde_json::from_slice(&page).expect("valid JSON");
+                    let v: J = crate::jsonin::from_slice(&page).expect("valid JSON");
                     let id = v["_scroll_id"].as_str().expect("scroll id").to_string();
                     let empty = v["hits"]["hits"].as_array().is_none_or(|h| h.is_empty());
                     out.push(comparable(&page));

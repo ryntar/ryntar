@@ -21,14 +21,14 @@ fn plain(text: &str) -> String {
             v => v,
         }
     }
-    serde_json::from_str(text).map_or_else(|_| text.to_string(), |v| walk(v).to_string())
+    crate::jsonin::from_str(text).map_or_else(|_| text.to_string(), |v| walk(v).to_string())
 }
 
 /// The requests of `testdata/es_recorded_analysis.json` get the recorded answers of Elasticsearch 9.5.7 (with its
 /// analysis plugins): tokens, hits, scores to the last digit, highlights and errors.
 #[test]
 fn es_recorded_answers() {
-    let data: J = serde_json::from_str(include_str!("testdata/es_recorded_analysis.json")).unwrap();
+    let data: J = crate::jsonin::from_str(include_str!("testdata/es_recorded_analysis.json")).unwrap();
     let dir = std::env::temp_dir().join(format!("anarec-{}", crate::util::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let fs = rdb_format::storage::LocalFs::with_options(&dir, false, false).unwrap();

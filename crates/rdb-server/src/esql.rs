@@ -5350,7 +5350,7 @@ fn render(v: &V, ty: Ty) -> J {
     match (v, ty) {
         (V::Null, _) => J::Null,
         (V::M(all), _) => J::Array(all.iter().map(|v| render(v, ty)).collect()),
-        (V::S(s), Ty::Source | Ty::Flattened) => serde_json::from_str(s).unwrap_or(J::Null),
+        (V::S(s), Ty::Source | Ty::Flattened) => crate::jsonin::from_str(s).unwrap_or(J::Null),
         (V::I(i), Ty::Integer | Ty::Long) => json!(i),
         (V::U(u), _) => json!(u),
         (V::B(b), _) => J::Bool(*b),
@@ -5436,7 +5436,7 @@ fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, 
             for h in hits {
                 let src = match &h["_source"] {
                     J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                        serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                        crate::jsonin::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
                     }
                     v => v.clone(),
                 };
@@ -5510,7 +5510,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let body: J = if req.body.is_empty() {
         J::Null
     } else {
-        serde_json::from_slice(&req.body)
+        crate::jsonin::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("Failed to parse request body: {e}")))?
     };
     let o = body.as_object().cloned().unwrap_or_default();

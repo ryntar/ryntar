@@ -288,7 +288,7 @@ impl Bound {
         self.at.set(row);
         self.set(self.score, V::Num(score as f64));
         if let Some(V::Map(params)) = &self.source {
-            let src: J = serde_json::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
+            let src: J = crate::jsonin::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
             params.borrow_mut().insert("_source", V::from_json(&src));
         }
         Ok(())

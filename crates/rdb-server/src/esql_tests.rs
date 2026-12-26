@@ -23,7 +23,11 @@ fn send(s: &Server, line: &str, body: &str) -> (u16, J, Vec<String>) {
             quoted[1..quoted.len() - 1].to_string()
         })
         .collect();
-    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null), warnings)
+    (
+        r.status,
+        crate::jsonin::from_slice(&r.body).unwrap_or(J::Null),
+        warnings,
+    )
 }
 
 fn good(s: &Server, line: &str, body: &str) -> J {
@@ -66,7 +70,7 @@ fn answers_as_elasticsearch_does() {
     let mut wrong = Vec::new();
     let mut count = 0;
     for line in lines {
-        let want: Vec<J> = serde_json::from_str(line).unwrap();
+        let want: Vec<J> = crate::jsonin::from_str(line).unwrap();
         let (status, r, mut warnings) = send(&s, "POST /_query", &json!({"query": want[0]}).to_string());
         warnings.retain(|w| !w.starts_with("No limit defined"));
         warnings.sort();
@@ -457,13 +461,13 @@ fn a_flattened_is_an_object_of_keywords() {
     let s = crate::oracle::server();
     let mut lines = include_str!("testdata/es_recorded_esql_flattened.jsonl").lines();
     good(&s, "PUT /fl1", lines.next().unwrap());
-    let docs: Vec<J> = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let docs: Vec<J> = crate::jsonin::from_str(lines.next().unwrap()).unwrap();
     for (i, d) in docs.iter().enumerate() {
         good(&s, &format!("PUT /fl1/_doc/{}?refresh=true", i + 1), &d.to_string());
     }
     let mut wrong = Vec::new();
     for line in lines {
-        let want: J = serde_json::from_str(line).unwrap();
+        let want: J = crate::jsonin::from_str(line).unwrap();
         let (status, r, _) = send(&s, "POST /_query", &json!({"query": want[0]}).to_string());
         let had = match status {
             200 => json!([want[0], r["columns"], r["values"]]),

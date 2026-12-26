@@ -455,7 +455,7 @@ fn conversions_of_esql_that_fail_give_null_and_a_warning() {
             headers: vec![],
             body: json!({ "query": q }).to_string().into_bytes(),
         });
-        let v: J = serde_json::from_slice(&r.body).unwrap();
+        let v: J = crate::jsonin::from_slice(&r.body).unwrap();
         let w: Vec<_> = r
             .headers
             .iter()

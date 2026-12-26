@@ -80,7 +80,7 @@ fn call(s: &Server, method: &str, path_q: &str, body: J) -> (u16, J) {
         headers: vec![],
         body,
     });
-    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
 }
 
 #[track_caller]
@@ -274,7 +274,7 @@ fn gated(inner: Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<AtomicBool>)
 fn age(st: &dyn ObjectStore) {
     for n in st.list("").unwrap() {
         if n.starts_with("snap-") || n == snaprepo::GC_LOCK || n.starts_with("takeover-") {
-            let mut v: J = serde_json::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
+            let mut v: J = crate::jsonin::from_slice(&st.get(&n).unwrap().unwrap()).unwrap();
             if v["state"] == "IN_PROGRESS" || n.starts_with("takeover-") {
                 v["heartbeat_ms"] = json!(1);
                 st.put(&n, v.to_string().as_bytes()).unwrap();
@@ -405,7 +405,7 @@ fn deleted_rows_in_a_description() {
     good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", body);
     let want = contents(&s, "a");
     assert_eq!(want.len(), 97);
-    let mut v: J = serde_json::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let mut v: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
     assert_eq!(restored(&s, "r", "s", "a"), want);
     let mut texts = 0;
     for f in v["payload"]["a"]["shards"][0]["segs"].as_array_mut().unwrap() {
@@ -718,7 +718,7 @@ fn unchanged_segments_are_copied_once() {
             &format!("/_snapshot/r/{snap}?wait_for_completion=true"),
             J::Null,
         );
-        let v: J = serde_json::from_slice(&st.get(&snaprepo::snap_key(snap)).unwrap().unwrap()).unwrap();
+        let v: J = crate::jsonin::from_slice(&st.get(&snaprepo::snap_key(snap)).unwrap().unwrap()).unwrap();
         (
             v["stats"]["files_copied"].as_u64().unwrap(),
             v["stats"]["files_reused"].as_u64().unwrap(),
@@ -1372,7 +1372,7 @@ fn snapshots_of_the_first_release_stay_readable() {
     );
     good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
     let want = contents(&s, "a");
-    let v: J = serde_json::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let v: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
     let tag = format!("~{}", v["uuid"].as_str().unwrap());
     for b in st.list("blobs/").unwrap() {
         st.put(&b.replace(&tag, ""), &st.get(&b).unwrap().unwrap()).unwrap();
@@ -1407,7 +1407,7 @@ fn snapshots_of_the_first_release_stay_readable() {
     .contains("did not store it"));
     // its files are used by later snapshots, and go with the last one
     good(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", J::Null);
-    let v: J = serde_json::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
+    let v: J = crate::jsonin::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
     assert_eq!(v["stats"]["files_copied"], 0);
     good(&s, "DELETE", "/_snapshot/r/s", J::Null);
     no_garbage(&*st);
@@ -1512,7 +1512,7 @@ fn multipart_object(body: &[u8]) -> (String, Vec<u8>) {
         let at = p.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         p[at + 4..].to_vec()
     };
-    let meta: serde_json::Value = serde_json::from_slice(&content(parts[0]))
+    let meta: serde_json::Value = crate::jsonin::from_slice(&content(parts[0]))
         .unwrap_or_else(|e| panic!("{e}: {:?}", String::from_utf8_lossy(body)));
     (meta["name"].as_str().unwrap().to_string(), content(parts[1]))
 }
@@ -2084,7 +2084,7 @@ fn snapshots_in_gcs() {
     good(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", J::Null);
     assert_eq!(fake.lose.load(Ordering::SeqCst), 0);
     let two = contents(&s, "a");
-    let v: J = serde_json::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
+    let v: J = crate::jsonin::from_slice(&st.get("snap-s2.json").unwrap().unwrap()).unwrap();
     assert!(v["stats"]["files_reused"].as_u64().unwrap() > 0 && v["stats"]["files_copied"].as_u64().unwrap() > 0);
     // (with the failures above fewer than the attempts of one download)
     fake.cut.store(3, Ordering::SeqCst);
@@ -2133,7 +2133,7 @@ fn ordered(text: &str, all: bool) -> String {
             x => x.clone(),
         }
     }
-    serde_json::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
+    crate::jsonin::from_str::<J>(text).map_or_else(|_| text.into(), |v| walk(&v, all).to_string())
 }
 
 /// The words of files go with the index into a snapshot and come back with it: the repository's reader needs no
@@ -2202,7 +2202,7 @@ fn words_from_files_are_in_the_snapshot() {
 fn es_recorded_answers() {
     let _alone = crate::analysis_files::ALONE.lock().unwrap_or_else(|p| p.into_inner());
     const ROOT: &str = "/tmp/snaprepo";
-    let data: J = serde_json::from_str(include_str!("testdata/es_recorded_snapshots.json")).unwrap();
+    let data: J = crate::jsonin::from_str(include_str!("testdata/es_recorded_snapshots.json")).unwrap();
     let (d, repos) = (Dir::new("rec"), Dir::new("rec-repo"));
     let root = repos.0.to_str().unwrap();
     crate::objstore::configure_repo_policy(&[root.into()], &[], &[]).unwrap();

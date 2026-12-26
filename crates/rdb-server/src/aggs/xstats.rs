@@ -538,7 +538,7 @@ mod as_text {
             .serialize(s)
     }
     pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
-        serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        crate::jsonin::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 

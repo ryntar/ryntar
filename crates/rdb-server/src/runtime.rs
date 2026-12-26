@@ -367,7 +367,7 @@ impl Rows<'_> {
         let field = self.field;
         let mut out: Vec<J> = match &mut self.run {
             None => {
-                let src: J = serde_json::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
+                let src: J = crate::jsonin::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
                 let mut raw = Vec::new();
                 collect(&src, &field.name, &mut raw);
                 // (what a document has there need not be of the type: such a value is passed over)

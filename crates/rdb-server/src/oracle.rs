@@ -2515,7 +2515,7 @@ pub(crate) fn server_on(storage: Arc<dyn rdb_format::storage::Storage>) -> Serve
 
 pub(crate) fn http(s: &Server, method: &str, path_q: &str, body: &[u8]) -> (u16, J) {
     let (status, text) = http_text(s, method, path_q, body);
-    (status, serde_json::from_str(&text).unwrap_or(J::Null))
+    (status, crate::jsonin::from_str(&text).unwrap_or(J::Null))
 }
 
 /// The answer as the text a client gets.

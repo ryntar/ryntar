@@ -241,7 +241,7 @@ fn page_as_written(srv: &Server, method: &str, path: &str, query: Vec<(String, S
         body: serde_json::to_vec(body).unwrap_or_default(),
     })?;
     // (an answer that is no page of hits has no documents)
-    let texts: Option<Page> = crate::api::guarded_reading(|| Ok(serde_json::from_slice(&r.body).ok()))?;
+    let texts: Option<Page> = crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice(&r.body).ok()))?;
     let mut page = srv.answer_of(r)?;
     let hits = page["hits"]["hits"].as_array_mut().into_iter().flatten();
     for (hit, text) in hits.zip(texts.into_iter().flat_map(|p| p.hits.hits)) {

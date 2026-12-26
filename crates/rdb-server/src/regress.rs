@@ -14,7 +14,7 @@ pub(crate) fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
         headers: vec![],
         body: body.as_bytes().to_vec(),
     });
-    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
 }
 
 pub(crate) fn good(s: &Server, line: &str, body: &str) -> J {

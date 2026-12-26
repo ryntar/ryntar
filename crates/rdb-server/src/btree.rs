@@ -15,9 +15,9 @@ mod tests {
         assert_eq!(m.len(), 100);
         assert_eq!(m["k7"].len(), 10);
         let text = serde_json::to_string(&m).unwrap();
-        let std: std::collections::BTreeMap<String, Vec<u32>> = serde_json::from_str(&text).unwrap();
+        let std: std::collections::BTreeMap<String, Vec<u32>> = crate::jsonin::from_str(&text).unwrap();
         assert_eq!(serde_json::to_string(&std).unwrap(), text);
-        assert_eq!(serde_json::from_str::<BTreeMap<String, Vec<u32>>>(&text).unwrap(), m);
+        assert_eq!(crate::jsonin::from_str::<BTreeMap<String, Vec<u32>>>(&text).unwrap(), m);
         let bytes = bincode::serialize(&m).unwrap();
         assert_eq!(bincode::serialize(&std).unwrap(), bytes);
         assert_eq!(bincode::deserialize::<BTreeMap<String, Vec<u32>>>(&bytes).unwrap(), m);
@@ -29,7 +29,7 @@ mod tests {
         let s: BTreeSet<u32> = (0..100).rev().chain(0..50).collect();
         assert_eq!(s.iter().copied().collect::<Vec<_>>(), (0..100).collect::<Vec<_>>());
         assert_eq!(
-            serde_json::from_str::<BTreeSet<u32>>(&serde_json::to_string(&s).unwrap()).unwrap(),
+            crate::jsonin::from_str::<BTreeSet<u32>>(&serde_json::to_string(&s).unwrap()).unwrap(),
             s
         );
     }

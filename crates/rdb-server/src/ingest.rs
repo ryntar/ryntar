@@ -793,7 +793,8 @@ fn json_of(text: &str, strict: bool, twice: bool) -> EsResult<J> {
     if text.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
         return Ok(J::Null);
     }
-    let mut d = serde_json::Deserializer::from_str(text);
+    let zeros = crate::jsonin::whole_zeros(text.as_bytes());
+    let mut d = crate::jsonin::reader(&zeros);
     let v = Value(twice).deserialize(&mut d).map_err(|e| {
         let (typ, why) = if e.is_eof() {
             ("x_content_e_o_f_exception", "Unexpected end of file".to_string())
@@ -2995,7 +2996,7 @@ fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, sou
     if queue.is_empty() {
         return Ok(Ingested::Unchanged);
     }
-    let src: J = serde_json::from_slice(source)
+    let src: J = crate::jsonin::from_slice(source)
         .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
     let mut doc = new_doc(index, id, src);
     let run = Run::new();

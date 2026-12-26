@@ -253,7 +253,7 @@ fn completion(
     for h in found["hits"]["hits"].as_array().into_iter().flatten() {
         let src = match &h["_source"] {
             J::String(t) if t.starts_with(crate::util::raw_mark()) => {
-                serde_json::from_str(&t[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                crate::jsonin::from_str(&t[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
             }
             v => v.clone(),
         };

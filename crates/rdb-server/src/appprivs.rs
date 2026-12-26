@@ -199,8 +199,9 @@ fn unpack(doc: Arc<J>) -> Option<Arc<J>> {
         return Some(d.clone());
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(packed).ok()?;
-    let text = flate2::read::ZlibDecoder::new(&bytes[..]);
-    let read: Arc<J> = Arc::new(serde_json::from_reader(std::io::BufReader::new(text)).ok()?);
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&bytes[..]), &mut text).ok()?;
+    let read: Arc<J> = Arc::new(crate::jsonin::from_slice(&text).ok()?);
     *lock() = Some((packed.to_string(), read.clone()));
     Some(read)
 }

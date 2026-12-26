@@ -170,7 +170,7 @@ pub fn remove_dead(st: &dyn ObjectStore, key: &str, seen: &[u8]) -> EsResult<boo
             break;
         }
         // (whoever won before may have died as well)
-        let old = st.get(&name)?.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        let old = st.get(&name)?.and_then(|b| crate::jsonin::from_slice::<J>(&b).ok());
         if old.is_some_and(|v| !is_stale(&v)) {
             return Ok(false);
         }
@@ -404,7 +404,7 @@ fn wait_lock(st: &dyn ObjectStore, counts: &dyn Fn(&J) -> bool, late: &dyn Fn() 
         match st.get(GC_LOCK)? {
             None => return Ok(()),
             Some(b) => {
-                let lock = serde_json::from_slice::<J>(&b).ok();
+                let lock = crate::jsonin::from_slice::<J>(&b).ok();
                 if lock.as_ref().is_some_and(|v| !counts(v)) {
                     return Ok(());
                 }
@@ -495,12 +495,12 @@ impl Doc {
             let from = v.get().as_ptr() as usize - text.as_ptr() as usize;
             from..from + v.get().len()
         };
-        let Raw(all) = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+        let Raw(all) = crate::jsonin::borrowed(&text).map_err(|e| e.to_string())?;
         let mut head = serde_json::Map::new();
         let mut indices = None;
         for (k, v) in all {
             if k == "payload" {
-                let of = serde_json::from_str::<Raw>(v.get()).ok().map(|r| r.0);
+                let of = crate::jsonin::borrowed::<Raw>(v.get().as_bytes()).ok().map(|r| r.0);
                 // (a name that is there twice: the file is not one of ours)
                 indices = of
                     .filter(|l| l.iter().map(|x| x.0.as_str()).collect::<HashSet<_>>().len() == l.len())
@@ -679,7 +679,7 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
     for prefix in ["takeover-", "abort-"] {
         for n in st.list(prefix)? {
             let old = st.get(&n)?.is_none_or(|b| {
-                serde_json::from_slice::<J>(&b).map_or(true, |v| {
+                crate::jsonin::from_slice::<J>(&b).map_or(true, |v| {
                     (util::now_ms() as u64).saturating_sub(heartbeat_of(&v)) > 4 * STALE_MS
                 })
             });
@@ -754,7 +754,7 @@ pub fn delete_snapshots(
 pub fn repo_uuid(st: &dyn ObjectStore) -> EsResult<Option<String>> {
     Ok(st
         .get(REPO_FILE)?
-        .and_then(|b| serde_json::from_slice::<J>(&b).ok())
+        .and_then(|b| crate::jsonin::from_slice::<J>(&b).ok())
         .and_then(|v| v["uuid"].as_str().map(String::from)))
 }
 
@@ -837,7 +837,7 @@ mod tests {
         assert!(doc.head["payload"].is_null());
         let of: Vec<(&str, &[u8])> = doc.indices().collect();
         assert_eq!((of[0].0, of[1].0, of.len()), ("i", "odd", 2));
-        assert_eq!(serde_json::from_slice::<J>(of[0].1).unwrap(), v["payload"]["i"]);
+        assert_eq!(crate::jsonin::from_slice::<J>(of[0].1).unwrap(), v["payload"]["i"]);
         assert_eq!(Doc::shards(of[0].1).unwrap()[0].size(), (1, 3));
         assert!(Doc::shards(of[1].1).is_none() && referenced(&doc, &mut HashSet::new()).is_none());
         for bad in [
@@ -936,7 +936,7 @@ mod tests {
             .finish(snap_doc("x", "u/0/seg-1").to_string().as_bytes(), &HashSet::new())
             .is_err());
         // nor does it remove the file of the new holder
-        let v: J = serde_json::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
+        let v: J = crate::jsonin::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
         assert_eq!(v["uuid"], "other");
         let _ = std::fs::remove_dir_all(d);
     }
@@ -946,7 +946,7 @@ mod tests {
         let (st, d) = store();
         let a = acquire(&st, "snap-x.json").unwrap();
         let beat = |st: &Store| {
-            let v: J = serde_json::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
+            let v: J = crate::jsonin::from_slice(&st.get("snap-x.json").unwrap().unwrap()).unwrap();
             (
                 v["heartbeat_ms"].as_u64().unwrap(),
                 v["uuid"].as_str().unwrap().to_string(),

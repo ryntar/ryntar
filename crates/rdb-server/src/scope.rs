@@ -803,7 +803,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
         }
         Place::Path(list) | Place::Rollover(list) => {
             if matches!(place, Place::Rollover(_)) {
-                let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+                let body: J = crate::jsonin::from_slice(&req.body).unwrap_or(J::Null);
                 let aliases = body.get("aliases").and_then(|a| a.as_object());
                 for n in aliases.into_iter().flat_map(|a| a.keys()) {
                     let act = action("PUT", &["_alias"]);
@@ -853,7 +853,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             Ok(Some(rebuilt(&s)))
         }
         Place::Create => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body: J = crate::jsonin::from_slice(&req.body).unwrap_or(J::Null);
             let aliases = body.get("aliases").and_then(|a| a.as_object());
             let cat = srv.cat();
             expand(&cat, cred, need, act, parts[0], Names::One, false)?;
@@ -936,7 +936,7 @@ fn strings(v: &J) -> Vec<String> {
 
 /// Whether the body of a search names a point in time, whose indices were checked when it was opened.
 fn searches_pit(req: &Request) -> bool {
-    serde_json::from_slice::<J>(&req.body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()))
+    crate::jsonin::from_slice::<J>(&req.body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()))
 }
 
 #[cfg(test)]
@@ -964,7 +964,7 @@ mod tests {
 
     fn call(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> (u16, J) {
         let (st, t) = text(s, who, line, body);
-        (st, serde_json::from_str(&t).unwrap_or(J::Null))
+        (st, crate::jsonin::from_str(&t).unwrap_or(J::Null))
     }
 
     fn good(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> J {
@@ -1187,7 +1187,7 @@ mod tests {
         let suggest = r#"{"suggest":{"s":{"text":"wordz","term":{"field":"t"}}}}"#;
         refused(&s, r, "POST /openalias/_search", suggest);
         let pit = good(&s, r, "POST /openalias/_pit?keep_alive=1m", "")["id"].clone();
-        let mut on_pit: J = serde_json::from_str(suggest).unwrap();
+        let mut on_pit: J = crate::jsonin::from_str(suggest).unwrap();
         on_pit["pit"] = json!({"id": pit});
         refused(&s, r, "POST /_search", &on_pit.to_string());
         let own = good(&s, r, "POST /open1/_search", suggest);

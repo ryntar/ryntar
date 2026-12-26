@@ -466,7 +466,7 @@ impl SparseCol {
                 if row % 256 == 0 {
                     crate::memgov::check_search("<sparse_vector>")?;
                 }
-                let src: J = serde_json::from_slice(&seg.source(row)?)
+                let src: J = crate::jsonin::from_slice(&seg.source(row)?)
                     .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut values = Vec::new();
                 at_path(&src, path, &mut values);

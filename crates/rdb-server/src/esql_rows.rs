@@ -544,7 +544,7 @@ impl Reader {
             .as_str()
             .and_then(|s| s.strip_prefix(crate::util::raw_mark()))
         {
-            Some(text) => serde_json::from_str(text).unwrap_or(J::Null),
+            Some(text) => crate::jsonin::from_str(text).unwrap_or(J::Null),
             None => h["_source"].clone(),
         };
         let sources: Vec<J> = match self.cols.iter().any(|c| matches!(c, From::Written(_))) {

@@ -449,7 +449,9 @@ fn outcome(kind: Kind, req: &Request, r: EsResult<Response>) -> Done {
         },
         Ok(r) => Done {
             status: r.status,
-            error: serde_json::from_slice::<J>(&r.body).ok().map(|mut v| v["error"].take()),
+            error: crate::jsonin::from_slice::<J>(&r.body)
+                .ok()
+                .map(|mut v| v["error"].take()),
             text: String::from_utf8(r.body).unwrap_or_default(),
             at: now(),
         },
@@ -587,7 +589,7 @@ fn shards_of(text: &str) -> Option<J> {
         #[serde(rename = "_shards")]
         shards: J,
     }
-    serde_json::from_str::<Only>(text).ok().map(|o| o.shards)
+    crate::jsonin::from_str::<Only>(text).ok().map(|o| o.shards)
 }
 
 #[cfg(test)]

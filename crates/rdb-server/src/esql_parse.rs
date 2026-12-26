@@ -702,7 +702,7 @@ pub(super) fn settings(src: &str) -> EsResult<(usize, Vec<Setting>)> {
         }
         let value = match p.peek().t.clone() {
             Tok::Str(s) => J::String(s),
-            Tok::Int(n) | Tok::Dec(n) => serde_json::from_str(&n).unwrap_or(J::Null),
+            Tok::Int(n) | Tok::Dec(n) => crate::jsonin::from_str(&n).unwrap_or(J::Null),
             Tok::Ident(w) if w.eq_ignore_ascii_case("true") => J::Bool(true),
             Tok::Ident(w) if w.eq_ignore_ascii_case("false") => J::Bool(false),
             _ => return Err(p.unexpected("{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'null', 'true'}")),

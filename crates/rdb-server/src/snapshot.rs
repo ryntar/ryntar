@@ -1126,7 +1126,7 @@ impl Pins {
             };
             let Some(b) = self.st.get(&last)? else { continue };
             let bad = |e: String| EsError::new(500, "snapshot_exception", format!("unreadable manifest {last}: {e}"));
-            let mut v: Manifest = serde_json::from_slice(&b).map_err(|e| bad(e.to_string()))?;
+            let mut v: Manifest = crate::jsonin::from_slice(&b).map_err(|e| bad(e.to_string()))?;
             v.heartbeat_ms = Some(util::now_ms() as u64);
             let v = Arc::new(v);
             let name = pin_name(uuid, shard, snap);

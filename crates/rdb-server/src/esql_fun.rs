@@ -435,7 +435,7 @@ static FUNCTIONS: &[Fx] = &[
             let key = text(&a[1]);
             subfield(key).map_err(illegal)?;
             let gone = || illegal(format!("path [{key}] does not exist"));
-            let mut fields: J = serde_json::from_str(text(&a[0])).map_err(|_| illegal("invalid JSON input"))?;
+            let mut fields: J = crate::jsonin::from_str(text(&a[0])).map_err(|_| illegal("invalid JSON input"))?;
             match fields.get_mut(key).map(J::take).ok_or_else(gone)? {
                 J::String(s) => Ok(V::S(s)),
                 J::Array(all) => Ok(V::many(
@@ -2530,7 +2530,7 @@ impl<'a> Json<'a> {
                     .position(|c| matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'));
                 self.i += end.unwrap_or(rest.len());
                 let word = self.s.get(from..self.i).ok_or_else(Self::bad)?;
-                if serde_json::from_str::<serde::de::IgnoredAny>(word).is_err() {
+                if crate::jsonin::from_str::<serde::de::IgnoredAny>(word).is_err() {
                     return Err(Self::bad());
                 }
             }
@@ -2562,7 +2562,7 @@ fn json_extract(s: &str, path: &[Segment], written: &str) -> R {
                     if j.peek() == Some(b'}') {
                         return Err(gone());
                     }
-                    let name: String = serde_json::from_str(j.quoted()?).map_err(|_| Json::bad())?;
+                    let name: String = crate::jsonin::from_str(j.quoted()?).map_err(|_| Json::bad())?;
                     j.expect(b':')?;
                     if name == *key {
                         break;
@@ -2598,7 +2598,7 @@ fn json_extract(s: &str, path: &[Segment], written: &str) -> R {
     }
     let v = j.value()?;
     match v.as_bytes().first() {
-        Some(b'"') => serde_json::from_str(v).map(V::S).map_err(|_| Json::bad()),
+        Some(b'"') => crate::jsonin::from_str(v).map(V::S).map_err(|_| Json::bad()),
         Some(b'n') => Ok(V::Null),
         _ => keyword(v),
     }
