@@ -2881,6 +2881,19 @@ fn a_cluster_answers_a_client_as_one_node_does() {
         let r = c.call(n, "GET", "/d,nope/_search?ignore_unavailable=true&size=0", "");
         assert_eq!(r["hits"]["total"]["value"], 12, "{r}");
         assert_eq!(status("/no*/_count?allow_no_indices=false"), 404);
+        // (a name that is not there keeps the others from being deleted, unless it may be missing)
+        c.call(n, "PUT", "/gone", "");
+        let delete = |path: &str| c.try_call(n, "DELETE", path, "").expect("an answer").0;
+        assert_eq!((delete("/gone,nope"), status("/gone")), (404, 200));
+        assert_eq!(delete("/gone,nope?ignore_unavailable=true"), 200);
+        assert_eq!(
+            (
+                status("/gone"),
+                delete("/nope?ignore_unavailable=true"),
+                delete("/nope")
+            ),
+            (404, 200, 404)
+        );
         let r = c.call(n, "GET", "/no*/_search?rest_total_hits_as_int=true", "");
         assert_eq!((&r["hits"]["total"], &r["_shards"]["total"]), (&json!(0), &json!(0)));
         assert!(c.call(n, "GET", "/d,nope?ignore_unavailable=true", "")["d"].is_object());

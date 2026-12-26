@@ -4611,7 +4611,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
 pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
     let list = n.server.cat().resolve_own(expr, true)?;
-    if list.is_empty() && !util::names_many(expr) {
+    if list.is_empty() && !util::names_many(expr) && !crate::ixopts::now().ignore_unavailable {
         return Err(EsError::index_not_found(expr));
     }
     for i in &list {
