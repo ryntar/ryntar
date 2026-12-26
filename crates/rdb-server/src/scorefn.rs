@@ -789,7 +789,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
         }
         crate::util::in_time();
         let chunk = &chunk[..];
-        let pre: Vec<Vec<Option<f64>>> = bound
+        // (the values of the rows the filter admits, and how many were taken; where the script failed there are no more,
+        // and the row gives the error when its turn comes)
+        let mut pre: Vec<(Vec<f64>, usize)> = bound
             .iter()
             .enumerate()
             .map(|(i, (filter, _, b))| match b {
@@ -797,20 +799,15 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 Bound::Script(s) if i == 0 || fs.score_mode != Mode::First => {
                     let of = |r: u32| base.scores.as_ref().map_or(1.0, |s| s[r as usize]);
                     let Some(filter) = filter else {
-                        let mut values: Vec<_> = s.numbers(chunk, of).0.into_iter().map(Some).collect();
-                        values.resize(chunk.len(), None);
-                        return values;
+                        return (s.numbers(chunk, of).0, 0);
                     };
-                    let has = |r: &u32| filter.contains(*r);
-                    let rows: Vec<u32> = chunk.iter().copied().filter(has).collect();
-                    // (a row that has no value gives the error when its turn comes)
-                    let mut values = s.numbers(&rows, of).0.into_iter();
-                    chunk.iter().map(|r| has(r).then(|| values.next()).flatten()).collect()
+                    let rows: Vec<u32> = chunk.iter().copied().filter(|r| filter.contains(*r)).collect();
+                    (s.numbers(&rows, of).0, 0)
                 }
-                _ => Vec::new(),
+                _ => (Vec::new(), 0),
             })
             .collect();
-        for (j, &row) in chunk.iter().enumerate() {
+        for &row in chunk {
             let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
             // values of the functions whose filter admits the row, combined by score_mode
             let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);
@@ -819,7 +816,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                     continue;
                 }
                 let w = weight.unwrap_or(1.0) as f64;
-                let v = b.value(st, row, qs, pre[i].get(j).copied().flatten())?;
+                let (values, taken) = &mut pre[i];
+                let v = b.value(st, row, qs, values.get(*taken).copied())?;
+                *taken += 1;
                 n += 1;
                 weights += w;
                 acc = Some(match (acc, fs.score_mode) {
@@ -888,8 +887,10 @@ fn arithmetic_only(
     let mut scores = vec![0f32; rows];
     let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
         let mut known = Known::new();
-        for (i, out) in out.chunks_mut(512).enumerate() {
-            let from = p * PART + i * 512;
+        // (a script is opened for each call: see `SegScript::on`)
+        let most = if matches!(one, Bound::Script(_)) { PART } else { 512 };
+        for (i, out) in out.chunks_mut(most).enumerate() {
+            let from = p * PART + i * most;
             let within = from as u32..(from + out.len()) as u32;
             let some: Vec<u32> = match whole {
                 true => Vec::new(),
@@ -914,28 +915,24 @@ fn arithmetic_only(
                     missing,
                     ..
                 } => {
-                    let mut all = true;
-                    let one = |r| match dv.f64(r).or(*missing) {
-                        Some(v) => known.of(*modifier, v * factor),
-                        None => {
-                            all = false;
-                            0.0
-                        }
+                    let mut values = match (whole, missing) {
+                        (true, None) => dv.f64s(from..from + out.len())?,
+                        (true, _) => (from..from + out.len())
+                            .map(|r| dv.f64(r).or(*missing))
+                            .collect::<Option<_>>()?,
+                        (false, _) => some
+                            .iter()
+                            .map(|r| dv.f64(*r as usize).or(*missing))
+                            .collect::<Option<Vec<_>>>()?,
                     };
-                    let values = match whole {
-                        true => (from..from + out.len()).map(one).collect(),
-                        false => some.iter().map(|r| *r as usize).map(one).collect(),
-                    };
-                    if !all {
-                        return None;
+                    for v in &mut values {
+                        *v = known.of(*modifier, *v * factor);
                     }
                     values
                 }
                 _ => return None,
             };
-            for (i, v) in vals.into_iter().enumerate() {
-                let r = if whole { from + i } else { some[i] as usize };
-                let (s, qs) = (&mut out[r - from], of(r) as f64);
+            let score = |v: f64, qs: f64| -> Option<f32> {
                 // one function: score_mode combines nothing (`avg` divides by its own weight)
                 let factor = match fs.score_mode {
                     Mode::Avg if w != 0.0 => v * w / w,
@@ -945,9 +942,16 @@ fn arithmetic_only(
                 if v < 0.0 || factor.is_nan() {
                     return None;
                 }
-                *s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
-                if *s < 0.0 || s.is_nan() {
-                    return None;
+                let s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
+                (s >= 0.0).then_some(s)
+            };
+            if whole {
+                for ((s, v), r) in out.iter_mut().zip(vals).zip(from..) {
+                    *s = score(v, of(r) as f64)?;
+                }
+            } else {
+                for (r, v) in some.iter().map(|r| *r as usize).zip(vals) {
+                    out[r - from] = score(v, of(r) as f64)?;
                 }
             }
         }

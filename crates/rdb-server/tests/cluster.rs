@@ -2218,6 +2218,78 @@ fn scripts_run_on_all_nodes_alike() {
     }
 }
 
+/// A stored script is the same on every node, also after it was put again, and the values JSON has not come from the
+/// shards of other nodes as what they are.
+#[test]
+fn stored_scripts_and_odd_values_go_between_nodes() {
+    let c = Cluster::start("stored-scripts");
+    c.call(
+        0,
+        "PUT",
+        "/st",
+        r#"{"settings":{"number_of_shards":6,"number_of_replicas":0},"mappings":{"properties":{"n":{"type":"integer"}}}}"#,
+    );
+    let docs: String = (0..60)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    c.call(1, "POST", "/st/_bulk?refresh=true", &docs);
+    for by in [2, 3] {
+        let of = format!("doc['n'].value * {by} + params.x");
+        let put = json!({"script": {"lang": "painless", "source": of}}).to_string();
+        c.call(by % 3, "PUT", "/_scripts/times", &put);
+        let sc = json!({"id": "times", "params": {"x": 1}});
+        let q = json!({"size": 2, "query": {"script_score": {"query": {"match_all": {}}, "script": sc}},
+            "script_fields": {"f": {"script": sc}}, "aggs": {"a": {"sum": {"script": sc}}}});
+        for n in 0..3 {
+            let r = c.call(n, "POST", "/st/_search", &q.to_string());
+            assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+            let h = &r["hits"]["hits"][0];
+            assert_eq!(
+                (&h["_score"], &h["fields"]["f"], &r["aggregations"]["a"]["value"]),
+                (
+                    &json!((59 * by + 1) as f64),
+                    &json!([59 * by + 1]),
+                    &json!((1770 * by + 60) as f64)
+                ),
+                "{r}"
+            );
+        }
+    }
+    let q = json!({"size": 0, "aggs": {"m": {"scripted_metric": {
+        "init_script": "state.l = []",
+        "map_script": "if (doc['n'].value == 7) { state.l.addAll([Double.NaN, Double.NEGATIVE_INFINITY, -0.0, \
+            Long.MIN_VALUE, (short) 3, (byte) 4, 'c'.charAt(0), 1.5f, 'p\u{1}q', null, ['\u{1}date': 1], [[:]], \
+            Instant.ofEpochMilli(5).atZone(ZoneId.of('Asia/Tokyo'))]) }",
+        "combine_script": "return state.l",
+        "reduce_script": "for (l in states) { if (l.size() > 0) { return [Double.isNaN(l[0]), l[1] < 0, \
+            1 / l[2] < 0, l[3] == Long.MIN_VALUE, l[4] instanceof Short, l[5] instanceof Byte, l[6] instanceof Character, \
+            l[7] instanceof Float, l[8].length(), l[9] == null, l[10].size(), l[11][0].size(), l[12].getHour(), \
+            l[12].getZone().getId()] } }"}}}});
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/st/_search", &q.to_string());
+        assert_eq!(
+            r["aggregations"]["m"]["value"],
+            json!([
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                true,
+                3,
+                true,
+                1,
+                0,
+                9,
+                "Asia/Tokyo"
+            ]),
+            "{r}"
+        );
+    }
+}
+
 /// The first writes to a stream, from every node at once, all go to it.
 #[test]
 fn first_writes_to_a_stream_at_once_all_arrive() {

@@ -1710,3 +1710,51 @@ fn many_threads_say_the_same_each_time() {
         }
     }
 }
+
+/// No thread that ran a script keeps the segment it ran over: the files of an index that is deleted go at once, and not
+/// when the thread has another script or ends.
+#[test]
+fn a_script_that_is_over_holds_no_segment() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /hs",
+        r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..40_000)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i}}}\n"))
+        .collect();
+    good(&s, "POST /hs/_bulk?refresh=true", &docs);
+    let index = s.catalog.read().unwrap().indices.get("hs").cloned().unwrap();
+    let segs: Vec<_> = index.shards[0]
+        .snapshot()
+        .segs
+        .iter()
+        .map(|st| rdb_common::sync::Arc::downgrade(&st.seg))
+        .collect();
+    drop(index);
+    assert!(!segs.is_empty());
+    // (a loop is no arithmetic: the interpreter runs it)
+    let src = "long x = 0; for (int i = 0; i < 2; i++) { x += doc['n'].value } return x";
+    for body in [
+        json!({"query": {"script_score": {"query": {"match_all": {}}, "script": {"source": src}}}}),
+        json!({"query": {"function_score": {"query": {"match_all": {}}, "script_score": {"script": src}}}}),
+        json!({"query": {"script": {"script": src.replace("return x", "return x > 9")}}}),
+        json!({"sort": {"_script": {"type": "number", "script": src}}}),
+        json!({"sort": {"_script": {"type": "string", "script": src.replace("return x", "return '' + x")}}}),
+        json!({"script_fields": {"f": {"script": src}}}),
+        json!({"size": 0, "aggs": {"a": {"sum": {"script": src}}, "t": {"terms": {"script": src}}}}),
+        json!({"size": 0, "runtime_mappings": {"r": {"type": "long", "script": src.replace("return x", "emit(x)")}}, "aggs": {"a": {"sum": {"field": "r"}}}}),
+    ] {
+        good(&s, "POST /hs/_search?request_cache=false", &body.to_string());
+    }
+    good(&s, "DELETE /hs", "");
+    let held = || segs.iter().map(|w| w.strong_count()).sum::<usize>();
+    for _ in 0..100 {
+        if held() == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("{} still hold a segment", held());
+}

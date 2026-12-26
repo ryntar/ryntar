@@ -641,3 +641,69 @@ fn a_value_may_be_told_of_itself() {
         }
     }
 }
+
+/// A function given to a map, list or set may change it before it returns, or ask for all of it: an error or an answer,
+/// never a panic.
+#[test]
+fn what_is_given_a_function_may_be_changed_by_it() {
+    let made = [
+        "def m = new HashMap(); for (int i = 0; i < 9; i++) { m.put(i, i) }",
+        "def m = new LinkedHashMap(); for (int i = 0; i < 9; i++) { m.put(i, i) }",
+        "def m = new TreeMap(); for (int i = 0; i < 9; i++) { m.put(i, i) }",
+    ];
+    let asked = [
+        "m.computeIfAbsent(99, k -> DO)",
+        "m.computeIfPresent(1, (k, v) -> DO)",
+        "m.compute(1, (k, v) -> DO)",
+        "m.merge(1, 2, (k, v) -> DO)",
+        "m.replaceAll((k, v) -> DO)",
+        "m.forEach((k, v) -> DO)",
+        "m.keySet().removeIf(k -> DO != null)",
+        "m.values().removeIf(k -> DO != null)",
+        "m.entrySet().removeIf(k -> DO != null)",
+        "m.entrySet().stream().map(e -> DO).collect(Collectors.toList())",
+        "m.keySet().stream().sorted((a, b) -> DO == null ? 0 : 1).collect(Collectors.toList())",
+        "m.collect((k, v) -> DO)",
+        "m.findAll((k, v) -> DO != null)",
+        "m.groupBy((k, v) -> DO)",
+        "m.each((k, v) -> DO)",
+        "l.replaceAll(k -> DO)",
+        "l.sort((a, b) -> DO == null ? 0 : 1)",
+        "l.removeIf(k -> DO != null)",
+        "l.forEach(k -> DO)",
+        "l.stream().map(k -> DO).collect(Collectors.toList())",
+        "l.collect(k -> DO)",
+        "s.removeIf(k -> DO != null)",
+        "s.forEach(k -> DO)",
+        "s.stream().map(k -> DO).collect(Collectors.toSet())",
+        "new TreeMap(m).forEach((k, v) -> DO)",
+    ];
+    let done = [
+        "m.clear()",
+        "m.remove(1)",
+        "m.put(77, m)",
+        "m.hashCode()",
+        "m.keySet().iterator().next()",
+        "m.entrySet().iterator().next().setValue(5)",
+        "m.replaceAll((x, y) -> 1)",
+        "l.clear()",
+        "l.add(5)",
+        "l.sort(null)",
+        "l.remove(0)",
+        "s.clear()",
+        "s.add(m.size() + 50)",
+        "s.remove(1)",
+    ];
+    for m in made {
+        for a in asked {
+            for d in done {
+                let src = format!(
+                    "Object act(def m, def l, def s) {{ {d}; return 1 }} {m} def l = new ArrayList(m.values()); \
+                     def s = new TreeSet(m.keySet()); {}; return m.size() + l.size() + s.size()",
+                    a.replace("DO", "act(m, l, s)")
+                );
+                drop(tell(&src));
+            }
+        }
+    }
+}

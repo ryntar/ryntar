@@ -165,6 +165,7 @@ impl RowScript {
             of: self.clone(),
             more: more.to_vec(),
             here: Arc::new(()),
+            home: std::thread::current().id(),
         })
     }
 
@@ -210,9 +211,13 @@ pub struct SegScript {
     of: Arc<RowScript>,
     more: Vec<(&'static str, i64)>,
     here: Arc<()>,
+    /// The thread it was made on, which is the one that ends it.
+    home: std::thread::ThreadId,
 }
 
-/// The scripts a thread runs, each with the script over a segment it is of.
+/// The scripts a thread runs, each with the script over a segment it is of. Only the thread at whose hands that one ends
+/// keeps them from one call to the next: others would hold the segment, and the files of an index that was deleted,
+/// until they had a script again.
 type Open = Vec<(Weak<()>, Bound)>;
 
 thread_local! {
@@ -222,7 +227,6 @@ thread_local! {
 impl Drop for SegScript {
     fn drop(&mut self) {
         let me = Arc::as_ptr(&self.here);
-        // (those of other threads that are gone go when the thread has one again)
         let _ = OPEN.try_with(|o| {
             if let Ok(mut o) = o.try_borrow_mut() {
                 o.retain(|(w, _)| w.as_ptr() != me && w.strong_count() > 0);
@@ -245,7 +249,8 @@ impl SegScript {
         Bound::over(prog, params, cols.clone(), seg.clone(), false).map(Some)
     }
 
-    /// Runs `f` with the script as this thread has it open. Many rows are best asked for in one `f`.
+    /// Runs `f` with the script as this thread has it open. Many rows are best asked for in one `f`, and must be where
+    /// several threads share the work: each opens it anew.
     pub fn on<T>(&self, f: impl FnOnce(&mut Option<Bound>) -> EsResult<T>) -> EsResult<T> {
         let me = Arc::as_ptr(&self.here);
         let there = OPEN.with_borrow_mut(|o| {
@@ -257,7 +262,7 @@ impl SegScript {
             None => self.open()?,
         };
         let out = crate::api::guarded_reading(|| f(&mut bound));
-        if let Some(b) = bound {
+        if let Some(b) = bound.filter(|_| std::thread::current().id() == self.home) {
             OPEN.with_borrow_mut(|o| {
                 o.retain(|(w, _)| w.strong_count() > 0);
                 o.push((Arc::downgrade(&self.here), b));

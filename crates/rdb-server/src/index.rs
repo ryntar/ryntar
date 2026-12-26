@@ -1323,6 +1323,14 @@ impl Dv {
             dv => dv.f64_here(row),
         }
     }
+    /// The numbers of rows that follow each other; `None` where one has none. (What the column is is asked once.)
+    pub fn f64s(&self, rows: std::ops::Range<usize>) -> Option<Vec<f64>> {
+        match self {
+            Dv::F { vals, valid: None } => Some(vals[rows].to_vec()),
+            Dv::I { vals, valid: None } => Some(vals[rows].iter().map(|v| *v as f64).collect()),
+            _ => rows.map(|r| self.f64(r)).collect(),
+        }
+    }
     #[inline]
     pub fn i64(&self, row: usize) -> Option<i64> {
         match self {
