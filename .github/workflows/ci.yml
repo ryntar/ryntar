@@ -14,7 +14,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+  # (it takes the place of the flags in .cargo/config.toml)
+  RUSTFLAGS: -D warnings -Cllvm-args=-align-all-functions=6 -Cllvm-args=-align-all-nofallthru-blocks=5
   NIGHTLY: nightly-2026-12-15 # (scripts/sanitizers.sh)
 
 jobs:

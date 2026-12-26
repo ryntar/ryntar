@@ -5342,7 +5342,17 @@ const ATTACKS: &[Attack] = &[
                 let _ = c.write_all(head.as_bytes());
                 let _ = c.write_all(&long);
                 let _ = c.write_all(format!("{tail}EXEC\r\nQUIT\r\n").as_bytes());
-                let _ = std::io::copy(&mut c.take(1 << 20), &mut std::io::sink());
+                let mut said = Vec::new();
+                let _ = c.take(1 << 20).read_to_end(&mut said);
+                // (the server reads on after such a word: it answers `QUIT`)
+                let on = if said.ends_with(b"+OK\r\n") { "kv" } else { "kv-error" };
+                let first: String = String::from_utf8_lossy(&said).chars().take(80).collect();
+                let (at, mb) = (sent_from('@'), long.len() >> 20);
+                println!(
+                    "  1/{} {at} {before} ({mb} MB): {on} {}",
+                    t.part,
+                    first.replace("\r\n", " ")
+                );
             }
         }
     }),
