@@ -1907,9 +1907,10 @@ impl Side {
 impl<'a> Having<'a> {
     fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>) -> EsResult<Having<'a>> {
         let of = |e| Having::new(e, column).map(Box::new);
-        let side = |x: &Expr| match literal(x) {
-            Some(v) => Side::Is(v),
-            None => column(x).map_or(Side::Missing, Side::At),
+        let side = |x: &Expr| match (x, literal(x)) {
+            (_, Some(v)) => Side::Is(v),
+            (Expr::Null, _) => Side::Is(J::Null),
+            _ => column(x).map_or(Side::Missing, Side::At),
         };
         Ok(match e {
             Expr::And(a, b) => Having::And(of(a)?, of(b)?),
@@ -2278,8 +2279,31 @@ fn written(e: &Expr) -> String {
         Expr::Str(s) => format!("'{s}'"),
         Expr::Arith(op, a, b) => format!("{} {op} {}", written(a), written(b)),
         Expr::Neg(a) => format!("-{}", written(a)),
-        Expr::Func(f, _, args) => format!("{f}({})", args.iter().map(written).collect::<Vec<_>>().join(", ")),
-        _ => String::new(),
+        Expr::Star => "*".into(),
+        Expr::Func(f, distinct, args) => {
+            let args: Vec<String> = args.iter().map(written).collect();
+            let distinct = if *distinct { "DISTINCT " } else { "" };
+            format!("{f}({distinct}{})", args.join(", "))
+        }
+        Expr::And(a, b) => format!("{} AND {}", written(a), written(b)),
+        Expr::Or(a, b) => format!("{} OR {}", written(a), written(b)),
+        Expr::Not(a) => format!("NOT {}", written(a)),
+        Expr::IsNull(a, neg) => format!("{} IS {}NULL", written(a), if *neg { "NOT " } else { "" }),
+        Expr::Between(a, least, most, neg) => {
+            let not = if *neg { "NOT " } else { "" };
+            format!("{} {not}BETWEEN {} AND {}", written(a), written(least), written(most))
+        }
+        Expr::Cast(a, t, _) => format!("CAST({} AS {t})", written(a)),
+        Expr::Case(operand, arms, other) => {
+            let mut s = "CASE".to_string();
+            s.extend(operand.iter().map(|o| format!(" {}", written(o))));
+            s.extend(
+                arms.iter()
+                    .map(|(w, v)| format!(" WHEN {} THEN {}", written(w), written(v))),
+            );
+            s.extend(other.iter().map(|o| format!(" ELSE {}", written(o))));
+            s + " END"
+        }
     }
 }
 
