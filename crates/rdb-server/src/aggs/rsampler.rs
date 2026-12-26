@@ -257,16 +257,10 @@ impl FastGeometric {
 /// The random seed of a shard in Elasticsearch: `ShardId.hashCode()`, from the index name, its UUID and the
 /// shard number. (The UUIDs of two servers differ, so the samples do too unless `shard_seed` is given.)
 pub fn shard_random_seed(ctx: &ShardCtx<'_>) -> i32 {
-    let shard = ctx
-        .index
-        .shards
-        .iter()
-        .find(|s| std::ptr::eq(Arc::as_ptr(&s.snapshot()), ctx.snap))
-        .map_or(0, |s| s.id as i32);
     let index = xstats::java_string_hash(&ctx.index.name)
         .wrapping_mul(31)
         .wrapping_add(xstats::java_string_hash(&ctx.index.uuid));
-    index.wrapping_mul(31).wrapping_add(shard)
+    index.wrapping_mul(31).wrapping_add(ctx.shard as i32)
 }
 
 /// The type of an aggregation as Elasticsearch names it in its messages, and whether it can be sampled

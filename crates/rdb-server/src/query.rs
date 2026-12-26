@@ -2553,6 +2553,16 @@ type SparseTokens = Arc<Vec<(String, f32)>>;
 
 pub(crate) type AggFilters = HashMap<(usize, u64), Arc<RoaringBitmap>>;
 
+/// What aggregations keep for the whole shard, one for all levels of nested objects.
+#[derive(Default)]
+pub(crate) struct AggKept {
+    /// the documents of the filters, by the address of the query and the segment: kept while aggregations are
+    /// collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
+    pub(crate) filters: rdb_common::sync::Mutex<Option<AggFilters>>,
+    /// the smallest term of a field in the dictionaries of the shard, by the level of nested objects and the field
+    pub(crate) least: rdb_common::sync::Mutex<HashMap<(String, String), Option<Arc<str>>>>,
+}
+
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -2603,9 +2613,11 @@ pub struct ShardCtx<'a> {
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
     pub(crate) range_preds: rdb_common::sync::Mutex<RangePreds>,
-    /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
-    /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
-    pub(crate) agg_filters: rdb_common::sync::Mutex<Option<AggFilters>>,
+    pub(crate) agg_kept: Arc<AggKept>,
+    /// the context of the documents, which a `reverse_nested` aggregation goes back to from this one
+    pub(crate) up: rdb_common::sync::Mutex<Option<Arc<ShardCtx<'a>>>>,
+    /// The number of the shard (a snapshot does not know whose it is).
+    pub(crate) shard: u32,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -3142,7 +3154,9 @@ impl<'a> ShardCtx<'a> {
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
             range_preds: rdb_common::sync::Mutex::new(Vec::new()),
-            agg_filters: rdb_common::sync::Mutex::new(None),
+            agg_kept: Default::default(),
+            up: Default::default(),
+            shard: 0,
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }

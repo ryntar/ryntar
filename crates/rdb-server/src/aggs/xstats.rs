@@ -1,7 +1,7 @@
 //! `string_stats`, `matrix_stats` and `rate`, computed as Elasticsearch 9.5.7 computes them
 //! (`StringStatsAggregator`, `RunningStats` / `MatrixStatsResults`, `NumericRateAggregator`).
 use super::*;
-use crate::painless::{Frozen, V};
+use crate::painless::{Frozen, Watch, V};
 use crate::scriptdoc::{explained, Bound, Names};
 use rdb_common::sync::Mutex;
 
@@ -52,6 +52,8 @@ enum Which {
 /// A script ready to run: compiled, and its parameters, as long as no run changed them.
 struct Ready {
     prog: std::rc::Rc<crate::painless::Program>,
+    /// of the init script: the parameters of the aggregation that `params` holds the values of
+    all: std::cell::RefCell<Option<V>>,
     params: std::cell::RefCell<Option<crate::painless::Watch>>,
 }
 
@@ -91,7 +93,42 @@ impl Drop for Compiled {
 /// The state of a bucket while a shard is collected, and where it goes when that is over.
 struct Live {
     of: V,
+    params: Own,
     to: Arc<Mutex<Option<Frozen>>>,
+}
+
+/// The parameters of a bucket whose scripts changed them. Every bucket has its own in Elasticsearch; here they are
+/// shared until a script writes to them. `None`: as the request gave them.
+#[derive(Default, Clone)]
+struct Own {
+    /// `params` of the aggregation: what the init script does to the values in them the later scripts see
+    all: Option<V>,
+    /// those of the map script, which writes to a copy of the map in every segment, but to the same values in it
+    map: Option<V>,
+    /// that copy, and the segment it is for
+    leaf: Option<(u64, V)>,
+}
+
+/// A copy of a map with the same values in it.
+fn shallow(v: &V) -> V {
+    match v {
+        V::Map(m) => V::map(m.borrow().clone()),
+        v => v.clone(),
+    }
+}
+
+/// The map script over a segment.
+pub struct MapRun {
+    bound: Bound,
+    seg: u64,
+    /// the parameters of the buckets that have none of their own, and the copy of them for this segment
+    all: V,
+    leaf: V,
+    watch: Watch,
+    /// the script does not name `params`: they cannot change
+    unread: bool,
+    /// the parameters bound are those of a single bucket
+    own: bool,
 }
 
 /// The state of a bucket: with the thread that collects it, then a copy that can leave it.
@@ -120,6 +157,12 @@ impl State {
         LIVE.with_borrow(|l| l.get(&def)?.get(i).map(|l| l.of.clone()))
     }
 
+    /// What `f` makes of the parameters of the bucket.
+    fn own<R>(&self, f: impl FnOnce(&mut Own) -> R) -> Option<R> {
+        let (def, i) = self.at?;
+        LIVE.with_borrow_mut(|l| Some(f(&mut l.get_mut(&def)?.get_mut(i)?.params)))
+    }
+
     /// The state on this thread, made and prepared by the init script the first time.
     fn begin(&mut self, def: &ScriptDef) -> EsResult<V> {
         if let Some(v) = self.live() {
@@ -127,11 +170,12 @@ impl State {
         }
         crate::memgov::check_search("scripted_metric")?;
         let of = V::map(crate::painless::Table::hashed());
-        def.init(&of)?;
+        let all = def.init(&of)?;
         self.at = LIVE.with_borrow_mut(|l| {
             let l = l.entry(def.id).or_default();
             l.push(Live {
                 of: of.clone(),
+                params: Own { all, ..Own::default() },
                 to: self.kept.clone(),
             });
             Some((def.id, l.len() - 1))
@@ -146,7 +190,8 @@ impl Drop for State {
         if let Some((def, i)) = self.at {
             let old = LIVE.try_with(|l| {
                 let mut l = l.try_borrow_mut().ok()?;
-                Some(std::mem::replace(&mut l.get_mut(&def)?.get_mut(i)?.of, V::Null))
+                let l = l.get_mut(&def)?.get_mut(i)?;
+                Some((std::mem::replace(&mut l.of, V::Null), std::mem::take(&mut l.params)))
             });
             drop(old);
         }
@@ -217,27 +262,71 @@ impl ScriptDef {
         explained(e, s["source"].as_str().or(s.as_str()).unwrap_or_default(), "painless")
     }
 
-    /// The init script on a new state.
-    fn init(&self, state: &V) -> EsResult<()> {
-        if self.init.is_some() {
-            let out = self.run(Which::Init, "state", state.clone());
-            out.map_err(|e| self.explain(Which::Init, e))?;
+    /// The init script on a new state. The parameters of the aggregation, if it changed any.
+    fn init(&self, state: &V) -> EsResult<Option<V>> {
+        if self.init.is_none() {
+            return Ok(None);
         }
-        Ok(())
+        let _wide = crate::painless::widened(crate::painless::WIDE);
+        let ready = self.ready(Which::Init)?;
+        let all = ready.all.borrow_mut().take();
+        let all = all.unwrap_or_else(|| V::from_json(&self.params));
+        let kept = ready.params.borrow_mut().take();
+        let mut params = kept.unwrap_or_else(|| Watch::new(self.with_own(Which::Init, &all)));
+        let (out, same) = params.during(|p| ready.prog.run(vec![("state", state.clone()), ("params", p.clone())]));
+        out.map_err(|e| self.explain(Which::Init, e))?;
+        if !same {
+            return Ok(Some(all));
+        }
+        *ready.params.borrow_mut() = Some(params);
+        *ready.all.borrow_mut() = Some(all);
+        Ok(None)
     }
 
-    fn combine(&self, state: V) -> EsResult<Frozen> {
-        self.run(Which::Combine, "state", state)?.freeze(WIDE_BYTES)
+    /// The combine script; `all`: the parameters of the aggregation, where the bucket has its own.
+    fn combine(&self, state: V, all: Option<V>) -> EsResult<Frozen> {
+        let out = match all {
+            None => self.run(Which::Combine, "state", state)?,
+            Some(all) => {
+                let _wide = crate::painless::widened(crate::painless::WIDE);
+                let params = self.with_own(Which::Combine, &all);
+                let ready = self.ready(Which::Combine)?;
+                ready.prog.run(vec![("state", state), ("params", params)])?
+            }
+        };
+        out.freeze(WIDE_BYTES)
+    }
+
+    /// The parameters `all` of the aggregation with a script's own over them, in a map of its own.
+    fn with_own(&self, which: Which, all: &V) -> V {
+        let out = shallow(all);
+        let own = self.script(which).get("params").and_then(|p| p.as_object());
+        if let (V::Map(m), Some(own)) = (&out, own) {
+            let mut m = m.borrow_mut();
+            own.iter().for_each(|(k, v)| {
+                m.insert(k.as_str(), V::from_json(v));
+            });
+        }
+        out
     }
 
     /// The map script over a segment.
-    pub(super) fn bind(&self, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound> {
+    pub(super) fn bind(&self, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<MapRun> {
         let ready = self.ready(Which::Map)?;
         let text = self.map["source"].as_str().or(self.map.as_str()).unwrap_or_default();
-        // (the documents of a segment share the parameters, as in Elasticsearch)
-        let params = V::from_json(&self.params_of(Which::Map));
-        Bound::new((ready.prog.clone(), text), params, &self.names, ctx, st, false)
-            .map_err(|e| self.explain(Which::Map, e))
+        let all = V::from_json(&self.params_of(Which::Map));
+        let leaf = shallow(&all);
+        let bound = Bound::new((ready.prog.clone(), text), leaf.clone(), &self.names, ctx, st, false)
+            .map_err(|e| self.explain(Which::Map, e))?;
+        Ok(MapRun {
+            unread: bound.name("params").is_none(),
+            bound,
+            seg: st.seg.id,
+            all,
+            watch: Watch::new(leaf.clone()),
+            leaf,
+            own: false,
+        })
     }
 
     fn script(&self, which: Which) -> &J {
@@ -257,6 +346,7 @@ impl ScriptDef {
         }
         let r = std::rc::Rc::new(Ready {
             prog: crate::painless::parse(self.script(which))?.0.into(),
+            all: std::cell::RefCell::new(None),
             params: std::cell::RefCell::new(None),
         });
         if KEEPERS.get() > 0 {
@@ -277,7 +367,6 @@ impl ScriptDef {
 
     /// Runs `f` with a script and its parameters, which are as the request gave them.
     fn with<R>(&self, which: Which, f: impl FnOnce(&crate::painless::Program, &V) -> EsResult<R>) -> EsResult<R> {
-        use crate::painless::{Watch, V};
         let ready = self.ready(which)?;
         let kept = ready.params.borrow_mut().take();
         let mut params = kept.unwrap_or_else(|| Watch::new(V::from_json(&self.params_of(which))));
@@ -746,7 +835,8 @@ pub(super) fn combine_here(x: &SDef, s: &mut SSt) -> EsResult<()> {
     if let (SDef::Scripted(def), SSt::Scripted { state, init, parts, .. }) = (x, s) {
         let v = state.begin(def)?;
         *init = true;
-        parts.push(def.combine(v).map_err(|e| def.explain(Which::Combine, e))?);
+        let all = state.own(|o| o.all.take()).flatten();
+        parts.push(def.combine(v, all).map_err(|e| def.explain(Which::Combine, e))?);
         *state = State::default();
     }
     Ok(())
@@ -783,11 +873,12 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
         let v = kept
             .filter(|_| *init)
             .map_or_else(|| V::map(crate::painless::Table::hashed()), Frozen::thaw);
-        if !*init {
-            def.init(&v)?;
-        }
+        let all = match *init {
+            true => None,
+            false => def.init(&v)?,
+        };
         run_map(def, &v, waiting)?;
-        def.combine(v)
+        def.combine(v, all)
     })();
     // (no fault of the script: it is the server that has no memory)
     let busy = |e: &EsError| e.status == 429;
@@ -864,8 +955,14 @@ pub(super) fn check(x: &SDef, agg: &str, ctx: &ShardCtx<'_>) -> EsResult<()> {
                 }
             }
         }
-        SDef::Matrix { fields, .. } => {
+        SDef::Matrix { fields, missing, .. } => {
             for name in fields {
+                // (to Elasticsearch a field there is not, with a value for it, is one of strings)
+                if ctx.mapping.get(name).is_none() && missing.contains_key(name) {
+                    return Err(EsError::illegal(format!(
+                        "ValuesSource type [anon ValuesSource.Bytes.WithOrdinals of [org.elasticsearch.search.aggregations.support.MissingValues]] is not supported for aggregation [{agg}]"
+                    )));
+                }
                 if let Some(f) = ctx.mapping.get(name) {
                     if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)) {
                         return Err(EsError::illegal(format!(
@@ -927,6 +1024,53 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
         .collect()
 }
 
+impl MapRun {
+    fn run(&mut self, def: &ScriptDef, state: &State, v: V, row: u32, score: f32) -> EsResult<()> {
+        let seg = self.seg;
+        let bound = &mut self.bound;
+        let step = |bound: &mut Bound| {
+            crate::api::guarded_reading(|| {
+                bound.set(bound.name("state"), v.clone());
+                bound.go(row, score)?;
+                bound.step().map(drop)
+            })
+        };
+        if self.unread {
+            return step(bound);
+        }
+        let own = state.own(|o| {
+            if o.map.is_none() {
+                // (the values the init script changed; the map script has a copy of them)
+                let all = def.with_own(Which::Map, o.all.as_ref()?);
+                o.map = Some(all.freeze(WIDE_BYTES).map(Frozen::thaw).unwrap_or(all));
+            }
+            if o.leaf.as_ref().is_none_or(|l| l.0 != seg) {
+                o.leaf = Some((seg, shallow(o.map.as_ref()?)));
+            }
+            o.leaf.as_ref().map(|l| l.1.clone())
+        });
+        if let Some(params) = own.flatten() {
+            bound.set_params(params);
+            self.own = true;
+            return step(bound);
+        }
+        if std::mem::take(&mut self.own) {
+            bound.set_params(self.leaf.clone());
+        }
+        let (out, same) = self.watch.during(|_| step(bound));
+        if !same {
+            // the bucket keeps them, and there are new ones for the others
+            let all = std::mem::replace(&mut self.all, V::from_json(&def.params_of(Which::Map)));
+            let leaf = shallow(&self.all);
+            bound.set_params(leaf.clone());
+            self.watch = Watch::new(leaf.clone());
+            let old = std::mem::replace(&mut self.leaf, leaf);
+            state.own(|o| (o.map, o.leaf) = (Some(all), Some((seg, old))));
+        }
+        out
+    }
+}
+
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
 /// One row.
@@ -934,7 +1078,7 @@ pub(super) fn collect(
     x: &SDef,
     s: &mut SSt,
     cols: &[Option<Col>],
-    map: &mut Option<Box<Bound>>,
+    map: &mut Option<Box<MapRun>>,
     row: u32,
     score: f32,
 ) -> EsResult<()> {
@@ -943,12 +1087,8 @@ pub(super) fn collect(
         *init = true;
         crate::util::paced(16);
         let _wide = crate::painless::widened(crate::painless::WIDE);
-        let out = crate::api::guarded_reading(|| {
-            map.set(map.name("state"), v);
-            map.go(row, score)?;
-            map.step()
-        });
-        out.map_err(|e| def.explain(Which::Map, e))?;
+        map.run(def, state, v, row, score)
+            .map_err(|e| def.explain(Which::Map, e))?;
         return Ok(());
     }
     collect_plain(x, s, cols, row);
@@ -1352,7 +1492,8 @@ pub(super) fn render(x: &SDef, s: SSt, span: Option<f64>) -> J {
         (SDef::Matrix { .. }, SSt::Matrix(run)) => {
             let mut o = Map::new();
             o.insert("doc_count".into(), json!(run.doc_count));
-            if run.doc_count == 0 || run.names.is_empty() {
+            // (a state of another node may be the only one of its bucket, and was not looked at by `merge` then)
+            if run.doc_count == 0 || run.names.is_empty() || !run.fits() {
                 return J::Object(o);
             }
             let n = run.names.len();

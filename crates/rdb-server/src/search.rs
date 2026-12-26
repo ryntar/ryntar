@@ -2350,6 +2350,7 @@ fn search_shard(
     let need_scores = req.needs_scores();
     let names = req.names.of(&t.index, &mapping);
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores).with_names(&names);
+    ctx.shard = t.shard;
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
     ctx.term_lists = req.term_lists.clone();

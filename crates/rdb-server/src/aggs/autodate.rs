@@ -165,6 +165,7 @@ impl AutoDef {
     pub fn missing_value(&self, ty: Option<&FType>) -> EsResult<Option<i64>> {
         Ok(match (&self.missing, ty) {
             (None, _) => None,
+            (Some(m), Some(FType::Boolean)) => super::missing_number(m, ty, None)?.as_i64(),
             (Some(J::Number(n)), _) => Some(match (n.as_i64(), n.as_f64()) {
                 (Some(i), _) => i,
                 (None, Some(f)) if f.is_finite() && f.abs() < 9.2e18 => f as i64,

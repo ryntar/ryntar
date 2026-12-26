@@ -321,6 +321,7 @@ impl<'a> ShardCtx<'a> {
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
+        ctx.agg_kept = self.agg_kept.clone();
         ctx = ctx.with_names(self.names());
         (ctx.dfs_stats, ctx.dfs_collect) = (self.dfs_stats.clone(), self.dfs_collect.clone());
         ctx.stat_segs = root_stats.as_ref().map(|all| {
@@ -1604,12 +1605,25 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
         .iter()
         .position(|t| Arc::ptr_eq(&t.seg, &st.seg))
         .ok_or_else(lost)?;
-    let mut root_ctx = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores).with_names(ctx.names());
-    root_ctx.new_exec = ctx.new_exec;
-    (root_ctx.dfs_stats, root_ctx.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
-    root_ctx.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());
+    // (one for the request, as `child_ctx`: it is asked for again for every bucket that is collected on its own)
+    let kept = ctx.up.lock().ok().and_then(|c| c.clone());
+    let root_ctx = match kept {
+        Some(c) => c,
+        None => {
+            let mut c = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores).with_names(ctx.names());
+            c.new_exec = ctx.new_exec;
+            c.agg_kept = ctx.agg_kept.clone();
+            (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
+            c.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());
+            let c = Arc::new(c);
+            if let Ok(mut up) = ctx.up.lock() {
+                *up = Some(c.clone());
+            }
+            c
+        }
+    };
     let (up_ctx, up_st) = match path {
-        None => (Arc::new(root_ctx), root.clone()),
+        None => (root_ctx, root.clone()),
         Some(p) => {
             let t = root_ctx.table(p, root)?.ok_or_else(lost)?;
             (t.ctx, t.st)
