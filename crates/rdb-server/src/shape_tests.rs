@@ -158,6 +158,22 @@ fn bool_with_constant_parts_stops_at_its_score_bound() {
         ),
         (json!([]), 1.0),
     ] {
+        // what each optional clause adds to the score of a document, asked for on its own
+        let adds: Vec<(J, f64)> = (should.as_array().unwrap().iter())
+            .map(|c| {
+                let r = search(&s, &json!({"query": c, "size": 1}));
+                (c.clone(), r["hits"]["max_score"].as_f64().unwrap() * boost as f64)
+            })
+            .collect();
+        let has = |x: &J, c: &J| {
+            let (_, of) = c.as_object().unwrap().iter().next().unwrap();
+            let (field, v) = of.as_object().unwrap().iter().next().unwrap();
+            match v.get("gte") {
+                Some(least) => x[field].as_u64() >= least.as_u64(),
+                None => x[field] == *v,
+            }
+        };
+        let optional = |x: &J| adds.iter().filter(|(c, _)| has(x, c)).fold(0.0, |all, (_, s)| all + s);
         for (size, track) in [(10, json!(true)), (3, json!(10)), (1, json!(false)), (200, json!(true))] {
             let body = json!({"query": bool_q(should.clone(), boost), "size": size, "track_total_hits": track});
             let r = search(&s, &body);
@@ -165,8 +181,10 @@ fn bool_with_constant_parts_stops_at_its_score_bound() {
                 assert_eq!(total(&r), n, "{body}");
             }
             // the best rows match the optional clauses: ties broken by document order
-            let got = ids(&r);
-            assert_eq!(got.len(), size, "{body}");
+            let mut best: Vec<(f64, usize)> = (0..3000).filter(|&i| want(i)).map(|i| (optional(&d[i]), i)).collect();
+            best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            let best: Vec<String> = best[..size].iter().map(|b| b.1.to_string()).collect();
+            assert_eq!(ids(&r), best, "{body}");
         }
     }
 }

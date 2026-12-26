@@ -1,5 +1,6 @@
-//! Small requests that ask for very much: each ends soon, with a refusal or an answer, and takes little memory. The
-//! inputs are those of the audits.
+//! Small requests that ask for very much: each ends soon, with a refusal or an answer. The inputs are those of the
+//! audits. (That such requests take little memory, and what the server does when it has none left, is tested by
+//! `tests/memory.rs`, on a server that gets no more than a fixed amount.)
 
 use crate::api::Server;
 use crate::oracle::{http, server};
@@ -69,6 +70,163 @@ fn analyze_stops_before_it_makes_too_much() {
         &json!({"tokenizer": "keyword", "filter": [{"type": "kuromoji_completion"}], "text": long}),
     );
     assert!(st == 200 || st == 400);
+}
+
+/// Every tokenizer and filter reads a word of 1 MB and a text of 1 MB: through `_analyze`, in a document, in a query.
+#[test]
+fn no_step_of_an_analyzer_is_slow_with_long_words() {
+    let s = server();
+    const TOKENIZERS: &[&str] = &[
+        "standard",
+        "keyword",
+        "whitespace",
+        "letter",
+        "edge_ngram",
+        "thai",
+        "icu_tokenizer",
+        "smartcn_tokenizer",
+        "kuromoji_tokenizer",
+        "nori_tokenizer",
+    ];
+    const FILTERS: &[&str] = &[
+        "lowercase",
+        "asciifolding",
+        "icu_folding",
+        "icu_normalizer",
+        "porter_stem",
+        "kstem",
+        "snowball",
+        "stop",
+        "edge_ngram",
+        "shingle",
+        "word_delimiter",
+        "word_delimiter_graph",
+        "elision",
+        "decimal_digit",
+        "cjk_width",
+        "cjk_bigram",
+        "flatten_graph",
+        "kuromoji_baseform",
+        "kuromoji_part_of_speech",
+        "kuromoji_readingform",
+        "kuromoji_stemmer",
+        "kuromoji_number",
+        "kuromoji_completion",
+        "ja_stop",
+        "hiragana_uppercase",
+        "katakana_uppercase",
+        "nori_part_of_speech",
+        "nori_readingform",
+        "nori_number",
+        "smartcn_stop",
+        "stemmer_override",
+        "keep",
+        "keyword_marker",
+        "dictionary_decompounder",
+        "synonym",
+        "synonym_graph",
+    ];
+    const LANGUAGES: &[&str] = &[
+        "english",
+        "light_english",
+        "porter2",
+        "possessive_english",
+        "arabic",
+        "german2",
+        "armenian",
+        "basque",
+        "bengali",
+        "brazilian",
+        "bulgarian",
+        "catalan",
+        "czech",
+        "danish",
+        "dutch",
+        "estonian",
+        "finnish",
+        "french",
+        "light_french",
+        "galician",
+        "german",
+        "light_german",
+        "greek",
+        "hindi",
+        "hungarian",
+        "indonesian",
+        "irish",
+        "italian",
+        "light_italian",
+        "latvian",
+        "lithuanian",
+        "norwegian",
+        "persian",
+        "portuguese",
+        "light_portuguese",
+        "romanian",
+        "russian",
+        "serbian",
+        "sorani",
+        "spanish",
+        "light_spanish",
+        "swedish",
+        "turkish",
+    ];
+    let given = |kind: &str| match kind {
+        "elision" => json!({"type": kind, "articles": ["l"]}),
+        "stemmer_override" => json!({"type": kind, "rules": ["abc => a"]}),
+        "keep" => json!({"type": kind, "keep_words": ["abc"]}),
+        "keyword_marker" => json!({"type": kind, "keywords": ["abc"]}),
+        "dictionary_decompounder" => json!({"type": kind, "word_list": ["abc", "a", "gh"]}),
+        "synonym" | "synonym_graph" => json!({"type": kind, "synonyms": ["a, abc de, x"]}),
+        _ => json!({"type": kind}),
+    };
+    let steps = (TOKENIZERS.iter().map(|t| (given(t), None)))
+        .chain(FILTERS.iter().map(|f| (json!("keyword"), Some(given(f)))))
+        .chain((LANGUAGES.iter()).map(|l| (json!("keyword"), Some(json!({"type": "stemmer", "language": l})))));
+    const LONG: usize = 1 << 20;
+    let texts = [
+        "abcdefgh".repeat(LONG / 8),
+        "a".repeat(LONG),
+        "abc de ".repeat(LONG / 7),
+    ];
+    for (i, (tokenizer, filter)) in steps.enumerate() {
+        let t = Instant::now();
+        let filter: Vec<J> = filter.into_iter().collect();
+        let mut analysis = json!({"analyzer": {"z": {"type": "custom", "tokenizer": "keyword", "filter": []}}});
+        if tokenizer.is_object() {
+            analysis["tokenizer"] = json!({"t": tokenizer});
+            analysis["analyzer"]["z"]["tokenizer"] = json!("t");
+        }
+        if let Some(f) = filter.first() {
+            analysis["filter"] = json!({"f": f});
+            analysis["analyzer"]["z"]["filter"] = json!(["f"]);
+        }
+        let index = json!({"settings": {"analysis": analysis},
+            "mappings": {"properties": {"t": {"type": "text", "analyzer": "z"}}}});
+        let (st, r) = ask(&s, &format!("PUT /z{i}"), &index);
+        assert_eq!(st, 200, "{tokenizer} {filter:?}: {r}");
+        for text in &texts {
+            // (refused, as a term may have 32766 bytes and an answer 10000 tokens, or done)
+            ask(
+                &s,
+                &format!("POST /z{i}/_analyze"),
+                &json!({"analyzer": "z", "text": text}),
+            );
+            ask(&s, &format!("PUT /z{i}/_doc/1"), &json!({"t": text}));
+            ask(
+                &s,
+                &format!("POST /z{i}/_search"),
+                &json!({"query": {"match": {"t": text}}}),
+            );
+        }
+        ask(&s, &format!("DELETE /z{i}"), &J::Null);
+        // (nine requests of a debug build beside other tests: a step that is not linear takes minutes)
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "{tokenizer} {filter:?} took {:?}",
+            t.elapsed()
+        );
+    }
 }
 
 #[test]

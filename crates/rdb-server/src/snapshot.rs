@@ -3137,6 +3137,18 @@ fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_size_of_a_repository_has_a_unit() {
+        for (text, new, stored) in [
+            ("40mb", Some(40 << 20), Some(40 << 20)),
+            ("0", Some(0), Some(0)),
+            ("1000", None, Some(1000)),
+            ("40 cows", None, None),
+        ] {
+            assert_eq!((size(text), stored_size(text)), (new, stored), "{text}");
+        }
+    }
+
     /// A store in which a step of the maker and a step of whoever aborts it meet in a chosen order.
     struct Meeting {
         inner: Store,

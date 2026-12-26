@@ -543,11 +543,14 @@ fn is_traceparent(p: &[&str]) -> bool {
 /// Whether one more trace a client asks for (the sampled flag of its `traceparent`) is taken: a few hundred a second, so
 /// that clients cannot fill the queue and the collector. Of those beyond as many as `--trace-sample` says.
 fn asked_for() -> bool {
-    const PER_SECOND: u32 = 200;
-    // (the second, and how many it had)
     static LAST: Mutex<(u64, u32)> = Mutex::new((0, 0));
-    let now = crate::util::now_ms() as u64 / 1000;
     let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    one_more(&mut last, crate::util::now_ms() as u64 / 1000)
+}
+
+/// Counts one in the second `now`; `last`: the second counted, and how many it had.
+fn one_more(last: &mut (u64, u32), now: u64) -> bool {
+    const PER_SECOND: u32 = 200;
     if last.0 != now {
         *last = (now, 0);
     }
@@ -809,6 +812,16 @@ pub fn set_node_id(id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_requests_of_a_node_are_no_strangers() {
+        let mut last = (0, 0);
+        assert_eq!((0..1000).filter(|_| one_more(&mut last, 7)).count(), 200);
+        assert!(one_more(&mut last, 8));
+        // (what a node has decided for a request is not counted, however many shards it asks)
+        let parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert!((0..1000).all(|_| Trace::start(Some(parent), true).is_some_and(|t| t.sampled)));
+    }
 
     /// A sink that writes slowly into a shared buffer (a slow disk behind stderr).
     struct Slow(Arc<Mutex<Vec<u8>>>);

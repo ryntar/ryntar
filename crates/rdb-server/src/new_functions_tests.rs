@@ -746,7 +746,8 @@ fn many_terms_on_a_double_field() {
     s.ok("PUT", "/df/_doc/z?refresh=true", json!({"d": -0.0}));
     let terms: Vec<f64> = (0..50).map(|i| i as f64).collect();
     let r = s.ok("POST", "/df/_count", json!({"query": {"terms": {"d": terms}}}));
-    assert_eq!(r["count"], 51, "{r}");
+    // (`-0.0` is another value; Elasticsearch counts the same)
+    assert_eq!(r["count"], 50, "{r}");
 }
 
 #[test]

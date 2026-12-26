@@ -907,6 +907,72 @@ fn join_queries_give_inner_hits_on_every_node() {
     }
 }
 
+/// What asks for more than one step through the cluster state, or for documents of other nodes.
+#[test]
+fn joined_buckets_sources_settings_and_rollovers_of_a_cluster() {
+    let c = Cluster::start("steps");
+    // aggregations of joined documents, on shards of all nodes
+    let map = r#"{"settings":{"number_of_shards":3},"mappings":{"properties":{"k":{"type":"keyword"},
+        "j":{"type":"join","relations":{"p":"c"}},"n":{"type":"long"}}}}"#;
+    c.call(0, "PUT", "/fam", map);
+    let mut docs = String::new();
+    for p in 0..30 {
+        docs += &format!("{{\"index\":{{\"_id\":\"p{p}\"}}}}\n{{\"j\":\"p\",\"k\":\"b{p:02}\"}}\n");
+        for i in 0..p % 3 {
+            docs += &format!(
+                "{{\"index\":{{\"_id\":\"c{p}-{i}\",\"routing\":\"p{p}\"}}}}\n{{\"j\":{{\"name\":\"c\",\"parent\":\"p{p}\"}},\"n\":{p}}}\n"
+            );
+        }
+    }
+    let r = c.call(1, "POST", "/fam/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let q = r#"{"size":0,"aggs":{"k":{"terms":{"field":"k","size":100,"order":{"_key":"asc"}},"aggs":{
+        "c":{"children":{"type":"c"},"aggs":{"s":{"sum":{"field":"n"}}}}}}}}"#;
+    for n in 0..3 {
+        let r = c.call(n, "POST", "/fam/_search", q);
+        let buckets = r["aggregations"]["k"]["buckets"].as_array().expect("buckets");
+        assert_eq!(buckets.len(), 30, "{r}");
+        for (p, b) in buckets.iter().enumerate() {
+            let want = json!({"doc_count": p % 3, "s": {"value": (p % 3 * p) as f64}});
+            assert_eq!(b["c"], want, "{p}");
+        }
+    }
+
+    c.call(0, "PUT", "/doc/_doc/1?refresh=true", r#"{"a":{"b":1,"c":2}}"#);
+    c.call(1, "PUT", "/doc/_settings", r#"{"index.max_result_window":55}"#);
+    let new = r#"{"index":{"max_result_window":77,"refresh_interval":"7s","number_of_replicas":0}}"#;
+    c.call(2, "PUT", "/doc,fam/_settings?preserve_existing=true", new);
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/doc/_source/1?_source_excludes=a.c", "");
+        assert_eq!(r, json!({"a": {"b": 1}}));
+        let r = c.call(n, "GET", "/doc,fam/_settings", "");
+        for (i, window) in [("doc", "55"), ("fam", "77")] {
+            let s = &r[i]["settings"]["index"];
+            assert_eq!(s["max_result_window"], json!(window), "{r}");
+            assert_eq!(s["refresh_interval"], json!("7s"), "{r}");
+            assert_eq!(s["number_of_replicas"], json!("1"), "{r}");
+        }
+    }
+
+    // rollovers of the same alias through all nodes at once are done one after another
+    c.call(0, "PUT", "/r-000001", r#"{"aliases":{"r":{"is_write_index":true}}}"#);
+    let c = std::sync::Arc::new(c);
+    let clients: Vec<_> = (0..6)
+        .map(|i| {
+            let c = c.clone();
+            rdb_common::thread::spawn(move || c.call(i % 3, "POST", &format!("/r/_rollover/own-{i}0"), "{}"))
+        })
+        .collect();
+    for t in clients {
+        let r = t.join().expect("a rollover");
+        assert_eq!(r["rolled_over"], json!(true), "{r}");
+    }
+    let r = c.call(0, "GET", "/_alias/r", "");
+    let all = r.as_object().expect("indices");
+    let writes = |i: &&J| i["aliases"]["r"]["is_write_index"] == json!(true);
+    assert_eq!((all.len(), all.values().filter(writes).count()), (7, 1), "{r}");
+}
+
 /// Search contexts pinned on each node, from /_prometheus/metrics.
 fn search_contexts(c: &Cluster, node: usize) -> u64 {
     let body = ureq::get(&format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[node]))
@@ -1290,6 +1356,14 @@ fn a_node_is_ready_once_it_has_the_keys() {
         }
     };
     wait_ready(&c);
+    let url = format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[p]);
+    let told = ureq::get(&url).call().unwrap().into_string().unwrap();
+    for line in [
+        r#"ryntar_kv_shard_has_primary{shard="0"} 1"#,
+        "ryntar_kv_journal_failed 0",
+    ] {
+        assert!(told.contains(line), "{line}: {told}");
+    }
     c.nodes[q].kill().unwrap();
     let _ = c.nodes[q].wait();
     // (what it lacks takes a while to load)
