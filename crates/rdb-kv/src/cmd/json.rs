@@ -108,9 +108,10 @@ fn write_each_or(
     key: &[u8],
     p: &Path,
     bad: Bad,
+    stays: impl Fn(&J) -> Option<Result<Reply, String>>,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    write_each_told(c, key, p, bad, |_, _| 0, f)
+    write_each_told(c, key, p, bad, |_, _| 0, stays, f)
 }
 
 /// [`write_each_or`]; `told`: the bytes of what the reply says of a value.
@@ -120,9 +121,10 @@ fn write_each_told(
     p: &Path,
     bad: Bad,
     told: impl Fn(&J, usize) -> usize,
+    stays: impl Fn(&J) -> Option<Result<Reply, String>>,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    let r = write_all(c, key, p, told, f);
+    let r = write_all(c, key, p, told, stays, f);
     let Some(b) = bad else { return r };
     match r {
         Err(Reply::Err(e)) if e.contains("does not exist") => Err(Reply::Err(bad_path(p, b))),
@@ -185,18 +187,21 @@ fn write_each(
     c: &mut Ctx,
     key: &[u8],
     p: &Path,
+    stays: impl Fn(&J) -> Option<Result<Reply, String>>,
     f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
-    write_all(c, key, p, |_, _| 0, f)
+    write_all(c, key, p, |_, _| 0, stays, f)
 }
 
 /// `told`: about how much the reply says of a value, before the first of them is changed; and how many times the path
-/// has selected this very value before.
+/// has selected this very value before. `stays`: the item of a value that this command leaves as it is (`f` never sees
+/// it). When all of them stay nothing was written: no record, no new version for WATCH.
 fn write_all(
     c: &mut Ctx,
     key: &[u8],
     p: &Path,
     told: impl Fn(&J, usize) -> usize,
+    stays: impl Fn(&J) -> Option<Result<Reply, String>>,
     mut f: impl FnMut(&mut J) -> Result<Reply, String>,
 ) -> Result<Vec<Result<Reply, String>>, Reply> {
     let root = match doc(c, key)? {
@@ -206,6 +211,9 @@ fn write_all(
     let found = places(root, p)?;
     if p.legacy && found.is_empty() {
         return Err(missing(p));
+    }
+    if !found.iter().filter_map(|q| at(root, q)).any(|v| stays(v).is_none()) {
+        return Ok(found.iter().filter_map(|q| stays(at(root, q)?)).collect());
     }
     let mut out = Vec::with_capacity(found.len());
     let mut times = std::collections::HashMap::with_capacity(found.len());
@@ -231,7 +239,7 @@ fn write_all(
     };
     for q in &found {
         if let Some(v) = at_mut(root, q) {
-            out.push(f(v));
+            out.push(stays(v).unwrap_or_else(|| f(v)));
         }
     }
     Ok(out)
@@ -729,8 +737,8 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
         true => format!("ERR Path '{}' does not exist or does not contains a number", p.text),
         false => String::new(),
     };
-    let items = match write_each(c, &a[1], &p, |v| {
-        let r = match (&*v, &by) {
+    let result = |v: &J| {
+        let r = match (v, &by) {
             (J::Int(x), J::Int(y)) => {
                 let r = if mul { x.checked_mul(*y) } else { x.checked_add(*y) };
                 match r {
@@ -752,8 +760,12 @@ fn num_op(c: &mut Ctx, a: &[Bytes], mul: bool) -> Reply {
                 return Err("ERR result is an infinite number".into());
             }
         }
-        *v = r.clone();
-        Ok(text(&r))
+        Ok(r)
+    };
+    let stays = |v: &J| result(v).err().map(Err);
+    let items = match write_each(c, &a[1], &p, stays, |v| {
+        *v = result(v)?;
+        Ok(text(v))
     }) {
         Ok(x) => x,
         Err(Reply::Err(e)) if e.contains("does not exist") => {
@@ -812,7 +824,8 @@ pub fn strappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if let Err(e) = copies_at(c, &a[1], &p, add.len()) {
         return e;
     }
-    match write_each_or(c, &a[1], &p, Some((false, "a string")), |v| match v {
+    let stays = |v: &J| (!matches!(v, J::Str(_))).then(|| Err(String::new()));
+    match write_each_or(c, &a[1], &p, Some((false, "a string")), stays, |v| match v {
         J::Str(s) => {
             s.push_str(&add);
             Ok(Reply::Int(s.len() as i64))
@@ -842,7 +855,8 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
     {
         return e;
     }
-    match write_each_or(c, &a[1], &p, Some((true, "an array")), |v| match v {
+    let stays = |v: &J| (!matches!(v, J::Arr(_))).then(|| Err(String::new()));
+    match write_each_or(c, &a[1], &p, Some((true, "an array")), stays, |v| match v {
         J::Arr(x) => {
             x.extend(vs.iter().cloned());
             Ok(Reply::Int(x.len() as i64))
@@ -891,15 +905,21 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
     {
         return e;
     }
-    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+    let place = |x: &[J]| {
+        let len = x.len() as i64;
+        let i = if idx < 0 { len + idx } else { idx };
+        (0..=len).contains(&i).then_some(i as usize)
+    };
+    let stays = |v: &J| match v {
+        J::Arr(x) if place(x).is_none() => Some(Err("ERR index out of bounds".into())),
+        J::Arr(_) => None,
+        _ => Some(Err(String::new())),
+    };
+    match write_each_or(c, &a[1], &p, Some((false, "an array")), stays, |v| match v {
         J::Arr(x) => {
-            let len = x.len() as i64;
-            let i = if idx < 0 { len + idx } else { idx };
-            if i < 0 || i > len {
-                return Err("ERR index out of bounds".into());
+            if let Some(i) = place(x) {
+                x.splice(i..i, vs.iter().cloned());
             }
-            let i = i as usize;
-            x.splice(i..i, vs.iter().cloned());
             Ok(Reply::Int(x.len() as i64))
         }
         _ => Err(String::new()),
@@ -948,8 +968,11 @@ pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         J::Arr(x) => nth_popped(x.len(), idx, before).map_or(0, |i| 3 * x[i].text_len()),
         _ => 0,
     };
-    match write_each_told(c, &a[1], &p, Some((false, "an array")), told, |v| match v {
-        J::Arr(x) if x.is_empty() => Ok(Reply::Nil),
+    let stays = |v: &J| match v {
+        J::Arr(x) => x.is_empty().then_some(Ok(Reply::Nil)),
+        _ => Some(Err(String::new())),
+    };
+    match write_each_told(c, &a[1], &p, Some((false, "an array")), told, stays, |v| match v {
         J::Arr(x) => Ok(text(&x.remove(place(x.len())))),
         _ => Err(String::new()),
     }) {
@@ -967,7 +990,8 @@ pub fn arrtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (Ok(s), Ok(e)) => (s, e),
         (Err(x), _) | (_, Err(x)) => return x,
     };
-    match write_each_or(c, &a[1], &p, Some((false, "an array")), |v| match v {
+    let stays = |v: &J| (!matches!(v, J::Arr(_))).then(|| Err(String::new()));
+    match write_each_or(c, &a[1], &p, Some((false, "an array")), stays, |v| match v {
         J::Arr(x) => {
             match cmd::range(s, e, x.len()) {
                 Some((s, e)) => {
@@ -991,7 +1015,8 @@ pub fn toggle(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let legacy = p.legacy;
-    match write_each_or(c, &a[1], &p, Some((false, "a bool")), |v| match v {
+    let stays = |v: &J| (!matches!(v, J::Bool(_))).then(|| Err(String::new()));
+    match write_each_or(c, &a[1], &p, Some((false, "a bool")), stays, |v| match v {
         J::Bool(b) => {
             *b = !*b;
             Ok(if legacy {
@@ -1016,14 +1041,22 @@ pub fn clear(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     let mut n = 0;
-    let r = write_each(c, &a[1], &p, |v| {
+    let stays = |v: &J| {
+        let some = match v {
+            J::Arr(x) => !x.is_empty(),
+            J::Obj(m) => !m.is_empty(),
+            J::Int(i) => *i != 0,
+            J::UInt(_) => true,
+            J::Float(f) => *f != 0.0,
+            _ => false,
+        };
+        (!some).then_some(Ok(Reply::Nil))
+    };
+    let r = write_each(c, &a[1], &p, stays, |v| {
         match v {
-            J::Arr(x) if !x.is_empty() => x.clear(),
-            J::Obj(m) if !m.is_empty() => m.clear(),
-            J::Int(i) if *i != 0 => *i = 0,
-            J::UInt(_) => *v = J::Int(0),
-            J::Float(f) if *f != 0.0 => *v = J::Int(0),
-            _ => return Ok(Reply::Nil),
+            J::Arr(x) => x.clear(),
+            J::Obj(m) => m.clear(),
+            _ => *v = J::Int(0),
         }
         n += 1;
         Ok(Reply::Nil)

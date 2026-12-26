@@ -48,7 +48,7 @@ type Found = Vec<(String, Func, Function)>;
 struct Lib {
     name: String,
     /// (that of the metadata, no copy)
-    code: Arc<str>,
+    code: Arc<[u8]>,
     funcs: Vec<String>,
 }
 
@@ -94,7 +94,7 @@ struct Run<'a, 'k> {
     resp3: bool,
     /// The shards and the slots that move as they were when the script had its locks: what may be written does not
     /// change in the middle of it (a move that begins meanwhile waits for the locks).
-    slots: Option<(std::sync::Arc<crate::cluster::View>, Vec<crate::migrate::Move>)>,
+    slots: crate::migrate::Places,
 }
 
 pub(crate) fn sha1_hex(data: &[u8]) -> String {
@@ -146,7 +146,7 @@ fn s(x: &[u8]) -> String {
     String::from_utf8_lossy(x).into_owned()
 }
 
-fn lerr(e: impl std::fmt::Display) -> mlua::Error {
+pub(crate) fn lerr(e: impl std::fmt::Display) -> mlua::Error {
     mlua::Error::RuntimeError(e.to_string())
 }
 
@@ -247,6 +247,7 @@ fn to_lua(lua: &Lua, r: Reply, v3: bool) -> mlua::Result<Value> {
         Reply::Simple(x) => tbl("ok", Value::String(lua.create_string(x)?))?,
         Reply::Err(x) => tbl("err", Value::String(lua.create_string(x)?))?,
         Reply::Int(i) => Value::Number(i as f64),
+        Reply::Bool(b) => Value::Boolean(b),
         Reply::Bulk(b) => Value::String(lua.create_string(b)?),
         Reply::Nil | Reply::NilArray => {
             if v3 {
@@ -255,7 +256,7 @@ fn to_lua(lua: &Lua, r: Reply, v3: bool) -> mlua::Result<Value> {
                 Value::Boolean(false)
             }
         }
-        Reply::Array(a) | Reply::Push(a) => seq(lua, a, v3)?,
+        Reply::Array(a) | Reply::Push(a) | Reply::Several(a) => seq(lua, a, v3)?,
         Reply::Set(a) => {
             if v3 {
                 let t = lua.create_table()?;
@@ -346,7 +347,6 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     if depth >= 200 {
         return Reply::err("ERR reached lua stack limit");
     }
-    let _ = v3;
     let size = match v {
         Value::String(x) => 32 + x.as_bytes().len(),
         // (what it takes, and for the time: a script holds every key)
@@ -366,6 +366,8 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     };
     match v {
         Value::Nil => Reply::Nil,
+        // (a script that asked for RESP3 has booleans)
+        Value::Boolean(b) if v3 => Reply::Bool(*b),
         Value::Boolean(false) => Reply::Nil,
         Value::Boolean(true) => Reply::Int(1),
         Value::Integer(i) => Reply::Int(*i),
@@ -468,7 +470,7 @@ struct JsonCfg {
 }
 
 /// Room for `n` more bytes in `out`, which a script makes outside of the memory the interpreter counts.
-fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
+pub(crate) fn grow(out: &mut Vec<u8>, n: usize) -> mlua::Result<()> {
     let need = out.len() + n;
     if need <= out.capacity() {
         return Ok(());
@@ -658,93 +660,6 @@ fn array_len(t: &Table) -> Option<usize> {
         max = max.max(i);
     }
     (n == max).then_some(n)
-}
-
-/// Reads JSON straight into values of Lua: what they take counts against the memory of scripts as it is read.
-struct ToLua<'a> {
-    lua: &'a Lua,
-    /// levels that may still follow
-    left: usize,
-    max: usize,
-}
-
-impl ToLua<'_> {
-    fn deeper<E: serde::de::Error>(&self) -> Result<Self, E> {
-        match self.left.checked_sub(1) {
-            Some(left) => Ok(ToLua { left, ..*self }),
-            None => Err(E::custom(format!("{TOO_DEEP} ({})", self.max + 1))),
-        }
-    }
-}
-
-const TOO_DEEP: &str = "Found too many nested data structures";
-
-impl<'de> serde::de::DeserializeSeed<'de> for ToLua<'_> {
-    type Value = Value;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        d.deserialize_any(self)
-    }
-}
-
-impl<'de> serde::de::Visitor<'de> for ToLua<'_> {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a JSON value")
-    }
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::LightUserData(mlua::LightUserData(std::ptr::null_mut())))
-    }
-    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
-        Ok(Value::Boolean(b))
-    }
-    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(Value::Number(n as f64))
-    }
-    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(Value::Number(n as f64))
-    }
-    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
-        Ok(Value::Number(n))
-    }
-    fn visit_str<E: serde::de::Error>(self, x: &str) -> Result<Value, E> {
-        self.lua.create_string(x).map(Value::String).map_err(E::custom)
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        use serde::de::Error;
-        self.deeper::<A::Error>()?;
-        let t = self.lua.create_table().map_err(A::Error::custom)?;
-        let mut i = 0;
-        while let Some(v) = a.next_element_seed(self.deeper()?)? {
-            i += 1;
-            t.raw_set(i, v).map_err(A::Error::custom)?;
-        }
-        Ok(Value::Table(t))
-    }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
-        use serde::de::Error;
-        self.deeper::<A::Error>()?;
-        let t = self.lua.create_table().map_err(A::Error::custom)?;
-        while let Some(k) = a.next_key::<String>()? {
-            let v = a.next_value_seed(self.deeper()?)?;
-            t.raw_set(k, v).map_err(A::Error::custom)?;
-        }
-        Ok(Value::Table(t))
-    }
-}
-
-/// `cjson.decode`.
-fn json_dec(lua: &Lua, b: &[u8], max: usize) -> mlua::Result<Value> {
-    use serde::de::DeserializeSeed;
-    let mut d = serde_json::Deserializer::from_slice(b);
-    let r = ToLua { lua, left: max, max }.deserialize(&mut d);
-    r.and_then(|v| d.end().map(|()| v)).map_err(|e| {
-        let e = e.to_string();
-        lerr(match e.strip_prefix(TOO_DEEP) {
-            Some(_) => e.split(" at line").next().unwrap_or(&e).to_string(),
-            None => format!("Expected value but found invalid token: {e}"),
-        })
-    })
 }
 
 /// The most values a function may give a script: they go on the stack of Lua.
@@ -1395,7 +1310,7 @@ impl Engine {
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
-                json_dec(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
+                crate::cjson::decode(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
         )?;
         for name in ["encode_max_depth", "decode_max_depth"] {
@@ -1770,11 +1685,11 @@ impl Engine {
 
     /// Loads a library that was accepted. What the ones before it left behind goes first where it is in the way: the
     /// interpreter does not look for it before it says that it has no more.
-    fn take_in(&mut self, kv: &Kv, code: &Arc<str>) -> Result<(), String> {
+    fn take_in(&mut self, kv: &Kv, code: &Arc<[u8]>) -> Result<(), String> {
         for again in [false, true] {
             kv.limit_lua(&self.lua);
             let r = self
-                .load_lib(code.as_bytes())
+                .load_lib(code)
                 .and_then(|(name, fs)| self.add(name, code.clone(), fs));
             match r {
                 Err(e) if no_room(&e) && !again => {
@@ -1787,7 +1702,7 @@ impl Engine {
     }
 
     /// Adds a loaded library (names are kept in lower case: they are matched ignoring case).
-    fn add(&mut self, name: String, code: Arc<str>, fs: Found) -> Result<(), String> {
+    fn add(&mut self, name: String, code: Arc<[u8]>, fs: Found) -> Result<(), String> {
         let names = fs.iter().map(|(n, _, _)| n.to_ascii_lowercase()).collect();
         for (n, f, lf) in fs {
             let k = n.to_ascii_lowercase();
@@ -2130,11 +2045,17 @@ impl Kv {
             unreachable!("the locks were taken above")
         };
         c.db = o.db;
-        // (a transaction was checked when it took the locks)
-        if alone && flags & NO_WRITES == 0 && self.slots_moved(o) {
-            return (crate::moved_since(), Some(c));
-        }
-        let slots = self.cluster().map(|v| (v, self.moves()));
+        // (a transaction was checked when it took the locks, and all of it sees the slots as they were then)
+        let slots = match &c.places {
+            Some(p) => p.clone(),
+            None => {
+                let (p, gen) = self.places();
+                if alone && flags & NO_WRITES == 0 && o.slots.is_some_and(|g| g != gen) {
+                    return (crate::moved_since(), Some(c));
+                }
+                p
+            }
+        };
         let run = RefCell::new(Run {
             c,
             kv: self,
@@ -2155,6 +2076,13 @@ impl Kv {
         .unwrap_or_else(|_| Reply::err("ERR the script failed inside the interpreter"));
         self.script_busy.store(false, Ordering::Relaxed);
         drop(g);
+        let reply = match reply {
+            // (a proxy would take it for this node's word, and send the script again)
+            Reply::Err(e) if o.marks && ["MOVED", "TRYAGAIN", crate::OF_SCRIPT].iter().any(|w| e.starts_with(w)) => {
+                Reply::Err(format!("{}{e}", crate::OF_SCRIPT))
+            }
+            r => r,
+        };
         self.stats.commands.fetch_add(1, Ordering::Relaxed);
         let mut c = run.into_inner().c;
         c.script = false;
@@ -2258,6 +2186,11 @@ impl Kv {
 
     /// `FUNCTION ...`; the record to wait for.
     pub fn function_cmd(&self, a: &[Bytes]) -> (Reply, u64) {
+        self.function_with(a, None)
+    }
+
+    /// [`Kv::function_cmd`]; `held`: in a transaction, which has every lock and journals the records with its own.
+    pub(crate) fn function_with(&self, a: &[Bytes], held: Option<&mut Ctx>) -> (Reply, u64) {
         // (the code of a library is kept and journaled, with copies of it on the way)
         // (and what its functions say of themselves)
         let bytes = a.iter().map(Vec::len).sum::<usize>();
@@ -2290,10 +2223,10 @@ impl Kv {
                 return (Reply::Err(format!("OOM {}", e.trim_start_matches("OOM "))), 0);
             }
         }
-        refuse::whole(|| self.function_cmd_in(a))
+        refuse::whole(|| self.function_cmd_in(a, held))
     }
 
-    fn function_cmd_in(&self, a: &[Bytes]) -> (Reply, u64) {
+    fn function_cmd_in(&self, a: &[Bytes], held: Option<&mut Ctx>) -> (Reply, u64) {
         let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
         if matches!(sub.as_str(), "load" | "delete" | "flush" | "restore") {
             if let Some(e) = self.no_role() {
@@ -2313,7 +2246,7 @@ impl Kv {
                         );
                     }
                 }
-                return self.function_load(&a[a.len() - 1], replace);
+                return self.function_load(&a[a.len() - 1], replace, held);
             }
             "delete" if a.len() == 3 => {
                 let name = s(&a[2]).to_ascii_lowercase();
@@ -2321,7 +2254,7 @@ impl Kv {
                 if !self.has_meta(&format!("{LIB_PREFIX}{name}")) {
                     return (Reply::err("ERR Library not found"), 0);
                 }
-                return self.set_libs(vec![(name, None)], Reply::Ok);
+                return self.set_libs(vec![(name, None)], Reply::Ok, held);
             }
             "flush" if a.len() <= 3 => {
                 if let Some(m) = a.get(2).map(|x| cmd::word(x)) {
@@ -2331,7 +2264,7 @@ impl Kv {
                 }
                 // (also those there is no memory to load)
                 let all = self.meta_of(LIB_PREFIX);
-                return self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect(), Reply::Ok);
+                return self.set_libs(all.into_iter().map(|(n, _)| (n, None)).collect(), Reply::Ok, held);
             }
             "list" => {
                 let mut pattern = None;
@@ -2392,7 +2325,7 @@ impl Kv {
                                 (Reply::str("functions"), Reply::Array(fs)),
                             ];
                             if code {
-                                m.push((Reply::str("library_code"), Reply::str(&l.code)));
+                                m.push((Reply::str("library_code"), Reply::bulk(&*l.code)));
                             }
                             Reply::Map(m)
                         })
@@ -2436,7 +2369,7 @@ impl Kv {
                 buf.reserve_exact(all.iter().map(|(_, c)| c.len() + 4).sum());
                 for (_, code) in &all {
                     buf.extend_from_slice(&(code.len() as u32).to_be_bytes());
-                    buf.extend_from_slice(code.as_bytes());
+                    buf.extend_from_slice(code);
                 }
                 Reply::Bulk(buf)
             }
@@ -2448,7 +2381,7 @@ impl Kv {
                         0,
                     );
                 }
-                return self.function_restore(&a[2], &policy);
+                return self.function_restore(&a[2], &policy, held);
             }
             "help" => Reply::Array(
                 [
@@ -2477,7 +2410,7 @@ impl Kv {
         (r, 0)
     }
 
-    fn function_load(&self, code: &[u8], replace: bool) -> (Reply, u64) {
+    fn function_load(&self, code: &[u8], replace: bool, held: Option<&mut Ctx>) -> (Reply, u64) {
         let name = {
             let g = self.engine();
             let Some(e) = g.as_ref() else {
@@ -2501,10 +2434,10 @@ impl Kv {
             name
         };
         let done = Reply::Bulk(name.clone().into_bytes());
-        self.set_libs(vec![(name, Some(s(code).into()))], done)
+        self.set_libs(vec![(name, Some(code.into()))], done, held)
     }
 
-    fn function_restore(&self, payload: &[u8], policy: &str) -> (Reply, u64) {
+    fn function_restore(&self, payload: &[u8], policy: &str, held: Option<&mut Ctx>) -> (Reply, u64) {
         let bad = || (Reply::err("ERR payload version or checksum are wrong"), 0);
         let Some(mut body) = payload.strip_prefix(b"RYNTARFN1") else {
             return bad();
@@ -2576,25 +2509,25 @@ impl Kv {
                 }
             }
         }
-        let mut changes: Vec<(String, Option<Arc<str>>)> = Vec::new();
+        let mut changes: Vec<(String, Option<Arc<[u8]>>)> = Vec::new();
         if policy == "flush" {
             // (also those there is no memory to load)
             changes.extend(self.meta_of(LIB_PREFIX).into_iter().map(|(n, _)| (n, None)));
         }
         drop(g);
         for (c, (n, _)) in codes.iter().zip(libs) {
-            changes.push((n, Some(s(c).into())));
+            changes.push((n, Some(c.as_slice().into())));
         }
-        self.set_libs(changes, Reply::Ok)
+        self.set_libs(changes, Reply::Ok, held)
     }
 
     /// Changes libraries: their records go to the journal and to the replicas like data. Answers `done`.
-    fn set_libs(&self, changes: Vec<(String, Option<Arc<str>>)>, done: Reply) -> (Reply, u64) {
+    fn set_libs(&self, changes: Vec<(String, Option<Arc<[u8]>>)>, done: Reply, held: Option<&mut Ctx>) -> (Reply, u64) {
         if changes.is_empty() {
             return (done, 0);
         }
         refuse::commit();
-        let _lk = self.db.lock_all();
+        let _lk = held.is_none().then(|| self.db.lock_all());
         // (under the locks: it may have become a replica since)
         if let Some(e) = self.no_role() {
             return (e, 0);
@@ -2606,11 +2539,7 @@ impl Kv {
             let k = format!("{LIB_PREFIX}{}", name.to_ascii_lowercase());
             match code {
                 Some(c) => {
-                    recs.push(vec![
-                        b"RYNTAR.META".to_vec(),
-                        k.clone().into_bytes(),
-                        c.as_bytes().to_vec(),
-                    ]);
+                    recs.push(vec![b"RYNTAR.META".to_vec(), k.clone().into_bytes(), c.to_vec()]);
                     self.meta_local(&k, Some(c));
                 }
                 None => {
@@ -2619,7 +2548,13 @@ impl Kv {
                 }
             }
         }
-        let seq = self.journal(&recs);
+        let seq = match held {
+            Some(c) => {
+                c.fx.journal.append(&mut recs);
+                0
+            }
+            None => self.journal(&recs),
+        };
         // (the interpreter takes the change itself when it had every earlier one: reloading every library for
         // each FUNCTION LOAD would be quadratic)
         let mut g = self.lua.lock().unwrap_or_else(|p| p.into_inner());

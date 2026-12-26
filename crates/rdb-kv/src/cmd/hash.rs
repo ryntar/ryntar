@@ -4,7 +4,7 @@ use crate::ctx::{note, Ctx};
 use crate::glob;
 use crate::num::{fmt_human, parse_f64, parse_i64};
 use crate::resp::Reply;
-use crate::types::Bytes;
+use crate::types::{Bytes, Value};
 
 pub fn hset(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if a.len() % 2 == 1 {
@@ -84,6 +84,12 @@ pub fn hgetall(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn hdel(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    // (none of them there: nothing is written)
+    if let Some(Value::Hash(h)) = c.peek(&a[1]).map(|e| &*e.val) {
+        if !a[2..].iter().any(|f| h.map().contains_key(f)) {
+            return Reply::Int(0);
+        }
+    }
     match c.hash_mut(&a[1], false) {
         Ok(Some(h)) => {
             let n = a[2..].iter().filter(|f| h.remove(f)).count();
