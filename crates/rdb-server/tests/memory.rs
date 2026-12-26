@@ -2583,6 +2583,117 @@ const ATTACKS: &[Attack] = &[
         }
         t.wipe(&i);
     }),
+    ("signed in as admin: rights that are asked for", |t| {
+        // (the rights of the caller, who may do everything)
+        let names = |n: usize, c: &str| -> Vec<String> { (0..t.n(n)).map(|i| format!("{c}{i}")).collect() };
+        let both = ["read", "write", "manage", "indices:data/read/search", "indices:admin/*"];
+        let asked = |index: Value, application: Value| json!({"cluster": ["monitor"], "index": index, "application": application});
+        let app = |p: Value, r: Value| json!([{"application": "kibana-.kibana", "privileges": p, "resources": r}]);
+        let long = "a*".repeat(t.n(4 << 20));
+        // (made one at a time: they are in the memory of the server's process)
+        let bodies: &[&dyn Fn() -> Value] =
+            &[&|| asked(json!([{"names": names(20_000, "n"), "privileges": both}]), json!([]))];
+        for body in bodies {
+            t.json("POST", "/_security/user/_has_privileges", body());
+        }
+        // (many groups: as a text, their trees are larger than what the server has)
+        let groups = |kind: &str, one: &dyn Fn(usize) -> String, n: usize| {
+            let all: Vec<String> = (0..t.n(n)).map(one).collect();
+            t.send(
+                "POST",
+                "/_security/user/_has_privileges",
+                &format!("{{\"{kind}\":[{}]}}", all.join(",")),
+            );
+        };
+        groups("index", &|_| r#"{"names":["a"],"privileges":["read"]}"#.into(), 500_000);
+        let of = |app: &str| format!(r#"{{"application":"{app}","privileges":["a"],"resources":["*"]}}"#);
+        groups("application", &|_| of("kibana"), 300_000);
+        groups("application", &|i| of(&format!("app-{i}")), 300_000);
+    }),
+    ("signed in as admin: rights of roles with many groups", |t| {
+        let i = t.ix();
+        let user = json!({"password": "of this test only", "roles": [i]});
+        t.ok("PUT", &format!("/_security/user/u{i}"), user);
+        let sign = json!({"grant_type": "password", "username": format!("u{i}"), "password": "of this test only"});
+        let (status, text) = t.send_from("=", "POST", "/_security/profile/_activate", &sign.to_string());
+        assert_eq!(status, 200, "{text}");
+        let uid = text
+            .split("\"uid\":\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .expect("a profile")
+            .to_string();
+        let slow = format!("{}b", "*a".repeat(t.n(20_000)));
+        let hard = "a".repeat(t.n(2 << 20));
+        let group = |n: String, p: Value| json!({"names": [n], "privileges": p});
+        let of = |n: usize, f: &dyn Fn(usize) -> Value| Value::Array((0..t.n(n)).map(f).collect());
+        let role = |indices: Value, applications: Value| json!({"cluster": ["monitor"], "indices": indices, "applications": applications});
+        let app = |p: String, r: String| json!({"application": "kibana-*", "privileges": [p], "resources": [r]});
+        let roles: &[&dyn Fn() -> Value] = &[
+            &|| role(of(100_000, &|n| group(format!("n{n}*"), json!(["all"]))), json!([])),
+            &|| {
+                role(
+                    of(100_000, &|n| group(format!("n{n}"), json!([format!("indices:x/{n}*")]))),
+                    json!([]),
+                )
+            },
+            &|| role(of(50, &|n| group(format!("{slow}{n}"), json!(["read"]))), json!([])),
+            &|| role(json!([]), of(100_000, &|n| app(format!("a:{n}*"), format!("s{n}*")))),
+            &|| role(json!([]), of(50, &|n| app(format!("{slow}{n}"), format!("{slow}{n}")))),
+        ];
+        for r in roles {
+            t.json("PUT", &format!("/_security/role/{i}"), r());
+            for (names, privileges) in [
+                (json!([hard]), json!(["read", "indices:x/1"])),
+                (json!(["n1", "n2", "x"]), json!(["read"])),
+            ] {
+                let index = json!([{"names": names, "privileges": privileges}]);
+                let application =
+                    json!([{"application": "kibana-.kibana", "privileges": ["a:1", hard, "all"], "resources": names}]);
+                let asked = json!({"cluster": ["all"], "index": index, "application": application});
+                t.json(
+                    "POST",
+                    "/_security/profile/_has_privileges",
+                    json!({"uids": [uid], "privileges": asked}),
+                );
+            }
+            t.send("GET", &format!("/_security/role/{i}"), "");
+        }
+        t.send("DELETE", &format!("/_security/role/{i}"), "");
+        t.send("DELETE", &format!("/_security/user/u{i}"), "");
+    }),
+    ("signed in as admin: privileges of applications", |t| {
+        let app = format!("app-{}", t.ix());
+        let put = |of: Value| t.json("PUT", "/_security/privilege", json!({ &app: of }));
+        // (they pack well, and what is kept is what they are unpacked)
+        let actions: Vec<String> = (0..t.n(200_000))
+            .map(|a| format!("saved_object:something/of/kibana/{}", a % 50))
+            .collect();
+        put(json!({"one": {"actions": actions}}));
+        for part in 0..8 {
+            let of = |n: usize| {
+                (
+                    format!("p{part}.{n}"),
+                    json!({"actions": ["a:b", "a:c"], "metadata": {"m": "x".repeat(100)}}),
+                )
+            };
+            put(map(t.n(40_000), of));
+        }
+        put(json!({"wide": {"actions": ["a:b"], "metadata": {"m": "x".repeat(t.n(48 << 20))}}}));
+        t.send("GET", "/_security/privilege", "");
+        t.send("GET", &format!("/_security/privilege/{app}"), "");
+        let list = vec!["p1.1"; t.n(1_000)].join(",");
+        t.send("GET", &format!("/_security/privilege/{app}/{list}"), "");
+        let names: Vec<String> = (0..t.n(90_000)).map(|n| format!("p1.{n}")).collect();
+        let asked = |p: Value| json!({"application": [{"application": &app, "privileges": p, "resources": ["*"]}]});
+        t.json("POST", "/_security/user/_has_privileges", asked(json!(["one", "wide"])));
+        t.json("POST", "/_security/user/_has_privileges", asked(json!(names)));
+        for part in 0..8 {
+            let list: Vec<String> = (0..t.n(3_000)).map(|n| format!("p{part}.{n}")).collect();
+            t.send("DELETE", &format!("/_security/privilege/{app}/{}", list.join(",")), "");
+        }
+        put(json!({"small": {"actions": ["a:b"]}}));
+    }),
     ("small documents of ES|QL", |t| {
         let i = t.ix();
         t.ok(
@@ -5595,6 +5706,9 @@ fn credentials() -> Vec<rdb_server::Credential> {
     use rdb_server::{Credential, Role};
     if !signs_in() {
         return vec![];
+    }
+    if std::env::var(CHILD).is_ok_and(|n| n.starts_with("signed in as admin")) {
+        return vec![Credential::new("basic", "of this test only", Role::Admin)];
     }
     let patterns = (0..2_000)
         .map(|p| format!("none-{p}-*"))
