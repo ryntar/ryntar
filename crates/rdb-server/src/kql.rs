@@ -111,7 +111,7 @@ fn tokens(s: &str) -> Result<Vec<(Tok, usize)>, usize> {
             it.next();
             continue;
         }
-        let two = s[at..].as_bytes().get(1) == Some(&b'=');
+        let two = s.as_bytes().get(at + 1) == Some(&b'=');
         let sign = match c {
             '<' if two => Some((Tok::Compared("lte"), 2)),
             '>' if two => Some((Tok::Compared("gte"), 2)),

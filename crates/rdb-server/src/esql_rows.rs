@@ -121,7 +121,7 @@ enum From {
     Same(V),
     Plain(Plain),
     /// a value of `_source`, if the index has one there ([`seen_by_index`])
-    Written(Ty, Option<Q>),
+    Written(Ty, Option<Box<Q>>),
     /// what a hit tells of its document
     Told,
     Score,
@@ -135,9 +135,11 @@ fn plain_of(m: &Mapping, name: &str, ty: Ty, segs: &ShardSnapshot) -> From {
     };
     let written = From::Written(
         ty,
-        seen_by_index(m, name, ty).then(|| Q::Exists {
-            field: name.to_string(),
-            boost: 1.0,
+        seen_by_index(m, name, ty).then(|| {
+            Box::new(Q::Exists {
+                field: name.to_string(),
+                boost: 1.0,
+            })
         }),
     );
     if ty == Ty::Text {
