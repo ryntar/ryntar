@@ -133,14 +133,16 @@ Differences from Elasticsearch: the roles are fixed sets instead of single privi
 statistics of an index, which are `view_index_metadata` and `monitor` there); `_cluster/state` is not open to
 `monitor`; `_search_shards`, `_eql` and the source of a `_reindex` answer 403 for an index without permission, where
 Elasticsearch answers with an empty list or 404; there is no security by field or document
-(use an alias with a filter) and no API to manage users.
+(use an alias with a filter).
 
 ### Roles and users of the API
 
 With client authentication on, an administrator of the credentials file can keep roles and users in the database, with
 the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name}` (`PUT`, `POST`, `GET`, `DELETE`),
-`_security/user/{name}/_password`, `_enable`, `_disable`, `_security/_authenticate` and
-`_security/user/_has_privileges`. Without client authentication these paths do not exist.
+`_security/user/{name}/_password`, `_enable`, `_disable`, `_security/_authenticate`,
+`_security/user/_has_privileges` and `_privileges`, `_security/_query/role` and `_query/user`. Applications such as
+Kibana also keep their privileges (`_security/privilege`) and the profiles of their users (`_security/profile`) here.
+Without client authentication these paths do not exist.
 
 * Passwords are kept as PBKDF2-HMAC-SHA256 with 10,000 iterations and a salt of their own, are never returned or
   logged, and have at least 6 characters. Names of the credentials file cannot be taken.
@@ -149,9 +151,15 @@ the requests of Elasticsearch: `_security/role/{name}` and `_security/user/{name
   writing, `all` on indices — their administration, cluster `all` with index `all` on `*` (or the role `superuser`) —
   administration. A privilege with no right of its own here gives nothing: `write` without `read` is an example.
   `_has_privileges` answers by the privileges as they are written in the roles, with Elasticsearch's table of which
-  privilege includes which.
-* Refused: field and document level security, index names given as regular expressions, API keys, tokens,
-  realms other than these users. `run_as` is kept with a role and has no effect.
+  privilege includes which, also for names of actions (`indices:data/read/search`) and for the privileges of
+  applications. These give rights in the application only, never on this server.
+* The reserved roles are `superuser` and `kibana_admin`. The users of the credentials file have the roles of that file.
+* A profile is made when an application signs a user in (`_security/profile/_activate`, for administrators); its data is
+  at most 1 MB.
+* An asynchronous search and its result belong to the user who sent it; for another they do not exist (404).
+* Refused: field and document level security, index names given as regular expressions, realms other than these users.
+  API keys and tokens are answered as by an Elasticsearch where they are turned off. `run_as` is kept with a role and
+  has no effect.
 
 ### Open endpoints
 

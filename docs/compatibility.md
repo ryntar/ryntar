@@ -107,7 +107,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
-| ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
+| ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
 
 ## Indexes and mappings
 
@@ -133,7 +133,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
 * an empty string in a numeric field is a null, as in ES (no value, or the `null_value`)
-* field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
+* field parameters: `null_value` (a multi-field has its own), `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
   like are kept and printed but do not change behaviour. So are `norms`, `similarity` and `index_options` of `text`
@@ -912,28 +912,51 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 ## ES|QL
 
-`POST /_query` (and `GET`) runs a subset of ES|QL, enough for the Rally `geopoint` track. Commands: `FROM`, `ROW`,
-`WHERE`, `EVAL`, `STATS ... BY`, `SORT`, `LIMIT`, `KEEP`, `DROP`; others answer an explicit unsupported error.
-Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`, `TO_GEOHEX`, `TO_DOUBLE`, `TO_LONG`,
-`TO_INTEGER`, `TO_BOOLEAN`, `TO_DATETIME`, `TO_IP`, `TO_VERSION`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
-`ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
-`MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
-name gets ES's "did you mean" suggestions. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
-Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
+`POST /_query`, `POST /_query/async` and views (`_query/view/{name}`). The language is that of 9.5.7: the answers, the
+warnings and the texts of the errors were compared with a real one, function by function over the types, with null and
+with several values (some 3,500 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
 
-`WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
-`geo_grid`), and every row is then checked again; rows are read in pages from `_source`, so `LIMIT` stops early,
-`STATS` aggregates in a hash table and `SORT` + `LIMIT` keeps a top-n. A query without a `LIMIT` gives 1,000 rows, one
-with it 10,000 at most; a `LIMIT` before other commands takes as many as it says. Fields are read as they are indexed
-(`null_value`, `ignore_above`, normalizer, `copy_to`, precision of the type), multi-fields too: `keyword`, `text`,
-numbers with `unsigned_long`, `boolean`, `date`, `date_nanos` (milliseconds), `ip`, `version`, `geo_point`, `geo_shape`.
-A query that uses a `flattened`, `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field
-of which documents have values, or a field with several values in a document, is refused; name the others with `KEEP`. Types Elasticsearch does not read
-either have the type `unsupported` and null. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
-this server's own counts. `time_zone` (dates are printed in it; a query that would read one from a text is refused),
-`drop_null_columns`, `include_execution_metadata` and `POST /_query/async` are taken. Not supported: a `format` other
-than json, `params`, `profile`. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
-slow: the full `geopoint` corpus (60M documents) was not run.
+* Commands: `FROM` with `METADATA` and patterns, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS ... BY` with a `WHERE` of
+  every aggregate, `INLINE STATS`, `SORT`, `LIMIT` (`BY` too), `KEEP`, `DROP`, `RENAME`, `MV_EXPAND`, `DISSECT`, `GROK`;
+  `SET time_zone`.
+* `params`: by position (`?`, `?1`), by name (`?name`), and `??name` for names of fields and functions.
+* Functions: of numbers, texts, dates (with spans of time, `NOW`, `DATE_TRUNC`, `BUCKET` by a span or by a number of
+  buckets), addresses, versions, several values (`MV_*`), ranges of dates, conditions (`CASE`, `COALESCE`,
+  `GREATEST`, ...), `JSON_EXTRACT`, `FIELD_EXTRACT`, hashes, conversions (`::` too), and geo (`ST_*`, `TO_GEO*`).
+  Aggregates: `COUNT`, `COUNT_DISTINCT`, `MIN`, `MAX`, `SUM`, `AVG`, `MEDIAN`, `MEDIAN_ABSOLUTE_DEVIATION`,
+  `PERCENTILE`, `STD_DEV`, `VARIANCE`, `WEIGHTED_AVG`, `VALUES`, `TOP`, `FIRST`, `LAST`, `EARLIEST`, `LATEST`, `SAMPLE`,
+  `PRESENT`, `ABSENT`, `ST_CENTROID_AGG`, `ST_EXTENT_AGG`. A name nobody knows gets the "did you mean" of Elasticsearch.
+* Several values of a field: a function gives null and a warning, `STATS ... BY` puts the row into the group of each.
+* Fields: `keyword`, `constant_keyword`, `wildcard`, `text`, numbers with `unsigned_long` and `scaled_float`, `boolean`,
+  `date`, `date_nanos`, `ip`, `version`, `geo_point`, `geo_shape`, `flattened`, as they are indexed (`null_value`,
+  `ignore_above`, normalizer, `copy_to`, precision of the type). A field that has another type in another index has to be
+  converted, as in Elasticsearch. Types Elasticsearch does not read either are `unsupported` and null.
+
+Refused with 400, never answered in another way:
+
+* the full-text conditions `MATCH`, `MATCH_PHRASE`, `:`, `KQL`, `QSTR`, and scores;
+* `ENRICH`, `LOOKUP JOIN`, `FORK`, `FUSE`, `SAMPLE` as a command, `CHANGE_POINT`, `RERANK`, `COMPLETION`, `URI_PARTS`,
+  `REGISTERED_DOMAIN`, `USER_AGENT`, `IP_LOCATION`, `TS` and the functions of time series, `CATEGORIZE`, `DECAY`,
+  `CHUNK`, `SPARKLINE`;
+* subqueries in `FROM` and `IN`, and a view together with other views or indices;
+* a query that reads a `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field of which
+  documents have values: name the other fields with `KEEP`;
+* a `format` other than json, `profile`, `SET unmapped_fields` other than the default, `approximation`, months and days
+  in another language than English.
+
+Known differences: of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
+`SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need
+a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) answer here; the statistics
+(`documents_found`, `cpu_nanos`, ...) are counts of this server.
+
+How it runs: conditions the index can answer are part of the search. On one node the rows are read from doc values when
+every field that is used has them: numbers, dates, booleans, keywords, addresses, versions, and a `text` with a keyword
+under it. A `STATS` over a million documents takes about 0.2 s then. In a cluster, through an alias with a filter or a
+routing, and for `scaled_float`, `date_nanos`, `flattened`, geo and plain `text` fields, documents are read from
+`_source` page by page, ten to twenty times slower. `COUNT(*)` alone reads nothing. Groups are kept in memory that counts
+against the limit of searches (refused beyond it, as for aggregations), and a query can be cancelled as a task. A
+query without a `LIMIT` gives 1,000 rows, one with it 10,000 at most; a `LIMIT` before other commands takes as many as
+it says. The full `geopoint` corpus of Rally (60M documents) was not run.
 
 ## Rally
 
