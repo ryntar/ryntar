@@ -133,6 +133,16 @@ fn span(docs: &RoaringBitmap) -> std::ops::Range<u32> {
     }
 }
 
+/// `rows` in parts, before each of which the clock is looked at: a loop over one row after another has no time for it.
+fn stretches_of(rows: std::ops::Range<u32>) -> impl Iterator<Item = std::ops::Range<u32>> {
+    const PART: u32 = 1 << 14;
+    let end = rows.end;
+    rows.step_by(PART as usize).map(move |from| {
+        crate::util::in_time();
+        from..from.saturating_add(PART).min(end)
+    })
+}
+
 /// [`each_row`] over the rows of `docs` in `rows`.
 fn rows_in(
     p: &Planned,
@@ -155,15 +165,19 @@ fn rows_in(
                 && vo.as_ref().is_none_or(|v| v.get(i));
             f(r, ok.then(|| (la[i], lo[i])));
         };
-        if docs.range_cardinality(rows.clone()) == rows.len() as u64 {
-            rows.for_each(&mut one);
-        } else {
-            docs.range(rows).for_each(&mut one);
+        for rows in stretches_of(rows) {
+            if docs.range_cardinality(rows.clone()) == rows.len() as u64 {
+                rows.for_each(&mut one);
+            } else {
+                docs.range(rows).for_each(&mut one);
+            }
         }
         return Ok(());
     }
     let (Some(la), Some(lo)) = (&p.lat, &p.lon) else {
-        docs.range(rows).for_each(|r| f(r, None));
+        for rows in stretches_of(rows) {
+            docs.range(rows).for_each(|r| f(r, None));
+        }
         return Ok(());
     };
     let br = la.block_rows() as u32;
@@ -178,6 +192,7 @@ fn rows_in(
         if k == 0 {
             continue;
         }
+        crate::util::paced(k as usize);
         if k * 16 < n as u64 {
             // a few rows of the block: point reads, without unpacking it
             for r in docs.range(range) {
@@ -415,7 +430,6 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                             push(a, b);
                         }
                         more_of(&p, row, &mut push);
-                        crate::util::paced(1);
                         if let [] | [_] = ds[..] {
                             for d in &ds {
                                 by_stretch[at.partition_point(|b| b <= d)] += 1;
