@@ -2720,7 +2720,7 @@ impl Node {
             return Ok(fl.clone());
         }
         let mut fl = Vec::new();
-        for ext in seg.file_suffixes() {
+        for ext in seg.file_suffixes()? {
             let path = format!("{}.{ext}", seg.base);
             let size = index.storage().size(&path).map_err(EsError::from)?;
             let mut cr = objstore::CrcReader {

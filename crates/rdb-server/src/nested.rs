@@ -1843,7 +1843,7 @@ mod tests {
         assert!((0..3).all(|r| !root.dv(ak).unwrap().has(r)));
         assert_eq!(root.dv(pk).unwrap().str(1), Some("p0"));
         assert_eq!(
-            root.file_suffixes(),
+            root.file_suffixes().unwrap(),
             [
                 "seg", "src", "meta", "ids", "mv4", "vx1", "vx4", "n0seg", "n0src", "n0meta", "n0vx2", "n1seg",
                 "n1src", "n1meta", "n1vx3", "n2seg", "n2src", "n2meta", "n2vx4"

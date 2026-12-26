@@ -1627,7 +1627,7 @@ fn wanted_segments(src: &Source) -> EsResult<Vec<SegFile>> {
                 };
                 let files = s
                     .seg
-                    .file_suffixes()
+                    .file_suffixes()?
                     .into_iter()
                     .map(|x| Ok((x.clone(), i.storage().size(&format!("{}.{x}", s.seg.base))?, 0)))
                     .collect::<EsResult<_>>()?;

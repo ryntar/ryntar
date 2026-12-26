@@ -827,27 +827,8 @@ impl SegPart for GixPart {
         "gix"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return Vec::new();
-        };
-        let Ok(list) = seg.storage().list(dir) else {
-            return Vec::new();
-        };
-        let lead = format!("{name}.");
-        let own = seg.suffix("gx");
-        let mut out: Vec<String> = list
-            .iter()
-            .filter_map(|f| f.rsplit('/').next())
-            .filter_map(|f| f.strip_prefix(&lead))
-            .filter(|s| {
-                s.strip_prefix(&own)
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .map(str::to_string)
-            .collect();
-        out.sort_by_key(|s| (s.len(), s.clone()));
-        out
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        crate::segparts::numbered(seg, "gx", "")
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {

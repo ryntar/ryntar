@@ -236,16 +236,18 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             }
         }
     };
-    let last = ds["indices"]
-        .as_array()
-        .and_then(|a| a.last()?.as_str())
-        .unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    newest(srv, &ds).map(Some).ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// The backing index the documents of a stream go to.
+fn newest(srv: &Server, ds: &J) -> Option<Arc<Index>> {
+    let last = ds["indices"].as_array()?.last()?.as_str()?;
+    srv.cat().indices.get(last).cloned()
+}
+
+/// The same of the stream `name`, if there is one.
+pub(crate) fn current(srv: &Server, name: &str) -> Option<Arc<Index>> {
+    newest(srv, &*get(srv, name)?)
 }
 
 /// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
