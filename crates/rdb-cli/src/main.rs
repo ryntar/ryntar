@@ -1,7 +1,7 @@
 //! `ryntar` — node launcher and utility commands.
 use rdb_common::config::{self, Config};
 use rdb_common::log::{Level, Module};
-use rdb_common::metrics::METRICS;
+use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,6 +32,7 @@ fn write_metrics(cfg: &Config) {
     if let Some(p) = &cfg.metrics_path {
         let mut out = String::new();
         METRICS.render_prometheus(&mut out);
+        TABLES.render_prometheus(&mut out);
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, out)
             .and_then(|_| std::fs::rename(&tmp, p))

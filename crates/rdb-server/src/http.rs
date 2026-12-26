@@ -225,6 +225,7 @@ pub struct Gate {
     waits: AtomicUsize,
     /// refuses a request by its headers, before a long body is read
     door: OnceLock<Door>,
+    slow_door: OnceLock<Door>,
 }
 
 /// The refusal of a request that has no body yet.
@@ -274,6 +275,8 @@ impl Drop for Busy<'_> {
 pub enum Admit {
     Ok,
     Rejected,
+    /// the request has an answer already
+    Refused,
     /// the server is shutting down
     Closed,
 }
@@ -289,9 +292,15 @@ impl Gate {
             conns: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
             door: OnceLock::new(),
+            slow_door: OnceLock::new(),
         })
     }
     /// Sets what looks at the headers of a request before a long body is read.
+    /// Asked before a request takes a place, about those whose credentials take long to check.
+    pub fn set_slow_door(&self, door: Door) {
+        let _ = self.slow_door.set(door);
+    }
+
     pub fn set_door(&self, door: Door) {
         let _ = self.door.set(door);
     }
@@ -1737,13 +1746,16 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         }
         let waits = !counted && req.query.iter().any(|(k, _)| k == "wait_for_status") && !Gate::vital(&req);
         let place = waits.then(|| gate.wait());
+        let refused = gate.slow_door.get().filter(|_| counted).and_then(|door| door(&req));
         let admit = match counted {
+            true if refused.is_some() => Admit::Refused,
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
             false if matches!(place, Some(None)) => Admit::Rejected,
             false => Admit::Ok,
         };
         let mut resp = match admit {
+            Admit::Refused => refused.unwrap_or_else(too_many_connections),
             Admit::Rejected => {
                 let reason = format!(
                     "rejected execution of request: {} requests in flight and {} queued (limits: max_inflight={}, max_queue={})",
@@ -2032,6 +2044,35 @@ mod tests {
         let known = format!("{head}Authorization: y\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         assert!(ask(addr, known.as_bytes()).ends_with(&format!("got {}", body.len())));
         assert_eq!(asked.load(Ordering::Relaxed), 3);
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Requests whose credentials take long to check wait for that without one of the places of the others.
+    #[test]
+    fn a_wrong_password_takes_no_place() {
+        let limits = Limits {
+            max_inflight: 1,
+            max_queue: 0,
+            ..Limits::default()
+        };
+        let (addr, gate, stop) = listening(limits, None);
+        let (told, asked) = std::sync::mpsc::channel();
+        let told = rdb_common::sync::Mutex::new(told);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = rdb_common::sync::Mutex::new(wait);
+        gate.set_slow_door(Box::new(move |req: &Request| {
+            req.header("authorization")?;
+            told.lock().unwrap().send(()).unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            Some(Response::json(401, error_body(401, "security_exception", "who")))
+        }));
+        let head = "PUT /a/_doc/1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 3\r\n";
+        let slow = format!("{head}Authorization: Basic eDp5\r\n\r\nabc");
+        let wrong = rdb_common::thread::spawn(move || ask(addr, slow.as_bytes()));
+        asked.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(ask(addr, format!("{head}\r\nabc").as_bytes()).ends_with("got 3"));
+        go.send(()).unwrap();
+        assert_eq!(status(&wrong.join().unwrap()), "401");
         stop.store(true, Ordering::Relaxed);
     }
 

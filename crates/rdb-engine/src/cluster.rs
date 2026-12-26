@@ -12,7 +12,7 @@ use crate::scan::{Pred, SegmentView};
 use crate::schema::TableSchema;
 use crate::table::{Table, TableOptions};
 use rdb_common::log::{Level, Module};
-use rdb_common::metrics::METRICS;
+use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
 use rdb_format::manifest::{self, ShardManifest};
 use rdb_format::storage::{MemStorage, Storage};
@@ -186,8 +186,8 @@ fn copy_verified(
     dst.rename(&tmp, file)?;
     stats.files_copied += 1;
     stats.bytes_copied += bytes;
-    METRICS.replication_files_total.inc();
-    METRICS.replication_bytes_total.add(bytes);
+    TABLES.replication_files_total.inc();
+    TABLES.replication_bytes_total.add(bytes);
     Ok(())
 }
 

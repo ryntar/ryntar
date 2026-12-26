@@ -514,7 +514,42 @@ fn core_config(args: &[String]) -> Result<rdb_common::config::Config, Error> {
 /// The library never calls it.
 pub fn init_logging(args: &[String]) -> Result<(), Error> {
     core_config(args)?.apply_logging();
+    let names = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok());
+    for name in names.filter(|n| is_unknown_variable(n)) {
+        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a variable the server does not know has no effect: see --help"; variable = name.as_str());
+    }
     Ok(())
+}
+
+/// Variables that are no options (all others are, by their names in capitals).
+const VARIABLES: [&str; 8] = [
+    "CONFIG",
+    "PASSWORD",
+    "CLUSTER_SECRET",
+    "DESTRUCTIVE_REQUIRES_NAME",
+    "BACKGROUND_MERGE",
+    "BUILD_THREADS",
+    "BUILD_SLOTS",
+    "STORE_FSYNC",
+];
+
+/// Whether a `RYNTAR_*` variable is none of the server: a server with a typo in `RYNTAR_AUTH_FILE` is open. (Told, not
+/// refused: Kubernetes gives a pod variables of its own for each service, such as `RYNTAR_SERVICE_HOST` of `ryntar`.)
+fn is_unknown_variable(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("RYNTAR_") else {
+        return false;
+    };
+    let option = name.to_ascii_lowercase();
+    let known = VARIABLES.contains(&name)
+        || name.starts_with("S3_CLIENT_")
+        || FLAGS.iter().any(|f| f.0 == option.replace('_', "-"))
+        || rdb_common::config::OPTIONS.iter().any(|o| o.0 == option);
+    let of_kubernetes = name.ends_with("SERVICE_HOST")
+        || name.contains("SERVICE_PORT")
+        || name == "PORT"
+        || name.ends_with("_PORT")
+        || name.contains("PORT_") && (name.contains("_TCP") || name.contains("_UDP"));
+    !known && !of_kubernetes
 }
 
 impl Config {
@@ -546,6 +581,15 @@ impl Config {
         };
         let size_of = |name: &str, env: &str| read(name, env, "a size such as 512MB", &|v| parse_size(v));
         let size = |name: &str, env: &str, default: usize| size_of(name, env).unwrap_or(default);
+        let on = |name: &str, env: &str, default: bool| {
+            let n = read(name, env, "true or false", &|v| match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" | "yes" => Some(1),
+                "false" | "0" | "off" | "no" => Some(0),
+                _ => None,
+            });
+            n.map_or(default, |n| n == 1)
+        };
+        let share = |v: &str| v.trim().parse::<f64>().ok().filter(|s| (0.0..=1.0).contains(s));
         let list = |name: &str, env: &str| -> Vec<String> {
             get(name, env, "")
                 .split(',')
@@ -596,7 +640,11 @@ impl Config {
                 roles: get("roles", "RYNTAR_ROLES", &c.roles),
                 store: given("store", "RYNTAR_STORE"),
                 // store (default): every acknowledged shard bulk is journaled in the object store; off: replicas only
-                wal: get("wal", "RYNTAR_WAL", "store") != "off",
+                wal: read("wal", "RYNTAR_WAL", "store or off", &|v| match v {
+                    "store" => Some(1),
+                    "off" => Some(0),
+                    _ => None,
+                }) != Some(0),
             })
         };
         // the standard OpenTelemetry variables are accepted too (OTEL_EXPORTER_OTLP_ENDPOINT — the base,
@@ -636,9 +684,13 @@ impl Config {
                 "RYNTAR_OTLP_ENDPOINT",
                 &otel_base.unwrap_or_default(),
             )),
-            trace_sample: get("trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)
-                .parse()
-                .unwrap_or(0.0),
+            trace_sample: {
+                read("trace-sample", "RYNTAR_TRACE_SAMPLE", "a share from 0 to 1", &|v| {
+                    share(v).map(|_| 0)
+                });
+                // (the variable of OpenTelemetry may be the argument of a sampler that takes no share)
+                share(&get("trace-sample", "RYNTAR_TRACE_SAMPLE", &otel_ratio)).unwrap_or(0.0)
+            },
             service_name: get("service-name", "RYNTAR_SERVICE_NAME", &d.service_name),
             drain_timeout: Duration::from_secs(num("drain-timeout-s", "RYNTAR_DRAIN_TIMEOUT_S", 120) as u64),
             cluster,
@@ -647,22 +699,17 @@ impl Config {
                 .map(|o| o.trim().trim_end_matches('/').to_string())
                 .filter(|o| !o.is_empty())
                 .collect(),
-            mcp: match (
+            mcp: {
                 // (`--mcp` alone turns it on; `--mcp false` does not)
-                args.iter()
+                let alone = args
+                    .iter()
                     .position(|a| a == "--mcp")
-                    .is_some_and(|i| args.get(i + 1).is_none_or(|v| v.starts_with("--"))),
-                get("mcp", "RYNTAR_MCP", "false").trim(),
-            ) {
-                (true, _) | (_, "true" | "1" | "on") => {
-                    let m = McpConfig::default();
-                    Some(McpConfig {
-                        timeout: Duration::from_millis(num("mcp-timeout-ms", "RYNTAR_MCP_TIMEOUT_MS", 5000) as u64),
-                        memory: size("mcp-memory", "RYNTAR_MCP_MEMORY", m.memory),
-                        max_ops: num("mcp-max-ops", "RYNTAR_MCP_MAX_OPS", 100),
-                    })
-                }
-                (false, _) => None,
+                    .is_some_and(|i| args.get(i + 1).is_none_or(|v| v.starts_with("--")));
+                (alone || on("mcp", "RYNTAR_MCP", false)).then(|| McpConfig {
+                    timeout: Duration::from_millis(num("mcp-timeout-ms", "RYNTAR_MCP_TIMEOUT_MS", 5000) as u64),
+                    memory: size("mcp-memory", "RYNTAR_MCP_MEMORY", McpConfig::default().memory),
+                    max_ops: num("mcp-max-ops", "RYNTAR_MCP_MAX_OPS", 100),
+                })
             },
             kv: {
                 let addr = get("kv-addr", "RYNTAR_KV_ADDR", "");
@@ -672,7 +719,7 @@ impl Config {
                     maxmemory: size_of("kv-maxmemory", "RYNTAR_KV_MAXMEMORY"),
                     policy: get("kv-maxmemory-policy", "RYNTAR_KV_MAXMEMORY_POLICY", &k.policy),
                     appendfsync: get("kv-appendfsync", "RYNTAR_KV_APPENDFSYNC", &k.appendfsync),
-                    persist: get("kv-persist", "RYNTAR_KV_PERSIST", "true") != "false",
+                    persist: on("kv-persist", "RYNTAR_KV_PERSIST", true),
                     maxclients: num("kv-maxclients", "RYNTAR_KV_MAXCLIENTS", k.maxclients as u64),
                     shards: num("kv-shards", "RYNTAR_KV_SHARDS", 1).clamp(1, 1024),
                     sentinel_name: get("kv-sentinel-name", "RYNTAR_KV_SENTINEL_NAME", &k.sentinel_name),
@@ -768,6 +815,34 @@ mod tests {
     }
 
     #[test]
+    fn a_mistyped_variable_is_told() {
+        for known in [
+            "AUTH_FILE",
+            "MEMORY_LIMIT",
+            "PASSWORD",
+            "PASSWORD_FILE",
+            "CLUSTER_SECRET_FILE",
+            "S3_CLIENT_A_ACCESS_KEY",
+        ] {
+            assert!(!is_unknown_variable(&format!("RYNTAR_{known}")), "{known}");
+        }
+        for service in [
+            "SERVICE_HOST",
+            "SERVICE_PORT_HTTP",
+            "PORT",
+            "PORT_9200_TCP_ADDR",
+            "DATA_SERVICE_HOST",
+            "DATA_PORT",
+        ] {
+            assert!(!is_unknown_variable(&format!("RYNTAR_{service}")), "{service}");
+        }
+        for wrong in ["AUTH_FLE", "MEMORY_LIMT", "AUTHFILE"] {
+            assert!(is_unknown_variable(&format!("RYNTAR_{wrong}")), "{wrong}");
+        }
+        assert!(!is_unknown_variable("PATH"));
+    }
+
+    #[test]
     fn command_line_flags() {
         let c = Config::from_args(&args(&[
             "--http-addr",
@@ -795,7 +870,19 @@ mod tests {
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")
         ));
         assert!(Config::from_args(&args(&["--memory-limit=1MB"])).is_err());
+        for (value, on) in [("yes", true), ("on", true), ("false", false), ("0", false)] {
+            let c = Config::from_args(&args(&["--mcp", value, "--kv-addr=x:1", "--kv-persist", value])).unwrap();
+            assert_eq!((c.mcp.is_some(), c.kv.unwrap().persist), (on, on), "{value}");
+        }
+        assert_eq!(
+            Config::from_args(&args(&["--trace-sample=0.1"])).unwrap().trace_sample,
+            0.1
+        );
         for (wrong, says) in [
+            (&["--trace-sample=10%"][..], "a share from 0 to 1"),
+            (&["--trace-sample", "0,1"], "a share from 0 to 1"),
+            (&["--mcp", "maybe"], "true or false"),
+            (&["--kv-addr=x:1", "--kv-persist=never"], "true or false"),
             (&["--http-idle-timeout-s=bad"][..], "expected an integer"),
             (&["--http-max-body", "10 apples"], "expected a size"),
             (&["--memory-limt", "4GB"], "unknown option --memory-limt"),

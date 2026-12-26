@@ -16,7 +16,7 @@ use rdb_codec::Bitmap;
 use rdb_common::hash::hash_bytes;
 use rdb_common::log::{Level, Module};
 use rdb_common::mem::Pool;
-use rdb_common::metrics::METRICS;
+use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
 use rdb_format::manifest::{self, DeleteFile, SegmentEntry, ShardManifest, TableManifest, MANIFEST_FORMAT};
 use rdb_format::segment::WriteOpts;
@@ -720,7 +720,7 @@ impl Table {
         drop(retired);
         drop(reuse);
         self.gc();
-        METRICS.ingest_commit_seconds.observe(started.elapsed());
+        TABLES.ingest_commit_seconds.observe(started.elapsed());
         Ok(new_version)
     }
 
@@ -1011,7 +1011,7 @@ impl Table {
         let mut lists = HashMap::new();
         lists.insert(shard, drafts);
         self.publish(&cur, lists)?;
-        METRICS.merges_total.inc();
+        TABLES.merges_total.inc();
         log!(Module::Merge, Level::Info, "segments merged"; table = &self.dir, shard = shard, inputs = inputs.len(), rows = summary.rows, ms = started.elapsed().as_secs_f64() * 1e3);
         Ok(true)
     }
@@ -1191,7 +1191,7 @@ impl Txn<'_> {
             .lock()
             .map_err(|_| Error::Unavailable("txn lock poisoned".into()))?;
         staged.extend(ok);
-        METRICS.ingest_rows_total.add(batch.rows as u64);
+        TABLES.ingest_rows_total.add(batch.rows as u64);
         Ok(())
     }
 
@@ -1273,7 +1273,7 @@ impl Txn<'_> {
         })();
         match result {
             Ok(v) => {
-                METRICS.ingest_batches_total.inc();
+                TABLES.ingest_batches_total.inc();
                 Ok(v)
             }
             Err(e) => {

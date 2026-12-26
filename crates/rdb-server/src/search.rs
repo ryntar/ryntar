@@ -6334,7 +6334,8 @@ mod fetch_bench {
         // per-span sums over traced scrolls
         let mut sums: crate::btree::BTreeMap<(u8, String), u64> = Default::default();
         for _ in 0..n {
-            let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+            let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false)
+                .unwrap();
             crate::obs::set_current(Some(tr.clone()));
             let mut o = Vec::new();
             scroll(&mut o);

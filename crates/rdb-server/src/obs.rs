@@ -175,6 +175,20 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
     }
 }
 
+/// Whether a client asks for a search with a request to this path, in whatever language.
+pub fn is_query(path: &str) -> bool {
+    let mut last = path.trim_end_matches('/').rsplit('/');
+    match last.next() {
+        Some("_search" | "_msearch" | "_count" | "_async_search" | "_knn_search" | "_sql" | "_query") => {
+            !path.starts_with("/_internal/")
+        }
+        // (`_eql` is `<index>/_eql/search`)
+        Some("template" | "scroll") => last.next() == Some("_search"),
+        Some("search") => last.next() == Some("_eql"),
+        _ => false,
+    }
+}
+
 // ------------------------------------------------------------------ process
 
 static DATA_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
@@ -526,8 +540,8 @@ fn is_traceparent(p: &[&str]) -> bool {
     p.len() == 4 && hex(p[0], 2) && p[0] != "ff" && id(p[1], 32) && id(p[2], 16) && hex(p[3], 2)
 }
 
-/// Whether one more trace a client asks for (the sampled flag of its `traceparent`) is taken: a few hundred a second,
-/// whatever `--trace-sample` says, so that clients cannot fill the queue and the collector.
+/// Whether one more trace a client asks for (the sampled flag of its `traceparent`) is taken: a few hundred a second, so
+/// that clients cannot fill the queue and the collector. Of those beyond as many as `--trace-sample` says.
 fn asked_for() -> bool {
     const PER_SECOND: u32 = 200;
     // (the second, and how many it had)
@@ -545,22 +559,17 @@ impl Trace {
     const MOST: usize = 1_000;
 
     /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
-    pub fn start(traceparent: Option<&str>) -> Option<Arc<Trace>> {
+    /// `node`: the request is of another node of the cluster, which has decided for the whole of it.
+    pub fn start(traceparent: Option<&str>, node: bool) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
+        let drawn = || ppm != 0 && u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000 < ppm;
         let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
             Some(p) if is_traceparent(&p) => (
                 p[1].to_string(),
                 Some(p[2].to_string()),
-                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && asked_for(),
+                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && (node || asked_for() || drawn()),
             ),
-            _ => {
-                let r = if ppm == 0 {
-                    u64::MAX
-                } else {
-                    u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000
-                };
-                (rand_hex(16), None, r < ppm)
-            }
+            _ => (rand_hex(16), None, drawn()),
         };
         if !sampled && SLOW_MS.load(Ordering::Relaxed) == u64::MAX {
             return None;
@@ -888,7 +897,7 @@ mod tests {
     }
     #[test]
     fn traceparent_continues() {
-        let t = Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+        let t = Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false).unwrap();
         assert_eq!(t.trace_id, "0af7651916cd43dd8448eb211c80319c");
         assert!(t.traceparent().starts_with("00-0af7651916cd43dd8448eb211c80319c-"));
     }

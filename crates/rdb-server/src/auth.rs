@@ -453,9 +453,6 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
     found
 }
 
-/// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
-/// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
-/// decided by its path (a route of the embedding program).
 /// The role of a user and its password, for clients of the kv module (constant-time over all users).
 pub fn verify(name: &str, secret: &str) -> Option<Role> {
     let mut found = None;
@@ -482,6 +479,17 @@ fn basic(req: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((name, secret))
 }
 
+/// The name and the password of a request that only the users made in the cluster can answer for.
+pub(crate) fn password_of_cluster(req: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
+    if req.header("authorization").is_none() || !clients_enabled() || client_credential(req).is_some() {
+        return None;
+    }
+    basic(req)
+}
+
+/// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
+/// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
+/// decided by its path (a route of the embedding program).
 /// `users`: finds a user that is not in the auth file by its name and password.
 pub fn check(
     req: &Request,

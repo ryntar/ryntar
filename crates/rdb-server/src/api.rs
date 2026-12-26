@@ -1007,6 +1007,7 @@ impl Server {
             }),
             false => self.route(req),
         });
+        let short = r.as_ref().is_err_and(|e| e.typ == "circuit_breaking_exception");
         let mut resp = match r {
             Ok(r) => r,
             Err(mut e) => {
@@ -1048,8 +1049,17 @@ impl Server {
                 Err(e) => resp = crate::http::refusal(&e),
             }
         }
-        rdb_common::metrics::METRICS.queries_total.inc();
-        rdb_common::metrics::METRICS.query_seconds.observe(t.elapsed());
+        if crate::obs::is_query(&req.path) {
+            use rdb_common::metrics::METRICS;
+            METRICS.queries_total.inc();
+            METRICS.query_seconds.observe(t.elapsed());
+            if resp.status >= 400 {
+                METRICS.queries_failed_total.inc();
+            }
+            if short {
+                METRICS.queries_rejected_memory_total.inc();
+            }
+        }
         resp
     }
 
@@ -7060,7 +7070,8 @@ mod server_tests {
         ];
         for (path, body, want) in cases {
             let plain = raw(path, body, None);
-            let t = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).unwrap();
+            let t = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false)
+                .unwrap();
             let traced = raw(path, body, Some(t.clone()));
             assert_eq!(
                 String::from_utf8_lossy(&plain),

@@ -1372,7 +1372,7 @@ fn s3_target(settings: &serde_json::Value, policy: &RepoPolicy) -> EsResult<crat
     }
     let part = match get("buffer_size") {
         None => s3::DEFAULT_PART,
-        Some(v) => rdb_common::config::parse_size(&v)
+        Some(v) => crate::snapshot::stored_size(&v)
             .map(|n| n as usize)
             .filter(|n| (s3::MIN_PART..=s3::MAX_PART).contains(n))
             .ok_or_else(|| {

@@ -484,11 +484,24 @@ pub(crate) fn readonly(def: &J) -> bool {
     text_of(def, "readonly").as_deref() == Some("true")
 }
 
+/// A size of a repository setting, with the units of Elasticsearch.
+fn size(v: &str) -> Option<u64> {
+    match v.trim() {
+        "0" => Some(0),
+        v => crate::datastream::byte_size(v),
+    }
+}
+
+/// [`size`], as a repository stored by a version before 1.4.0 may have it as well: without a unit.
+pub(crate) fn stored_size(v: &str) -> Option<u64> {
+    size(v).or_else(|| rdb_common::config::parse_size(v))
+}
+
 /// Bytes per second of a repository setting; `None` — no limit.
 pub(crate) fn rate(def: &J, key: &str, default: Option<u64>) -> Option<u64> {
     match text_of(def, key) {
         None => default,
-        Some(s) => rdb_common::config::parse_size(&s).filter(|n| *n > 0),
+        Some(s) => stored_size(&s).filter(|n| *n > 0),
     }
 }
 
@@ -561,9 +574,9 @@ fn parse_repo(name: &str, b: &J) -> EsResult<J> {
 
 /// The values of the settings every type of repository has.
 fn check_values(def: &J) -> EsResult<()> {
-    for k in ["max_snapshot_bytes_per_sec", "max_restore_bytes_per_sec"] {
+    for k in ["max_snapshot_bytes_per_sec", "max_restore_bytes_per_sec", "buffer_size"] {
         if let Some(v) = text_of(def, k) {
-            if rdb_common::config::parse_size(&v).is_none() && v != "-1" {
+            if size(&v).is_none() && v != "-1" {
                 let why = format!(
                     "failed to parse setting [{k}] with value [{v}] as a size in bytes: unit is missing or unrecognized"
                 );

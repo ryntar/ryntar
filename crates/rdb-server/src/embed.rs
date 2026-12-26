@@ -203,6 +203,16 @@ impl Core {
         self.caller(req, &own, mcp).err()
     }
 
+    /// The refusal of a request with a password that takes long to check, before the request takes one of the places that
+    /// others wait for: any number of wrong passwords would hold them all.
+    fn denied_slowly(&self, req: &http::Request) -> Option<http::Response> {
+        let (name, secret) = auth::password_of_cluster(req)?;
+        match crate::rights::takes_long(&self.api, &name, &secret) {
+            true => self.denied(req),
+            false => None,
+        }
+    }
+
     fn answer(self: &Arc<Self>, req: &http::Request) -> http::Response {
         let own = if self.routes.is_empty() {
             Found::Nothing
@@ -259,7 +269,10 @@ impl Core {
             Found::Nothing => obs::endpoint(&req.method, &req.path),
             _ => "app",
         };
-        let trace = obs::Trace::start(req.header("traceparent"));
+        let trace = {
+            let node = req.header(auth::CLUSTER_HEADER).is_some_and(auth::is_cluster_secret);
+            obs::Trace::start(req.header("traceparent"), node)
+        };
         // (the read of the request: from its first byte to here, the admission queue included)
         let read_start = trace.as_ref().and_then(|_| http::read_start());
         if let (Some(t), Some(r)) = (&trace, read_start) {
@@ -852,11 +865,18 @@ impl Server {
             if let Some(n) = node {
                 rdb_common::log!(Module::Core, Level::Info, "SIGTERM: draining node before exit");
                 let end = Instant::now() + grace;
-                n.drain(grace, || {
-                    if let Some(kv) = core.kv() {
-                        crate::kvglue::leave(&kv, &n, end);
-                    }
+                // (whatever becomes of it, `stop` has to be set)
+                let left = unpanicked(|| {
+                    n.drain(grace, || {
+                        if let Some(kv) = core.kv() {
+                            crate::kvglue::leave(&kv, &n, end);
+                        }
+                    });
+                    Ok(())
                 });
+                if let Err(e) = left {
+                    rdb_common::log!(Module::Core, Level::Error, "draining the node failed"; error = e.reason.as_str());
+                }
             } else {
                 // single-node mode: flush buffers into segments and save the catalog
                 if let Err(e) = core.flush() {
@@ -869,6 +889,9 @@ impl Server {
         let door = core.clone();
         self.gate
             .set_door(Box::new(move |req: &http::Request| door.denied(req)));
+        let door = core.clone();
+        self.gate
+            .set_slow_door(Box::new(move |req: &http::Request| door.denied_slowly(req)));
         let handler: http::Handler = Arc::new(move |req: &http::Request| core.respond(req));
         let (gate, stop, served) = (self.gate.clone(), self.stop.clone(), self.served.clone());
         self.threads.push(spawn("http-accept", move || {
@@ -1058,11 +1081,12 @@ impl Core {
     fn flush(&self) -> Result<(), String> {
         let mut first = None;
         for i in self.api.indices() {
-            if let Err(e) = i.refresh() {
+            // (a panic of one index must not keep the others from the disk, nor the server from its end)
+            if let Err(e) = unpanicked(|| i.refresh()) {
                 first.get_or_insert(format!("index [{}]: {}", i.name, e.reason));
             }
         }
-        if let Err(e) = self.api.save_catalog() {
+        if let Err(e) = unpanicked(|| self.api.save_catalog()) {
             first.get_or_insert(format!("catalog: {}", e.reason));
         }
         first.map_or(Ok(()), Err)
