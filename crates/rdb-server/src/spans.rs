@@ -5,7 +5,7 @@ use crate::index::SegState;
 use crate::multiterm::TermMatcher;
 use crate::query::{Res, ShardCtx};
 use crate::text::{idf, Postings, TextField};
-use rdb_common::sync::Arc;
+use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use serde_json::{Map, Value as J};
 
@@ -170,10 +170,9 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             key,
         )
     };
-    let num = |key: &str, default: u32| match body.get(key).and_then(|x| x.as_u64()) {
-        None => Ok(default),
-        Some(x) if x <= i32::MAX as u64 => Ok(x as u32),
-        Some(_) => Err(bad(format!("[{name}] failed to parse field [{key}]")).at_value(key)),
+    let num = |key: &str, default: i32| {
+        let n = crate::query::int_option(name, body, key, default)?;
+        u32::try_from(n).map_err(|_| bad(format!("[{name}] failed to parse field [{key}]")).at_value(key))
     };
     match name {
         "span_term" => {
@@ -228,7 +227,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             if body.get("end").is_none_or(|x| x.is_null()) {
                 return Err(bad("[span_first] must include [end]"));
             }
-            if body["end"].as_i64().is_some_and(|e| e < 0) {
+            if crate::query::int_option(name, body, "end", 0)? < 0 {
                 return Err(EsError::illegal("parameter [end] needs to be positive."));
             }
             let end = num("end", 0)?;
@@ -479,7 +478,34 @@ enum Node<'a> {
 }
 
 /// The terms of the field that a pattern matches, in all segments.
-type Dicts<'a> = dyn Fn(&TermMatcher) -> EsResult<Vec<String>> + 'a;
+type Dicts<'a> = dyn Fn(&Arc<TermMatcher>) -> EsResult<Arc<Vec<String>>> + 'a;
+
+/// The terms of each field and pattern, found once per request and shard: every segment of a query with scores asks for
+/// them. (Known by the address of the pattern, which is held for that.)
+#[derive(Default)]
+pub(crate) struct PatternTerms(Mutex<Vec<(String, Arc<TermMatcher>, Arc<Vec<String>>)>>);
+
+impl PatternTerms {
+    fn get(
+        &self,
+        field: &str,
+        m: &Arc<TermMatcher>,
+        find: impl FnOnce() -> EsResult<Vec<String>>,
+    ) -> EsResult<Arc<Vec<String>>> {
+        // (not locked while it looks: a segment beside this one may look, too)
+        let known = |l: &Vec<(String, Arc<TermMatcher>, Arc<Vec<String>>)>| {
+            let of = l.iter().find(|k| Arc::ptr_eq(&k.1, m) && k.0 == field);
+            of.map(|k| k.2.clone())
+        };
+        let lock = || self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(t) = known(&lock()) {
+            return Ok(t);
+        }
+        let t = Arc::new(find()?);
+        lock().push((field.to_string(), m.clone(), t.clone()));
+        Ok(t)
+    }
+}
 
 /// Binds a query to a segment. `terms` collects every term involved (for the idf of the query).
 fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<String>) -> EsResult<Node<'a>> {
@@ -499,7 +525,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
                 crate::query::limits::check_clauses(lists.len() + 1)?;
                 lists.push(tf.try_posting(i as usize)?);
             }
-            terms.extend(of_index(matcher)?);
+            terms.extend(of_index(matcher)?.iter().cloned());
             // (the same words of many clauses once)
             if terms.len() > 4 * crate::query::limits::MAX_CLAUSE_COUNT {
                 terms.sort_unstable();
@@ -873,7 +899,7 @@ pub(crate) fn places(ctx: &ShardCtx<'_>, q: &Positional, st: &SegState, row: u32
     if q.interval_scoring {
         return crate::intervals::places(&q.query, ctx, f, &tf, row);
     }
-    let node = bind(&q.query, &tf, &|_| Ok(Vec::new()), &mut Vec::new())?;
+    let node = bind(&q.query, &tf, &|_| Ok(Arc::default()), &mut Vec::new())?;
     Ok(node.spans(row).iter().map(|s| (s.start, s.end)).collect())
 }
 
@@ -904,17 +930,19 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
         return Ok(Res { docs, scores });
     }
     let mut terms = Vec::new();
-    let of_index = |m: &TermMatcher| -> EsResult<Vec<String>> {
-        let mut out = crate::btree::BTreeSet::new();
-        for st in ctx.snap.segs.iter().filter(|_| need) {
-            let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
-            let dict = tf.terms()?;
-            for i in dict.matching(m) {
-                out.insert(dict.get(i as usize).to_string());
-                crate::query::limits::check_clauses(out.len())?;
+    let of_index = |m: &Arc<TermMatcher>| {
+        ctx.span_terms.get(&q.field, m, || {
+            let mut out = crate::btree::BTreeSet::new();
+            for st in ctx.snap.segs.iter().filter(|_| need) {
+                let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
+                let dict = tf.terms()?;
+                for i in dict.matching(m) {
+                    out.insert(dict.get(i as usize).to_string());
+                    crate::query::limits::check_clauses(out.len())?;
+                }
             }
-        }
-        Ok(out.into_iter().collect())
+            Ok(out.into_iter().collect())
+        })
     };
     let node = bind(&q.query, &tf, &of_index, &mut terms)?;
     let mut candidates = node.candidates();

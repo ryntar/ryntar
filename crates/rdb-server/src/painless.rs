@@ -12,6 +12,7 @@
 mod frozen;
 mod sql;
 mod table;
+pub(crate) use table::text_hash;
 mod time;
 use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};

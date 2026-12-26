@@ -21,10 +21,10 @@ pub enum Mode {
     Replace,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FunctionScore {
     pub query: Q,
-    pub functions: Vec<Func>,
+    pub functions: Arc<[Func]>,
     pub score_mode: Mode,
     pub boost_mode: Mode,
     pub max_boost: f32,
@@ -348,7 +348,7 @@ impl FunctionScore {
                 Some(q) => crate::query::parse_inner(q)?,
                 None => Q::MatchAll(1.0),
             },
-            functions,
+            functions: functions.into(),
             score_mode: parse_mode(o.get("score_mode"), "score_mode", Mode::Multiply, false)?,
             boost_mode: parse_mode(o.get("boost_mode"), "boost_mode", Mode::Multiply, true)?,
             max_boost: o
@@ -765,7 +765,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     }
     let rows = st.seg.rows as usize;
     let mut bound = Vec::with_capacity(fs.functions.len());
-    for f in &fs.functions {
+    for f in fs.functions.iter() {
         let filter = match &f.filter {
             Some(q) => Some(among(st, &base.docs, || ctx.eval(q, st, false))?.docs),
             None => None,

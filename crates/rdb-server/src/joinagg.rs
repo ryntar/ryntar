@@ -11,6 +11,9 @@ pub const ID_FIELD: &str = "\u{1}_id";
 /// The most joined documents one bucket can have.
 const MAX_IDS: usize = 65_536;
 
+/// Buckets whose joined documents are asked for with one search.
+const TOGETHER: usize = 100;
+
 /// A replaced aggregation.
 pub struct JoinAgg {
     /// the name of the hidden id collector, which marks the replaced aggregation in the response
@@ -124,77 +127,128 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
     Ok(())
 }
 
+/// The documents joined to the bucket that a replaced aggregation `j` stands in: their query.
+fn joined(j: &JoinAgg, node: &Map<String, J>, ids_taken: &mut usize) -> EsResult<J> {
+    let mut any = Vec::new();
+    for (i, (join, parent)) in j.fields.iter().enumerate() {
+        let found = &node[&format!("{}_{i}", j.marker)]["index"]["buckets"];
+        for b in found.as_array().into_iter().flatten() {
+            let ids = &b["ids"];
+            if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
+                return Err(EsError::unsupported(format!(
+                    "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"
+                )));
+            }
+            let ids = ids["buckets"].as_array().into_iter().flatten();
+            let ids: Vec<&J> = ids.map(|x| &x["key"]).collect();
+            *ids_taken += ids.len();
+            let (typ, by) = match j.children {
+                true => (&j.child, json!({"terms": {format!("{}#{parent}", join.field): ids}})),
+                false => (parent, json!({"ids": {"values": ids}})),
+            };
+            any.push(json!({"bool": {"filter": [
+                {"term": {"_index": b["key"]}}, {"term": {join.field.clone(): typ}}, by
+            ]}}));
+        }
+    }
+    Ok(match any.is_empty() {
+        true => json!({"match_none": {}}),
+        false => json!({"bool": {"filter": [{"bool": {"should": any, "minimum_should_match": 1}}]}}),
+    })
+}
+
 /// Replaces the collectors in the response by the aggregations of the joined documents.
 pub fn fill(srv: &Server, target: &str, out: &mut J, list: &[JoinAgg]) -> EsResult<()> {
-    if list.is_empty() {
+    let Some(aggs) = out.get_mut("aggregations").filter(|_| !list.is_empty()) else {
         return Ok(());
-    }
-    if let Some(a) = out.get_mut("aggregations") {
-        fill_node(srv, target, a, list, 0)?;
+    };
+    for j in list {
+        // (one inside another is a part of the request for it: these stand beside each other)
+        let mut nodes = Vec::new();
+        nodes_of(aggs, &j.marker, 0, &mut nodes);
+        let (mut asked, mut queries, mut ids) = (Vec::new(), Vec::new(), 0);
+        for node in nodes {
+            queries.push(joined(j, node, &mut ids)?);
+            node.clear();
+            asked.push(node);
+            if queries.len() == TOGETHER || ids >= MAX_IDS {
+                answer(srv, target, j, &mut asked, &mut queries)?;
+                ids = 0;
+            }
+        }
+        answer(srv, target, j, &mut asked, &mut queries)?;
     }
     Ok(())
 }
 
-fn fill_node(srv: &Server, target: &str, v: &mut J, list: &[JoinAgg], depth: usize) -> EsResult<()> {
+/// The nodes of the response where the aggregation with this marker stands, one for each bucket around it.
+fn nodes_of<'a>(v: &'a mut J, marker: &str, depth: usize, out: &mut Vec<&'a mut Map<String, J>>) {
     if depth > 200 {
-        return Ok(());
+        return;
     }
     match v {
-        J::Object(o) => {
-            if let Some(j) = list.iter().find(|j| o.contains_key(&j.marker)) {
-                let mut any = Vec::new();
-                for (i, (join, parent)) in j.fields.iter().enumerate() {
-                    let found = &o[&format!("{}_{i}", j.marker)]["index"]["buckets"];
-                    for b in found.as_array().into_iter().flatten() {
-                        let ids = &b["ids"];
-                        if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
-                            return Err(EsError::unsupported(format!(
-                                "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"
-                            )));
-                        }
-                        let ids = ids["buckets"].as_array().into_iter().flatten();
-                        let ids: Vec<&J> = ids.map(|x| &x["key"]).collect();
-                        let (typ, by) = match j.children {
-                            true => (&j.child, json!({"terms": {format!("{}#{parent}", join.field): ids}})),
-                            false => (parent, json!({"ids": {"values": ids}})),
-                        };
-                        any.push(json!({"bool": {"filter": [
-                            {"term": {"_index": b["key"]}}, {"term": {join.field.clone(): typ}}, by
-                        ]}}));
-                    }
-                }
-                let query = match any.is_empty() {
-                    true => json!({"match_none": {}}),
-                    false => json!({"bool": {"filter": [{"bool": {"should": any, "minimum_should_match": 1}}]}}),
-                };
-                let mut req = json!({"size": 0, "track_total_hits": true, "query": query});
-                if let Some(s) = &j.subs {
-                    req["aggs"] = s.clone();
-                }
-                let res = crate::join::search_in(srv, target, req)?;
-                let mut node = Map::new();
-                if let Some(m) = &j.meta {
-                    node.insert("meta".into(), m.clone());
-                }
-                node.insert("doc_count".into(), res["hits"]["total"]["value"].clone());
-                if let Some(J::Object(a)) = res.get("aggregations") {
-                    for (k, x) in a {
-                        node.insert(k.clone(), x.clone());
-                    }
-                }
-                *o = node;
-                return Ok(());
-            }
-            for x in o.values_mut() {
-                fill_node(srv, target, x, list, depth + 1)?;
-            }
-        }
-        J::Array(a) => {
-            for x in a {
-                fill_node(srv, target, x, list, depth + 1)?;
-            }
-        }
+        J::Object(o) => match o.contains_key(marker) {
+            true => out.push(o),
+            false => o.values_mut().for_each(|x| nodes_of(x, marker, depth + 1, out)),
+        },
+        J::Array(a) => a.iter_mut().for_each(|x| nodes_of(x, marker, depth + 1, out)),
         _ => {}
+    }
+}
+
+/// Asks for the joined documents of several buckets with one search, and puts what it finds into `nodes`.
+fn answer(
+    srv: &Server,
+    target: &str,
+    j: &JoinAgg,
+    nodes: &mut Vec<&mut Map<String, J>>,
+    queries: &mut Vec<J>,
+) -> EsResult<()> {
+    let mut queries = std::mem::take(queries);
+    let mut found: Vec<J> = Vec::new();
+    match queries.len() {
+        0 => return Ok(()),
+        1 => {
+            let mut req = json!({"size": 0, "track_total_hits": true, "query": queries.remove(0)});
+            if let Some(s) = &j.subs {
+                req["aggs"] = s.clone();
+            }
+            let mut res = crate::join::search_in(srv, target, req)?;
+            let mut bucket = Map::new();
+            bucket.insert("doc_count".into(), res["hits"]["total"]["value"].take());
+            if let Some(J::Object(a)) = res.get_mut("aggregations").map(J::take) {
+                bucket.extend(a);
+            }
+            found.push(J::Object(bucket));
+        }
+        _ => {
+            let mut by = json!({"filters": {"filters": queries}});
+            if let Some(s) = &j.subs {
+                by["aggs"] = s.clone();
+            }
+            // (without a score, as the documents of one bucket are)
+            let all = json!({"bool": {"filter": [{"match_all": {}}]}});
+            let req = json!({"size": 0, "track_total_hits": false, "query": all, "aggs": {"b": by}});
+            let mut res = crate::join::search_in(srv, target, req)?;
+            if let J::Array(buckets) = res["aggregations"]["b"]["buckets"].take() {
+                found = buckets;
+            }
+        }
+    }
+    if found.len() != nodes.len() {
+        return Err(EsError::new(
+            500,
+            "illegal_state_exception",
+            "the joined documents of some buckets have no answer",
+        ));
+    }
+    for (node, bucket) in nodes.drain(..).zip(found) {
+        if let Some(m) = &j.meta {
+            node.insert("meta".into(), m.clone());
+        }
+        if let J::Object(b) = bucket {
+            node.extend(b);
+        }
     }
     Ok(())
 }

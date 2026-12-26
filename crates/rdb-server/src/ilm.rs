@@ -209,7 +209,7 @@ fn parameters(action: &str) -> Option<(&str, &'static [(&'static str, Kind)])> {
 
 /// Refuses parameters of an action that Elasticsearch refuses when the policy is put, and not when an index comes to the
 /// action: with the error of the parser of the action, and where it stops.
-fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsError)> {
+fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), Box<(String, EsError)>> {
     let Some((parser, known)) = parameters(action) else {
         return Ok(());
     };
@@ -217,7 +217,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
         let at = pos(raw, action, true);
         let token = crate::docapi::token_name(params);
         let e = format!("[{at}] [{parser}] Expected START_OBJECT but was: {token}");
-        return Err((at, EsError::x_content(e)));
+        return Err(Box::new((at, EsError::x_content(e))));
     };
     for (k, v) in given {
         let at = pos(raw, k, true);
@@ -225,7 +225,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
             let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
             let hint = crate::query::did_you_mean(k, &names);
             let e = format!("[{}] [{parser}] unknown field [{k}]{hint}", pos(raw, k, false));
-            return Err((at, EsError::x_content(e)));
+            return Err(Box::new((at, EsError::x_content(e))));
         };
         let whole = |least: i64, most: i64| {
             let n = v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
@@ -253,7 +253,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
         let what = match kind {
             Kind::Age => "a time value",
             Kind::Size => "a size in bytes",
-            _ => return Err((at, e)),
+            _ => return Err(Box::new((at, e))),
         };
         if let Some(text) = v.as_str() {
             let why =
@@ -261,7 +261,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
             e.extra
                 .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
         }
-        return Err((at, e));
+        return Err(Box::new((at, e)));
     }
     // the values together, as the constructor of the action has them
     let at = end_of(raw, action);
@@ -280,7 +280,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
         _ => None,
     };
     if let Some(why) = absent {
-        return Err((at, EsError::illegal(why)));
+        return Err(Box::new((at, EsError::illegal(why))));
     }
     let bad = match action {
         "set_priority" if int("priority").is_some_and(|n| n < 0) => "[priority] must be 0 or greater".to_string(),
@@ -333,7 +333,7 @@ fn check_action(action: &str, params: &J, raw: &[u8]) -> Result<(), (String, EsE
     let mut e = EsError::x_content(format!("Failed to build [{action}] after last required field arrived"));
     e.extra
         .push(("caused_by".into(), J::Object(EsError::illegal(bad).cause())));
-    Err((at, e))
+    Err(Box::new((at, e)))
 }
 
 /// Checks a policy and fills the defaults Elasticsearch prints.
@@ -397,7 +397,8 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                                 leaf,
                             ));
                         }
-                        check_action(a, params, raw).map_err(|(at, leaf)| {
+                        check_action(a, params, raw).map_err(|e| {
+                            let (at, leaf) = *e;
                             let path = [
                                 ("put_lifecycle_request", "policy"),
                                 ("lifecycle_policy", "phases"),

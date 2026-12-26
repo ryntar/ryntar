@@ -575,42 +575,26 @@ fn scored_whole(q: &Q) -> Q {
     fn has_knn(q: &Q) -> bool {
         matches!(q, Q::Knn(_)) || q.children().into_iter().any(has_knn)
     }
-    let all = |l: &[Q]| l.iter().map(scored_whole).collect::<Vec<Q>>();
-    match q {
-        Q::Knn(k) => Q::Knn(Arc::new(crate::vectors::KnnQ {
-            exact: true,
-            ..(**k).clone()
-        })),
-        q if !has_knn(q) => q.clone(),
-        Q::Bool {
-            must,
-            filter,
-            should,
-            must_not,
-            msm,
-            boost,
-        } => Q::Bool {
-            must: all(must),
-            filter: all(filter),
-            should: all(should),
-            must_not: all(must_not),
-            msm: msm.clone(),
-            boost: *boost,
-        },
-        Q::Named { name, query } => Q::Named {
-            name: name.clone(),
-            query: Box::new(scored_whole(query)),
-        },
-        Q::Nested(n) => Q::Nested(Arc::new(NestedQ {
-            path: n.path.clone(),
-            query: scored_whole(&n.query),
-            mode: n.mode,
-            ignore_unmapped: n.ignore_unmapped,
-            boost: n.boost,
-            inner_hits: None,
-        })),
-        other => other.clone(),
+    if !has_knn(q) {
+        return q.clone();
     }
+    let mut q = q.clone();
+    let whole = |q: &mut Q| *q = scored_whole(q);
+    match &mut q {
+        Q::Knn(k) => Arc::make_mut(k).exact = true,
+        Q::Nested(n) => {
+            *n = Arc::new(NestedQ {
+                path: n.path.clone(),
+                query: scored_whole(&n.query),
+                mode: n.mode,
+                ignore_unmapped: n.ignore_unmapped,
+                boost: n.boost,
+                inner_hits: None,
+            })
+        }
+        q => q.children_mut().into_iter().for_each(whole),
+    }
+    q
 }
 
 /// The nested queries with `inner_hits` of a query, down to (not into) the first nested query on every

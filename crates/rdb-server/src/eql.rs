@@ -86,6 +86,24 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                 }
             }
             Tok::Num(chars[s..i].iter().collect())
+        } else if chars[i..].starts_with(&['"'; 3]) {
+            // (raw: nothing is escaped, and up to two more quotes at the end belong to the text)
+            let from = i + 3;
+            let line_end = chars[from..].iter().position(|c| matches!(c, '\r' | '\n'));
+            let rest = &chars[from..line_end.map_or(chars.len(), |n| from + n)];
+            match rest.windows(3).position(|w| w == ['"'; 3]) {
+                Some(n) => {
+                    let more = rest[n + 3..].iter().take(2).take_while(|c| **c == '"').count();
+                    i = from + n + 3 + more;
+                    Tok::Str(rest[..n + more].iter().collect())
+                }
+                None => {
+                    return Err(EsError::parsing(format!(
+                        "line {line}:{col}: token recognition error at: '\"\"\"{}'",
+                        rest.iter().collect::<String>()
+                    )))
+                }
+            }
         } else if c == '"' {
             let mut s = String::new();
             i += 1;
@@ -100,6 +118,11 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                         i += 1;
                         break;
                     }
+                    Some('\\') if chars.get(i + 1) == Some(&'u') => {
+                        let (x, end) = code_point(&chars, i, line, col)?;
+                        s.push(x);
+                        i = end;
+                    }
                     Some('\\') => {
                         s.push(match chars.get(i + 1) {
                             Some('n') => '\n',
@@ -107,7 +130,7 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
                             Some('r') => '\r',
                             Some('b') => '\u{8}',
                             Some('f') => '\u{c}',
-                            Some(e @ ('"' | '\\')) => *e,
+                            Some(e @ ('"' | '\'' | '\\')) => *e,
                             e => {
                                 return Err(EsError::parsing(format!(
                                     "line {line}:{col}: token recognition error at: '\"{s}\\{}'",
@@ -536,6 +559,36 @@ impl Column {
             (MvVals::F(v), ..) => v.get(i).into(),
             _ => J::Null,
         }
+    }
+}
+
+/// The character of `\u{2-8 hex digits}` whose backslash stands at `at`, and where the text goes on.
+fn code_point(chars: &[char], at: usize, line: usize, col: usize) -> EsResult<(char, usize)> {
+    let hex: String = match chars.get(at + 2) {
+        Some('{') => chars[at + 3..].iter().take_while(|c| c.is_ascii_hexdigit()).collect(),
+        _ => String::new(),
+    };
+    let end = at + 3 + hex.len();
+    if hex.is_empty() || chars.get(end) != Some(&'}') {
+        return Err(EsError::parsing(format!(
+            "line {line}:{col}: token recognition error at: '\\u'"
+        )));
+    }
+    if !(2..=8).contains(&hex.len()) {
+        return Err(EsError::parsing(format!(
+            "line {line}:{col}: Unicode sequence should use [2-8] hex digits, [\\u{{{hex}}}] has [{}]",
+            hex.len()
+        )));
+    }
+    let code = u32::from_str_radix(&hex, 16).unwrap_or(u32::MAX);
+    match char::from_u32(code) {
+        Some(c) => Ok((c, end + 1)),
+        None if (0xd800..=0xdfff).contains(&code) => Err(EsError::parsing(format!(
+            "line {line}:{col}: Invalid unicode character code, [{hex}] is a surrogate code"
+        ))),
+        None => Err(EsError::parsing(format!(
+            "line {line}:{col}: Invalid unicode character code [{hex}]"
+        ))),
     }
 }
 

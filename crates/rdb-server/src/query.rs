@@ -428,6 +428,26 @@ impl Q {
         }
     }
 
+    /// [`Q::children`], to change them. (Of a `function_score` only the query: its filters choose no hits.)
+    pub fn children_mut(&mut self) -> Vec<&mut Q> {
+        match self {
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                ..
+            } => must.iter_mut().chain(filter).chain(should).chain(must_not).collect(),
+            Q::DisMax { queries, .. } => queries.iter_mut().collect(),
+            Q::ConstantScore { filter, .. } => vec![filter],
+            Q::Boosting { positive, negative, .. } => vec![positive, negative],
+            Q::FunctionScore(fs) => vec![&mut Arc::make_mut(fs).query],
+            Q::ScriptScore { query, .. } | Q::Named { query, .. } | Q::Tolerant { query, .. } => vec![query],
+            Q::Pinned { organic, .. } => vec![organic],
+            _ => vec![],
+        }
+    }
+
     /// Whether evaluating the query needs scores even where the request does not (a `min_score` inside).
     pub fn forces_scores(&self) -> bool {
         match self {
@@ -651,10 +671,35 @@ pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i
                 let why = format!("Numeric value ({n}) out of range of int (-2147483648 - 2147483647)");
                 EsError::new(400, "input_coercion_exception", why).at_value(key)
             }),
-        Some(J::String(s)) => s.parse().map_err(|_| {
-            let why = format!("For input string: \"{s}\"");
-            EsError::new(400, "number_format_exception", why).at_value(key)
-        }),
+        // (the text of any number, whose fraction is cut)
+        Some(J::String(s)) => match s.trim().parse::<f64>() {
+            Ok(x) if (i32::MIN as f64..=i32::MAX as f64).contains(&x.trunc()) => Ok(x as i32),
+            Ok(_) => {
+                let why = format!("Value [{s}] is out of range for an integer");
+                Err(EsError::illegal(why).at_value(key))
+            }
+            Err(_) => {
+                let why = format!("For input string: \"{s}\"");
+                Err(EsError::new(400, "number_format_exception", why).at_value(key))
+            }
+        },
+        Some(v) => {
+            let why = format!("[{name}] unknown token [{}] after [{key}]", token_name(v));
+            Err(EsError::parsing(why).at_value(key))
+        }
+    }
+}
+
+/// An option of a query that is `true` or `false`, or the text of it; `or` when it is not given.
+pub(crate) fn bool_option(name: &str, body: &J, key: &str, or: bool) -> EsResult<bool> {
+    match body.get(key) {
+        None => Ok(or),
+        Some(J::Bool(b)) => Ok(*b),
+        Some(J::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
+        Some(J::String(s)) => {
+            let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+            Err(EsError::illegal(why).at_value(key))
+        }
         Some(v) => {
             let why = format!("[{name}] unknown token [{}] after [{key}]", token_name(v));
             Err(EsError::parsing(why).at_value(key))
@@ -775,6 +820,7 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
                 Q::TermsSet { terms, .. } => terms.len(),
                 Q::Ids(ids, _) => ids.len(),
                 Q::Listed(l) => l.ids.len(),
+                Q::Runtime { pred, .. } => pred.terms(),
                 _ => 0,
             };
             if n > limits::MAX_TERMS_COUNT {
@@ -1455,7 +1501,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let field = body["field"].as_str().unwrap_or("");
             let kind = body["kind"].as_str().unwrap_or("");
             let rf = crate::runtime::RuntimeField::parse(field, &body["def"])?;
-            let (pred, boost) = crate::runtime::Pred::parse(kind, &body["query"], field)?;
+            let (pred, boost) = crate::runtime::Pred::parse(kind, &body["query"], &rf)?;
             Q::Runtime {
                 field: Arc::new(rf),
                 pred: Arc::new(pred),
@@ -2570,6 +2616,8 @@ pub struct ShardCtx<'a> {
     /// When the work this search is a part of ends (see [`crate::search::until`]): what it found then is of no use, so it
     /// is left at the next segment.
     pub(crate) until: Option<std::time::Instant>,
+    /// What `spans` found of the patterns of the request in the dictionaries of all segments.
+    pub(crate) span_terms: crate::spans::PatternTerms,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
     sparse_kept: rdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
@@ -2774,6 +2822,13 @@ pub(crate) fn half(x: f64) -> f64 {
 /// The numbers a `half_float` field takes for `h`, between these two. (Segments of older versions hold them as given.)
 fn half_around(h: f64) -> (Value, bool, Value, bool) {
     let step = half_step(h);
+    if h == 0.0 {
+        // (what is rounded to a zero keeps its sign)
+        return match h.is_sign_negative() {
+            true => (Value::F64(-step / 2.0), false, Value::F64(-0.0), true),
+            false => (Value::F64(0.0), true, Value::F64(step / 2.0), false),
+        };
+    }
     // (below a power of two they lie closer)
     let inner = match h.abs() {
         a if a > 2f64.powi(-14) && a == 2f64.powi(a.log2().floor() as i32) => step / 2.0,
@@ -2799,6 +2854,8 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
         });
     }
     Ok(match core_value(f, v)? {
+        // (its values are whole numbers of a part, which have one zero)
+        Some(Value::F64(x)) if f.scaling.is_some() => Meaning::One(Value::F64(x + 0.0)),
         Some(Value::F64(h)) if matches!(f.ty, FType::HalfFloat) && h.is_finite() => {
             let (lo, a, hi, b) = half_around(h);
             Meaning::Span(lo, a, hi, b)
@@ -2824,6 +2881,17 @@ fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -
         _ => date,
     };
     crate::datemath::resolve(v, up, opts).map_err(|e| EsError::new(400, "parse_exception", e))
+}
+
+/// Whether a zero of a double column is a value or a bound of the predicate.
+fn of_zero(p: &Pred) -> bool {
+    let zero = |v: &Value| matches!(v, Value::F64(x) if *x == 0.0);
+    match p {
+        Pred::Eq(_, v) => zero(v),
+        Pred::In(_, l) => l.iter().any(zero),
+        Pred::Range { lo, hi, .. } => [lo, hi].into_iter().flatten().any(|b| zero(&b.value)),
+        _ => false,
+    }
 }
 
 /// One predicate for values and spans of one column: the spans that touch are one, and those left are apart.
@@ -2987,6 +3055,8 @@ pub(crate) fn range_pred(
                     ))),
                 },
                 FType::Float | FType::HalfFloat => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
+                // (see `meaning`)
+                t if t.is_numeric() && f.scaling.is_some() => float_value(v).map(|x| Some(Value::F64(x + 0.0))),
                 t if t.is_numeric() => float_value(v).map(|x| Some(Value::F64(x))),
                 _ => Ok(None),
             },
@@ -3124,6 +3194,7 @@ impl<'a> ShardCtx<'a> {
             expanded: Default::default(),
             named: Default::default(),
             until: None,
+            span_terms: Default::default(),
             sparse_kept: Default::default(),
             knn: Default::default(),
             stat_segs: None,
@@ -4004,7 +4075,8 @@ impl<'a> ShardCtx<'a> {
     ) -> EsResult<RoaringBitmap> {
         match mk(f)? {
             Some(p) => {
-                if matches!(p, Pred::Or(_)) {
+                // (the scan of the core takes both zeros for one value)
+                if matches!(p, Pred::Or(_)) || of_zero(&p) {
                     let all = 0..st.seg.rows;
                     if let Some(leaf) = crate::exec::ColLeaf::new(st, Some(Arc::new(p.clone())), None, "terms")? {
                         let mut docs = leaf.window(all)?;
@@ -4201,16 +4273,19 @@ impl<'a> ShardCtx<'a> {
                             docs = Some(RoaringBitmap::new());
                             continue;
                         };
+                        let key = rdb_engine::segbuild::f64_key;
                         let (lo, hi) = (side(lo), side(hi));
+                        let (lo, hi) = (lo.map(|(b, at)| (key(b), at)), hi.map(|(b, at)| (key(b), at)));
                         let dv = st.seg.dv(f.col)?;
-                        let keep = RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize) {
-                            Some(x) => {
-                                lo.is_none_or(|(b, at)| x > b || (at && x == b))
-                                    && hi.is_none_or(|(b, at)| x < b || (at && x == b))
-                            }
-                            None => false,
-                        }))
-                        .unwrap_or_default();
+                        let keep =
+                            RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize).map(key) {
+                                Some(x) => {
+                                    lo.is_none_or(|(b, at)| x > b || (at && x == b))
+                                        && hi.is_none_or(|(b, at)| x < b || (at && x == b))
+                                }
+                                None => false,
+                            }))
+                            .unwrap_or_default();
                         docs = Some(keep);
                         continue;
                     }
@@ -5391,6 +5466,9 @@ impl<'a> ShardCtx<'a> {
         match q {
             Q::QueryString { ast, opts } => {
                 self.query_string(ast, opts)?;
+            }
+            Q::MoreLikeThis(m) => {
+                m.fields(self)?;
             }
             Q::Tolerant { lenient: true, .. } => return Ok(()),
             Q::GeoBox {

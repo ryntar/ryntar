@@ -468,11 +468,8 @@ pub fn render_body(source: &J, params: &J) -> EsResult<J> {
         other => other.to_string(),
     };
     let text = render(&text, params)?;
-    // (`[0],` is 4 bytes of text and 360 in memory)
-    if text.len() > 64 << 10 {
-        crate::memgov::check_room(text.len().saturating_mul(90), "<template>")?;
-    }
-    serde_json::from_str(&text).map_err(|e| {
+    // (as the body of any other search is read: with the memory it takes, whatever the text is)
+    crate::memgov::stoppable(|| serde_json::from_str(&text)).map_err(|e| {
         EsError::x_content(format!(
             "[{}:{}] the rendered template is not JSON: {e}",
             e.line(),

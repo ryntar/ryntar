@@ -882,23 +882,11 @@ impl Classic {
             return Ok((self.boost(node)?, false));
         }
         if c == '/' {
-            self.at += 1;
-            let mut pattern = String::new();
-            loop {
-                match self.peek() {
-                    None => return Err("missing closing [/] of a regular expression".into()),
-                    Some('/') => break,
-                    Some('\\') if self.s.get(self.at + 1) == Some(&'/') => {
-                        pattern.push('/');
-                        self.at += 2;
-                    }
-                    Some(c) => {
-                        pattern.push(c);
-                        self.at += 1;
-                    }
-                }
-            }
-            self.at += 1;
+            let len = crate::qsyntax::regexp_len(&self.s[self.at..]);
+            let len = len.ok_or("missing closing [/] of a regular expression")?;
+            // (as it is written: the syntax of regular expressions knows `\\/`)
+            let pattern = self.s[self.at + 1..self.at + len - 1].iter().collect();
+            self.at += len;
             return Ok((self.boost(Node::Regex { field: f, pattern })?, false));
         }
         // `field:>=10`

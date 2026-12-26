@@ -6312,10 +6312,12 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     }
     let n_jobs = jobs.len();
     crate::memgov::commit();
+    // (the shards end what they began; who asked does not wait longer than it can)
+    let time = crate::search::time_left().map_or(SHARD_OP_TIMEOUT, |t| t.min(SHARD_OP_TIMEOUT));
     let errs: Vec<EsError> = rdb_common::thread::scope(|sc| {
         let hs: Vec<_> = jobs
             .into_iter()
-            .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT))))
+            .map(|(a, b)| sc.spawn(move || n.post_timeout(&a, path, &b, Some(time))))
             .collect();
         hs.into_iter()
             .filter_map(|h| h.join().unwrap_or_else(|_| Err(err500("a shard gave no answer"))).err())
@@ -6348,6 +6350,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
+    let joins = crate::joinagg::rewrite(&n.server, &mut b, &within)?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -6472,6 +6475,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         out["pit_id"] = p["id"].clone();
     }
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
+    crate::joinagg::fill(&n.server, &within, &mut out, &joins)?;
     crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
     let answer = ok(crate::api::with_took_first(out, t0))?;
     if let Some(p) = opened {

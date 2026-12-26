@@ -260,6 +260,7 @@ pub(crate) fn scan(
     let result = crate::memgov::guarded(|| loop {
         check_whole(&page)?;
         crate::memgov::check_search("<by_query>")?;
+        crate::search::check_time("the documents from here on were not looked at")?;
         let mut hits = match page["hits"]["hits"].take() {
             J::Array(hits) => hits,
             _ => Vec::new(),
@@ -306,6 +307,7 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
         s.retries += 1;
         std::thread::sleep(std::time::Duration::from_millis(wait));
         crate::memgov::check_search("<by_query>")?;
+        crate::search::check_time("the rest of a batch found no memory and was not sent again")?;
     }
     let (go_on, full, _) = bulk_once(srv, lines, s, o)?;
     let whole = full.is_empty();
@@ -403,10 +405,10 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
 }
 
-/// A request that ends for want of memory after its first batches is answered with what they did, and why it ended.
+/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended.
 fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
     match ended {
-        Err(e) if e.status == 429 && s.written => {
+        Err(e) if (e.status == 429 || e.typ == "timeout_exception") && s.written => {
             s.failures.push(crate::memgov::unstoppable(|| {
                 let unread = if s.unread {
                     "; the last batch was written, but its documents are not counted here"
