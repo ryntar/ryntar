@@ -2540,6 +2540,9 @@ pub(crate) fn as_read_before(v: &J) -> J {
     J::Object(flat.into_iter().collect())
 }
 
+/// The setting that says that an index is closed.
+pub const CLOSED: &str = "index.verified_before_close";
+
 fn no_doc_values(field: &str) -> EsError {
     EsError::illegal(format!("docvalues not found for index sort field:[{field}]"))
 }
@@ -2639,7 +2642,7 @@ impl Settings {
             let set = self.raw.as_object().into_iter().flatten();
             let fixed = |k: &str| {
                 let of = ["index.number_of_", "index.analysis", "index.sort."];
-                of.iter().any(|f| k.starts_with(f))
+                k == CLOSED || of.iter().any(|f| k.starts_with(f))
             };
             let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && !fixed(k));
             let these: Vec<String> = these.map(|(k, _)| k.clone()).collect();
@@ -2716,6 +2719,11 @@ impl Settings {
         const DEFAULT: u64 = 512 << 20;
         let text = self.journal_setting("flush_threshold_size");
         text.and_then(crate::datastream::byte_size).unwrap_or(DEFAULT)
+    }
+
+    /// Whether the index is closed. (Elasticsearch has the same setting, which only closing and opening change.)
+    pub fn is_closed(&self) -> bool {
+        self.raw.get(CLOSED) == Some(&J::Bool(true))
     }
 
     /// The settings as `GET _settings` shows them; `flat`: with dotted names (`flat_settings=true`).

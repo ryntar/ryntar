@@ -1340,6 +1340,42 @@ fn a_search_ends_with_its_client() {
     drop(c);
     ends(server, "a search whose client has gone");
 
+    // (the same of ES|QL: rows made of rows, functions over long values and text taken apart)
+    let digits = (0..60).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let many = format!(
+        "ROW a = [{digits}], b = [{digits}], c = [{digits}], d = [{digits}], e = [{digits}] | MV_EXPAND a | MV_EXPAND b \
+         | MV_EXPAND c | MV_EXPAND d | MV_EXPAND e"
+    );
+    for end in [
+        "STATS n = COUNT(*)",
+        "EVAL t = REPEAT(\"ab \", 20000), u = LENGTH(REPLACE(t, \"a+b\", \"c\")) | STATS n = SUM(u)",
+        "EVAL t = CONCAT(a::STRING, REPEAT(\" x\", 5000)) | GROK t \"%{NUMBER:n:int} %{GREEDYDATA:g}\" | STATS n = SUM(n)",
+        "EVAL t = CONCAT(a::STRING, REPEAT(\" x\", 5000)) | DISSECT t \"%{n} %{g}\" | STATS n = COUNT(g)",
+    ] {
+        let q = json!({"query": format!("{many} | {end}")});
+        let server = start();
+        let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+        let body = q.to_string();
+        let head = format!(
+            "POST /_query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert!(c.read(&mut [0; 1]).is_err(), "{end}");
+        drop(c);
+        ends(server, end);
+        let server = start();
+        let mut q = q;
+        q["wait_for_completion_timeout"] = json!("1ms");
+        let (st, r) = call(&server, None, "POST", "/_query/async", &q.to_string());
+        assert_eq!((st, &r["is_running"]), (200, &json!(true)), "{r}");
+        let path = format!("/_query/async/{}", r["id"].as_str().unwrap());
+        assert_eq!(call(&server, None, "DELETE", &path, "").0, 200);
+        ends(server, end);
+    }
+
     let server = start();
     assert_eq!(call(&server, None, "GET", "/d/_count", "").1["count"], 20_000);
     server.shutdown().expect("a clean end");

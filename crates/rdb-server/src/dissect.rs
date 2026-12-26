@@ -145,6 +145,17 @@ impl<'p> Dissect<'p> {
         (out.len() == self.keys.len()).then_some(out)
     }
 
+    /// The names a text is taken apart into, each once.
+    pub fn names(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for k in self.keys.iter().filter(|k| k.kind != Kind::Skip) {
+            if !out.iter().any(|n| n == k.name) {
+                out.push(k.name.to_string());
+            }
+        }
+        out
+    }
+
     /// The fields of a match and their values. `between`: what goes between appended parts.
     pub fn fields(&self, text: &str, between: &str) -> Result<Vec<(String, String)>, String> {
         if text.is_empty() {

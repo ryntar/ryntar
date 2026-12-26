@@ -348,7 +348,8 @@ pub(crate) fn stats_with(
         per_shard.iter().for_each(|s| n.add(s));
         let shards = i.shard_count() as u64;
         let s = stats_object(&n, shards, &metrics);
-        let mut entry = json!({"uuid": i.uuid, "health": health_of(i), "status": "open", "primaries": s, "total": s});
+        let mut entry =
+            json!({"uuid": i.uuid, "health": health_of(i), "status": i.state(), "primaries": s, "total": s});
         if level == "shards" {
             let mut by_shard = Map::new();
             for (id, sn) in per_shard.iter().enumerate() {
@@ -506,10 +507,11 @@ pub fn resolve_index(srv: &Server, expr: &str, req: &Request) -> EsResult<Respon
         if !aliases.is_empty() {
             e["aliases"] = json!(aliases);
         }
-        e["attributes"] = if i.is_hidden() {
-            json!(["hidden", "open"])
-        } else {
-            json!(["open"])
+        let state = if i.is_closed() { "closed" } else { "open" };
+        e["attributes"] = match i.is_hidden() {
+            true if i.is_closed() => json!([state, "hidden"]),
+            true => json!(["hidden", state]),
+            false => json!([state]),
         };
         let all = cat.meta.get(crate::datastream::SECTION).into_iter().flatten();
         let mut stream = all.filter(|(_, d)| d["indices"].as_array().is_some_and(|l| l.iter().any(|x| x == name)));
@@ -780,7 +782,15 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
         out.insert("master_node".into(), json!(node));
     }
     if wanted("blocks") {
-        out.insert("blocks".into(), json!({}));
+        let of = list.iter().map(|i| (i.name.as_str(), i.blocks_shown()));
+        let set: Map<String, J> = (of.filter(|(_, b)| !b.is_empty()))
+            .map(|(n, b)| (n.to_string(), J::Object(b)))
+            .collect();
+        let blocks = match set.is_empty() {
+            true => json!({}),
+            false => json!({"indices": set}),
+        };
+        out.insert("blocks".into(), blocks);
     }
     if wanted("nodes") {
         out.insert("nodes".into(), json!({ node: node_brief(srv) }));
@@ -800,7 +810,7 @@ pub fn cluster_state(srv: &Server, req: &Request, metrics: Option<&str>, expr: O
                 json!({
                     "version": 1, "mapping_version": 1, "settings_version": 1, "aliases_version": 1,
                     "routing_num_shards": crate::util::routing_num_shards(i.shard_count()),
-                    "state": "open", "settings": settings,
+                    "state": i.state(), "settings": settings,
                     "mappings": {"_doc": i.mapping().to_json()},
                     "aliases": aliases,
                     "primary_terms": (0..i.shard_count()).map(|s| (s.to_string(), json!(crate::index::PRIMARY_TERM))).collect::<Map<String, J>>(),

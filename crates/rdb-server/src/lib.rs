@@ -67,6 +67,7 @@ mod analysis_files;
 #[cfg(test)]
 mod anatests;
 mod api;
+mod appprivs;
 mod asyncs;
 mod auth;
 mod brstem;
@@ -95,6 +96,8 @@ mod embed;
 mod eql;
 mod error;
 mod esql;
+#[cfg(test)]
+mod esql_tests;
 mod exec;
 mod expandrep;
 mod fielddata;
@@ -132,6 +135,7 @@ mod journal;
 mod journal_tests;
 mod jsheap;
 mod jsonin;
+mod kql;
 mod kstem;
 mod kuromoji;
 mod kvglue;
@@ -159,6 +163,9 @@ mod new_functions_tests;
 mod nori;
 mod objstore;
 mod obs;
+mod openclose;
+#[cfg(test)]
+mod openclose_tests;
 #[cfg(test)]
 mod oracle;
 mod painless;
@@ -169,6 +176,7 @@ mod pipeline;
 mod pools;
 mod present;
 mod pretty;
+mod profiles;
 mod qmem;
 mod qrules;
 mod qsyntax;
@@ -192,6 +200,7 @@ mod script;
 mod scriptdoc;
 mod search;
 mod searchapp;
+mod secquery;
 mod segparts;
 mod settings;
 #[cfg(test)]

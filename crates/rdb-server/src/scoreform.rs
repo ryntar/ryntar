@@ -796,7 +796,10 @@ impl ShardCtx<'_> {
                 }
                 // (a clause on a text field has no value that the field cannot hold)
                 let keep = |c: Q| -> Q {
-                    let text = |f: &str| self.mapping.get(f).is_some_and(|f| f.ty.is_text());
+                    let text = |f: &str| {
+                        let f = self.mapping.get(f).filter(|f| f.ty.is_text());
+                        f.is_some_and(|f| !crate::ip::disabled(f, "index"))
+                    };
                     if !*lenient || c.searched_field().is_some_and(text) {
                         return c;
                     }

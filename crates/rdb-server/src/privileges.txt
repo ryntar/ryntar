@@ -98,3 +98,70 @@ C read_slm: manage_data_stream_global_retention monitor_data_stream_global_reten
 C transport_client: manage_data_stream_global_retention monitor_data_stream_global_retention none transport_client
 C write_connector_secrets: manage_data_stream_global_retention monitor_data_stream_global_retention none write_connector_secrets
 C write_fleet_secrets: manage_data_stream_global_retention monitor_data_stream_global_retention none write_fleet_secrets
+c all: cluster:* indices:admin/template/* indices:admin/index_template/*
+c cancel_task: cluster:admin/tasks/cancel*
+c clone_api_key: cluster:admin/xpack/security/api_key/clone*
+c create_snapshot: cluster:admin/snapshot/status*
+c grant_api_key: cluster:admin/xpack/security/api_key/grant*
+c manage: cluster:monitor* cluster:internal* cluster:admin/idp* cluster:admin/ilm* cluster:admin/slm* cluster:admin/esql* cluster:admin/fleet* cluster:admin/nodes* cluster:admin/tasks* cluster:admin/ingest* cluster:admin/script* cluster:admin/analyze* cluster:admin/indices* cluster:admin/reindex* cluster:admin/reroute* cluster:admin/streams* cluster:admin/features* cluster:admin/logstash* cluster:admin/settings* cluster:admin/shutdown* cluster:admin/snapshot* cluster:admin/synonyms* cluster:admin/xpack/ml* cluster:admin/migration* cluster:admin/transform* cluster:admin/xpack/ccr* indices:admin/template/* cluster:admin/bootstrap/* cluster:admin/encryption* cluster:admin/persistent* cluster:admin/repository* cluster:admin/serverless* cluster:admin/autoscaling* cluster:admin/data_frame/* cluster:admin/deprecation* cluster:admin/xpack/enrich* cluster:admin/xpack/rollup* cluster:admin/desired_nodes* cluster:admin/synonym_rules* cluster:admin/voting_config* cluster:admin/xpack/license* cluster:admin/xpack/watcher* cluster:admin/desired_balance* cluster:admin/project_routing* cluster:admin/xpack/connector* cluster:admin/xpack/inference* indices:admin/index_template/* cluster:admin/xpack/monitoring* cluster:admin/xpack/application* cluster:admin/xpack/deprecation* cluster:admin/xpack/query_rules* cluster:admin/component_template* cluster:admin/migrate_to_data_tiers* cluster:admin/xpack/searchable_snapshots*
+c manage_api_key: cluster:admin/xpack/security/api_key/*
+c manage_autoscaling: cluster:admin/autoscaling/*
+c manage_behavioral_analytics: cluster:admin/xpack/application/analytics/*
+c manage_ccr: cluster:admin/xpack/ccr/*
+c manage_connector: cluster:admin/xpack/connector/get* cluster:admin/xpack/connector/put* cluster:admin/xpack/connector/list* cluster:admin/xpack/connector/post* cluster:admin/xpack/connector/delete* cluster:admin/xpack/connector/sync_job* cluster:admin/xpack/connector/secret/get/* cluster:admin/xpack/connector/secret/put/* cluster:admin/xpack/connector/update_name* cluster:admin/xpack/connector/secret/post/* cluster:admin/xpack/connector/update_error* cluster:admin/xpack/connector/update_native* cluster:admin/xpack/connector/update_status* cluster:admin/xpack/connector/secret/delete/* cluster:admin/xpack/connector/update_features* cluster:admin/xpack/connector/update_pipeline* cluster:admin/xpack/connector/update_filtering* cluster:admin/xpack/connector/update_last_seen* cluster:admin/xpack/connector/update_api_key_id* cluster:admin/xpack/connector/update_index_name* cluster:admin/xpack/connector/update_scheduling* cluster:admin/xpack/connector/update_service_type* cluster:admin/xpack/connector/update_configuration* cluster:admin/xpack/connector/update_last_sync_stats*
+c manage_data_frame_transforms: cluster:admin/transform/* cluster:admin/data_frame/* cluster:monitor/transform/* cluster:monitor/data_frame/*
+c manage_enrich: cluster:admin/xpack/enrich/* cluster:monitor/xpack/enrich/*
+c manage_ilm: cluster:admin/ilm/*
+c manage_index_templates: indices:admin/template/* indices:admin/index_template/* cluster:admin/component_template/*
+c manage_inference: cluster:admin/xpack/inference/* cluster:monitor/xpack/inference*
+c manage_ingest_pipelines: cluster:admin/ingest/pipeline/*
+c manage_logstash_pipelines: cluster:admin/logstash/pipeline/*
+c manage_ml: cluster:admin/xpack/ml/* cluster:monitor/xpack/ml/*
+c manage_oidc: cluster:admin/xpack/security/oidc/*
+c manage_pipeline: cluster:admin/ingest/pipeline/*
+c manage_reindex: cluster:admin/reindex/* cluster:monitor/reindex/*
+c manage_rollup: cluster:admin/xpack/rollup/* cluster:monitor/xpack/rollup/*
+c manage_saml: cluster:admin/xpack/security/saml/*
+c manage_search_application: cluster:admin/xpack/application/search_application/*
+c manage_search_query_rules: cluster:admin/xpack/query_rules/*
+c manage_search_synonyms: cluster:admin/synonyms/* cluster:admin/synonym_rules/* cluster:admin/synonyms_sets/*
+c manage_security: cluster:admin/xpack/security/oidc* cluster:admin/xpack/security/role* cluster:admin/xpack/security/saml* cluster:admin/xpack/security/user* cluster:admin/xpack/security/cache* cluster:admin/xpack/security/realm* cluster:admin/xpack/security/token* cluster:admin/xpack/security/enroll* cluster:admin/xpack/security/api_key* cluster:admin/xpack/security/profile* cluster:admin/xpack/security/settings* cluster:admin/xpack/security/privilege* cluster:admin/xpack/security/cross_cluster* cluster:admin/xpack/security/delegate_pki/* cluster:admin/xpack/security/service_account*
+c manage_service_account: cluster:admin/xpack/security/service_account/*
+c manage_slm: cluster:admin/slm/*
+c manage_token: cluster:admin/xpack/security/token/*
+c manage_transform: cluster:admin/transform/* cluster:admin/data_frame/* cluster:monitor/transform/* cluster:monitor/data_frame/*
+c manage_user_profile: cluster:admin/xpack/security/profile/*
+c manage_watcher: cluster:admin/xpack/watcher/* cluster:monitor/xpack/watcher/*
+c monitor: cluster:monitor/*
+c monitor_data_frame_transforms: cluster:monitor/transform/* cluster:monitor/data_frame/*
+c monitor_enrich: cluster:monitor/xpack/enrich/*
+c monitor_esql: cluster:monitor/xpack/esql/*
+c monitor_inference: cluster:monitor/xpack/inference*
+c monitor_ml: cluster:monitor/xpack/ml/*
+c monitor_reindex: cluster:monitor/reindex/*
+c monitor_rollup: cluster:monitor/xpack/rollup/*
+c monitor_snapshot: cluster:admin/snapshot/status*
+c monitor_stats: cluster:monitor/stats*
+c monitor_text_structure: cluster:monitor/text_structure/*
+c monitor_transform: cluster:monitor/transform/* cluster:monitor/data_frame/*
+c monitor_watcher: cluster:monitor/xpack/watcher/*
+c read_security: cluster:admin/xpack/security/service_account/credential/get*
+i all: indices:*
+i create: indices:data/write/bulk* indices:data/write/index* indices:data/write/otlp/* indices:data/write/prometheus/* indices:data/write/simulate/bulk*
+i create_doc: indices:data/write/bulk* indices:data/write/otlp/* indices:data/write/prometheus/* indices:data/write/simulate/bulk*
+i cross_cluster_replication: indices:monitor/stats* indices:admin/seq_no/add_retention_lease* indices:data/read/xpack/ccr/shard_changes* indices:admin/seq_no/renew_retention_lease* indices:admin/seq_no/remove_retention_lease*
+i cross_cluster_replication_internal: indices:internal/admin/ccr/restore/session/put* indices:internal/admin/ccr/restore/session/clear* indices:internal/admin/ccr/restore/file_chunk/get*
+i delete: indices:data/write/bulk* indices:data/write/delete*
+i index: indices:data/write/bulk* indices:data/write/index* indices:data/write/otlp/* indices:data/write/update* indices:data/write/prometheus/* indices:data/write/simulate/bulk*
+i maintenance: indices:admin/flush* indices:admin/refresh* indices:admin/forcemerge*
+i manage: indices:admin/* indices:monitor/* indices:data/read/field_caps* indices:data/read/xpack/rollup/get/index/caps*
+i manage_data_stream_lifecycle: indices:admin/data_stream/lifecycle/*
+i manage_dataset: indices:admin/esql/dataset/*
+i manage_follow_index: indices:admin/close*
+i manage_ilm: indices:admin/ilm/*
+i manage_leader_index: indices:admin/xpack/ccr/forget_follower*
+i manage_view: indices:admin/esql/view*
+i monitor: indices:monitor/*
+i read: indices:data/read/*
+i view_index_metadata: indices:admin/validate/query* indices:data/read/field_caps* indices:admin/mappings/fields/get* indices:monitor/transform/checkpoint* indices:data/read/xpack/rollup/get/index/caps*
+i write: indices:data/write/*

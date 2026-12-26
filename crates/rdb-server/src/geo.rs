@@ -1776,7 +1776,7 @@ impl TileRows {
     /// The north edge of row `y` (its south edge is the north edge of row `y + 1`).
     fn north(&self, y: u32) -> f64 {
         let n = std::f64::consts::PI * (1.0 - 2.0 * y as f64 / self.tiles as f64);
-        n.sinh().atan().to_degrees()
+        libm::atan(libm::sinh(n)) * (180.0 / std::f64::consts::PI)
     }
 
     #[inline]
@@ -1808,7 +1808,7 @@ pub fn tile_rect(zoom: u32, x: u32, y: u32) -> (f64, f64, f64, f64) {
     let tiles = (1u64 << zoom) as f64;
     let lat = |y: u32| {
         let n = std::f64::consts::PI - 2.0 * std::f64::consts::PI * y as f64 / tiles;
-        n.sinh().atan().to_degrees()
+        libm::atan(libm::sinh(n)) * (180.0 / std::f64::consts::PI)
     };
     let lon = |x: u32| x as f64 / tiles * 360.0 - 180.0;
     (lat(y), lon(x), lat(y + 1), lon(x + 1))

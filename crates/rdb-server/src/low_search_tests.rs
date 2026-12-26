@@ -461,6 +461,8 @@ fn conversions_of_esql_that_fail_give_null_and_a_warning() {
             .iter()
             .filter(|(k, _)| k == "Warning")
             .map(|x| x.1.clone())
+            // (told of every query that has no `LIMIT`, as by Elasticsearch)
+            .filter(|w| !w.contains("No limit defined"))
             .collect();
         (v["values"][0].clone(), w, v["documents_found"].clone())
     };

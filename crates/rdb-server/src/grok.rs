@@ -263,6 +263,19 @@ impl Grok {
         Ok(g)
     }
 
+    /// The fields the pattern gives, with the types it names.
+    pub fn fields(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.captures.iter().map(|c| (c.field.as_str(), c.typ.as_deref()))
+    }
+
+    /// The texts a match of `text` sets, each with its field and type, in capture order; `None` when it does not match.
+    pub fn texts<'t>(&self, text: &'t str) -> Option<Vec<(&str, Option<&str>, &'t str)>> {
+        let m = self.re.get().captures(text)?;
+        let of = |c: &'_ Capture| m.name(&c.group).map(|v| v.as_str());
+        let all = (self.captures.iter()).filter_map(|c| Some((c.field.as_str(), c.typ.as_deref(), of(c)?)));
+        Some(all.collect())
+    }
+
     /// The fields a match of `text` sets, in capture order; `None` when it does not match.
     pub fn captures(&self, text: &str) -> Option<Vec<(String, J)>> {
         let re = self.re.get();

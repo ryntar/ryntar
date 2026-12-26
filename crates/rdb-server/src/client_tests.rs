@@ -723,9 +723,8 @@ fn a_query_language_request_of_a_client() {
         json!({"r": {"gte": "2026-01-01"}}),
     );
     assert_eq!(call(&s, "POST", "/_query", q).0, 400);
-    // (which zone a text is read in is not known)
     let q = json!({"query": "FROM d | WHERE at < \"2026-01-01\"", "time_zone": "Asia/Bishkek"});
-    assert_eq!(call(&s, "POST", "/_query", q).0, 400);
+    assert_eq!(call(&s, "POST", "/_query", q).0, 200);
     let q = json!({"query": "FROM d | WHERE at < \"2026-01-01\"", "time_zone": "UTC"});
     assert_eq!(call(&s, "POST", "/_query", q).0, 200);
     for wrong in [json!({"time_zone": "Nope/X"}), json!({"settings": {"nope": 1}})] {

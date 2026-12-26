@@ -103,13 +103,13 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
 | tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
 | a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. `_tasks/_cancel` is not there |
-| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends, and are lost on restart; a search shows its result when it is done, not in parts |
+| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
-| ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
+| ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
 
 ## Indexes and mappings
 
@@ -117,6 +117,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `metadata` as settings and through `PUT/DELETE <index>/_block/<block>`, with Elasticsearch's
   `cluster_block_exception` on document writes, mapping and settings changes, metadata reads and index deletion.
   The `read` block is refused.
+* `POST <index>/_close` and `_open`, with the answers and errors of Elasticsearch: no document of a closed index is read
+  or written (400 `index_closed_exception`; 403 `cluster_block_exception` for `_update`, `_query` and `_eql`), wildcards
+  leave it out unless `expand_wildcards` has `closed`, scrolls and points in time on it end. Its definition can be read
+  and changed, static settings such as `codec` too, but not `index.analysis.*` (400). That it is closed is a setting
+  (`index.verified_before_close`), so it lasts over restarts and is known to every node of a cluster. An index cannot be
+  closed while a node older than 1.4.0 is in the cluster (400); one that comes back later gets no copy of a closed index and
+  answers nothing from the one it had. A closed index stays in memory as an open one does: closing frees nothing. `wait_for_active_shards` is
+  taken and not waited for;
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
@@ -127,7 +135,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   (see below), field `alias`; dotted fields and objects; `_mapping` prints the declared types and parameters
   back;
 * an empty string in a numeric field is a null, as in ES (no value, or the `null_value`)
-* field parameters: `null_value`, `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
+* field parameters: `null_value` (a multi-field has its own), `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
   `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
   like are kept and printed but do not change behaviour. So are `norms`, `similarity` and `index_options` of `text`
@@ -188,7 +196,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
   private and ill-typed ones are 400, and so are those an open index cannot change (`?reopen=true` allows the static ones,
-  but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
+  and so does a closed index; but not `analysis` and `similarity`). A setting that is taken and has no effect here is still possible. Not
   supported, 400: a `similarity` other than BM25 with its default parameters, `char_filter` of a normalizer.
   `preserve_existing` is not read;
 * sharding: `_id` → shard via murmur3 as in ES 9.5.7; results do not depend on the number of shards where they do not
@@ -215,7 +223,7 @@ and their `_cleanup` and deletions leave them where they are. A snapshot is not 
 | `GET /_snapshot/{repo}/{snapshot}` | names, lists, wildcards, exclusions, `_all`, `_current`, several repositories; `verbose`, `ignore_unavailable`, `index_names`, `index_details`, `include_repository`, `sort`, `order`, `size`, `offset`, `after`, `from_sort_value`, `slm_policy_filter`, `state` | `index_details` counts ryntar's files and segments |
 | `_status` | `/_snapshot/_status`, `/_snapshot/{repo}/_status`, `/_snapshot/{repo}/{snapshot}/_status`, `ignore_unavailable` | files and sizes are those of ryntar's segments |
 | `DELETE /_snapshot/{repo}/{snapshot}` | names, lists, wildcards; a running snapshot is aborted | |
-| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index cannot be restored over (there are no closed indices) |
+| `_restore` | `wait_for_completion`, `indices`, `ignore_unavailable`, `rename_pattern`, `rename_replacement`, `include_aliases`, `include_global_state`, `partial`, `index_settings`, `ignore_index_settings` | `rename_pattern` with look-around or backreferences, changes of `index.sort.*` and `index.analysis.*`: refused. Data streams: refused in cluster mode. A closed index of the same number of shards is replaced, and is open then; it gets a new `uuid` |
 | `_clone`, `_mount`, `_slm/*` | | refused |
 
 * A restored index appears when all of it is there. Without `wait_for_completion` the answer is `accepted` after the
@@ -341,8 +349,12 @@ nothing for a broken pattern.
 one is refused. Without a default field a word is searched in every field it can be a value of; a pattern of some
 fields (`price*`) is an error for a value that one of them cannot hold, unless the query is `lenient`. A word the
 analyzer drops is no clause. A syntax error is 400 `query_shard_exception`. `analyze_wildcard`, `rewrite` and
-`fuzzy_rewrite` are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
+`fuzzy_rewrite` (a name there is) are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
 normalizer (keyword), they are not analyzed.
+
+`kql`: the language of Kibana's search box (`field:value`, `field:(a or b)`, ranges, `*`, `nested:{ .. }`, names with
+patterns), with `case_insensitive`, `time_zone`, `default_field`, `boost`; `and` and `or` bind alike, as there. A syntax
+error is 400 `query_shard_exception`.
 
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`, read as Lucene's
 `SimpleQueryParser` reads them; `fields`, `default_operator`, `analyzer`, `flags`, `lenient`, `minimum_should_match`,
@@ -921,29 +933,62 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 ## ES|QL
 
-`POST /_query` (and `GET`) runs a subset of ES|QL, enough for the Rally `geopoint` track. Commands: `FROM`, `ROW`,
-`WHERE`, `EVAL`, `STATS ... BY`, `SORT`, `LIMIT`, `KEEP`, `DROP`; others answer an explicit unsupported error.
-Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`, `TO_GEOHEX`, `TO_DOUBLE`, `TO_LONG`,
-`TO_INTEGER`, `TO_BOOLEAN`, `TO_DATETIME`, `TO_IP`, `TO_VERSION`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
-`ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
-`MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
-name gets ES's "did you mean" suggestions. A conversion or an operation that fails for a value gives null and a `Warning`
-header, each text once. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
-Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
+`POST /_query`, `POST /_query/async` and views (`_query/view/{name}`). The language is that of 9.5.7: the answers, the
+warnings and the texts of the errors were compared with a real one, function by function over the types, with null and
+with several values (some 4,700 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
 
-`WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
-`geo_grid`), and every row is then checked again; rows are read in pages from `_source`, so `LIMIT` stops early,
-`STATS` aggregates in a hash table and `SORT` + `LIMIT` keeps a top-n. A query without a `LIMIT` gives 1,000 rows, one
-with it 10,000 at most; a `LIMIT` before other commands takes as many as it says. Fields are read as they are indexed
-(`null_value`, `ignore_above`, normalizer, `copy_to`, precision of the type), multi-fields too: `keyword`, `text`,
-numbers with `unsigned_long`, `boolean`, `date`, `date_nanos` (milliseconds), `ip`, `version`, `geo_point`, `geo_shape`.
-A query that uses a `flattened`, `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field
-of which documents have values, or a field with several values in a document, is refused; name the others with `KEEP`. Types Elasticsearch does not read
-either have the type `unsupported` and null. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
-this server's own counts. `time_zone` (dates are printed in it; a query that would read one from a text is refused),
-`drop_null_columns`, `include_execution_metadata` and `POST /_query/async` are taken. Not supported: a `format` other
-than json, `params`, `profile`. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
-slow: the full `geopoint` corpus (60M documents) was not run.
+* Commands: `FROM` with `METADATA` and patterns, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS ... BY` with a `WHERE` of
+  every aggregate, `INLINE STATS`, `SORT`, `LIMIT` (`BY` too), `KEEP`, `DROP`, `RENAME`, `MV_EXPAND`, `DISSECT`, `GROK`;
+  `SET time_zone`.
+* `params`: by position (`?`, `?1`), by name (`?name`), and `??name` for names of fields and functions.
+* Functions: of numbers, texts, dates (with spans of time, `NOW`, `DATE_TRUNC`, `BUCKET` by a span or by a number of
+  buckets), addresses, versions, several values (`MV_*`), ranges of dates, conditions (`CASE`, `COALESCE`,
+  `GREATEST`, ...), `JSON_EXTRACT`, `FIELD_EXTRACT`, hashes, conversions (`::` too), and geo (`ST_*`, `TO_GEO*`).
+  Aggregates: `COUNT`, `COUNT_DISTINCT`, `MIN`, `MAX`, `SUM`, `AVG`, `MEDIAN`, `MEDIAN_ABSOLUTE_DEVIATION`,
+  `PERCENTILE`, `STD_DEV`, `VARIANCE`, `WEIGHTED_AVG`, `VALUES`, `TOP`, `FIRST`, `LAST`, `EARLIEST`, `LATEST`, `SAMPLE`,
+  `PRESENT`, `ABSENT`, `ST_CENTROID_AGG`, `ST_EXTENT_AGG`. A name nobody knows gets the "did you mean" of Elasticsearch.
+* Full text: `MATCH`, `field:"text"`, `MATCH_PHRASE`, `QSTR`, `KQL` with their options, `METADATA _score` and `SCORE()`,
+  in the places Elasticsearch allows (`WHERE`, the `WHERE` of an aggregate, `EVAL` within `SCORE`) and with its scores.
+  They are searches of the index (the queries of `_search`), also within `OR` and beside other functions; `MATCH` of a
+  column that no index has compares the values. The scores are those of each shard, as in a search.
+* Views and indices together in `FROM`, with the columns of all of them; a view that does not fit the others is refused
+  with the text of Elasticsearch.
+* Several values of a field: a function gives null and a warning, `STATS ... BY` puts the row into the group of each.
+* Fields: `keyword`, `constant_keyword`, `wildcard`, `text`, numbers with `unsigned_long` and `scaled_float`, `boolean`,
+  `date`, `date_nanos`, `ip`, `version`, `geo_point`, `geo_shape`, `flattened`, as they are indexed (`null_value`,
+  `ignore_above`, normalizer, `copy_to`, precision of the type). A field that has another type in another index has to be
+  converted, as in Elasticsearch. Types Elasticsearch does not read either are `unsupported` and null.
+
+Refused with 400, never answered in another way:
+
+* full text over a view together with others, when another command than `WHERE` and `SORT` is before it; full text for
+  scores and within conditions as long as a node older than 1.4 is in the cluster;
+* `ENRICH`, `LOOKUP JOIN`, `FORK`, `FUSE`, `SAMPLE` as a command, `CHANGE_POINT`, `RERANK`, `COMPLETION`, `URI_PARTS`,
+  `REGISTERED_DOMAIN`, `USER_AGENT`, `IP_LOCATION`, `TS` and the functions of time series, `CATEGORIZE`, `DECAY`,
+  `CHUNK`, `SPARKLINE`;
+* subqueries in `FROM` and `IN`;
+* a query that reads a `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field of which
+  documents have values: name the other fields with `KEEP`;
+* a `format` other than json, `profile`, `SET unmapped_fields` other than the default, `approximation`, months and days
+  in another language than English.
+
+Known differences: a `text` field that was added to the mapping after a document finds it by its words (they are
+indexed from `_source`; Elasticsearch indexes only what comes later); the score of a key of a `flattened` field counts
+the documents with that key, not those with any; what is similar to an unknown name is looked for among all fields, not
+only those the query names; of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
+`SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need
+a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) answer here; the statistics
+(`documents_found`, `cpu_nanos`, ...) are counts of this server.
+
+How it runs: conditions the index can answer are part of the search. The rows
+are read from doc values on the nodes of the shards, whatever index, alias or number of nodes; only a column that has
+none (a plain `text`, `geo_shape`, a field with `doc_values: false`) is read from `_source`, and only that one.
+1M log rows on one Mac: groups, percentiles and sorts take 0.12-0.4 s on one server, 0.16-0.2 s on three nodes with three
+shards (4.0-4.4 s when the rows came from `_source`), the same through a filtered alias; with one `text` column 1.35 s and
+0.9 s. `COUNT(*)` alone reads nothing on one server without a filter; elsewhere it counts the rows, 0.1 s here. Groups are kept in memory that counts
+against the limit of searches (refused beyond it, as for aggregations), and a query can be cancelled as a task. A
+query without a `LIMIT` gives 1,000 rows, one with it 10,000 at most; a `LIMIT` before other commands takes as many as
+it says. The full `geopoint` corpus of Rally (60M documents) was not run.
 
 ## Rally
 

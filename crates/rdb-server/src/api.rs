@@ -721,7 +721,7 @@ pub(crate) fn may_end(req: &Request) -> bool {
     match parts.as_slice() {
         ["_internal", "shard", what] => matches!(
             *what,
-            "query" | "dfs" | "fetch" | "suggest" | "numbers" | "segments" | "textstats" | "get"
+            "query" | "dfs" | "fetch" | "rows" | "suggest" | "numbers" | "segments" | "textstats" | "get"
         ),
         ["_internal", ..] => false,
         _ => true,
@@ -775,7 +775,7 @@ fn ends_with_its_client(req: &Request) -> bool {
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
-        ["_internal", "shard", "query" | "fetch" | "dfs" | "suggest"] => true,
+        ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
         _ => false,
     }
 }
@@ -967,13 +967,14 @@ pub(crate) fn alias_name_taken(name: &str) -> EsError {
     EsError::new(
         400,
         "invalid_alias_name_exception",
-        format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
+        format!("Invalid alias name [{name}]: an index, data stream, ESQL view, or ESQL dataset exists with the same name as the alias"),
     )
 }
 
-/// An alias has the name of no index and no data stream: the index would hide it.
+/// An alias has the name of no index, no data stream and no view: the index would hide it.
 pub(crate) fn check_alias_name(cat: &Catalog, name: &str) -> EsResult<()> {
-    if cat.indices.contains_key(name) || crate::datastream::is_in(&cat.meta, name) {
+    let taken = |is_in: fn(&crate::index::MetaDocs, &str) -> bool| is_in(&cat.meta, name);
+    if cat.indices.contains_key(name) || taken(crate::datastream::is_in) || taken(crate::esql::view::is_in) {
         return Err(alias_name_taken(name));
     }
     valid_alias_name(name)?;
@@ -1048,6 +1049,29 @@ pub(crate) fn check_block_names(expr: &str) -> EsResult<()> {
         return Err(EsError::illegal("Wildcard expressions or all indices are not allowed"));
     }
     Ok(())
+}
+
+/// Whether none of what a context reads was closed since.
+fn all_open(targets: &[Target]) -> bool {
+    !targets.iter().any(|t| t.index.is_closed())
+}
+
+/// The indices a block is set for or taken from, and what is told of each: a closed one keeps the blocks it has.
+pub(crate) fn blocked_each(mut list: Vec<Arc<Index>>, on: bool) -> (Vec<Arc<Index>>, Vec<J>) {
+    let told = |i: &Arc<Index>| match on {
+        true => json!({"name": i.name, "blocked": true}),
+        false if i.is_closed() => {
+            let mut e = EsError::index_closed(&i.name, &i.uuid).to_json();
+            if let Some(o) = e.as_object_mut() {
+                o.remove("status");
+            }
+            json!({"name": i.name, "exception": e})
+        }
+        false => json!({"name": i.name, "unblocked": true}),
+    };
+    let out = list.iter().map(told).collect();
+    list.retain(|i| on || !i.is_closed());
+    (list, out)
 }
 
 /// The answer to a block of no index at all.
@@ -1865,6 +1889,10 @@ impl Server {
             ("GET", ["_settings"]) => self.get_settings(req, "_all"),
             ("PUT", [idx, "_settings"]) => self.put_settings(idx, req),
             ("POST" | "GET", [idx, "_reload_search_analyzers"]) => self.reload_analyzers(idx),
+            ("POST", ["_close"]) => crate::openclose::route(self, req, None, true),
+            ("POST", ["_open"]) => crate::openclose::route(self, req, None, false),
+            ("POST", [idx, "_close"]) => crate::openclose::route(self, req, Some(idx), true),
+            ("POST", [idx, "_open"]) => crate::openclose::route(self, req, Some(idx), false),
             ("PUT", [idx, "_block", block]) => self.set_block(idx, block, true),
             ("DELETE", [idx, "_block", block]) => self.set_block(idx, block, false),
             ("PUT" | "POST", [idx, "_doc", id]) => self.index_one(req, idx, Some(id), false),
@@ -1902,8 +1930,13 @@ impl Server {
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate_index(name)?),
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),
-            ("POST" | "GET", [target, "_eql", "search"]) => ok(crate::eql::in_time(self, target, &body_json(req)?)?),
-            ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req),
+            ("POST" | "GET", [target, "_eql", "search"]) => {
+                let found = crate::eql::in_time(self, target, &body_json(req)?);
+                ok(found.map_err(EsError::closed_is_a_block)?)
+            }
+            (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
+            (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
+            ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req).map_err(EsError::closed_is_a_block),
             ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req.param("format")),
             (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
             ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
@@ -1972,6 +2005,7 @@ impl Server {
                     [.., "_search" | "_count" | "_msearch" | "_mget" | "_field_caps" | "_validate"] => {
                         Some("GET, POST")
                     }
+                    [i, "_close" | "_open"] if !i.starts_with('_') => Some("POST"),
                     _ => None,
                 };
                 let (status, error) = match allowed {
@@ -2007,8 +2041,8 @@ impl Server {
                 "number": self.conf.version,
                 "build_flavor": "default",
                 "build_type": "ryntar",
-                "build_hash": "ryntar",
-                "build_date": "2026-12-01T00:00:00.000Z",
+                "build_hash": BUILD_HASH,
+                "build_date": BUILD_DATE,
                 "build_snapshot": false,
                 "lucene_version": "10.5.2",
                 "minimum_wire_compatibility_version": "8.19.0",
@@ -2087,18 +2121,21 @@ impl Server {
             let bytes: u64 = numbers.iter().map(|n| n.bytes).sum();
             let deleted: u64 = numbers.iter().map(|n| n.deleted).sum();
             let size = crate::cat::size(bytes);
+            // (of a closed one nothing is told but that it is there)
+            let open = !i.is_closed();
+            let told = |c: crate::cat::Cell| -> crate::cat::Cell { open.then_some(c).into() };
             rows.push(vec![
                 i.health().into(),
-                "open".into(),
+                i.state().into(),
                 i.name.clone().into(),
                 i.uuid.clone().into(),
                 i.shard_count().to_string().into(),
                 reps.to_string().into(),
-                i.doc_count().to_string().into(),
-                deleted.to_string().into(),
-                size.clone(),
-                size.clone(),
-                size,
+                told(i.doc_count().to_string().into()),
+                told(deleted.to_string().into()),
+                told(size.clone()),
+                told(size.clone()),
+                told(size),
             ]);
         }
         rows.sort_by(|a, b| a[2].cmp(&b[2]));
@@ -2411,7 +2448,10 @@ impl Server {
             Some(n) => {
                 // (all of them are written: only over those the change was made from, or that of another would be lost)
                 let known = n.masters_know(2);
+                // (those of this node one after another; what is left are changes through other nodes)
+                let _turn = n.templates_turn.wait();
                 for left in (0..50).rev() {
+                    crate::util::in_time();
                     let state = n.sm.get();
                     let before = &state.templates;
                     let t = guarded_reading(|| {
@@ -2850,6 +2890,7 @@ impl Server {
                     format!("Invalid index name [{name}], already exists as alias"),
                 ));
             }
+            crate::esql::view::name_taken(&cat.meta, name)?;
             if crate::datastream::is_in(&cat.meta, name) {
                 return Err(crate::datastream::name_taken(&format!(
                     "data stream [{name}] conflicts with index"
@@ -3242,8 +3283,7 @@ impl Server {
         if list.is_empty() {
             return no_blocks(on);
         }
-        let done = if on { "blocked" } else { "unblocked" };
-        let out: Vec<J> = list.iter().map(|i| json!({"name": i.name, done: true})).collect();
+        let (list, out) = blocked_each(list, on);
         let answer = match on {
             true => ok(json!({"acknowledged": true, "shards_acknowledged": true, "indices": out}))?,
             false => ok(json!({"acknowledged": true, "indices": out}))?,
@@ -3323,6 +3363,11 @@ impl Server {
                 Default::default()
             },
         })
+    }
+
+    /// The shards that a search of `expr` looks at: an alias may stand for some of an index only.
+    pub(crate) fn routed_targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
+        self.route_targets(expr, req, self.targets(expr, req)?)
     }
 
     fn route_targets(&self, expr: &str, req: &Request, targets: Vec<Target>) -> EsResult<Vec<Target>> {
@@ -4756,7 +4801,7 @@ impl Server {
         Self::check_id(Some(id))?;
         let cas = Self::cas_param(req, "update", Some(id))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
-        let index = self.write_target(idx)?;
+        let index = self.write_target(idx).map_err(EsError::closed_is_a_block)?;
         let body = update_body(req)?;
         let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let routing = self.write_routing(idx, req.param("routing"))?;
@@ -4985,7 +5030,7 @@ impl Server {
                     .lock()
                     .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
                 self.expire(&mut pits);
-                let own = |p: &&mut Pit| p.owner == crate::scope::caller();
+                let own = |p: &&mut Pit| p.owner == crate::scope::caller() && all_open(&p.targets);
                 let entry = pits.get_mut(id).filter(own).ok_or_else(|| {
                     EsError::new(
                         404,
@@ -5253,7 +5298,7 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
             self.expire(&mut sc);
-            let own = |s: &&mut Scroll| s.owner == crate::scope::caller();
+            let own = |s: &&mut Scroll| s.owner == crate::scope::caller() && all_open(&s.targets);
             let s = sc.get_mut(&id).filter(own).ok_or_else(|| {
                 EsError::new(
                     404,
@@ -5388,11 +5433,14 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
             let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::caller());
-            own && pits.remove(id).is_some()
+            own.then(|| pits.remove(id)).flatten()
         };
+        // (one over no index holds nothing)
+        let freed = removed.as_ref().is_some_and(|p| !p.targets.is_empty());
+        let removed = removed.is_some();
         Ok(Response::json(
             if removed { 200 } else { 404 },
-            serde_json::to_vec(&json!({"succeeded": removed, "num_freed": removed as u32})).unwrap_or_default(),
+            serde_json::to_vec(&json!({"succeeded": removed, "num_freed": freed as u32})).unwrap_or_default(),
         ))
     }
 
@@ -5989,6 +6037,18 @@ pub(crate) fn clear_scroll_ids(req: &Request, path_id: Option<&str>) -> EsResult
 }
 
 /// `\x14include_context_uuid` in base64: how the ids of Elasticsearch start, and those of a single node here.
+const BUILD_HASH: &str = "ryntar";
+const BUILD_DATE: &str = "2026-12-01T00:00:00.000Z";
+
+/// What `SHOW INFO` tells of the server.
+pub(crate) fn build_facts(srv: &Server) -> [(&'static str, String); 3] {
+    [
+        ("version", srv.conf.version.clone()),
+        ("date", BUILD_DATE.into()),
+        ("hash", BUILD_HASH.into()),
+    ]
+}
+
 const SCROLL_PREFIX: &str = "FGluY2x1ZGVfY29udGV4dF91dWlk";
 
 fn scroll_id_encode(id: &str) -> String {

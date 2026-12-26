@@ -4,7 +4,7 @@ use crate::auth::{required_role, Credential, Role};
 use crate::http::Request;
 use serde_json::{json, Value as J};
 
-fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
+pub(crate) fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
     let (method, url) = line.split_once(' ').unwrap();
     let (path, query) = crate::http::parse_target(url);
     let r = s.handle(&Request {
@@ -17,7 +17,7 @@ fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
     (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
 }
 
-fn good(s: &Server, line: &str, body: &str) -> J {
+pub(crate) fn good(s: &Server, line: &str, body: &str) -> J {
     let (status, v) = call(s, line, body);
     assert!(status < 300, "{line}: {status} {v}");
     v
@@ -2051,7 +2051,7 @@ fn esql_reads_fields_as_they_are_indexed() {
         assert_eq!(rows(q), want, "{q}");
     }
     for (q, why) in [
-        ("FROM q", "[flattened]"),
+        ("FROM q | SORT fl", "cannot sort on flattened"),
         ("FROM q | SORT r", "unsupported type [integer_range]"),
         ("FROM q | WHERE d > \"x\"", "Cannot convert string [x] to [DATETIME]"),
         ("FROM q | WHERE ip == t", "second argument must also be [ip]"),
@@ -2106,7 +2106,8 @@ fn esql_keeps_the_warnings_it_gives() {
         body: b.into_bytes(),
     });
     let warnings: Vec<_> = r.headers.iter().filter(|(k, _)| k == "Warning").collect();
-    assert_eq!(warnings.len(), 21);
+    // (one tells of the limit, one of the failure, the rest why)
+    assert_eq!(warnings.len(), 22);
     assert!(warnings.iter().all(|(_, w)| w.len() < 1200));
 }
 

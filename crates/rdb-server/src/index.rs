@@ -169,6 +169,16 @@ impl<'s> Waiting<'s> {
     }
 }
 
+/// The values of a field in a document, with its nulls (a point of two numbers is one value).
+fn values_of<'v>(f: &FieldDef, v: &'v J) -> Vec<&'v J> {
+    match v {
+        J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => {
+            a.iter().collect()
+        }
+        x => vec![x],
+    }
+}
+
 impl ParsedDoc {
     /// Before parsing makes `bytes` more: an error when the memory of the process does not allow them. The memory is
     /// looked at once a megabyte has come together, and once per document (`Index::parse_doc`).
@@ -3350,8 +3360,48 @@ impl Index {
         ))
     }
 
-    /// Writes of documents are refused under a write or read-only block.
+    /// The blocks of the index as the state of the cluster shows them: the number of each, and what it keeps out.
+    pub fn blocks_shown(&self) -> serde_json::Map<String, J> {
+        let Ok(s) = self.settings.read() else {
+            return Default::default();
+        };
+        let shown = |id: u8, what: &str, levels: &[&str]| {
+            let b = serde_json::json!({"description": what, "retryable": false, "levels": levels});
+            (id.to_string(), b)
+        };
+        let set = BLOCKS.iter().filter(|(_, key, _, _)| block_set(&s.raw, key));
+        let set = set.map(|(name, _, id, what)| {
+            let levels: &[&str] = match *name {
+                "read_only" => &["write", "metadata_write"],
+                "read_only_allow_delete" => &["write", "metadata_write"],
+                "metadata" => &["metadata_read", "metadata_write"],
+                "read" => &["read"],
+                _ => &["write"],
+            };
+            shown(*id, what, levels)
+        });
+        let closed = s.is_closed().then(|| shown(4, "index closed", &["read", "write"]));
+        set.chain(closed).collect()
+    }
+
+    /// Whether the index is closed (`_close`): what it has stays, no document is read or written.
+    pub fn is_closed(&self) -> bool {
+        self.settings.read().is_ok_and(|s| s.is_closed())
+    }
+
+    /// `open` or `close`, as the listings of indices tell it.
+    pub fn state(&self) -> &'static str {
+        match self.is_closed() {
+            true => "close",
+            false => "open",
+        }
+    }
+
+    /// Writes of documents are refused by a closed index and under a write or read-only block.
     pub fn check_write_block(&self) -> EsResult<()> {
+        if self.is_closed() {
+            return Err(EsError::index_closed(&self.name, &self.uuid));
+        }
         self.check_whole()?;
         self.check_blocks(&["write", "read_only", "read_only_allow_delete"])
     }
@@ -3939,16 +3989,7 @@ impl Index {
                 {
                     return Ok(false);
                 }
-                // as in `index_value_from`
-                let null = f.null_value.as_ref();
-                let values: Vec<&J> = match v {
-                    J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                        .iter()
-                        .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                        .collect(),
-                    J::Null => null.into_iter().collect(),
-                    x => vec![x],
-                };
+                let values = values_of(f, v);
                 if values.is_empty() {
                     continue;
                 }
@@ -4680,15 +4721,7 @@ impl Index {
         }
         // the common case — no copy_to, a scalar type — reads the definitions in place, without copies
         if (!follow || f.copy_to.is_empty()) && !matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
-            let null = f.null_value.as_ref();
-            let values: Vec<&J> = match v {
-                J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                    .iter()
-                    .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                    .collect(),
-                J::Null => null.into_iter().collect(),
-                x => vec![x],
-            };
+            let values = values_of(f, v);
             if values.is_empty() {
                 return Ok(());
             }
@@ -4724,16 +4757,7 @@ impl Index {
             FType::DenseVector(spec) => return crate::vectors::index_value(self, &f, spec, v, out),
             _ => {}
         }
-        // an explicit null is indexed as the field's `null_value`, if it has one
-        let null = f.null_value.as_ref();
-        let values: Vec<&J> = match v {
-            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                .iter()
-                .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                .collect(),
-            J::Null => null.into_iter().collect(),
-            x => vec![x],
-        };
+        let values = values_of(&f, v);
         if values.is_empty() {
             return Ok(());
         }
@@ -4749,7 +4773,10 @@ impl Index {
             for target in &f.copy_to {
                 if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
-                    if self.add_dynamic(target, values[0])? {
+                    let Some(first) = values.iter().find(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    if self.add_dynamic(target, first)? {
                         self.change_own(|m| {
                             if let Some(t) = m.fields.get_mut(target) {
                                 t.copy_from.push(f.source_path.clone());
@@ -4809,7 +4836,7 @@ impl Index {
     fn index_defs<'d>(
         &self,
         defs: impl Iterator<Item = &'d FieldDef>,
-        values: &[&J],
+        values: &[&'d J],
         out: &mut ParsedDoc,
     ) -> EsResult<()> {
         // (every field gets a copy of its own; strings only where strings are kept)
@@ -4822,7 +4849,21 @@ impl Index {
                 _ => 0,
             })
             .sum();
+        // an explicit null is the `null_value` of a field, and every multi-field has its own or none
+        let nulls = values.iter().any(|v| v.is_null());
         for def in defs {
+            let own: Vec<&J>;
+            let values = match nulls {
+                true => {
+                    let of = |v: &&'d J| if v.is_null() { def.null_value.as_ref() } else { Some(*v) };
+                    own = values.iter().filter_map(of).collect();
+                    &own[..]
+                }
+                false => values,
+            };
+            if values.is_empty() {
+                continue;
+            }
             if def.ty.is_text() {
                 if let Some(o) = values.iter().find(|x| x.is_object()) {
                     let typ = def.declared.as_deref().unwrap_or_else(|| def.ty.name());
@@ -8153,9 +8194,18 @@ impl Catalog {
 
     /// The indices that a pattern finds by their own names.
     pub fn indices_like<'a>(&'a self, pattern: &'a str, o: &'a IndicesOptions) -> impl Iterator<Item = &'a String> {
-        let of = self.indices.iter().filter(|_| o.open);
-        of.filter(move |(n, i)| util::named(pattern, n) && !o.leaves_out(pattern, n, i.is_hidden()))
+        self.indices
+            .iter()
+            .filter(move |(n, i)| {
+                util::named(pattern, n) && !o.leaves_out(pattern, n, i.is_hidden()) && o.finds(i.is_closed())
+            })
             .map(|(n, _)| n)
+    }
+
+    /// Whether one of the wildcards of a list finds an index, whatever its state.
+    pub fn any_like(&self, expr: &str) -> bool {
+        let mut wild = expr.split(',').filter(|p| p.contains('*') && !p.starts_with('-'));
+        wild.any(|p| self.indices_like(p, &IndicesOptions::ALL).next().is_some())
     }
 
     /// The aliases that a pattern finds, with their indices.
@@ -8164,7 +8214,7 @@ impl Catalog {
         pattern: &'a str,
         o: &'a IndicesOptions,
     ) -> impl Iterator<Item = (&'a String, &'a BTreeMap<String, AliasMeta>)> {
-        let of = self.aliases.iter().filter(|_| o.open);
+        let of = self.aliases.iter().filter(|_| o.expands());
         of.filter(move |(a, m)| {
             let hidden = || m.values().any(|m| m.is_hidden(a));
             util::named(pattern, a) && (o.hidden || !o.leaves_out(pattern, a, hidden()))
@@ -8177,7 +8227,12 @@ impl Catalog {
         pattern: &'a str,
         o: &'a IndicesOptions,
     ) -> impl Iterator<Item = (&'a String, &'a Arc<J>)> {
-        let of = self.meta.get("data_streams").into_iter().flatten().filter(|_| o.open);
+        let of = self
+            .meta
+            .get("data_streams")
+            .into_iter()
+            .flatten()
+            .filter(|_| o.expands());
         of.filter(move |(n, ds)| {
             util::named(pattern, n) && !o.leaves_out(pattern, n, crate::datastream::is_hidden(n, ds))
         })
@@ -8206,12 +8261,13 @@ impl Catalog {
             for n in self.indices_like(pattern, o) {
                 each(n);
             }
+            let found = |n: &str| self.indices.get(n).is_some_and(|i| o.finds(i.is_closed()));
             for (_, members) in self.aliases_like(pattern, o) {
                 util::name_steps(4 * members.len());
-                members.keys().for_each(|m| each(m));
+                members.keys().filter(|m| found(m)).for_each(|m| each(m));
             }
             for (_, ds) in self.streams_like(pattern, o) {
-                backing(ds).iter().for_each(|b| each(b));
+                backing(ds).iter().filter(|b| found(b)).for_each(|b| each(b));
             }
         };
         // One part after another, as Elasticsearch does: a part that begins with `-` takes away what those before it
@@ -8267,10 +8323,17 @@ impl Catalog {
             }
         }
         let mut out: Vec<Arc<Index>> = all.iter().filter_map(|n| self.indices.get(n).cloned()).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        if o.forbid_closed {
+            match out.iter().find(|i| i.is_closed()) {
+                Some(i) if !o.ignore_unavailable => return Err(EsError::index_closed(&i.name, &i.uuid)),
+                Some(_) => out.retain(|i| !i.is_closed()),
+                None => {}
+            }
+        }
         if out.is_empty() && !o.allow_no_indices {
             return Err(EsError::index_not_found(expr));
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 

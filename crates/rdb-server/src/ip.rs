@@ -294,7 +294,7 @@ pub fn query_error(reason: String) -> EsError {
     )
 }
 
-fn disabled(f: &FieldDef, option: &str) -> bool {
+pub(crate) fn disabled(f: &FieldDef, option: &str) -> bool {
     f.extra.get(option) == Some(&J::Bool(false))
 }
 

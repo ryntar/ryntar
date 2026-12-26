@@ -199,6 +199,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_application", ..] | ["_query_rules", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
+        ["_security", "user", "_privileges"] if method == "GET" => Open,
         ["_security", "user", "_password"] if matches!(method, "PUT" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
@@ -207,10 +208,13 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_async_search"] => FIRST,
         ["_async_search", _] | ["_async_search", "status", _] => Handler,
         ["_query", "async"] | ["_query", "async", _] => Handler,
+        ["_query", "view"] | ["_query", "view", _] => cluster,
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
             Insert(0, Any)
         }
+        // (they take no request without names)
+        ["_close" | "_open"] => cluster,
         ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
         ["_stats", _] | ["_cache", "clear"] | ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
         // ---- one expression in front (a name does not start with `_`)
@@ -229,7 +233,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_reload_search_analyzers"] => FIRST,
         [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
-        [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_ryntar", "termstats"] => FIRST,
+        [_, "_delete_by_query" | "_update_by_query"] | [_, "_block", _] | [_, "_close" | "_open"] => FIRST,
+        [_, "_ryntar", "termstats"] => FIRST,
         [_, "_doc"] | [_, "_doc" | "_create" | "_update" | "_source" | "_explain", _] => FIRST_ONE,
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
@@ -357,6 +362,8 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_alias" | "_aliases" => ("indices:admin/aliases", MANAGE),
             "_analyze" => ("indices:admin/analyze", MANAGE),
             "_block" => ("indices:admin/block/add", MANAGE),
+            "_close" => ("indices:admin/close", MANAGE),
+            "_open" => ("indices:admin/open", MANAGE),
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
@@ -1019,6 +1026,18 @@ mod tests {
         n
     }
 
+    /// Who may manage an index by the name of an alias closes and opens it by that name, too (as Elasticsearch 9.5.7).
+    #[test]
+    fn an_alias_is_enough_to_close_an_index() {
+        let s = seeded();
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["hidden*"]));
+        for what in ["_block/write", "_close", "_open"] {
+            let method = if what.starts_with("_block") { "PUT" } else { "POST" };
+            refused(&s, a, &format!("{method} /open1/{what}"), "");
+            good(&s, a, &format!("{method} /hiddenalias/{what}"), "");
+        }
+    }
+
     #[test]
     fn wildcards_give_the_permitted_names() {
         let (s, r) = (seeded(), reader());
@@ -1660,9 +1679,19 @@ mod tests {
         Admin GET /_ingest/pipeline/x/_simulate
         Write GET /_refresh
         Admin GET /_security
+        Admin GET /_security/_query/role
+        Admin GET /_security/_query/user
+        Admin GET /_security/privilege
+        Admin GET /_security/privilege/_builtin
+        Admin GET /_security/profile/_has_privileges
+        Admin GET /_security/profile/_suggest
+        Admin GET /_security/profile/x
         Admin GET /_security/role
+        Admin GET /_security/role_mapping
+        Admin GET /_security/role_mapping/x
         Admin GET /_security/user
         None GET /_security/user/_has_privileges
+        None GET /_security/user/_privileges
         Write GET /x/_flush
         Write GET /x/_refresh
         Admin GET /x/_reload_search_analyzers

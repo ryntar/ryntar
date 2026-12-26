@@ -219,25 +219,65 @@ fn check_whole(page: &J) -> EsResult<()> {
     ))
 }
 
+/// The answer to a search, with the texts of the documents in place of their values.
+fn page_as_written(srv: &Server, method: &str, path: &str, query: Vec<(String, String)>, body: &J) -> EsResult<J> {
+    #[derive(serde::Deserialize)]
+    struct Page {
+        hits: Hits,
+    }
+    #[derive(serde::Deserialize)]
+    struct Hits {
+        hits: Vec<Hit>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Hit {
+        _source: Option<Box<serde_json::value::RawValue>>,
+    }
+    let r = srv.route_own(&Request {
+        method: method.into(),
+        path: path.into(),
+        query,
+        headers: vec![],
+        body: serde_json::to_vec(body).unwrap_or_default(),
+    })?;
+    // (an answer that is no page of hits has no documents)
+    let texts: Option<Page> = crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice(&r.body).ok()))?;
+    let mut page = srv.answer_of(r)?;
+    let hits = page["hits"]["hits"].as_array_mut().into_iter().flatten();
+    for (hit, text) in hits.zip(texts.into_iter().flat_map(|p| p.hits.hits)) {
+        if let Some(text) = text._source {
+            crate::memgov::try_made(text.get().len(), "<by_query>")?;
+            hit["_source"] = crate::util::raw_json(text.get());
+        }
+    }
+    Ok(page)
+}
+
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
-/// returns `false` to stop early. The scroll context is released on every exit path.
+/// returns `false` to stop early. The scroll context is released on every exit path. `as_written`: a `_source` is the
+/// text it was sent as (see [`crate::util::raw_json`]). `search` has the `size` of a page.
 pub(crate) fn scan(
     srv: &Server,
     index: &str,
     which: &[(String, String)],
     mut search: J,
-    size: usize,
+    as_written: bool,
     takes: impl Fn(&J) -> bool,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
 ) -> EsResult<()> {
-    search["size"] = json!(size);
+    let size = search["size"].as_u64().unwrap_or(0) as usize;
     search["sort"] = json!(["_doc"]);
     search["seq_no_primary_term"] = json!(true);
     search["version"] = json!(true);
     search["track_total_hits"] = json!(true);
     // (nobody else knows this scroll: that it goes on changes nothing for the request)
     let ask = |method: &str, path: &str, query: Vec<(String, String)>, body: &J| {
-        crate::memgov::apart(|| crate::util::names_anew(|| srv.dispatch(method, path, query, body)))
+        crate::memgov::apart(|| {
+            crate::util::names_anew(|| match as_written {
+                true => page_as_written(srv, method, path, query, body),
+                false => srv.dispatch(method, path, query, body),
+            })
+        })
     };
     let first = ask(
         "POST",
@@ -507,8 +547,8 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({"query": query, "_source": false}),
-        o.batch,
+        json!({"query": query, "_source": false, "size": o.batch}),
+        false,
         |h| o.takes(h),
         |hits| {
             let n = take(hits, &o, seen);
@@ -550,8 +590,8 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({ "query": query }),
-        o.batch,
+        json!({"query": query, "size": o.batch}),
+        false,
         takes,
         |hits| {
             let n = take(hits, &o, seen);
@@ -709,7 +749,8 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let mut s = Stats::default();
     let mut seen = 0u64;
     let takes = |h: &J| o.takes(h);
-    let ended = scan(srv, &from, &[], search, o.batch, takes, |hits| {
+    search["size"] = json!(o.batch);
+    let ended = scan(srv, &from, &[], search, false, takes, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;

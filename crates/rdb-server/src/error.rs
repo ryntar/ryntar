@@ -395,6 +395,27 @@ impl EsError {
         ];
         e
     }
+    pub fn index_closed(index: &str, uuid: &str) -> Self {
+        let mut e = Self::new(400, "index_closed_exception", "closed");
+        e.extra = vec![("index_uuid".into(), json!(uuid)), ("index".into(), json!(index))];
+        e
+    }
+    /// Some requests tell of a closed index as of a block.
+    pub fn closed_is_a_block(self) -> Self {
+        let name = self
+            .extra
+            .iter()
+            .find(|(k, _)| k == "index")
+            .and_then(|(_, v)| v.as_str());
+        match name.filter(|_| self.typ == "index_closed_exception") {
+            Some(name) => Self::new(
+                403,
+                "cluster_block_exception",
+                format!("index [{name}] blocked by: [FORBIDDEN/4/index closed];"),
+            ),
+            None => self,
+        }
+    }
     pub fn exists(index: &str, uuid: &str) -> Self {
         let mut e = Self::new(
             400,

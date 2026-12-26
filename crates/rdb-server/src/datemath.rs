@@ -58,7 +58,6 @@ pub fn parse_zone(z: &str) -> Option<i64> {
 // ------------------------------------------------------------------ calendar
 
 /// Milliseconds since the epoch of midnight of a civil date.
-#[cfg(test)]
 pub fn civil_ms(y: i64, m: i64, d: i64) -> i64 {
     days_from_civil(y, m, d) * DAY
 }

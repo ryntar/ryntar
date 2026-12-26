@@ -3617,6 +3617,17 @@ fn by_query_round(
     }
 }
 
+/// A request as a client sends it, for functions that take one.
+pub(crate) fn request(method: &str, path: &str, body: &str) -> crate::http::Request {
+    crate::http::Request {
+        method: method.into(),
+        path: path.into(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

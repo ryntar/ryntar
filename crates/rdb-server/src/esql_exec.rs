@@ -23,7 +23,7 @@
 //! Anything else (other field types, multi-valued points, request filters, aliases, wildcards) stays on the
 //! legacy source: `prepare` says no and `esql.rs` scrolls.
 
-use super::{call, geohash_value, quantized, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
+use super::{geohash_value, quantized, shaped, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
 use crate::api::Server;
 use crate::col::Col;
 use crate::error::EsResult;
@@ -84,7 +84,7 @@ thread_local! {
 
 /// Runs `f` with the legacy source forced on or off on this thread.
 #[cfg(test)]
-pub(super) fn with_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_legacy<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
     let old = LEGACY.with(|l| l.replace(Some(legacy)));
     let r = f();
     LEGACY.with(|l| l.set(old));
@@ -131,7 +131,13 @@ pub(super) struct Src {
 /// no `null_value`, `copy_to` into it, `ignore_malformed`, multi-field or alias) on every index or of a type
 /// the legacy source reads as null, no multi-valued point in any segment, no request `filter`.
 pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)]) -> Option<Src> {
-    if p.native.extra_filter || exec::legacy_enabled() {
+    if exec::legacy_enabled() {
+        return None;
+    }
+    if !fields.iter().all(|(_, t)| matches!(t, Ty::GeoPoint | Ty::Unsupported)) {
+        return None;
+    }
+    if p.native.extra_filter {
         return None;
     }
     // (a node of a cluster has some of the shards)
@@ -332,7 +338,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
     Some(vec![match e {
         E::Lit(V::B(true)) => return Some(vec![]),
         E::Lit(V::B(false)) | E::Lit(V::Null) => Exact::Never,
-        E::Fun(Fun::StRel(rel), a, _) if a.len() == 2 => {
+        E::Fun(Fun::StRel(rel, None), a, _) if a.len() == 2 => {
             let (field, lit, field_first) = match (&a[0], &a[1]) {
                 (x, E::Lit(v)) if is_geo(x) => (col(x), v, true),
                 (E::Lit(v), y) if is_geo(y) => (col(y), v, false),
@@ -385,7 +391,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
                 _ => return None,
             });
         }
-        E::Cmp(op, l, r) => {
+        E::Cmp(op, l, r, _) => {
             let (args, num, op) = match (&**l, &**r) {
                 (E::Fun(Fun::StDistance, a, _), E::Lit(v)) => (a, v, *op),
                 (E::Lit(v), E::Fun(Fun::StDistance, a, _)) => (a, v, flip(op)),
@@ -431,21 +437,34 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
 fn quiet(e: &E) -> bool {
     match e {
         E::Lit(_) | E::Col(_) => true,
-        E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, ..) => quiet(a) && quiet(b),
-        E::Not(a) | E::IsNull(a, _) | E::Neg(a, _) => quiet(a),
+        E::Cmp(_, a, b, _) | E::And(a, b) | E::Or(a, b) => quiet(a) && quiet(b),
+        // (what is computed of distances and coordinates stays far below the largest number)
+        E::Arith(op, a, b, Ty::Double, _) => {
+            let divides = matches!(*op, "/" | "%");
+            let small = |e: &E| !matches!(e, E::Lit(v) if v.f64().is_none_or(|d| d.abs() > 1e9));
+            quiet(a)
+                && quiet(b)
+                && small(a)
+                && small(b)
+                && (!divides || matches!(&**b, E::Lit(v) if v.f64().is_some_and(|d| d.abs() >= 1e-9)))
+        }
+        E::Not(a, _) | E::IsNull(a, _) | E::Neg(a, Ty::Double, _) => quiet(a),
         E::Fun(f, a, _) => {
             a.iter().all(quiet)
                 && match f {
-                    Fun::StDistance | Fun::StRel(_) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::CellString(_) => {
+                    Fun::StDistance | Fun::StRel(_, None) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::StSide(_) => {
                         true
                     }
                     // (a string literal would be folded; a column is a point or null)
-                    Fun::ToString | Fun::ToGeopoint | Fun::ToGeoshape => !matches!(a.first(), Some(E::Lit(V::S(_)))),
+                    Fun::ToString(_) | Fun::ToGeopoint | Fun::ToGeoshape(_) => {
+                        !matches!(a.first(), Some(E::Lit(V::S(_))))
+                    }
                     Fun::StGeohash => matches!(a.get(1), Some(E::Lit(V::I(p))) if (1..=12).contains(p)),
                     Fun::StGeotile => matches!(a.get(1), Some(E::Lit(V::I(p))) if (0..=29).contains(p)),
                     _ => false,
                 }
         }
+        _ => false,
     }
 }
 
@@ -1112,7 +1131,7 @@ impl std::hash::Hasher for CellHasher {
 
 /// `STATS COUNT(*), ... BY ST_GEOHASH|ST_GEOTILE|ST_GEOHEX(field, precision[, bounds])`.
 fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analysis) -> EsResult<Option<Out>> {
-    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args, _)] = groups else {
+    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args, at)] = groups else {
         return Ok(None);
     };
     if !aggs.iter().all(|(k, _)| matches!(k, AggKind::CountStar)) || !(2..=3).contains(&args.len()) {
@@ -1197,7 +1216,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             m.entry(key).or_insert((0, base + r as u64, p.unwrap_or((0.0, 0.0)))).0 += 1;
             // (small cells: there may be one for every document)
             if m.len() > before && m.len().is_multiple_of(CELLS) {
-                short = crate::memgov::check_search("esql").err();
+                short = super::go_on().err();
             }
         })?;
         match short {
@@ -1213,7 +1232,7 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
             for (k, (n, doc, pt)) in m {
                 documents += n;
                 if cells.len() % CELLS == CELLS - 1 {
-                    crate::memgov::check_search("esql")?;
+                    super::go_on()?;
                 }
                 let e = cells.entry(k).or_insert((0, (doc, si), pt));
                 e.0 += n;
@@ -1238,14 +1257,14 @@ fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analy
     let mut by_key: HashMap<String, usize> = HashMap::new();
     for (k, (n, pos, (la, lo))) in cells {
         if groups_out.len() % CELLS == CELLS - 1 {
-            crate::memgov::check_search("esql")?;
+            super::go_on()?;
         }
         let v = match k {
             None => V::Null,
             Some(_) => {
                 let mut a = vec![V::P(la, lo), V::I(prec)];
                 a.extend(third.iter().cloned());
-                call(f, &a, &mut w)
+                shaped(f, &a, *at, &mut w)
             }
         };
         let key = super::group_key(&v);
@@ -1325,6 +1344,7 @@ fn nearest(vx: &ValueIndex, reg: &DistRegion, k: usize, deletes: Option<&Roaring
     let mut kth = f64::INFINITY;
     let mut out: Vec<(f64, u32)> = Vec::new();
     while let Some(nd) = heap.pop() {
+        crate::util::paced(8);
         if nd.lb > kth {
             break;
         }
@@ -1680,6 +1700,7 @@ impl<'a> ShardRows<'a> {
                     }
                 }
             }
+            super::go_on()?;
             let end = self.next.saturating_add(self.window).min(rows);
             let b = match &self.clause {
                 _ if self.exacts.is_some() => {
@@ -1804,6 +1825,7 @@ fn stream(
             }
         }
         let Some((_, i)) = best else { break };
+        crate::util::paced(shards.len());
         let row = shards[i].pop(&mut values)?;
         documents += 1;
         ex.push(row);

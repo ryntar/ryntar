@@ -433,6 +433,72 @@ fn an_index_block_holds_on_every_node() {
     }
 }
 
+/// An index closed through one node is closed on all of them, also on one that starts again; what was acknowledged is
+/// there when it is opened, and a snapshot takes the place of a closed index and of no open one.
+#[test]
+fn an_index_is_closed_and_opened_on_every_node() {
+    let mut c = Cluster::start("closed");
+    let made = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1},"aliases":{"was":{}}}"#;
+    c.call(0, "PUT", "/x", made);
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    for i in 0..20 {
+        c.call(i % 3, "PUT", &format!("/x/_doc/{i}"), r#"{"n":1}"#);
+    }
+    c.call(
+        0,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"indices":"x"}"#,
+    );
+    for i in 20..30 {
+        c.call(i % 3, "PUT", &format!("/x/_doc/{i}"), r#"{"n":2}"#);
+    }
+    let status = |c: &Cluster, node: usize, method: &str, path: &str, want: u16| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = c.try_call(node, method, path, r#"{"n":3}"#);
+            if r.as_ref().is_some_and(|r| r.0 == want) {
+                return r.expect("an answer").1;
+            }
+            assert!(
+                Instant::now() < end,
+                "node {node}: {method} {path} is not {want}: {r:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let r = c.call(1, "POST", "/x/_close", "");
+    assert_eq!(r["indices"], json!({"x": {"closed": true}}), "{r}");
+    c.nodes[2].kill().expect("kill");
+    c.nodes[2].wait().expect("wait");
+    c.nodes[2] = c.spawn(2);
+    for n in 0..3 {
+        let r = status(&c, n, "GET", "/x/_doc/1", 400);
+        assert_eq!(r["error"]["type"], json!("index_closed_exception"), "{r}");
+        status(&c, n, "PUT", "/x/_doc/99", 400);
+        status(&c, n, "POST", "/x/_update/1", 403);
+        let r = c.call(n, "GET", "/_cat/indices/x?format=json", "");
+        assert_eq!(r[0]["status"], json!("close"), "{r}");
+    }
+    c.call(2, "POST", "/x/_open", "");
+    for n in 0..3 {
+        status(&c, n, "GET", "/x/_doc/29", 200);
+    }
+    c.call(0, "POST", "/x/_refresh", "");
+    assert_eq!(c.call(1, "GET", "/x/_count", "")["count"], json!(30));
+    let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    let r = c.try_call(0, "POST", restore, r#"{"indices":"x"}"#).expect("an answer");
+    assert_eq!(r.0, 500, "{}", r.1);
+    c.call(0, "POST", "/x/_close", "");
+    c.call(0, "POST", restore, r#"{"indices":"x"}"#);
+    for n in 0..3 {
+        status(&c, n, "GET", "/x/_doc/1", 200);
+        status(&c, n, "GET", "/x/_doc/29", 404);
+    }
+    assert_eq!(c.call(1, "GET", "/was/_count", "")["count"], json!(20));
+}
+
 /// The blocks of the metadata hold in a cluster, whatever node is asked.
 #[test]
 fn metadata_blocks_hold_in_a_cluster() {
@@ -646,6 +712,23 @@ fn templates_and_settings_changed_at_once_are_all_kept() {
         let all = r["persistent"].as_object().map(|a| a.len());
         assert_eq!(all, Some(30), "{r}");
     }
+}
+
+/// More at once than one of them would try again: Kibana puts all its templates together when it starts.
+#[test]
+fn many_templates_at_once_through_one_node() {
+    let c = Cluster::start("manytemplates");
+    rdb_common::thread::scope(|s| {
+        for k in 0..100 {
+            let c = &c;
+            s.spawn(move || {
+                let body = format!(r#"{{"template":{{"mappings":{{"properties":{{"f{k}":{{"type":"keyword"}}}}}}}}}}"#);
+                c.call(0, "PUT", &format!("/_component_template/c{k}"), &body);
+            });
+        }
+    });
+    let r = c.call(1, "GET", "/_component_template/c*", "");
+    assert_eq!(r["component_templates"].as_array().map(|a| a.len()), Some(100), "{r}");
 }
 
 /// A snapshot holds the kv keys of every shard, and a restore puts each where its slot is.
@@ -1266,6 +1349,72 @@ fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
     c.auth = Some("Basic cm9vdDpwdw==");
     let r = c.call(0, "POST", "/a/_search", suggest);
     assert_eq!(r["suggest"]["s"][0]["options"][0]["text"], "topsecret", "{r}");
+    let _ = std::fs::remove_file(file);
+}
+
+/// What Kibana needs to sign a user in: privileges of applications, roles that name them and profiles are those of the
+/// cluster, whichever node is asked.
+#[test]
+fn users_sign_in_to_an_application_on_every_node() {
+    let file = std::env::temp_dir().join(format!("ryntar-profiles-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    // (root:pw, then ann:secret1)
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_as("profiles", true, &args, Some(ROOT));
+    let many: Vec<String> = (0..9000).map(|i| format!("\"ui:some/feature/{i}\"")).collect();
+    let all = format!(
+        r#"{{"kibana-.kibana":{{"all":{{"actions":["login:",{}]}}}}}}"#,
+        many.join(",")
+    );
+    c.call(0, "PUT", "/_security/privilege", &all);
+    let role = r#"{"applications":[{"application":"kibana-.kibana","privileges":["all"],"resources":["space:a"]}]}"#;
+    c.call(1, "PUT", "/_security/role/r", role);
+    c.call(
+        2,
+        "PUT",
+        "/_security/user/ann",
+        r#"{"password":"secret1","roles":["r"]}"#,
+    );
+    let sign = r#"{"grant_type":"password","username":"ann","password":"secret1"}"#;
+    let uid = c.call(0, "POST", "/_security/profile/_activate", sign)["uid"].clone();
+    let uid = uid.as_str().unwrap();
+    for n in 0..3 {
+        let data = format!(r#"{{"data":{{"kibana":{{"n{n}":{n}}}}}}}"#);
+        c.call(n, "POST", &format!("/_security/profile/{uid}/_data"), &data);
+        assert_eq!(c.call(n, "POST", "/_security/profile/_activate", sign)["uid"], uid);
+    }
+    let asked = r#"{"application":[{"application":"kibana-.kibana","privileges":["login:","ui:some/feature/8999","ui:x"],"resources":["space:a","space:b"]}]}"#;
+    let t0 = Instant::now();
+    for n in 0..3 {
+        // (a node may be behind the others for a moment)
+        loop {
+            c.auth = Some(ROOT);
+            let p = c.call(n, "GET", &format!("/_security/profile/{uid}?data=kibana"), "");
+            c.auth = Some("Basic YW5uOnNlY3JldDE=");
+            let (_, has) = c.try_call(n, "POST", "/_security/user/_has_privileges", asked).unwrap();
+            let of = &has["application"]["kibana-.kibana"];
+            let yes = serde_json::json!({"login:": true, "ui:some/feature/8999": true, "ui:x": false});
+            let no = serde_json::json!({"login:": false, "ui:some/feature/8999": false, "ui:x": false});
+            let data = serde_json::json!({"kibana": {"n0": 0, "n1": 1, "n2": 2}});
+            if p["profiles"][0]["data"] == data && of["space:a"] == yes && of["space:b"] == no {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{p} {has}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(c.try_call(n, "GET", "/_security/privilege", "").unwrap().0, 403);
+    }
+    c.auth = Some(ROOT);
+    // (nor is anything of it in the state of the cluster that is shown)
+    assert!(!c
+        .call(1, "GET", "/_cluster/state", "")
+        .to_string()
+        .contains("security_"));
+    // a point in time over no index is closed like any other
+    let pit = c.call(1, "POST", "/none/_pit?keep_alive=1m&ignore_unavailable=true", "")["id"].clone();
+    let closed = c.call(2, "DELETE", "/_pit", &format!(r#"{{"id":{pit}}}"#));
+    assert_eq!(closed, serde_json::json!({"succeeded": true, "num_freed": 0}));
     let _ = std::fs::remove_file(file);
 }
 
@@ -3151,6 +3300,213 @@ fn a_cluster_answers_a_client_as_one_node_does() {
         let r = c.call(n, "GET", "/_index_template/lz", "");
         let t = &r["index_templates"][0]["index_template"];
         assert_eq!(t["template"]["settings"]["index"]["hidden"], "true", "{r}");
+    }
+}
+
+/// ES|QL reads the columns of a shard on the node that has it: the rows are those of the `_source` of every document,
+/// whichever node is asked, also through aliases with a filter or a routing, and no context is left behind.
+#[test]
+fn rows_of_esql_come_from_the_shards_of_all_nodes() {
+    let c = Cluster::start("esqlrows");
+    let props = json!({
+        "n": {"type": "long"}, "k": {"type": "keyword"}, "at": {"type": "date"}, "t": {"type": "text"},
+        "sc": {"type": "scaled_float", "scaling_factor": 100}, "g": {"type": "geo_point"}, "ip": {"type": "ip"},
+        "b": {"type": "boolean"}, "d": {"type": "double"}, "u": {"type": "unsigned_long"}
+    });
+    let settings = json!({"number_of_shards": 5, "number_of_replicas": 1});
+    let made = json!({"settings": settings, "mappings": {"properties": props}});
+    c.call(0, "PUT", "/r1", &made.to_string());
+    c.call(
+        1,
+        "PUT",
+        "/r2",
+        r#"{"mappings":{"properties":{"n":{"type":"integer"},"k":{"type":"text"}}}}"#,
+    );
+    let mut docs = String::new();
+    for i in 0..3000 {
+        let mut d = json!({"n": i, "k": [format!("k{}", i % 7), "all"], "at": 1767225600000i64 + i * 1000, "t": format!("word{} of", i % 3),
+            "sc": i as f64 / 7.0, "g": {"lat": 1.5, "lon": i % 90}, "ip": format!("10.0.0.{}", i % 250), "b": i % 2 == 0, "d": i as f64 / 4.0, "u": 9_000_000_000_000_000_000u64});
+        if i % 11 == 0 {
+            d = json!({"n": i});
+        }
+        docs += &format!("{{\"index\":{{\"_index\":\"r1\",\"_id\":\"{i}\"}}}}\n{d}\n");
+        if i % 10 == 0 {
+            docs +=
+                &format!("{{\"index\":{{\"_index\":\"r2\",\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"k\":\"some text\"}}\n");
+        }
+    }
+    assert_eq!(c.call(2, "POST", "/_bulk?refresh=true", &docs)["errors"], false);
+    c.call(
+        0,
+        "POST",
+        "/r1/_delete_by_query?refresh=true",
+        r#"{"query":{"term":{"n":17}}}"#,
+    );
+    let aliases = json!({"actions": [
+        {"add": {"index": "r1", "alias": "some", "filter": {"term": {"k": "k3"}}}},
+        {"add": {"index": "r1", "alias": "part", "search_routing": "7"}}
+    ]});
+    c.call(1, "POST", "/_aliases", &aliases.to_string());
+    let esql = |node: usize, q: &str| c.call(node, "POST", "/_query", &json!({ "query": q }).to_string());
+    for node in 0..3 {
+        // (all of the rows once, with what each document has)
+        let r = esql(node, "FROM r1 METADATA _id, _index, _source | KEEP _id, _index, n, k, at, t, sc, g, ip, b, d, u, _source | SORT n | LIMIT 5000");
+        let rows = r["values"].as_array().unwrap();
+        assert_eq!(rows.len(), 2999);
+        for (row, i) in rows.iter().zip((0..3000).filter(|i| *i != 17)) {
+            assert_eq!(
+                (&row[0], &row[1], &row[2]),
+                (&json!(i.to_string()), &json!("r1"), &json!(i))
+            );
+            assert_eq!(row[12]["n"], i, "{row}");
+            if i % 11 == 0 {
+                assert!((3..12).all(|k| row[k].is_null()), "{row}");
+                continue;
+            }
+            assert_eq!(row[3], json!(["all", format!("k{}", i % 7)]));
+            assert_eq!(row[5], format!("word{} of", i % 3));
+            assert_eq!(row[6], json!((i as f64 / 7.0 * 100.0).round() / 100.0));
+            assert_eq!(row[7], format!("POINT ({}.0 1.5)", i % 90));
+            assert_eq!((&row[9], &row[10]), (&json!(i % 2 == 0), &json!(i as f64 / 4.0)));
+            assert_eq!(row[11], json!(9_000_000_000_000_000_000u64));
+        }
+        let r = esql(node, "FROM some | STATS c = COUNT(*), s = SUM(n)");
+        let of = (0..3000i64).filter(|i| i % 7 == 3 && i % 11 != 0 && *i != 17);
+        assert_eq!(r["values"], json!([[of.clone().count(), of.sum::<i64>()]]));
+        let part = c.call(node, "GET", "/part/_count", "")["count"].clone();
+        assert!(part.as_u64().is_some_and(|n| n > 0 && n < 2999));
+        assert_eq!(esql(node, "FROM part | STATS COUNT(*)")["values"], json!([[part]]));
+        // (a field of two types)
+        let r = esql(node, "FROM r* METADATA _index | EVAL m = n::LONG, w = k::STRING | WHERE m == 20 | KEEP _index, m, w | SORT _index");
+        assert_eq!(r["values"], json!([["r1", 20, ["all", "k6"]], ["r2", 20, "some text"]]));
+        assert_eq!(esql(node, "FROM r1 | LIMIT 3 | STATS COUNT(*)")["values"], json!([[3]]));
+    }
+    // a field made after a document has nothing of it, with `_source` and without; views stand beside indices
+    let made =
+        r#"{"settings":{"number_of_shards":2},"mappings":{"dynamic":false,"properties":{"id":{"type":"long"}}}}"#;
+    c.call(0, "PUT", "/late", made);
+    c.call(
+        1,
+        "PUT",
+        "/late/_doc/1?refresh=true",
+        r#"{"id":1,"k":"x","z":5,"sc":1.25}"#,
+    );
+    let fields = r#"{"properties":{"k":{"type":"keyword"},"z":{"type":"long"},"sc":{"type":"scaled_float","scaling_factor":100}}}"#;
+    c.call(2, "PUT", "/late/_mapping", fields);
+    c.call(
+        1,
+        "PUT",
+        "/late/_doc/2?refresh=true",
+        r#"{"id":2,"k":"x","z":5,"sc":1.25}"#,
+    );
+    c.call(
+        0,
+        "PUT",
+        "/_query/view/lv",
+        r#"{"query":"FROM late | STATS n = COUNT(z)"}"#,
+    );
+    for node in 0..3 {
+        for more in ["", " METADATA _id", " METADATA _source"] {
+            let r = esql(node, &format!("FROM late{more} | SORT id | KEEP id, k, z, sc"));
+            let want = json!([[1, null, null, null], [2, "x", 5, 1.25]]);
+            assert_eq!(r["values"], want, "node {node}{more}");
+        }
+        let r = esql(node, "FROM late, lv | SORT id | KEEP id, n");
+        assert_eq!(r["values"], json!([[1, null], [2, null], [null, 1]]), "node {node}");
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    while (0..3).any(|n| search_contexts(&c, n) > 0) {
+        assert!(Instant::now() < end, "contexts are left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `MATCH` and its like are searches on the nodes of the shards, with the scores these give.
+#[test]
+fn full_text_of_esql_is_asked_of_all_shards() {
+    let c = Cluster::start("esqltext");
+    let made = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"id":{"type":"long"},"t":{"type":"text"},"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/ft", made);
+    let words = [
+        "quick brown fox",
+        "lazy dog",
+        "quick quick",
+        "a brown dog and a fox",
+        "nothing",
+    ];
+    let docs: String = (0..500)
+        .map(|i| {
+            let (t, k) = (words[i % 5], i % 3);
+            format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"id\":{i},\"t\":\"{t}\",\"k\":\"k{k}\"}}\n")
+        })
+        .collect();
+    assert_eq!(
+        c.call(1, "POST", "/ft/_bulk?refresh=true", &docs)["errors"],
+        json!(false)
+    );
+    let alias = r#"{"actions":[{"add":{"index":"ft","alias":"some","filter":{"term":{"k":"k1"}}}}]}"#;
+    c.call(0, "POST", "/_aliases", alias);
+    let view = r#"{"query":"FROM ft | WHERE k == \"k2\" | KEEP id, t"}"#;
+    c.call(0, "PUT", "/_query/view/fv", view);
+    for node in 0..3 {
+        let esql = |q: &str| c.call(node, "POST", "/_query", &json!({ "query": q }).to_string());
+        // the documents and the scores of a search with `query`, by `id`
+        let found = |index: &str, query: J| {
+            let body = json!({"size": 1000, "sort": ["id"], "track_scores": true, "query": query});
+            let r = c.call(node, "POST", &format!("/{index}/_search"), &body.to_string());
+            let hits = r["hits"]["hits"].as_array().unwrap().clone();
+            assert!(!hits.is_empty(), "{r}");
+            let one = |h: &J| (h["_source"]["id"].as_i64().unwrap(), h["_score"].as_f64().unwrap());
+            hits.iter().map(one).collect::<Vec<_>>()
+        };
+        let rows = |q: &str| {
+            let r = esql(q);
+            let Some(all) = r["values"].as_array() else {
+                panic!("{q}: {r}")
+            };
+            let one = |r: &J| (r[0].as_i64().unwrap(), r[1].as_f64().unwrap());
+            all.iter().map(one).collect::<Vec<_>>()
+        };
+        let same = |a: Vec<(i64, f64)>, b: Vec<(i64, f64)>, what: &str| {
+            assert_eq!(a.len(), b.len(), "node {node} {what}");
+            for (a, b) in a.iter().zip(&b) {
+                assert!(
+                    a.0 == b.0 && (a.1 - b.1).abs() < 1e-5,
+                    "node {node} {what}: {a:?} {b:?}"
+                );
+            }
+        };
+        let text = |t: &str| json!({"match": {"t": t}});
+        for index in ["ft", "some"] {
+            for (of, query) in [
+                ("t:\"quick fox\"", text("quick fox")),
+                (
+                    "MATCH_PHRASE(t, \"brown fox\")",
+                    json!({"match_phrase": {"t": "brown fox"}}),
+                ),
+                (
+                    "KQL(\"t:dog and not k:k0\")",
+                    json!({"kql": {"query": "t:dog and not k:k0"}}),
+                ),
+                ("QSTR(\"t:do* fox\")", json!({"query_string": {"query": "t:do* fox"}})),
+            ] {
+                let q = format!("FROM {index} METADATA _score | WHERE {of} | SORT id | KEEP id, _score");
+                same(rows(&q), found(index, query), &q);
+            }
+            // (one that the shards cannot decide alone, and a score beside the search)
+            let q =
+                format!("FROM {index} METADATA _score | WHERE t:\"fox\" OR LENGTH(k) > 5 | SORT id | KEEP id, _score");
+            same(rows(&q), found(index, text("fox")), &q);
+            let q = format!("FROM {index} | WHERE t:\"fox\" | EVAL s = SCORE(t:\"fox\") | SORT id | KEEP id, s");
+            same(rows(&q), found(index, text("fox")), &q);
+        }
+        let r = esql("FROM ft | STATS a = COUNT(*) WHERE t:\"quick\", b = COUNT(*) WHERE NOT t:\"dog\", c = COUNT(*)");
+        assert_eq!(r["values"], json!([[200, 300, 500]]), "node {node}: {r}");
+        let r = esql("FROM ft, fv | WHERE t:\"lazy\" | STATS c = COUNT(*)");
+        let more = (0..500).filter(|i| i % 5 == 1 && i % 3 == 2).count();
+        assert_eq!(r["values"], json!([[100 + more]]), "node {node}: {r}");
+        let bad = r#"{"query":"FROM ft | LIMIT 1 | WHERE t:\"x\""}"#;
+        assert_eq!(c.try_call(node, "POST", "/_query", bad).unwrap().0, 400);
     }
 }
 
