@@ -518,7 +518,7 @@ impl From<ureq::Error> for Fail {
 
 fn json_body(r: ureq::Response) -> Result<serde_json::Value, Fail> {
     let s = r.into_string().map_err(|e| Fail::Retry(e.to_string()))?;
-    serde_json::from_str(&s).map_err(|e| Fail::Retry(e.to_string()))
+    crate::jsonin::from_str(&s).map_err(|e| Fail::Retry(e.to_string()))
 }
 
 pub struct GcsStore {

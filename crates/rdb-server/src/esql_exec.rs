@@ -1932,7 +1932,11 @@ mod tests {
             .filter(|(k, _)| k == "Warning")
             .map(|(_, v)| v.clone())
             .collect();
-        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null), warnings)
+        (
+            r.status,
+            crate::jsonin::from_slice(&r.body).unwrap_or(J::Null),
+            warnings,
+        )
     }
 
     /// The response without its statistics and clock times.

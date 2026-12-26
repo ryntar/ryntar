@@ -133,7 +133,7 @@ impl<'de> Deserialize<'de> for Files {
                 "the analysis files are larger than any this server stores",
             ));
         }
-        Ok(Files::new(serde_json::from_slice(&text).map_err(D::Error::custom)?))
+        Ok(Files::new(crate::jsonin::from_slice(&text).map_err(D::Error::custom)?))
     }
 }
 
@@ -397,9 +397,9 @@ mod tests {
     fn files_survive_serialization() {
         let files = Files::of(&[("a.txt", "один\nдва"), ("b/c.txt", "")]);
         let text = serde_json::to_string(&files).unwrap();
-        let back: Files = serde_json::from_str(&text).unwrap();
+        let back: Files = crate::jsonin::from_str(&text).unwrap();
         assert_eq!(back.get("a.txt"), Some("один\nдва"));
         assert_eq!(back.get("b/c.txt"), Some(""));
-        assert!(serde_json::from_str::<Files>("\"\"").unwrap().is_empty());
+        assert!(crate::jsonin::from_str::<Files>("\"\"").unwrap().is_empty());
     }
 }

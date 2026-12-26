@@ -95,7 +95,7 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
         // (no server-sent event stream: every answer is the response to its POST)
         return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
     }
-    let msg = match crate::api::guarded_reading(|| Ok(serde_json::from_slice::<J>(&req.body))) {
+    let msg = match crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice::<J>(&req.body))) {
         Ok(Ok(m)) => m,
         Ok(Err(_)) => return out(400, &rpc_error(&J::Null, -32700, "parse error")),
         Err(e) => return out(e.status, &rpc_error(&J::Null, -32000, e.reason)),
@@ -351,7 +351,7 @@ fn told_raw(value: impl FnOnce() -> String) -> String {
 
 /// Text that is JSON, however deep, as parts of it.
 fn as_raw<'a, T: serde::Deserialize<'a>>(text: &'a [u8]) -> Option<T> {
-    serde_json::from_slice(text).ok()
+    crate::jsonin::borrowed(text).ok()
 }
 
 fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max: usize) -> String {
@@ -378,7 +378,7 @@ fn es_op(db: &Database, call: &Call, method: &str, path: &str, body: String, max
         });
     }
     told(|| {
-        let v: J = serde_json::from_slice(r.body())
+        let v: J = crate::jsonin::from_slice(r.body())
             .unwrap_or_else(|_| J::String(String::from_utf8_lossy(r.body()).into_owned()));
         let reason = v["error"]["reason"].as_str().or(v["error"].as_str());
         let e = J::String(format!("{status}: {}", reason.unwrap_or("request failed")));

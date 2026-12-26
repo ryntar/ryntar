@@ -95,7 +95,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          place by a request",
     ),
     ("rdb-server/src/obs.rs", "Firm::new(", 2, "one span of a trace; the series of an index are dropped"),
-    ("rdb-server/src/painless.rs", "Firm::new(", 1, "values are freed"),
+    ("rdb-server/src/painless/held.rs", "Firm::new(", 1, "values are freed"),
     ("rdb-server/src/textfmt.rs", "Firm::new(", 1, "up to three scratch files of one text index are deleted"),
     ("rdb-server/src/percolate.rs", "Firm::new(", 1, "a temporary index is deleted"),
 ];
@@ -150,6 +150,7 @@ const THREADS: &[(&str, usize, &str)] = &[
         "lines and spans that wait in queues with a limit in bytes; the text of a batch of spans is a job",
     ),
     ("rdb-server/src/painless.rs", 1, "a test"),
+    ("rdb-server/src/painless/hold.rs", 1, "a test"),
     (
         "rdb-server/src/raft.rs",
         3,

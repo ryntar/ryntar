@@ -808,6 +808,16 @@ fn script(t: &Target, source: String) {
     t.json("POST", "/few/_search", json!({"size": 0, "aggs": aggs}));
 }
 
+/// A script with the usual limit of steps (a `scripted_metric` goes on until nobody waits for it).
+#[track_caller]
+fn shown(t: &Target, source: String) {
+    t.json(
+        "POST",
+        "/few/_search",
+        json!({"script_fields": {"f": {"script": {"source": source}}}}),
+    );
+}
+
 /// `field` becomes `text` 2^`times` times.
 fn doubled(field: &str, times: usize) -> Vec<Value> {
     vec![json!({"set": {"field": field, "value": format!("{{{{{field}}}}}{{{{{field}}}}}")}}); times]
@@ -2234,12 +2244,7 @@ const ATTACKS: &[Attack] = &[
         for m in made {
             for d in done {
                 let two = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} def q = o; o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} {d}");
-                script(t, two.clone());
-                t.json(
-                    "POST",
-                    "/few/_search",
-                    json!({"script_fields": {"f": {"script": {"source": two}}}}),
-                );
+                shown(t, two);
             }
             let test = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} return o.equals(ctx.a)");
             simulate(
@@ -2275,7 +2280,7 @@ const ATTACKS: &[Attack] = &[
                 "[1].stream().collect(p)",
             ),
         ] {
-            script(
+            shown(
                 t,
                 format!("{f}; for (int i = 0; i < {n}; i++) {{ {m} }} def r = {call}; return 1"),
             );
@@ -2324,7 +2329,7 @@ const ATTACKS: &[Attack] = &[
                 "new StringTokenizer(s, half).countTokens()",
                 "s.compareTo(half)",
             ] {
-                script(
+                shown(
                     t,
                     format!("{text} for (int i = 0; i < 1000; i++) {{ def x = {x} }} return 1"),
                 );
@@ -2346,7 +2351,7 @@ const ATTACKS: &[Attack] = &[
             "BigDecimal.ONE.movePointLeft(100000).toPlainString()",
             "BigDecimal.ONE.setScale(100000).compareTo(new BigDecimal(b.toString()))",
         ] {
-            script(
+            shown(
                 t,
                 format!("{big} def l = []; for (int i = 0; i < 1000000; i++) {{ l.add({x}) }} return 1"),
             );

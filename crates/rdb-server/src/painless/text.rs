@@ -1156,7 +1156,6 @@ mod tests {
             }
             // (a debug build, with others beside it)
             assert!(t.elapsed().as_secs() < 60, "{one}: {:?}", t.elapsed());
-            println!("{one}: {:?}", t.elapsed());
         }
     }
 }

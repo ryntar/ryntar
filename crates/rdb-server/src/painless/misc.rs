@@ -520,9 +520,9 @@ impl Obj {
         match self {
             Obj::Whole(w) => match w.exact() {
                 Some(i) => J::from(i),
-                None => serde_json::from_str(&w.text(10)).unwrap_or(J::Null),
+                None => crate::jsonin::from_str(&w.text(10)).unwrap_or(J::Null),
             },
-            Obj::Exact(e) => serde_json::from_str(&e.text(false)).unwrap_or(J::Null),
+            Obj::Exact(e) => crate::jsonin::from_str(&e.text(false)).unwrap_or(J::Null),
             Obj::Date(ms) => J::String(crate::datemath::format_date(None, *ms, &crate::tz::Zone::UTC)),
             Obj::Vector(v, _) => J::Array(v.iter().map(|x| V::F32(*x).json()).collect()),
             o => J::String(o.text().unwrap_or_default()),

@@ -1174,7 +1174,8 @@ pub fn read_deep<T: serde::de::DeserializeOwned>(b: &[u8]) -> serde_json::Result
     if deeper_than(b, MOST) {
         return Err(serde::de::Error::custom(format!("nested deeper than {MOST} levels")));
     }
-    let mut d = serde_json::Deserializer::from_slice(b);
+    let b = crate::jsonin::whole_zeros(b);
+    let mut d = crate::jsonin::reader(&b);
     d.disable_recursion_limit();
     let v = T::deserialize(&mut d)?;
     d.end()?;

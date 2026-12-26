@@ -546,7 +546,7 @@ mod as_text {
             .serialize(s)
     }
     pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
-        serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        crate::jsonin::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
 }
 
@@ -844,7 +844,7 @@ fn told(e: EsError) -> String {
 }
 
 fn failure(s: &str) -> EsError {
-    match serde_json::from_str::<J>(s) {
+    match crate::jsonin::from_str::<J>(s) {
         Ok(mut j) if j["__script"].is_string() => {
             let text = |v: &J| v.as_str().unwrap_or_default().to_string();
             let mut e = EsError::new(400, &text(&j["__script"]), text(&j["reason"]));

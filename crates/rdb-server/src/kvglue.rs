@@ -417,7 +417,7 @@ fn ask(core: &Core, method: &str, path: &str, query: &[(&str, &str)], body: Vec<
         body,
     };
     let r = core.execute(&req);
-    let tree = crate::api::guarded_reading(|| Ok(serde_json::from_slice(&r.body).map_err(|e| e.to_string())));
+    let tree = crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice(&r.body).map_err(|e| e.to_string())));
     match tree {
         Ok(Ok(v)) => (r.status, v),
         Ok(Err(e)) => (r.status.max(500), json!(e)),
@@ -946,7 +946,7 @@ fn entry_doc(fields: &[Reply]) -> J {
         })
         .collect();
     if pairs.len() == 1 && pairs[0].0 == "doc" {
-        if let Ok(v @ J::Object(_)) = serde_json::from_str::<J>(&pairs[0].1) {
+        if let Ok(v @ J::Object(_)) = crate::jsonin::from_str::<J>(&pairs[0].1) {
             return v;
         }
     }
@@ -1161,7 +1161,7 @@ fn sinks_of(kv: &rdb_kv::Kv) -> Vec<Sink> {
     kv.meta_of("sink:")
         .into_iter()
         .filter_map(|(name, v)| {
-            let j: J = serde_json::from_slice(&v).ok()?;
+            let j: J = crate::jsonin::from_slice(&v).ok()?;
             Sink::of(name, &j)
         })
         .collect()
@@ -2053,7 +2053,7 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
                     Ok(r) => r
                         .into_string()
                         .ok()
-                        .and_then(|b| serde_json::from_str::<J>(&b).ok())
+                        .and_then(|b| crate::jsonin::from_str::<J>(&b).ok())
                         .is_some_and(|v| v["granted"] == json!(true)),
                     // (also a master of a version without leases: it cannot say who the primary is)
                     Err(_) => false,
@@ -2912,7 +2912,7 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     Some(match (m, parts.as_slice()) {
         ("POST", ["_kv", "_command"]) => {
             let argv: EsResult<Vec<Vec<u8>>> = crate::api::guarded_reading(|| {
-                let Ok(J::Array(a)) = serde_json::from_slice::<J>(&req.body) else {
+                let Ok(J::Array(a)) = crate::jsonin::from_slice::<J>(&req.body) else {
                     return Err(EsError::new(
                         400,
                         "parse_exception",
@@ -3149,7 +3149,7 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
     let s = node.sm.get();
     let (count, members) = layout(&s);
     if let Some(b) = body {
-        let want = serde_json::from_slice::<J>(b)
+        let want = crate::jsonin::from_slice::<J>(b)
             .ok()
             .and_then(|v| v["count"].as_u64())
             .unwrap_or(0) as usize;

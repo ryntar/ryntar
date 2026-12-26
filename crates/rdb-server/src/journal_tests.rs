@@ -82,7 +82,7 @@ impl S {
             headers: vec![],
             body: body.as_bytes().to_vec(),
         });
-        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+        (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
     }
 
     fn ok(&self, method: &str, path: &str, body: J) -> J {
@@ -278,7 +278,7 @@ fn full_buffers_are_not_done_again() {
     let kept = |i: &crate::index::Index| {
         let path = format!("{}/0/manifest.json", i.uuid);
         let text = std::fs::read(dir.0.join(path)).unwrap();
-        let m: J = serde_json::from_slice(&text).unwrap();
+        let m: J = crate::jsonin::from_slice(&text).unwrap();
         (m["next"].as_u64().unwrap(), m["segs"].as_array().unwrap().len())
     };
     let t = std::time::Instant::now();
@@ -388,7 +388,7 @@ fn a_journal_older_than_the_segments_is_set_aside() {
     old.ok("PUT", "/t/_doc/1?refresh=true", json!({"x": "later"}));
     old.0.close_data();
     let path = left.0.join(format!("{uuid}/0/manifest.json"));
-    let mut m: J = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut m: J = crate::jsonin::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     m.as_object_mut().unwrap().remove("next");
     std::fs::write(&path, m.to_string()).unwrap();
     let s = S::open(&left);

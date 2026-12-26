@@ -50,7 +50,7 @@ impl S {
             headers: vec![],
             body: body.as_bytes().to_vec(),
         });
-        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+        (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
     }
 
     fn ok(&self, method: &str, path: &str, body: J) -> J {
@@ -761,7 +761,7 @@ fn a_sampler_takes_an_int() {
     s.ok(
         "POST",
         "/sa/_search",
-        serde_json::from_str(&q(i32::MAX as u64)).unwrap(),
+        crate::jsonin::from_str(&q(i32::MAX as u64)).unwrap(),
     );
 }
 

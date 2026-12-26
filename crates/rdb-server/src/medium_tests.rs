@@ -18,7 +18,7 @@ pub(crate) fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
         headers: vec![],
         body: body.as_bytes().to_vec(),
     });
-    (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+    (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
 }
 
 pub(crate) fn good(s: &Server, line: &str, body: &str) -> J {
@@ -411,6 +411,76 @@ fn the_two_zeros_are_two_values() {
             assert_eq!((count("t"), count("i")), (if whole { 3 } else { 4 }, 1), "{f} {r}");
         }
     }
+}
+
+/// `-0` is a whole number, of which there is one zero; the answers of Elasticsearch 9.5.7.
+#[test]
+fn a_whole_zero_has_no_sign() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /w",
+        r#"{"mappings":{"properties":{"d":{"type":"double"},"k":{"type":"keyword"},"l":{"type":"long"}}}}"#,
+    );
+    let doc = |id: &str, v: &str| format!(r#"{{"d":{v},"k":{v},"l":{v},"dyn_{id}":{v},"s":"-0 , \" -0"}}"#);
+    good(&s, "PUT /w/_doc/a", &doc("a", "-0"));
+    good(&s, "PUT /w/_doc/e", &doc("e", r#""-0""#));
+    let mut bulk = String::new();
+    for (id, v) in [("b", "-0.0"), ("c", "0"), ("g", "-0e0"), ("n", "-0")] {
+        bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{}\n", doc(id, v)));
+    }
+    let r = good(&s, "POST /w/_bulk?refresh=true", &bulk);
+    assert_eq!(r["errors"], false, "{r}");
+    let found = |q: &str| ids(&s, "w", crate::jsonin::from_str(q).unwrap()).join(" ");
+    for (q, hits) in [
+        (r#"{"term":{"d":0}}"#, "a c n"),
+        (r#"{"term":{"d":-0}}"#, "a c n"),
+        (r#"{"term":{"d":-0.0}}"#, "b e g"),
+        (r#"{"term":{"d":"-0"}}"#, "b e g"),
+        (r#"{"range":{"d":{"lt":0}}}"#, "b e g"),
+        (r#"{"range":{"d":{"lt":-0}}}"#, "b e g"),
+        (r#"{"range":{"d":{"gte":-0}}}"#, "a c n"),
+        (r#"{"term":{"l":-0}}"#, "a b c e g n"),
+    ] {
+        // (as the text a client sends, and as the servers send it to each other)
+        let r = good(&s, "POST /w/_search", &format!(r#"{{"query":{q},"sort":"_doc"}}"#));
+        let mut got: Vec<_> = r["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(
+            (got.join(" "), found(&format!(r#"{{"query":{q}}}"#))),
+            (hits.to_string(), hits.to_string()),
+            "{q}"
+        );
+    }
+    let m = good(&s, "GET /w/_mapping", "");
+    let of = |f: &str| m["w"]["mappings"]["properties"][f]["type"].clone();
+    assert_eq!(
+        (of("dyn_a"), of("dyn_n"), of("dyn_b"), of("dyn_g")),
+        (json!("long"), json!("long"), json!("float"), json!("float"))
+    );
+    // the source stays as it was sent; what a script writes is the number
+    let raw = |p: &str| {
+        let r = s.handle(&Request {
+            method: "GET".into(),
+            path: p.into(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        });
+        String::from_utf8_lossy(&r.body).into_owned()
+    };
+    assert!(raw("/w/_doc/a").contains(r#""d":-0,"#), "{}", raw("/w/_doc/a"));
+    good(
+        &s,
+        "POST /w/_update/a?refresh=true",
+        r#"{"script":"ctx._source.x = ctx._source.d"}"#,
+    );
+    assert!(raw("/w/_doc/a").contains(r#""x":0"#), "{}", raw("/w/_doc/a"));
 }
 
 #[test]
@@ -1568,7 +1638,7 @@ fn what_cannot_be_read_of_the_catalog_is_written_back() {
     s.close_data();
     drop(s);
     let write = |f: &dyn Fn(&mut J)| {
-        let mut c: J = serde_json::from_slice(&storage.read_all("catalog.json").unwrap()).unwrap();
+        let mut c: J = crate::jsonin::from_slice(&storage.read_all("catalog.json").unwrap()).unwrap();
         f(&mut c);
         let mut w = storage.create("catalog.json").unwrap();
         w.write_all(c.to_string().as_bytes()).unwrap();

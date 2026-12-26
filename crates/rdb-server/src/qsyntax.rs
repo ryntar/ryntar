@@ -1103,7 +1103,7 @@ mod tests {
     fn recorded_samples() {
         let path = std::env::var("QS_SAMPLES").expect("QS_SAMPLES");
         let all: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            crate::jsonin::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let mut bad = 0;
         for (q, v) in &all {
             let want = (v["t"].as_str().unwrap_or(""), v["r"].as_str().unwrap_or(""));

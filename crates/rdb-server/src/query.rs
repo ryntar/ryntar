@@ -2839,7 +2839,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .ok_or_else(|| EsError::parsing("[wrapper] query requires [query] as a base64 string"))?;
             let bytes = crate::auth::base64_decode(encoded.trim())
                 .ok_or_else(|| EsError::parsing("[wrapper] [query] is not valid base64"))?;
-            let inner: J = serde_json::from_slice(&bytes)
+            let inner: J = crate::jsonin::from_slice(&bytes)
                 .map_err(|e| EsError::parsing(format!("[wrapper] the wrapped query is not valid JSON: {e}")))?;
             parse_q(&inner)?
         }

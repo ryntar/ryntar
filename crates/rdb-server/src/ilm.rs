@@ -519,7 +519,7 @@ fn not_found(name: &str) -> EsError {
 
 /// `PUT _ilm/policy/<name>`.
 pub fn put(srv: &Server, name: &str, raw: &[u8]) -> EsResult<J> {
-    let body: J = serde_json::from_slice(raw).map_err(|e| EsError::parsing(e.to_string()))?;
+    let body: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::parsing(e.to_string()))?;
     let policy = normalize(&body, raw)?;
     let version = srv
         .meta(SECTION)

@@ -530,7 +530,7 @@ fn random_sampler_scales_the_counts_of_centroids_and_matrices() {
 /// The requests of `testdata/es_recorded_aggs.json` get the recorded answers of Elasticsearch 9.5.7, byte for byte.
 #[test]
 fn es_recorded_answers() {
-    let data: J = serde_json::from_str(include_str!("testdata/es_recorded_aggs.json")).unwrap();
+    let data: J = crate::jsonin::from_str(include_str!("testdata/es_recorded_aggs.json")).unwrap();
     let s = server();
     let post = |path: &str, body: &str| {
         let (st, r) = http(&s, "POST", path, body.as_bytes());
@@ -813,7 +813,7 @@ fn highlighter_tags() {
     };
     let ask = |h: &str| {
         let (st, text) = http_text(&s, "POST", "/hl/_search", body(h));
-        (st, serde_json::from_str::<J>(&text).unwrap())
+        (st, crate::jsonin::from_str::<J>(&text).unwrap())
     };
     let h = r#"{"pre_tags": ["<b>"], "post_tags": ["</b>"], "fields": {"a": {}, "b": {"pre_tags": ["<i>"]}}}"#;
     let (st, r) = ask(h);
@@ -868,7 +868,7 @@ fn whole_sources_are_copied() {
         &format!("{{\"index\": \"src\"}}\n{body}\n{{\"index\": \"src\"}}\n{{\"query\": {{\"nope\": {{}}}}}}\n"),
     );
     assert_eq!(n, 2, "{r}");
-    let v: J = serde_json::from_str(&r).unwrap();
+    let v: J = crate::jsonin::from_str(&r).unwrap();
     assert_eq!(v["responses"][0]["status"], 200);
     let e = &v["responses"][1];
     assert_eq!((&e["status"], &e["error"]["col"]), (&json!(400), &json!(20)), "{r}");
@@ -954,7 +954,7 @@ fn places_of_aggregation_errors() {
         ),
     ] {
         let (st, text) = http_text(&s, "POST", "/pe/_search", body);
-        let r: J = serde_json::from_str(&text).unwrap();
+        let r: J = crate::jsonin::from_str(&text).unwrap();
         assert_eq!((st, &r["error"]["type"]), (400, &json!("parsing_exception")), "{r}");
         assert_eq!(
             (&r["error"]["reason"], &r["error"]["col"]),

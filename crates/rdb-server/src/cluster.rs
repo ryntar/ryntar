@@ -806,7 +806,7 @@ impl StateMachine for Sm {
         let before = self.get();
         let (text, limit) = (cmd.get(), state_limit(&before));
         let grows = |c: &Op| GROWING.contains(&&*c.op);
-        let Some(op) = serde_json::from_str::<Op>(text).ok().filter(grows) else {
+        let Some(op) = crate::jsonin::borrowed::<Op>(text.as_bytes()).ok().filter(grows) else {
             return Ok(());
         };
         if limit == usize::MAX {
@@ -1189,7 +1189,7 @@ fn may_come_twice(cmd: &serde_json::value::RawValue) -> bool {
         #[serde(default)]
         over: Option<serde::de::IgnoredAny>,
     }
-    serde_json::from_str::<Of>(cmd.get()).is_ok_and(|c| match &*c.op {
+    crate::jsonin::borrowed::<Of>(cmd.get().as_bytes()).is_ok_and(|c| match &*c.op {
         "create_index" | "node_join" | "set_routing" | "shard_started" | "shard_published" | "shard_failed"
         | "unknown_indices" => true,
         "delete_index" => c.uuid.is_some(),
@@ -2313,7 +2313,7 @@ impl Node {
                 .store
                 .get(last)?
                 .ok_or_else(|| EsError::new(503, "storage_exception", format!("manifest vanished: {last}")))?;
-            serde_json::from_slice(&b).map_err(err500)
+            crate::jsonin::from_slice(&b).map_err(err500)
         })?;
         Ok(Some((last.clone(), m)))
     }
@@ -2617,7 +2617,7 @@ impl Node {
         for m in names.iter().filter(|n| n.contains("/manifest-")) {
             // a manifest that cannot be read: skip this round (never delete without the full reference set)
             let Ok(Some(b)) = self.store.get(m) else { return };
-            let Ok(v) = serde_json::from_slice::<Manifest>(&b) else {
+            let Ok(v) = crate::jsonin::from_slice::<Manifest>(&b) else {
                 return;
             };
             // (the pin of a snapshot whose node died)
@@ -2641,7 +2641,7 @@ impl Node {
             .iter()
             .filter(|n| n.contains("/manifest-"))
             .filter_map(|m| self.store.get(m).ok().flatten())
-            .filter_map(|b| serde_json::from_slice::<Seq>(&b).ok())
+            .filter_map(|b| crate::jsonin::from_slice::<Seq>(&b).ok())
             .map(|v| v.seq)
             .min();
         if let Some(ms) = min_seq {
@@ -4221,7 +4221,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 .and_then(|(seq, manifest)| ok(json!({"seq": seq, "manifest": manifest})))
         }
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
-            let b: NewManifest<Manifest> = match serde_json::from_slice(&req.body) {
+            let b: NewManifest<Manifest> = match crate::jsonin::from_slice(&req.body) {
                 Ok(b) => b,
                 Err(e) => return Some(Err(EsError::x_content(e.to_string()))),
             };
@@ -4269,7 +4269,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 })
                 .and_then(|_| ok(json!({"ok": true})))
         }
-        ("POST", ["_internal", "shard", "ahead"]) => match serde_json::from_slice::<AheadFiles>(&req.body) {
+        ("POST", ["_internal", "shard", "ahead"]) => match crate::jsonin::from_slice::<AheadFiles>(&req.body) {
             Ok(b) => n.fetch_ahead(b).and_then(|()| ok(json!({"ok": true}))),
             Err(e) => Err(EsError::x_content(e.to_string())),
         },
@@ -4663,7 +4663,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
     let b: J = if req.body.iter().all(|c| c.is_ascii_whitespace()) {
         J::Null
     } else {
-        serde_json::from_slice(&req.body)
+        crate::jsonin::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))?
     };
     crate::api::check_create_body(&b)?;
@@ -5270,7 +5270,7 @@ const ANSWER: usize = 3 << 10;
 fn text_of(src: Vec<u8>, action: &str) -> EsResult<String> {
     String::from_utf8(src).map_err(|e| {
         // (the words of the parser, which reads it on a node of its own)
-        let why = serde_json::from_slice::<J>(e.as_bytes()).err();
+        let why = crate::jsonin::from_slice::<J>(e.as_bytes()).err();
         let (at, why) = why.map_or((1, "invalid UTF-8".to_string()), |e| (e.column(), e.to_string()));
         match action {
             "update" => EsError::x_content(why),
@@ -5606,7 +5606,7 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
                 }
                 _ => {
                     let body: J = crate::api::guarded_reading(|| {
-                        serde_json::from_slice(src).map_err(|e| EsError::x_content(e.to_string()))
+                        crate::jsonin::from_slice(src).map_err(|e| EsError::x_content(e.to_string()))
                     })?;
                     let (out, g) = srv.do_update(&index, id, routing, &body, o.retry, cas)?;
                     *got.borrow_mut() = g;
@@ -5636,7 +5636,7 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
                 break;
             }
             let new = crate::api::guarded_reading(|| {
-                let v = serde_json::from_slice::<J>(src).map_err(err500)?;
+                let v = crate::jsonin::from_slice::<J>(src).map_err(err500)?;
                 let made = match action {
                     "index" | "create" => Some(v),
                     _ if v.get("script").is_some() => srv.scripted_doc(&index, id, routing, &v)?,
@@ -5932,7 +5932,7 @@ impl NewFields {
             for (i, o) in ops.iter().enumerate().filter(|(_, o)| o.action != "delete") {
                 // (one that takes too much is refused as well)
                 let _ = crate::api::guarded_reading(|| {
-                    let Ok(v) = serde_json::from_str::<J>(&o.src) else {
+                    let Ok(v) = crate::jsonin::from_str::<J>(&o.src) else {
                         return Ok(());
                     };
                     let one = (o.action != "update").then_some(&v);
@@ -6102,7 +6102,7 @@ fn parse_bulk(
     let mut full: Option<EsError> = None;
     while let Some(line) = lines.next() {
         let meta: J = crate::api::guarded_reading(|| {
-            serde_json::from_slice(line)
+            crate::jsonin::from_slice(line)
                 .map_err(|e| EsError::illegal(format!("Malformed action/metadata line [{}]: {e}", pos + 1)))
         })?;
         let (action, m) = meta
@@ -7137,7 +7137,7 @@ fn decode_pit(id: &str) -> EsResult<(Vec<RShard>, Option<J>)> {
                 format!("No search context found for id [{id}]"),
             )
         })?;
-    let v: J = serde_json::from_slice(&unhex(raw))
+    let v: J = crate::jsonin::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid point in time id"))?;
     Ok(match v.get("filter") {
         Some(f) => (decode_rs(&v["shards"]), Some(f.clone())),
@@ -7398,7 +7398,7 @@ fn decode_scroll(id: &str) -> EsResult<J> {
                 format!("No search context found for id [{id}]"),
             )
         })?;
-    serde_json::from_slice(&unhex(raw))
+    crate::jsonin::from_slice(&unhex(raw))
         .map_err(|_| EsError::new(400, "illegal_argument_exception", "invalid scroll id"))
 }
 
@@ -7781,7 +7781,7 @@ mod tests {
     fn a_state_that_is_read_shares_what_has_not_changed() {
         let mut first = state_with_shard();
         first.indices.insert("y".into(), first.indices["x"].clone());
-        let read = |s: &CState| serde_json::from_str::<CState>(&serde_json::to_string(s).unwrap()).unwrap();
+        let read = |s: &CState| crate::jsonin::from_str::<CState>(&serde_json::to_string(s).unwrap()).unwrap();
         let mut known = Digests::new();
         let mut a = read(&first);
         share(&mut a, &CState::default(), &mut known);

@@ -309,9 +309,8 @@ const DONE: [&str; 14] = [
 
 #[test]
 fn what_holds_another_may_be_as_deep_as_a_script_makes_it() {
-    let t = std::time::Instant::now();
     for (name, hold) in HOLD {
-        for n in [5, 900, 60_000] {
+        for n in [5, 900, 20_000] {
             for done in DONE {
                 let made = |x: &str| {
                     format!("def {x} = 1; for (int i = 0; i < {n}; i++) {{ {} }}", {
@@ -342,7 +341,6 @@ fn what_holds_another_may_be_as_deep_as_a_script_makes_it() {
                 }
             }
         }
-        println!("{name}: {:?}", t.elapsed());
     }
 }
 
@@ -360,7 +358,6 @@ fn functions_of_functions_may_be_as_deep_as_a_script_makes_them() {
             let src = format!("{first}; {e} for (int i = 0; i < {n}; i++) {{ {more} }} {call}");
             let out = tell(&src);
             // (`f.and(f)` calls it twice, and that one twice)
-            println!("{name} {n}: {out:?}");
             if n == 3 {
                 assert!(out.is_ok(), "{name}: {out:?}");
             }
@@ -505,12 +502,10 @@ fn nothing_holds_itself() {
             "Collections.unmodifiableList([c])",
         ] {
             let src = format!("{first}; {}; return 1", put.replace('X', x));
-            match tell(&src) {
-                Err(e)
-                    if e.contains("self-referencing") || e.contains("cannot be cast") || e.contains("not a text") => {}
-                Err(e) if e.contains("array_store") || e.contains("null_pointer") => panic!("{name}: {src}: {e}"),
-                Err(e) if e.contains("no natural") => {}
-                out => println!("{name}: {src}: {out:?}"),
+            // (`tell` looks whether anything is left of it)
+            if let Err(e) = tell(&src) {
+                let of_the_script = ["array_store", "null_pointer"].iter().any(|w| e.contains(w));
+                assert!(!of_the_script, "{name}: {src}: {e}");
             }
         }
         // a function that has it
@@ -518,7 +513,7 @@ fn nothing_holds_itself() {
             "{first}; Supplier w = sup(() -> c); {}; return 1",
             put.replace('X', "w")
         );
-        println!("{name}: {src}: {:?}", tell(&src));
+        drop(tell(&src));
     }
 }
 

@@ -678,7 +678,7 @@ fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
         "load" => {
             let s = a[0].text()?;
             work_checked(s.len() / PIECE)?;
-            let j: J = serde_json::from_str(&s)
+            let j: J = crate::jsonin::from_str(&s)
                 .map_err(|e| thrown("illegal_argument_exception", format!("Unable to parse JSON: {e}")))?;
             V::from_json(&j)
         }

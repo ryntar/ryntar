@@ -1573,10 +1573,15 @@ fn wrote(n: usize) {
 }
 
 fn work(n: usize) {
-    if n >= WORK_PER_STEP as usize {
-        crate::util::paced(n / WORK_PER_STEP as usize);
+    // (also what is done one by one, a value in another, is looked at: only so can it be stopped where there is no limit)
+    let steps = WORK.with(|w| {
+        let before = w.get();
+        w.set(before.saturating_add(n as u64));
+        w.get() / WORK_PER_STEP - before / WORK_PER_STEP
+    });
+    if steps > 0 {
+        crate::util::paced(steps as usize);
     }
-    WORK.with(|w| w.set(w.get().saturating_add(n as u64)));
 }
 
 /// [`work`], or an error once a script may do no more.
@@ -1843,6 +1848,36 @@ pub fn tried(src: &str) -> EsResult<Program> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Two that have the same in them twice, a hundred levels deep, are more than anyone can go over: also where a script
+    /// has no limit of steps, each way through them ends with the request.
+    #[test]
+    fn what_a_script_goes_over_ends_with_the_request() {
+        for more in [
+            "o = [o, o]",
+            "o = new AbstractMap.SimpleEntry(o, o)",
+            "o = ['a': o, 'b': o]",
+            "o = Optional.of([o, o])",
+        ] {
+            for done in [
+                "o.hashCode()",
+                "o == q",
+                "o.equals(q)",
+                "[o].contains(q)",
+                "[o].indexOf(q)",
+                "Objects.equals(o, q)",
+            ] {
+                let made = |x: &str| format!("o = 1; for (int i = 0; i < 100; i++) {{ {more} }} {x}");
+                let p = tried(&format!("def o; {} {} return {done}", made("def q = o;"), made(""))).unwrap();
+                let _wide = widened(WIDE);
+                let t = std::time::Instant::now();
+                let end = t + std::time::Duration::from_millis(100);
+                let out = crate::util::finished_by(end, || p.run(vec![]).map(|v| v.to_json()));
+                assert!(out.is_none_or(|r| r.is_err()), "{more} {done}");
+                assert!(t.elapsed().as_secs() < 20, "{more} {done}: {:?}", t.elapsed());
+            }
+        }
+    }
 
     #[test]
     fn a_set_has_no_duplicates() {

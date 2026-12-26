@@ -786,7 +786,7 @@ fn scripts_answer_as_elasticsearch_did() {
     good(&s, "POST /aggscr-t/_forcemerge?max_num_segments=1", "");
     let mut wrong = Vec::new();
     for line in include_str!("testdata/es_recorded_agg_scripts.jsonl").lines() {
-        let case: J = serde_json::from_str(line).unwrap();
+        let case: J = crate::jsonin::from_str(line).unwrap();
         let (status, r) = call(&s, "POST /aggscr-t/_search", case[0].as_str().unwrap());
         let r = match status {
             200 => r["aggregations"].clone(),
@@ -808,9 +808,9 @@ fn painless_answers_as_elasticsearch_did() {
     let mut wrong = Vec::new();
     let params =
         r#"{"n": 3, "s": "str", "d": 1.5, "l": [1, 2, 3], "m": {"a": 1, "b": "x"}, "b": true, "big": 5000000000}"#;
-    let params: J = serde_json::from_str(params).unwrap();
+    let params: J = crate::jsonin::from_str(params).unwrap();
     for line in include_str!("testdata/es_recorded_painless.jsonl").lines() {
-        let case: J = serde_json::from_str(line).unwrap();
+        let case: J = crate::jsonin::from_str(line).unwrap();
         let body = json!({"script": {"source": case[0], "params": params}});
         let (status, r) = call(&s, "POST /_scripts/painless/_execute", &body.to_string());
         let r = match status {
@@ -835,7 +835,7 @@ fn painless_answers_as_elasticsearch_did() {
     good(&s, "POST /ctx/_refresh", "");
     good(&s, "POST /ctx/_forcemerge?max_num_segments=1", "");
     for line in include_str!("testdata/es_recorded_script_requests.jsonl").lines() {
-        let case: J = serde_json::from_str(line).unwrap();
+        let case: J = crate::jsonin::from_str(line).unwrap();
         let (status, r) = call(&s, case[0].as_str().unwrap(), case[1].as_str().unwrap());
         let r = match (status >= 400, r["error"].is_object()) {
             (true, true) => match r.pointer("/error/failed_shards/0/reason") {
@@ -1009,6 +1009,7 @@ fn said(e: &J) -> J {
 #[test]
 fn columns_give_what_rows_give() {
     use std::sync::atomic::Ordering::Relaxed;
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
     let s = crate::oracle::server();
     let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"m":{"type":"long"},"i":{"type":"integer"},"d":{"type":"double"},"t":{"type":"date"}}}}"#;
     good(&s, "PUT /cr", map);
@@ -1175,4 +1176,43 @@ fn runtime_fields_of_runtime_fields() {
     let (status, r) = sorted(J::Object(all), "f4_0");
     assert_eq!(status, 200, "{r}");
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+}
+
+/// Zeros with a sign in doc values, `_source`, parameters and results of scripts, as Elasticsearch 9.5.7 has them:
+/// `-0` is the whole 0, `-0.0` is a double below `0.0`. (`testdata/es_recorded_script_zeros.jsonl`: request, answer.)
+#[test]
+fn scripts_tell_the_zeros_apart() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /zz",
+        r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"d":{"type":"double"},"f":{"type":"float"},"n":{"type":"long"}}}}"#,
+    );
+    for (i, x) in ["-0.0", "-0", "0.0", "0", "-0e0"].iter().enumerate() {
+        let doc = format!(r#"{{"n":{i},"d":{x},"f":{x},"l":[{x}]}}"#);
+        good(&s, &format!("PUT /zz/_doc/{i}?refresh=true"), &doc);
+    }
+    let mut wrong = Vec::new();
+    for line in include_str!("testdata/es_recorded_script_zeros.jsonl").lines() {
+        let case: J = crate::jsonin::from_str(line).unwrap();
+        let body = case[0].as_str().unwrap();
+        let (status, r) = call(&s, "POST /zz/_search", body);
+        let hits = r["hits"]["hits"].as_array().into_iter().flatten();
+        let is = match status {
+            200 if body.contains("script_fields") => hits.map(|h| h["fields"]["s"][0].clone()).collect(),
+            200 => json!([
+                hits.map(|h| json!([h["_id"], h["sort"], h["_score"], h["fields"]]))
+                    .collect::<Vec<_>>(),
+                r["aggregations"]
+            ]),
+            _ => r["error"]["root_cause"][0]["reason"].clone(),
+        };
+        // (as text: the numbers are equal)
+        let want: J = crate::jsonin::from_str(case[1].as_str().unwrap()).unwrap();
+        let text = |j: &J| j.to_string();
+        if text(&is) != text(&want) {
+            wrong.push(format!("{body}\n  ES {want}\n  is {is}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }

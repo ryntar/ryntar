@@ -48,7 +48,7 @@ impl Scan<'_> {
     fn string(&mut self) -> String {
         let start = self.i;
         self.skip_string();
-        serde_json::from_slice::<String>(&self.b[start..self.i.min(self.b.len())]).unwrap_or_default()
+        crate::jsonin::from_slice::<String>(&self.b[start..self.i.min(self.b.len())]).unwrap_or_default()
     }
 
     fn skip_string(&mut self) {
@@ -148,7 +148,7 @@ impl Scan<'_> {
             }
         }
         if at == Some(self.path.len()) {
-            let got: Option<J> = serde_json::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
+            let got: Option<J> = crate::jsonin::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
             if got.as_ref() == Some(self.want) {
                 // (on an object or array the parser stands on its opening bracket)
                 let after = if matches!(c, b'{' | b'[') { start + 1 } else { self.i };

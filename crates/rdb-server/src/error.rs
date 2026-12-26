@@ -587,7 +587,7 @@ fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
         // (none from here on: none for a later `outer` either)
         let (at, start) = key_at(body, from, first)?;
         seen = at + 1;
-        let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
+        let mut values = crate::jsonin::reader(&body[start..]).into_iter::<serde::de::IgnoredAny>();
         values.next()?.ok()?;
         let next = blanks(start + values.byte_offset());
         if body.get(next) == Some(&b',') {
@@ -608,7 +608,7 @@ fn line_col(body: &[u8], target: usize) -> (usize, usize) {
 /// The text of the value of the first `"key":` of a JSON document, as it is written there.
 pub fn value_text<'a>(body: &'a [u8], key: &str) -> Option<&'a str> {
     let start = key_at(body, 0, key)?.1;
-    let mut values = serde_json::Deserializer::from_slice(&body[start..]).into_iter::<serde::de::IgnoredAny>();
+    let mut values = crate::jsonin::reader(&body[start..]).into_iter::<serde::de::IgnoredAny>();
     values.next()?.ok()?;
     std::str::from_utf8(&body[start..start + values.byte_offset()]).ok()
 }
@@ -644,7 +644,7 @@ fn key_at(body: &[u8], from: usize, key: &str) -> Option<(usize, usize)> {
         }
         let same = match escaped {
             false => &body[at + 1..i - 1] == key.as_bytes(),
-            true => serde_json::from_slice::<String>(&body[at..i]).is_ok_and(|k| k == key),
+            true => crate::jsonin::from_slice::<String>(&body[at..i]).is_ok_and(|k| k == key),
         };
         if same {
             return Some((at, blanks(colon + 1)));

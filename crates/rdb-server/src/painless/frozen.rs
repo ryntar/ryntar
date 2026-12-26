@@ -380,7 +380,7 @@ mod tests {
         let v = p.run(vec![]).unwrap().freeze(1 << 20).unwrap();
         let sent = serde_json::to_string(&v).unwrap();
         assert!(sent.contains("\\u0001"));
-        let back: Frozen = serde_json::from_str(&sent).unwrap();
+        let back: Frozen = crate::jsonin::from_str(&sent).unwrap();
         assert_eq!(back, v);
         assert_eq!(back.clone().thaw().to_json(), v.thaw().to_json());
     }

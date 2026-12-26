@@ -1731,7 +1731,7 @@ mod tests {
         };
         // each place it may begin at sets all groups back
         let text = "b".repeat(1000);
-        let groups = |n: usize| cost(&format!("a{}", "()".repeat(n)), &text);
+        let groups = |n: usize| cost(&format!(".a{}", "()".repeat(n)), &text);
         assert!(
             groups(8000) > 10 * groups(100) && groups(8000) > 500_000,
             "{}",
