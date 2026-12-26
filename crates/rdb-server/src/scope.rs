@@ -760,6 +760,11 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
     if parts.last() == Some(&"_bulk") && !cred.grants(Role::Write) {
         return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
     }
+    // (whatever it names, and also when that is nothing)
+    if method == "POST" && matches!(parts.as_slice(), ["_query"] | ["_query", "async"]) && !cred.grants(Role::Read) {
+        let act = ("indices:data/read/esql", "read_cross_cluster,read,all");
+        return Err(denied(cred, act, &[]));
+    }
     // an alias asked for by its name
     if let (true, Some(at)) = (
         act.0 == "indices:admin/aliases/get",
@@ -980,6 +985,76 @@ mod tests {
             (403, &json!("security_exception")),
             "{line}: {v}"
         );
+    }
+
+    /// A view shows nobody what they may not read themselves: a query over one fails and names what is behind it, also when
+    /// a pattern found the view (asked of Elasticsearch 9.5.7).
+    #[test]
+    fn views_over_what_one_may_not_read() {
+        let s = seeded();
+        for (name, query) in [
+            ("openview", "FROM open1 | KEEP k"),
+            ("openbehind", "FROM secret | KEEP k"),
+            ("openmixed", "FROM open1, secret | KEEP k"),
+            ("opennested", "FROM secretview | KEEP k"),
+            ("secretview", "FROM secret | KEEP k"),
+            ("secretopen", "FROM openview"),
+        ] {
+            let body = json!({ "query": query }).to_string();
+            good(&s, None, &format!("PUT /_query/view/{name}"), &body);
+        }
+        let ask = |who, from: &str| {
+            let q = json!({"query": format!("FROM {from} | KEEP k | SORT k")});
+            let (status, v) = call(&s, who, "POST /_query", &q.to_string());
+            match status {
+                200 => (200, v["values"].to_string()),
+                _ => (status, v["error"]["reason"].as_str().unwrap_or("").to_string()),
+            }
+        };
+        let r = cred(Credential::new("r", "x", Role::None).on(Role::Read, ["open*"]));
+        let unknown = |name: &str| (400, format!("Unknown index [{name}]"));
+        for (from, want) in [
+            ("openview", (200, r#"[["a"]]"#.to_string())),
+            ("openbehind", unknown("secret")),
+            ("opennested", unknown("secretview")),
+            ("secretview", unknown("secretview")),
+            ("secretopen", unknown("secretopen")),
+            ("open1,openbehind", unknown("secret")),
+        ] {
+            assert_eq!(ask(r, from), want, "{from}");
+        }
+        for from in ["openmixed", "openm*", "open1,secretview"] {
+            let (status, why) = ask(r, from);
+            let named = if from == "open1,secretview" {
+                "[secretview]"
+            } else {
+                "[secret]"
+            };
+            assert!(status == 403 && why.contains(named), "{from}: {status} {why}");
+        }
+        let (status, why) = ask(r, "open*");
+        assert!(status == 400 && why.contains("[secret"), "{status} {why}");
+        // one that may read what is behind a view, but not the view
+        let b = cred(Credential::new("b", "x", Role::None).on(Role::Read, ["secret"]));
+        assert_eq!(ask(b, "secretview"), unknown("secretview"));
+        // one with no right to read anything is refused whatever is asked
+        let n = cred(Credential::new("n", "x", Role::None));
+        for from in ["open1", "openview", "open*", "nothere"] {
+            let (status, why) = ask(n, from);
+            assert!(
+                status == 403 && why.contains("[indices:data/read/esql]"),
+                "{from}: {status} {why}"
+            );
+        }
+        refused(&s, n, "POST /_query", r#"{"query":"ROW x = 1"}"#);
+        refused(&s, n, "POST /_query/async", r#"{"query":"ROW x = 1"}"#);
+        for line in [
+            "GET /_query/view",
+            "GET /_query/view/openview",
+            "DELETE /_query/view/openview",
+        ] {
+            refused(&s, r, line, "");
+        }
     }
 
     /// `open1`, `open2` (with the percolator field `q`), `secret` with a document the readers of `open*` must not

@@ -1822,7 +1822,18 @@ impl Node {
         }
     }
 
-    /// The nodes that may be of a version that does not know what a closed index is: one would answer from it and write to
+    /// Refuses `what` while a node may be there that does not know of it.
+    pub(crate) fn none_older(&self, what: &str) -> EsResult<()> {
+        let old = self.without_closing();
+        if old.is_empty() && self.masters_know(CLOSING) {
+            return Ok(());
+        }
+        Err(EsError::unsupported(format!(
+            "{what} while nodes that are of an older version, or masters that are away and may be, belong to the cluster {old:?}"
+        )))
+    }
+
+    /// The nodes that may be of a version that does not know what a closed index is, or a view: one would answer from it and write to
     /// it as before. A data node that is away and comes back as it was gets no copy of a closed index ([`allocate`]), and
     /// the others tell it nothing of one ([`Node::open_by_uuid`]); a master may lead, and would not know that.
     pub(crate) fn without_closing(&self) -> Vec<String> {
