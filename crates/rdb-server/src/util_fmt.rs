@@ -127,6 +127,20 @@ pub fn java_double(d: f64, out: &mut String) {
 /// `digits` (no trailing zeros) × 10^(`exp` - digits + 1), laid out as `Double.toString` does for `a`.
 /// [`java_double`] as a new string: a double turned into text by Elasticsearch (`String.valueOf(double)`), as in
 /// the keys of range buckets, of keyed histograms and of keyed percentiles.
+/// A number as Java's `Double.parseDouble` reads it.
+pub fn parse_java_double(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let plain = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !matches!(plain, "NaN" | "Infinity") && !plain.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        // (Rust knows more names of infinity)
+        return None;
+    }
+    match plain.ends_with(['f', 'F', 'd', 'D']) {
+        true => s[..s.len() - 1].parse().ok(),
+        false => s.parse().ok(),
+    }
+}
+
 pub fn java_double_string(d: f64) -> String {
     let mut s = String::with_capacity(24);
     java_double(d, &mut s);

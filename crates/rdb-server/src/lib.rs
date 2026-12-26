@@ -137,6 +137,8 @@ mod kvglue;
 mod langstem;
 mod lattice;
 mod layout;
+#[cfg(test)]
+mod low_search_tests;
 mod mapping;
 mod marks;
 mod masks;

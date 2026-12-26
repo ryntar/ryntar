@@ -304,16 +304,18 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             }
         }
     };
-    let last = ds["indices"]
-        .as_array()
-        .and_then(|a| a.last()?.as_str())
-        .unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    newest(srv, &ds).map(Some).ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// The backing index the documents of a stream go to.
+fn newest(srv: &Server, ds: &J) -> Option<Arc<Index>> {
+    let last = ds["indices"].as_array()?.last()?.as_str()?;
+    srv.cat().indices.get(last).cloned()
+}
+
+/// The same of the stream `name`, if there is one.
+pub(crate) fn current(srv: &Server, name: &str) -> Option<Arc<Index>> {
+    newest(srv, &*get(srv, name)?)
 }
 
 /// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
@@ -1002,7 +1004,7 @@ pub fn describe(srv: &Server, expr: Option<&str>, req: &crate::http::Request) ->
             o["lifecycle"] = l;
         }
         if req.flag("verbose") {
-            o["maximum_timestamp"] = newest(srv, &name)?.into();
+            o["maximum_timestamp"] = newest_time(srv, &name)?.into();
         }
         out.push(o);
     }
@@ -1010,7 +1012,7 @@ pub fn describe(srv: &Server, expr: Option<&str>, req: &crate::http::Request) ->
 }
 
 /// The latest `@timestamp` of a stream, 0 for an empty one.
-fn newest(srv: &Server, name: &str) -> EsResult<i64> {
+fn newest_time(srv: &Server, name: &str) -> EsResult<i64> {
     let body = json!({"size": 0, "track_total_hits": false, "aggs": {"m": {"max": {"field": "@timestamp"}}}});
     let all = vec![("expand_wildcards".to_string(), "all".to_string())];
     let r = srv.dispatch(
@@ -1039,7 +1041,7 @@ pub fn stats(srv: &Server, expr: Option<&str>, req: &crate::http::Request) -> Es
         all_bytes += bytes;
         let mut o = json!({
             "data_stream": name, "backing_indices": list.len(), "store_size_bytes": bytes,
-            "maximum_timestamp": newest(srv, &name)?
+            "maximum_timestamp": newest_time(srv, &name)?
         });
         if human {
             o["store_size"] = crate::api::format_bytes(bytes).into();

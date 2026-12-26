@@ -3,6 +3,7 @@
 use crate::aggs;
 use crate::error::{EsError, EsResult};
 use crate::exec;
+use crate::geo::Validation;
 use crate::highlight::Highlight;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
@@ -385,15 +386,16 @@ fn parse_order(m: &Map<String, J>, default_desc: bool) -> EsResult<bool> {
 
 fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
     let mut field = None;
+    let method = Validation::parse(m.get("validation_method")).map_err(EsError::illegal)?;
     for (k, v) in m {
         match k.as_str() {
-            "order" | "unit" | "mode" | "distance_type" | "ignore_unmapped" => {}
+            "order" | "unit" | "mode" | "distance_type" | "ignore_unmapped" | "validation_method" => {}
             "nested" | "nested_path" | "nested_filter" => {
                 return Err(EsError::unsupported(format!("sort option [{k}]")));
             }
             name => {
                 // one point, or an array of points; `[lon, lat]` is a single point
-                let pts: Vec<(f64, f64)> = match v {
+                let mut pts: Vec<(f64, f64)> = match v {
                     J::Array(a) if !(a.len() == 2 && a.iter().all(|x| x.is_number())) => a
                         .iter()
                         .map(crate::geo::parse_point)
@@ -404,6 +406,21 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
                 };
                 if pts.is_empty() {
                     return Err(EsError::parsing("[_geo_distance] requires at least one point"));
+                }
+                for (lat, lon) in pts.iter_mut() {
+                    let bad = [
+                        ("latitude", *lat, crate::geo::valid_lat(*lat)),
+                        ("longitude", *lon, crate::geo::valid_lon(*lon)),
+                    ];
+                    match (method, bad.into_iter().find(|b| !b.2)) {
+                        (Validation::Strict, Some((what, x, _))) => {
+                            let x = crate::util_fmt::java_double_string(x);
+                            let why = format!("illegal {what} value [{x}] for [GeoDistanceSort] for field [{name}].");
+                            return Err(EsError::new(400, "parse_exception", why));
+                        }
+                        (Validation::Coerce, Some(_)) => (*lat, *lon) = crate::geo::normalize_point(*lat, *lon, true),
+                        _ => {}
+                    }
                 }
                 field = Some((name.to_string(), pts));
             }
@@ -471,6 +488,29 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         unmapped: None,
         format: None,
     })
+}
+
+/// The sort of a search in a point in time ends with `_shard_doc`, as in Elasticsearch: a client that goes on after the
+/// `sort` of the last hit misses none of those equal to it.
+pub(crate) fn break_ties(body: &mut J) {
+    let after = body.get("search_after").and_then(|a| a.as_array()).map(|a| a.len());
+    let Some(sort) = body.get_mut("sort").filter(|s| !s.is_null()) else {
+        return;
+    };
+    let mut all = match sort.take() {
+        J::Array(a) => a,
+        one => vec![one],
+    };
+    // (one that goes on after as many values as it had sorts has none: so a client of an older version asks)
+    let after = after.unwrap_or(0) == all.iter().map(|s| s.as_object().map_or(1, |o| o.len())).sum::<usize>();
+    let last = all.last().and_then(|s| match s {
+        J::Object(o) => o.keys().next_back().map(String::as_str),
+        s => s.as_str(),
+    });
+    if !after && !matches!(last, None | Some("_shard_doc")) {
+        all.push(J::String("_shard_doc".into()));
+    }
+    *sort = J::Array(all);
 }
 
 /// The sorts of one element of `sort`: an object holds one per key, in order (none when empty), as
@@ -746,6 +786,11 @@ impl SearchReq {
             Some(J::Array(a)) => a.iter().map(sort_items).collect::<EsResult<Vec<_>>>()?.concat(),
             Some(x) => sort_items(x)?,
         };
+        // (the order a search has by itself: Elasticsearch takes it for no sort at all)
+        let sort = match &sort[..] {
+            [one] if matches!(one.field, SortField::Score) && one.desc => vec![],
+            _ => sort,
+        };
         let explicit_sort = !sort.is_empty();
         let flag = |k: &str| -> EsResult<bool> {
             let text = match (o.get(k), param(k)) {
@@ -1010,7 +1055,13 @@ impl SearchReq {
             size,
             sort,
             explicit_sort,
-            source: parse_source(o.get("_source"))?,
+            source: match o.get("_source") {
+                // (who asks for fields of a script or for stored ones gets no source beside them)
+                None if !script_fields.is_empty() || matches!(stored, Stored::Listed { source: false }) => {
+                    SourceFilter::None
+                }
+                v => parse_source(v)?,
+            },
             track_total,
             total_as_int,
             search_after: o.get("search_after").and_then(|x| x.as_array()).cloned(),
@@ -1138,6 +1189,17 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
+/// A long and a double by their exact values: rounded to a double, neighbouring longs above 2^53 would both equal it,
+/// and an order in which `a = b = c` but `a < c` is none a sort can work with.
+fn cmp_long(i: i64, d: f64) -> Ordering {
+    match d {
+        d if d.is_nan() => cmp_f64(i as f64, d),
+        d if d >= 9_223_372_036_854_775_808.0 => Ordering::Less,
+        d if d < -9_223_372_036_854_775_808.0 => Ordering::Greater,
+        d => i.cmp(&(d.trunc() as i64)).then(cmp_f64(0.0, d.fract())),
+    }
+}
+
 /// Comparison of sort keys by spec (taking into account the order and the placement of missing values).
 pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
     for (i, s) in specs.iter().enumerate() {
@@ -1165,8 +1227,8 @@ pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
                 }
             },
             // different types (the field is mapped differently across indices): numbers before strings
-            (SK::F(x), SK::I(y)) => cmp_f64(*x, *y as f64),
-            (SK::I(x), SK::F(y)) => cmp_f64(*x as f64, *y),
+            (SK::F(x), SK::I(y)) => cmp_long(*y, *x).reverse(),
+            (SK::I(x), SK::F(y)) => cmp_long(*x, *y),
             (x, y) => key_rank(x).cmp(&key_rank(y)),
         };
         let o = if s.desc { o.reverse() } else { o };
@@ -2019,7 +2081,8 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                     SK::F(f64::NAN)
                 }
             };
-            match sc.script.eval(bind, row, score) {
+            let v = sc.script.eval(bind, row, score);
+            match v.map(|v| if sc.string { v } else { v.into_double() }) {
                 Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
                 Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
                 Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),
@@ -2432,6 +2495,7 @@ fn search_shard(
     let need_scores = req.needs_scores();
     let names = req.names.of(&t.index, &mapping);
     let mut ctx = ShardCtx::new(&t.index, &t.snap, &mapping, need_scores).with_names(&names);
+    ctx.shard = t.shard;
     ctx.knn.k = req.size;
     ctx.runtime = req.runtime.clone();
     ctx.term_lists = req.term_lists.clone();
@@ -3019,60 +3083,69 @@ fn search_shard(
                 break;
             }
         }
-        let mut res = match pre.get_mut(si).and_then(Option::take) {
-            Some(r) => r?,
-            None => {
-                let c = match (on_clauses, clauses.get_mut(si).and_then(Option::take)) {
-                    (false, _) => None,
-                    (true, Some(c)) => Some(c),
-                    (true, None) => compile_seg(st),
-                };
-                let t0 = Instant::now();
-                let r = match_seg(c, st);
-                // legacy scores (one dense array per segment): segments in order, one at a time, until one
-                // after the first (which pays the one-time work) shows that the rest are worth tasks
-                if adapt && si > 0 && st.seg.rows as u64 >= seen_rows {
-                    seen_rows = st.seg.rows as u64;
-                    let rest = &segs[si + 1..];
-                    if rest.len() > 1 && par_estimate(t0.elapsed(), seen_rows, rest) > PAR_MIN {
-                        use rayon::prelude::*;
-                        adapt = false;
-                        pre = (0..segs.len()).map(|_| None).collect();
-                        let mode = crate::exec::Mode::current();
-                        let done: Vec<(usize, EsResult<query::Res>)> = (si + 1..segs.len())
-                            .into_par_iter()
-                            .map(|i| (i, mode.run(|| match_seg(None, &segs[i]))))
-                            .collect();
-                        for (i, r) in done {
-                            pre[i] = Some(r);
+        // (the time may end within a segment: what the segments before it gave stays, as in Elasticsearch)
+        let found = crate::util::cut_short(|| -> EsResult<(query::Res, RoaringBitmap)> {
+            let mut res = match pre.get_mut(si).and_then(Option::take) {
+                Some(r) => r?,
+                None => {
+                    let c = match (on_clauses, clauses.get_mut(si).and_then(Option::take)) {
+                        (false, _) => None,
+                        (true, Some(c)) => Some(c),
+                        (true, None) => compile_seg(st),
+                    };
+                    let t0 = Instant::now();
+                    let r = match_seg(c, st);
+                    // legacy scores (one dense array per segment): segments in order, one at a time, until one
+                    // after the first (which pays the one-time work) shows that the rest are worth tasks
+                    if adapt && si > 0 && st.seg.rows as u64 >= seen_rows {
+                        seen_rows = st.seg.rows as u64;
+                        let rest = &segs[si + 1..];
+                        if rest.len() > 1 && par_estimate(t0.elapsed(), seen_rows, rest) > PAR_MIN {
+                            use rayon::prelude::*;
+                            adapt = false;
+                            pre = (0..segs.len()).map(|_| None).collect();
+                            let mode = crate::exec::Mode::current();
+                            let done: Vec<(usize, EsResult<query::Res>)> = (si + 1..segs.len())
+                                .into_par_iter()
+                                .map(|i| (i, mode.run(|| match_seg(None, &segs[i]))))
+                                .collect();
+                            for (i, r) in done {
+                                pre[i] = Some(r);
+                            }
                         }
                     }
+                    r?
                 }
-                r?
-            }
-        };
-        let mut docs = std::mem::take(&mut res.docs);
-        if !plain {
-            if boost != 1.0 {
-                if let Some(s) = res.scores.as_mut() {
-                    s.iter_mut().for_each(|x| *x *= boost);
-                }
-            }
-            if let (Some(min), Some(s)) = (req.min_score, res.scores.as_ref()) {
-                let low: RoaringBitmap = docs.iter().filter(|r| s[*r as usize] < min).collect();
-                docs -= low;
-            }
-            if req.terminate_after > 0 {
-                let left = req.terminate_after - seen;
-                if docs.len() >= left {
-                    terminated = true;
-                    if let Some(first_out) = docs.select(left as u32) {
-                        docs.remove_range(first_out..);
+            };
+            let mut docs = std::mem::take(&mut res.docs);
+            if !plain {
+                if boost != 1.0 {
+                    if let Some(s) = res.scores.as_mut() {
+                        s.iter_mut().for_each(|x| *x *= boost);
                     }
                 }
-                seen += docs.len();
+                if let (Some(min), Some(s)) = (req.min_score, res.scores.as_ref()) {
+                    let low: RoaringBitmap = docs.iter().filter(|r| s[*r as usize] < min).collect();
+                    docs -= low;
+                }
+                if req.terminate_after > 0 {
+                    let left = req.terminate_after - seen;
+                    if docs.len() >= left {
+                        terminated = true;
+                        if let Some(first_out) = docs.select(left as u32) {
+                            docs.remove_range(first_out..);
+                        }
+                    }
+                    seen += docs.len();
+                }
             }
-        }
+            Ok((res, docs))
+        });
+        let Some(found) = found else {
+            timed_out = true;
+            break;
+        };
+        let (res, mut docs) = found?;
         if let Some(a) = agg.as_mut() {
             // a query that is one key range lets a histogram count on the value index (compiling a range
             // clause reads no rows)
@@ -3086,98 +3159,113 @@ fn search_shard(
         }
         if let Some(pf) = &req.post_filter {
             let _t = crate::obs::timer(&trace, 2, "seg.post_filter", || seg_attrs(st));
-            docs = exec::filter_within(&ctx, pf, st, &docs)?;
+            match crate::util::cut_short(|| exec::filter_within(&ctx, pf, st, &docs)) {
+                Some(d) => docs = d?,
+                None => {
+                    timed_out = true;
+                    break;
+                }
+            }
         }
         total += docs.len();
         // ranking of the segment's matches (collapse groups or top k)
         let _t_rank = crate::obs::timer(&trace, 2, "seg.topk", || seg_attrs(st));
-        if let (Some(col), true) = (&req.collapse, k > 0) {
-            let srcs = key_sources(specs, &ctx, st)?;
-            let group_src = collapse_source(col, &ctx, st)?;
-            let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
-            for row in &docs {
-                let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
-                if score > max_score {
-                    max_score = score;
-                }
-                let doc = doc_base + row as i64;
-                let shard_doc = ((shard_idx as i64) << 32) | doc;
-                let mut keys = make_keys(&srcs, row, score, doc, shard_doc);
-                if let Some(a) = &after_seg {
-                    if cmp_keys(specs, &keys, a) != Ordering::Greater {
-                        continue;
+        // (a ranking that is cut short may have left the candidates half replaced; a group has its best one at any time)
+        let kept = req.end().map(|_| cands.clone());
+        let ranked = crate::util::cut_short(|| -> EsResult<()> {
+            if let (Some(col), true) = (&req.collapse, k > 0) {
+                let srcs = key_sources(specs, &ctx, st)?;
+                let group_src = collapse_source(col, &ctx, st)?;
+                let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
+                for row in &docs {
+                    let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
+                    if score > max_score {
+                        max_score = score;
                     }
-                }
-                // the group value travels as one more key after the sort keys (see `Collapse`)
-                let group = make_key(&group_src, row, score, doc, shard_doc);
-                let gk = GroupKey::of(&group);
-                keys.push(group);
-                let cand = Cand {
-                    keys,
-                    shard_idx,
-                    seg: si,
-                    row,
-                    score,
-                    doc,
-                };
-                match groups.entry(gk) {
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(cand);
-                        crate::memgov::check_search("<collapse>")?;
+                    let doc = doc_base + row as i64;
+                    let shard_doc = ((shard_idx as i64) << 32) | doc;
+                    let mut keys = make_keys(&srcs, row, score, doc, shard_doc);
+                    if let Some(a) = &after_seg {
+                        if cmp_keys(specs, &keys, a) != Ordering::Greater {
+                            continue;
+                        }
                     }
-                    std::collections::hash_map::Entry::Occupied(mut e) => {
-                        // rows arrive in doc order: an equal candidate does not displace the earlier one
-                        if cmp_keys(specs, &cand.keys, &e.get().keys) == Ordering::Less {
+                    // the group value travels as one more key after the sort keys (see `Collapse`)
+                    let group = make_key(&group_src, row, score, doc, shard_doc);
+                    let gk = GroupKey::of(&group);
+                    keys.push(group);
+                    let cand = Cand {
+                        keys,
+                        shard_idx,
+                        seg: si,
+                        row,
+                        score,
+                        doc,
+                    };
+                    match groups.entry(gk) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
                             e.insert(cand);
+                            crate::memgov::check_search("<collapse>")?;
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            // rows arrive in doc order: an equal candidate does not displace the earlier one
+                            if cmp_keys(specs, &cand.keys, &e.get().keys) == Ordering::Less {
+                                e.insert(cand);
+                            }
                         }
                     }
                 }
+                return key_errors(&srcs);
             }
-            key_errors(&srcs)?;
-            doc_base += st.seg.rows as i64;
-            continue;
-        }
-        if k > 0 {
-            let native = ctx.new_exec
-                && exec::topk::rank_segment(
-                    &ctx,
-                    st,
-                    si,
-                    doc_base,
-                    shard_idx,
-                    req,
-                    specs,
-                    k,
-                    after,
-                    &docs,
-                    res.scores.as_deref(),
-                    &mut cands,
-                    &mut max_score,
-                )?;
-            if !native {
-                #[cfg(test)]
-                if ctx.new_exec {
-                    exec::topk::cov::bump(&exec::topk::cov::LOOP_LEGACY);
+            if k > 0 {
+                let native = ctx.new_exec
+                    && exec::topk::rank_segment(
+                        &ctx,
+                        st,
+                        si,
+                        doc_base,
+                        shard_idx,
+                        req,
+                        specs,
+                        k,
+                        after,
+                        &docs,
+                        res.scores.as_deref(),
+                        &mut cands,
+                        &mut max_score,
+                    )?;
+                if !native {
+                    #[cfg(test)]
+                    if ctx.new_exec {
+                        exec::topk::cov::bump(&exec::topk::cov::LOOP_LEGACY);
+                    }
+                    legacy_rank(
+                        &mut lr,
+                        &ctx,
+                        st,
+                        si,
+                        doc_base,
+                        &docs,
+                        res.scores.as_deref(),
+                        &mut cands,
+                        &mut max_score,
+                    )?;
                 }
-                legacy_rank(
-                    &mut lr,
-                    &ctx,
-                    st,
-                    si,
-                    doc_base,
-                    &docs,
-                    res.scores.as_deref(),
-                    &mut cands,
-                    &mut max_score,
-                )?;
-            }
-        } else if need_scores {
-            if let Some(s) = &res.scores {
-                for row in &docs {
-                    max_score = max_score.max(s[row as usize]);
+            } else if need_scores {
+                if let Some(s) = &res.scores {
+                    for row in &docs {
+                        max_score = max_score.max(s[row as usize]);
+                    }
                 }
             }
-        }
+            Ok(())
+        });
+        let Some(ranked) = ranked else {
+            cands = kept.unwrap_or_default();
+            timed_out = true;
+            break;
+        };
+        ranked?;
         doc_base += st.seg.rows as i64;
     }
     if let Some(a) = agg.as_mut() {
@@ -3192,7 +3280,12 @@ fn search_shard(
     crate::obs::stage(&trace, 2, "shard.trim", t_trim, || json!({"shard": t.shard}));
     if !req.rescore.is_empty() {
         let _t = crate::obs::timer(&trace, 2, "shard.rescore", || json!({"shard": t.shard}));
-        apply_rescore(&ctx, t, req, &mut cands)?;
+        let kept = req.end().map(|_| cands.clone());
+        match crate::util::cut_short(|| apply_rescore(&ctx, t, req, &mut cands)) {
+            Some(r) => r?,
+            // (the order of the first pass stays)
+            None => (cands, timed_out) = (kept.unwrap_or_default(), true),
+        }
         max_score = cands.iter().map(|c| c.score).fold(f32::NEG_INFINITY, f32::max);
     }
     Ok(ShardResult {
@@ -4233,6 +4326,9 @@ pub fn search_with(
     } else {
         req.rescore.iter().map(|r| r.window).max().unwrap_or(0)
     });
+    if req.search_after.is_some() && req.sort.is_empty() {
+        return Err(EsError::illegal("Sort must contain at least one field."));
+    }
     let after = req.search_after.as_ref().map(|a| after_keys(&specs, a)).transpose()?;
     let n = exec.shards();
     let shard_nanos: Vec<std::sync::atomic::AtomicU64> = (0..n).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
@@ -4316,8 +4412,26 @@ pub fn search_with(
         })
         .collect();
     crate::obs::stage(&trace, 0, "query", t_query, || json!({"shards": n}));
-    // (an error says in which index it is)
     let mut results = results;
+    // A shard that failed took its candidates with it: where the others left out hits for them, or stopped counting for
+    // what it had counted, they are asked again, each for itself.
+    let whole = |r: &EsResult<ShardResult>| r.as_ref().map_or(0, |r| r.total);
+    if allow_partial && results.iter().any(Result::is_err) && results.iter().any(Result::is_ok) {
+        let pruned = bound
+            .as_ref()
+            .and_then(|b| b.shard())
+            .is_some_and(|i| results[i].is_err());
+        let counted = shared_total.as_ref().is_some_and(|t| {
+            let limit = req.track_total.unwrap_or(0);
+            t.load(std::sync::atomic::Ordering::Relaxed) >= limit && results.iter().map(whole).sum::<u64>() < limit
+        });
+        if pruned || counted {
+            for (i, r) in results.iter_mut().enumerate().filter(|(_, r)| r.is_ok()) {
+                *r = pool.install(|| mode.run(|| timed_shard(i, &specs, after.as_ref())));
+            }
+        }
+    }
+    // (an error says in which index it is)
     for (i, r) in results.iter_mut().enumerate() {
         if let Err(e) = r {
             if e.at_request || e.status == 403 {
@@ -4406,7 +4520,13 @@ pub fn search_with(
                     (true, _) => 429,
                     (_, true) => 400,
                     // (a Java exception out of a script)
-                    _ if matches!(e.typ.as_str(), "class_cast_exception" | "null_pointer_exception") => 500,
+                    _ if matches!(
+                        e.typ.as_str(),
+                        "class_cast_exception" | "null_pointer_exception" | "runtime_exception"
+                    ) =>
+                    {
+                        500
+                    }
                     // (a scroll or a point in time that was closed, or whose time is over)
                     _ if failures
                         .iter()

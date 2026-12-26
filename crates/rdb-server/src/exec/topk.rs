@@ -103,26 +103,32 @@ macro_rules! bump {
 /// The best `k`-th first key any shard of a request has found so far (see the module documentation).
 #[derive(Default)]
 pub struct SharedBound {
-    first: Mutex<Option<SK>>,
+    /// the key, and the shard it is from
+    first: Mutex<Option<(SK, usize)>>,
 }
 
 impl SharedBound {
     fn get(&self) -> Option<SK> {
-        self.first.lock().ok().and_then(|g| g.clone())
+        self.first.lock().ok().and_then(|g| g.as_ref().map(|b| b.0.clone()))
+    }
+
+    /// The shard whose candidates the bound counts on.
+    pub fn shard(&self) -> Option<usize> {
+        self.first.lock().ok().and_then(|g| g.as_ref().map(|b| b.1))
     }
 
     /// Offers the first key of a shard's `k`-th candidate.
-    fn offer(&self, spec: &SortSpec, k: &SK) {
+    fn offer(&self, spec: &SortSpec, k: &SK, shard: usize) {
         if let Ok(mut g) = self.first.lock() {
             let better = g.as_ref().is_none_or(|b| {
                 cmp_keys(
                     std::slice::from_ref(spec),
                     std::slice::from_ref(k),
-                    std::slice::from_ref(b),
+                    std::slice::from_ref(&b.0),
                 ) == Ordering::Less
             });
             if better {
-                *g = Some(k.clone());
+                *g = Some((k.clone(), shard));
             }
         }
     }
@@ -1034,7 +1040,7 @@ pub(crate) fn sorted_shard(
                 local = Some(c.keys[0].clone());
                 local_doc = c.doc;
                 if let Some(s) = &shared {
-                    s.offer(spec0, &c.keys[0]);
+                    s.offer(spec0, &c.keys[0], shard_idx);
                 }
             }
         }

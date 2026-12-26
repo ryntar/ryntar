@@ -811,27 +811,8 @@ impl SegPart for VixPart {
         "vix"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return Vec::new();
-        };
-        let Ok(list) = seg.storage().list(dir) else {
-            return Vec::new();
-        };
-        let lead = format!("{name}.");
-        let own = seg.suffix("vx");
-        let mut out: Vec<String> = list
-            .iter()
-            .filter_map(|f| f.rsplit('/').next())
-            .filter_map(|f| f.strip_prefix(&lead))
-            .filter(|s| {
-                s.strip_prefix(&own)
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .map(str::to_string)
-            .collect();
-        out.sort_by_key(|s| (s.len(), s.clone()));
-        out
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        crate::segparts::numbered(seg, "vx", "")
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -1156,7 +1137,7 @@ mod tests {
                 n += 1;
             }
             // exactly the indexes of the covered columns are listed with the segment
-            let suffixes: BTreeSet<String> = VixPart.suffixes(s).into_iter().collect();
+            let suffixes: BTreeSet<String> = VixPart.suffixes(s).unwrap().into_iter().collect();
             assert_eq!(suffixes, listed, "{label}: {}", s.base);
         }
         n
@@ -1232,7 +1213,12 @@ mod tests {
             // the files in storage are exactly the listed ones
             let dir = format!("{}/0", index.uuid);
             let name_of = seg.base.rsplit_once('/').expect("base").1.to_string();
-            let want: BTreeSet<String> = seg.file_suffixes().iter().map(|x| format!("{name_of}.{x}")).collect();
+            let want: BTreeSet<String> = seg
+                .file_suffixes()
+                .unwrap()
+                .iter()
+                .map(|x| format!("{name_of}.{x}"))
+                .collect();
             let have: BTreeSet<String> = storage
                 .list(&dir)
                 .expect("list")
@@ -1261,7 +1247,7 @@ mod tests {
             let mut removed = Vec::new();
             for (seg, _) in segs.iter().take(2) {
                 for t in std::iter::once(&**seg).chain(seg.nested.iter().map(|t| &*t.seg)) {
-                    for sfx in VixPart.suffixes(t) {
+                    for sfx in VixPart.suffixes(t).unwrap() {
                         let p = format!("{}.{sfx}", t.base);
                         storage.delete(&p).expect("delete");
                         removed.push(p);
@@ -1283,7 +1269,7 @@ mod tests {
             for (seg, _) in segs.iter() {
                 let old = bases[..2].contains(&seg.base);
                 for t in std::iter::once(&**seg).chain(seg.nested.iter().map(|t| &*t.seg)) {
-                    assert_eq!(VixPart.suffixes(t).is_empty(), old, "{}", t.base);
+                    assert_eq!(VixPart.suffixes(t).unwrap().is_empty(), old, "{}", t.base);
                     for c in t.reader.column_ids() {
                         assert!(!old || t.vix(c).expect("vix").is_none(), "{} {c}", t.base);
                     }
@@ -1305,7 +1291,12 @@ mod tests {
             assert!(check_seg(&index, &seg, "merged from old") > 20);
             let dir = format!("{}/0", index.uuid);
             let name_of = seg.base.rsplit_once('/').expect("base").1.to_string();
-            let want: BTreeSet<String> = seg.file_suffixes().iter().map(|x| format!("{name_of}.{x}")).collect();
+            let want: BTreeSet<String> = seg
+                .file_suffixes()
+                .unwrap()
+                .iter()
+                .map(|x| format!("{name_of}.{x}"))
+                .collect();
             let have: BTreeSet<String> = storage
                 .list(&dir)
                 .expect("list")

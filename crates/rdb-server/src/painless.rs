@@ -3752,6 +3752,7 @@ pub fn sql_value(name: &str, a: &[crate::script::Val]) -> EsResult<crate::script
     use crate::script::Val;
     let of = |v: &Val| match v {
         Val::Num(x) => V::Num(*x),
+        Val::Int(x) => V::Int(*x),
         Val::Bool(b) => V::Bool(*b),
         Val::Str(s) => V::Str(Rc::from(s.as_str())),
         Val::Null => V::Null,

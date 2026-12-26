@@ -73,6 +73,24 @@ impl IndicesOptions {
     }
 }
 
+impl IndicesOptions {
+    /// The parameters of a request that say the same.
+    pub fn params(&self) -> Vec<(String, String)> {
+        let words = [(self.open, "open"), (self.closed, "closed"), (self.hidden, "hidden")];
+        let words: Vec<&str> = words.iter().filter(|w| w.0).map(|w| w.1).collect();
+        let words = if words.is_empty() {
+            "none".into()
+        } else {
+            words.join(",")
+        };
+        vec![
+            ("ignore_unavailable".into(), self.ignore_unavailable.to_string()),
+            ("allow_no_indices".into(), self.allow_no_indices.to_string()),
+            ("expand_wildcards".into(), words),
+        ]
+    }
+}
+
 /// What an API does when the request does not say; `None`: it takes no such options.
 fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
     const STRICT: IndicesOptions = IndicesOptions::STRICT;
@@ -170,5 +188,10 @@ mod tests {
             "No valid expand wildcard value [bad]"
         );
         assert!(o(&[("ignore_unavailable", "x")]).is_err());
+        for o in [IndicesOptions::STRICT, IndicesOptions::ALL, none] {
+            let l = o.params();
+            let back = IndicesOptions::STRICT.with(|k| l.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()));
+            assert_eq!(back.unwrap(), o);
+        }
     }
 }

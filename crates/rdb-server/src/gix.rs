@@ -178,8 +178,8 @@ pub struct BoxRegion {
 impl BoxRegion {
     /// `geo::point_in_box(.., top, left, bottom, right)` over encoded points.
     pub fn bbox(top: f64, left: f64, bottom: f64, right: f64) -> BoxRegion {
-        let lat = (geo::enc_lat_ceil(bottom), geo::enc_lat(top));
-        let (w, e) = (geo::enc_lon_ceil(left), geo::enc_lon(right));
+        let lat = (geo::enc_lat(bottom), geo::enc_lat(top));
+        let (w, e) = (geo::enc_lon(left), geo::enc_lon(right));
         let lons = if left <= right {
             vec![(w, e)]
         } else {
@@ -827,27 +827,8 @@ impl SegPart for GixPart {
         "gix"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return Vec::new();
-        };
-        let Ok(list) = seg.storage().list(dir) else {
-            return Vec::new();
-        };
-        let lead = format!("{name}.");
-        let own = seg.suffix("gx");
-        let mut out: Vec<String> = list
-            .iter()
-            .filter_map(|f| f.rsplit('/').next())
-            .filter_map(|f| f.strip_prefix(&lead))
-            .filter(|s| {
-                s.strip_prefix(&own)
-                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .map(str::to_string)
-            .collect();
-        out.sort_by_key(|s| (s.len(), s.clone()));
-        out
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        crate::segparts::numbered(seg, "gx", "")
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {

@@ -429,7 +429,7 @@ impl Pred {
     pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
         let field = rf.name.as_str();
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = crate::query::boost_of;
+        let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),

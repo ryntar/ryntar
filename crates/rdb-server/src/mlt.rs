@@ -104,7 +104,10 @@ impl Mlt {
                 )));
             }
         }
-        let num = |k: &str| o.get(k).and_then(|x| x.as_u64());
+        let num = |k: &str| -> EsResult<Option<u64>> {
+            let n = crate::query::int_option("more_like_this", body, k, -1)?;
+            Ok(u64::try_from(n).ok())
+        };
         let like = likes(o.get("like"), "like")?;
         if o.get("like")
             .is_none_or(|l| l.is_null() || l.as_array().is_some_and(|a| a.is_empty()))
@@ -127,18 +130,18 @@ impl Mlt {
             fields: strings("fields"),
             like,
             unlike: likes(o.get("unlike"), "unlike")?,
-            min_term_freq: num("min_term_freq").unwrap_or(2) as u32,
-            max_query_terms: num("max_query_terms").unwrap_or(25) as usize,
-            min_doc_freq: num("min_doc_freq").unwrap_or(5),
-            max_doc_freq: num("max_doc_freq").unwrap_or(u64::MAX),
-            min_word_length: num("min_word_length").unwrap_or(0) as usize,
-            max_word_length: num("max_word_length").unwrap_or(0) as usize,
+            min_term_freq: num("min_term_freq")?.unwrap_or(2) as u32,
+            max_query_terms: num("max_query_terms")?.unwrap_or(25) as usize,
+            min_doc_freq: num("min_doc_freq")?.unwrap_or(5),
+            max_doc_freq: num("max_doc_freq")?.unwrap_or(u64::MAX),
+            min_word_length: num("min_word_length")?.unwrap_or(0) as usize,
+            max_word_length: num("max_word_length")?.unwrap_or(0) as usize,
             stop_words: strings("stop_words").into_iter().collect(),
             analyzer: o.get("analyzer").and_then(|x| x.as_str()).map(String::from),
             minimum_should_match: o.get("minimum_should_match").cloned().unwrap_or(json!("30%")),
-            boost_terms: o.get("boost_terms").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-            include: o.get("include").and_then(|x| x.as_bool()).unwrap_or(false),
-            boost: crate::query::boost_of(body)?,
+            boost_terms: crate::query::float_option("more_like_this", body, "boost_terms")?.unwrap_or(0.0),
+            include: crate::query::bool_option("more_like_this", body, "include")?.unwrap_or(false),
+            boost: crate::query::boost_of("more_like_this", body)?,
         })
     }
 

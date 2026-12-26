@@ -211,7 +211,7 @@ pub fn join_fields(srv: &Server, target: &str) -> EsResult<(Vec<Joined>, usize)>
 /// inside it goes to the same shards, through the same filters.
 pub(crate) const PIT: &str = "\u{0}pit:";
 
-/// What a request without index names searches: the point in time of its body, or everything.
+/// What the searches inside a request search. One without index names: the point in time of its body, or everything.
 pub(crate) fn target_of(idx: Option<&str>, body: &J) -> String {
     match (idx, body["pit"]["id"].as_str()) {
         (Some(i), _) => i.to_string(),
@@ -236,15 +236,29 @@ pub(crate) fn search_wide(srv: &Server, target: &str, body: J) -> EsResult<J> {
 }
 
 /// A search of `target` for the request it belongs to: an index expression, or a point in time ([`PIT`]).
-pub(crate) fn search_in(srv: &Server, target: &str, mut body: J) -> EsResult<J> {
+pub(crate) fn search_in(srv: &Server, target: &str, body: J) -> EsResult<J> {
+    search_with(srv, target, vec![], body)
+}
+
+/// [`search_wide`] with parameters of the URL.
+pub(crate) fn search_wide_with(srv: &Server, target: &str, params: Vec<(String, String)>, body: J) -> EsResult<J> {
+    let _window = crate::util::lend(&WINDOW, MAX_MATCHES);
+    search_with(srv, target, params, body)
+}
+
+fn search_with(srv: &Server, target: &str, mut params: Vec<(String, String)>, mut body: J) -> EsResult<J> {
     let path = match target.strip_prefix(PIT) {
         Some(id) => {
             body["pit"] = json!({ "id": id });
             "/_search".to_string()
         }
-        None => format!("/{}/_search", crate::util::url_encode(target)),
+        None => {
+            // (its names stand for what they do in the request it is a part of)
+            params.extend(crate::ixopts::now().params());
+            format!("/{}/_search", crate::util::url_encode(target))
+        }
     };
-    whole(srv.dispatch("POST", &path, vec![], &body)?)
+    whole(srv.dispatch("POST", &path, params, &body)?)
 }
 
 /// The answer of a search inside another one: with a part of its hits the outer one would be wrong without a sign.

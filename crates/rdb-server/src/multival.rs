@@ -1352,7 +1352,7 @@ mod server_tests {
         let mut mv_files = BTreeSet::new();
         for (seg, _) in &segs {
             assert!(!seg.multi.is_empty());
-            let suffixes = seg.file_suffixes();
+            let suffixes = seg.file_suffixes().unwrap();
             for (c, m) in &seg.multi {
                 assert!(m.in_file());
                 assert!(suffixes.contains(&format!("mv{c}")), "{suffixes:?}");
@@ -1400,9 +1400,9 @@ mod server_tests {
         let r = &reopened[0].0;
         assert!(!r.multi.is_empty() && r.multi.values().all(|m| !m.in_file()));
         assert!(
-            !r.file_suffixes().iter().any(|x| x.contains("mv")),
+            !r.file_suffixes().unwrap().iter().any(|x| x.contains("mv")),
             "{:?}",
-            r.file_suffixes()
+            r.file_suffixes().unwrap()
         );
         let legacy = run(&old);
         for (i, (a, b)) in before.iter().zip(&legacy).enumerate() {

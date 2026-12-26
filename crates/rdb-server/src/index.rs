@@ -1733,27 +1733,27 @@ impl Seg {
     /// Suffixes of the files the segment consists of (what a copy of the segment has to carry): the core
     /// files, the files of the segment parts (`segparts`), then the same for each table of nested objects.
     /// A file is listed once even when two tables name it.
-    pub fn file_suffixes(&self) -> Vec<String> {
-        let mut out = self.own_suffixes();
+    pub fn file_suffixes(&self) -> EsResult<Vec<String>> {
+        let mut out = self.own_suffixes()?;
         for t in &self.nested {
-            for s in t.seg.own_suffixes() {
+            for s in t.seg.own_suffixes()? {
                 if !out.contains(&s) {
                     out.push(s);
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The core files and the part files of this segment or table, without its tables.
-    fn own_suffixes(&self) -> Vec<String> {
+    fn own_suffixes(&self) -> EsResult<Vec<String>> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
-        for s in crate::segparts::suffixes(self) {
+        for s in crate::segparts::suffixes(self)? {
             if !out.contains(&s) {
                 out.push(s);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Suffix (relative to `base`) of a file of this segment: for a table of nested objects with its tag.
@@ -6911,10 +6911,7 @@ impl Index {
         let write_src = || -> EsResult<Vec<(u64, u32, u32)>> {
             let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
             // (indexed vectors are kept in the vector file only, see `vectors::stored_sources`)
-            let stripped = match child {
-                None => crate::vectors::stored_sources(self, docs, order),
-                Some(_) => None,
-            };
+            let stripped = crate::vectors::stored_sources(self, docs, order, child.is_some());
             let in_order: Vec<&[u8]> = match &stripped {
                 Some(s) => order
                     .iter()
@@ -8558,6 +8555,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A vector of another width than the first of its segment has its place in the source, for the vector file has none.
+    #[test]
+    fn a_vector_of_another_width_stays_in_the_source() {
+        let made = [2, 3].map(|dims| {
+            let (index, dir) = plain_index(&format!("width{dims}"));
+            let v = serde_json::json!({"type": "dense_vector", "dims": dims, "similarity": "l2_norm"});
+            index
+                .put_mapping(&serde_json::json!({"properties": {"v": v}}))
+                .expect("mapping");
+            (index, dir)
+        });
+        let docs = ["{\"v\":[1.0,2.0]}", "{\"v\":[1.0,2.0,3.0]}"];
+        let index = &made[0].0;
+        for (i, d) in docs.iter().enumerate() {
+            // (read by a mapping that has other dimensions, as one did that was asked before they were known)
+            let parsed = made[i].0.parse_doc(&serde_json::from_str(d).unwrap()).expect("parse");
+            let source = Arc::from(d.as_bytes());
+            index
+                .index_doc(i.to_string(), source, parsed, false, None)
+                .expect("index");
+        }
+        index.refresh().expect("refresh");
+        for (i, d) in docs.iter().enumerate() {
+            let (source, _, _) = index.get_doc(&i.to_string(), None, false).expect("get").expect("found");
+            assert_eq!(std::str::from_utf8(&source).unwrap(), *d);
+        }
+        for (index, dir) in made {
+            drop(index);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     fn plain_index(name: &str) -> (Arc<Index>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8662,8 +8691,8 @@ mod tests {
                 .push(format!("{}/0/seg-{:08}", index.uuid, 901));
             let a = index.merge_streaming(0, 900, &segs).expect("merge").expect("rows");
             let b = index.merge_streaming(0, 901, &segs).expect("merge").expect("rows");
-            let names = a.file_suffixes();
-            assert_eq!(names, b.file_suffixes());
+            let names = a.file_suffixes().unwrap();
+            assert_eq!(names, b.file_suffixes().unwrap());
             assert!(names.iter().any(|n| n.starts_with("mv")), "{names:?}");
             for n in names {
                 let read = |s: &Seg| storage.read_all(&format!("{}.{n}", s.base)).expect("file");

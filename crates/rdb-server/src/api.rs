@@ -681,7 +681,8 @@ fn ends_with_its_client(req: &Request) -> bool {
             // (closing one is no search)
             req.method != "DELETE"
         }
-        ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] | ["_eql", "search"] => true,
+        ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
+        [.., "_eql", "search"] => true,
         // (a part of a search of another node)
         ["_internal", "shard", "query" | "fetch" | "dfs" | "suggest"] => true,
         _ => false,
@@ -745,11 +746,15 @@ pub(crate) fn check_alias_filter(alias: &str, f: &J) -> EsResult<()> {
 
 /// Elasticsearch parses some queries on the shards (`query_string`): their syntax errors fail the shards.
 fn shard_parse_error(e: EsError, targets: &[Target]) -> EsError {
-    if e.typ == "query_shard_exception" && e.reason.starts_with("Failed to parse query [") {
-        shard_error(e, targets)
-    } else {
-        e
+    match made_on_shards(&e) {
+        true => shard_error(e, targets),
+        false => e,
     }
+}
+
+/// Whether Elasticsearch finds the error of a request only when a shard makes the query or the sort.
+pub(crate) fn made_on_shards(e: &EsError) -> bool {
+    e.typ == "query_shard_exception" || e.typ == "parse_exception" && e.reason.contains("[GeoDistanceSort]")
 }
 
 /// The error of a shard as one of its index: a query names it in its errors.
@@ -804,7 +809,8 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
             | "query_shard_exception"
             | "null_pointer_exception"
             | "unsupported_operation_exception"
-    ) {
+    ) && !made_on_shards(&e)
+    {
         return e;
     }
     // (the error of a shard names its index: the first one of the request may be another)
@@ -818,6 +824,21 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
         return EsError::shard_failure(e, &index);
     }
     EsError::shard_failure(e, first.map_or("", |f| f.0))
+}
+
+/// What the URL of a search says of `_source`, which goes before the body.
+fn source_of_url(req: &Request) -> Option<J> {
+    let list = |k: &str| req.param(k).map(|s| s.split(',').map(J::from).collect::<Vec<_>>());
+    let (all, shown, hidden) = (req.param("_source"), list("_source_includes"), list("_source_excludes"));
+    let shown = match all {
+        Some("false") => return Some(J::Bool(false)),
+        None | Some("true") => shown,
+        Some(_) => shown.or(list("_source")),
+    };
+    match (shown, hidden) {
+        (None, None) => all.map(|_| J::Bool(true)),
+        (shown, hidden) => Some(json!({"includes": shown.unwrap_or_default(), "excludes": hidden.unwrap_or_default()})),
+    }
 }
 
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
@@ -4687,6 +4708,12 @@ impl Server {
 
     pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
         let mut body = object_body(req)?;
+        if let Some(source) = source_of_url(req) {
+            if body.is_null() {
+                body = json!({});
+            }
+            body["_source"] = source;
+        }
         // URL parameters that duplicate the body
         for (k, v) in &req.query {
             match k.as_str() {
@@ -4709,16 +4736,6 @@ impl Server {
                         body = json!({});
                     }
                     body["track_total_hits"] = val;
-                }
-                "_source" => {
-                    if body.is_null() {
-                        body = json!({});
-                    }
-                    body["_source"] = match v.as_str() {
-                        "false" => J::Bool(false),
-                        "true" => J::Bool(true),
-                        s => J::Array(s.split(',').map(|x| J::String(x.into())).collect()),
-                    };
                 }
                 "sort" => {
                     if body.is_null() {
@@ -4807,6 +4824,9 @@ impl Server {
         let pit = body.get("pit").cloned();
         if let Some(o) = body.as_object_mut() {
             o.remove("pit");
+        }
+        if pit.is_some() {
+            crate::search::break_ties(&mut body);
         }
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "rewrite"}));
         let c = crate::obs::clock(&trace);
@@ -4971,7 +4991,7 @@ impl Server {
             if let Some(o) = out.as_object_mut() {
                 o.shift_remove("terminated_early");
             }
-            out["suggest"] = crate::suggest::run(self, &within, sg, body.get("_source"), &targets)?;
+            out["suggest"] = crate::suggest::run(self, &within, sg, body.get("_source"), &req.query, &targets)?;
         }
         let scroll_id = scroll.map(|_| util::new_id());
         if let Some(id) = &scroll_id {
@@ -5256,7 +5276,9 @@ impl Server {
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
         // (what inner hits ask is taken away: a count has no hits)
-        let (rewritten, _) = crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut count_body, idx.copied()));
+        let within = idx.map(|i| crate::join::target_of(Some(i), &J::Null));
+        let (rewritten, _) =
+            crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut count_body, within.as_deref()));
         if let Err(e) = rewritten {
             if e.typ != "query_shard_exception" {
                 return Err(e);

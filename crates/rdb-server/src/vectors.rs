@@ -511,6 +511,23 @@ pub enum VecVal {
     Bytes(Box<[u8]>),
 }
 
+impl VecVal {
+    /// How many elements of the kind `elem` it has, if they are of it.
+    fn width(&self, elem: Elem) -> Option<usize> {
+        match self {
+            VecVal::F32 { v, .. } if elem == Elem::Float => Some(v.len()),
+            VecVal::Bytes(b) if elem != Elem::Float => Some(b.len()),
+            _ => None,
+        }
+    }
+}
+
+/// The width of the vectors a new segment keeps of a field: that of the first one. (A mapping cannot give a field two:
+/// a vector of another width would have no place, and stays in the source of its document, see [`stored_sources`].)
+fn width_of<'v>(elem: Elem, mut vectors: impl Iterator<Item = &'v VecVal>) -> Option<usize> {
+    vectors.find_map(|v| v.width(elem))
+}
+
 /// Elements of a vector as a request or a document gives them.
 enum Raw {
     F(Vec<f32>),
@@ -1100,24 +1117,37 @@ fn top_members(b: &[u8], keys: &[&str]) -> Option<Vec<(usize, std::ops::Range<us
 /// that need it put it back ([`restore_source`]) as the index holds it, which is also how Elasticsearch
 /// returns it. Only top-level members are replaced (other sources are kept whole). `None` — no document
 /// changes; otherwise per row the changed source, if any.
+///
+/// `nested`: the objects of a nested field, whose vectors stay in their sources. A text that looks like a marker is
+/// written another way in every segment: one without vectors may be merged with one that has some.
 pub fn stored_sources(
     index: &Index,
     docs: &[&crate::index::PendingDoc],
     order: &[usize],
+    nested: bool,
 ) -> Option<Vec<Option<Vec<u8>>>> {
-    if !index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
     let m = index.mapping();
-    let fields: Vec<(u32, &str)> = m
+    let kept = nested || m.vectors_in_source || !index.has_vectors.load(std::sync::atomic::Ordering::Relaxed);
+    let fields: Vec<(u32, &str, Elem)> = m
         .fields
         .values()
-        .filter(|_| !m.vectors_in_source)
+        .filter(|_| !kept)
         .filter(|f| f.alias_of.is_none() && !f.path.contains('.'))
-        .filter(|f| matches!(&f.ty, FType::DenseVector(spec) if spec.sim.is_some()))
-        .map(|f| (f.col, f.path.as_str()))
+        .filter_map(|f| match &f.ty {
+            FType::DenseVector(spec) if spec.sim.is_some() => Some((f.col, f.path.as_str(), spec.elem)),
+            _ => None,
+        })
         .collect();
     let keys: Vec<&str> = fields.iter().map(|f| f.1).collect();
+    // (only what [`write_built`] writes to the vector file is left out)
+    let vector_of = |i: usize, col: u32| {
+        let of = docs[i].doc.vals.iter().filter(move |(c, _)| *c == col);
+        of.filter_map(|(_, v)| if let Val::Vector(x) = v { Some(&**x) } else { None })
+    };
+    let widths: Vec<Option<usize>> = fields
+        .iter()
+        .map(|f| width_of(f.2, order.iter().filter_map(|&i| vector_of(i, f.0).next())))
+        .collect();
     // (a text of the document that looks like a marker is written another way, with the same meaning)
     let mark = memchr::memmem::Finder::new(SRC_MARK);
     let mut any = false;
@@ -1127,9 +1157,11 @@ pub fn stored_sources(
             let d = docs[i];
             // (a `cosine` vector that was normalised stays: read back and read again it would not print the
             // same numbers)
-            let has = |col: u32| {
-                d.doc.vals.iter().any(|(c, v)| {
-                    *c == col && matches!(v, Val::Vector(x) if !matches!(&**x, VecVal::F32 { mag, .. } if *mag != 1.0))
+            let has = |k: usize| {
+                let (col, _, elem) = fields[k];
+                vector_of(i, col).any(|x| {
+                    let written = widths[k].is_some() && x.width(elem) == widths[k];
+                    written && !matches!(x, VecVal::F32 { mag, .. } if *mag != 1.0)
                 })
             };
             let mut plain: Option<Vec<u8>> = None;
@@ -1144,7 +1176,7 @@ pub fn stored_sources(
                 s.extend_from_slice(&d.source[last..]);
                 any = true;
             }
-            if !fields.iter().any(|f| has(f.0)) {
+            if !(0..fields.len()).any(has) {
                 return plain;
             }
             let src = plain.as_deref().unwrap_or(&d.source);
@@ -1152,7 +1184,7 @@ pub fn stored_sources(
                 return plain;
             };
             // a key given twice keeps its value (the vector of the document is the last one written)
-            found.retain(|(k, _)| has(fields[*k].0));
+            found.retain(|(k, _)| has(*k));
             let mut seen = Vec::new();
             if found.iter().any(|(k, _)| {
                 let dup = seen.contains(k);
@@ -1851,16 +1883,13 @@ pub fn write_built(
     let mut later = Vec::new();
     for (def, vals) in fields {
         let FType::DenseVector(spec) = &def.ty else { continue };
-        // (the shape of the first vector stands in for dimensions the mapping copy does not have yet)
-        let width = match vals.iter().flatten().find_map(|v| match v {
-            Val::Vector(x) => Some(x),
+        // (that of the first vector stands in for dimensions the mapping copy does not have yet)
+        let vectors = vals.iter().flatten().filter_map(|v| match v {
+            Val::Vector(x) => Some(&**x),
             _ => None,
-        }) {
-            Some(first) => match &**first {
-                VecVal::F32 { v, .. } => v.len(),
-                VecVal::Bytes(b) => b.len(),
-            },
-            None => continue,
+        });
+        let Some(width) = width_of(spec.elem, vectors) else {
+            continue;
         };
         let mut buf = FieldBuf::new(def.col, spec.elem, width);
         for (row, v) in vals.iter().enumerate() {
@@ -2931,15 +2960,27 @@ fn graph_scores(
                 false => quant_scan(n, |o| dot_i8(qq, v(o)) as f32 * inv, ok, ef, floor, &mut scored),
             }
         }
-        _ => graph?.search(
-            &*qsim,
-            &*fetch,
-            ef,
-            accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
-            limit,
-            floor,
-            &mut scored,
-        )?,
+        _ => {
+            let found = graph?.search(
+                &*qsim,
+                &*fetch,
+                ef,
+                accept.as_ref().map(|a| a as &dyn Fn(u32) -> bool),
+                limit,
+                floor,
+                &mut scored,
+            )?;
+            // (a graph an older version wrote may have vectors no way leads to: then all are scored)
+            if found.len() < ef.min(col.count) {
+                let there = accept
+                    .as_ref()
+                    .map_or(col.count, |a| (0..col.count as u32).filter(|o| a(*o)).take(ef).count());
+                if found.len() < ef.min(there) {
+                    return None;
+                }
+            }
+            found
+        }
     };
     // the best by the approximate similarity are scored exactly: the rest would hardly be among the best
     let take = if quantized { rescore } else { usize::MAX };

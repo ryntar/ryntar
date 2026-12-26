@@ -772,7 +772,7 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
             field, rings, relation, ..
         } => {
             ctx.mapping.get(field).is_some_and(|f| matches!(f.ty, FType::GeoPoint))
-                && !rings.is_unsupported(relation)
+                && rings.refused(relation).is_none()
                 && !(relation == "contains" && rings.point().is_some())
         }
         Q::Nested(n) => super::leaf_nested::nested_const(ctx, n),

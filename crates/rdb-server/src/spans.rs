@@ -170,14 +170,18 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             key,
         )
     };
-    let num = |key: &str, default: u32| match body.get(key).and_then(|x| x.as_u64()) {
-        None => Ok(default),
-        Some(x) if x <= i32::MAX as u64 => Ok(x as u32),
-        Some(_) => Err(bad(format!("[{name}] failed to parse field [{key}]")).at_value(key)),
+    // (a negative number is taken as none at all)
+    let num = |key: &str, default: u32| -> EsResult<u32> {
+        let n = crate::query::int_option(name, body, key, default as i32)?;
+        Ok(u32::try_from(n).unwrap_or(default))
     };
+    let options = |allowed: &[&str]| crate::query::only(name, obj(body, name)?, allowed);
     match name {
         "span_term" => {
             let (field, v) = crate::query::single_field(name, body)?;
+            if let J::Object(m) = v {
+                crate::query::only(name, m, &["value", "term", "boost", "_name"])?;
+            }
             let term = match v {
                 J::Object(m) => m.get("value").or(m.get("term")).cloned().unwrap_or(J::Null),
                 other => other.clone(),
@@ -190,6 +194,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             Ok((field, SpanQ::Term { term }))
         }
         "span_near" => {
+            options(&["clauses", "slop", "in_order", "boost", "_name"])?;
             let parts = list(body.get("clauses"), "clauses")?;
             let field = same_field(name, parts.iter().map(|p| p.0.clone()))?;
             Ok((
@@ -197,16 +202,18 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 SpanQ::Near {
                     clauses: parts.into_iter().map(|p| p.1).collect(),
                     slop: num("slop", 0)?,
-                    in_order: body.get("in_order").and_then(|x| x.as_bool()).unwrap_or(true),
+                    in_order: crate::query::bool_option(name, body, "in_order")?.unwrap_or(true),
                 },
             ))
         }
         "span_or" => {
+            options(&["clauses", "boost", "_name"])?;
             let parts = list(body.get("clauses"), "clauses")?;
             let field = same_field(name, parts.iter().map(|p| p.0.clone()))?;
             Ok((field, SpanQ::Or(parts.into_iter().map(|p| p.1).collect())))
         }
         "span_not" => {
+            options(&["include", "exclude", "dist", "pre", "post", "boost", "_name"])?;
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
             let dist = match body.get("dist") {
@@ -224,6 +231,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             ))
         }
         "span_first" => {
+            options(&["match", "end", "boost", "_name"])?;
             let (field, inner) = part("match")?;
             if body.get("end").is_none_or(|x| x.is_null()) {
                 return Err(bad("[span_first] must include [end]"));
@@ -241,6 +249,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             ))
         }
         "span_containing" | "span_within" => {
+            options(&["big", "little", "boost", "_name"])?;
             let (big, little) = (part("big")?, part("little")?);
             let field = same_field(name, [big.0, little.0])?;
             let (a, b, rel) = if name == "span_containing" {
@@ -259,6 +268,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             ))
         }
         "span_multi" => {
+            options(&["match", "boost", "_name"])?;
             let m = obj(
                 body.get("match")
                     .ok_or_else(|| bad("[span_multi] must have [match] multi term query clause"))?,
@@ -280,7 +290,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                     _ => Err(bad(format!("[{kind}] malformed"))),
                 }
             };
-            let ci = p.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ci = crate::query::bool_option(kind, p, "case_insensitive")?.unwrap_or(false);
             let matcher = match kind.as_str() {
                 "prefix" => TermMatcher::prefix(&text(&["value", "prefix"])?, ci),
                 "wildcard" => TermMatcher::wildcard(&text(&["value", "wildcard"])?, ci),
@@ -333,7 +343,7 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
             )))
         }
     };
-    let in_order = p.get("ordered").and_then(|x| x.as_bool()).unwrap_or(false);
+    let in_order = crate::query::bool_option("intervals", p, "ordered")?.unwrap_or(false);
     let base = match kind.as_str() {
         "match" => SpanQ::Text {
             text: text("query")?,

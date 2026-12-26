@@ -102,6 +102,22 @@ fn zero_deltas(defs: &[AggDef], states: &mut [St]) {
     }
 }
 
+/// Calls `f` with the states of the sub-aggregations of every bucket of a state of this module.
+pub(super) fn each_subs(x: &mut XSt, f: &mut dyn FnMut(&mut [St]) -> EsResult<()>) -> EsResult<()> {
+    match x {
+        XSt::Buckets(map) => map.values_mut().try_for_each(|b| f(&mut b.subs)),
+        XSt::Sampler { bucket, .. } => f(&mut bucket.subs),
+        XSt::Sig(sig) => {
+            let mut parts = sig.parts.iter_mut().flat_map(|p| p.buckets.iter_mut());
+            parts.try_for_each(|(_, b, _)| f(&mut b.subs))
+        }
+        XSt::Auto(auto) => auto.buckets_mut().try_for_each(|b| f(&mut b.subs)),
+        XSt::Vwh(v) => v.buckets_mut().try_for_each(|b| f(&mut b.subs)),
+        XSt::Random(b) => f(&mut b.subs),
+        XSt::TopM { .. } | XSt::Stats(_) => Ok(()),
+    }
+}
+
 /// What Elasticsearch refuses when it builds the aggregations of a request on a shard, documents or not, for
 /// the aggregations of this module that check there (`parent`: below another aggregation).
 pub(super) fn check_shard(defs: &[AggDef], ctx: &ShardCtx<'_>, parent: bool) -> EsResult<()> {
@@ -760,9 +776,8 @@ pub struct XPrep {
     missing_instant: Option<i64>,
     /// the aggregations of `xstats`: the column of every field, `None` where it is not mapped
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
-    /// per field of `cols`: mapped as a boolean
     /// the map script of a `scripted_metric`
-    map: Option<Box<crate::scriptdoc::Bound>>,
+    map: Option<Box<xstats::MapRun>>,
     /// `variable_width_histogram`: the value of the documents without one
     missing_f64: Option<f64>,
     /// `random_sampler`: the rows of the sample (`None`: every row) and whether the sub-aggregations collect
@@ -974,8 +989,14 @@ pub(super) fn prep(
                 if f.ty.is_text() {
                     return Err(fielddata_error(f, ctx));
                 }
-                if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. })) {
+                if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. } | FType::Boolean)) {
                     return Err(unsupported_field(f, x.type_name()));
+                }
+                if let (FType::Boolean, true) = (&f.ty, d.format.is_some()) {
+                    return Err(EsError::illegal(format!(
+                        "Field [{}] of type [boolean] does not support custom formats",
+                        f.path
+                    )));
                 }
                 p.unmapped = false;
                 column(&mut p, f)?;
@@ -1053,16 +1074,27 @@ pub(super) fn prep(
                     // the term that has the number 0 when terms are numbered by their ordinals: the smallest
                     // term of the shard
                     if let (Some(Dv::K { .. }), Hint::Ordinals) = (p.dv.as_deref(), hint) {
-                        let mut least: Option<Arc<str>> = None;
-                        for s in &ctx.snap.segs {
-                            if let Dv::K { dict, .. } = &*column_of(ctx, s, f, &mut None)?.0 {
-                                if let Some(m) = dict.iter().min() {
-                                    if least.as_ref().is_none_or(|l| m < l) {
-                                        least = Some(m.clone());
+                        let key = (ctx.scope_path().unwrap_or_default().to_string(), f.path.clone());
+                        let kept = ctx.agg_kept.least.lock().ok().and_then(|m| m.get(&key).cloned());
+                        let least = match kept {
+                            Some(l) => l,
+                            None => {
+                                let mut least: Option<Arc<str>> = None;
+                                for s in &ctx.snap.segs {
+                                    if let Dv::K { dict, .. } = &*column_of(ctx, s, f, &mut None)?.0 {
+                                        if let Some(m) = dict.iter().min() {
+                                            if least.as_ref().is_none_or(|l| m < l) {
+                                                least = Some(m.clone());
+                                            }
+                                        }
                                     }
                                 }
+                                if let Ok(mut m) = ctx.agg_kept.least.lock() {
+                                    m.insert(key, least.clone());
+                                }
+                                least
                             }
-                        }
+                        };
                         p.missing = least.map(TKey::S);
                     }
                 }
@@ -1566,7 +1598,7 @@ impl DiverseQueue {
 /// Runs `f` with the context and segment the sub-aggregations of a node are collected in: the segment of the
 /// shard itself, or the table of nested objects the enclosing `nested` / `reverse_nested` aggregations
 /// (`hops`) lead to. `None` when the segment has no such table.
-fn with_level<R>(
+pub(super) fn with_level<R>(
     ctx: &ShardCtx<'_>,
     st: &SegState,
     hops: &[&AggDef],
@@ -1626,7 +1658,7 @@ fn replay(d: &AggDef, docs: &[SDoc], ctx: &ShardCtx<'_>, hops: &[&AggDef], targe
     if d.subs.is_empty() {
         return Ok(());
     }
-    if let Ok(mut f) = ctx.agg_filters.lock() {
+    if let Ok(mut f) = ctx.agg_kept.filters.lock() {
         f.get_or_insert_default();
     }
     let mut at = 0;
@@ -2366,6 +2398,8 @@ pub(super) fn render(d: &AggDef, x: &XDef, s: XSt, cx: &RenderCx<'_>) -> EsResul
                         crate::datemath::format_date(format, instant, zone)
                     };
                     o.insert("key_as_string".into(), J::String(text));
+                } else if matches!(fty, Some(FType::Boolean)) {
+                    o.insert("key_as_string".into(), J::String((instant != 0).to_string()));
                 }
                 o.insert("key".into(), json!(instant));
                 o.insert("doc_count".into(), json!(b.count));

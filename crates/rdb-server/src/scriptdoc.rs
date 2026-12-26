@@ -275,6 +275,14 @@ impl Bound {
         }
     }
 
+    /// The parameters for the runs that follow.
+    pub fn set_params(&mut self, params: V) {
+        if let Some(source) = &mut self.source {
+            *source = params.clone();
+        }
+        self.set(self.prog.name("params"), params);
+    }
+
     /// Goes to a row.
     pub fn go(&mut self, row: u32, score: f32) -> EsResult<()> {
         self.at.set(row);
