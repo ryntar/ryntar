@@ -199,6 +199,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_application", ..] | ["_query_rules", ..] => cluster,
         ["_security", "_authenticate"] if matches!(method, "GET" | "HEAD") => Open,
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
+        ["_security", "user", "_privileges"] if method == "GET" => Open,
         ["_security", "user", "_password"] if matches!(method, "PUT" | "POST") => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
@@ -1666,9 +1667,19 @@ mod tests {
         Admin GET /_ingest/pipeline/x/_simulate
         Write GET /_refresh
         Admin GET /_security
+        Admin GET /_security/_query/role
+        Admin GET /_security/_query/user
+        Admin GET /_security/privilege
+        Admin GET /_security/privilege/_builtin
+        Admin GET /_security/profile/_has_privileges
+        Admin GET /_security/profile/_suggest
+        Admin GET /_security/profile/x
         Admin GET /_security/role
+        Admin GET /_security/role_mapping
+        Admin GET /_security/role_mapping/x
         Admin GET /_security/user
         None GET /_security/user/_has_privileges
+        None GET /_security/user/_privileges
         Write GET /x/_flush
         Write GET /x/_refresh
         Admin GET /x/_reload_search_analyzers

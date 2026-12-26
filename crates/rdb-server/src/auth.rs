@@ -339,6 +339,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         return match (method, parts) {
             ("GET" | "HEAD", ["_security", "_authenticate"])
             | ("GET" | "POST", ["_security", "user", "_has_privileges"])
+            | ("GET", ["_security", "user", "_privileges"])
             | ("PUT" | "POST", ["_security", "user", "_password"]) => Role::None,
             _ => Role::Admin,
         };
@@ -417,11 +418,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
 
 fn security_error(status: u16, reason: &str) -> Response {
     if status == 401 {
-        let mut e = crate::error::EsError::new(status, "security_exception", reason);
-        e.extra = vec![(
-            "header".into(),
-            serde_json::json!({"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}),
-        )];
+        let e = unauthenticated(reason);
         let mut r = Response::json(status, crate::util_fmt::to_vec(&e.to_json()));
         r.headers.push((
             "WWW-Authenticate".into(),
@@ -441,15 +438,8 @@ fn basic_name(req: &Request) -> Option<String> {
     Some(String::from_utf8_lossy(name).into_owned())
 }
 
-fn client_credential(req: &Request) -> Option<&'static Credential> {
-    let h = req.header("authorization")?;
-    let (scheme, value) = h.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") && !scheme.eq_ignore_ascii_case("apikey") {
-        return None;
-    }
-    let decoded = base64_decode(value.trim())?;
-    let split = decoded.iter().position(|&c| c == b':')?;
-    let (name, secret) = (&decoded[..split], &decoded[split + 1..]);
+/// The user of the auth file with this name and secret.
+fn client_of_file(name: &[u8], secret: &[u8]) -> Option<&'static Credential> {
     // every candidate is compared, so timing does not reveal which names exist
     let mut found = None;
     for c in &get().credentials {
@@ -458,6 +448,46 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
         }
     }
     found
+}
+
+/// The user of the auth file with this name.
+pub(crate) fn of_file(name: &str) -> Option<&'static Credential> {
+    get().credentials.iter().find(|c| c.name == name)
+}
+
+/// Who has this name and password, in the auth file or among `users`.
+pub(crate) fn signed_in(
+    name: &[u8],
+    secret: &[u8],
+    users: impl Fn(&[u8], &[u8]) -> Option<&'static Credential>,
+) -> Option<&'static Credential> {
+    let native = || {
+        let taken = std::str::from_utf8(name).is_ok_and(in_file);
+        // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
+        users(if taken { b"" } else { name }, secret).filter(|_| !taken)
+    };
+    client_of_file(name, secret).or_else(native)
+}
+
+/// The error for a name and a password that nobody has.
+pub(crate) fn unauthenticated(reason: &str) -> crate::error::EsError {
+    let mut e = crate::error::EsError::new(401, "security_exception", reason);
+    e.extra = vec![(
+        "header".into(),
+        serde_json::json!({"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}),
+    )];
+    e
+}
+
+fn client_credential(req: &Request) -> Option<&'static Credential> {
+    let h = req.header("authorization")?;
+    let (scheme, value) = h.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") && !scheme.eq_ignore_ascii_case("apikey") {
+        return None;
+    }
+    let decoded = base64_decode(value.trim())?;
+    let split = decoded.iter().position(|&c| c == b':')?;
+    client_of_file(&decoded[..split], &decoded[split + 1..])
 }
 
 /// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
@@ -506,10 +536,7 @@ pub fn check(
     }
     let native = || {
         let (name, secret) = basic(req)?;
-        let taken = std::str::from_utf8(&name).is_ok_and(in_file);
-        // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
-        let found = users(if taken { b"" } else { &name }, &secret);
-        found.filter(|_| !taken)
+        signed_in(&name, &secret, &users)
     };
     let Some(cred) = client_credential(req).or_else(native) else {
         let reason = if let Some(name) = basic_name(req) {

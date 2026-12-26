@@ -10,6 +10,7 @@ use crate::auth::{self, Credential, Role};
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
+use crate::{appprivs, profiles};
 use rdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
@@ -19,16 +20,30 @@ use std::hash::{BuildHasher, RandomState};
 const ROLES: &str = "security_roles";
 const USERS: &str = "security_users";
 const SUPERUSER: &str = "superuser";
+/// Everything in Kibana, nothing else.
+const KIBANA_ADMIN: &str = "kibana_admin";
 const ITERATIONS: u32 = 10_000;
 
 /// Which privilege includes which, computed with the classes of Elasticsearch 9.5.7: `I index_privilege: ...`,
-/// `C cluster_privilege: ...`.
+/// `C cluster_privilege: ...`; then the actions of each (`i`, `c`), as its `_has_privileges` answers for them.
 const TABLE: &str = include_str!("privileges.txt");
 
 /// The privileges of a kind: the names and, for each, a bit for every privilege it includes.
 struct Kind {
     names: Vec<&'static str>,
     includes: Vec<u128>,
+    /// patterns of actions, by the privilege
+    actions: HashMap<&'static str, Vec<&'static str>>,
+}
+
+/// Whether this names an action, or a pattern of them, and not a privilege.
+fn is_action(name: &str) -> bool {
+    ["cluster:", "indices:"].iter().any(|p| name.starts_with(p))
+}
+
+/// (An action stands for all whose names begin with its name.)
+fn begun(action: &str) -> String {
+    format!("{}*", action.trim_end_matches('*'))
 }
 
 impl Kind {
@@ -43,7 +58,39 @@ impl Kind {
             .iter()
             .map(|(_, l)| l.split_whitespace().fold(0, |acc, n| acc | bit(n)))
             .collect();
-        Kind { names, includes }
+        let tag = tag.to_lowercase();
+        let actions = TABLE
+            .lines()
+            .filter_map(|l| l.strip_prefix(tag.as_str())?.split_once(": "))
+            .map(|(n, l)| (n, l.split_whitespace().collect()))
+            .collect();
+        Kind {
+            names,
+            includes,
+            actions,
+        }
+    }
+
+    /// Whether an action may be named where this kind of privileges is.
+    fn takes(&self, action: &str) -> bool {
+        match self.position("manage_security").is_some() {
+            true => ["cluster:", "indices:admin/template/", "indices:admin/index_template/"]
+                .iter()
+                .any(|p| action.starts_with(p)),
+            false => action.starts_with("indices:"),
+        }
+    }
+
+    /// Whether `action` is one of those the privileges `given` have.
+    fn gives<'a>(&self, given: impl IntoIterator<Item = &'a str>, action: &str) -> bool {
+        let asked = begun(action);
+        given.into_iter().any(|g| match is_action(g) {
+            true => covers(&begun(g), &asked),
+            false => {
+                let of = self.actions.get(g.to_ascii_lowercase().as_str());
+                of.into_iter().flatten().any(|p| covers(p, &asked))
+            }
+        })
     }
 
     fn position(&self, name: &str) -> Option<usize> {
@@ -71,7 +118,7 @@ fn cluster_kind() -> &'static Kind {
     K.get_or_init(|| Kind::new("C "))
 }
 
-fn strings(v: &J) -> impl Iterator<Item = &str> {
+pub(crate) fn strings(v: &J) -> impl Iterator<Item = &str> {
     let one = v.as_str().into_iter();
     one.chain(v.as_array().into_iter().flatten().filter_map(|x| x.as_str()))
 }
@@ -92,7 +139,7 @@ fn joined(bits: u128) -> u128 {
 
 /// Whether every name `inner` matches is matched by `outer` too (patterns with `*` and `?`). It may miss an
 /// inclusion of unusual patterns, never the other way round.
-fn covers(outer: &str, inner: &str) -> bool {
+pub(crate) fn covers(outer: &str, inner: &str) -> bool {
     let (o, i) = (outer.as_bytes(), inner.as_bytes());
     let (mut a, mut b) = (0, 0);
     let mut back: Option<(usize, usize)> = None;
@@ -115,7 +162,7 @@ fn covers(outer: &str, inner: &str) -> bool {
     o[a..].iter().all(|c| *c == b'*')
 }
 
-fn validation(why: &str) -> EsError {
+pub(crate) fn validation(why: &str) -> EsError {
     EsError::new(
         400,
         "action_request_validation_exception",
@@ -125,13 +172,13 @@ fn validation(why: &str) -> EsError {
 
 fn unknown(kind: &Kind, what: &str, name: &str) -> EsError {
     EsError::illegal(format!(
-        "unknown {what} privilege [{name}]. a privilege must be one of the predefined {what} privileges [{}]",
+        "unknown {what} privilege [{name}]. a privilege must be either one of the predefined {what} privilege names [{}] or a pattern over one of the available {what} actions",
         kind.names.join(",")
     ))
 }
 
 fn check_names(kind: &Kind, what: &str, given: &J) -> EsResult<()> {
-    match strings(given).find(|n| kind.position(n).is_none()) {
+    match strings(given).find(|n| kind.position(n).is_none() && !kind.takes(n)) {
         Some(n) => Err(unknown(kind, what, n)),
         None => Ok(()),
     }
@@ -200,7 +247,7 @@ fn role_of(body: &J) -> EsResult<J> {
     }
     let mut out = json!({
         "cluster": list(o.get("cluster")), "indices": indices,
-        "applications": o.get("applications").cloned().unwrap_or_else(|| json!([])),
+        "applications": crate::appprivs::of_role(o.get("applications"))?,
         "run_as": list(o.get("run_as")),
         "metadata": o.get("metadata").cloned().unwrap_or_else(|| json!({})),
         "transient_metadata": {"enabled": true},
@@ -218,6 +265,20 @@ fn superuser() -> J {
         "applications": [{"application": "*", "privileges": ["*"], "resources": ["*"]}],
         "run_as": ["*"], "metadata": {"_reserved": true}, "transient_metadata": {"enabled": true},
     })
+}
+
+/// The roles that are always there.
+fn built_in(name: &str) -> Option<J> {
+    match name {
+        SUPERUSER => Some(superuser()),
+        KIBANA_ADMIN => Some(json!({
+            "cluster": [], "indices": [],
+            "applications": [{"application": "kibana-.kibana", "privileges": ["all"], "resources": ["*"]}],
+            "run_as": [], "metadata": {"_reserved": true}, "transient_metadata": {"enabled": true},
+            "description": "Grants access to all features in Kibana.",
+        })),
+        _ => None,
+    }
 }
 
 /// What a role gives here: the role everywhere and those on indices.
@@ -391,6 +452,7 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     let roles = srv.with_meta(ROLES, |m| {
         let of = |r: &str| match r == SUPERUSER {
             true => Some((Role::Admin, Vec::new())),
+            false if r == KIBANA_ADMIN => None,
             false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
         };
         roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
@@ -423,8 +485,8 @@ fn descriptors(srv: &Server, user: &J) -> Vec<J> {
         roles_of(user)
             .into_iter()
             .filter_map(|r| {
-                if r == SUPERUSER {
-                    return Some(superuser());
+                if let Some(role) = built_in(r) {
+                    return Some(role);
                 }
                 m.and_then(|m| m.get(r)).map(|r| {
                     let mut role = r["role"].clone();
@@ -441,13 +503,20 @@ fn descriptors(srv: &Server, user: &J) -> Vec<J> {
 
 /// The roles of the caller as Elasticsearch would describe them.
 fn of_caller(srv: &Server) -> Vec<J> {
-    let Some(c) = crate::scope::current() else {
-        return vec![superuser()];
-    };
-    if !auth::in_file(&c.name) {
-        let user = srv.with_meta(USERS, |m| m.and_then(|m| m.get(&c.name)).cloned());
-        return user.map(|u| descriptors(srv, &u)).unwrap_or_default();
+    match crate::scope::current() {
+        Some(c) => roles_of_name(srv, &c.name),
+        None => vec![superuser()],
     }
+}
+
+/// The same for a user by name.
+pub(crate) fn roles_of_name(srv: &Server, name: &str) -> Vec<J> {
+    let Some(c) = auth::of_file(name) else {
+        return srv
+            .meta_doc(USERS, name)
+            .map(|u| descriptors(srv, &u))
+            .unwrap_or_default();
+    };
     if c.role == Role::Admin {
         return vec![superuser()];
     }
@@ -472,15 +541,14 @@ fn of_caller(srv: &Server) -> Vec<J> {
 /// The most pairs of a name and a privilege one `_has_privileges` answers.
 const MAX_ASKED: usize = 100_000;
 
-fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
+/// What of `body` a user with these roles has.
+pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J) -> EsResult<J> {
     let (ck, ik) = (cluster_kind(), index_kind());
-    let roles = of_caller(srv);
-    let all = roles.iter().any(|r| r["metadata"]["_reserved"] == J::Bool(true));
     let cluster = roles.iter().fold(0, |acc, r| acc | ck.bits(&r["cluster"]));
-    let mut groups: Vec<(&str, u128)> = Vec::new();
+    let mut groups: Vec<(&str, u128, &J)> = Vec::new();
     for g in roles.iter().filter_map(|r| r["indices"].as_array()).flatten() {
         let bits = ik.bits(&g["privileges"]);
-        groups.extend(strings(&g["names"]).map(|n| (n, bits)));
+        groups.extend(strings(&g["names"]).map(|n| (n, bits, &g["privileges"])));
     }
     let none = J::Null;
     let asked = |k: &str| body.get(k).unwrap_or(&none);
@@ -506,7 +574,10 @@ fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
     let mut out_cluster = Map::new();
     check_names(ck, "cluster", asked("cluster"))?;
     for p in strings(asked("cluster")) {
-        let yes = cluster & ck.bit(p) != 0;
+        let yes = match is_action(p) {
+            true => ck.gives(roles.iter().flat_map(|r| strings(&r["cluster"])), p),
+            false => cluster & ck.bit(p) != 0,
+        };
         every &= yes;
         out_cluster.insert(p.into(), yes.into());
     }
@@ -520,14 +591,14 @@ fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
         }
         check_names(ik, "index", privileges)?;
         for n in strings(names) {
-            let bits = groups
-                .iter()
-                .filter(|(p, _)| covers(p, n))
-                .fold(0, |acc, (_, b)| acc | b);
-            let bits = joined(bits);
+            let here = || groups.iter().filter(|(p, ..)| covers(p, n));
+            let bits = joined(here().fold(0, |acc, (_, b, _)| acc | b));
             let to = out_index.entry(n).or_default();
             for p in strings(privileges) {
-                let yes = bits & ik.bit(p) != 0;
+                let yes = match is_action(p) {
+                    true => ik.gives(here().flat_map(|(.., l)| strings(l)), p),
+                    false => bits & ik.bit(p) != 0,
+                };
                 every &= yes;
                 to.insert(p.into(), yes.into());
             }
@@ -535,19 +606,20 @@ fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
     }
     let mut out_app = Map::new();
     for a in asked("application").as_array().into_iter().flatten() {
-        let app = a["application"].as_str().ok_or_else(|| {
-            EsError::parsing("failed to parse application privileges. missing required [application] field")
-        })?;
+        let (app, privileges, resources) = appprivs::group(a)?;
+        appprivs::check_application(app, false)?;
+        let known = appprivs::stored(srv, app);
+        let judge = appprivs::Judge::new(app, known.as_deref(), roles);
         let to = out_app.entry(app).or_insert_with(|| json!({}));
-        for r in strings(&a["resources"]) {
-            for p in strings(&a["privileges"]) {
-                // (privileges of applications are kept with a role and not interpreted: only superuser has them)
-                every &= all;
-                to[r][p] = all.into();
+        for r in resources {
+            for p in &privileges {
+                crate::memgov::check_search("<has_privileges>")?;
+                let yes = judge.has(p, r);
+                every &= yes;
+                to[r][*p] = yes.into();
             }
         }
     }
-    let name = crate::scope::caller().unwrap_or("_anonymous");
     Ok(json!({
         "username": name, "has_all_requested": every, "cluster": out_cluster, "index": out_index,
         "application": out_app,
@@ -555,6 +627,53 @@ fn has_privileges(srv: &Server, body: &J) -> EsResult<J> {
 }
 
 // ---- the endpoints
+
+/// The realm a user is of.
+pub(crate) fn realm(name: &str) -> &'static str {
+    match auth::in_file(name) {
+        true => "default_file",
+        false => "default_native",
+    }
+}
+
+/// A user as `_authenticate` shows it.
+pub(crate) fn user_of(srv: &Server, name: &str) -> J {
+    match auth::of_file(name) {
+        Some(c) => shown_user(
+            name,
+            &json!({"roles": [c.roles_text()], "metadata": {}, "enabled": true}),
+        ),
+        None => shown_user(name, srv.meta_doc(USERS, name).as_deref().unwrap_or(&J::Null)),
+    }
+}
+
+/// `_security/user/_privileges`: what the roles of the caller say, together.
+fn own_privileges(srv: &Server) -> J {
+    let roles = of_caller(srv);
+    let all = |k: &str| -> Vec<J> {
+        let mut out: Vec<J> = Vec::new();
+        for v in roles.iter().filter_map(|r| r[k].as_array()).flatten() {
+            if !out.contains(v) {
+                out.push(v.clone());
+            }
+        }
+        out
+    };
+    json!({
+        "cluster": all("cluster"), "global": [], "indices": all("indices"), "applications": all("applications"),
+        "run_as": all("run_as"),
+    })
+}
+
+fn all_roles(srv: &Server) -> Vec<(String, J)> {
+    let stored = srv.meta(ROLES);
+    let mut out: Vec<(String, J)> = stored.iter().map(|(n, r)| (n.to_string(), r["role"].clone())).collect();
+    for n in [SUPERUSER, KIBANA_ADMIN] {
+        out.retain(|(o, _)| o != n);
+        out.extend(built_in(n).map(|r| (n.to_string(), r)));
+    }
+    out
+}
 
 fn shown_user(name: &str, u: &J) -> J {
     json!({
@@ -605,7 +724,7 @@ fn set_password(srv: &Server, name: &str, body: &J) -> EsResult<J> {
     change(srv, name, |u| key.put(u))
 }
 
-fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
+pub(crate) fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
     valid_name(name, "User")?;
     let o = body
         .as_object()
@@ -670,22 +789,35 @@ fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
     Ok(json!({ "created": created.get() }))
 }
 
-/// Puts what `f` makes of the record of the user `name`. Another request that changes it meanwhile is not undone: the
-/// record is made again, of what that one left.
-fn replaced(srv: &Server, name: &str, f: impl Fn(Option<&J>) -> EsResult<J>) -> EsResult<()> {
+/// Puts what `f` makes of the record `name` of a section, or removes it. Another request that changes it meanwhile is
+/// not undone: the record is made again, of what that one left.
+pub(crate) fn changed(
+    srv: &Server,
+    section: &str,
+    name: &str,
+    mut f: impl FnMut(Option<&J>) -> EsResult<Option<J>>,
+) -> EsResult<()> {
     for _ in 0..50 {
-        let old = srv.meta_doc(USERS, name);
-        let mut user = f(old.as_deref())?;
-        user["stamp"] = crate::util::uuid().into();
-        if srv.meta_replace(USERS, name, old.as_deref(), Some(user))? {
+        let old = srv.meta_doc(section, name);
+        let new = f(old.as_deref())?;
+        if new.as_ref() == old.as_deref() || srv.meta_replace(section, name, old.as_deref(), new)? {
             return Ok(());
         }
     }
     Err(EsError::new(
         503,
         "process_cluster_event_timeout_exception",
-        format!("the user [{name}] is changed all the time"),
+        format!("the record [{name}] is changed all the time"),
     ))
+}
+
+/// [`changed`] for a user.
+fn replaced(srv: &Server, name: &str, f: impl Fn(Option<&J>) -> EsResult<J>) -> EsResult<()> {
+    changed(srv, USERS, name, |old| {
+        let mut user = f(old)?;
+        user["stamp"] = crate::util::uuid().into();
+        Ok(Some(user))
+    })
 }
 
 /// The user record `name`, changed by `f`.
@@ -723,14 +855,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
         ("GET", ["_authenticate"]) => run(&|| {
             let c = crate::scope::current().ok_or_else(|| EsError::illegal("no user"))?;
             let native = !auth::in_file(&c.name);
-            let user = srv.with_meta(USERS, |m| m.and_then(|m| m.get(&c.name)).cloned());
-            let mut out = match user.filter(|_| native) {
-                Some(u) => shown_user(&c.name, &u),
-                None => shown_user(
-                    &c.name,
-                    &json!({"roles": [c.roles_text()], "metadata": {}, "enabled": true}),
-                ),
-            };
+            let mut out = user_of(srv, &c.name);
             let realm = if native {
                 json!({"name": "default_native", "type": "native"})
             } else {
@@ -741,10 +866,64 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
             out["authentication_type"] = "realm".into();
             Ok(out)
         }),
-        ("GET" | "POST", ["user", "_has_privileges"]) => run(&|| has_privileges(srv, &body_json(req)?)),
+        ("GET" | "POST", ["user", "_has_privileges"]) => run(&|| {
+            let name = crate::scope::caller().unwrap_or("_anonymous");
+            answer_privileges(srv, name, &of_caller(srv), &body_json(req)?)
+        }),
+        ("GET", ["user", "_privileges"]) => run(&|| Ok(own_privileges(srv))),
+        // ---- privileges of applications
+        ("GET", ["privilege", "_builtin"]) => run(&|| {
+            // (those of projects are not told: they are of the serverless Elasticsearch)
+            let sorted = |k: &Kind| {
+                let names = k.names.iter().copied().filter(|n| !n.ends_with("_project_routing"));
+                names.collect::<crate::btree::BTreeSet<_>>()
+            };
+            Ok(json!({
+                "cluster": sorted(cluster_kind()), "index": sorted(index_kind()),
+                "remote_cluster": ["monitor_enrich", "monitor_stats"],
+            }))
+        }),
+        ("GET", ["privilege", of @ ..]) if of.len() < 3 => {
+            let (status, found) = appprivs::get(srv, of.first().copied(), of.get(1).copied());
+            answer(status, &found)
+        }
+        ("PUT" | "POST", ["privilege"]) => run(&|| appprivs::put(srv, &body_json(req)?)),
+        ("DELETE", ["privilege", app, names]) => {
+            appprivs::delete(srv, app, names).and_then(|(status, found)| answer(status, &found))
+        }
+        // ---- profiles
+        ("PUT" | "POST", ["profile", "_activate"]) => run(&|| profiles::activate(srv, req)),
+        ("GET" | "POST", ["profile", "_suggest"]) => run(&|| profiles::suggest(srv, req)),
+        ("GET" | "POST", ["profile", "_has_privileges"]) => run(&|| profiles::has_privileges(srv, req)),
+        ("GET", ["profile", uids]) => run(&|| profiles::get(srv, uids, req.param("data"))),
+        ("PUT" | "POST", ["profile", uid, "_data"]) => run(&|| profiles::update(srv, req, uid)),
+        ("PUT" | "POST", ["profile", uid, what @ ("_enable" | "_disable")]) => {
+            run(&|| profiles::enable(srv, uid, *what == "_enable"))
+        }
+        // ---- queries
+        ("GET" | "POST", ["_query", "role"]) => run(&|| {
+            let docs = all_roles(srv).into_iter().map(|(n, mut r)| {
+                r["name"] = n.into();
+                r
+            });
+            crate::secquery::run(req, false, docs.collect())
+        }),
+        ("GET" | "POST", ["_query", "user"]) => run(&|| {
+            let users = srv.meta(USERS);
+            crate::secquery::run(req, true, users.iter().map(|(n, u)| shown_user(n, u)).collect())
+        }),
+        // (there are none)
+        ("GET", ["role_mapping"]) => answer(200, &json!({})),
+        ("GET", ["role_mapping", _]) => answer(404, &json!({})),
+        // ---- what is turned off
+        (
+            "GET" | "PUT" | "POST" | "DELETE",
+            ["api_key", ..] | ["_query", "api_key"] | ["cross_cluster", "api_key", ..],
+        ) => Err(appprivs::turned_off("api_key")),
+        ("POST" | "DELETE", ["oauth2", "token"]) => Err(appprivs::turned_off("oauth2")),
         ("PUT" | "POST", ["role", name]) => run(&|| {
             valid_name(name, "Role")?;
-            if *name == SUPERUSER {
+            if built_in(name).is_some() {
                 return Err(validation(&format!("Role [{name}] is reserved and may not be used.")));
             }
             let role = role_of(&body_json(req)?)?;
@@ -752,14 +931,15 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResult<Resp
             srv.meta_put(ROLES, name, json!({"role": role, "stamp": crate::util::uuid()}))?;
             Ok(json!({"role": {"created": created}}))
         }),
-        ("GET", ["role", names @ ..]) if names.len() < 2 => {
-            let mut all = srv.meta(ROLES);
-            all.insert(SUPERUSER.into(), json!({ "role": superuser() }).into());
-            picked(all.into_iter().map(|(n, r)| (n, r["role"].clone())), names.first())
-        }
+        ("GET", ["role", names @ ..]) if names.len() < 2 => picked(all_roles(srv).into_iter(), names.first()),
         ("GET", ["user", names @ ..]) if names.len() < 2 => picked(
             srv.meta(USERS).into_iter().map(|(n, u)| {
-                let shown = shown_user(&n, &u);
+                let mut shown = shown_user(&n, &u);
+                if req.param("with_profile_uid").is_some_and(|v| v != "false") {
+                    if let Some(uid) = profiles::uid_of_user(srv, &n) {
+                        shown["profile_uid"] = uid.into();
+                    }
+                }
                 (n, shown)
             }),
             names.first(),
@@ -834,6 +1014,36 @@ mod tests {
         let old = user(derive_as_1_3(&over, "salt").unwrap());
         assert!(right_password(&old, &over));
         assert!(!right_password(&old, &[b'p'; 66]) && !right_password(&old, &at));
+    }
+
+    /// (as Elasticsearch 9.5.7 answers)
+    #[test]
+    fn actions_are_asked_by_name() {
+        let s = crate::oracle::server();
+        let has = |cluster: &str, asked: &str| {
+            let roles = [json!({"cluster": [cluster], "indices": [{"names": ["b*"], "privileges": ["read"]}]})];
+            let r = answer_privileges(&s, "u", &roles, &json!({"cluster": [asked]})).unwrap();
+            r["cluster"][asked] == J::Bool(true)
+        };
+        assert!(has("all", "cluster:admin/snapshot") && has("manage", "cluster:admin/repository"));
+        assert!(has("monitor", "cluster:monitor/nodes/info") && !has("monitor", "cluster:admin/snapshot"));
+        assert!(has("manage_security", "cluster:admin/xpack/security/user/put"));
+        assert!(!has("manage_security", "cluster:admin/xpack/security/*"));
+        let own = "cluster:admin/xpack/security/profile/*";
+        assert!(has(own, "cluster:admin/xpack/security/profile/activate") && !has(own, "cluster:monitor/main"));
+        let roles = [json!({"cluster": [], "indices": [{"names": ["b*"], "privileges": ["read"]}]})];
+        let index = |name: &str, action: &str| {
+            let asked = json!({"index": [{"names": [name], "privileges": [action]}]});
+            answer_privileges(&s, "u", &roles, &asked).unwrap()["index"][name][action] == J::Bool(true)
+        };
+        assert!(index("b1", "indices:data/read/search") && !index("a", "indices:data/read/search"));
+        assert!(!index("b1", "indices:data/write/index"));
+        for bad in [
+            json!({"cluster": ["a:b"]}),
+            json!({"index": [{"names": ["a"], "privileges": ["cluster:monitor/x"]}]}),
+        ] {
+            assert_eq!(answer_privileges(&s, "u", &roles, &bad).unwrap_err().status, 400);
+        }
     }
 
     #[test]

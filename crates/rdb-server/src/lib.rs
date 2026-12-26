@@ -67,6 +67,7 @@ mod analysis_files;
 #[cfg(test)]
 mod anatests;
 mod api;
+mod appprivs;
 mod asyncs;
 mod auth;
 mod brstem;
@@ -170,6 +171,7 @@ mod pipeline;
 mod pools;
 mod present;
 mod pretty;
+mod profiles;
 mod qmem;
 mod qrules;
 mod qsyntax;
@@ -193,6 +195,7 @@ mod script;
 mod scriptdoc;
 mod search;
 mod searchapp;
+mod secquery;
 mod segparts;
 mod settings;
 #[cfg(test)]
