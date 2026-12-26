@@ -617,7 +617,7 @@ fn values_of_source_over_many_pages() {
     good(&s, "PUT /many", made);
     let put = |ids: std::ops::Range<u32>| {
         let line = |i: u32| {
-            let kn = if i % 3 == 0 {
+            let kn = if i.is_multiple_of(3) {
                 J::Null
             } else {
                 json!(format!("v{}", i % 7))
@@ -631,8 +631,13 @@ fn values_of_source_over_many_pages() {
     good(&s, "PUT /many/_mapping", kn);
     put(4500..20000);
     good(&s, "POST /many/_forcemerge?max_num_segments=1", "");
-    let held = |from: u32| (from..20000).filter(|i| i % 3 != 0).count();
-    let sum = |from: u32| (from..20000).filter(|i| i % 3 != 0).map(u64::from).sum::<u64>();
+    let held = |from: u32| (from..20000).filter(|i| !i.is_multiple_of(3)).count();
+    let sum = |from: u32| {
+        (from..20000)
+            .filter(|i| !i.is_multiple_of(3))
+            .map(u64::from)
+            .sum::<u64>()
+    };
     let q = "FROM many | WHERE kn IS NOT NULL | STATS c = COUNT(*), s = SUM(id), least = MIN(id)";
     assert_eq!(esql(&s, q), Ok(json!([[held(4500), sum(4500), 4501]])));
     let q = "FROM many | STATS c = COUNT(kn), all = COUNT(*)";
