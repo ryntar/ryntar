@@ -2606,11 +2606,12 @@ const ATTACKS: &[Attack] = &[
     ("kv scripts that take all", |t| {
         let n = t.n(400 << 20);
         // (strings that differ all over: Lua 5.1 hashes a part of the bytes of a long one, and many that are alike there take
-        // time that grows with their square, here as in Redis)
+        // time that grows with their square, here as in Redis. It takes every third of these: all digits, for eleven characters
+        // are repeated)
         for script in [
             "local s = string.rep('x', tonumber(ARGV[1])) return #s",
             "local t = {} for i = 1, tonumber(ARGV[1]) / 100 do t[i] = {i} end return #t",
-            "for i = 1, tonumber(ARGV[1]) / 200 do redis.call('SADD', 'k', string.rep(i .. '-', 14)) end return 1",
+            "for i = 1, tonumber(ARGV[1]) / 200 do redis.call('SADD', 'k', string.rep(string.format('%010d-', i), 8)) end return 1",
             "local t = {} for i = 1, 20 do t[i] = redis.call('SMEMBERS', 'k') end return #t",
             "local s = string.rep('x', tonumber(ARGV[1]) / 10) local t = {} for i = 1, 10 do t[i] = s end return t",
             "local s = string.rep('x', tonumber(ARGV[1]) / 10) for i = 1, 10 do redis.call('SET', 's' .. i, s) end return 1",
