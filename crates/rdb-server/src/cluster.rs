@@ -3674,7 +3674,7 @@ impl Node {
             shard: sh,
             index: i.clone(),
         };
-        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[t])
+        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[], &[t])
     }
 
     /// The DFS phase on a shard: the query runs and the term statistics it looks up come back.
@@ -6321,7 +6321,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let t0 = Instant::now();
     let mut b = n.server.search_body(req)?;
     // (where the searches inside this one look)
-    let within = crate::join::target_of(idx.copied(), &b);
+    let within = crate::join::target_of(&n.server, idx.copied(), req, &b);
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
@@ -6441,7 +6441,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         let o = exec.search(&sreq, allow_partial)?.0;
         match &suggest {
-            Some(sg) => with_suggestions(n, &exec, &within, sg, &b, o)?,
+            Some(sg) => with_suggestions(n, &exec, &within, sg, &b, &req.query, o)?,
             None => o,
         }
     };
@@ -6689,7 +6689,15 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
 
 /// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as
 /// Elasticsearch reduces them, completion suggestions from searches of the coordinator.
-fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out: J) -> EsResult<J> {
+fn with_suggestions(
+    n: &Node,
+    exec: &Remote,
+    index: &str,
+    sg: &J,
+    b: &J,
+    params: &[(String, String)],
+    mut out: J,
+) -> EsResult<J> {
     let (shard, other) = crate::suggest::split_by_shard(sg);
     let mut all = serde_json::Map::new();
     if let Some(s) = &shard {
@@ -6699,7 +6707,7 @@ fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out
         }
     }
     if let Some(o) = &other {
-        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), &[])? {
+        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), params, &[])? {
             all.extend(m);
         }
     }

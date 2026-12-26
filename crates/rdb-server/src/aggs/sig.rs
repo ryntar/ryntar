@@ -322,6 +322,90 @@ pub fn java_hash(s: &str) -> i32 {
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
 }
 
+/// Which slots of a table are taken: bits, and above them a bit for each full word of the level below. Terms may be
+/// made to have equal hashes, and probing slot by slot over them is quadratic; here the next free slot is a few steps
+/// away wherever the search starts.
+struct Full {
+    levels: Vec<Vec<u64>>,
+    cap: usize,
+}
+
+impl Full {
+    fn new(cap: usize) -> Full {
+        let mut f = Full {
+            levels: Vec::new(),
+            cap: 0,
+        };
+        f.grow(cap);
+        f
+    }
+
+    /// Room for `cap` slots (never fewer than before), the new ones free.
+    fn grow(&mut self, cap: usize) {
+        self.cap = cap;
+        let mut words = cap;
+        for level in 0.. {
+            words = words.div_ceil(64);
+            if level == self.levels.len() {
+                // (a level that is new has the full words of the one below it)
+                let below = level.checked_sub(1).map(|l| &self.levels[l]);
+                let mut bits = vec![0; words];
+                for (i, _) in below.into_iter().flatten().enumerate().filter(|(_, w)| **w == u64::MAX) {
+                    bits[i / 64] |= 1 << (i % 64);
+                }
+                self.levels.push(bits);
+            } else {
+                self.levels[level].resize(words, 0);
+            }
+            if words == 1 {
+                break;
+            }
+        }
+    }
+
+    fn set(&mut self, mut at: usize) {
+        for level in &mut self.levels {
+            level[at / 64] |= 1 << (at % 64);
+            if level[at / 64] != u64::MAX {
+                break;
+            }
+            at /= 64;
+        }
+    }
+
+    fn clear(&mut self, mut at: usize) {
+        for level in &mut self.levels {
+            let was_full = level[at / 64] == u64::MAX;
+            level[at / 64] &= !(1 << (at % 64));
+            if !was_full {
+                break;
+            }
+            at /= 64;
+        }
+    }
+
+    /// The first free slot at or after `at`, from the start again after the last (there must be one).
+    fn free_from(&self, at: usize) -> usize {
+        self.next(at).or_else(|| self.next(0)).expect("a table is never full")
+    }
+
+    fn next(&self, mut at: usize) -> Option<usize> {
+        for (l, level) in self.levels.iter().enumerate() {
+            let free = !level.get(at / 64)? & (u64::MAX << (at % 64));
+            if free != 0 {
+                let mut slot = at / 64 * 64 + free.trailing_zeros() as usize;
+                for below in self.levels[..l].iter().rev() {
+                    // (past the last word: no slot)
+                    slot = slot * 64 + (!below.get(slot)?).trailing_zeros() as usize;
+                }
+                return Some(slot).filter(|s| *s < self.cap);
+            }
+            at = at / 64 + 1;
+        }
+        None
+    }
+}
+
 /// The order in which Elasticsearch's `ObjectObjectPagedHashMap` — an open-addressing table that starts
 /// sized for `capacity` entries — hands back keys put into it in the order given: the positions of the keys
 /// (they must be distinct) in table order.
@@ -333,12 +417,11 @@ pub fn paged_map_order(keys: &[&str], capacity: usize) -> Vec<usize> {
     let mut max_size = (cap as f32 * LOAD) as usize;
     let hashes: Vec<i64> = keys.iter().map(|k| java_hash(k) as i64).collect();
     let mut table: Vec<Option<usize>> = vec![None; cap];
-    fn set(table: &mut [Option<usize>], hashes: &[i64], item: usize) {
+    let mut full = Full::new(cap);
+    fn set(table: &mut [Option<usize>], full: &mut Full, hashes: &[i64], item: usize) {
         let mask = table.len() as i64 - 1;
-        let mut slot = (hashes[item] & mask) as usize;
-        while table[slot].is_some() {
-            slot = (slot + 1) & mask as usize;
-        }
+        let slot = full.free_from((hashes[item] & mask) as usize);
+        full.set(slot);
         table[slot] = Some(item);
     }
     for item in 0..keys.len() {
@@ -348,20 +431,23 @@ pub fn paged_map_order(keys: &[&str], capacity: usize) -> Vec<usize> {
             let old = cap;
             cap *= 2;
             table.resize(cap, None);
+            full.grow(cap);
             for i in 0..old {
                 if let Some(moved) = table[i].take() {
-                    set(&mut table, &hashes, moved);
+                    full.clear(i);
+                    set(&mut table, &mut full, &hashes, moved);
                 }
             }
             let mut i = old;
             while i < cap {
                 let Some(moved) = table[i].take() else { break };
-                set(&mut table, &hashes, moved);
+                full.clear(i);
+                set(&mut table, &mut full, &hashes, moved);
                 i += 1;
             }
             max_size = (cap as f32 * LOAD) as usize;
         }
-        set(&mut table, &hashes, item);
+        set(&mut table, &mut full, &hashes, item);
     }
     table.into_iter().flatten().collect()
 }
@@ -459,6 +545,58 @@ mod tests {
         assert!(checked >= 20);
         assert_eq!(java_hash("é"), 233);
         assert_eq!(java_hash("term-jz"), -1423635887);
+    }
+
+    /// Terms of equal hashes, as anybody can make them, take no longer than others: probing slot by slot, these
+    /// needed 5 * 10^9 steps.
+    #[test]
+    fn equal_hashes_are_no_quadratic_work() {
+        let keys: Vec<String> = (0..100_000u32)
+            .map(|i| (0..17).map(|b| if i >> b & 1 == 1 { "BB" } else { "Aa" }).collect())
+            .collect();
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(java_hash(keys[0]), java_hash(keys[99_999]));
+        let start = std::time::Instant::now();
+        let got = paged_map_order(&keys, 10);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        let mut all = got.clone();
+        all.sort_unstable();
+        assert!(all.into_iter().eq(0..keys.len()));
+        // the order is that of probing slot by slot
+        let slow = |keys: &[&str]| {
+            let (mut table, mut n) = (vec![None; 16], 0);
+            fn put(table: &mut [Option<usize>], hash: i32, item: usize) {
+                let mut at = hash as usize & (table.len() - 1);
+                while table[at].is_some() {
+                    at = (at + 1) & (table.len() - 1);
+                }
+                table[at] = Some(item);
+            }
+            for i in 0..keys.len() {
+                if n >= (table.len() as f32 * 0.6) as usize {
+                    let old = table.len();
+                    table.resize(old * 2, None);
+                    for at in (0..old).chain(old..2 * old) {
+                        match table[at].take() {
+                            Some(m) => put(&mut table, java_hash(keys[m]), m),
+                            None if at >= old => break,
+                            None => {}
+                        }
+                    }
+                }
+                put(&mut table, java_hash(keys[i]), i);
+                n += 1;
+            }
+            table.into_iter().flatten().collect::<Vec<usize>>()
+        };
+        for n in [1, 9, 100, 700, 3000] {
+            assert_eq!(paged_map_order(&keys[..n], 5), slow(&keys[..n]), "{n}");
+            let mixed: Vec<String> = (0..n)
+                .map(|i| format!("{}{}", keys[i % 7], i / 3 * 31 + i % 3))
+                .collect();
+            let mixed: Vec<&str> = mixed.iter().map(String::as_str).collect();
+            assert_eq!(paged_map_order(&mixed, 5), slow(&mixed), "{n} mixed");
+        }
     }
 
     /// `Math.log` and `Math.exp` of the reference's Java.

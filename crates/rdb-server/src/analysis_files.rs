@@ -279,10 +279,20 @@ pub fn collect(analysis: &J) -> EsResult<Files> {
 
 /// Reads again the files of the filters that take new words at search time (`updateable`).
 pub fn collect_updateable(analysis: &J) -> EsResult<Files> {
-    let filters = analysis.get("filter").and_then(|f| f.as_object());
-    let updateable: Vec<J> = filters
-        .into_iter()
-        .flat_map(|f| f.values())
+    let named = |of: &str| {
+        analysis
+            .get(of)
+            .and_then(|f| f.as_object())
+            .into_iter()
+            .flat_map(|f| f.values())
+    };
+    // (a definition may also stand in the filter list of an analyzer)
+    let inline = named("analyzer")
+        .chain(named("normalizer"))
+        .filter_map(|a| a.get("filter"))
+        .flat_map(|f| f.as_array().map_or(std::slice::from_ref(f), Vec::as_slice));
+    let updateable: Vec<J> = named("filter")
+        .chain(inline)
         .filter(|d| match d.get("updateable") {
             Some(J::Bool(b)) => *b,
             Some(v) => v.as_str() == Some("true"),
@@ -356,6 +366,31 @@ mod tests {
             assert!(read(p).is_err(), "{p}");
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn updateable_definitions_are_found_in_filter_lists_too() {
+        let dir = std::env::temp_dir().join(format!("ryntar-inline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a", "b", "c", "d"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let was = directory();
+        configure(Some(&dir)).unwrap();
+        let of =
+            |path: &str, updateable: bool| json!({"type": "synonym", "synonyms_path": path, "updateable": updateable});
+        let files = collect_updateable(&json!({
+            "filter": {"f": of("a", true)},
+            "analyzer": {"x": {"filter": ["f", of("b", true), of("c", false)]}, "y": {"filter": of("d", true)}},
+        }));
+        *DIRECTORY.write().unwrap() = was;
+        std::fs::remove_dir_all(&dir).unwrap();
+        let files = files.unwrap();
+        assert_eq!(
+            ["a", "b", "c", "d"].map(|p| files.get(p).is_some()),
+            [true, true, false, true]
+        );
     }
 
     #[test]

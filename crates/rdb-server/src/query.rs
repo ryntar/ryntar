@@ -4823,14 +4823,7 @@ impl<'a> ShardCtx<'a> {
             let mut out = Vec::new();
             let mut i = 0;
             while i < terms.len() {
-                let mut hit = None;
-                for len in (1..=syn.max_len.min(terms.len() - i)).rev() {
-                    if let Some(g) = syn.index.get(&terms[i..i + len]) {
-                        hit = Some((len, *g));
-                        break;
-                    }
-                }
-                match hit {
+                match syn.at_start(&terms[i..]) {
                     Some((len, g)) => {
                         out.push(syn.groups[g].clone());
                         i += len;

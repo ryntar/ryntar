@@ -328,7 +328,7 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
     Some(vec![match e {
         E::Lit(V::B(true)) => return Some(vec![]),
         E::Lit(V::B(false)) | E::Lit(V::Null) => Exact::Never,
-        E::Fun(Fun::StRel(rel), a) if a.len() == 2 => {
+        E::Fun(Fun::StRel(rel), a, _) if a.len() == 2 => {
             let (field, lit, field_first) = match (&a[0], &a[1]) {
                 (x, E::Lit(v)) if is_geo(x) => (col(x), v, true),
                 (E::Lit(v), y) if is_geo(y) => (col(y), v, false),
@@ -383,8 +383,8 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
         }
         E::Cmp(op, l, r) => {
             let (args, num, op) = match (&**l, &**r) {
-                (E::Fun(Fun::StDistance, a), E::Lit(v)) => (a, v, *op),
-                (E::Lit(v), E::Fun(Fun::StDistance, a)) => (a, v, flip(op)),
+                (E::Fun(Fun::StDistance, a, _), E::Lit(v)) => (a, v, *op),
+                (E::Lit(v), E::Fun(Fun::StDistance, a, _)) => (a, v, flip(op)),
                 _ => return None,
             };
             let num = match num {
@@ -427,9 +427,9 @@ fn exact_of(e: &E, geo: &[bool], names: &[String]) -> Option<Vec<Exact>> {
 fn quiet(e: &E) -> bool {
     match e {
         E::Lit(_) | E::Col(_) => true,
-        E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => quiet(a) && quiet(b),
-        E::Not(a) | E::IsNull(a, _) | E::Neg(a) => quiet(a),
-        E::Fun(f, a) => {
+        E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, ..) => quiet(a) && quiet(b),
+        E::Not(a) | E::IsNull(a, _) | E::Neg(a, _) => quiet(a),
+        E::Fun(f, a, _) => {
             a.iter().all(quiet)
                 && match f {
                     Fun::StDistance | Fun::StRel(_) | Fun::StX | Fun::StY | Fun::StEnvelope | Fun::CellString(_) => {
@@ -992,7 +992,7 @@ fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
     // the field each aggregate reads: None for COUNT(*)
     let field_of = |e: &E| match e {
         E::Col(i) if src.geo[*i] => Some(*i),
-        E::Fun(Fun::ToGeopoint, a) if a.len() == 1 => match a[0] {
+        E::Fun(Fun::ToGeopoint, a, _) if a.len() == 1 => match a[0] {
             E::Col(i) if src.geo[i] => Some(i),
             _ => None,
         },
@@ -1108,7 +1108,7 @@ impl std::hash::Hasher for CellHasher {
 
 /// `STATS COUNT(*), ... BY ST_GEOHASH|ST_GEOTILE|ST_GEOHEX(field, precision[, bounds])`.
 fn grid_stats(src: &Src, aggs: &[(AggKind, Option<E>)], groups: &[E], an: &Analysis) -> EsResult<Option<Out>> {
-    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args)] = groups else {
+    let [E::Fun(f @ (Fun::StGeohash | Fun::StGeotile | Fun::StGeohex), args, _)] = groups else {
         return Ok(None);
     };
     if !aggs.iter().all(|(k, _)| matches!(k, AggKind::CountStar)) || !(2..=3).contains(&args.len()) {
@@ -1411,7 +1411,7 @@ fn nearest_sort(src: &Src, p: &Plan, an: &Analysis, ex: &mut Exec) -> EsResult<O
     if k > super::MAX_LIMIT {
         return Ok(None);
     }
-    let (E::Fun(Fun::StDistance, a), false, false) = &keys[0] else {
+    let (E::Fun(Fun::StDistance, a, _), false, false) = &keys[0] else {
         return Ok(None);
     };
     let mut key = match (&a[0], &a[1]) {

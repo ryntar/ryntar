@@ -777,6 +777,21 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
     EsError::shard_failure(e, first.map_or("", |f| f.0))
 }
 
+/// What the URL of a search says of `_source`, which goes before the body.
+fn source_of_url(req: &Request) -> Option<J> {
+    let list = |k: &str| req.param(k).map(|s| s.split(',').map(J::from).collect::<Vec<_>>());
+    let (all, shown, hidden) = (req.param("_source"), list("_source_includes"), list("_source_excludes"));
+    let shown = match all {
+        Some("false") => return Some(J::Bool(false)),
+        None | Some("true") => shown,
+        Some(_) => shown.or(list("_source")),
+    };
+    match (shown, hidden) {
+        (None, None) => all.map(|_| J::Bool(true)),
+        (shown, hidden) => Some(json!({"includes": shown.unwrap_or_default(), "excludes": hidden.unwrap_or_default()})),
+    }
+}
+
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
 /// (a scroll does not page with `from`).
 pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -> EsResult<()> {
@@ -4378,6 +4393,12 @@ impl Server {
 
     pub(crate) fn search_body(&self, req: &Request) -> EsResult<J> {
         let mut body = object_body(req)?;
+        if let Some(source) = source_of_url(req) {
+            if body.is_null() {
+                body = json!({});
+            }
+            body["_source"] = source;
+        }
         // URL parameters that duplicate the body
         for (k, v) in &req.query {
             match k.as_str() {
@@ -4400,16 +4421,6 @@ impl Server {
                         body = json!({});
                     }
                     body["track_total_hits"] = val;
-                }
-                "_source" => {
-                    if body.is_null() {
-                        body = json!({});
-                    }
-                    body["_source"] = match v.as_str() {
-                        "false" => J::Bool(false),
-                        "true" => J::Bool(true),
-                        s => J::Array(s.split(',').map(|x| J::String(x.into())).collect()),
-                    };
                 }
                 "sort" => {
                     if body.is_null() {
@@ -4447,7 +4458,7 @@ impl Server {
         );
         let c = crate::obs::clock(&trace);
         // (where the searches inside this one look)
-        let within = crate::join::target_of(idx.copied(), &body);
+        let within = crate::join::target_of(self, idx.copied(), req, &body);
         let (rewritten, inner) =
             crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut body, Some(within.as_str())));
         // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
@@ -4694,7 +4705,7 @@ impl Server {
             if let Some(o) = out.as_object_mut() {
                 o.shift_remove("terminated_early");
             }
-            out["suggest"] = crate::suggest::run(self, &within, sg, body.get("_source"), &targets)?;
+            out["suggest"] = crate::suggest::run(self, &within, sg, body.get("_source"), &req.query, &targets)?;
         }
         let scroll_id = scroll.map(|_| util::new_id());
         if let Some(id) = &scroll_id {
@@ -4979,7 +4990,9 @@ impl Server {
             .unwrap_or(json!({"match_all": {}}));
         let mut count_body = json!({"query": q, "size": 0, "track_total_hits": true, "sort": ["_doc"]});
         // (what inner hits ask is taken away: a count has no hits)
-        let (rewritten, _) = crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut count_body, idx.copied()));
+        let within = idx.map(|i| crate::join::target_of(self, Some(i), req, &J::Null));
+        let (rewritten, _) =
+            crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut count_body, within.as_deref()));
         if let Err(e) = rewritten {
             if e.typ != "query_shard_exception" {
                 return Err(e);
