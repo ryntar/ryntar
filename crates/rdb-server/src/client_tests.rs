@@ -787,7 +787,7 @@ fn events_by_a_timestamp_that_is_a_number() {
             "/e/_eql/search",
             &json!({"query": q}).to_string(),
         ));
-        (r.status, serde_json::from_slice::<J>(&r.body).unwrap())
+        (r.status, crate::jsonin::from_slice::<J>(&r.body).unwrap())
     };
     let (status, r) = ask("any where true");
     let ids: Vec<&str> = (r["hits"]["events"].as_array().unwrap().iter())

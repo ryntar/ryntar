@@ -4,7 +4,7 @@
 #![allow(clippy::disallowed_types)]
 
 use serde_json::{json, Value as J};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1426,30 +1426,69 @@ fn finished_searches_release_their_contexts_on_every_node() {
 }
 
 /// One command over the Redis protocol; the reply as its first line, or the error.
-fn redis(port: u16, args: &[&str]) -> Result<String, String> {
-    use std::io::{BufRead, BufReader, Write};
-    let s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
-    s.set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-    let mut b = format!("*{}\r\n", args.len());
-    for a in args {
-        b.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+/// Connections to kv that are kept, one to each port, as clients keep theirs: one for every command would take all
+/// the ports of the machine within seconds.
+#[derive(Default)]
+struct Kept(BTreeMap<u16, std::io::BufReader<std::net::TcpStream>>);
+
+impl Kept {
+    /// The answer to a command. After an error the next one gets a new connection.
+    fn ask(&mut self, port: u16, args: &[&str]) -> Result<String, String> {
+        let mut r = match self.0.remove(&port) {
+            Some(r) => r,
+            None => {
+                let s = std::net::TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+                s.set_read_timeout(Some(Duration::from_secs(10)))
+                    .map_err(|e| e.to_string())?;
+                std::io::BufReader::new(s)
+            }
+        };
+        let answer = Kept::answer(&mut r, args)?;
+        self.0.insert(port, r);
+        Ok(answer)
     }
-    (&s).write_all(b.as_bytes()).map_err(|e| e.to_string())?;
-    let mut r = BufReader::new(s);
-    let mut line = String::new();
-    if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-        return Err("the connection closed".into());
-    }
-    if let Some(n) = line.strip_prefix('$').and_then(|n| n.trim().parse::<i64>().ok()) {
-        if n < 0 {
-            return Ok("(nil)".into());
+
+    fn answer(r: &mut std::io::BufReader<std::net::TcpStream>, args: &[&str]) -> Result<String, String> {
+        use std::io::{BufRead, Write};
+        let mut b = format!("*{}\r\n", args.len());
+        for a in args {
+            b.push_str(&format!("${}\r\n{a}\r\n", a.len()));
         }
-        let mut v = String::new();
-        r.read_line(&mut v).map_err(|e| e.to_string())?;
-        return Ok(v.trim_end().to_string());
+        r.get_mut().write_all(b.as_bytes()).map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        if r.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("the connection closed".into());
+        }
+        if let Some(n) = line.strip_prefix('$').and_then(|n| n.trim().parse::<i64>().ok()) {
+            if n < 0 {
+                return Ok("(nil)".into());
+            }
+            let mut v = String::new();
+            r.read_line(&mut v).map_err(|e| e.to_string())?;
+            return Ok(v.trim_end().to_string());
+        }
+        Ok(line.trim_end().to_string())
     }
-    Ok(line.trim_end().to_string())
+
+    /// [`Kept::ask`], at the node that a `MOVED` names.
+    fn routed(&mut self, port: u16, args: &[&str]) -> Result<String, String> {
+        let r = self.ask(port, args)?;
+        match r.strip_prefix("-MOVED ") {
+            Some(m) => {
+                let p = m
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                    .ok_or("a bad MOVED")?;
+                self.ask(p, args)
+            }
+            None => Ok(r),
+        }
+    }
+}
+
+fn redis(port: u16, args: &[&str]) -> Result<String, String> {
+    Kept::default().ask(port, args)
 }
 
 fn kv_primary(c: &Cluster, alive: &[usize]) -> Option<usize> {
@@ -1489,13 +1528,13 @@ fn writers(kv: Vec<u16>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) ->
             let (kv, stop) = (kv.clone(), stop.clone());
             rdb_common::thread::spawn(move || {
                 let (mut counted, mut ids, mut at) = (Vec::new(), Vec::new(), w % kv.len());
-                let mut i = 0u64;
+                let (mut i, mut kept) = (0u64, Kept::default());
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     i += 1;
                     let r = if i.is_multiple_of(2) {
-                        redis(kv[at], &["INCR", &format!("c{w}")])
+                        kept.ask(kv[at], &["INCR", &format!("c{w}")])
                     } else {
-                        redis(kv[at], &["XADD", &format!("s{w}"), "*", "i", &i.to_string()])
+                        kept.ask(kv[at], &["XADD", &format!("s{w}"), "*", "i", &i.to_string()])
                     };
                     match r {
                         Ok(r) if r.starts_with(':') => counted.push(r[1..].parse().expect("a number")),
@@ -1935,18 +1974,7 @@ fn wait_writable(c: &Cluster) {
 
 /// The reply of `port` to `args`, following `MOVED` once.
 fn redis_routed(port: u16, args: &[&str]) -> Result<String, String> {
-    let r = redis(port, args)?;
-    match r.strip_prefix("-MOVED ") {
-        Some(m) => {
-            let p = m
-                .rsplit(':')
-                .next()
-                .and_then(|p| p.trim().parse::<u16>().ok())
-                .ok_or("a bad MOVED")?;
-            redis(p, args)
-        }
-        None => Ok(r),
-    }
+    Kept::default().routed(port, args)
 }
 
 /// A primary without a journal that is back at once has no keys: a replica takes its place, and is not emptied by it.
@@ -2155,11 +2183,12 @@ fn counting(kv: Vec<u16>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -
     const AGAIN: [&str; 6] = ["-MOVED", "-ASK", "-TRYAGAIN", "-READONLY", "-CLUSTERDOWN", "-LOADING"];
     rdb_common::thread::spawn(move || {
         let (mut acked, mut unknown, mut n) = (0u64, 0u64, 0u64);
+        let mut kept = Kept::default();
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             n += 1;
             let k = format!("w{}", n % 50);
             loop {
-                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
+                match kept.routed(kv[(n % 3) as usize], &["INCR", &k]) {
                     Ok(r) if r.starts_with(':') => acked += 1,
                     Ok(r) if AGAIN.iter().any(|a| r.starts_with(a)) => {
                         std::thread::sleep(Duration::from_millis(20));
