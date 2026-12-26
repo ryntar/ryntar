@@ -1252,6 +1252,7 @@ impl Server {
         }
         Ok(r)
     }
+        crate::kvglue::gauges(self.node.get().map(|n| &**n), self.kv.get().map(|k| &**k), &mut g);
 
     /// Refuses a deep body of a request that changes what the catalog or the masters keep, and one whose dotted names
     /// (`a.b.c`, as settings are kept and as fields are found) would be many times the body.

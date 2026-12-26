@@ -113,7 +113,7 @@ jobs:
           for p in amd64:x86_64 arm64:aarch64; do
             n=ryntar-server-$VERSION-linux-${p#*:}-musl
             mkdir "$n"
-            cp "out/linux_${p%:*}/usr/local/bin/ryntar-server" LICENSE NOTICE THIRD-PARTY.md "$n/"
+            cp "out/linux_${p%:*}/usr/local/bin/ryntar-server" LICENSE NOTICE THIRD-PARTY.md THIRD-PARTY-CRATES.md "$n/"
             tar --owner=0 --group=0 -czf "dist/$n.tar.gz" "$n"
           done
           cd dist && sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS

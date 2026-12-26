@@ -177,7 +177,9 @@ A browser sends requests to `localhost` for any page that asks it to. `/_mcp`, `
 requests with an `Origin` that is not the server's own (403). `--allowed-origins` / `RYNTAR_ALLOWED_ORIGINS` names
 others, comma-separated: `https://app.example`. A server that listens on `127.0.0.1` without
 users also refuses them under a name that is not one of this machine (a page can point its own name there and read the
-answer): behind a proxy that passes its public name on, name that site here. `/_mcp` takes `POST` with `content-type: application/json` only (415).
+answer): behind a proxy that passes its public name on, name that site here. A server without users on any other address does not
+check the name: whoever reaches it, a page in such a browser too, reads `/_kv` with `GET`, and the Elasticsearch API,
+which like Elasticsearch itself looks at no name, on every address. Configure users where that matters. `/_mcp` takes `POST` with `content-type: application/json` only (415).
 
 ## Files named in analysis settings
 

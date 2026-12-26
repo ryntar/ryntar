@@ -75,7 +75,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | API | support |
 |---|---|
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
-| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
+| `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes`; `preserve_existing` of `PUT` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
 | `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
 | `_refresh`, `_forcemerge` with `max_num_segments`, `only_expunge_deletes` or neither, which leaves as many segments as the merge policy wants (`wait_for_completion=false` returns a task) | yes |
@@ -164,8 +164,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `copy_to` fail every document that has a value (as in ES for `copy_to` and for sub-fields that cannot read
   an object; a range-typed sub-field, which ES would index, fails too); `stored_fields` does not print
   stored ranges; `_explanation` describes the query as `field:[from TO to]`; a `missing` parameter on the
-  `missing` aggregation is ignored where ES fails the request; `more_like_this` over a range field matches
-  nothing where ES fails the request;
+  `missing` aggregation is ignored where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
   `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
@@ -421,18 +420,25 @@ Differences and what is refused:
 
 ## Vectors and kNN search
 
-**kNN search here is exact; in Elasticsearch it is approximate.** A query scores every vector of the shard
-that passes the filter (one pass over a contiguous array per segment, `O(vectors × dims)`) and keeps the best
-`k`. Elasticsearch searches an HNSW graph with `num_candidates` candidates per shard, so it may miss a nearer
-vector; where it does not (small shards, enough candidates), both return the same documents with the same
-scores. `num_candidates` is validated and otherwise ignored, `index_options` are validated and printed and
-do not change the search.
+**kNN search is approximate, as in Elasticsearch.** The vectors of a field in a segment have an HNSW graph
+(`m`, `ef_construction` of `index_options`), which a query searches with `num_candidates` candidates, built on the int8
+form of float vectors; the vectors found are then scored exactly, on the values as they were given. It may miss a
+nearer vector: raise `num_candidates` to miss fewer. The graph is another one than that of Elasticsearch, so the two may
+miss different vectors; where neither misses any, they return the same documents with the same scores. A search is
+exact, every vector that passes the filter scored,
+
+* for the `flat` index types and for a field with `index: false` in a script;
+* in segments with fewer than 4096 vectors of the field;
+* when the filter leaves few vectors: at most four times `num_candidates`, or less than a hundredth of the segment.
+
+Segments with at most twenty times as many vectors as there are candidates, and those whose graph is not built yet, are
+scanned on the int8 form (float vectors from 32 dimensions on), and the best of them scored exactly.
 
 * Mapping: `dense_vector` with `dims` (1–4096; set by the first document when left out), `element_type`
   `float`, `byte`, `bit` (dims a multiple of 8, up to 32768), `index`, `similarity` (`cosine` by default,
   `dot_product`, `l2_norm`, `max_inner_product`; `l2_norm` only for bits), `index_options` (`hnsw`,
   `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`, `flat`, `int8_flat`, `int4_flat`, `bbq_flat`, `bbq_disk` with `m`,
-  `ef_construction`, `confidence_interval`, `rescore_vector`, `on_disk_rescore` — checked and printed as ES does, without effect), `meta`. `_mapping` prints the defaults ES
+  `ef_construction`, `confidence_interval`, `rescore_vector`, `on_disk_rescore` — checked and printed as ES does; of these `m`, `ef_construction` and whether the type is a `flat` one change the search), `meta`. `_mapping` prints the defaults ES
   fills in (`int8_hnsw` below 384 dimensions, `bbq_hnsw` from 384, once the dimensions are known). The
   parameter errors are those of ES; a vector field cannot be redefined differently.
 * Documents: an array of numbers; a base64 string of big-endian floats (4 or 2 bytes per dimension) for float
@@ -449,7 +455,7 @@ do not change the search.
   decoded vector as one value. The stored `_source` itself is kept whole (updates, `ctx._source` see it).
 * The `knn` section of `_search` (an object or an array): `field`, `query_vector` (numbers, or hex for
   bytes and bits), `k` (default `size`), `num_candidates`, `filter`, `similarity`, `boost`, `_name`,
-  `rescore_vector` (accepted: every score is exact already), `inner_hits` (of a vector in
+  `rescore_vector` (accepted: the vectors found are scored exactly already), `inner_hits` (of a vector in
   nested objects). The nearest `k` of all shards join the documents of `query`, scores added;
   paging, sorting, `post_filter`, `min_score`, aggregations, `collapse`, `rescore`, highlighting, `explain`
   and scroll work on the combined result. Such a search scores text queries with the statistics of all
@@ -934,7 +940,7 @@ by another race make their queries fail.
 | `http_logs` | passes, 31 operations, no errors | — (the default challenge has no `grok` pipeline; `grok` is implemented, without the composite log patterns) |
 | `pmc` | passes, 7 operations, no errors | — |
 | `nested` | passes, 8 operations, no errors | — |
-| `dense_vector` | passes, 11 operations, no errors | — (recall is 1.0 by construction: the search is exact) |
+| `dense_vector` | passes, 11 operations, no errors | — |
 | `nyc_taxis` | passes, 8 operations, no errors | — |
 | `metricbeat` | finishes, all 7 operations pass (test mode, 2026-12-05) | — |
 | `geopointshape` | finishes, all 21 operations pass (test mode, 2026-12-05) | — |
@@ -945,7 +951,7 @@ by another race make their queries fail.
 What Rally reads besides the track's own requests: `_nodes/stats` and `_nodes` (telemetry), `_stats?level=shards`
 (summary), `_forcemerge?wait_for_completion=false` with `GET /_tasks/{id}` (tracks that merge in `polling`
 mode), `profile` of a search with a `knn` section (`dense_vector` reads `dfs.knn[].vector_operations_count`,
-here the number of vectors the exact scan scored).
+here the number of vectors a query was compared with).
 
 Numbers Rally prints that mean nothing here, because the server does not keep these counters: cumulative
 indexing, merge, refresh and flush times and counts, GC times, segment memory. Throughput, latency, service

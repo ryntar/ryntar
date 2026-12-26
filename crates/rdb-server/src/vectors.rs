@@ -7,10 +7,11 @@
 //! row does. The directory of the file is part of the segment meta. A field also has an ordinary column that
 //! marks the rows with a vector, so `exists` and merges treat it like any other field.
 //!
-//! Search is exact: a query scores every vector of the shard that passes the filter (one pass over the
-//! contiguous array, no allocation per document) and keeps the best `k`. Elasticsearch searches an HNSW graph,
-//! which is approximate; with enough candidates both return the same documents. Scores follow Lucene: float
-//! arithmetic, the same transformation of a similarity into a `_score`.
+//! A segment with [`GRAPH_MIN`] vectors of a field has an HNSW graph of them (`hnsw.rs`), of their int8 form where
+//! they have one; a search takes `num_candidates` from it and scores those exactly. Smaller segments, `flat` index
+//! types and selective filters are scanned: every vector that passes the filter is scored, in one pass over the
+//! contiguous array, without an allocation per document. Scores follow Lucene: float arithmetic, the same
+//! transformation of a similarity into a `_score`.
 //!
 //! `cosine` float vectors are stored normalised with their length, as Elasticsearch does, and read back as
 //! the product of the two — which is also what `fields` and a rehydrated `_source` print.

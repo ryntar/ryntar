@@ -257,6 +257,8 @@ struct Inner {
     closed: bool,
     role: Role,
     leader: Option<String>,
+    /// a follower: it has all that its leader said was decided, in the last message of the leader
+    has_all: bool,
     commit: u64,
     applied: u64,
     deadline: Instant,
@@ -300,6 +302,7 @@ impl Inner {
         self.p.voted_for = None;
         self.role = Role::Follower;
         self.leader = None;
+        self.has_all = false;
         self.dirty = true;
     }
 }
@@ -463,6 +466,7 @@ impl Raft {
                 closed: false,
                 role: Role::Follower,
                 leader: None,
+                has_all: false,
                 commit: applied,
                 applied,
                 deadline: Instant::now() + election_timeout(),
@@ -688,6 +692,13 @@ impl Raft {
     /// process stood still finds out only later that there is another.
     pub fn leads_now(&self) -> bool {
         self.decides(&self.lock())
+    }
+
+    /// Whether this master is one of a majority that can go on without another one: it leads, or follows a leader and has
+    /// all that was decided.
+    pub fn in_step(&self) -> bool {
+        let i = self.lock();
+        self.decides(&i) || i.role == Role::Follower && i.leader.is_some() && i.has_all
     }
 
     /// This thread decides for the cluster from here on, if this node leads for sure.
@@ -1173,6 +1184,7 @@ impl Raft {
         // those entries are committed, and the leader of a term >= ours holds every committed entry.
         let mismatch = prev > i.last_index() || (prev >= i.p.snap_index && i.term_at(prev) != Some(prev_term));
         if mismatch {
+            i.has_all = false;
             let hint = i.last_index().min(prev.saturating_sub(1)).max(i.commit);
             return match self.persist(&mut i) {
                 Ok(()) => json!({"term": i.p.term, "ok": false, "match": hint}),
@@ -1180,6 +1192,7 @@ impl Raft {
             };
         }
         let last_new = prev + entries.len() as u64;
+        i.has_all = req.commit <= last_new;
         for (k, e) in entries.into_iter().enumerate() {
             let idx = prev + 1 + k as u64;
             if idx <= i.p.snap_index {
@@ -1401,6 +1414,22 @@ mod tests {
         r.on_append(
             &json!({"term": term, "leader": "b", "prev_index": prev, "prev_term": prev_term, "entries": entries, "commit": commit}),
         )
+    }
+
+    /// What a roll-out waits for before it stops the next master.
+    #[test]
+    fn a_master_is_in_step_with_all_that_was_decided() {
+        let (r, _, dir) = node("step");
+        assert!(!r.in_step(), "it has heard of no leader");
+        append(&r, 1, 0, 0, vec![ent(1, 1)], 3);
+        assert!(!r.in_step(), "two entries are missing");
+        append(&r, 1, 5, 1, vec![], 5);
+        assert!(!r.in_step(), "a gap");
+        append(&r, 1, 1, 1, vec![ent(1, 2), ent(1, 3)], 3);
+        assert!(r.in_step());
+        r.on_vote(&json!({"term": 2, "candidate": "c", "last_index": 9, "last_term": 2}));
+        assert!(!r.in_step(), "a new term without a leader");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Changes go into the journal, not into a new state file, and a restart has them all, up to one that was not

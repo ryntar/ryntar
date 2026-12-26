@@ -32,7 +32,11 @@ THIRD-PARTY.md. In short:
 - Snowball 2.2.0 generated stemmers (BSD 3-Clause), Copyright (c) 2001
   Dr Martin Porter, (c) 2004-2005 Richard Boulton, (c) 2013 Yoshiki
   Shibukawa, (c) 2006-2019 Olly Betts.
-- Stop word lists by Jacques Savoy (BSD).
+- Stop word lists by Jacques Savoy (BSD), of Snowball (BSD 3-Clause) and of
+  cue.language (Apache License 2.0), via Lucene.
+- The Public Suffix List (Mozilla Public License 2.0), unmodified; its source
+  form is at https://publicsuffix.org/list/public_suffix_list.dat.
+- The Rust crates in THIRD-PARTY-CRATES.md, under the terms named there.
 - HyperLogLog++ tables as shipped in Elasticsearch 7.10.2 (Apache License 2.0).
 - Unicode Character Database and ICU4X data (Unicode License).
 - OpenJDK break-iterator data files under crates/rdb-server/data/jdk/

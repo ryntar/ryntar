@@ -1021,6 +1021,7 @@ pub struct NodeConf {
     /// write-ahead journal of acknowledged operations in the object store (survives the loss of every copy)
     pub wal: bool,
 }
+    pub coordinator: bool,
 
 #[derive(Clone, Debug)]
 struct Copy {
@@ -1304,9 +1305,13 @@ impl Node {
         crate::auth::sign(self.agent.get(url))
     }
 
-    /// What `/_health/ready` reports: shard copies are started and the node is not being drained.
+    /// What `/_health/ready` reports: shard copies are started and the node is not being drained. A node that is nothing
+    /// but a master is ready when the others can do without one more of them. (One with other roles goes on answering
+    /// reads without a majority.)
     pub fn probe_ready(&self) -> bool {
-        self.ready() && !self.draining.load(Ordering::Relaxed)
+        let only_master = self.conf.master && !self.conf.data && !self.conf.coordinator;
+        let in_step = || self.raft.as_ref().is_none_or(|r| r.in_step());
+        self.ready() && !self.draining.load(Ordering::Relaxed) && (!only_master || in_step())
     }
 
     /// Internal request; continues the trace of the current request (W3C traceparent).

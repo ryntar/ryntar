@@ -826,6 +826,7 @@ impl Server {
                     zone: c.zone.clone(),
                     master: c.roles.contains("master"),
                     data: c.roles.contains("data"),
+                    coordinator: c.roles.contains("coordinator"),
                     masters: c.masters.clone(),
                     store_url: c
                         .store

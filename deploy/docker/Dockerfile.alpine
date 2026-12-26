@@ -4,7 +4,7 @@
 # so a multi-arch build costs about the same as a native one.
 ARG ALPINE_VERSION=3.24
 
-FROM --platform=$BUILDPLATFORM rust:1.100-alpine${ALPINE_VERSION} AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine${ALPINE_VERSION} AS build
 RUN apk add --no-cache musl-dev zig && \
     rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
@@ -27,6 +27,7 @@ RUN apk add --no-cache ca-certificates tini && \
     addgroup -S -g 65532 ryntar && adduser -S -D -H -u 65532 -G ryntar ryntar && \
     mkdir /data && chown ryntar:ryntar /data
 COPY --from=build /ryntar-server /usr/local/bin/ryntar-server
+COPY LICENSE NOTICE THIRD-PARTY.md THIRD-PARTY-CRATES.md /usr/share/licenses/ryntar/
 USER 65532:65532
 VOLUME /data
 EXPOSE 9200
