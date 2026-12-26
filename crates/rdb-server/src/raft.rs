@@ -707,6 +707,14 @@ impl Raft {
         self.decides(&i) || i.role == Role::Follower && i.leader.is_some() && i.has_all
     }
 
+    /// Whether the state here has all that a leader, this node or another, has said was decided.
+    pub fn is_current(&self) -> bool {
+        self.in_step() && {
+            let i = self.lock();
+            i.applied >= i.commit
+        }
+    }
+
     /// This thread decides for the cluster from here on, if this node leads for sure.
     pub fn lead(&self) -> Option<Led> {
         let term = {

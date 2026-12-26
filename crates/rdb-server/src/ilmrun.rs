@@ -903,6 +903,7 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
 
 /// `POST <target>/_ilm/retry`: indices in the `ERROR` step go back to the step that failed.
 pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
+    see_steps(srv);
     let indices = srv.cat().resolve(target, false)?;
     let states = srv.meta(STATE);
     let mut changes = Vec::new();
@@ -940,8 +941,16 @@ pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     Ok(json!({"has_failures": false, "failed_indexes": []}))
 }
 
+/// The step an index is on is written by the leader: who read it from another node may be ahead of this one.
+fn see_steps(srv: &Server) {
+    if let Some(n) = srv.node.get() {
+        n.catch_up();
+    }
+}
+
 /// `POST _ilm/move/<index>`: from the current step to another one.
 pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
+    see_steps(srv);
     let i = srv
         .cat()
         .indices

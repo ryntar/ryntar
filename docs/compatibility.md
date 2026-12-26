@@ -38,6 +38,7 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | HTTPS (TLS 1.2, 1.3), client certificates, reload of renewed files | optional ([security.md](security.md#tls)); `xpack.security.http.ssl.*` settings do not exist, see the flags there |
 | authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
 | `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
+| requests to a node of a cluster that has just started | wait until the node has the state the cluster agreed on, 30 s at most, then 503 `cluster_block_exception`; `GET /`, `/_health/*` and `/_prometheus/metrics` are answered at once. (ES opens its port only then) |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `pretty` | yes: JSON answers are laid out as Elasticsearch does |
 | `error_trace`, `human` | ignored (same response) |

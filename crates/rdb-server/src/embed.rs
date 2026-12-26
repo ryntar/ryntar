@@ -161,6 +161,17 @@ impl Core {
         if req.path.starts_with("/_internal") {
             return self.sound(|| self.answer(req));
         }
+        // (what this is and how it does is told at any time)
+        if let Some(n) = self
+            .api
+            .node
+            .get()
+            .filter(|_| !matches!(req.path.as_str(), "/" | "/_prometheus/metrics"))
+        {
+            if let Err(e) = n.wait_joined() {
+                return http::refusal(&e);
+            }
+        }
         // whatever a client asks for may end at any allocation, until it changes something: also what is done around
         // the handler, and endpoints that have never heard of it
         let _one = crate::rewrite::OneRequest::new();

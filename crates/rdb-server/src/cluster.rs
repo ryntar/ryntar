@@ -1166,6 +1166,8 @@ pub struct Node {
     /// The address of this node's kv module, once it listens (published in the cluster state).
     pub kv_addr: rdb_common::sync::OnceLock<String>,
     applied: AtomicU64,
+    /// See [`Node::wait_joined`].
+    joined: AtomicBool,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
     incarnation: String,
@@ -1363,6 +1365,7 @@ impl Node {
             draining: AtomicBool::new(false),
             kv_addr: rdb_common::sync::OnceLock::new(),
             applied: AtomicU64::new(0),
+            joined: AtomicBool::new(false),
             rr: AtomicU64::new(0),
             incarnation: util::uuid(),
         });
@@ -1593,6 +1596,37 @@ impl Node {
     /// Whether the catalog of this node is that of the state it has.
     pub(crate) fn is_up_to_date(&self) -> bool {
         self.applied.load(Ordering::SeqCst) >= self.sm.version()
+    }
+
+    /// Returns once this node has, for the first time since its start, all that the cluster had decided: the state on its
+    /// disk is that of before, and until its catalog is made an index that exists is none it knows. (Elasticsearch opens
+    /// its port only then.) From there on it answers with what it knows, also when it loses the others.
+    pub(crate) fn wait_joined(&self) -> EsResult<()> {
+        const AT_MOST: Duration = Duration::from_secs(30);
+        if self.joined.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let end = Instant::now() + AT_MOST;
+        // the version of the state that has it all, once it is here
+        let mut all = None;
+        loop {
+            if all.is_none() && self.raft.as_ref().is_none_or(|r| r.is_current()) {
+                all = Some(self.sm.version()).filter(|v| *v > 0);
+            }
+            if all.is_some_and(|v| self.applied.load(Ordering::SeqCst) >= v) {
+                self.joined.store(true, Ordering::Release);
+                return Ok(());
+            }
+            let ended = self.stop.load(Ordering::Relaxed) || rdb_common::holders::is_over();
+            if ended || Instant::now() >= end {
+                return Err(EsError::new(
+                    503,
+                    "cluster_block_exception",
+                    "blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
