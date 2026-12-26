@@ -245,7 +245,7 @@ mod tests {
             Ok(json!({"done": true}))
         })
         .unwrap();
-        let body = |r: Response| -> J { serde_json::from_slice(&r.body).unwrap() };
+        let body = |r: Response| -> J { crate::jsonin::from_slice(&r.body).unwrap() };
         assert_eq!(body(get(&srv, &id, &bare).unwrap())["completed"], json!(false));
         release.send(()).unwrap();
         let finished = loop {

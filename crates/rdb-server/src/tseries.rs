@@ -207,7 +207,7 @@ pub fn id_part(text: &str) -> &str {
 pub fn key_part(text: &str) -> J {
     text.splitn(3, '|')
         .nth(2)
-        .and_then(|k| serde_json::from_str(k).ok())
+        .and_then(|k| crate::jsonin::from_str(k).ok())
         .unwrap_or(J::Null)
 }
 

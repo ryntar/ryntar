@@ -1627,7 +1627,7 @@ pub(crate) fn top_hit(
     source: &crate::search::SourceFilter,
 ) -> EsResult<(String, J, J)> {
     let (id, nested) = identity(ctx, st, row)?;
-    let object: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    let object: J = crate::jsonin::from_slice(raw).unwrap_or(J::Null);
     let level = HitLevel {
         path: ctx.scope_path().unwrap_or_default(),
         ctx,

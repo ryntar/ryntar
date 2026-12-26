@@ -131,6 +131,7 @@ mod journal;
 #[cfg(test)]
 mod journal_tests;
 mod jsheap;
+mod jsonin;
 mod kstem;
 mod kuromoji;
 mod kvglue;

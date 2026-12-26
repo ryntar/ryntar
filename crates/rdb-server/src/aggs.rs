@@ -5936,7 +5936,7 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         }
         let mut out = crate::hitfields::HitFields::default();
         if !m.fields.is_empty() || !m.docvalue_fields.is_empty() {
-            let doc: J = serde_json::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            let doc: J = crate::jsonin::from_slice(&raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             let reader = crate::present::Reader {
                 mapping: ctx.mapping,
                 analyzers: &ctx.index.analyzers,
@@ -5999,7 +5999,7 @@ fn top_source(raw: &[u8], source: &crate::search::SourceFilter) -> J {
     if matches!(source, crate::search::SourceFilter::All) {
         return std::str::from_utf8(raw).map_or(J::Null, |t| crate::util::raw_json(t.trim()));
     }
-    let src: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    let src: J = crate::jsonin::from_slice(raw).unwrap_or(J::Null);
     crate::search::filter_source(&src, source).unwrap_or(J::Null)
 }
 
@@ -9867,10 +9867,10 @@ mod top_wire {
         let w: Vec<(Vec<crate::search::SK>, String, f32, String, String, String)> = Vec::deserialize(d)?;
         w.into_iter()
             .map(|r| {
-                let nested = serde_json::from_str(&r.5).map_err(serde::de::Error::custom)?;
+                let nested = crate::jsonin::from_str(&r.5).map_err(serde::de::Error::custom)?;
                 let src = match (r.1.strip_prefix('r'), r.1.strip_prefix('j')) {
                     (Some(text), _) => crate::util::raw_json(text),
-                    (_, Some(text)) => serde_json::from_str(text).map_err(serde::de::Error::custom)?,
+                    (_, Some(text)) => crate::jsonin::from_str(text).map_err(serde::de::Error::custom)?,
                     _ => return Err(serde::de::Error::custom("a _source without its mark")),
                 };
                 Ok((r.0, src, r.2, r.3, r.4, nested))

@@ -377,7 +377,7 @@ fn scripts_answer_as_elasticsearch_did() {
     good(&s, "POST /aggscr-t/_forcemerge?max_num_segments=1", "");
     let mut wrong = Vec::new();
     for line in include_str!("testdata/es_recorded_agg_scripts.jsonl").lines() {
-        let case: J = serde_json::from_str(line).unwrap();
+        let case: J = crate::jsonin::from_str(line).unwrap();
         let (status, r) = call(&s, "POST /aggscr-t/_search", case[0].as_str().unwrap());
         let r = match status {
             200 => r["aggregations"].clone(),

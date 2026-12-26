@@ -369,7 +369,7 @@ fn has_timestamp(src: &[u8]) -> bool {
             d.deserialize_map(V)
         }
     }
-    serde_json::from_slice::<Doc>(src).is_ok_and(|d| d.0)
+    crate::jsonin::from_slice::<Doc>(src).is_ok_and(|d| d.0)
 }
 
 /// What a data stream asks of a document written to it.

@@ -469,7 +469,7 @@ pub fn render_body(source: &J, params: &J) -> EsResult<J> {
     };
     let text = render(&text, params)?;
     // (as the body of any other search is read: with the memory it takes, whatever the text is)
-    crate::memgov::stoppable(|| serde_json::from_str(&text)).map_err(|e| {
+    crate::memgov::stoppable(|| crate::jsonin::from_str(&text)).map_err(|e| {
         EsError::x_content(format!(
             "[{}:{}] the rendered template is not JSON: {e}",
             e.line(),

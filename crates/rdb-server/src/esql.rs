@@ -4208,7 +4208,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let body: J = if req.body.is_empty() {
         J::Null
     } else {
-        serde_json::from_slice(&req.body)
+        crate::jsonin::from_slice(&req.body)
             .map_err(|e| EsError::x_content(format!("Failed to parse request body: {e}")))?
     };
     let o = body.as_object().cloned().unwrap_or_default();
@@ -4347,7 +4347,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                     for h in hits {
                         let src = match &h["_source"] {
                             J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                                serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                                crate::jsonin::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
                             }
                             v => v.clone(),
                         };

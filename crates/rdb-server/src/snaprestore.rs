@@ -1358,7 +1358,7 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
     }
     for key in n.store.list(&format!("{NOTES}/"))? {
         let Some(b) = n.store.get(&key)? else { continue };
-        let Ok(v) = serde_json::from_slice::<J>(&b) else {
+        let Ok(v) = crate::jsonin::from_slice::<J>(&b) else {
             continue;
         };
         if !repo::is_stale(&v) {
@@ -1376,7 +1376,7 @@ pub(crate) fn sweep_cluster(srv: &Server) -> EsResult<()> {
         repo::remove_dead(&*n.store, &key, &b)?;
     }
     for t in n.store.list("takeover-")? {
-        let old = n.store.get(&t)?.and_then(|b| serde_json::from_slice::<J>(&b).ok());
+        let old = n.store.get(&t)?.and_then(|b| crate::jsonin::from_slice::<J>(&b).ok());
         if old.is_none_or(|v| repo::is_stale(&v)) {
             n.store.delete(&t)?;
         }
@@ -1649,7 +1649,7 @@ pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> EsResult<b
     for k in n.store.list(&format!("{NOTES}/"))? {
         // (none: that restore ended meanwhile)
         let Some(note) = n.store.get(&k)? else { continue };
-        let v = serde_json::from_slice::<J>(&note).unwrap_or_default();
+        let v = crate::jsonin::from_slice::<J>(&note).unwrap_or_default();
         if v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v) {
             return Ok(true);
         }

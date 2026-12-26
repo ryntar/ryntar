@@ -419,7 +419,7 @@ pub(crate) fn found_source(
     if matches!(filter, search::SourceFilter::All) {
         return Ok(Response::json(200, src.to_vec()));
     }
-    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    let source: J = crate::jsonin::from_slice(src).unwrap_or(J::Null);
     ok(search::filter_source(&source, filter).unwrap_or_else(|| json!({})))
 }
 
@@ -452,7 +452,7 @@ pub(crate) fn found_doc(
             return Err(EsError::new(409, "version_conflict_engine_exception", why));
         }
     }
-    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    let source: J = crate::jsonin::from_slice(src).unwrap_or(J::Null);
     let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
     // the fields the mapping stores (`store: true`); `_source` then goes out only when it is asked for
     let stored = req.param("stored_fields").map(|names| {
@@ -613,7 +613,7 @@ pub(crate) fn body_json(req: &Request) -> EsResult<J> {
     if req.body.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(J::Null);
     }
-    crate::memgov::stoppable(|| serde_json::from_slice(&req.body))
+    crate::memgov::stoppable(|| crate::jsonin::from_slice(&req.body))
         .map_err(|e| EsError::x_content(format!("[1:{}] Failed to parse request body: {e}", e.column())))
 }
 
@@ -1229,7 +1229,7 @@ impl Server {
             let filtered = guarded_reading(|| {
                 // (the answer as a tree, with the text it is read from beside it)
                 crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
-                Ok(match serde_json::from_slice::<J>(&resp.body) {
+                Ok(match crate::jsonin::from_slice::<J>(&resp.body) {
                     Ok(v) => Some(util::to_json_bytes(&filter_path(v, fp))),
                     Err(_) => None,
                 })
@@ -1384,7 +1384,7 @@ impl Server {
 
     /// The answer to a request of the server to itself.
     pub(crate) fn answer_of(&self, resp: Response) -> EsResult<J> {
-        let v: J = guarded_reading(|| Ok(serde_json::from_slice(&resp.body).unwrap_or(J::Null)))?;
+        let v: J = guarded_reading(|| Ok(crate::jsonin::from_slice(&resp.body).unwrap_or(J::Null)))?;
         if resp.status >= 400 {
             let e = &v["error"];
             return Err(EsError::new(
@@ -2376,7 +2376,7 @@ impl Server {
             },
         };
         match self.route_own(&req) {
-            Ok(r) => match guarded_reading(|| Ok(serde_json::from_slice(&r.body).unwrap_or(J::Null))) {
+            Ok(r) => match guarded_reading(|| Ok(crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))) {
                 Ok(v) => (r.status, r.body, v),
                 Err(e) => (e.status, Vec::new(), e.to_json()),
             },
@@ -3609,7 +3609,7 @@ impl Server {
     ) -> EsResult<(String, crate::index::OpOutcome)> {
         // (up to the change of the index the document may turn out to be too much)
         let (id, src, doc) = guarded_reading(|| {
-            let parsed: J = serde_json::from_slice(src)
+            let parsed: J = crate::jsonin::from_slice(src)
                 .map_err(|e| EsError::document_parsing(format!("[1:{}] failed to parse: {e}", e.column())))?;
             if !parsed.is_object() {
                 return Err(EsError::document_parsing(
@@ -3667,7 +3667,7 @@ impl Server {
         let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
             Some((src, seq, ver)) => (
-                serde_json::from_slice::<J>(src).map_err(|e| EsError::new(500, "exception", e.to_string()))?,
+                crate::jsonin::from_slice::<J>(src).map_err(|e| EsError::new(500, "exception", e.to_string()))?,
                 Some((*seq, crate::index::PRIMARY_TERM)),
                 "index",
                 *ver,
@@ -3888,7 +3888,7 @@ impl Server {
             let shown = match &filter {
                 None => None,
                 Some(filter) => guarded_reading(|| {
-                    let read = |b: &[u8]| serde_json::from_slice::<J>(b).unwrap_or_default();
+                    let read = |b: &[u8]| crate::jsonin::from_slice::<J>(b).unwrap_or_default();
                     let new = match &planned {
                         Update::Write { source, .. } => Some(read(source)),
                         Update::Done(_) => index.get_doc(id, routing, true)?.map(|d| read(&d.0)),
@@ -3930,7 +3930,7 @@ impl Server {
         };
         let (source, op, version) = match index.get_doc(id, routing, true)? {
             Some((src, _, ver)) => {
-                let v = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                let v = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 (v, "index", ver)
             }
             None => (body.get("upsert").cloned().unwrap_or_else(|| json!({})), "create", 0),
@@ -3960,7 +3960,7 @@ impl Server {
         let merged = match (current, doc) {
             (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
-                    serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let changed = merge_json(&mut cur, d);
                 if !changed && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
                     return Ok(Update::Done(crate::index::OpOutcome {
@@ -4052,7 +4052,7 @@ impl Server {
             let simple = simple_action_line(line);
             let meta: J = match simple {
                 Some(_) => J::Null,
-                None => serde_json::from_slice(line).map_err(|e| {
+                None => crate::jsonin::from_slice(line).map_err(|e| {
                     EsError::illegal(format!(
                         "Malformed action/metadata line [{}], expected a simple value for field [_index] but found [{e}]",
                         ops.len() + 1
@@ -4378,7 +4378,7 @@ impl Server {
                                     // dropped or failed in a pipeline: nothing to parse
                                     _ if skipped(i) => None,
                                     ("index" | "create", Some(s)) => {
-                                        let v: J = serde_json::from_slice(s).map_err(|e| {
+                                        let v: J = crate::jsonin::from_slice(s).map_err(|e| {
                                             EsError::document_parsing(format!(
                                                 "[1:{}] failed to parse: {e}",
                                                 e.column()
@@ -4543,7 +4543,7 @@ impl Server {
                                 )
                             })?;
                             let body: J = guarded_reading(|| {
-                                serde_json::from_slice(src.unwrap_or(b"{}"))
+                                crate::jsonin::from_slice(src.unwrap_or(b"{}"))
                                     .map_err(|e| EsError::x_content(e.to_string()))
                             })?;
                             let (o, g) = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry, *cas)?;
@@ -5391,7 +5391,7 @@ impl Server {
         while let Some(h) = lines.next() {
             // (the answers are kept until the last one)
             crate::memgov::check_search("<msearch>")?;
-            let header: J = serde_json::from_slice(h).map_err(|e| EsError::x_content(e.to_string()))?;
+            let header: J = crate::jsonin::from_slice(h).map_err(|e| EsError::x_content(e.to_string()))?;
             let body = lines
                 .next()
                 .ok_or_else(|| EsError::illegal("msearch: missing body line"))?;
@@ -5408,7 +5408,7 @@ impl Server {
             };
             let target = index.or(idx.map(|s| s.to_string()));
             let pit = crate::scope::is_limited()
-                && serde_json::from_slice::<J>(body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()));
+                && crate::jsonin::from_slice::<J>(body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()));
             // (a point in time goes without an index: its owner is checked)
             let target = if pit && target.is_none() {
                 Ok(None)
@@ -7079,7 +7079,7 @@ mod server_tests {
             body: body.as_bytes().to_vec(),
         };
         let r = s.handle(&req);
-        (r.status, serde_json::from_slice(&r.body).unwrap_or(J::Null))
+        (r.status, crate::jsonin::from_slice(&r.body).unwrap_or(J::Null))
     }
 
     fn bulk_body(index: &str, n: usize) -> String {
@@ -10248,7 +10248,7 @@ mod server_tests {
             {
                 let mut b = Vec::new();
                 s.write_catalog(&mut b).unwrap();
-                serde_json::from_slice::<J>(&b).unwrap()
+                crate::jsonin::from_slice::<J>(&b).unwrap()
             }["meta"]["cluster_settings"]["persistent"],
             json!({"cluster.routing.allocation.enable": "all"})
         );
@@ -12468,7 +12468,7 @@ mod action_line_tests {
 
     /// what the full parse reads from the same line: (action, _index, _id)
     fn full(line: &str) -> Option<(String, Option<String>, Option<String>)> {
-        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        let v: serde_json::Value = crate::jsonin::from_str(line).ok()?;
         let (a, m) = v.as_object()?.iter().next()?;
         let s = |k: &str| m.get(k).and_then(|x| x.as_str()).map(String::from);
         Some((a.clone(), s("_index"), s("_id")))

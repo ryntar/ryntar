@@ -801,7 +801,8 @@ impl TextPicker {
     pub(crate) fn pick(&self, src: &[u8]) -> Option<Vec<Option<Vec<Arc<str>>>>> {
         use serde::de::DeserializeSeed;
         let mut vals: Vec<Vec<Arc<str>>> = (0..self.paths).map(|_| Vec::new()).collect();
-        let mut de = serde_json::Deserializer::from_slice(src);
+        let src = crate::jsonin::whole_zeros(src);
+        let mut de = crate::jsonin::reader(&src);
         let mut path = String::new();
         let seed = PickSeed {
             p: self,
@@ -1025,8 +1026,8 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
                 return Ok(vals);
             }
-            let v: serde_json::Value =
-                serde_json::from_slice(src).map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
+            let v: serde_json::Value = crate::jsonin::from_slice(src)
+                .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
             let mut one: HashMap<Arc<str>, ()> = HashMap::new();
             Ok(fields
                 .iter()
@@ -1789,7 +1790,7 @@ mod tests {
         let picker = TextPicker::new(None, &fields).expect("a plain mapping is answered");
         let mut answered = 0;
         for d in docs {
-            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let v: serde_json::Value = crate::jsonin::from_slice(d.as_bytes()).unwrap();
             let want: Vec<Option<Vec<Arc<str>>>> = fields
                 .iter()
                 .map(|f| crate::index::text_values_in(None, f, &v))
@@ -1809,7 +1810,7 @@ mod tests {
         assert!(!inner.is_empty());
         let picker = TextPicker::new(Some(&child), &inner).unwrap();
         for d in [r#"{"t": "nested one"}"#, r#"{"t": ["a", 2]}"#, r#"{"u": "x"}"#] {
-            let v: serde_json::Value = serde_json::from_slice(d.as_bytes()).unwrap();
+            let v: serde_json::Value = crate::jsonin::from_slice(d.as_bytes()).unwrap();
             let want: Vec<Option<Vec<Arc<str>>>> = inner
                 .iter()
                 .map(|f| crate::index::text_values_in(Some(&child), f, &v))

@@ -994,7 +994,7 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     if fields.is_empty() {
         return Ok(None);
     }
-    let mut src: J = serde_json::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+    let mut src: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
     let includes = match filter {
         SourceFilter::Filter { includes, .. } => includes,
         _ => &crate::masks::Masks::default(),

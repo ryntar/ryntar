@@ -1982,7 +1982,7 @@ impl Seg {
             },
         };
         let src = self.source(row)?;
-        let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+        let v: J = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut out = Vec::new();
         let parts: Vec<&str> = path.split('.').collect();
         collect_path(&v, &parts, &mut out);
@@ -2056,7 +2056,7 @@ impl Seg {
         // (with the values other fields copy into this one)
         let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
             let src = self.source(r)?;
-            let v: J = serde_json::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            let v: J = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             Ok(text_values_in(self.child.as_deref(), f, &v))
         };
         let r = TextField::build_to(f, reg, self.rows, &get, &self.storage, &path);
@@ -8636,7 +8636,7 @@ mod tests {
         assert!(take(&index).is_err());
         let get = |id: &str| -> Option<String> {
             let (src, _, _) = index.get_doc(id, None, true).expect("get")?;
-            let v: J = serde_json::from_slice(&src).expect("json");
+            let v: J = crate::jsonin::from_slice(&src).expect("json");
             Some(v["k"].as_str().unwrap_or_default().to_string())
         };
         let want = [("a", "a1"), ("b", "b2"), ("c", "c1"), ("d", "d1"), ("e", "e1")];
@@ -8668,7 +8668,10 @@ mod tests {
         let index = &made[0].0;
         for (i, d) in docs.iter().enumerate() {
             // (read by a mapping that has other dimensions, as one did that was asked before they were known)
-            let parsed = made[i].0.parse_doc(&serde_json::from_str(d).unwrap()).expect("parse");
+            let parsed = made[i]
+                .0
+                .parse_doc(&crate::jsonin::from_str(d).unwrap())
+                .expect("parse");
             let source = Arc::from(d.as_bytes());
             index
                 .index_doc(i.to_string(), source, parsed, false, None)
@@ -8720,7 +8723,7 @@ mod tests {
     /// The published version of a document (what a search sees), by its `k`.
     fn published_k(index: &Index, id: &str) -> Option<String> {
         let (src, _, _) = index.get_doc(id, None, false).expect("get")?;
-        let v: J = serde_json::from_slice(&src).expect("json");
+        let v: J = crate::jsonin::from_slice(&src).expect("json");
         Some(v["k"].as_str().unwrap_or_default().to_string())
     }
 
@@ -9576,7 +9579,7 @@ impl Index {
                     continue;
                 }
                 let source = seg.source(r as u32)?;
-                let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+                let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
                 let mut doc = self.parse_stored(&v)?;
                 doc.routing = seg.routing.get(&(r as u32)).map(|x| x.to_string());
                 revived.push(PendingDoc {
@@ -9673,7 +9676,7 @@ impl Index {
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut doc = crate::api::guarded_reading(|| {
-            let v: J = serde_json::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+            let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
             self.parse_stored(&v)
         })?;
         doc.routing = routing;

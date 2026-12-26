@@ -218,7 +218,7 @@ fn shard_error(reason: String) -> EsError {
 fn source_of(h: &J) -> J {
     match &h["_source"] {
         J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+            crate::jsonin::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
         }
         v => v.clone(),
     }
