@@ -180,36 +180,40 @@ impl Plan {
     pub fn run<'a>(&'a self, row: &'a impl Row, vars: &'a [(Name, V)]) -> Option<Plain<'a>> {
         match self {
             Plan::Value(n) => n.eval(row, vars),
-            Plan::Add(var, name, n) => {
-                let V::Map(m) = &vars[*var].1 else { return None };
-                let m = m.borrow();
-                let v = n.eval(row, vars)?;
-                match m.get(name)? {
-                    V::Set(s) if s.kind() == Kind::Usual => {
-                        let mut s = s.changing().ok()?;
-                        let key = match v {
-                            P::Text(t) if s.get(t).is_some() => return Some(P::Null),
-                            P::Long(n) if s.has_long(n) => return Some(P::Null),
-                            v => v.value().key().ok()?,
-                        };
-                        grown(s.len(), "set").ok()?;
-                        s.insert(key, ());
-                    }
-                    V::List(l) if l.kind() == Kind::Usual => {
-                        grown(l.borrow().len(), "list").ok()?;
-                        let v = v.value();
-                        l.putting(false, [&v]).ok()?.push(v);
-                    }
-                    _ => return None,
-                }
-                // (what a script makes is looked at now and then, as in a step of it)
-                let (_, all) = MADE.get();
-                if all > LOOK {
-                    check_made().ok()?;
-                }
-                Some(P::Null)
-            }
+            Plan::Add(var, name, n) => Plan::put(*var, name, n, row, vars),
         }
+    }
+
+    /// (apart from [`Plan::run`], which is a part of the loop over the rows)
+    #[inline(never)]
+    fn put<'a>(var: usize, name: &str, n: &'a Node, row: &'a impl Row, vars: &'a [(Name, V)]) -> Option<Plain<'a>> {
+        let V::Map(m) = &vars[var].1 else { return None };
+        let m = m.borrow();
+        let v = n.eval(row, vars)?;
+        match m.get(name)? {
+            V::Set(s) if s.kind() == Kind::Usual => {
+                let mut s = s.changing().ok()?;
+                let key = match v {
+                    P::Text(t) if s.get(t).is_some() => return Some(P::Null),
+                    P::Long(n) if s.has_long(n) => return Some(P::Null),
+                    v => v.value().key().ok()?,
+                };
+                grown(s.len(), "set").ok()?;
+                s.insert(key, ());
+            }
+            V::List(l) if l.kind() == Kind::Usual => {
+                grown(l.borrow().len(), "list").ok()?;
+                let v = v.value();
+                l.putting(false, [&v]).ok()?.push(v);
+            }
+            _ => return None,
+        }
+        // (what a script makes is looked at now and then, as in a step of it)
+        let (_, all) = MADE.get();
+        if all > LOOK {
+            check_made().ok()?;
+        }
+        Some(P::Null)
     }
 }
 

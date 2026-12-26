@@ -1575,6 +1575,8 @@ enum F {
     Score,
     /// a whole number, which is left to the interpreter where it is larger than this, or none
     Within(f64, Box<F>),
+    /// a whole number, which has no zero below zero
+    Unsigned(Box<F>),
     /// a column; `true`: 0 for a document without a value (the `expression` language)
     Col(rdb_common::sync::Arc<crate::index::Dv>, bool),
     /// a point's latitude (`true`) or longitude, then the same flag
@@ -1671,6 +1673,14 @@ impl Quick<'_> {
         }
     }
 
+    /// [`Quick::held`] of what may be zero below zero: any but a sum or a difference.
+    fn unsigned(&self, w: Whole, f: F) -> (F, Whole) {
+        match self.exact && w != Whole::No {
+            true => self.held(w, F::Unsigned(Box::new(f))),
+            false => self.held(w, f),
+        }
+    }
+
     fn node(&self, e: &E, depth: usize) -> Option<(F, Whole)> {
         use crate::index::Dv;
         if depth > 64 {
@@ -1724,7 +1734,7 @@ impl Quick<'_> {
             E::Score => (F::Score, Whole::No),
             E::Un('-', x) => {
                 let (f, w) = sub(x)?;
-                self.held(w, F::Neg(Box::new(f)))
+                self.unsigned(w, F::Neg(Box::new(f)))
             }
             E::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem), a, b) => {
                 let ((a, x), (b, y)) = (sub(a)?, sub(b)?);
@@ -1732,8 +1742,9 @@ impl Quick<'_> {
                 let f = F::Bin(*op, Box::new(a), Box::new(b));
                 // (every result of whole numbers is looked at: none is one of a division by zero)
                 match op {
-                    Op::Div if self.exact && w != Whole::No => self.held(w, F::Call(Math::Integer, vec![f])),
-                    _ => self.held(w, f),
+                    Op::Div if self.exact && w != Whole::No => self.unsigned(w, F::Call(Math::Integer, vec![f])),
+                    Op::Add | Op::Sub => self.held(w, f),
+                    _ => self.unsigned(w, f),
                 }
             }
             E::Call(f, args) => {
@@ -1761,7 +1772,7 @@ impl Quick<'_> {
                     _ => w,
                 };
                 let f = F::Call(m, a.into_iter().map(|a| a.0).collect());
-                self.held(w, f)
+                self.unsigned(w, f)
             }
             _ => return None,
         })
@@ -1842,12 +1853,14 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
             })
             .collect(),
         F::Within(most, x) => {
+            let v = vec_ev(x, rows, score, ok);
+            // (no number is not within either)
+            v.iter().zip(ok).for_each(|(x, ok)| *ok &= x.abs() <= *most);
+            v
+        }
+        F::Unsigned(x) => {
             let mut v = vec_ev(x, rows, score, ok);
-            for (x, ok) in v.iter_mut().zip(ok) {
-                // (no number is not within either; and a whole number has no zero below zero)
-                *ok &= x.abs() <= *most;
-                *x += 0.0;
-            }
+            v.iter_mut().for_each(|x| *x += 0.0);
             v
         }
         F::Neg(x) => {
@@ -1922,7 +1935,8 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
             _ if *or_zero => 0.0,
             _ => return None,
         },
-        F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)? + 0.0,
+        F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)?,
+        F::Unsigned(x) => fast_ev(x, r, score)? + 0.0,
         F::Neg(x) => -fast_ev(x, r, score)?,
         F::Bin(op, a, b) => {
             let (x, y) = (fast_ev(a, r, score)?, fast_ev(b, r, score)?);

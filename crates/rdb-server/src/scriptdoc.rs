@@ -672,35 +672,42 @@ impl Bound {
         if NO_PLANS.load(std::sync::atomic::Ordering::Relaxed) {
             return None;
         }
-        let plan = match &mut self.plan {
-            Some(p) => p,
-            p => p.insert(match self.source.is_none() && !in_params(&self.prog) {
-                true => {
-                    let params = self.prog.name("params");
-                    let params = self
-                        .vars
-                        .iter()
-                        .find(|v| Some(v.0) == params)
-                        .map_or(&V::Null, |v| &v.1);
-                    Plan::of(&self.prog, params, &self.vars, &self.row)
-                }
-                false => None,
-            }),
-        };
-        let v = plan.as_ref()?.run(&self.row, &self.vars);
+        if self.plan.is_none() {
+            self.plan = Some(self.planned());
+        }
+        let v = self.plan.as_ref()?.as_ref()?.run(&self.row, &self.vars);
         #[cfg(test)]
         PLANNED.fetch_add(v.is_some() as usize, std::sync::atomic::Ordering::Relaxed);
         v
+    }
+
+    /// (once for many rows, and apart from them)
+    #[cold]
+    #[inline(never)]
+    fn planned(&self) -> Option<Plan> {
+        if self.source.is_some() || in_params(&self.prog) {
+            return None;
+        }
+        let params = self.prog.name("params");
+        let params = self.vars.iter().find(|v| Some(v.0) == params);
+        Plan::of(&self.prog, params.map_or(&V::Null, |v| &v.1), &self.vars, &self.row)
     }
 
     /// Goes to a row.
     pub fn go(&mut self, row: u32, score: f32) -> EsResult<()> {
         self.at.set(row);
         self.set(self.score, V::Num(score as f64));
-        if let Some(V::Map(params)) = &self.source {
-            let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
-            params.inside()?.insert("_source", V::from_json(&src));
+        match &self.source {
+            Some(params) => self.read_source(row, params),
+            None => Ok(()),
         }
+    }
+
+    #[inline(never)]
+    fn read_source(&self, row: u32, params: &V) -> EsResult<()> {
+        let V::Map(params) = params else { return Ok(()) };
+        let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+        params.inside()?.insert("_source", V::from_json(&src));
         Ok(())
     }
 
