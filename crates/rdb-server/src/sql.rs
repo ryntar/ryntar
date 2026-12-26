@@ -746,6 +746,17 @@ impl Parser<'_> {
                         }
                     }
                     self.expect_sym(")")?;
+                    if matches!(up.as_str(), "RANDOM" | "RAND") && args.len() != 1 {
+                        return Err(EsError::new(
+                            400,
+                            "parsing_exception",
+                            format!(
+                                "line {}:{}: error building [RANDOM]: expects exactly one argument",
+                                t.line,
+                                t.col + 1
+                            ),
+                        ));
+                    }
                     return Ok(Expr::Func(up, distinct, args));
                 }
                 if RESERVED.iter().any(|k| *k == up) {
@@ -1794,7 +1805,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         let mut missing = None;
         rows.retain(|r| {
             missing.is_none()
-                && h.holds(r).unwrap_or_else(|e| {
+                && h.holds(r).map(|h| h == Some(true)).unwrap_or_else(|e| {
                     missing = Some(e);
                     false
                 })
@@ -1868,6 +1879,8 @@ enum Having<'a> {
     Or(Box<Having<'a>>, Box<Having<'a>>),
     Not(Box<Having<'a>>),
     Cmp(&'a str, Side, Side),
+    IsNull(Side, bool),
+    In(Side, Vec<Side>),
     /// One this server does not know: an error only where the condition comes to it.
     Unknown,
 }
@@ -1894,41 +1907,82 @@ impl Side {
 impl<'a> Having<'a> {
     fn new(e: &'a Expr, column: &dyn Fn(&Expr) -> Option<usize>) -> EsResult<Having<'a>> {
         let of = |e| Having::new(e, column).map(Box::new);
+        let side = |x: &Expr| match literal(x) {
+            Some(v) => Side::Is(v),
+            None => column(x).map_or(Side::Missing, Side::At),
+        };
         Ok(match e {
             Expr::And(a, b) => Having::And(of(a)?, of(b)?),
             Expr::Or(a, b) => Having::Or(of(a)?, of(b)?),
             Expr::Not(a) => Having::Not(of(a)?),
-            Expr::Cmp(op, l, r) => {
-                let side = |x: &Expr| match literal(x) {
-                    Some(v) => Side::Is(v),
-                    None => column(x).map_or(Side::Missing, Side::At),
-                };
-                Having::Cmp(op, side(l), side(r))
+            Expr::Cmp(op, l, r) => Having::Cmp(op, side(l), side(r)),
+            Expr::IsNull(a, not) => Having::IsNull(side(a), *not),
+            Expr::In(a, list, not) => {
+                let of = Having::In(side(a), list.iter().map(side).collect());
+                match not {
+                    true => Having::Not(Box::new(of)),
+                    false => of,
+                }
+            }
+            Expr::Between(a, least, most, not) => {
+                let from = Having::Cmp(">=", side(a), side(least));
+                let to = Having::Cmp("<=", side(a), side(most));
+                let of = Having::And(Box::new(from), Box::new(to));
+                match not {
+                    true => Having::Not(Box::new(of)),
+                    false => of,
+                }
             }
             _ => Having::Unknown,
         })
     }
 
-    fn holds(&self, row: &[J]) -> EsResult<bool> {
+    /// `None`: a comparison with a missing value, which is neither true nor false, and so is its opposite.
+    fn holds(&self, row: &[J]) -> EsResult<Option<bool>> {
+        // (`least`: the value that decides whatever the other side is)
+        let both = |a: &Having, b: &Having, least: bool| -> EsResult<Option<bool>> {
+            let a = a.holds(row)?;
+            if a == Some(least) {
+                return Ok(a);
+            }
+            Ok(match b.holds(row)? {
+                b if b == Some(least) => b,
+                b => a.and(b),
+            })
+        };
         Ok(match self {
-            Having::And(a, b) => a.holds(row)? && b.holds(row)?,
-            Having::Or(a, b) => a.holds(row)? || b.holds(row)?,
-            Having::Not(a) => !a.holds(row)?,
+            Having::And(a, b) => both(a, b, false)?,
+            Having::Or(a, b) => both(a, b, true)?,
+            Having::Not(a) => a.holds(row)?.map(|h| !h),
+            Having::IsNull(a, not) => Some(a.of(row)?.is_null() != *not),
+            Having::In(a, list) => {
+                let a = a.of(row)?;
+                let mut is = (!a.is_null()).then_some(false);
+                for x in list {
+                    match x.of(row)? {
+                        _ if a.is_null() => {}
+                        x if x.is_null() => is = None,
+                        x if cmp_values(a, x) == Ordering::Equal => return Ok(Some(true)),
+                        _ => {}
+                    }
+                }
+                is
+            }
             Having::Unknown => return Err(EsError::unsupported("this HAVING condition")),
             Having::Cmp(op, l, r) => {
                 let (a, b) = (l.of(row)?, r.of(row)?);
                 if a.is_null() || b.is_null() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let o = cmp_values(a, b);
-                match *op {
+                Some(match *op {
                     "=" => o == Ordering::Equal,
                     "!=" => o != Ordering::Equal,
                     "<" => o == Ordering::Less,
                     ">" => o == Ordering::Greater,
                     "<=" => o != Ordering::Greater,
                     _ => o != Ordering::Less,
-                }
+                })
             }
         })
     }
@@ -2416,7 +2470,17 @@ fn type_of(
                 k => {
                     if matches!(
                         f.as_str(),
-                        "SQRT" | "POWER" | "POW" | "EXP" | "LOG" | "LOG10" | "ABS" | "ROUND" | "MOD"
+                        "SQRT"
+                            | "POWER"
+                            | "POW"
+                            | "EXP"
+                            | "LOG"
+                            | "LOG10"
+                            | "ABS"
+                            | "ROUND"
+                            | "MOD"
+                            | "RANDOM"
+                            | "RAND"
                     ) {
                         if let Some((a, t)) = args.iter().zip(&ts).find(|(_, t)| !numeric(t)) {
                             return Err(format!(
@@ -2737,6 +2801,18 @@ fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
         "POWER" | "POW" => match (n(0), n(1)) {
             (Some(x), Some(y)) => json!(x.powf(y)),
             _ => J::Null,
+        },
+        // (the first number that `java.util.Random` makes of the seed)
+        "RANDOM" | "RAND" => match arg(0) {
+            J::Null => J::Null,
+            v => {
+                const BITS: u64 = (1 << 48) - 1;
+                let seed = v.as_i64().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) as i64);
+                let next = |s: u64| s.wrapping_mul(0x5_DEEC_E66D).wrapping_add(0xB) & BITS;
+                let first = next((seed as u64 ^ 0x5_DEEC_E66D) & BITS);
+                let whole = (first >> 22 << 27) + (next(first) >> 21);
+                json!(whole as f64 / (1u64 << 53) as f64)
+            }
         },
         "PI" => json!(std::f64::consts::PI),
         "E" => json!(std::f64::consts::E),

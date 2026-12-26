@@ -173,6 +173,11 @@ pub struct Server {
     saved: Mutex<Saved>,
     /// `Catalog::changes` of that one
     saved_changes: std::sync::atomic::AtomicU64,
+    /// Rollovers of aliases of a single node, one after another: the new index and the move of the alias are two steps.
+    pub(crate) rollovers: rdb_common::sync::Mutex<()>,
+    /// entries of the catalog that this version cannot read: the names that lead to them, and their text. They are
+    /// written back as they were, so that the version that wrote them has them again.
+    unread: rdb_common::sync::Mutex<Vec<(Vec<String>, RawJson)>>,
     /// the indices have journals: set before the first one is there, on a single node
     pub journaled: std::sync::atomic::AtomicBool,
 }
@@ -367,6 +372,63 @@ pub(crate) fn check_mapping_body(m: &J) -> EsResult<()> {
     }
 }
 
+/// What the parameters of a request for a document ask for of its source.
+fn asked_source(req: &Request) -> EsResult<search::SourceFilter> {
+    let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
+    Ok(
+        match (
+            req.param("_source"),
+            req.param("_source_includes"),
+            req.param("_source_excludes"),
+        ) {
+            (Some("false"), _, _) => search::SourceFilter::None,
+            (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
+            (_, None, None) => search::SourceFilter::All,
+            (_, i, e) => search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?,
+        },
+    )
+}
+
+/// [`asked_source`] of `GET /{index}/_source/{id}`, which has nothing else to answer with.
+pub(crate) fn source_filter(req: &Request) -> EsResult<search::SourceFilter> {
+    match asked_source(req)? {
+        search::SourceFilter::None => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: fetching source can not be disabled;",
+        )),
+        f => Ok(f),
+    }
+}
+
+/// The answer of `GET /{index}/_source/{id}` for a document.
+pub(crate) fn found_source(
+    req: &Request,
+    index: &Index,
+    src: &[u8],
+    filter: &search::SourceFilter,
+) -> EsResult<Response> {
+    if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
+        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
+        if let Some(s) = crate::vectors::hit_source(index, src, filter, exclude)? {
+            return ok(s);
+        }
+    }
+    if matches!(filter, search::SourceFilter::All) {
+        return Ok(Response::json(200, src.to_vec()));
+    }
+    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    ok(search::filter_source(&source, filter).unwrap_or_else(|| json!({})))
+}
+
+pub(crate) fn no_source(idx: &str, id: &str) -> EsError {
+    EsError::new(
+        404,
+        "resource_not_found_exception",
+        format!("Document not found [{idx}]/[{id}]"),
+    )
+}
+
 /// The answer of `GET /{index}/_doc/{id}` for a document: (source, sequence number, version, routing).
 pub(crate) fn found_doc(
     req: &Request,
@@ -417,16 +479,9 @@ pub(crate) fn found_doc(
         && !req
             .param("stored_fields")
             .is_some_and(|s| s.split(',').any(|n| n == "_source"));
-    let filter = match (
-        req.param("_source"),
-        req.param("_source_includes"),
-        req.param("_source_excludes"),
-    ) {
-        _ if unasked => search::SourceFilter::None,
-        (Some("false"), _, _) => search::SourceFilter::None,
-        (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
-        (_, None, None) => search::SourceFilter::All,
-        (_, i, e) => search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?,
+    let filter = match unasked {
+        true => search::SourceFilter::None,
+        false => asked_source(req)?,
     };
     let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
     // (without `_source` Elasticsearch loads no stored metadata fields)
@@ -598,6 +653,42 @@ fn read_catalog(
     };
     top.deserialize(&mut d)?;
     d.end()
+}
+
+/// Puts an entry of the catalog that [`read_catalog`] found (all but indices) into `cat`.
+fn read_entry(cat: &mut Catalog, path: &[String], text: &str) -> serde_json::Result<()> {
+    match path {
+        // (index by index: the text has the filter of an alias for each of them, the memory has it once)
+        [what, a, i] if what == "aliases" => {
+            let mut m: AliasMeta = util::read_deep(text.as_bytes())?;
+            let members = cat.aliases.entry(a.clone()).or_default();
+            if let Some(last) = members.values().next_back() {
+                m.share_with(last);
+            }
+            members.insert(i.clone(), m);
+        }
+        [what, kind, n] if what == "templates" => {
+            if let Some(of) = cat.templates.of(kind) {
+                of.insert(n.clone(), util::read_deep(text.as_bytes())?);
+            }
+        }
+        [what, section, n] if what == "meta" => {
+            let d = util::read_deep(text.as_bytes())?;
+            cat.meta.entry(section.clone()).or_default().insert(n.clone(), d);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether the catalog has an entry at `path`, as [`read_entry`] puts it there.
+fn is_there(cat: &Catalog, path: &[String]) -> bool {
+    match path {
+        [what, a, i] if what == "aliases" => cat.aliases.get(a).is_some_and(|m| m.contains_key(i)),
+        [what, kind, n] if what == "templates" => cat.templates.has(kind, n),
+        [what, section, n] if what == "meta" => cat.meta.get(section).is_some_and(|m| m.contains_key(n)),
+        _ => false,
+    }
 }
 
 /// Whether a request may be ended at any allocation until it changes something (see `memgov::request`): all but those of
@@ -969,6 +1060,8 @@ impl Server {
             snaps: Default::default(),
             saved: Mutex::default(),
             saved_changes: Default::default(),
+            rollovers: Default::default(),
+            unread: Default::default(),
             journaled: Default::default(),
         }
         .started()
@@ -1159,6 +1252,7 @@ impl Server {
         if let Some(n) = self.node.get() {
             g.extend(n.metric_gauges());
         }
+        crate::kvglue::gauges(self.node.get().map(|n| &**n), self.kv.get().map(|k| &**k), &mut g);
         g
     }
 
@@ -1252,7 +1346,6 @@ impl Server {
         }
         Ok(r)
     }
-        crate::kvglue::gauges(self.node.get().map(|n| &**n), self.kv.get().map(|k| &**k), &mut g);
 
     /// Refuses a deep body of a request that changes what the catalog or the masters keep, and one whose dotted names
     /// (`a.b.c`, as settings are kept and as fields are found) would be many times the body.
@@ -1341,6 +1434,17 @@ impl Server {
         serde_json::to_writer(&mut *w, &cat.templates)?;
         w.write_all(b",\"meta\":")?;
         serde_json::to_writer(&mut *w, &cat.meta)?;
+        let mut unread = self.unread.lock().unwrap_or_else(|p| p.into_inner());
+        // (one that was made anew holds, and an alias goes with its index)
+        let gone = |path: &[String]| match path {
+            [what, _, i] => what == "aliases" && !cat.indices.contains_key(i),
+            _ => false,
+        };
+        unread.retain(|(path, _)| !is_there(&cat, path) && !gone(path));
+        if !unread.is_empty() {
+            w.write_all(b",\"unread\":")?;
+            serde_json::to_writer(&mut *w, &*unread)?;
+        }
         w.write_all(b"}")
     }
 
@@ -1431,8 +1535,16 @@ impl Server {
         let file = crate::index::StoredFile::open(&*self.storage, "catalog.json")?;
         let mut cat = self.cat_mut();
         let mut failed = None;
+        let entry = |cat: &mut Catalog, path: &[String], text: RawJson| {
+            if let Err(e) = read_entry(cat, path, text.get()) {
+                let (what, error) = (path.join("/"), e.to_string());
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "an entry of the catalog cannot be read: it is kept as it is, and does nothing"; entry = what.as_str(), error = error.as_str());
+                let mut unread = self.unread.lock().unwrap_or_else(|p| p.into_inner());
+                unread.push((path.to_vec(), text));
+            }
+        };
         let read = read_catalog(file, &mut |path, text| {
-            let part = match path {
+            match path {
                 [what, n] if what == "indices" => {
                     if let Err(e) = self.load_index(&mut cat, n.clone(), text) {
                         failed = Some(e);
@@ -1440,27 +1552,20 @@ impl Server {
                     }
                     return Ok(());
                 }
-                // (index by index: the text has the filter of an alias for each of them, the memory has it once)
-                [what, a, i] if what == "aliases" => util::read_deep(text.as_bytes()).map(|mut m: AliasMeta| {
-                    let members = cat.aliases.entry(a.clone()).or_default();
-                    if let Some(last) = members.values().next_back() {
-                        m.share_with(last);
+                // (they come last: what has the name by now holds)
+                [what] if what == "unread" => {
+                    for (path, text) in util::read_deep::<Vec<(Vec<String>, RawJson)>>(text.as_bytes())? {
+                        if !is_there(&cat, &path) {
+                            entry(&mut cat, &path, text);
+                        }
                     }
-                    members.insert(i.clone(), m).is_some()
-                }),
-                [what, kind, n] if what == "templates" => match cat.templates.of(kind) {
-                    Some(of) => util::read_deep(text.as_bytes()).map(|t| of.insert(n.clone(), t).is_some()),
-                    None => Ok(false),
-                },
-                [what, section, n] if what == "meta" => util::read_deep(text.as_bytes()).map(|d| {
-                    let of = cat.meta.entry(section.clone()).or_default();
-                    of.insert(n.clone(), d).is_some()
-                }),
-                _ => Ok(false),
-            };
-            if let Err(e) = part {
-                let (what, error) = (path.join("/"), e.to_string());
-                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "an entry of the catalog cannot be read and is left out"; entry = what.as_str(), error = error.as_str());
+                    return Ok(());
+                }
+                _ => entry(
+                    &mut cat,
+                    path,
+                    serde_json::value::RawValue::from_string(text.to_owned())?,
+                ),
             }
             Ok(())
         });
@@ -1632,7 +1737,7 @@ impl Server {
             ("POST", [idx, "_doc"]) => self.index_one(req, idx, None, false),
             ("PUT" | "POST", [idx, "_create", id]) => self.index_one(req, idx, Some(id), true),
             ("GET" | "HEAD", [idx, "_doc", id]) => self.get_doc(req, idx, id),
-            ("GET", [idx, "_source", id]) => self.get_source(req, idx, id),
+            ("GET" | "HEAD", [idx, "_source", id]) => self.get_source(req, idx, id),
             ("DELETE", [idx, "_doc", id]) => self.delete_one(req, idx, id),
             ("POST", [idx, "_update", id]) | ("POST", [idx, "_doc", id, "_update"]) => self.update_one(req, idx, id),
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),
@@ -2478,7 +2583,13 @@ impl Server {
     }
 
     pub fn create_index_inner(&self, name: &str, body: &J) -> EsResult<Arc<Index>> {
-        let i = self.create_index_like(name, body, None)?;
+        self.keep_index(name, body, false)
+    }
+
+    /// Creates an index that the catalog on disk has when this returns; `composed` as in
+    /// [`Server::create_index_like`].
+    pub(crate) fn keep_index(&self, name: &str, body: &J, composed: bool) -> EsResult<Arc<Index>> {
+        let i = self.create_index_like(name, body, None, composed)?;
         // (before the first segment of it: the files of an index the catalog does not know are lost)
         self.keep_catalog();
         Ok(i)
@@ -2495,18 +2606,18 @@ impl Server {
     }
 
     /// Creates an index; `analysis_of`: its analysis settings are read as those of another index are (the version
-    /// and the files of that one).
+    /// and the files of that one); `composed`: the body is whole, and the templates that match the name add nothing.
     pub fn create_index_like(
         &self,
         name: &str,
         body: &J,
         analysis_of: Option<(u32, crate::analysis_files::Files)>,
+        composed: bool,
     ) -> EsResult<Arc<Index>> {
         valid_index_name(name)?;
         // index templates contribute settings, mappings and aliases; the request goes on top
         let body = &guarded_reading(|| {
-            // (the index of a `percolate` query has the mapping it was given, whatever patterns there are)
-            Ok(match crate::percolate::is_live(name) {
+            Ok(match composed {
                 true => body.clone(),
                 false => self.templates().apply(name, body),
             })
@@ -2833,7 +2944,9 @@ impl Server {
         crate::ixsettings::change(s, req.flag("reopen"), &list)?;
         check_settings_change(&list, s)?;
         check_copies(s, list.len())?;
-        Index::change_settings(&list, s)?;
+        for (s, list) in crate::ixsettings::to_change(req, s, &list)? {
+            Index::change_settings(&list, &s)?;
+        }
         ok(json!({"acknowledged": true}))
     }
 
@@ -2883,6 +2996,7 @@ impl Server {
         let merge = move || -> EsResult<J> {
             // one index at a time: a merge materializes the whole shard, parallelism would multiply peak memory
             for i in &list {
+                crate::search::check_time("the indices from here on were not merged")?;
                 i.forcemerge(how)?;
             }
             Ok(json!({"_shards": {"total": n * 2, "successful": n, "failed": 0}}))
@@ -4261,6 +4375,7 @@ impl Server {
     }
 
     fn update_one(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+        crate::memgov::admit_write(req.body.len())?;
         Self::check_id(Some(id))?;
         let cas = Self::cas_param(req, "update", Some(id))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
@@ -4301,22 +4416,14 @@ impl Server {
     }
 
     fn get_source(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+        let filter = source_filter(req)?;
+        let realtime = req.param("realtime") != Some("false");
         for index in self.cat().resolve(idx, false)? {
-            if let Some((src, _, _)) = index.get_doc(id, req.param("routing"), true)? {
-                if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                    let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
-                    if let Some(s) = crate::vectors::hit_source(&index, &src, &search::SourceFilter::All, exclude)? {
-                        return ok(s);
-                    }
-                }
-                return Ok(Response::json(200, src.to_vec()));
+            if let Some((src, _, _)) = index.get_doc(id, req.param("routing"), realtime)? {
+                return found_source(req, &index, &src, &filter);
             }
         }
-        Err(EsError::new(
-            404,
-            "resource_not_found_exception",
-            format!("Document not found [{idx}]/[{id}]"),
-        ))
+        Err(no_source(idx, id))
     }
 
     /// Search targets: all shards of the indices (in order of index name and shard number, as in ES).
@@ -5146,21 +5253,8 @@ impl Server {
                 files = s.analysis_files.updated(&files);
             }
         }
-        let own_parts = own.clone();
         def["analyzer"] = json!({"_adhoc": own});
-        // (a filter of the index was built for the index too: its synonyms do not count as those of a request do. The
-        // text has a limit of its own)
-        let build = || crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files);
-        let named = |v: &J| v.is_string() || v.as_array().is_some_and(|a| a.iter().all(J::is_string));
-        let of_index = idx.is_some()
-            && ["tokenizer", "filter", "char_filter"]
-                .iter()
-                .all(|k| named(&own_parts[*k]));
-        let registry = if of_index {
-            crate::analysis::within(usize::MAX, build).unwrap_or_else(build)
-        } else {
-            build()
-        };
+        let registry = crate::analysis::Registry::new(&def, crate::analysis::VERSION, &files);
         Ok(Some(registry.map_err(unknown)?.get("_adhoc").map_err(unknown)?))
     }
 
@@ -5292,10 +5386,12 @@ impl Server {
                 let a = found.ok_or_else(|| EsError::illegal(format!("failed to find global analyzer [{name}]")))?;
                 (a, 0)
             }
-            _ => (
-                crate::analysis::shared("standard").ok_or_else(|| EsError::illegal("failed to find analyzer"))?,
-                0,
-            ),
+            (Some(i), None, None) => {
+                let index = self.cat().resolve(i, false)?.into_iter().next();
+                let index = index.ok_or_else(|| EsError::index_not_found(i))?;
+                let of = |name: &str| index.analyzers.get(name);
+                (of("default").or_else(|_| of("standard"))?, 0)
+            }
         };
         let mut tokens = Vec::new();
         // several values are analyzed as one field of several values: positions go on after a gap (100, none for

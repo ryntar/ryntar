@@ -639,6 +639,16 @@ impl Templates {
         }
     }
 
+    /// Whether there is a template `name` under the name `field` of [`Templates::of`].
+    pub(crate) fn has(&self, field: &str, name: &str) -> bool {
+        match field {
+            "index" => self.index.contains_key(name),
+            "component" => self.component.contains_key(name),
+            "legacy" => self.legacy.contains_key(name),
+            _ => false,
+        }
+    }
+
     /// Names matching a comma-separated expression with wildcards.
     fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
         self.map(kind)

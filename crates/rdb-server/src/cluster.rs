@@ -360,8 +360,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         "create_index" => {
             // (`unique`: from masters that all look at it)
             let taken = (c["unique"] == true).then(|| name_taken(s, &name, &c["aliases"]));
+            // (`rolls`: an alias and its write index, which another rollover may have moved on; from masters of form 4)
+            let of = |a: &J| s.aliases.get(a.as_str()?).and_then(crate::datastream::written_to);
+            let moved = c.get("rolls").is_some_and(|r| of(&r[0]).is_none_or(|w| r[1] != *w.0));
             if s.indices.contains_key(&name) {
                 json!({"error": "exists", "uuid": s.indices[&name].uuid})
+            } else if moved {
+                json!({"error": "moved"})
             } else if let Some(what) = taken.flatten() {
                 json!({"error": "taken", "reason": what})
             } else {
@@ -1016,12 +1021,12 @@ pub struct NodeConf {
     pub zone: String,
     pub master: bool,
     pub data: bool,
+    pub coordinator: bool,
     pub masters: Vec<(String, String)>,
     pub store_url: String,
     /// write-ahead journal of acknowledged operations in the object store (survives the loss of every copy)
     pub wal: bool,
 }
-    pub coordinator: bool,
 
 #[derive(Clone, Debug)]
 struct Copy {
@@ -2916,8 +2921,8 @@ const WIRE: u64 = 2;
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
 /// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
 /// fields without a column, one more index for a stream as it is by then. 3: mappings that expect the one they were made
-/// of (1.3.2).
-const STATE_FORM: u64 = 3;
+/// of (1.3.2). 4: a new index that expects the write index of an alias (1.4).
+const STATE_FORM: u64 = 4;
 
 fn other_wire(node: &str) -> EsError {
     EsError::new(
@@ -4174,7 +4179,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
         ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
-        ("GET", [idx, "_source", id]) => get_source(n, req, idx, id),
+        ("GET" | "HEAD", [idx, "_source", id]) => get_source(n, req, idx, id),
         ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
         ("DELETE", ["_pit"]) => close_pit(n, req),
         ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => {
@@ -4267,6 +4272,7 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
         None => Ok(true),
         Some("exists") => Ok(false),
         Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
+        Some("moved") => Err(crate::datastream::moved_on()),
         Some("taken") => Err(crate::datastream::name_taken(r["reason"].as_str().unwrap_or(name))),
         Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
     }
@@ -4298,16 +4304,30 @@ fn name_taken(s: &CState, index: &str, changes: &J) -> Option<String> {
         .next()
 }
 
-fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
+/// How an index is made beside its body.
+#[derive(Default)]
+pub(crate) struct Making {
+    /// changes of aliases made together with it (`set` and `remove` as in `alias_changes`)
+    pub moves: Option<J>,
+    /// the body is whole, and the templates that match the name add nothing
+    pub composed: bool,
+    /// an alias and its write index: none is made when that is another one by then
+    pub rolls: Option<[String; 2]>,
+}
+
+fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
     // (a bulk may have written into other indices before this one: what is made of the templates may end even then)
     let (meta, moves) = crate::api::guarded_reading(|| {
-        let meta = new_index_meta(n, name, b)?;
-        let moves = with_aliases_of(name, &meta.body, moves)?;
+        let meta = new_index_meta(n, name, b, how.composed)?;
+        let moves = with_aliases_of(name, &meta.body, how.moves)?;
         Ok((meta, moves))
     })?;
     let mut c = json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves});
     if n.masters_know(3) {
         c["unique"] = true.into();
+    }
+    if let Some(r) = how.rolls.filter(|_| n.masters_know(4)) {
+        c["rolls"] = json!(r);
     }
     let r = n.propose_sync(c)?;
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
@@ -4341,9 +4361,12 @@ fn with_aliases_of(name: &str, body: &J, moves: Option<J>) -> EsResult<Option<J>
 }
 
 /// The index `name` as the masters keep it.
-fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
+fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<IndexMeta> {
     // index templates contribute settings, mappings and aliases; the request goes on top
-    let b = &n.sm.get().templates.apply(name, b);
+    let b = &match composed {
+        true => b.clone(),
+        false => n.sm.get().templates.apply(name, b),
+    };
     crate::api::check_read_block(&b["settings"])?;
     if let Some(a) = b.get("aliases").and_then(|x| x.as_object()) {
         crate::api::check_own_aliases(name, a.keys())?;
@@ -4395,13 +4418,13 @@ pub(crate) fn is_own(r: &J, uuid: &str) -> bool {
 
 /// Creates an index through the cluster state and waits for its primaries (for features of the server).
 pub(crate) fn create_index_for(n: &Node, name: &str, body: &J) -> EsResult<Arc<Index>> {
-    create_index_with(n, name, body, None)
+    create_index_with(n, name, body, Making::default())
 }
 
-/// [`create_index_for`]; `moves`: changes of aliases made together with it (`set` and `remove` as in `alias_changes`).
-pub(crate) fn create_index_with(n: &Node, name: &str, body: &J, moves: Option<J>) -> EsResult<Arc<Index>> {
+/// [`create_index_for`] with all that can be said of how.
+pub(crate) fn create_index_with(n: &Node, name: &str, body: &J, how: Making) -> EsResult<Arc<Index>> {
     crate::api::valid_index_name(name)?;
-    let r = create_index_cmd(n, name, body, moves)?;
+    let r = create_index_cmd(n, name, body, how)?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -4431,7 +4454,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
             format!("Invalid index name [{name}], already exists as alias"),
         ));
     }
-    let r = create_index_cmd(n, name, &b, None)?;
+    let r = create_index_cmd(n, name, &b, Making::default())?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -4633,7 +4656,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(b.get("settings").unwrap_or(&b))?;
     }
-    if let Some(r) = replicas_of(&b) {
+    if let Some(r) = replicas_of(&b).filter(|_| !req.flag("preserve_existing")) {
         let s = n.sm.get();
         let metas = list.iter().filter_map(|i| s.indices.get(&i.name));
         let more = metas.map(|m| r.saturating_sub(m.replicas as u64).saturating_mul(m.shards as u64));
@@ -4644,7 +4667,10 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     }
     crate::api::check_copies(&b, list.len())?;
     // (the nodes are waited for once, not for each index)
-    let done = propose_settings(n, list.iter().map(|i| i.name.clone()).collect(), &b);
+    let changes = crate::ixsettings::to_change(req, s, &list)?;
+    let done = changes
+        .iter()
+        .try_for_each(|(s, of)| propose_settings(n, of.iter().map(|i| i.name.clone()).collect(), s));
     n.catch_up();
     done?;
     ok(json!({"acknowledged": true}))
@@ -5035,7 +5061,7 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
     crate::api::valid_index_name(name)?;
     n.server.with_templates(|t| t.check_auto_create(name))?;
     // losing the race to a concurrent creation of the same index is fine; hitting the shard limit is an error
-    created(name, &create_index_cmd(n, name, &J::Null, None)?)?;
+    created(name, &create_index_cmd(n, name, &J::Null, Making::default())?)?;
     wait_primaries(n, name, Duration::from_secs(30));
     n.server
         .cat()
@@ -6041,6 +6067,7 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
 }
 
 fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+    crate::memgov::admit_write(req.body.len())?;
     let create = create || req.param("op_type") == Some("create");
     crate::api::Server::check_id(id.copied())?;
     let cas = crate::api::Server::cas_param(
@@ -6125,6 +6152,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    crate::memgov::admit_write(req.body.len())?;
     crate::api::Server::check_id(Some(id))?;
     let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
     n.server
@@ -6255,22 +6283,10 @@ fn get_doc(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
 
 /// `_source` alone, from the node that has the document.
 fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let filter = crate::api::source_filter(req)?;
     let list = n.server.cat().resolve(idx, false)?;
-    let d = stored_doc(n, req, &list, id)?.ok_or_else(|| {
-        EsError::new(
-            404,
-            "resource_not_found_exception",
-            format!("Document not found [{idx}]/[{id}]"),
-        )
-    })?;
-    if d.index.has_vectors.load(Ordering::Relaxed) {
-        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
-        let all = search::SourceFilter::All;
-        if let Some(s) = crate::vectors::hit_source(&d.index, d.source.as_bytes(), &all, exclude)? {
-            return ok(s);
-        }
-    }
-    Ok(Response::json(200, d.source.into_bytes()))
+    let d = stored_doc(n, req, &list, id)?.ok_or_else(|| crate::api::no_source(idx, id))?;
+    crate::api::found_source(req, &d.index, d.source.as_bytes(), &filter)
 }
 
 /// Overall timeout of an internal shard refresh or force merge.
@@ -6664,34 +6680,15 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
     }
     drop(cat);
     let dry_run = req.param("dry_run") == Some("true");
-    let (old, explicit_write) = crate::datastream::write_of(&n.server, target)?;
-    let new = match new {
-        Some(x) => x.to_string(),
-        None => crate::datastream::next_name(&old)?,
-    };
-    let write = n.server.cat().indices.get(&old).cloned();
-    let numbers = match &write {
-        Some(w) => {
-            let (docs, numbers) = rollover_measure(n, w)?;
-            Some((w.as_ref(), docs, numbers))
-        }
-        None => None,
-    };
-    let (go, results) = crate::datastream::conditions_met_with(numbers, &conditions);
-    let done = !dry_run && go;
-    if done {
-        let mut create = serde_json::Map::new();
-        for k in ["settings", "mappings", "aliases"] {
-            if let Some(v) = body.get(k) {
-                create.insert(k.into(), v.clone());
-            }
-        }
-        crate::datastream::create_rolled(&n.server, target, &old, &new, explicit_write, &J::Object(create))?;
-    }
-    ok(json!({
-        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
-        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
-    }))
+    let new = new.copied();
+    ok(crate::datastream::rollover_alias(
+        &n.server,
+        target,
+        new,
+        &body,
+        dry_run,
+        &conditions,
+    )?)
 }
 
 /// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as

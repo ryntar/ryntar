@@ -166,16 +166,25 @@ pub(crate) fn within<T>(bytes: usize, f: impl FnOnce() -> T) -> Option<T> {
     within_steps(bytes, bytes.saturating_mul(32), f)
 }
 
+/// The limits of before, set again at the end.
+struct Limits(usize, usize);
+
+impl Limits {
+    fn set(bytes: usize, steps: usize) -> Limits {
+        Limits(LEFT.with(|l| l.replace(bytes)), STEPS.with(|l| l.replace(steps)))
+    }
+}
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        LEFT.with(|l| l.set(self.0));
+        STEPS.with(|l| l.set(self.1));
+    }
+}
+
 /// [`within`] with a number of steps of its own.
 fn within_steps<T>(bytes: usize, steps: usize, f: impl FnOnce() -> T) -> Option<T> {
-    struct Back(usize, usize);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            LEFT.with(|l| l.set(self.0));
-            STEPS.with(|l| l.set(self.1));
-        }
-    }
-    let _back = Back(LEFT.with(|l| l.replace(bytes)), STEPS.with(|l| l.replace(steps)));
+    let _back = Limits::set(bytes, steps);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => Some(v),
         Err(e) if e.is::<TooMuch>() => None,
@@ -3943,7 +3952,20 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
     let defs = |kind: &str| analysis.get(kind).unwrap_or(&empty);
     // (new settings must name one: `check_new`)
     let standard = J::String("standard".into());
-    let mut tokenizer = parse_tokenizer(d.get("tokenizer").unwrap_or(&standard), defs("tokenizer"), cx)?;
+    // (a request that defines an analyzer has a limit of what is made for it. The parts that the settings of the index
+    // define were made for the index, too, and do not count; a filter does when something before it is of the request:
+    // synonyms are read with all that stands before them)
+    let mut of_settings = true;
+    let mut free = |part: &J, kind: &str| {
+        of_settings &= part.is_string();
+        let known = part.as_str().is_some_and(|n| defs(kind).get(n).is_some());
+        (of_settings && known).then(|| Limits::set(usize::MAX, usize::MAX))
+    };
+    let named = d.get("tokenizer").unwrap_or(&standard);
+    let mut tokenizer = {
+        let _free = free(named, "tokenizer");
+        parse_tokenizer(named, defs("tokenizer"), cx)?
+    };
     // a list, or one name
     let listed = |key: &str| -> Vec<J> {
         match d.get(key) {
@@ -3980,6 +4002,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
         .iter()
         .map(|f| {
             crate::memgov::check_search("analyzer")?;
+            let _free = free(f, "char_filter");
             parse_char_filter(f, defs("char_filter"), cx)
         })
         .collect::<EsResult<Vec<_>>>()?;
@@ -3992,6 +4015,7 @@ fn custom(name: &str, d: &J, analysis: &J, cx: Cx) -> EsResult<Analyzer> {
             tokenizer: &tokenizer,
             steps: &steps,
         };
+        let _free = free(&f, "filter");
         let step = filter_step(&f, defs("filter"), cx, &before)?;
         steps.push(step);
     }
