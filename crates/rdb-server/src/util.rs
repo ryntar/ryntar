@@ -422,11 +422,18 @@ pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
 
 /// Ends the work of [`finished_by`] on this thread when its time is over, and that of [`for_client`] when nobody waits for
 /// it any more.
+#[inline]
 pub fn in_time() {
     let (by, client) = (BY.with(|u| u.get()), CLIENT.get());
-    if by.is_none() && client.is_none() {
-        return;
+    if by.is_some() || client.is_some() {
+        look(by, client);
     }
+}
+
+/// (apart from the loops that call it: they are to stay small)
+#[cold]
+#[inline(never)]
+fn look(by: Option<std::time::Instant>, client: Option<u64>) {
     let now = std::time::Instant::now();
     if by.is_some_and(|u| now >= u) {
         std::panic::resume_unwind(Box::new(Expired));
