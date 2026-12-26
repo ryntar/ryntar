@@ -184,11 +184,10 @@ fn aggregations_match_naive() {
     for (n, nsegs, br) in [(8000, 1, 1024), (8000, 4, 256), (300, 2, 64)] {
         let f = fixture(n, nsegs, 7 + nsegs as u64, br);
         for (pi, p) in preds(1).iter().enumerate() {
-            for group_by in [vec![], vec![1], vec![2], vec![1, 2], vec![1, 8]] {
+            for group_by in [vec![], vec![1], vec![2], vec![1, 2], vec![1, 9]] {
                 if !group_by.is_empty() && pi % 4 != 0 {
                     continue;
                 }
-                let group_by: Vec<u32> = group_by.into_iter().filter(|g| *g != 8).collect();
                 let q = AggQuery {
                     filter: p.clone(),
                     group_by: group_by.clone(),
@@ -202,6 +201,13 @@ fn aggregations_match_naive() {
                 );
             }
         }
+        // (a column of numbers cannot be grouped by, also one without a value)
+        let q = AggQuery {
+            filter: Pred::All,
+            group_by: vec![1, 8],
+            aggs: aggs.clone(),
+        };
+        assert!(exec_agg(&f.ctx, &f.naive.schema, &f.segs, &q).is_err());
     }
 }
 
@@ -371,6 +377,33 @@ fn errors_not_panics() {
     .unwrap_err();
     assert!(e.to_string().contains("memory budget exceeded in pool 'query'"), "{e}");
     assert_eq!(tight.budget.used(), 0);
+}
+
+/// The registers of count_distinct are in the budget, and the tables of the parts do not grow with the rows.
+#[test]
+fn groups_are_counted_with_their_states() {
+    let f = fixture(40_000, 1, 5, 64);
+    let q = |func, by: u32| AggQuery {
+        filter: Pred::All,
+        group_by: vec![by],
+        aggs: vec![AggSpec {
+            func,
+            arg: AggArg::Col(4),
+        }],
+    };
+    let with = |query: usize| {
+        let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 1 << 20, query, 1 << 20);
+        ExecCtx::new(4, budget, 1_000_000, false).unwrap()
+    };
+    let run = |mem: usize, q: &AggQuery| exec_agg(&with(mem), &f.naive.schema, &f.segs, q);
+    // 40 groups in each of at least two parts, 4 KB each
+    let distinct = q(AggFunc::CountDistinct, 2);
+    let e = run(200 << 10, &distinct).unwrap_err();
+    assert!(e.to_string().contains("memory budget exceeded"), "{e}");
+    assert_agg_eq(&run(64 << 20, &distinct).unwrap(), &f.naive.agg(&distinct), "distinct");
+    // 40,000 groups in 625 blocks: arrays per 16 blocks would take 40 times 1.6 MB
+    let sum = q(AggFunc::Sum, 0);
+    assert_agg_eq(&run(56 << 20, &sum).unwrap(), &f.naive.agg(&sum), "sum");
 }
 
 /// Slow operation log: breakdown by stage, including reads and decoding on worker threads.

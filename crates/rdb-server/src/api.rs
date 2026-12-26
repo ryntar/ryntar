@@ -2854,36 +2854,11 @@ impl Server {
         let n: usize = list.iter().map(|i| i.shard_count() as usize).sum();
         // (in threads of their own, not in the search pool: refreshes there, with bulks beside them, could take
         // up every thread of the pool and wait for good; tests/embedded.rs `bulks_and_refreshes_side_by_side`)
-        let results: Vec<EsResult<()>> = if list.len() > 1 {
-            let threads = std::thread::available_parallelism()
-                .map_or(4, |n| n.get())
-                .min(list.len());
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let out: Vec<rdb_common::sync::Mutex<Option<EsResult<()>>>> =
-                list.iter().map(|_| rdb_common::sync::Mutex::new(None)).collect();
-            rdb_common::thread::scope(|sc| {
-                for _ in 0..threads {
-                    sc.spawn(|| loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(i) = list.get(k) else { break };
-                        let r = i.refresh();
-                        if let Ok(mut slot) = out[k].lock() {
-                            *slot = Some(r);
-                        }
-                    });
-                }
-            });
-            out.into_iter()
-                .map(|m| {
-                    m.into_inner()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| Err(EsError::new(500, "exception", "refresh panicked")))
-                })
-                .collect()
-        } else {
-            list.iter().map(|i| i.refresh()).collect()
-        };
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let each = (cores / list.len().max(1)).max(1);
+        let results = rdb_common::thread::each_of(&list, cores, |i| i.refresh_on(each))
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked"))));
         for r in results {
             r?;
         }

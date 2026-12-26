@@ -47,6 +47,16 @@ impl StrVec {
         );
         self.offsets.push(self.bytes.len() as u32);
     }
+    /// [`Self::push`] for lists whose size nobody has bounded: one of more than 4 GiB is an error.
+    pub fn try_push(&mut self, s: &[u8]) -> rdb_common::Result<()> {
+        if self.bytes.len() + s.len() > u32::MAX as usize {
+            return Err(rdb_common::Error::Unsupported(
+                "more than 4 GiB of strings in one list".into(),
+            ));
+        }
+        self.push(s);
+        Ok(())
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)

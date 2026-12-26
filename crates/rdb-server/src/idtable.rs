@@ -22,7 +22,7 @@
 use crate::error::{EsError, EsResult};
 use rdb_common::log::{Level, Module};
 use rdb_common::sync::Arc;
-use rdb_format::storage::{Mapped, Storage, StorageWrite};
+use rdb_format::storage::{Mapped, ReadAt, Storage, StorageWrite};
 use std::collections::HashMap;
 
 const MAGIC: u32 = 0x5344_4952; // "RIDS"
@@ -393,6 +393,8 @@ pub enum IdTable {
 
 pub struct FileIds {
     storage: Arc<dyn Storage>,
+    /// the file, open as long as the table is
+    file: Option<Arc<dyn ReadAt>>,
     pub path: String,
     rows: usize,
     sparse: Vec<u64>,
@@ -409,7 +411,11 @@ impl FileIds {
         self.offs_at() + (self.rows as u64 + 1) * 8
     }
     fn read(&self, off: u64, len: usize) -> EsResult<Vec<u8>> {
-        self.storage.read_at(&self.path, off, len).map_err(io)
+        match &self.file {
+            Some(f) => f.read_at(off, len),
+            None => self.storage.read_at(&self.path, off, len),
+        }
+        .map_err(io)
     }
     fn total_bytes(&self) -> EsResult<u64> {
         let b = self.read(self.offs_at() + self.rows as u64 * 8, 8)?;
@@ -526,7 +532,8 @@ impl MappedIds {
         row < self.rows && self.decode(row / ID_BLOCK, 0, row % ID_BLOCK, 0, buf).is_some()
     }
 
-    fn packed(&self, dir: usize, row: usize) -> u64 {
+    /// `None`: outside of the file.
+    fn packed(&self, dir: usize, row: usize) -> Option<u64> {
         let bytes = self.bytes();
         let e = dir + (row / VER_BLOCK) * 24;
         let (off, min, bits) = (
@@ -535,25 +542,28 @@ impl MappedIds {
             u64_at(bytes, e + 16) as usize,
         );
         if bits == 0 {
-            return min;
+            return Some(min);
         }
         let bit = (row % VER_BLOCK) * bits;
-        let start = off + bit / 8;
+        let start = off.checked_add(bit / 8)?;
         let mut w = [0u8; 16];
-        let n = (bit % 8 + bits).div_ceil(8);
-        if let Some(src) = bytes.get(start..start + n) {
-            w[..n].copy_from_slice(src);
-        }
+        let n = (bit % 8).checked_add(bits)?.div_ceil(8);
+        w.get_mut(..n)?
+            .copy_from_slice(bytes.get(start..start.checked_add(n)?)?);
         let x = (u128::from_le_bytes(w) >> (bit % 8)) as u64;
         let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-        min.wrapping_add(x & mask)
+        Some(min.wrapping_add(x & mask))
+    }
+
+    fn read_ver(&self, row: usize) -> Option<(u64, u64)> {
+        if row >= self.rows {
+            return None;
+        }
+        Some((self.packed(self.vers_dir, row)?, self.packed(self.seqs_dir, row)?))
     }
 
     fn ver(&self, row: usize) -> (u64, u64) {
-        if row >= self.rows {
-            return (1, 0);
-        }
-        (self.packed(self.vers_dir, row), self.packed(self.seqs_dir, row))
+        self.read_ver(row).unwrap_or((1, 0))
     }
 
     fn row_of(&self, id: &[u8]) -> Option<u32> {
@@ -693,6 +703,27 @@ pub struct IdCursor<'a> {
 }
 
 impl IdCursor<'_> {
+    /// The `_id` of a row as bytes, its version and its seq_no, for what is written anew and replaces this table:
+    /// an error, and not an empty id, if they cannot be read.
+    pub fn read(&mut self, row: u32) -> EsResult<(&[u8], u64, u64)> {
+        let damaged = || {
+            EsError::new(
+                500,
+                "corrupt_index_exception",
+                format!("the id of row {row} of a segment cannot be read"),
+            )
+        };
+        let (v, q) = match self.t {
+            IdTable::Mapped(m) => m.read_ver(row as usize).ok_or_else(damaged)?,
+            t => t.ver(row),
+        };
+        self.get(row);
+        if self.at.is_none() && matches!(self.t, IdTable::Mapped(_)) {
+            return Err(damaged());
+        }
+        Ok((&self.buf, v, q))
+    }
+
     /// The `_id` of a row as bytes (empty if it cannot be read).
     pub fn get(&mut self, row: u32) -> &[u8] {
         let IdTable::Mapped(m) = self.t else {
@@ -702,6 +733,7 @@ impl IdCursor<'_> {
         };
         let row = row as usize;
         if row >= m.rows {
+            self.at = None;
             self.buf.clear();
             return &self.buf;
         }
@@ -745,6 +777,7 @@ impl IdTable {
         }
         let rows = u32::from_le_bytes(head[4..8].try_into().unwrap_or_default()) as usize;
         let mut f = FileIds {
+            file: storage.open_read(path).map_err(io)?,
             storage,
             path: path.to_string(),
             rows,
@@ -1093,6 +1126,32 @@ mod tests {
             let t = IdTable::open(st.clone(), "s.ids").unwrap();
             check(&t, &ids, &vers);
         }
+    }
+
+    #[test]
+    fn a_damaged_id_is_an_error_for_what_is_written_anew() {
+        let st: Arc<dyn Storage> = Arc::new(rdb_format::storage::MemStorage::new());
+        let ids: Vec<Box<str>> = (0..200).map(|i| format!("doc-{i}").into()).collect();
+        let vers: Vec<(u64, u64)> = (0..200).map(|i| (1 + i % 3, i)).collect();
+        write(&*st, "d.ids", &ids, &vers).unwrap();
+        let good = IdTable::open(st.clone(), "d.ids").unwrap();
+        let mut c = good.cursor();
+        for (r, id) in ids.iter().enumerate() {
+            assert_eq!(c.read(r as u32).unwrap(), (id.as_bytes(), vers[r].0, vers[r].1));
+        }
+        assert!(c.read(200).is_err());
+        // the first entry of the second block says it shares bytes with one before it
+        let mut b = st.read_all("d.ids").unwrap();
+        let IdTable::Mapped(m) = &good else { panic!() };
+        let at = u64_at(&b, m.offs_at + 8) as usize;
+        b[at] = 100;
+        st.put("bad.ids", &b).unwrap();
+        let bad = IdTable::open(st, "bad.ids").unwrap();
+        let mut c = bad.cursor();
+        assert!(c.read(ID_BLOCK as u32 - 1).is_ok());
+        let e = c.read(ID_BLOCK as u32 + 3).unwrap_err();
+        assert_eq!(e.typ, "corrupt_index_exception");
+        assert!(c.read(2 * ID_BLOCK as u32).is_ok());
     }
 
     #[test]

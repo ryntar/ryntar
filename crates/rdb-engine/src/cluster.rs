@@ -222,7 +222,7 @@ pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shard
                 copy_verified(src, dst, &d.file, d.bytes, d.crc32, &mut stats)?;
             }
         }
-        manifest::write_json(dst, &manifest::shard_manifest_path(table, shard, sv), &sm)?;
+        manifest::write_shard_manifest(dst, table, &sm)?;
     }
     manifest::write_json(dst, &manifest::table_manifest_path(table, version), &tm)?;
     manifest::publish_current(dst, table, version)?;

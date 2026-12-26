@@ -91,6 +91,8 @@ pub struct BlockCache {
     capacity_per_shard: usize,
     budget: Arc<MemoryBudget>,
     bytes: AtomicUsize,
+    /// Pinned bytes the budget had no room for yet.
+    owed: Mutex<usize>,
 }
 
 impl BlockCache {
@@ -100,6 +102,7 @@ impl BlockCache {
             capacity_per_shard: capacity / SHARDS,
             budget,
             bytes: AtomicUsize::new(0),
+            owed: Mutex::new(0),
         })
     }
     /// Cache with no budget limit (tests/benchmarks).
@@ -170,6 +173,7 @@ impl BlockCache {
         if weight > self.capacity_per_shard {
             return;
         }
+        self.settle();
         let Ok(mut s) = self.shard(&k).lock() else { return };
         if s.map.contains_key(&k) {
             return;
@@ -206,24 +210,39 @@ impl BlockCache {
         METRICS.cache_bytes.add(weight as i64);
     }
 
-    /// Account in the budget for pinned (non-evictable) memory — metadata of open segments.
-    /// If there is no room, blocks are evicted; returns the number of bytes actually accounted.
-    pub fn pin(&self, bytes: usize) -> usize {
-        for attempt in 0..(4 * SHARDS) {
-            if self.budget.try_reserve(Pool::Cache, bytes).is_ok() {
-                return bytes;
+    /// Accounts in the budget for pinned (non-evictable) memory: metadata of open segments. Blocks are evicted
+    /// to make room. The metadata is needed also when nothing is left to evict: what does not fit is owed, and
+    /// charged as soon as there is room.
+    pub fn pin(&self, bytes: usize) {
+        *self.owed.lock().unwrap_or_else(|p| p.into_inner()) += bytes;
+        METRICS.cache_owed_bytes.add(bytes as i64);
+        let mut at = 0;
+        while !self.settle() && at < SHARDS {
+            // (one shard after the other is emptied: which block goes first matters less than the metadata)
+            if !self.shards[at].lock().is_ok_and(|mut s| self.evict_one(&mut s)) {
+                at += 1;
             }
-            let Ok(mut s) = self.shards[attempt % SHARDS].lock() else {
-                continue;
-            };
-            self.evict_one(&mut s);
         }
-        0 // budget exhausted: metadata is needed anyway, but remains unaccounted
+    }
+    /// Pinned bytes that are not in the budget.
+    pub fn owed(&self) -> usize {
+        *self.owed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Charges what is owed if the budget has room for it; whether nothing is owed any more.
+    fn settle(&self) -> bool {
+        let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
+        if *owed > 0 && self.budget.try_reserve(Pool::Cache, *owed).is_ok() {
+            METRICS.cache_owed_bytes.add(-(*owed as i64));
+            *owed = 0;
+        }
+        *owed == 0
     }
     pub fn unpin(&self, bytes: usize) {
-        if bytes > 0 {
-            self.budget.release(Pool::Cache, bytes);
-        }
+        let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
+        let never_charged = bytes.min(*owed);
+        *owed -= never_charged;
+        METRICS.cache_owed_bytes.add(-(never_charged as i64));
+        self.budget.release(Pool::Cache, bytes - never_charged);
     }
 
     /// Remove all entries of one file from the cache (segment deleted after a merge).
@@ -310,6 +329,32 @@ mod tests {
         assert!(cache.get_as::<String>(&key(999)).is_none(), "wrong type → None");
         cache.insert(key(5000), Arc::new(1u32), usize::MAX / 2); // too large — not cached
         assert!(cache.get(&key(5000)).is_none());
+        drop(cache);
+        assert_eq!(budget.pool_used(Pool::Cache), 0);
+    }
+
+    #[test]
+    fn pinned_bytes_push_out_blocks_and_are_never_forgotten() {
+        let budget = MemoryBudget::new(1 << 20, 100_000, 1 << 20, 1 << 20);
+        let cache = BlockCache::new(16 * 100_000, budget.clone());
+        for i in 0..200u32 {
+            cache.insert(key(i), Arc::new(i), 500);
+        }
+        assert_eq!(budget.pool_used(Pool::Cache), 100_000);
+        // (more than 64 blocks have to go for it)
+        cache.pin(90_000);
+        assert_eq!((cache.owed(), cache.bytes()), (0, 10_000));
+        // more than there is: owed until something goes
+        cache.pin(20_000);
+        assert_eq!((cache.owed(), cache.bytes()), (20_000, 0));
+        cache.unpin(30_000);
+        assert_eq!((cache.owed(), budget.pool_used(Pool::Cache)), (0, 80_000));
+        assert!(budget.try_reserve(Pool::Cache, 20_000).is_ok());
+        cache.pin(5_000);
+        budget.release(Pool::Cache, 20_000);
+        cache.insert(key(1000), Arc::new(1u32), 500);
+        assert_eq!((cache.owed(), budget.pool_used(Pool::Cache)), (0, 85_500));
+        cache.unpin(85_000);
         drop(cache);
         assert_eq!(budget.pool_used(Pool::Cache), 0);
     }

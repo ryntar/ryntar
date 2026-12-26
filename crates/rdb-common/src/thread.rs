@@ -119,6 +119,36 @@ pub fn scope<'env, T>(f: impl for<'scope> FnOnce(Scope<'scope, 'env>) -> T) -> T
     t::scope(|s| f(Scope(s)))
 }
 
+/// `f` of every item, in order, on at most `most` threads, the caller's among them. `Err`: it panicked. With fewer
+/// threads than asked for, when the system gives no more, the work only takes longer.
+pub fn each_of<T: Sync, R: Send>(items: &[T], most: usize, f: impl Fn(&T) -> R + Sync) -> Vec<t::Result<R>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(x) = items.get(k) else { return done };
+            done.push((k, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(x)))));
+        }
+    };
+    let mut done = scope(|s| {
+        let others: Vec<_> = (1..most.min(items.len()))
+            .map_while(|_| Builder::new().spawn_scoped(s.0, work).ok())
+            .collect();
+        let mut done = work();
+        for h in others {
+            match h.join() {
+                Ok(d) => done.extend(d),
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        }
+        done
+    });
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
 thread_local! {
     /// The lowest address of the stack of the thread, 0: not asked yet.
     static LOWEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

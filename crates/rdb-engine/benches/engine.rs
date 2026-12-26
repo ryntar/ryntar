@@ -15,10 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn bench(c: &mut Criterion) {
-    // 1M rows × (11 dimensions + 2 long + 24 double), one in-memory segment, warm cache
+    // 1M rows × (11 dimensions + 2 long + 61 double: from the 60th on, half of the values are null), one in-memory segment, warm cache
     let g = GenSpec {
         seed: 7,
-        doubles: 24,
+        doubles: 61,
         longs: 2,
     };
     let schema = g.schema().unwrap();
@@ -71,7 +71,7 @@ fn bench(c: &mut Criterion) {
             Pred::And(vec![
                 Pred::Eq(COL_OWNER, owner(3)),
                 Pred::range(d(4), Some((Value::F64(0.5), true)), None),
-                Pred::Exists(d(60 % 24)),
+                Pred::Exists(d(60)),
             ]),
         ),
         (
@@ -98,7 +98,7 @@ fn bench(c: &mut Criterion) {
             sort(d(2)),
         ),
         ("no_filter_sort_ties_counts", Pred::All, sort(d(6))),
-        ("no_filter_sort_half_null", Pred::All, sort(d(12))),
+        ("no_filter_sort_half_null", Pred::All, sort(d(60))),
         (
             "no_filter_sort_expr_a_div_b",
             Pred::All,
@@ -132,9 +132,18 @@ fn bench(c: &mut Criterion) {
     let agg = |func, arg| AggSpec { func, arg };
     for (name, q) in [
         (
-            "sum_double_all_rows",
+            "sum_from_block_stats",
             AggQuery {
                 filter: Pred::All,
+                group_by: vec![],
+                aggs: vec![agg(AggFunc::Sum, AggArg::Col(d(0)))],
+            },
+        ),
+        (
+            // (a filter that leaves out some rows of every block: the values themselves are read)
+            "sum_double_most_rows",
+            AggQuery {
+                filter: Pred::range(d(1), Some((Value::F64(500.0), true)), None),
                 group_by: vec![],
                 aggs: vec![agg(AggFunc::Sum, AggArg::Col(d(0)))],
             },
@@ -198,7 +207,7 @@ fn bench(c: &mut Criterion) {
         grp.bench_function(name, |b| {
             b.iter(|| black_box(exec_agg(&ctx, &schema, &segs, &q).unwrap().total))
         });
-        if name == "sum_double_all_rows" || name == "group_by_owner_sum_x2" {
+        if name == "sum_double_most_rows" || name == "group_by_owner_sum_x2" {
             grp.bench_function(format!("{name}/1_thread"), |b| {
                 b.iter(|| black_box(exec_agg(&ctx1, &schema, &segs, &q).unwrap().total))
             });

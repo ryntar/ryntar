@@ -339,8 +339,19 @@ pub fn segment_agg(
         }
     }
     let na = aggs.len();
-    let dense_ok = radix <= 1 << 20;
-    let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 8);
+    let chunk = crate::par::chunk_of_state(blocks.len(), 8);
+    let grow = |bytes: usize| -> Result<()> {
+        let mut res = budget
+            .lock()
+            .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
+        res.grow(bytes)
+    };
+    // a table per part and one for the merge; without the memory for them the groups are looked up by hash
+    let nparts = if view.par { blocks.len().div_ceil(chunk) } else { 1 };
+    let dense_ok = radix <= 1 << 20 && grow((nparts + 1) * radix as usize * 4).is_ok();
+    // a group with all its states, and the registers of those that count distinct values
+    let distinct = (aggs.iter().zip(&dict_only)).filter(|(a, dict)| a.func == AggFunc::CountDistinct && !**dict);
+    let group_bytes = NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>() + distinct.count() * crate::hll::M;
     let parts: Vec<Result<Local>> = crate::par::map_chunks(view.par, blocks, chunk, |part| {
         view.scope(|| {
             let mut local = Local {
@@ -427,10 +438,7 @@ pub fn segment_agg(
                 }
                 let added = local.keys.len() - before;
                 if added > 0 {
-                    let mut res = budget
-                        .lock()
-                        .map_err(|_| Error::Unavailable("budget lock poisoned".into()))?;
-                    res.grow(added * (NULL_GROUP_BYTES + na * std::mem::size_of::<AggState>()))?;
+                    grow(added * group_bytes)?;
                 }
 
                 for (ai, (spec, arg)) in aggs.iter().zip(&args).enumerate() {
@@ -759,7 +767,7 @@ fn dense_group(
         .iter()
         .map(|a| matches!(a.func, AggFunc::Min | AggFunc::Max | AggFunc::Stats))
         .collect();
-    let chunk = (blocks.len() / (rayon::current_num_threads() * 2).max(1)).clamp(1, 16);
+    let chunk = crate::par::chunk_of_state(blocks.len(), 16);
     let nchunks = if view.par {
         blocks.len().div_ceil(chunk).max(1)
     } else {

@@ -174,6 +174,7 @@ metrics! {
     Counter cache_misses_total "Block cache misses",
     Counter cache_evictions_total "Block cache evictions",
     Gauge cache_bytes "Bytes held by the block cache",
+    Gauge cache_owed_bytes "Bytes of segment metadata the memory budget has no room for",
     Gauge memory_used_bytes "Tracked memory in use",
     Gauge memory_limit_bytes "Configured memory limit",
     Counter ingest_rows_total "Rows ingested",

@@ -337,6 +337,106 @@ fn one_column_of_2000_costs_three_reads() {
     assert_eq!(st.reads.load(Ordering::Relaxed), 3);
 }
 
+/// The largest block of memory a thread asked for, so that a test sees a length taken from a damaged file.
+struct Largest;
+thread_local!(static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+// SAFETY: everything is passed on to the system allocator as it came.
+unsafe impl std::alloc::GlobalAlloc for Largest {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let _ = LARGEST.try_with(|m| m.set(m.get().max(l.size())));
+        // SAFETY: the caller's layout.
+        unsafe { std::alloc::System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        // SAFETY: allocated by `alloc` above with this layout.
+        unsafe { std::alloc::System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOC: Largest = Largest;
+
+/// Where the parts of a segment file stand, to change one and make the checksums above it right again: the
+/// reader then decodes what a careful attacker (a snapshot repository somebody else writes to) could have made.
+mod sealed {
+    use rdb_common::hash::hash_u64;
+
+    fn u32_at(b: &[u8], at: usize) -> usize {
+        u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize
+    }
+    fn u64_at(b: &[u8], at: usize) -> usize {
+        u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize
+    }
+    fn seal(b: &mut [u8], (off, len): (usize, usize), crc_at: usize) {
+        let crc = crc32fast::hash(&b[off..off + len]);
+        b[crc_at..crc_at + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Changes one byte in part `what` (0 the directory, 1 a column's metadata, 2 a block, 3 the index of a
+    /// dictionary, 4 a chunk of it, 5 postings, 6 the Bloom filter) of the good file `b`.
+    pub fn change(b: &mut [u8], what: u64, seed: u64) {
+        let r = |k: u64, n: usize| (hash_u64(seed * 100 + k) % n.max(1) as u64) as usize;
+        let foot = b.len() - 48;
+        let (cols, dir) = (u32_at(b, foot + 16), u64_at(b, foot + 24));
+        // (the last columns are the keyword ones, and only those have the parts from 3 on)
+        let kw: Vec<usize> = (0..cols).filter(|c| b[dir + c * 24 + 20] == 2).collect();
+        let col = if what >= 3 { kw[r(1, kw.len())] } else { r(1, cols) };
+        let ent = dir + col * 24;
+        let meta = (u64_at(b, ent + 8), u32_at(b, ent + 4));
+        let head = meta.0 + 4;
+        let is_kw = b[ent + 20] == 2;
+        let entries = head + if is_kw { 52 } else { 0 };
+        let flip = |b: &mut [u8], (off, len): (usize, usize)| {
+            let new = [0, 1, 0x7f, 0x80, 0xff, r(4, 256) as u8][r(3, 6)];
+            // (the first bytes hold the lengths and the encodings: every other change goes there)
+            let within = if r(5, 2) == 0 { len.min(24) } else { len };
+            b[off + r(2, within)] = new;
+        };
+        match what {
+            0 => flip(b, (dir, cols * 24)),
+            1 => flip(b, meta),
+            2 => {
+                let e = entries + r(6, u32_at(b, meta.0)) * 53;
+                let block = (u64_at(b, e), u32_at(b, e + 8));
+                flip(b, block);
+                seal(b, block, e + 12);
+            }
+            3 | 4 => {
+                let index = (u64_at(b, head + 4), u32_at(b, head + 12));
+                if what == 3 {
+                    flip(b, index);
+                } else {
+                    let chunk = (u64_at(b, index.0 + 4), u32_at(b, index.0 + 12));
+                    flip(b, chunk);
+                    seal(b, chunk, index.0 + 16);
+                }
+                seal(b, index, head + 16);
+            }
+            5 => {
+                let (inv, code) = (u64_at(b, head + 20), r(6, u32_at(b, head)));
+                let at = inv + code * 8;
+                if u64_at(b, head + 28) > 0 {
+                    let list = (inv + u64_at(b, at), u64_at(b, at + 8) - u64_at(b, at));
+                    let body = (list.0 + 4, list.1 - 4);
+                    flip(b, body);
+                    seal(b, body, list.0);
+                }
+            }
+            _ => {
+                let bloom = (u64_at(b, head + 36), u32_at(b, head + 44));
+                if bloom.1 > 0 {
+                    flip(b, bloom);
+                    seal(b, bloom, head + 48);
+                }
+            }
+        }
+        if what > 0 {
+            seal(b, meta, ent + 16);
+        }
+        seal(b, (dir, cols * 24), foot + 20);
+        seal(b, (foot, 32), foot + 32);
+    }
+}
+
 /// Deterministic mutation fuzz: a corrupted file gives an error (or correct data), but not a crash.
 #[test]
 fn fuzz_corrupted_files_never_panic() {
@@ -361,7 +461,8 @@ fn fuzz_corrupted_files_never_panic() {
     for it in 0..iterations {
         let mut bad = good.clone();
         let r = |k: u64| hash_u64(it * 1000 + k);
-        match it % 6 {
+        match it % 13 {
+            6.. => sealed::change(&mut bad, it % 13 - 6, it),
             0 => {
                 let i = (r(1) % bad.len() as u64) as usize;
                 bad[i] ^= 1 << (r(2) % 8);
@@ -387,7 +488,7 @@ fn fuzz_corrupted_files_never_panic() {
                 let crc = crc32fast::hash(&bad[n - 48..n - 16]);
                 bad[n - 16..n - 12].copy_from_slice(&crc.to_le_bytes());
             }
-            _ => {
+            5 => {
                 let extra = (r(1) % 100) as usize;
                 bad.extend(std::iter::repeat_n(r(2) as u8, extra));
                 if extra == 0 {
@@ -397,6 +498,7 @@ fn fuzz_corrupted_files_never_panic() {
         }
         let st2 = Arc::new(MemStorage::new());
         st2.put("seg", &bad).unwrap();
+        LARGEST.with(|m| m.set(0));
         let res = std::panic::catch_unwind(|| -> Result<()> {
             let seg = SegmentReader::open(st2.clone(), "seg", BlockCache::unbounded(0))?;
             let ids: Vec<u32> = seg.column_ids().collect();
@@ -412,6 +514,7 @@ fn fuzz_corrupted_files_never_panic() {
                         let _ = blk.get_f64(blk.rows() / 2)?;
                     }
                     if let Some(kw) = m.kw {
+                        seg.dict_all(&m)?;
                         for code in [0, kw.dict_count / 2, kw.dict_count.saturating_sub(1), kw.dict_count] {
                             let _ = seg.dict_get(&m, code)?;
                             let _ = seg.postings(&m, code)?;
@@ -427,10 +530,16 @@ fn fuzz_corrupted_files_never_panic() {
             }
             any_err.map_or(Ok(()), Err)
         });
+        let largest = LARGEST.with(|m| m.get());
+        assert!(
+            largest < 64 << 20,
+            "{largest} bytes at once at iteration {it} (corruption kind {})",
+            it % 13
+        );
         match res {
             Ok(Ok(())) => oks += 1,
             Ok(Err(_)) => errs += 1,
-            Err(_) => panic!("panic at iteration {it} (corruption kind {})", it % 6),
+            Err(_) => panic!("panic at iteration {it} (corruption kind {})", it % 13),
         }
     }
     assert!(

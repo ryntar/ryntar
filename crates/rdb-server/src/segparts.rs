@@ -552,8 +552,9 @@ impl SegPart for IdsPart {
                     w.push(id, v, q)?;
                 }
                 None => {
-                    let (v, q) = cx.sources[si].seg.idt.ver(r);
-                    w.push(curs[si].get(r), v, q)?;
+                    // (the sources are deleted after the merge: an id that cannot be read ends it)
+                    let (id, v, q) = curs[si].read(r)?;
+                    w.push(id, v, q)?;
                 }
             }
         }

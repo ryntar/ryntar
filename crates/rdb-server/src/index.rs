@@ -5758,31 +5758,36 @@ impl Index {
 
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
+        self.refresh_on(std::thread::available_parallelism().map_or(4, |n| n.get()))
+    }
+
+    /// [`Self::refresh`] on at most `threads` threads.
+    pub fn refresh_on(&self, threads: usize) -> EsResult<()> {
         // (nobody misses what a search or a write has published on its way)
         crate::memgov::apart(|| {
             crate::memgov::commit();
-            self.refresh_now()
+            self.refresh_now(threads)
         })
     }
 
-    fn refresh_now(&self) -> EsResult<()> {
-        // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
-        let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
-            rdb_common::thread::scope(|sc| {
-                let hs: Vec<_> = self
-                    .shards
-                    .iter()
-                    .map(|s| sc.spawn(move || self.refresh_shard(s)))
-                    .collect();
-                hs.into_iter()
-                    .map(|h| {
-                        h.join()
-                            .unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked")))
-                    })
-                    .collect()
+    fn refresh_now(&self, threads: usize) -> EsResult<()> {
+        // (most shards of most refreshes have nothing to publish: no thread is made for them)
+        let due: Vec<&Shard> = (self.shards.iter())
+            .filter(|s| match s.write.try_lock() {
+                Ok(mut w) if !w.dirty => {
+                    w.forget_tombs();
+                    false
+                }
+                _ => true,
             })
-        } else {
-            self.shards.iter().map(|s| self.refresh_shard(s)).collect()
+            .collect();
+        // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
+        let results = match due[..] {
+            [one] => vec![self.refresh_shard(one)],
+            _ => rdb_common::thread::each_of(&due, threads, |s| self.refresh_shard(s))
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked"))))
+                .collect(),
         };
         if let Ok(mut t) = self.last_refresh.lock() {
             *t = std::time::Instant::now();
@@ -9058,27 +9063,35 @@ impl StructCache {
         Ok(v)
     }
 
-    /// Removes the least recently used entry but `keep`; false when there is none.
-    fn evict_one(&self, g: &mut StructMap, keep: StructKey) -> bool {
-        let Some(victim) =
+    /// Removes the least recently used entries but `keep` until `enough` holds; whether it does. (The entries are
+    /// put in order once: looking for the oldest one anew for each victim takes their number squared, under
+    /// the lock every search needs.)
+    fn evict_until(&self, g: &mut StructMap, keep: StructKey, mut enough: impl FnMut(&StructMap) -> bool) -> bool {
+        if enough(g) {
+            return true;
+        }
+        let order: Vec<_> =
             g.0.iter()
                 .filter(|e| *e.0 != keep)
-                .min_by_key(|e| e.1.used.load(Ordering::Relaxed))
-                .map(|e| *e.0)
-        else {
-            return false;
-        };
-        if let Some(old) = g.0.remove(&victim) {
-            g.1 -= old.w;
-            self.release(old.charged);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+                .map(|e| std::cmp::Reverse((e.1.used.load(Ordering::Relaxed), *e.0)))
+                .collect();
+        let mut order = std::collections::BinaryHeap::from(order);
+        while let Some(std::cmp::Reverse((_, victim))) = order.pop() {
+            if let Some(old) = g.0.remove(&victim) {
+                g.1 -= old.w;
+                self.release(old.charged);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            if enough(g) {
+                return true;
+            }
         }
-        true
+        false
     }
 
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
     fn evict(&self, g: &mut StructMap, cap: usize, keep: StructKey) {
-        while g.1 > cap && self.evict_one(g, keep) {}
+        self.evict_until(g, keep, |g| g.1 <= cap);
     }
 
     /// Charges `bytes` more of entry `k` to the budget, evicting other entries while the budget has no room.
@@ -9087,17 +9100,11 @@ impl StructCache {
         if bytes == 0 {
             return;
         }
-        loop {
-            if b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok() {
-                if let Some(e) = g.0.get_mut(&k) {
-                    e.charged += bytes;
-                } else {
-                    b.release(rdb_common::mem::Pool::Cache, bytes);
-                }
-                return;
-            }
-            if !self.evict_one(g, k) {
-                return;
+        if self.evict_until(g, k, |_| b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok()) {
+            if let Some(e) = g.0.get_mut(&k) {
+                e.charged += bytes;
+            } else {
+                b.release(rdb_common::mem::Pool::Cache, bytes);
             }
         }
     }
@@ -9147,7 +9154,7 @@ impl StructCache {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         let before = g.1;
         let keep = before.saturating_sub(bytes);
-        while g.1 > keep && self.evict_one(&mut g, (u64::MAX, u8::MAX, u32::MAX)) {}
+        self.evict(&mut g, keep, (u64::MAX, u8::MAX, u32::MAX));
         before - g.1
     }
 

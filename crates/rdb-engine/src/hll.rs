@@ -1,7 +1,8 @@
 //! HyperLogLog (p = 12, 4096 registers, standard error ≈ 1.6%) with small-range correction.
 
 const P: u32 = 12;
-const M: usize = 1 << P;
+/// Registers, a byte each.
+pub const M: usize = 1 << P;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hll {

@@ -180,15 +180,22 @@ type Member = (Arc<dyn Mapped>, u64, u64);
 /// A storage that reads the members of packs as files of their own (see the module).
 pub struct PackFs<S: Storage> {
     inner: S,
+    packs: RwLock<Known>,
+}
+
+#[derive(Default)]
+struct Known {
     /// base → its pack (mapped, with its directory); None: the base has no pack.
-    packs: RwLock<HashMap<String, Option<Pack>>>,
+    of: HashMap<String, Option<Pack>>,
+    /// Counts what was forgotten: what was read from the storage before is not kept after.
+    forgotten: u64,
 }
 
 impl<S: Storage> PackFs<S> {
     pub fn new(inner: S) -> PackFs<S> {
         PackFs {
             inner,
-            packs: RwLock::new(HashMap::new()),
+            packs: RwLock::default(),
         }
     }
 
@@ -196,13 +203,24 @@ impl<S: Storage> PackFs<S> {
         &self.inner
     }
 
+    /// Before a change of the file, so that nobody is given what goes, and after it, so that nothing stays of
+    /// what a reader saw in between.
     fn forget(&self, path: &str) {
         if let Some((base, ext)) = split(path) {
             // (a segment goes with its meta file: what is known of its base goes too)
             if ext == EXT || ext == "pack.tmp" || ext == "meta" {
-                self.packs.write().unwrap_or_else(|p| p.into_inner()).remove(base);
+                let mut packs = self.packs.write().unwrap_or_else(|p| p.into_inner());
+                packs.of.remove(base);
+                packs.forgotten += 1;
             }
         }
+    }
+
+    fn changing<R>(&self, paths: &[&str], change: impl FnOnce() -> R) -> R {
+        paths.iter().for_each(|p| self.forget(p));
+        let r = change();
+        paths.iter().for_each(|p| self.forget(p));
+        r
     }
 
     /// The pack member of `path`: (the pack's mapping, offset, length); None when it is no member.
@@ -213,7 +231,10 @@ impl<S: Storage> PackFs<S> {
         if suffix == EXT || suffix.ends_with(".tmp") {
             return Ok(None);
         }
-        let known = self.packs.read().unwrap_or_else(|p| p.into_inner()).get(base).cloned();
+        let (known, forgotten) = {
+            let packs = self.packs.read().unwrap_or_else(|p| p.into_inner());
+            (packs.of.get(base).cloned(), packs.forgotten)
+        };
         let pack = match known {
             Some(p) => p,
             None => {
@@ -225,10 +246,13 @@ impl<S: Storage> PackFs<S> {
                 } else {
                     None
                 };
-                self.packs
-                    .write()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(base.to_string(), p.clone());
+                // (a base without files is none, and nothing would remove it here)
+                if p.is_some() || self.inner.exists(&format!("{base}.meta"))? {
+                    let mut packs = self.packs.write().unwrap_or_else(|p| p.into_inner());
+                    if packs.forgotten == forgotten {
+                        packs.of.insert(base.to_string(), p.clone());
+                    }
+                }
                 p
             }
         };
@@ -299,29 +323,19 @@ impl<S: Storage> Storage for PackFs<S> {
         self.inner.create_scratch(path)
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
-        self.forget(from);
-        self.forget(to);
-        self.inner.rename(from, to)
+        self.changing(&[from, to], || self.inner.rename(from, to))
     }
     fn rename_unsynced(&self, from: &str, to: &str) -> Result<()> {
-        self.forget(from);
-        self.forget(to);
-        self.inner.rename_unsynced(from, to)
+        self.changing(&[from, to], || self.inner.rename_unsynced(from, to))
     }
     /// A member is deleted with its pack: deleting it alone deletes only a file of its own.
     fn delete(&self, path: &str) -> Result<()> {
-        self.forget(path);
-        if self.own(path)? {
-            return self.inner.delete(path);
-        }
-        if self.member(path)?.is_some() {
-            return Ok(());
-        }
-        // (nothing is kept of a base whose files go: its pack may have gone before them)
-        if let Some((base, _)) = split(path) {
-            self.packs.write().unwrap_or_else(|p| p.into_inner()).remove(base);
-        }
-        self.inner.delete(path)
+        self.changing(&[path], || {
+            if !self.own(path)? && self.member(path)?.is_some() {
+                return Ok(());
+            }
+            self.inner.delete(path)
+        })
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
@@ -367,6 +381,60 @@ mod tests {
         assert!(st.exists("d/seg-1.vx3").unwrap());
         st.delete("d/seg-1.pack").unwrap();
         assert!(!st.exists("d/seg-1.vx3").unwrap());
+    }
+
+    /// Reads a member of the base while its files are deleted.
+    struct Meddling {
+        st: MemStorage,
+        with: std::sync::OnceLock<std::sync::Weak<PackFs<Arc<Meddling>>>>,
+    }
+    impl Storage for Arc<Meddling> {
+        fn append(&self, path: &str) -> Result<Box<dyn Append>> {
+            self.st.append(path)
+        }
+        fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.st.read_at(path, offset, len)
+        }
+        fn size(&self, path: &str) -> Result<u64> {
+            self.st.size(path)
+        }
+        fn exists(&self, path: &str) -> Result<bool> {
+            self.st.exists(path)
+        }
+        fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+            self.st.create(path)
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            self.st.rename(from, to)
+        }
+        fn delete(&self, path: &str) -> Result<()> {
+            if let Some(p) = self.with.get().and_then(|w| w.upgrade()) {
+                p.exists("d/seg-3.vx3")?;
+            }
+            self.st.delete(path)
+        }
+        fn list(&self, dir: &str) -> Result<Vec<String>> {
+            self.st.list(dir)
+        }
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_base_read_while_it_went() {
+        let inner = Arc::new(Meddling {
+            st: MemStorage::default(),
+            with: Default::default(),
+        });
+        let st = Arc::new(PackFs::new(inner.clone()));
+        for s in ["vx3", "tx2c", "meta"] {
+            st.put(&format!("d/seg-3.{s}"), b"bytes").unwrap();
+        }
+        write_pack(&*st, "d/seg-3", &["vx3".into(), "tx2c".into()]).unwrap();
+        let _ = inner.with.set(Arc::downgrade(&st));
+        st.delete("d/seg-3.pack").unwrap();
+        assert!(!st.exists("d/seg-3.vx3").unwrap(), "a member of a pack that is gone");
+        st.delete("d/seg-3.meta").unwrap();
+        assert!(!st.exists("d/seg-3.vx3").unwrap());
+        assert!(st.packs.read().unwrap().of.is_empty(), "an entry nobody will remove");
     }
 
     #[test]
