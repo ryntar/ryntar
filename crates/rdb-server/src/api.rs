@@ -721,7 +721,7 @@ pub(crate) fn may_end(req: &Request) -> bool {
     match parts.as_slice() {
         ["_internal", "shard", what] => matches!(
             *what,
-            "query" | "dfs" | "fetch" | "suggest" | "numbers" | "segments" | "textstats" | "get"
+            "query" | "dfs" | "fetch" | "rows" | "suggest" | "numbers" | "segments" | "textstats" | "get"
         ),
         ["_internal", ..] => false,
         _ => true,
@@ -775,7 +775,7 @@ fn ends_with_its_client(req: &Request) -> bool {
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
-        ["_internal", "shard", "query" | "fetch" | "dfs" | "suggest"] => true,
+        ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
         _ => false,
     }
 }
@@ -3349,6 +3349,11 @@ impl Server {
                 Default::default()
             },
         })
+    }
+
+    /// The shards that a search of `expr` looks at: an alias may stand for some of an index only.
+    pub(crate) fn routed_targets(&self, expr: &str, req: &Request) -> EsResult<Vec<Target>> {
+        self.route_targets(expr, req, self.targets(expr, req)?)
     }
 
     fn route_targets(&self, expr: &str, req: &Request, targets: Vec<Target>) -> EsResult<Vec<Target>> {

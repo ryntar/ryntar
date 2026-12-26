@@ -23,10 +23,7 @@
 //! Anything else (other field types, multi-valued points, request filters, aliases, wildcards) stays on the
 //! legacy source: `prepare` says no and `esql.rs` scrolls.
 
-use super::{
-    cmp_v, geohash_value, keyword_under, quantized, shaped, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings,
-    E, V,
-};
+use super::{geohash_value, quantized, shaped, AggKind, Exec, Fun, Plan, Rel, Shape, Step, Ty, Warnings, E, V};
 use crate::api::Server;
 use crate::col::Col;
 use crate::error::EsResult;
@@ -114,29 +111,8 @@ struct Shard {
     mapping: Arc<Mapping>,
     /// per source field: the latitude column of a `geo_point` field (`None`: the field reads as null)
     cols: Arc<Vec<Option<u32>>>,
-    /// per source field: how the doc values of a field of another type are read; empty where only points are
-    plain: Arc<Vec<Option<Plain>>>,
     /// start row of every segment in the shard's doc numbering
     bases: Vec<u64>,
-}
-
-/// A field whose value is that of its doc values.
-#[derive(Clone)]
-struct Plain {
-    col: u32,
-    how: How,
-}
-
-#[derive(Clone)]
-enum How {
-    Whole,
-    Unsigned,
-    Bool,
-    Double,
-    /// a keyword, or the key of an address or a version
-    Key,
-    /// the same in every row: `_index`
-    Fixed(String),
 }
 
 /// The shards of a plan the native executor takes, with the pushed filter.
@@ -159,7 +135,7 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
         return None;
     }
     if !fields.iter().all(|(_, t)| matches!(t, Ty::GeoPoint | Ty::Unsupported)) {
-        return prepare_plain(srv, p, expr, fields);
+        return None;
     }
     if p.native.extra_filter {
         return None;
@@ -233,7 +209,6 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
                 snap,
                 mapping: mapping.clone(),
                 cols: cols.clone(),
-                plain: Arc::default(),
                 bases,
             });
         }
@@ -252,138 +227,8 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     })
 }
 
-/// How the field `name` of the type `ty` is read from the columns of an index (that may not have it); `None`: only
-/// `_source` tells its values.
-fn plain_of(i: &Index, m: &Mapping, name: &str, ty: Ty, segs: &[Arc<ShardSnapshot>]) -> Option<Option<Plain>> {
-    if name == "_index" {
-        return Some(Some(Plain {
-            col: 0,
-            how: How::Fixed(i.name.clone()),
-        }));
-    }
-    let Some(mut f) = m.get(name) else {
-        // (what `METADATA` names is no field)
-        return (!name.starts_with('_')).then_some(None);
-    };
-    if ty == Ty::Text {
-        // (as `field_value`: the keyword under a text, unless it left a value out)
-        let (k, longest) = keyword_under(m, f)?;
-        let left_out = |st: &SegState| {
-            let names = st.seg.ignored.values();
-            longest < usize::MAX && names.into_iter().any(|l| l.iter().any(|n| **n == *k.path))
-        };
-        if segs.iter().any(|s| s.segs.iter().any(left_out)) {
-            return None;
-        }
-        f = k;
-    }
-    let kept = f
-        .extra
-        .get("doc_values")
-        .is_none_or(|v| v == &J::Bool(true) || v == "true");
-    if !kept || f.constant.is_some() || f.alias_of.is_some() || f.scaling.is_some() || f.token_count.is_some() {
-        return None;
-    }
-    let how = match f.type_name() {
-        "long" | "integer" | "short" | "byte" | "date" => How::Whole,
-        "unsigned_long" => How::Unsigned,
-        "boolean" => How::Bool,
-        "double" | "float" | "half_float" => How::Double,
-        "keyword" | "ip" | "version" => How::Key,
-        _ => return None,
-    };
-    Some(Some(Plain { col: f.col, how }))
-}
-
-/// Whether a segment finds the documents of `q` on its own: a search changes other queries before it runs them.
-fn simple(q: &J, deep: usize) -> bool {
-    let Some((kind, body)) = q.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next()) else {
-        return false;
-    };
-    let all = |v: &J| match v {
-        J::Array(a) => a.iter().all(|q| simple(q, deep + 1)),
-        q => simple(q, deep + 1),
-    };
-    deep < 50
-        && match kind.as_str() {
-            "bool" => body.as_object().is_some_and(|o| {
-                o.iter().all(|(k, v)| match k.as_str() {
-                    "must" | "filter" | "should" | "must_not" => all(v),
-                    "minimum_should_match" | "boost" => true,
-                    _ => false,
-                })
-            }),
-            "constant_score" => body.get("filter").is_some_and(|q| simple(q, deep + 1)),
-            "terms" => body.as_object().is_some_and(|o| o.values().all(|v| !v.is_object())),
-            "match_all" | "match_none" | "term" | "range" | "exists" | "prefix" | "wildcard" | "match"
-            | "match_phrase" => true,
-            _ => false,
-        }
-}
-
-/// The source of a plan that reads doc values (points are read from `_source` then: all of a point is only there).
-fn prepare_plain(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)]) -> Option<Src> {
-    if srv.node.get().is_some() || !p.filter.iter().all(|q| simple(q, 0)) {
-        return None;
-    }
-    let named = crate::scope::narrow(srv, "POST", "_search", Some(expr)).ok()?;
-    let expr = named.as_deref().unwrap_or(expr);
-    let cat = srv.cat().clone();
-    let indices = cat.resolve(expr, true).ok()?;
-    // (an alias may show some documents only, or some shards)
-    if cat.alias_filter(expr).is_some() || cat.alias_routings(expr).values().any(Option::is_some) {
-        return None;
-    }
-    let mut shards = Vec::new();
-    for i in &indices {
-        // (a search says what is wrong with it)
-        i.check_whole().ok()?;
-        let m = i.mapping();
-        let snaps: Vec<Arc<ShardSnapshot>> = i.shards.iter().map(|s| s.snapshot()).collect();
-        let plain = fields
-            .iter()
-            .map(|(name, ty)| match ty {
-                Ty::Unsupported => Some(None),
-                _ => plain_of(i, &m, name, *ty, &snaps),
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let plain = Arc::new(plain);
-        i.note_search();
-        for snap in snaps {
-            let mut base = 0u64;
-            let bases = snap.segs.iter().map(|st| {
-                base += st.seg.rows as u64;
-                base - st.seg.rows as u64
-            });
-            let bases = bases.collect();
-            shards.push(Shard {
-                index: i.clone(),
-                snap,
-                mapping: m.clone(),
-                cols: Arc::new(vec![None; fields.len()]),
-                plain: plain.clone(),
-                bases,
-            });
-        }
-    }
-    let filter = match p.filter.is_empty() {
-        true => None,
-        false => Some(crate::query::parse(&json!({"bool": {"filter": p.filter}})).ok()?),
-    };
-    Some(Src {
-        shards,
-        geo: vec![false; fields.len()],
-        names: fields.iter().map(|(n, _)| n.clone()).collect(),
-        filter,
-        pool: srv.pool.clone(),
-    })
-}
-
 /// Runs the plan's source into `ex` (or computes its first blocking step, see the module documentation).
 pub(super) fn run(src: &Src, p: &Plan, ex: &mut Exec) -> EsResult<Out> {
-    if src.shards.iter().any(|s| !s.plain.is_empty()) {
-        return stream(src, ex, None, None);
-    }
     if let Some(an) = analyze(p, &src.geo, &src.names) {
         if let Some(out) = stats(src, p, &an)? {
             return Ok(out);
@@ -1721,104 +1566,6 @@ struct ShardRows<'a> {
     tested: u32,
     /// point readers of the current segment, per field
     cols: Vec<Option<Block>>,
-    /// the same for the other fields
-    plain: Vec<Option<Column>>,
-}
-
-/// The doc values of a field in a segment, with one decoded block.
-enum Column {
-    Fixed(String),
-    Stored {
-        col: Col,
-        how: How,
-        multi: Option<Arc<crate::multival::MultiCol>>,
-        at: usize,
-        ints: Vec<i64>,
-        floats: Vec<f64>,
-        codes: Vec<u32>,
-        valid: Vec<u64>,
-    },
-}
-
-impl Column {
-    fn open(st: &SegState, p: &Plain) -> EsResult<Option<Column>> {
-        if let How::Fixed(name) = &p.how {
-            return Ok(Some(Column::Fixed(name.clone())));
-        }
-        let col = Col::open(&st.seg, p.col)?;
-        Ok(col.map(|col| Column::Stored {
-            col,
-            how: p.how.clone(),
-            multi: st.seg.multi.get(&p.col).cloned(),
-            at: usize::MAX,
-            ints: Vec::new(),
-            floats: Vec::new(),
-            codes: Vec::new(),
-            valid: Vec::new(),
-        }))
-    }
-
-    fn value(&mut self, r: u32) -> EsResult<V> {
-        use crate::multival::MvVals;
-        let (col, how, multi, at, ints, floats, codes, valid) = match self {
-            Column::Fixed(name) => return Ok(V::S(name.clone())),
-            Column::Stored {
-                col,
-                how,
-                multi,
-                at,
-                ints,
-                floats,
-                codes,
-                valid,
-            } => (col, how, multi, at, ints, floats, codes, valid),
-        };
-        let br = col.block_rows();
-        let b = r as usize / br;
-        if b != *at {
-            match how {
-                How::Double => col.decode_f64(b, floats, valid)?,
-                How::Key => col.decode_codes(b, codes, valid)?,
-                _ => col.decode_i64(b, ints, valid)?,
-            }
-            *at = b;
-        }
-        let i = r as usize - b * br;
-        if !bit(valid, i) {
-            return Ok(V::Null);
-        }
-        let whole = |v: i64| match how {
-            How::Bool => V::B(v != 0),
-            How::Unsigned => V::U(v as u64),
-            _ => V::I(v),
-        };
-        let first = match how {
-            How::Double => V::D(floats[i]),
-            How::Key => V::S(col.dict().get_str(codes[i])?),
-            _ => whole(ints[i]),
-        };
-        let Some(m) = multi else { return Ok(first) };
-        let more = m.range(r);
-        if more.is_empty() {
-            return Ok(first);
-        }
-        let mut all = vec![first];
-        match m.vals() {
-            MvVals::K(c) => {
-                for c in c.slice(more) {
-                    all.push(V::S(col.dict().get_str(c)?));
-                }
-            }
-            MvVals::I(v) => all.extend(v.slice(more).map(whole)),
-            MvVals::F(v) => all.extend(v.slice(more).map(V::D)),
-        }
-        // (keywords are a set, numbers are not)
-        all.sort_by(cmp_v);
-        if matches!(how, How::Key) {
-            all.dedup_by(|a, b| cmp_v(a, b).is_eq());
-        }
-        Ok(V::many(all))
-    }
 }
 
 /// The columns of a `geo_point` field of a segment with one decoded block of each.
@@ -1868,7 +1615,6 @@ impl<'a> ShardRows<'a> {
             leaves: Vec::new(),
             tested: 0,
             cols: Vec::new(),
-            plain: Vec::new(),
         }
     }
 
@@ -1896,10 +1642,6 @@ impl<'a> ShardRows<'a> {
                     FIRST_WINDOW
                 };
                 self.tested = 0;
-                let plain = self.sh.plain.iter();
-                self.plain = plain
-                    .map(|p| p.as_ref().map_or(Ok(None), |p| Column::open(st, p)))
-                    .collect::<EsResult<_>>()?;
                 self.cols = self
                     .sh
                     .cols
@@ -2038,17 +1780,6 @@ impl<'a> ShardRows<'a> {
     fn pop(&mut self, values: &mut u64) -> EsResult<Vec<V>> {
         let r = self.buf.pop_front().unwrap_or(0);
         let mut row = Vec::with_capacity(self.cols.len());
-        for c in self.plain.iter_mut() {
-            let v = match c {
-                Some(c) => c.value(r)?,
-                None => V::Null,
-            };
-            *values += !v.is_null() as u64;
-            row.push(v);
-        }
-        if !row.is_empty() {
-            return Ok(row);
-        }
         for c in self.cols.iter_mut() {
             let v = match c {
                 Some(b) => match b.point(r)? {

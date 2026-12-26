@@ -3100,6 +3100,8 @@ fn other_wire(node: &str) -> EsError {
 }
 
 struct RShard {
+    /// the form of the rows for ES|QL its node has, once `ctx` is open; 0: none
+    rows: u64,
     index: String,
     uuid: String,
     shard: u32,
@@ -3450,6 +3452,8 @@ struct ShardCtx {
     /// Every use extends the context by this much, so a scroll or PIT in active use does not expire mid-way.
     keep_alive: Duration,
     of: Holder,
+    /// where the reader of ES|QL is in it
+    rows: Arc<Mutex<Option<crate::esql::Reader>>>,
 }
 
 /// What a context was opened for.
@@ -3522,6 +3526,7 @@ impl CtxTable {
                 expires: now + keep_alive,
                 keep_alive,
                 of,
+                rows: Arc::default(),
             },
         );
         Ok(())
@@ -3992,6 +3997,37 @@ impl Node {
         Ok((r, tok))
     }
 
+    /// The next rows of a shard for ES|QL, from the snapshot of its context.
+    fn shard_rows(&self, b: &J) -> EsResult<crate::esql::Page> {
+        let id = b["ctx"].as_str().unwrap_or("");
+        let (index, shard, snap, rows) = {
+            let mut m = self.ctxs.lock().map_err(err500)?;
+            let x = m.touch(id, None).filter(|x| !x.index.is_closed()).ok_or_else(|| {
+                EsError::new(
+                    404,
+                    "search_context_missing_exception",
+                    format!("No search context found for id [{id}]"),
+                )
+            })?;
+            (x.index.clone(), x.shard, x.snap.clone(), x.rows.clone())
+        };
+        let after = b["after"].as_u64().unwrap_or(0);
+        let most = b["most"].as_u64().unwrap_or(1) as usize;
+        let mut rows = rows.lock().unwrap_or_else(|p| p.into_inner());
+        // (what an error leaves behind is not gone on with)
+        let mut reader = match rows.take() {
+            Some(r) => r,
+            None => crate::esql::Reader::asked(index, shard, snap, &b["asked"])?,
+        };
+        let page = reader.page(after, most)?;
+        *rows = Some(reader);
+        Ok(page)
+    }
+
+    fn shard_rows_wire(&self, b: &J) -> EsResult<Vec<u8>> {
+        bincode::serialize(&self.shard_rows(b)?).map_err(err500)
+    }
+
     /// Releases the fetch-phase pins of a finished search.
     fn free_ctxs(&self, toks: &[String]) {
         if let Ok(mut m) = self.ctxs.lock() {
@@ -4074,6 +4110,7 @@ impl Node {
                     .filter(|c| r.is_started(c) && s.nodes.get(c).is_some_and(|n| n.alive))
                     .collect();
                 out.push(RShard {
+                    rows: 0,
                     index: i.name.clone(),
                     uuid: im.uuid.clone(),
                     shard: sh as u32,
@@ -4207,6 +4244,17 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "shard", "fetch"]) => {
             reading_part(|| n.shard_fetch(&body(req))).and_then(|h| ok(J::Array(h)))
         }
+        // (rows for ES|QL, in a form that `_internal/ctx/open` tells of)
+        ("POST", ["_internal", "shard", "rows"]) => match reading_part(|| n.shard_rows_wire(&body(req))) {
+            Ok(body) => Ok(Response {
+                status: 200,
+                body,
+                content_type: "application/octet-stream",
+                headers: vec![],
+                on_sent: None,
+            }),
+            Err(e) => Err(e),
+        },
         ("POST", ["_internal", "shard", "bulk"]) => crate::api::guarded_reading(|| {
             crate::util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
         })
@@ -4335,7 +4383,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             let wait = Duration::from_millis(b["wait"].as_u64().unwrap_or(0));
             crate::tasks::get_here(b["id"].as_str().unwrap_or(""), wait)
         }
-        ("POST", ["_internal", "ctx", "open"]) => n.open_ctx(&body(req)).and_then(|id| ok(json!({"id": id}))),
+        ("POST", ["_internal", "ctx", "open"]) => n
+            .open_ctx(&body(req))
+            .and_then(|id| ok(json!({"id": id, "rows": crate::esql::ROWS_WIRE}))),
         ("POST", ["_internal", "ctx", "close"]) => {
             let b = body(req);
             if b["scrolls"] == true {
@@ -7103,6 +7153,7 @@ fn each_is_empty(q: &J) -> bool {
 impl RShard {
     fn clone_rs(&self) -> RShard {
         RShard {
+            rows: self.rows,
             index: self.index.clone(),
             uuid: self.uuid.clone(),
             shard: self.shard,
@@ -7133,6 +7184,7 @@ fn decode_rs(v: &J) -> Vec<RShard> {
         .into_iter()
         .flatten()
         .map(|x| RShard {
+            rows: 0,
             index: x[0].as_str().unwrap_or("").into(),
             uuid: x[1].as_str().unwrap_or("").into(),
             shard: x[2].as_u64().unwrap_or(0) as u32,
@@ -7215,6 +7267,7 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<
                 &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms, "scroll": scroll}),
             ) {
                 rs.ctx = Some((c, v["id"].as_str().unwrap_or("").into()));
+                rs.rows = v["rows"].as_u64().unwrap_or(0);
                 return Ok(rs);
             }
         }
@@ -7233,6 +7286,57 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<
         }
     }
     failed.map_or(Ok(out), Err)
+}
+
+/// The shards of an ES|QL query, each held as it is on the node that reads it.
+pub(crate) struct ShardPages<'a> {
+    pinned: Pinned<'a>,
+    /// what is asked of all of them
+    asked: J,
+}
+
+/// Opens the shards of `expr` for [`ShardPages`]; `None`: a node of an older version has one of them.
+pub(crate) fn shard_pages<'a>(
+    n: &'a Node,
+    expr: &str,
+    req: &Request,
+    asked: &crate::esql::Asked,
+) -> EsResult<Option<ShardPages<'a>>> {
+    // (nobody else knows these contexts, as those of a scroll within a request)
+    let pinned = crate::memgov::apart(|| pin(n, n.rshards(expr, req)?, ROWS_KEEP_ALIVE.as_millis() as u64, true))?;
+    if pinned.shards.iter().any(|s| s.rows != crate::esql::ROWS_WIRE) {
+        return Ok(None);
+    }
+    let asked = serde_json::to_value(asked).map_err(err500)?;
+    Ok(Some(ShardPages { pinned, asked }))
+}
+
+/// How long the shards of a query wait for the next page to be asked for.
+const ROWS_KEEP_ALIVE: Duration = Duration::from_secs(300);
+
+impl ShardPages<'_> {
+    pub(crate) fn count(&self) -> usize {
+        self.pinned.shards.len()
+    }
+
+    /// See [`crate::esql::Reader::page`].
+    pub(crate) fn page(&self, i: usize, after: u64, most: usize) -> EsResult<crate::esql::Page> {
+        let rs = &self.pinned.shards[i];
+        let n = self.pinned.node;
+        let (node, id) = rs.ctx.as_ref().ok_or_else(|| err500("a shard without a context"))?;
+        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most});
+        let page = match *node == n.conf.id {
+            true => crate::api::guarded_reading(|| reading_part(|| n.shard_rows(&body))),
+            false => {
+                let addr = n
+                    .node_addr(node)
+                    .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{node}] left")))?;
+                n.post_bin(&addr, "/_internal/shard/rows", &body)
+                    .and_then(|b| crate::api::guarded_reading(|| bincode::deserialize(&b).map_err(err500)))
+            }
+        };
+        page.map_err(|e| crate::api::shard_error_in(e, Some((&rs.index, &rs.uuid))))
+    }
 }
 
 /// `_cat/indices` in a cluster: health from the routing, documents and sizes from the nodes of the primaries.

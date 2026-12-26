@@ -395,7 +395,9 @@ fn columns_and_source_tell_the_same() {
     good(&s, "POST /p1,p2/_refresh", "");
     let limited = r#"{"actions":[{"add":{"index":"p1","alias":"some","filter":{"term":{"k":"a"}}}}]}"#;
     good(&s, "POST /_aliases", limited);
-    for from in ["p1", "p1,p2", "p*,-p2", "some", "some,p2"] {
+    let routed = r#"{"actions":[{"add":{"index":"p1","alias":"routed","search_routing":"7"}}]}"#;
+    good(&s, "POST /_aliases", routed);
+    for from in ["p1", "p1,p2", "p*,-p2", "some", "some,p2", "routed,p2"] {
         let mut queries = vec![
             "WHERE n > 5 | LIMIT 1000".to_string(),
             "WHERE n > 3 AND k == \"a\" | STATS c = COUNT(*), m = MAX(d) BY k, b".to_string(),
@@ -404,6 +406,9 @@ fn columns_and_source_tell_the_same() {
             "EVAL x = MV_MAX(i) + n | STATS SUM(x), COUNT_DISTINCT(v), PERCENTILE(d, 50)".to_string(),
             "INLINE STATS m = AVG(n) BY k | LIMIT 1000".to_string(),
             "WHERE t.k == \"none\" | STATS COUNT(*)".to_string(),
+            "KEEP _id, _version, _index, n, sc | LIMIT 1000".to_string(),
+            "WHERE n > 2 | KEEP _source, k | LIMIT 1000".to_string(),
+            "KEEP _ignored, _score, t | SORT t, _ignored | LIMIT 1000".to_string(),
         ];
         for f in fields
             .as_object()
@@ -416,7 +421,7 @@ fn columns_and_source_tell_the_same() {
         for q in queries {
             let from = match q.contains("INLINE") {
                 true => from.to_string(),
-                false => format!("{from} METADATA _index"),
+                false => format!("{from} METADATA _index, _id, _version, _source, _ignored, _score"),
             };
             for filter in [J::Null, json!({"bool": {"filter": [{"range": {"n": {"gte": 2}}}]}})] {
                 let mut body = json!({"query": format!("FROM {from} | {q}")});
@@ -431,6 +436,12 @@ fn columns_and_source_tell_the_same() {
                     (status, parts.map(|p| r[p].take()), w)
                 });
                 let columns = told[1].clone();
+                let rows = |t: &J| t.as_array().cloned().unwrap_or_default();
+                let other = rows(&told[0].1[1])
+                    .into_iter()
+                    .zip(rows(&columns.1[1]))
+                    .find(|(a, b)| a != b);
+                assert_eq!(other, None, "{body}");
                 assert_eq!(std::mem::take(&mut told[0]), columns, "{body}");
             }
         }

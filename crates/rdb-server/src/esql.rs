@@ -25,6 +25,7 @@ use crate::index::Index;
 
 use agg::{is_aggregate, kahan, Agg, AggKind, AggState};
 use parse::{Ast, Cmd, Field, Node, Params, Parser, STAR};
+pub(crate) use rows::{Asked, Page, Reader, WIRE as ROWS_WIRE};
 
 /// The `LIMIT` Elasticsearch adds to a query without one, and the largest it accepts.
 const DEFAULT_LIMIT: usize = 1000;
@@ -46,6 +47,8 @@ mod fun;
 pub(crate) mod native;
 #[path = "esql_parse.rs"]
 mod parse;
+#[path = "esql_rows.rs"]
+mod rows;
 #[path = "esql_time.rs"]
 mod time;
 #[path = "esql_view.rs"]
@@ -93,7 +96,7 @@ fn unsupported(what: impl std::fmt::Display) -> EsError {
 
 // ---------------------------------------------------------------- types and values
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Ty {
     Null,
     Boolean,
@@ -219,7 +222,7 @@ fn is_lines(polys: &[Rings]) -> bool {
     !polys.is_empty() && polys.iter().all(crate::geo::is_line)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum Shape {
     Point(f64, f64),
     Polys(Vec<Rings>),
@@ -315,7 +318,7 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum V {
     Null,
     B(bool),
@@ -5402,6 +5405,97 @@ pub fn handle(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http:
     })
 }
 
+/// The rows of a search into the steps, as a scroll over the `_source` of all documents: for clusters with nodes that
+/// have no [`rows`]. How many documents there were, and how many values.
+fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, u64)> {
+    let Some((index, fields)) = &p.source else {
+        return Ok((0, 0));
+    };
+    let plain = fields.len() - p.metas;
+    let whole = search["_source"] == true;
+    let (mut documents, mut values) = (0, 0);
+    // the indices by name, and what of a document the fields are read from
+    let indices: HashMap<String, (Arc<Index>, Arc<crate::mapping::Mapping>)> = srv
+        .cat()
+        .resolve(index, true)?
+        .into_iter()
+        .map(|i| {
+            let m = i.mapping();
+            (i.name.clone(), (i, m))
+        })
+        .collect();
+    let mut err = None;
+    crate::byquery::scan(
+        srv,
+        index,
+        &[],
+        search,
+        whole,
+        |_| true,
+        |hits| {
+            for h in hits {
+                let src = match &h["_source"] {
+                    J::String(s) if s.starts_with(crate::util::raw_mark()) => {
+                        serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
+                    }
+                    v => v.clone(),
+                };
+                // (an index made since then has nothing the plan knows of)
+                let Some((index, mapping)) = h["_index"].as_str().and_then(|n| indices.get(n)) else {
+                    continue;
+                };
+                let reader = crate::present::Reader {
+                    mapping,
+                    analyzers: &index.analyzers,
+                    index: &index.name,
+                };
+                let mut row = Vec::with_capacity(fields.len());
+                for (i, (name, ty)) in fields.iter().enumerate() {
+                    // (of several types a value has that of its index)
+                    let own = match p.unions.contains(name) {
+                        true => mapping.get(name).map(|f| Ty::of_mapping(f.type_name())),
+                        false => None,
+                    };
+                    let ty = &own.unwrap_or(*ty);
+                    if *ty == Ty::Unsupported {
+                        row.push(V::Null);
+                        continue;
+                    }
+                    if i >= plain {
+                        row.push(meta_value(name, h));
+                        continue;
+                    }
+                    match field_value(&reader, name, *ty, &src) {
+                        Ok(v) => {
+                            if !v.is_null() {
+                                values += 1;
+                            }
+                            row.push(match own {
+                                Some(t) if !v.is_null() => V::Of(t, Box::new(v)),
+                                _ => v,
+                            })
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            return Ok(false);
+                        }
+                    }
+                }
+                documents += 1;
+                ex.push(row);
+                if ex.done {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+    )?;
+    match err {
+        Some(e) => Err(e),
+        None => Ok((documents, values)),
+    }
+}
+
 fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
     if let Some(f) = req.param("format") {
         if f != "json" {
@@ -5560,28 +5654,15 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             blocked = out.rows;
         }
         (Some((index, fields)), None) => {
-            let query = if p.filter.is_empty() {
-                json!({"match_all": {}})
-            } else {
-                json!({"bool": {"filter": p.filter}})
-            };
-            // the indices by name, and what of a document the fields are read from
-            let indices: HashMap<String, (Arc<Index>, Arc<crate::mapping::Mapping>)> = srv
-                .cat()
-                .resolve(index, true)?
-                .into_iter()
-                .map(|i| {
-                    let m = i.mapping();
-                    (i.name.clone(), (i, m))
-                })
-                .collect();
             let mut names = std::collections::HashSet::new();
-            for (_, m) in indices.values() {
-                let read = fields[..fields.len() - metas]
+            let plain = fields.len() - metas;
+            for i in srv.cat().resolve(index, true)? {
+                let m = i.mapping();
+                let read = fields[..plain]
                     .iter()
                     .filter(|(n, t)| *t != Ty::Unsupported || p.unions.contains(n));
                 for f in read.filter_map(|(n, _)| m.get(n)) {
-                    names.extend(crate::present::paths(m, f));
+                    names.extend(crate::present::paths(&m, f).into_iter().map(|p| p.to_string()));
                 }
             }
             // (what `METADATA` names comes last)
@@ -5593,79 +5674,29 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                 (_, true) => J::Bool(false),
                 _ => json!(names),
             };
-            let mut search = json!({"query": query, "_source": source, "size": PAGE});
+            let mut search = json!({"query": {"match_all": {}}, "_source": source, "size": PAGE});
+            if !p.filter.is_empty() {
+                search["query"] = json!({"bool": {"filter": p.filter}});
+            }
             if wanted("_version") {
                 search["version"] = J::Bool(true);
             }
-            let mut err = None;
-            crate::byquery::scan(
-                srv,
-                index,
-                &[],
-                search,
-                whole,
-                |_| true,
-                |hits| {
-                    for h in hits {
-                        let src = match &h["_source"] {
-                            J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                                serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                            }
-                            v => v.clone(),
-                        };
-                        // (an index made since then has nothing the plan knows of)
-                        let Some((index, mapping)) = h["_index"].as_str().and_then(|n| indices.get(n)) else {
-                            continue;
-                        };
-                        let reader = crate::present::Reader {
-                            mapping,
-                            analyzers: &index.analyzers,
-                            index: &index.name,
-                        };
-                        let mut row = Vec::with_capacity(fields.len());
-                        for (i, (name, ty)) in fields.iter().enumerate() {
-                            // (of several types a value has that of its index)
-                            let own = match p.unions.contains(name) {
-                                true => mapping.get(name).map(|f| Ty::of_mapping(f.type_name())),
-                                false => None,
-                            };
-                            let ty = &own.unwrap_or(*ty);
-                            if *ty == Ty::Unsupported {
-                                row.push(V::Null);
-                                continue;
-                            }
-                            if i >= plain {
-                                row.push(meta_value(name, h));
-                                continue;
-                            }
-                            match field_value(&reader, name, *ty, &src) {
-                                Ok(v) => {
-                                    if !v.is_null() {
-                                        values += 1;
-                                    }
-                                    row.push(match own {
-                                        Some(t) if !v.is_null() => V::Of(t, Box::new(v)),
-                                        _ => v,
-                                    })
-                                }
-                                Err(e) => {
-                                    err = Some(e);
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                        documents += 1;
-                        ex.push(row);
-                        if ex.done {
-                            return Ok(false);
-                        }
-                    }
-                    Ok(true)
-                },
-            )?;
-            if let Some(e) = err {
-                return Err(e);
-            }
+            let asked = rows::Asked {
+                fields: fields.clone(),
+                own: fields.iter().map(|(n, _)| p.unions.contains(n)).collect(),
+                metas: plain,
+                search: search.clone(),
+                scored: false,
+                questions: vec![],
+            };
+            let shards = match native::enabled() {
+                true => rows::open(srv, index, asked)?,
+                false => None,
+            };
+            (documents, values) = match shards {
+                Some(shards) => shards.stream(&mut ex)?,
+                None => scrolled(srv, &p, search, &mut ex)?,
+            };
         }
     }
     if let Some(e) = ex.refused.take() {

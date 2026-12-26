@@ -3211,3 +3211,88 @@ fn a_cluster_answers_a_client_as_one_node_does() {
         assert_eq!(t["template"]["settings"]["index"]["hidden"], "true", "{r}");
     }
 }
+
+/// ES|QL reads the columns of a shard on the node that has it: the rows are those of the `_source` of every document,
+/// whichever node is asked, also through aliases with a filter or a routing, and no context is left behind.
+#[test]
+fn rows_of_esql_come_from_the_shards_of_all_nodes() {
+    let c = Cluster::start("esqlrows");
+    let props = json!({
+        "n": {"type": "long"}, "k": {"type": "keyword"}, "at": {"type": "date"}, "t": {"type": "text"},
+        "sc": {"type": "scaled_float", "scaling_factor": 100}, "g": {"type": "geo_point"}, "ip": {"type": "ip"},
+        "b": {"type": "boolean"}, "d": {"type": "double"}, "u": {"type": "unsigned_long"}
+    });
+    let settings = json!({"number_of_shards": 5, "number_of_replicas": 1});
+    let made = json!({"settings": settings, "mappings": {"properties": props}});
+    c.call(0, "PUT", "/r1", &made.to_string());
+    c.call(
+        1,
+        "PUT",
+        "/r2",
+        r#"{"mappings":{"properties":{"n":{"type":"integer"},"k":{"type":"text"}}}}"#,
+    );
+    let mut docs = String::new();
+    for i in 0..3000 {
+        let mut d = json!({"n": i, "k": [format!("k{}", i % 7), "all"], "at": 1767225600000i64 + i * 1000, "t": format!("word{} of", i % 3),
+            "sc": i as f64 / 7.0, "g": {"lat": 1.5, "lon": i % 90}, "ip": format!("10.0.0.{}", i % 250), "b": i % 2 == 0, "d": i as f64 / 4.0, "u": 9_000_000_000_000_000_000u64});
+        if i % 11 == 0 {
+            d = json!({"n": i});
+        }
+        docs += &format!("{{\"index\":{{\"_index\":\"r1\",\"_id\":\"{i}\"}}}}\n{d}\n");
+        if i % 10 == 0 {
+            docs +=
+                &format!("{{\"index\":{{\"_index\":\"r2\",\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"k\":\"some text\"}}\n");
+        }
+    }
+    assert_eq!(c.call(2, "POST", "/_bulk?refresh=true", &docs)["errors"], false);
+    c.call(
+        0,
+        "POST",
+        "/r1/_delete_by_query?refresh=true",
+        r#"{"query":{"term":{"n":17}}}"#,
+    );
+    let aliases = json!({"actions": [
+        {"add": {"index": "r1", "alias": "some", "filter": {"term": {"k": "k3"}}}},
+        {"add": {"index": "r1", "alias": "part", "search_routing": "7"}}
+    ]});
+    c.call(1, "POST", "/_aliases", &aliases.to_string());
+    let esql = |node: usize, q: &str| c.call(node, "POST", "/_query", &json!({ "query": q }).to_string());
+    for node in 0..3 {
+        // (all of the rows once, with what each document has)
+        let r = esql(node, "FROM r1 METADATA _id, _index, _source | KEEP _id, _index, n, k, at, t, sc, g, ip, b, d, u, _source | SORT n | LIMIT 5000");
+        let rows = r["values"].as_array().unwrap();
+        assert_eq!(rows.len(), 2999);
+        for (row, i) in rows.iter().zip((0..3000).filter(|i| *i != 17)) {
+            assert_eq!(
+                (&row[0], &row[1], &row[2]),
+                (&json!(i.to_string()), &json!("r1"), &json!(i))
+            );
+            assert_eq!(row[12]["n"], i, "{row}");
+            if i % 11 == 0 {
+                assert!((3..12).all(|k| row[k].is_null()), "{row}");
+                continue;
+            }
+            assert_eq!(row[3], json!(["all", format!("k{}", i % 7)]));
+            assert_eq!(row[5], format!("word{} of", i % 3));
+            assert_eq!(row[6], json!((i as f64 / 7.0 * 100.0).round() / 100.0));
+            assert_eq!(row[7], format!("POINT ({}.0 1.5)", i % 90));
+            assert_eq!((&row[9], &row[10]), (&json!(i % 2 == 0), &json!(i as f64 / 4.0)));
+            assert_eq!(row[11], json!(9_000_000_000_000_000_000u64));
+        }
+        let r = esql(node, "FROM some | STATS c = COUNT(*), s = SUM(n)");
+        let of = (0..3000i64).filter(|i| i % 7 == 3 && i % 11 != 0 && *i != 17);
+        assert_eq!(r["values"], json!([[of.clone().count(), of.sum::<i64>()]]));
+        let part = c.call(node, "GET", "/part/_count", "")["count"].clone();
+        assert!(part.as_u64().is_some_and(|n| n > 0 && n < 2999));
+        assert_eq!(esql(node, "FROM part | STATS COUNT(*)")["values"], json!([[part]]));
+        // (a field of two types)
+        let r = esql(node, "FROM r* METADATA _index | EVAL m = n::LONG, w = k::STRING | WHERE m == 20 | KEEP _index, m, w | SORT _index");
+        assert_eq!(r["values"], json!([["r1", 20, ["all", "k6"]], ["r2", 20, "some text"]]));
+        assert_eq!(esql(node, "FROM r1 | LIMIT 3 | STATS COUNT(*)")["values"], json!([[3]]));
+    }
+    let end = Instant::now() + Duration::from_secs(20);
+    while (0..3).any(|n| search_contexts(&c, n) > 0) {
+        assert!(Instant::now() < end, "contexts are left");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
