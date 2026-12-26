@@ -189,6 +189,7 @@ impl Plan {
                         let mut s = s.borrow_mut();
                         let key = match v {
                             P::Text(t) if s.get(t).is_some() => return Some(P::Null),
+                            P::Long(n) if s.has_long(n) => return Some(P::Null),
                             v => v.value().key().ok()?,
                         };
                         grown(s.len(), "set").ok()?;
@@ -220,7 +221,14 @@ impl<'a> Maker<'a> {
         }) else {
             return None;
         };
-        let Xk::Get(m, name, _) = &of.k else { return None };
+        let (m, name) = match &of.k {
+            Xk::Get(m, name, _) => (m, name),
+            Xk::At(m, i, _) | Xk::MapAt(m, i) => match &i.bare().k {
+                Xk::Lit(V::Str(name)) => (m, name),
+                _ => return None,
+            },
+            _ => return None,
+        };
         let Xk::Local(slot, _) = &m.k else { return None };
         if Some(*slot) == self.doc || self.params.is_some_and(|p| p.0 == *slot) {
             return None;

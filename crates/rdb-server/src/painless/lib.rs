@@ -64,6 +64,12 @@ pub fn array_of(class: &str, l: Vec<V>) -> V {
 
 /// Calls the method `m` of `v`; its arguments are of the types it wants. `var`: `v` is what a variable holds.
 pub fn method(run: &mut Run, v: &V, m: &Member, a: &[V], var: bool) -> EsResult<V> {
+    // (what is done for every row of a segment is not looked for among all the names)
+    match (v, m.name, a) {
+        (V::Map(t), "get", [k]) if t.kind() == Kind::Usual => return Ok(returned(call::entry(t, &k.key()?), m)),
+        (V::Set(s), "add", [x]) if s.kind() == Kind::Usual => return coll::add(run, v, x.clone()).map(V::Bool),
+        _ => {}
+    }
     match found(run, v, m, a, var)? {
         Some(v) => Ok(returned(v, m)),
         None => Err(missing(m)),

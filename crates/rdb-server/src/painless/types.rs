@@ -100,6 +100,8 @@ pub struct Table {
     /// by the name in scripts
     named: FxHashMap<String, u16>,
     prims: [u16; 9],
+    /// of each class, whether it is a primitive type, and a bit for all that is above it
+    lines: Vec<(Option<Prim>, Box<[u64]>)>,
     pub known: Known,
 }
 
@@ -235,13 +237,26 @@ impl Table {
             boxes: boxes.map(|b| at(&format!("java.lang.{b}"))),
         };
         let prims = PRIMS.map(|p| at(p).0);
-        Table {
+        let mut all = Table {
             classes,
             contexts,
             named,
             prims,
+            lines: Vec::new(),
             known,
-        }
+        };
+        all.lines = (0..all.classes.len() as u16)
+            .map(|c| {
+                const ALL: [Prim; 9] = {
+                    use Prim::*;
+                    [Void, Bool, Byte, Short, Char, Int, Long, Float, Double]
+                };
+                let mut bits = vec![0u64; all.classes.len().div_ceil(64)];
+                all.above(c).for_each(|a| bits[a as usize / 64] |= 1 << (a % 64));
+                (all.prims.iter().position(|p| *p == c).map(|i| ALL[i]), bits.into())
+            })
+            .collect();
+        all
     }
 
     /// The bit of a context.
@@ -250,12 +265,10 @@ impl Table {
     }
 
     fn prim(&self, t: Ty) -> Option<Prim> {
-        use Prim::*;
-        const ALL: [Prim; 9] = [Void, Bool, Byte, Short, Char, Int, Long, Float, Double];
-        (t.1 == 0)
-            .then(|| self.prims.iter().position(|p| *p == t.0))
-            .flatten()
-            .map(|i| ALL[i])
+        match t.1 {
+            0 => self.lines.get(t.0 as usize)?.0,
+            _ => None,
+        }
     }
 
     pub fn of_prim(&self, p: Prim) -> Ty {
@@ -291,7 +304,8 @@ impl Table {
             let inside = |t: Ty| Ty(t.0, t.1.saturating_sub(1));
             return a == b || a.1 > 0 && b.1 > 0 && self.extends(inside(a), inside(b));
         }
-        a == b || self.above(a.0).any(|c| c == b.0)
+        let above = |l: &(Option<Prim>, Box<[u64]>)| l.1[b.0 as usize / 64] >> (b.0 % 64) & 1 == 1;
+        a == b || self.lines.get(a.0 as usize).is_some_and(above)
     }
 
     /// The classes above one, the nearest first (some twice).

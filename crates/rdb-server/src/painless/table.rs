@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 /// A key of a map or an element of a set.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Key {
     Null,
     Bool(bool),
@@ -27,6 +27,38 @@ pub enum Key {
     Set(Rc<indexmap::IndexSet<Key>>),
     /// what else is compared by what it is
     Obj(super::Shared<super::misc::Obj>),
+}
+
+impl PartialEq for Key {
+    /// (whole numbers and texts, which most keys are, are told without a call)
+    #[inline]
+    fn eq(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Int(a), Key::Int(b)) => a == b,
+            (Key::Str(a), Key::Str(b)) => a == b,
+            (a, b) => a.same(b),
+        }
+    }
+}
+
+impl Eq for Key {}
+
+/// A `Long` to look for, without a key made of it.
+#[derive(PartialEq, Eq)]
+struct Long(i64);
+
+impl Hash for Long {
+    #[inline]
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_i64(self.0)
+    }
+}
+
+impl indexmap::Equivalent<Key> for Long {
+    #[inline]
+    fn equivalent(&self, k: &Key) -> bool {
+        matches!(k, Key::Int(i) if *i == self.0)
+    }
 }
 
 impl Hash for Key {
@@ -77,6 +109,28 @@ pub fn text_hash(s: &str) -> i32 {
 }
 
 impl Key {
+    #[inline(never)]
+    fn same(&self, other: &Key) -> bool {
+        match (self, other) {
+            (Key::Null, Key::Null) => true,
+            (Key::Bool(a), Key::Bool(b)) => a == b,
+            (Key::Int(a), Key::Int(b)) => a == b,
+            (Key::I32(a), Key::I32(b)) => a == b,
+            (Key::I16(a), Key::I16(b)) => a == b,
+            (Key::I8(a), Key::I8(b)) => a == b,
+            (Key::Char(a), Key::Char(b)) => a == b,
+            (Key::F32(a), Key::F32(b)) => a == b,
+            (Key::Big(a), Key::Big(b)) | (Key::Num(a), Key::Num(b)) => a == b,
+            (Key::Str(a), Key::Str(b)) => a == b,
+            (Key::Time(a), Key::Time(b)) => a == b,
+            (Key::List(a), Key::List(b)) => a == b,
+            (Key::Map(a), Key::Map(b)) => a == b,
+            (Key::Set(a), Key::Set(b)) => a == b,
+            (Key::Obj(a), Key::Obj(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// `hashCode` of the value in Java.
     pub fn java_hash(&self) -> i32 {
         match self {
@@ -218,6 +272,15 @@ impl<T> Default for Table<T> {
     }
 }
 
+/// The size of the table of a `HashMap` that got `n` keys one by one.
+pub fn grown(n: usize) -> u32 {
+    let mut room = 16u32;
+    while n as u64 * 4 > room as u64 * 3 && room < 1 << 30 {
+        room *= 2;
+    }
+    room
+}
+
 /// The size of the table for `n` keys a `HashMap` is told of beforehand.
 fn room_for(n: usize) -> u32 {
     let least = (n as f32 / 0.75 + 1.0) as u32;
@@ -257,6 +320,10 @@ impl<T> Table<T> {
         self.m.get(name)
     }
 
+    pub fn has_long(&self, n: i64) -> bool {
+        self.m.contains_key(&Long(n))
+    }
+
     pub fn at(&self, k: &Key) -> Option<&T> {
         self.m.get(k)
     }
@@ -288,7 +355,8 @@ impl<T> Table<T> {
     /// than this one, two of one place were together here too, and are as they came.)
     pub fn in_place_for<U>(&self, other: &Table<U>) -> Box<dyn Iterator<Item = (&Key, &T)> + '_> {
         match (self.order, other.order) {
-            (Order::Hash(here), Order::Hash(there)) if here <= there.max(16) => Box::new(self.m.iter()),
+            // (its table will be large enough for all that come, whatever it is now)
+            (Order::Hash(here), Order::Hash(there)) if here <= there.max(grown(self.len())) => Box::new(self.m.iter()),
             _ => Box::new(self.iter()),
         }
     }

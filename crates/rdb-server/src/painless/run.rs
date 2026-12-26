@@ -31,6 +31,7 @@ pub struct Program {
     starts: Vec<u32>,
     reads: DocReads,
     context: &'static Context,
+    mask: u64,
     /// see [`compile_kept`]
     kept: bool,
 }
@@ -79,6 +80,7 @@ fn made_of(src: &str, context: &'static Context, free: bool) -> Result<Program, 
         starts: c.starts,
         reads,
         context,
+        mask: context.mask(),
         kept: false,
     })
 }
@@ -1048,7 +1050,7 @@ impl Program {
             floor: super::stack_floor(),
             fail: NOWHERE,
             it: V::Null,
-            mask: self.context.mask(),
+            mask: self.mask,
             kept: self.kept,
             doc,
             emitted: None,

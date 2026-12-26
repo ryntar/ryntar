@@ -502,9 +502,77 @@ fn scripts_over_rows_in_pieces() {
     good(&s, "POST /p/_search", &body.to_string());
 }
 
+/// The tests that turn plans off or count them.
+static PLANS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a `scripted_metric` most often does for a row, to add a value to a set or a list of its state, has a short way.
+#[test]
+fn adding_to_a_state_is_planned() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /a",
+        r#"{"mappings":{"properties":{"l":{"type":"long"},"k":{"type":"keyword"}}}}"#,
+    );
+    for i in 0..60 {
+        let doc = match i % 7 {
+            0 => json!({"k": format!("t{}", i % 5)}),
+            1 => json!({"l": [i % 11, 3]}),
+            _ => json!({"l": i % 11, "k": format!("t{}", i % 5)}),
+        };
+        good(&s, "POST /a/_doc", &doc.to_string());
+    }
+    good(&s, "POST /a/_refresh", "");
+    let ask = |state: &str, map: &str| {
+        let of = json!({"init_script": format!("state.x = {state}"), "map_script": map,
+            "combine_script": "return state.x", "reduce_script": "def r = []; for (x in states) { r.addAll(x) } return r"});
+        let q = json!({"size": 0, "query": {"exists": {"field": "k"}}, "aggs": {"m": {"scripted_metric": of},
+            "t": {"terms": {"field": "k"}, "aggs": {"m": {"scripted_metric": of}}}}});
+        let (_, mut r) = call(&s, "POST /a/_search", &q.to_string());
+        r["took"] = J::Null;
+        r
+    };
+    for state in [
+        "new HashSet()",
+        "new TreeSet()",
+        "[]",
+        "new LinkedHashSet()",
+        "[:]",
+        "null",
+        "'t'",
+    ] {
+        for value in [
+            "doc['k'].value",
+            "doc['l'].value",
+            "doc['l'].size() == 0 ? null : doc['l'].value",
+            "doc['l'].size()",
+            "doc['l'].size() == 0 ? 0L : doc['l'].value * 2",
+        ] {
+            for map in [
+                format!("state.x.add({value})"),
+                format!("state['x'].add({value})"),
+                format!("state.y.add({value})"),
+            ] {
+                let before = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed);
+                let is = ask(state, &map);
+                let planned = crate::scriptdoc::PLANNED.load(std::sync::atomic::Ordering::Relaxed) > before;
+                // (the same with a statement no plan has)
+                let want = ask(state, &format!("for (int i = 0; i < 1; i++) {{ {map} }}"));
+                if is["error"].is_null() && want["error"].is_null() {
+                    assert_eq!(is, want, "{state} {map}");
+                    assert!(planned, "{state} {map}");
+                }
+                assert_eq!(is["error"]["type"], want["error"]["type"], "{state} {map}");
+            }
+        }
+    }
+}
+
 /// The short way a script takes ([`crate::painless::plan`]) gives what the interpreter gives: values, types and errors.
 #[test]
 fn plans_give_what_the_interpreter_gives() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::Ordering::Relaxed;
     let s = crate::oracle::server();
     let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"i":{"type":"integer"},"f":{"type":"double"},"h":{"type":"float"},"d":{"type":"date"},"b":{"type":"boolean"},"k":{"type":"keyword"},"u":{"type":"unsigned_long"},"ip":{"type":"ip"},"v":{"type":"version"}}}}"#;

@@ -207,7 +207,7 @@ impl Frozen {
                 let what = o.iter().next().filter(|_| o.len() == 1);
                 let what = what.and_then(|(k, _)| k.strip_prefix(MARK)).map(str::to_string);
                 let Some(what) = what else {
-                    let room = natural(o.len());
+                    let room = super::table::grown(o.len());
                     return Frozen::Map(
                         Order::Hash(room),
                         o.into_iter()
@@ -355,20 +355,11 @@ impl<'de> Deserialize<'de> for Frozen {
     }
 }
 
-/// The table of a `HashMap` that got `n` keys one by one.
-fn natural(n: usize) -> u32 {
-    let mut room = 16u32;
-    while n as u64 * 4 > room as u64 * 3 && room < 1 << 30 {
-        room *= 2;
-    }
-    room
-}
-
 /// A map that an object of JSON tells all of.
 fn plain(o: Order, l: &[(Frozen, Frozen)]) -> bool {
     let texts = l.iter().all(|(k, _)| matches!(k, Frozen::Str(_)));
     let single = matches!(l, [(Frozen::Str(k), _)] if k.starts_with(MARK));
-    texts && !single && (o == Order::Hash(natural(l.len())) || l.is_empty() && o == Order::Hash(0))
+    texts && !single && (o == Order::Hash(super::table::grown(l.len())) || l.is_empty() && o == Order::Hash(0))
 }
 
 #[cfg(test)]

@@ -622,7 +622,17 @@ pub fn by_name(run: &mut Run, v: &V, name: &Rc<str>, a: &[V], types: &[Ty], site
     // (what fits as it is needs no copy)
     let fits = |v: &V, p: Ty| match p.prim() {
         Some(p) => num::prim_of(v) == Some(p),
-        None => p.is_def() || p == Ty::OTHER || matches!(v, V::Null) || p == usual().string && matches!(v, V::Str(_)),
+        None => {
+            p.is_def()
+                || p == Ty::OTHER
+                || matches!(v, V::Null)
+                || p == usual().string && matches!(v, V::Str(_))
+                || p == usual().object
+                    && matches!(
+                        v,
+                        V::Str(_) | V::Int(_) | V::I32(_) | V::Num(_) | V::Set(_) | V::List(_)
+                    )
+        }
     };
     let known = |t: &Ty, p: Ty| t.is_def() || may_be(*t, p);
     if !types.iter().zip(&m.params).all(|(t, p)| known(t, *p)) {
