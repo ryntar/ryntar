@@ -3979,7 +3979,13 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
         return Ok((expr, vec![none], Missing::new()));
     }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
-        if e.typ == "index_not_found_exception" {
+        // (beside one that is there the columns are known, and the search does not find it)
+        let some = || {
+            names
+                .iter()
+                .any(|n| srv.cat().resolve(n, true).is_ok_and(|l| !l.is_empty()))
+        };
+        if e.typ == "index_not_found_exception" && !some() {
             EsError::new(400, "verification_exception", format!("Unknown index [{expr}]"))
         } else {
             e

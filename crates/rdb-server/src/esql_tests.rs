@@ -970,6 +970,29 @@ fn an_object_of_the_source_keeps_its_text() {
     assert_eq!(esql(&s, q), Ok(json!([[r#"{ "b": 1.50,  "c":"x" }"#, "1.50"]])));
 }
 
+/// An index that is not there is told of as Elasticsearch does: alone, and beside one that is.
+#[test]
+fn an_index_that_is_not_there() {
+    let s = crate::oracle::server();
+    let ask = |method: &str, path: &str, body: &str| {
+        let r = s.handle(&crate::oracle::request(method, path, body));
+        let v: J = serde_json::from_slice(&r.body).unwrap();
+        (r.status, v["error"]["reason"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(ask("PUT", "/pub1/_doc/1?refresh=true", r#"{"a":1}"#).0, 201);
+    for (from, status, why) in [
+        ("nothere", 400, "Unknown index [nothere]"),
+        ("nothere,gone", 400, "Unknown index [nothere,gone]"),
+        ("zz*,nothere", 400, "Unknown index [zz*,nothere]"),
+        ("pub1,nothere", 404, "no such index [nothere]"),
+        ("pub*,nothere", 404, "no such index [nothere]"),
+        ("nothere,pub1,gone", 404, "no such index [nothere]"),
+    ] {
+        let (st, reason) = ask("POST", "/_query", &json!({"query": format!("FROM {from}")}).to_string());
+        assert_eq!((st, &*reason), (status, why), "{from}");
+    }
+}
+
 /// The rows of a condition where Elasticsearch gives it to its index, and where it is worked out for every row.
 fn found(s: &Server, condition: &str) -> (Result<J, String>, Result<J, String>) {
     let ids = |q: String| {
