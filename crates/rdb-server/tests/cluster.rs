@@ -2575,3 +2575,109 @@ fn nested_queries_score_by_the_words_of_all_shards() {
         assert_eq!(of("three"), one, "{q}");
     }
 }
+
+/// What Kibana asks of a cluster: the options of index expressions, scripted fields, tasks, searches that go on without
+/// their client, streams and templates, asked of every node.
+#[test]
+fn a_cluster_answers_a_client_as_one_node_does() {
+    let c = Cluster::start("client");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"aliases":{"al":{}},
+        "mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"},"at":{"type":"date"}}}}"#;
+    c.call(0, "PUT", "/d", m);
+    for i in 0..12 {
+        let d = json!({"k": format!("k{}", i % 3), "n": i, "at": format!("2026-01-{:02}T00:00:00Z", i + 1)});
+        c.call(i % 3, "PUT", &format!("/d/_doc/{i}"), &d.to_string());
+    }
+    c.call(0, "POST", "/d/_refresh", "");
+    let auto = r#"{"settings":{"number_of_shards":1,"auto_expand_replicas":"0-1"}}"#;
+    c.call(1, "PUT", "/auto", auto);
+    let r = c.call(2, "GET", "/auto/_settings", "");
+    assert_eq!(r["auto"]["settings"]["index"]["number_of_replicas"], "1", "{r}");
+    let lz = r#"{"index_patterns":["lz*"],"data_stream":{},"template":{"settings":{"hidden":true}}}"#;
+    c.call(0, "PUT", "/_index_template/lz", lz);
+    c.call(1, "PUT", "/_data_stream/lz1", "");
+    for n in 0..3 {
+        // options
+        let status = |path: &str| c.try_call(n, "GET", path, "").expect("an answer").0;
+        assert_eq!(c.call(n, "GET", "/nope,.nope_1?ignore_unavailable=true", ""), json!({}));
+        assert_eq!(status("/nope"), 404);
+        assert_eq!(status("/d,nope/_search"), 404);
+        let r = c.call(n, "GET", "/d,nope/_search?ignore_unavailable=true&size=0", "");
+        assert_eq!(r["hits"]["total"]["value"], 12, "{r}");
+        assert_eq!(status("/no*/_count?allow_no_indices=false"), 404);
+        let r = c.call(n, "GET", "/no*/_search?rest_total_hits_as_int=true", "");
+        assert_eq!((&r["hits"]["total"], &r["_shards"]["total"]), (&json!(0), &json!(0)));
+        assert!(c.call(n, "GET", "/d,nope?ignore_unavailable=true", "")["d"].is_object());
+        assert_eq!(
+            c.call(n, "GET", "/_alias/al", ""),
+            json!({"d": {"aliases": {"al": {}}}})
+        );
+        // runtime fields and dates as bounds
+        let q = json!({
+            "size": 0, "runtime_mappings": {"twice": {"type": "long",
+                "script": "if (doc['n'].size() == 0) { return; } long x = doc['n'].value; emit(x * 2);"}},
+            "query": {"range": {"twice": {"gte": 10}}},
+            "aggs": {"s": {"sum": {"field": "twice"}},
+                "r": {"range": {"field": "at", "ranges": [{"from": "2026-01-07", "to": "now+100y"}]}}}
+        });
+        let r = c.call(n, "POST", "/d/_search", &q.to_string());
+        assert_eq!(r["hits"]["total"]["value"], 7, "{r}");
+        assert_eq!(r["aggregations"]["s"]["value"], 112.0, "{r}");
+        assert_eq!(r["aggregations"]["r"]["buckets"][0]["doc_count"], 6, "{r}");
+        // an update answers with the document
+        let up = r#"{"script":{"source":"ctx._source.m = params.v","params":{"v":7}},"_source":["m"]}"#;
+        let r = c.call(n, "POST", &format!("/d/_update/{n}"), up);
+        assert_eq!(r["get"]["_source"], json!({"m": 7}), "{r}");
+        // a search kept for later
+        let r = c.call(
+            n,
+            "POST",
+            "/d/_async_search?wait_for_completion_timeout=10s&keep_on_completion=true",
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}}}}"#,
+        );
+        assert_eq!(
+            r["response"]["aggregations"]["k"]["buckets"].as_array().unwrap().len(),
+            3,
+            "{r}"
+        );
+        let id = r["id"].as_str().expect("an id");
+        assert_eq!(
+            c.call(n, "GET", &format!("/_async_search/{id}"), "")["is_running"],
+            false
+        );
+        c.call(n, "DELETE", &format!("/_async_search/{id}"), "");
+        // a task
+        let r = c.call(
+            n,
+            "POST",
+            "/d/_update_by_query?wait_for_completion=false&refresh=true&conflicts=proceed",
+            "",
+        );
+        let task = r["task"].as_str().expect("a task");
+        let r = c.call(
+            n,
+            "GET",
+            &format!("/_tasks/{task}?wait_for_completion=true&timeout=30s"),
+            "",
+        );
+        assert_eq!(
+            (&r["completed"], &r["response"]["total"]),
+            (&json!(true), &json!(12)),
+            "{r}"
+        );
+        // a stream that rolls over with its next write, at whatever node
+        let next = format!("-{:06}", n + 2);
+        let r = c.call(n, "POST", "/lz1/_rollover?lazy=true", "");
+        assert_eq!((&r["lazy"], &r["rolled_over"]), (&json!(true), &json!(false)), "{r}");
+        let r = c.call(
+            (n + 1) % 3,
+            "POST",
+            "/lz1/_doc",
+            r#"{"@timestamp":"2026-12-25T00:00:00Z"}"#,
+        );
+        assert!(r["_index"].as_str().unwrap().ends_with(&next), "{r}");
+        let r = c.call(n, "GET", "/_index_template/lz", "");
+        let t = &r["index_templates"][0]["index_template"];
+        assert_eq!(t["template"]["settings"]["index"]["hidden"], "true", "{r}");
+    }
+}

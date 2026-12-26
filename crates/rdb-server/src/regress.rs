@@ -3094,7 +3094,7 @@ fn templates_are_checked_when_they_are_put() {
         json!({"index_patterns": ["q"], "foo": 1}),
         json!({"index_patterns": ["q"], "template": 3}),
         json!({"index_patterns": ["q"], "version": "x"}),
-        json!({"index_patterns": ["q"], "data_stream": {}, "template": {"lifecycle": {"data_retention": "7d"}}}),
+        json!({"index_patterns": ["q"], "data_stream": {}, "template": {"lifecycle": {"data_retention": "x"}}}),
     ] {
         assert_eq!(status("PUT /_index_template/t", b.clone()), 400, "{b}");
     }

@@ -83,8 +83,56 @@ fn because(what: String, e: &EsError) -> EsError {
     out
 }
 
+/// A mapping as Elasticsearch prints it: `dynamic` is a word, and an object with fields does not say that it is one.
+fn shown_mapping(m: &J) -> J {
+    let J::Object(o) = m else { return m.clone() };
+    let one = |(k, v): (&String, &J)| {
+        let v = match (k.as_str(), v) {
+            ("dynamic", J::Bool(b)) => J::String(b.to_string()),
+            ("properties", J::Object(f)) => J::Object(f.iter().map(|(n, d)| (n.clone(), shown_mapping(d))).collect()),
+            _ => v.clone(),
+        };
+        (k.clone(), v)
+    };
+    let has_fields = o
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .is_some_and(|p| !p.is_empty());
+    let needless = |k: &String, v: &J| has_fields && k == "type" && v == "object";
+    J::Object(o.iter().filter(|(k, v)| !needless(k, v)).map(one).collect())
+}
+
+/// Settings under their full names, as Elasticsearch prints them.
+fn shown_settings<'a>(settings: impl IntoIterator<Item = (&'a String, &'a J)>) -> J {
+    let mut flat = BTreeMap::new();
+    for (k, v) in settings {
+        crate::mapping::dotted(k, v, &mut flat);
+    }
+    crate::mapping::nest_settings(&flat)
+}
+
+/// A template as it is shown: what was not given of it stands there with its default.
+fn shown(kind: Kind, mut t: J) -> J {
+    let part = match kind {
+        Kind::Legacy => Some(&mut t),
+        _ => t.get_mut("template"),
+    };
+    if let Some(s) = part.and_then(|p| p.get_mut("settings")).filter(|s| s.is_object()) {
+        *s = shown_settings(&flat_settings(s));
+    }
+    if let (Kind::Index, J::Object(o)) = (kind, &mut t) {
+        o.entry("composed_of").or_insert_with(|| json!([]));
+        if let Some(J::Object(d)) = o.get_mut("data_stream") {
+            for k in ["hidden", "allow_custom_routing"] {
+                d.entry(k).or_insert(J::Bool(false));
+            }
+        }
+    }
+    t
+}
+
 /// How the parser of Elasticsearch calls a value.
-fn token(v: &J) -> &'static str {
+pub(crate) fn token(v: &J) -> &'static str {
     match v {
         J::Null => "VALUE_NULL",
         J::Bool(_) => "VALUE_BOOLEAN",
@@ -179,10 +227,20 @@ pub fn read(kind: Kind, mut body: J) -> EsResult<J> {
 }
 
 /// The `template` of a template.
-fn read_template(what: &str, t: &Map<String, J>) -> EsResult<()> {
+fn read_template(what: &str, t: &mut Map<String, J>) -> EsResult<()> {
     let within = |e: EsError| EsError::wrapped(e, &format!("[{what}] failed to parse field [template]"));
-    for (k, v) in t {
+    for (k, v) in t.iter_mut() {
         match k.as_str() {
+            "lifecycle" if v.is_object() => {
+                let l =
+                    crate::dslife::read("lifecycle_template", v.as_object().unwrap_or(&Map::new())).map_err(|e| {
+                        within(EsError::wrapped(
+                            e,
+                            "[{pos}] [template] failed to parse field [lifecycle]",
+                        ))
+                    })?;
+                *v = J::Object(l);
+            }
             "mappings" => {
                 if !v.is_object() {
                     let why = "[{pos}] [template] failed to parse field [mappings]";
@@ -194,10 +252,14 @@ fn read_template(what: &str, t: &Map<String, J>) -> EsResult<()> {
                     let why = format!("[{{pos}}] [template] {k} doesn't support values of type: {}", token(v));
                     return Err(within(EsError::x_content(why).at_value(k)));
                 };
-                // (what is not done is not to be promised: a stream would keep what it is told to drop)
-                let known = |k: &str, v: &J| k == "enabled" && *v != J::Bool(false);
-                if k == "lifecycle" || k == "data_stream_options" {
-                    if let Some((x, _)) = o.iter().find(|(x, v)| k != "lifecycle" || !known(x, v)) {
+                // (what is not done is not to be promised)
+                let off = |v: &J| {
+                    v.is_null()
+                        || v.as_object()
+                            .is_some_and(|f| f.len() == 1 && f.get("enabled").is_some_and(is_false))
+                };
+                if k == "data_stream_options" {
+                    if let Some((x, _)) = o.iter().find(|(x, v)| *x != "failure_store" || !off(v)) {
                         return Err(EsError::unsupported(format!("[{x}] of [{k}] of a template")));
                     }
                 }
@@ -515,6 +577,7 @@ struct Layers {
     settings: Map<String, J>,
     mappings: J,
     aliases: J,
+    lifecycle: Option<Map<String, J>>,
     /// of legacy templates: their mappings are joined as texts are, whatever they define
     legacy: bool,
 }
@@ -525,6 +588,7 @@ impl Layers {
             settings: Map::new(),
             mappings: json!({}),
             aliases: json!({}),
+            lifecycle: None,
             legacy,
         }
     }
@@ -551,6 +615,10 @@ impl Layers {
             if let J::Object(m) = m {
                 self.add_mappings(m);
             }
+        }
+        if let Some(J::Object(l)) = part.get("lifecycle") {
+            let all = self.lifecycle.get_or_insert_with(Map::new);
+            all.extend(l.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
         if let (Some(J::Object(a)), J::Object(all)) = (part.get("aliases"), &mut self.aliases) {
             // (an alias is defined as a whole)
@@ -712,7 +780,8 @@ impl Templates {
                 // the options that change how a stream works are not implemented
                 for (k, v) in ds.as_object().into_iter().flatten() {
                     match (k.as_str(), v) {
-                        ("hidden" | "allow_custom_routing", J::Bool(false)) => {}
+                        ("hidden", v) if matches!(crate::mapping::json_word(v).as_str(), "true" | "false") => {}
+                        ("allow_custom_routing", J::Bool(false)) => {}
                         _ => return Err(EsError::unsupported(format!("data stream option [{k}]"))),
                     }
                 }
@@ -833,7 +902,7 @@ impl Templates {
                 ),
             });
         }
-        let get = |n: &String| self.map(kind).get(n).map_or(J::Null, |t| (**t).clone());
+        let get = |n: &String| self.map(kind).get(n).map_or(J::Null, |t| shown(kind, (**t).clone()));
         Ok(match kind {
             Kind::Index => json!({
                 "index_templates": names.iter().map(|n| json!({"name": n, "index_template": get(n)})).collect::<Vec<_>>()
@@ -859,6 +928,27 @@ impl Templates {
         self.winner(name)
             .filter(|(_, t)| t.get("data_stream").is_some())
             .map(|(n, _)| n.clone())
+    }
+
+    /// What a new data stream takes from its template, besides the mappings and settings of its indices.
+    pub fn of_data_stream(&self, template: &str) -> Map<String, J> {
+        let mut out = Map::new();
+        let Some(t) = self.index.get(template) else { return out };
+        if crate::mapping::json_word(&t["data_stream"]["hidden"]) == "true" {
+            out.insert("hidden".into(), true.into());
+        }
+        if let Some(l) = self.composed(t).lifecycle {
+            out.insert("lifecycle".into(), J::Object(l));
+        }
+        out
+    }
+
+    /// The settings that a template gives, by their whole names, and its `_meta`.
+    pub fn settings_and_meta(&self, template: &str) -> (Map<String, J>, Option<J>) {
+        match self.index.get(template) {
+            Some(t) => (self.composed(t).settings, t.get("_meta").cloned()),
+            None => Default::default(),
+        }
     }
 
     /// What a composable template and its components give.
@@ -1032,18 +1122,74 @@ impl Templates {
     }
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
-    pub fn simulate(&self, index: &str) -> J {
-        let (all, used) = self.resolve(index);
-        let overlapping: Vec<J> = self
-            .index
-            .iter()
-            .filter(|(n, b)| Some(*n) != used.as_ref() && patterns(b).iter().any(|p| crate::util::wildcard(p, index)))
-            .map(|(n, b)| json!({"name": n, "index_patterns": patterns(b)}))
-            .collect();
-        json!({
-            "template": all.body(),
-            "overlapping": overlapping,
-        })
+    pub fn simulate_index(&self, index: &str) -> EsResult<J> {
+        match self.winner(index) {
+            Some((name, t)) => self.simulated(name, t),
+            None => Ok(json!({})),
+        }
+    }
+
+    /// `POST /_index_template/_simulate[/{name}]`: what the template of this name gives, or the one of the request, which
+    /// is then taken as if it was put.
+    pub fn simulate(&self, name: Option<&str>, body: Option<J>) -> EsResult<J> {
+        let Some(body) = body else {
+            let name = name.unwrap_or_default();
+            let Some(t) = self.index.get(name) else {
+                return Err(EsError::illegal(format!(
+                    "unable to simulate template [{name}] that does not exist"
+                )));
+            };
+            return self.simulated(name, t);
+        };
+        let made = format!("simulate_template_{}", crate::util::uuid().to_lowercase());
+        let name = name.unwrap_or(&made);
+        let mut with = Templates {
+            index: self.index.clone(),
+            component: self.component.clone(),
+            legacy: self.legacy.clone(),
+        };
+        with.check(Kind::Index, name, &body)?;
+        with.put(Kind::Index, name, body, false)?;
+        match with.index.get(name) {
+            Some(t) => with.simulated(name, t),
+            None => Ok(json!({})),
+        }
+    }
+
+    fn simulated(&self, name: &str, t: &J) -> EsResult<J> {
+        let mine = patterns(t);
+        let of_stream = t.get("data_stream").is_some();
+        let mut all = self.composed(t);
+        let tier = if of_stream { "data_hot" } else { "data_content" };
+        all.settings
+            .entry("index.routing.allocation.include._tier_preference")
+            .or_insert_with(|| tier.into());
+        let mut template = json!({"settings": shown_settings(&all.settings), "aliases": all.aliases});
+        if of_stream {
+            let m = &mut all.mappings;
+            m["_data_stream_timestamp"] = json!({"enabled": true});
+            if m["properties"].get("@timestamp").is_none() {
+                m["properties"]["@timestamp"] = json!({"type": "date"});
+            }
+        }
+        if all.mappings != json!({}) {
+            template["mappings"] = shown_mapping(&all.mappings);
+        }
+        if let Some(mut l) = all.lifecycle {
+            l.retain(|_, v| !v.is_null());
+            template["lifecycle"] = J::Object(l);
+        }
+        let mut steps = MOST_STEPS;
+        let mut overlapping = Vec::new();
+        for (n, b) in self.legacy.iter().chain(self.index.iter().filter(|(n, _)| *n != name)) {
+            let theirs = patterns(b);
+            let meet = any_intersect(&theirs, &mine, &mut steps)
+                .ok_or_else(|| EsError::illegal("there are too many index patterns to compare them"))?;
+            if meet {
+                overlapping.push(json!({"name": n, "index_patterns": theirs}));
+            }
+        }
+        Ok(json!({"template": template, "overlapping": overlapping}))
     }
 }
 
@@ -1239,8 +1385,8 @@ mod tests {
         // a component in use cannot be removed
         assert_eq!(t.delete(Kind::Component, "base").unwrap_err().status, 400);
         assert_eq!(t.delete(Kind::Index, "nope").unwrap_err().status, 404);
-        let sim = t.simulate("logs-app-7");
-        assert_eq!(sim["template"]["settings"]["index.number_of_shards"], json!(1));
+        let sim = t.simulate_index("logs-app-7").unwrap();
+        assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
         t.delete(Kind::Index, "logs*").unwrap();
         assert!(t.index.is_empty());

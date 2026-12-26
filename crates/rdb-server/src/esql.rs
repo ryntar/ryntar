@@ -1663,6 +1663,9 @@ impl<'a> Ctx<'a> {
         if !matches!(n.ast, Ast::Str(_)) {
             return Ok((e, t));
         }
+        if other.instant() {
+            without_zone("a date as a text")?;
+        }
         let (v, name) = match other {
             Ty::Datetime | Ty::DateNanos => (
                 instant_of(s).map(V::I),
@@ -1782,6 +1785,9 @@ impl<'a> Ctx<'a> {
                 if !(t.string() || t.numeric() || matches!(t, Ty::Datetime | Ty::DateNanos | Ty::Null)) {
                     return Err(self.type_err(n, "", &a, t, "date_nanos or datetime or numeric or string"));
                 }
+                if t.string() {
+                    without_zone("[to_datetime] of a text")?;
+                }
                 Ty::Datetime
             }
             Fun::ToIp => {
@@ -1822,6 +1828,9 @@ impl<'a> Ctx<'a> {
                 Ty::Geohash | Ty::Geotile | Ty::Geohex | Ty::Datetime | Ty::DateNanos | Ty::Ip | Ty::Version
             )
         {
+            if t.instant() {
+                without_zone("[to_string] of a date")?;
+            }
             return Ok((E::Fun(Fun::CellString(t), vec![x]), out));
         }
         Ok((E::Fun(f, vec![x]), out))
@@ -3125,6 +3134,17 @@ const READ_ELSEWHERE: [&str; 6] = [
     "shape",
 ];
 
+fn has_values(srv: &Server, index: &str, field: &str) -> EsResult<bool> {
+    let q = json!({"query": {"exists": {"field": field}}, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+    let (status, r) = srv.call(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        vec![],
+        &q,
+    );
+    Ok(status >= 400 || crate::join::whole(r)?["hits"]["total"]["value"] != 0)
+}
+
 fn not_read(name: &str, declared: &str) -> EsError {
     unsupported(format!("field [{name}] of type [{declared}]"))
 }
@@ -3949,11 +3969,26 @@ fn shape_of_source(v: &J) -> Option<Shape> {
     })
 }
 
+thread_local! {
+    /// The time zone of the query, when it is not that of UTC.
+    static ZONE: std::cell::RefCell<Option<crate::tz::Zone>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An error where a text is read as a date or a date made a text: which zone holds there is not known here.
+fn without_zone(what: &str) -> EsResult<()> {
+    match ZONE.with_borrow(|z| z.is_some()) {
+        true => Err(unsupported(format!("{what} with a [time_zone] other than UTC"))),
+        false => Ok(()),
+    }
+}
+
 /// How the values of a type that keeps them in another form are written.
 fn written(ty: Ty) -> Option<fn(&V) -> String> {
     fn date(v: &V, format: &str) -> String {
         let V::I(ms) = v else { return String::new() };
-        crate::datemath::format_date(Some(format), *ms, &crate::tz::Zone::UTC)
+        ZONE.with_borrow(|z| {
+            crate::datemath::format_date(Some(format), *ms, z.as_ref().unwrap_or(&crate::tz::Zone::UTC))
+        })
     }
     fn text(v: &V, of: fn(&str) -> String) -> String {
         let V::S(k) = v else { return String::new() };
@@ -4031,12 +4066,29 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             .map_err(|e| EsError::x_content(format!("Failed to parse request body: {e}")))?
     };
     let o = body.as_object().cloned().unwrap_or_default();
+    let mut zone = None;
     for (k, v) in &o {
         match k.as_str() {
             "query" | "columnar" | "filter" | "locale" | "include_ccs_metadata" | "include_execution_metadata" => {}
             "profile" if v == &J::Bool(false) => {}
             "params" if v.as_array().is_some_and(|a| a.is_empty()) => {}
-            "profile" | "params" | "tables" | "time_zone" => {
+            "time_zone" => {
+                let name = v.as_str().unwrap_or_default();
+                zone = Some(
+                    crate::tz::Zone::parse(name)
+                        .ok_or_else(|| EsError::illegal(format!("Invalid time zone [{name}]")))?,
+                );
+            }
+            "settings" if v.is_object() => {
+                for (name, v) in v.as_object().into_iter().flatten() {
+                    match name.as_str() {
+                        // (says of the columns of BUCKET how wide it is)
+                        "column_metadata" if v.is_boolean() => {}
+                        _ => return Err(EsError::x_content(format!("Unknown setting [{name}] under [settings]"))),
+                    }
+                }
+            }
+            "profile" | "params" | "tables" => {
                 return Err(unsupported(format!(
                     "request option [{k}] is not supported by this server"
                 )))
@@ -4062,6 +4114,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
         )));
     }
     let columnar = o.get("columnar").and_then(|c| c.as_bool()).unwrap_or(false);
+    let _zone = crate::util::lend(&ZONE, zone.filter(|z| *z != crate::tz::Zone::UTC));
     let start = now_ms();
     let t0 = std::time::Instant::now();
     let cmds = Parser {
@@ -4079,12 +4132,16 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let c_exec = crate::obs::clock(&trace);
     // the fields nothing looks at are not read: neither what they have nor how many values matters
     let used = p.used();
-    if let Some((_, fields)) = &mut p.source {
+    if let Some((index, fields)) = &mut p.source {
         for (i, (name, ty)) in fields.iter_mut().enumerate() {
             if !used.get(i).copied().unwrap_or(false) {
                 *ty = Ty::Unsupported;
             } else if let Some(Lacks::Here(t)) = p.missing.get(name) {
-                return Err(not_read(name, t));
+                // (a field that no document has a value of is read all the same)
+                if has_values(srv, index, name)? {
+                    return Err(not_read(name, t));
+                }
+                *ty = Ty::Unsupported;
             }
         }
     }
@@ -4196,18 +4253,26 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
         None => ex.finish()?,
     };
     let took = t0.elapsed();
-    let columns: Vec<J> = p
-        .cols
-        .iter()
-        .map(|c| json!({"name": c.name, "type": c.ty.column()}))
+    let column = |c: &Col| {
+        let ty = match p.missing.get(&c.name) {
+            Some(Lacks::Here(t)) if c.ty == Ty::Unsupported => t,
+            _ => c.ty.column(),
+        };
+        json!({"name": c.name, "type": ty})
+    };
+    let drop_null = req.flag("drop_null_columns");
+    let shown: Vec<usize> = (0..p.cols.len())
+        .filter(|&i| !drop_null || rows.iter().any(|r| !r[i].is_null()))
         .collect();
+    let columns: Vec<J> = shown.iter().map(|&i| column(&p.cols[i])).collect();
     let values_json: Vec<J> = if columnar {
-        (0..p.cols.len())
-            .map(|i| J::Array(rows.iter().map(|r| render(&r[i], p.cols[i].ty)).collect()))
+        shown
+            .iter()
+            .map(|&i| J::Array(rows.iter().map(|r| render(&r[i], p.cols[i].ty)).collect()))
             .collect()
     } else {
         rows.iter()
-            .map(|r| J::Array(r.iter().zip(&p.cols).map(|(v, c)| render(v, c.ty)).collect()))
+            .map(|r| J::Array(shown.iter().map(|&i| render(&r[i], p.cols[i].ty)).collect()))
             .collect()
     };
     let took_ms = took.as_millis() as i64;
@@ -4223,8 +4288,26 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     out.insert("cpu_nanos".into(), json!(took.as_nanos() as u64));
     out.insert("start_time_in_millis".into(), json!(start));
     out.insert("expiration_time_in_millis".into(), json!(start + 432_000_000));
+    if drop_null {
+        out.insert("all_columns".into(), p.cols.iter().map(column).collect());
+    }
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
+    let told = |k: &str| o.get(k) == Some(&J::Bool(true));
+    if let Some((index, _)) = p.source.as_ref().filter(|_| told("include_execution_metadata")) {
+        let shards: usize = srv.cat().resolve(index, true)?.iter().map(|i| i.shards.len()).sum();
+        let here = json!({
+            "status": "successful", "indices": index, "took": took_ms,
+            "_shards": {"total": shards, "successful": shards, "skipped": 0, "failed": 0},
+        });
+        out.insert(
+            "_clusters".into(),
+            json!({
+                "total": 1, "successful": 1, "running": 0, "skipped": 0, "partial": 0, "failed": 0,
+                "details": {"(local)": here},
+            }),
+        );
+    }
     crate::obs::stage(&trace, 0, "execute", c_exec, || json!({"documents": documents}));
     let c = crate::obs::clock(&trace);
     let mut resp = crate::http::Response::json(200, json_bytes(&J::Object(out)));

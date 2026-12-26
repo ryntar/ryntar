@@ -2031,13 +2031,36 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             }
             Kind::Range {
                 field,
-                missing: Some(m),
+                ranges,
+                raw,
+                missing,
                 fill,
                 ..
             } => {
                 let t = ty(field).filter(|t| !matches!(t, FType::Range(_)));
-                let date = matches!(t, Some(FType::Date { .. })).then_some((d.format.as_deref(), None));
-                *fill = missing_number(m, t.as_ref(), date)?.as_f64();
+                let date = matches!(t, Some(FType::Date { .. }));
+                if let Some(e) = raw.as_ref().and_then(|r| r.error.as_ref()).filter(|_| !date) {
+                    return Err(params::not_a_number(e));
+                }
+                if let Some(raw) = raw.as_ref().filter(|_| date) {
+                    let format = date_format(d.format.as_deref(), t.as_ref());
+                    let opts = crate::datemath::DateOpts::new(format, None).map_err(EsError::illegal)?;
+                    let read = |x: &Option<J>| -> EsResult<Option<f64>> {
+                        let ms = x
+                            .as_ref()
+                            .map(|x| crate::datemath::resolve(x, false, &opts))
+                            .transpose();
+                        let ms = ms.map_err(|e| EsError::new(400, "parse_exception", e))?;
+                        Ok(ms.map(|ms| ms as f64))
+                    };
+                    for (r, (from, to)) in ranges.iter_mut().zip(&raw.bounds) {
+                        (r.1, r.2) = (read(from)?, read(to)?);
+                    }
+                }
+                if let Some(m) = missing {
+                    let how = date.then_some((d.format.as_deref(), None));
+                    *fill = missing_number(m, t.as_ref(), how)?.as_f64();
+                }
             }
             Kind::Histogram {
                 field,
@@ -2207,7 +2230,7 @@ fn check_bounds(
     Ok(())
 }
 
-fn is_number_type(t: &FType) -> bool {
+pub(crate) fn is_number_type(t: &FType) -> bool {
     matches!(
         t,
         FType::Long | FType::Integer | FType::Short | FType::Byte | FType::Double | FType::Float | FType::HalfFloat
@@ -3357,26 +3380,41 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         "No [ranges] specified for the [{name}] aggregation"
                     )))
                 }
-                "range" => Kind::Range {
-                    field: field_of(v, k)?,
-                    ranges: v
-                        .get("ranges")
-                        .and_then(|r| r.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .map(|r| -> EsResult<_> {
-                                    Ok((range_key(r), range_bound(r, "from")?, range_bound(r, "to")?))
+                "range" => {
+                    let given = v.get("ranges").and_then(|r| r.as_array()).map_or(&[][..], |a| a);
+                    // (a text is one of a date, if the field has dates: the shard knows)
+                    let mut error = None;
+                    let mut bound = |r: &J, key: &str| match range_bound(r, key) {
+                        Err(_) if r[key].is_string() => {
+                            error.get_or_insert_with(|| r[key].as_str().unwrap_or_default().to_string());
+                            Ok(None)
+                        }
+                        b => b,
+                    };
+                    let ranges = given
+                        .iter()
+                        .map(|r| Ok((range_key(r), bound(r, "from")?, bound(r, "to")?)))
+                        .collect::<EsResult<Vec<_>>>()?;
+                    let text = |r: &J, key: &str| r.get(key).filter(|x| !x.is_null()).cloned();
+                    let bounds = || given.iter().map(|r| (text(r, "from"), text(r, "to"))).collect();
+                    Kind::Range {
+                        field: field_of(v, k)?,
+                        ranges,
+                        keyed: flag("keyed", false),
+                        date: None,
+                        raw: given
+                            .iter()
+                            .any(|r| r["from"].is_string() || r["to"].is_string())
+                            .then(|| {
+                                Arc::new(RawRanges {
+                                    bounds: bounds(),
+                                    error,
                                 })
-                                .collect::<EsResult<Vec<_>>>()
-                        })
-                        .transpose()?
-                        .unwrap_or_default(),
-                    keyed: flag("keyed", false),
-                    date: None,
-                    raw: None,
-                    missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
-                    fill: None,
-                },
+                            }),
+                        missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
+                        fill: None,
+                    }
+                }
                 "ip_range" => parse_ip_range(v)?,
                 "ip_prefix" => parse_ip_prefix(v)?,
                 "time_series" => parse_time_series(v)?,
@@ -3989,7 +4027,7 @@ struct Prep<'a> {
     /// row in the shard
     top: Option<Box<(crate::search::SegKeys, i64)>>,
     /// the columns its `script_fields` read, once one is computed
-    binds: Vec<crate::hitfields::SegBinding>,
+    binds: Vec<crate::rowscript::BoundScript>,
     /// the columns of a range field. Such a field always has `multi` set — an empty structure when no row
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
@@ -4574,7 +4612,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         _ => ignored,
     };
     let ignored = match rt {
-        Some(rf) => Some(rf.column(st, ctx.mapping)?),
+        Some(rf) => Some(rf.column(st, ctx)?),
         None => terms.or(ignored),
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
@@ -4586,7 +4624,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             NumsOp::WeightedAvg | NumsOp::TTest(..) => {
                 for name in fields {
                     if let Some(rf) = ctx.runtime_field(name).filter(|rf| rf.typ != "keyword") {
-                        let (dv, multi) = rf.column(st, ctx.mapping)?;
+                        let (dv, multi) = rf.column(st, ctx)?;
                         comp.push(dv);
                         mcomp.push(Some(multi).filter(|m| m.multi_rows() > 0));
                         continue;
@@ -4685,7 +4723,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                         s.field
                     )));
                 }
-                let (dv, multi) = rf.column(st, ctx.mapping)?;
+                let (dv, multi) = rf.column(st, ctx)?;
                 comp.push(dv);
                 mcomp.push(Some(multi));
                 continue;
@@ -5742,12 +5780,12 @@ fn collect_top(
         }
         if p.binds.len() < m.script_fields.len() {
             for (_, sc) in &m.script_fields {
-                p.binds.push(crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?);
+                p.binds.push(sc.script.bind(ctx, st)?);
             }
         }
         for ((name, sc), bind) in m.script_fields.iter().zip(&p.binds) {
-            let v = bind.prog.eval(&sc.params, &bind.row(row, score))?;
-            out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
+            let shown = |v: &crate::script::Val| sc.field_value(v, ctx.mapping);
+            out.direct(name, J::Array(sc.script.values(bind, row, score, shown)?));
         }
         let (fields, ignored) = out.finish();
         if !fields.is_empty() {
@@ -6604,6 +6642,10 @@ fn field_type(ctx: &ShardCtx<'_>, name: &str) -> Option<FType> {
     match ctx.runtime_field(name).map(|f| f.typ.as_str()) {
         Some("long") => Some(FType::Long),
         Some("double") => Some(FType::Double),
+        Some("boolean") => Some(FType::Boolean),
+        Some("date") => Some(FType::Date {
+            format: "strict_date_optional_time||epoch_millis".into(),
+        }),
         Some(_) => Some(FType::Keyword { ignore_above: None }),
         None => ctx.mapping.get(name).map(|f| f.ty.clone()),
     }

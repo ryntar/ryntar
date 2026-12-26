@@ -176,13 +176,19 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", "aliases", ..] => AliasList,
         ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates", ..] => cluster,
         ["_cat", ..] => monitor,
-        ["_resolve", "index", _] => Path(&[(2, Listed)]),
+        ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
+        ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
+        ["_enrich", "policy"] | ["_inference", ..] | ["_transform", ..] | ["_monitoring", "bulk"] => cluster,
+        [_, "_ccr", "info"] | [_, "_rollup", "data"] => FIRST,
         ["_alias" | "_aliases"] if method == "GET" => AliasList,
         ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
         ["_aliases"] => AliasActions,
         ["_data_stream"] => Insert(1, Streams),
         ["_data_stream", _] if method == "PUT" => Path(&[(1, One)]),
+        ["_data_stream", "_stats"] => Insert(1, Streams),
         ["_data_stream", _] => Path(&[(1, Streams)]),
+        ["_data_stream", _, "_stats" | "_settings" | "_mappings" | "_options" | "_lifecycle"] => Path(&[(1, Streams)]),
+        [_, "_lifecycle", "explain"] => FIRST,
         ["_ilm", "move", _] => Path(&[(2, One)]),
         // ---- names in the body or in a context
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
@@ -196,6 +202,10 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),
+        ["_async_search"] => Insert(0, Any),
+        [_, "_async_search"] => FIRST,
+        ["_async_search", _] | ["_async_search", "status", _] => Handler,
+        ["_query", "async"] | ["_query", "async", _] => Handler,
         // ---- all indices
         ["_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => {
             Insert(0, Any)
@@ -223,7 +233,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
-        [_, "_alias"] | [_, "_alias", _] if method == "GET" => FIRST,
+        [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
         [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Any), (2, Aliases)]),
         [_, "_alias" | "_aliases", _] => Path(&[(0, Any), (2, One)]),
         _ => return None,
@@ -316,7 +326,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             _ => STATE,
         },
         Some(e) => match e {
-            "_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
+            "_search" | "_async_search" | "_count" | "_msearch" | "_eql" | "_sql" => ("indices:data/read/search", READ),
             "_query" => ("indices:data/read/esql/search_shards", READ),
             "_pit" => ("indices:data/read/open_point_in_time", READ),
             "_mget" | "_source" => ("indices:data/read/get", READ),
@@ -442,6 +452,7 @@ fn expand(
         }
     };
     let expr = if expr.trim().is_empty() { "*" } else { expr };
+    let o = crate::ixopts::now();
     // (each is matched with every name there is)
     if expr.matches(',').count() > MAX_EXPR_PARTS {
         return Err(EsError::illegal(format!(
@@ -474,24 +485,18 @@ fn expand(
             continue;
         }
         if matches!(names, Names::Any | Names::Listed | Names::Indices) {
-            for n in cat.indices.keys() {
-                if !n.starts_with('.') && util::named(part, n) && ok(n) {
-                    add(n, &mut out);
-                }
+            for n in cat.indices_like(part, &o).filter(|n| ok(n)) {
+                add(n, &mut out);
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Aliases) {
-            for n in cat.aliases.keys() {
-                if util::named(part, n) && ok(n) {
-                    add(n, &mut out);
-                }
+            for (n, _) in cat.aliases_like(part, &o).filter(|(n, _)| ok(n)) {
+                add(n, &mut out);
             }
         }
         if matches!(names, Names::Any | Names::Listed | Names::Streams) {
-            for n in cat.meta.get("data_streams").into_iter().flat_map(|d| d.keys()) {
-                if util::named(part, n) && ok(n) {
-                    add(n, &mut out);
-                }
+            for (n, _) in cat.streams_like(part, &o).filter(|(n, _)| ok(n)) {
+                add(n, &mut out);
             }
         }
     }
@@ -690,7 +695,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
     let Some(place) = place(method, &parts) else {
         return Err(denied(cred, act, &[]));
     };
-    let lenient = req.flag("ignore_unavailable");
+    let lenient = crate::ixopts::now().ignore_unavailable;
     let rebuilt = |segments: &[String]| {
         let mut r = req.clone();
         r.path = segments
@@ -713,7 +718,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             }
         }
     }
-    let none_allowed = req.param("allow_no_indices") != Some("false");
+    let none_allowed = crate::ixopts::now().allow_no_indices;
     let found = |given: &str, e: String| {
         if none_allowed || lenient || e != nothing(Names::Any) {
             return Ok(e);

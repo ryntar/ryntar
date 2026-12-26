@@ -439,7 +439,7 @@ impl Q {
 
     /// Whether a script chooses documents in it, which must run last ([`crate::scorefn::among`]).
     pub fn has_script(&self) -> bool {
-        matches!(self, Q::Script { .. }) || self.children().into_iter().any(Q::has_script)
+        matches!(self, Q::Script { .. } | Q::Runtime { .. }) || self.children().into_iter().any(Q::has_script)
     }
 
     /// Named queries inside this one (and itself), outermost first.
@@ -1462,7 +1462,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let field = body["field"].as_str().unwrap_or("");
             let kind = body["kind"].as_str().unwrap_or("");
             let rf = crate::runtime::RuntimeField::parse(field, &body["def"])?;
-            let (pred, boost) = crate::runtime::Pred::parse(kind, &body["query"], field)?;
+            let (pred, boost) = crate::runtime::Pred::parse(kind, &body["query"], &rf)?;
             Q::Runtime {
                 field: Arc::new(rf),
                 pred: Arc::new(pred),
@@ -3258,16 +3258,13 @@ impl<'a> ShardCtx<'a> {
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
-                let compiled = field.compile()?;
-                for row in 0..st.seg.rows {
-                    if row % 64 == 0 {
+                let mut run = field.rows(self, st)?;
+                let live = (0..st.seg.rows).filter(|r| st.live(*r)).collect();
+                for (n, row) in crate::scorefn::only_among(st, live).iter().enumerate() {
+                    if n % 64 == 0 {
                         crate::util::in_time();
                     }
-                    if !st.live(row) {
-                        continue;
-                    }
-                    let src: J = serde_json::from_slice(&st.seg.source(row)?).unwrap_or(J::Null);
-                    if pred.test(field, &field.values(&compiled, &src, self.mapping)?) {
+                    if pred.test(field, &run.of(row)?) {
                         docs.insert(row);
                     }
                 }
