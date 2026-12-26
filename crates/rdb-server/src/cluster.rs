@@ -1497,6 +1497,7 @@ impl Node {
                         e.extra.push((k.into(), x.clone()));
                     }
                 }
+                keep_place(&mut e, &v);
                 Err(e)
             }
             Err(e) => Err(EsError::new(
@@ -3577,6 +3578,18 @@ impl BulkDedupe {
     }
 }
 
+/// Where a script failed on the other node, and why: its answer has it beside the type and the reason.
+fn keep_place(e: &mut EsError, answer: &J) {
+    if e.typ != "script_exception" {
+        return;
+    }
+    for k in ["script_stack", "script", "lang", "position", "caused_by"] {
+        if let Some(x) = answer["error"].get(k) {
+            e.extra.push((k.into(), x.clone()));
+        }
+    }
+}
+
 /// What the node at `addr` answered.
 fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> {
     match r {
@@ -3594,6 +3607,7 @@ fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> 
                     .unwrap_or("node_not_connected_exception")
                     .into();
             }
+            keep_place(&mut e, &v);
             Err(e)
         }
         Err(e) => Err(EsError::new(
@@ -6611,7 +6625,14 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
             o.insert("query".into(), json!({"match_none": {}}));
         }
     }
-    crate::runtime::rewrite(&mut b)?;
+    if let Err(e) = crate::runtime::rewrite(&mut b) {
+        if e.typ != "mapper_parsing_exception" {
+            return Err(e);
+        }
+        // (read on the shards in Elasticsearch: its errors are shard failures)
+        let list = n.server.cat().resolve(&within, true)?;
+        return Err(EsError::shard_failure(e, list.first().map_or("", |i| i.name.as_str())));
+    }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
     let keep = match b["pit"].get("keep_alive").and_then(|k| k.as_str()) {

@@ -2,7 +2,7 @@
 //! (`StringStatsAggregator`, `RunningStats` / `MatrixStatsResults`, `NumericRateAggregator`).
 use super::*;
 use crate::painless::{Frozen, Watch, V};
-use crate::scriptdoc::{explained, Bound, Names};
+use crate::scriptdoc::{Bound, Names, Record};
 use rdb_common::sync::Mutex;
 
 #[derive(Debug)]
@@ -49,6 +49,18 @@ enum Which {
     Reduce,
 }
 
+impl Which {
+    fn context(self) -> &'static crate::painless::Context {
+        use crate::painless::context::{AGGS_COMBINE, AGGS_INIT, AGGS_MAP, AGGS_REDUCE};
+        match self {
+            Which::Init => &AGGS_INIT,
+            Which::Map => &AGGS_MAP,
+            Which::Combine => &AGGS_COMBINE,
+            Which::Reduce => &AGGS_REDUCE,
+        }
+    }
+}
+
 /// A script ready to run: compiled, and its parameters, as long as no run changed them.
 struct Ready {
     prog: std::rc::Rc<crate::painless::Program>,
@@ -62,7 +74,7 @@ thread_local! {
     static SCRIPTS: std::cell::RefCell<HashMap<(u64, Which), std::rc::Rc<Ready>>> =
         std::cell::RefCell::new(HashMap::new());
     /// The states of the buckets of this thread, by the definition: a script works on them where they are.
-    static LIVE: std::cell::RefCell<HashMap<u64, Vec<Live>>> = std::cell::RefCell::new(HashMap::new());
+    static LIVE: std::cell::RefCell<rustc_hash::FxHashMap<u64, Vec<Live>>> = std::cell::RefCell::new(Default::default());
     /// How many of those there are.
     static KEEPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -241,7 +253,7 @@ pub(super) fn settle(defs: &[AggDef]) -> EsResult<()> {
                     if matches!(l.of, V::Null) {
                         continue;
                     }
-                    let v = l.of.freeze(WIDE_BYTES).map_err(|e| def.explain(Which::Map, e))?;
+                    let v = l.of.freeze(WIDE_BYTES)?;
                     if let Ok(mut to) = l.to.lock() {
                         *to = Some(v);
                     }
@@ -257,11 +269,6 @@ pub(super) fn settle(defs: &[AggDef]) -> EsResult<()> {
 const WIDE_BYTES: usize = 4 << 30;
 
 impl ScriptDef {
-    fn explain(&self, which: Which, e: EsError) -> EsError {
-        let s = self.script(which);
-        explained(e, s["source"].as_str().or(s.as_str()).unwrap_or_default(), "painless")
-    }
-
     /// The init script on a new state. The parameters of the aggregation, if it changed any.
     fn init(&self, state: &V) -> EsResult<Option<V>> {
         if self.init.is_none() {
@@ -274,7 +281,7 @@ impl ScriptDef {
         let kept = ready.params.borrow_mut().take();
         let mut params = kept.unwrap_or_else(|| Watch::new(self.with_own(Which::Init, &all)));
         let (out, same) = params.during(|p| ready.prog.run(vec![("state", state.clone()), ("params", p.clone())]));
-        out.map_err(|e| self.explain(Which::Init, e))?;
+        out?;
         if !same {
             return Ok(Some(all));
         }
@@ -313,11 +320,9 @@ impl ScriptDef {
     /// The map script over a segment.
     pub(super) fn bind(&self, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<MapRun> {
         let ready = self.ready(Which::Map)?;
-        let text = self.map["source"].as_str().or(self.map.as_str()).unwrap_or_default();
         let all = V::from_json(&self.params_of(Which::Map));
         let leaf = shallow(&all);
-        let bound = Bound::new((ready.prog.clone(), text), leaf.clone(), &self.names, ctx, st, false)
-            .map_err(|e| self.explain(Which::Map, e))?;
+        let bound = Bound::new(ready.prog.clone(), leaf.clone(), &self.names, ctx, st, false)?;
         Ok(MapRun {
             unread: bound.name("params").is_none(),
             bound,
@@ -345,7 +350,7 @@ impl ScriptDef {
             return Ok(r);
         }
         let r = std::rc::Rc::new(Ready {
-            prog: crate::painless::parse(self.script(which))?.0.into(),
+            prog: crate::painless::parsed_for(self.script(which), which.context())?.0,
             all: std::cell::RefCell::new(None),
             params: std::cell::RefCell::new(None),
         });
@@ -398,7 +403,7 @@ fn run_map(def: &ScriptDef, state: &V, waiting: &mut Vec<MapRow>) -> EsResult<()
                 crate::memgov::check_search("scripted_metric")?;
                 crate::util::in_time();
             }
-            let mut doc = crate::painless::Table::hashed();
+            let mut doc = Vec::new();
             for (i, vals) in vals {
                 let vals = vals.into_iter().map(|c| match c {
                     Cell::B(b) => V::Bool(b),
@@ -407,16 +412,16 @@ fn run_map(def: &ScriptDef, state: &V, waiting: &mut Vec<MapRow>) -> EsResult<()
                     Cell::S(s) => V::Str(std::rc::Rc::from(s.as_str())),
                 });
                 if let Some(name) = def.fields.get(i as usize) {
-                    doc.insert(name.as_str(), V::list(vals.collect()));
+                    doc.push((name.clone(), vals.collect()));
                 }
             }
             let vars = vec![
                 ("state", state.clone()),
-                ("doc", V::map(doc)),
+                ("doc", V::doc(Record::of(doc, def.fields.clone()))),
                 ("_score", V::Num(score as f64)),
                 ("params", params.clone()),
             ];
-            prog.run_on(vars, &def.fields)?;
+            prog.run_on(vars)?;
         }
         Ok(())
     })
@@ -703,17 +708,17 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 return Err(EsError::x_content(format!("[{{pos}}] [{kind}] unknown field [{k}]")).at_key(k));
             }
             no_subs()?;
-            let script = |key: &str, java: &str| -> EsResult<J> {
+            let script = |key: &str, java: &str, which: Which| -> EsResult<J> {
                 match v.get(key) {
                     Some(x) if !x.is_null() => {
-                        crate::painless::parse(x)?;
+                        crate::painless::parsed_for(x, which.context())?;
                         Ok(x.clone())
                     }
                     _ => Err(EsError::illegal(format!("[{java}] must not be null: [{name}]"))),
                 }
             };
             let init = match v.get("init_script") {
-                Some(x) if !x.is_null() => Some(script("init_script", "initScript")?),
+                Some(x) if !x.is_null() => Some(script("init_script", "initScript", Which::Init)?),
                 _ => None,
             };
             // (`map_script` is an argument of the constructing parser; the other two are checked when the
@@ -721,21 +726,21 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             if v.get("map_script").is_none_or(|x| x.is_null()) {
                 return Err(EsError::request("Required [map_script]"));
             }
-            let map = script("map_script", "mapScript")?;
-            let optional = |key: &str, java: &str| -> EsResult<J> {
+            let map = script("map_script", "mapScript", Which::Map)?;
+            let optional = |key: &str, java: &str, which: Which| -> EsResult<J> {
                 match v.get(key) {
-                    Some(x) if !x.is_null() => script(key, java),
+                    Some(x) if !x.is_null() => script(key, java, which),
                     _ => Ok(J::Null),
                 }
             };
-            let combine = optional("combine_script", "combineScript")?;
-            let reduce = optional("reduce_script", "reduceScript")?;
+            let combine = optional("combine_script", "combineScript", Which::Combine)?;
+            let reduce = optional("reduce_script", "reduceScript", Which::Reduce)?;
             let params = match v.get("params") {
                 None | Some(J::Null) => J::Object(Map::new()),
                 Some(p @ J::Object(_)) => p.clone(),
                 Some(_) => return Err(EsError::parsing(format!("[{name}] params must be an object"))),
             };
-            let (prog, own) = crate::painless::parse(&map)?;
+            let (prog, own) = crate::painless::parsed_for(&map, Which::Map.context())?;
             let names = Names::of(prog.doc_reads(), &[&own, &params]);
             static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             SDef::Scripted(ScriptDef {
@@ -830,13 +835,32 @@ pub(super) fn new_state(x: &SDef) -> SSt {
     }
 }
 
+/// An error of a script that goes with the values of a shard, and back. (A node of version 1.3 sends its reason only.)
+fn told(e: EsError) -> String {
+    json!({"__script": e.typ, "reason": e.reason, "extra": Map::from_iter(e.extra)}).to_string()
+}
+
+fn failure(s: &str) -> EsError {
+    match serde_json::from_str::<J>(s) {
+        Ok(mut j) if j["__script"].is_string() => {
+            let text = |v: &J| v.as_str().unwrap_or_default().to_string();
+            let mut e = EsError::new(400, &text(&j["__script"]), text(&j["reason"]));
+            if let J::Object(o) = j["extra"].take() {
+                e.extra = o.into_iter().collect();
+            }
+            e
+        }
+        _ => EsError::new(400, "script_exception", s),
+    }
+}
+
 /// The combine script of a root aggregation, on the state where it is: only its result leaves the thread.
 pub(super) fn combine_here(x: &SDef, s: &mut SSt) -> EsResult<()> {
     if let (SDef::Scripted(def), SSt::Scripted { state, init, parts, .. }) = (x, s) {
         let v = state.begin(def)?;
         *init = true;
         let all = state.own(|o| o.all.take()).flatten();
-        parts.push(def.combine(v, all).map_err(|e| def.explain(Which::Combine, e))?);
+        parts.push(def.combine(v, all)?);
         *state = State::default();
     }
     Ok(())
@@ -885,7 +909,7 @@ pub(super) fn finish_shard(x: &SDef, s: &mut SSt) {
     match out {
         Ok(v) => parts.push(v),
         Err(e) if busy(&e) => *error = Some(format!("{BUSY}{}", e.reason)),
-        Err(e) => *error = Some(e.reason),
+        Err(e) => *error = Some(told(e)),
     }
 }
 
@@ -900,7 +924,7 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
     if let Some(e) = error {
         return Err(match e.strip_prefix(BUSY) {
             Some(e) => EsError::new(429, "circuit_breaking_exception", e),
-            None => def.explain(Which::Combine, EsError::new(400, "script_exception", e)),
+            None => failure(&e),
         });
     }
     let states = V::list(parts.into_iter().map(Frozen::thaw).collect());
@@ -909,7 +933,7 @@ pub(super) fn render_scripted(x: &SDef, s: SSt) -> EsResult<J> {
         .and_then(|v| v.checked_json())
         .map_err(|e| match e.status {
             429 => e,
-            _ => EsError::reduce_failure(def.explain(Which::Reduce, e)),
+            _ => EsError::reduce_failure(e),
         })?;
     Ok(json!({ "value": v }))
 }
@@ -1025,16 +1049,17 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 }
 
 impl MapRun {
-    fn run(&mut self, def: &ScriptDef, state: &State, v: V, row: u32, score: f32) -> EsResult<()> {
+    /// Runs `step` with the state and the parameters of a bucket.
+    fn run(
+        &mut self,
+        def: &ScriptDef,
+        state: &State,
+        v: V,
+        mut step: impl FnMut(&mut Bound) -> EsResult<()>,
+    ) -> EsResult<()> {
         let seg = self.seg;
         let bound = &mut self.bound;
-        let step = |bound: &mut Bound| {
-            crate::api::guarded_reading(|| {
-                bound.set(bound.name("state"), v.clone());
-                bound.go(row, score)?;
-                bound.step().map(drop)
-            })
-        };
+        bound.set(bound.name("state"), v);
         if self.unread {
             return step(bound);
         }
@@ -1073,6 +1098,59 @@ impl MapRun {
 
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
+/// Whether the map script of the aggregation is all there is to do for a row; then [`collect_rows`] does it.
+pub(super) fn only_script(d: &AggDef) -> bool {
+    matches!(&d.kind, Kind::X(x) if matches!(&**x, ext::XDef::Stats(SDef::Scripted(_)))) && d.subs.is_empty()
+}
+
+/// Whether a map script runs somewhere in the aggregation.
+pub(super) fn has_script(d: &AggDef) -> bool {
+    matches!(&d.kind, Kind::X(x) if matches!(&**x, ext::XDef::Stats(SDef::Scripted(_))))
+        || d.subs.iter().any(has_script)
+}
+
+/// The rows of a segment for a root aggregation that is a script.
+pub(super) fn collect_rows(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    docs: &RoaringBitmap,
+    scores: Option<&[f32]>,
+) -> EsResult<()> {
+    let (Kind::X(x), St::X(s)) = (&d.kind, s) else {
+        return Ok(());
+    };
+    let (ext::XDef::Stats(SDef::Scripted(def)), ext::XSt::Stats(SSt::Scripted { state, init, .. })) = (&**x, &mut **s)
+    else {
+        return Ok(());
+    };
+    if p.skip {
+        return Ok(());
+    }
+    let Some(map) = p.x.as_deref_mut().and_then(|p| p.map.as_mut()) else {
+        return Ok(());
+    };
+    if docs.is_empty() {
+        return Ok(());
+    }
+    let v = state.begin(def)?;
+    *init = true;
+    let _wide = crate::painless::widened(crate::painless::WIDE);
+    map.run(def, state, v, |map| {
+        crate::api::guarded_reading(|| {
+            for (n, row) in docs.iter().enumerate() {
+                if n % 4096 == 0 {
+                    crate::memgov::check_search("scripted_metric")?;
+                }
+                crate::util::paced(16);
+                map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
+                map.step()?;
+            }
+            Ok(())
+        })
+    })
+}
+
 /// One row.
 pub(super) fn collect(
     x: &SDef,
@@ -1087,9 +1165,17 @@ pub(super) fn collect(
         *init = true;
         crate::util::paced(16);
         let _wide = crate::painless::widened(crate::painless::WIDE);
-        map.run(def, state, v, row, score)
-            .map_err(|e| def.explain(Which::Map, e))?;
-        return Ok(());
+        return map.run(def, state, v, |map| {
+            let mut run = || {
+                map.go(row, score)?;
+                map.step().map(drop)
+            };
+            // (the rows of a segment are guarded together)
+            match crate::memgov::is_stoppable() {
+                true => run(),
+                false => crate::api::guarded_reading(run),
+            }
+        });
     }
     collect_plain(x, s, cols, row);
     Ok(())

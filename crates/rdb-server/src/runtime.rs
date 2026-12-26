@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use serde_json::{json, Map, Value as J};
 
 use crate::error::{EsError, EsResult};
+use crate::painless::context::emits;
 use crate::painless::V;
 use crate::query::ShardCtx;
 use crate::scriptdoc::{Bound, Names};
@@ -38,8 +39,8 @@ pub struct RuntimeField {
 pub struct Rows<'f> {
     field: &'f RuntimeField,
     seg: Arc<crate::index::Seg>,
-    /// the script there, and the list of what it emits
-    run: Option<(Bound, V)>,
+    /// the script there
+    run: Option<Bound>,
 }
 
 thread_local! {
@@ -79,7 +80,7 @@ impl RuntimeField {
         }
         let script = o.get("script").cloned();
         if let Some(s) = &script {
-            crate::painless::parse(s)?;
+            crate::painless::parsed_for(s, emits(typ))?;
         }
         Ok(RuntimeField {
             name: name.to_string(),
@@ -91,23 +92,28 @@ impl RuntimeField {
 
     /// The field in a segment.
     pub fn rows(&self, ctx: &ShardCtx<'_>, st: &crate::index::SegState) -> EsResult<Rows<'_>> {
+        struct Out;
+        impl Drop for Out {
+            fn drop(&mut self) {
+                READING.with_borrow_mut(Vec::pop);
+            }
+        }
         let run = match &self.script {
             None => None,
             Some(def) => {
-                let name = self.name.clone();
-                let around = READING.with_borrow(|r| match r.contains(&name) {
-                    true => Some(r.iter().chain([&name]).cloned().collect::<Vec<_>>().join(" -> ")),
-                    false => None,
+                let around = READING.with_borrow_mut(|r| {
+                    r.push(self.name.clone());
+                    r[..r.len() - 1].contains(&self.name).then(|| r.join(" -> "))
                 });
+                let _out = Out;
                 if let Some(names) = around {
                     return Err(EsError::illegal(format!(
                         "Cyclic dependency detected while resolving runtime fields: {names}"
                     )));
                 }
-                READING.with_borrow_mut(|r| r.push(name));
-                let bound = self.bind(def, ctx, st);
-                READING.with_borrow_mut(|r| r.pop());
-                Some(bound?)
+                let (prog, params) = crate::painless::parsed_for(def, emits(&self.typ))?;
+                let names = Names::of(prog.doc_reads(), &[&params]);
+                Some(Bound::new(prog, V::params(&params), &names, ctx, st, false)?)
             }
         };
         Ok(Rows {
@@ -115,16 +121,6 @@ impl RuntimeField {
             seg: st.seg.clone(),
             run,
         })
-    }
-
-    fn bind(&self, def: &J, ctx: &ShardCtx<'_>, st: &crate::index::SegState) -> EsResult<(Bound, V)> {
-        let (prog, params) = crate::painless::parsed(def)?;
-        let text = def.as_str().or_else(|| def["source"].as_str()).unwrap_or_default();
-        let names = Names::of(prog.doc_reads(), &[&params]);
-        let emitted = V::list(vec![]);
-        let mut bound = Bound::new((prog, text), V::from_json(&params), &names, ctx, st, false)?;
-        bound.set(bound.name(crate::painless::EMITTED), emitted.clone());
-        Ok((bound, emitted))
     }
 
     /// The values as the hits show them.
@@ -340,7 +336,7 @@ impl RuntimeField {
 }
 
 /// Values at a dotted path of a source document, arrays flattened.
-fn collect(v: &J, path: &str, out: &mut Vec<J>) {
+pub fn collect(v: &J, path: &str, out: &mut Vec<J>) {
     match v {
         J::Array(a) => a.iter().for_each(|x| collect(x, path, out)),
         J::Object(o) => {
@@ -376,18 +372,14 @@ impl Rows<'_> {
                     .filter_map(|v| field.read(v))
                     .collect()
             }
-            Some((bound, emitted)) => {
-                if let V::List(l) = &*emitted {
-                    l.borrow_mut().clear();
-                }
+            Some(bound) => {
+                crate::painless::of_field(&field.name, field.format.as_deref());
                 let raw = crate::api::guarded_reading(|| {
                     bound.go(row, 0.0)?;
-                    bound.step()?;
-                    emitted.checked_json()
+                    bound.emitted()
                 })?;
-                let raw = raw.as_array().map_or(&[][..], |a| a);
-                let given = raw.iter().filter(|v| !v.is_null());
-                given.map(|v| field.convert(v)).collect::<EsResult<_>>()?
+                let given = raw.iter().map(V::json).filter(|v| !v.is_null());
+                given.map(|v| field.convert(&v)).collect::<EsResult<_>>()?
             }
         };
         if out.len() > MAX_VALUES {

@@ -713,16 +713,18 @@ fn condition(cond: &J, doc: &J, cx: &Cx<'_>) -> EsResult<bool> {
         J::String(_) => std::borrow::Cow::Borrowed(cond),
         _ => std::borrow::Cow::Owned(cx.srv.script_def(cond)?),
     };
-    let (program, params) = crate::painless::parsed(&def)?;
+    let (program, params) = crate::painless::parsed_kept(&def, &crate::painless::context::CONDITION)?;
     let reads = only_reads(def.as_str().or_else(|| def["source"].as_str()).unwrap_or("="));
     let kept = cx.run.seen.borrow().clone().filter(|_| reads);
     let ctx = kept.unwrap_or_else(|| crate::painless::V::from_json(&script_ctx(doc)));
+    let ctx = if reads { ctx } else { ctx.sealed() };
     let before = (!reads).then(|| ctx.to_json());
     let out = program.run(vec![
         ("ctx", ctx.clone()),
-        ("params", crate::painless::V::from_json(&params)),
+        ("params", crate::painless::V::params(&params)),
     ]);
-    if before.is_some_and(|b| b != ctx.to_json()) {
+    // (what was changed all the same)
+    if out.is_ok() && before.is_some_and(|b| b != ctx.to_json()) {
         return Err(EsError::new(
             400,
             "script_exception",
@@ -739,6 +741,84 @@ fn condition(cond: &J, doc: &J, cx: &Cx<'_>) -> EsResult<bool> {
 }
 
 /// JSON in a text. `strict`: nothing may follow it. A key may be there twice only where `twice` says so.
+fn url_decoded(s: &str) -> EsResult<J> {
+    let mut out = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let hex = b
+                    .get(i + 1..i + 3)
+                    .ok_or_else(|| failed("URLDecoder: Incomplete trailing escape (%) pattern"))?;
+                let digit = |c: u8| (c as char).to_digit(16);
+                let (Some(high), Some(low)) = (digit(hex[0]), digit(hex[1])) else {
+                    return Err(failed("URLDecoder: Illegal hex characters in escape (%) pattern"));
+                };
+                out.push((high * 16 + low) as u8);
+                i += 2;
+            }
+            b'+' => out.push(b' '),
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    Ok(J::String(String::from_utf8_lossy(&out).into_owned()))
+}
+
+fn size_in_bytes(s: &str) -> EsResult<J> {
+    let t = s.trim().to_ascii_lowercase();
+    // (the only numbers without a unit)
+    if matches!(t.as_str(), "-1" | "0") {
+        return Ok(J::from(if t == "0" { 0 } else { -1 }));
+    }
+    let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
+    let n: f64 = t[..split].trim().parse().map_err(|_| {
+        failed(format!(
+            "failed to parse setting [{s}] with value [{s}] as a size in bytes"
+        ))
+    })?;
+    let mult = match t[split..].trim() {
+        "" => {
+            return Err(bad(format!(
+                "failed to parse setting [Ingest Field] with value [{s}] as a size in bytes: unit is missing or unrecognized"
+            )))
+        }
+        "b" => 1.0,
+        "k" | "kb" => 1024.0,
+        "m" | "mb" => 1024.0 * 1024.0,
+        "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024.0f64.powi(4),
+        "p" | "pb" => 1024.0f64.powi(5),
+        other => return Err(failed(format!("failed to parse [{s}]: unknown unit [{other}]"))),
+    };
+    let bytes = n * mult;
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
+        return Err(failed(format!(
+            "failed to parse setting [{s}] with value [{s}] as a size in bytes"
+        )));
+    }
+    Ok(J::from(bytes as i64))
+}
+
+/// What a processor makes of a value, for `Processors` of Painless; only for those that ask nothing of the node.
+pub fn by_script(kind: &str, v: J, cfg: J) -> EsResult<J> {
+    match kind {
+        "json" => match &v {
+            J::String(s) => json_of(s, flag(&cfg, "strict_json_parsing", true), false),
+            v if prints_as_json(v) => Ok(v.clone()),
+            v => json_of(&crate::mustache::text_of(v), true, false),
+        },
+        "bytes" => size_in_bytes(&crate::mustache::text_of(&v)),
+        "urldecode" => url_decoded(&crate::mustache::text_of(&v)),
+        _ => {
+            let url = crate::mustache::text_of(&v);
+            let parts = uri_parts(&url).ok_or_else(|| failed(format!("unable to parse URI [{url}]")))?;
+            Ok(J::Object(parts))
+        }
+    }
+}
+
 fn json_of(text: &str, strict: bool, twice: bool) -> EsResult<J> {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
     struct Value(bool);
@@ -1171,65 +1251,9 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         "trim" => map_string(doc, cfg, kind, |s| {
             Ok(J::String(s.trim_matches(|c| c <= ' ').to_string()))
         })?,
-        "urldecode" => map_string(doc, cfg, kind, |s| {
-            let mut out = Vec::with_capacity(s.len());
-            let b = s.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                match b[i] {
-                    b'%' => {
-                        let hex = b
-                            .get(i + 1..i + 3)
-                            .ok_or_else(|| failed("URLDecoder: Incomplete trailing escape (%) pattern"))?;
-                        let digit = |c: u8| (c as char).to_digit(16);
-                        let (Some(high), Some(low)) = (digit(hex[0]), digit(hex[1])) else {
-                            return Err(failed("URLDecoder: Illegal hex characters in escape (%) pattern"));
-                        };
-                        out.push((high * 16 + low) as u8);
-                        i += 2;
-                    }
-                    b'+' => out.push(b' '),
-                    c => out.push(c),
-                }
-                i += 1;
-            }
-            Ok(J::String(String::from_utf8_lossy(&out).into_owned()))
-        })?,
+        "urldecode" => map_string(doc, cfg, kind, url_decoded)?,
         "html_strip" => map_string(doc, cfg, kind, |s| Ok(J::String(crate::htmlstrip::strip(s))))?,
-        "bytes" => map_string(doc, cfg, kind, |s| {
-            let t = s.trim().to_ascii_lowercase();
-            // (the only numbers without a unit)
-            if matches!(t.as_str(), "-1" | "0") {
-                return Ok(J::from(if t == "0" { 0 } else { -1 }));
-            }
-            let split = t.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(t.len());
-            let n: f64 = t[..split].trim().parse().map_err(|_| {
-                failed(format!(
-                    "failed to parse setting [{s}] with value [{s}] as a size in bytes"
-                ))
-            })?;
-            let mult = match t[split..].trim() {
-                "" => {
-                    return Err(bad(format!(
-                        "failed to parse setting [Ingest Field] with value [{s}] as a size in bytes: unit is missing or unrecognized"
-                    )))
-                }
-                "b" => 1.0,
-                "k" | "kb" => 1024.0,
-                "m" | "mb" => 1024.0 * 1024.0,
-                "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
-                "t" | "tb" => 1024.0f64.powi(4),
-                "p" | "pb" => 1024.0f64.powi(5),
-                other => return Err(failed(format!("failed to parse [{s}]: unknown unit [{other}]"))),
-            };
-            let bytes = n * mult;
-            if !bytes.is_finite() || bytes < 0.0 || bytes >= i64::MAX as f64 {
-                return Err(failed(format!(
-                    "failed to parse setting [{s}] with value [{s}] as a size in bytes"
-                )));
-            }
-            Ok(J::from(bytes as i64))
-        })?,
+        "bytes" => map_string(doc, cfg, kind, size_in_bytes)?,
         "gsub" => {
             let re = cached_regex(need_str(kind, cfg, "pattern")?)
                 .map_err(|e| bad(format!("[pattern] Invalid regex pattern. {e}")))?;
@@ -1381,15 +1405,24 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
         "script" => {
             let def = cx.srv.script_def(cfg)?;
-            let (program, params) = crate::painless::parsed(&def)?;
-            let ctx = crate::painless::V::from_json(&script_ctx(doc));
+            let (program, params) = crate::painless::parsed_kept(&def, &crate::painless::context::INGEST)?;
+            let mut before = script_ctx(doc);
+            let told = doc.get("_version").is_some_and(|v| !v.is_null() && v != "-3");
+            if !told {
+                before["_version"] = json!(-3);
+            }
+            let ctx = crate::painless::V::from_json(&before);
             program.run(vec![
                 ("ctx", ctx.clone()),
-                ("params", crate::painless::V::from_json(&params)),
+                ("params", crate::painless::V::params(&params)),
             ])?;
             let J::Object(mut after) = ctx.to_json() else {
                 return Err(failed("ctx must stay an object"));
             };
+            if !told && after.get("_version") == Some(&json!(-3)) {
+                after.shift_remove("_version");
+                after.extend(doc.get("_version").map(|v| ("_version".to_string(), v.clone())));
+            }
             for k in METADATA {
                 match after.shift_remove(k) {
                     Some(v) => doc[k] = v,
@@ -2684,7 +2717,7 @@ fn validate(def: &J) -> EsResult<()> {
             match cfg.get("if") {
                 None | Some(J::Null) => {}
                 Some(J::String(c)) => {
-                    crate::painless::compile(c)?;
+                    crate::painless::compile(c, &crate::painless::context::CONDITION)?;
                 }
                 Some(def @ J::Object(o)) => {
                     let known = ["source", "id", "params", "lang", "options"];
@@ -2692,7 +2725,7 @@ fn validate(def: &J) -> EsResult<()> {
                         return Err(EsError::x_content(format!("[script] unknown field [{k}]")));
                     }
                     if !o.contains_key("id") {
-                        crate::painless::parse(def)?;
+                        crate::painless::parse(def, &crate::painless::context::CONDITION)?;
                     }
                 }
                 Some(other) => {
@@ -2703,7 +2736,7 @@ fn validate(def: &J) -> EsResult<()> {
                 }
             }
             if kind == "script" && cfg.get("id").is_none() {
-                crate::painless::parse(cfg)?;
+                crate::painless::parse(cfg, &crate::painless::context::INGEST)?;
             }
             if kind == "foreach" {
                 check(cfg.get("processor").map(|p| json!([p])).as_ref(), "processor")?;

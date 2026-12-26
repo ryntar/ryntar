@@ -4,8 +4,10 @@
 //! millions costs little more than reading the column. The sub-aggregations are collected in a second pass, of the
 //! rows on the page alone.
 //!
+//! The values of a script are a column made for the rows at hand; its texts have a dictionary of their own.
+//!
 //! What it does not cover (`false` from [`run`]) is left to the row-by-row collector: several values in a row, more
-//! than four sources, scripts and fields without a column of their own.
+//! than four sources, and fields without a column of their own.
 use super::*;
 use crate::col::Col;
 use rdb_format::ColType;
@@ -13,11 +15,91 @@ use rustc_hash::FxHashMap;
 
 const SIGN: u64 = 1 << 63;
 
+/// Rows read at once where no source has the blocks of a file.
+const BLOCK: u32 = 4096;
+
+/// Where the values of a source are.
+enum Values {
+    Col(Col),
+    /// made by a script
+    Made(Arc<Dv>),
+}
+
+impl Values {
+    fn ty(&self) -> ColType {
+        match self {
+            Values::Col(c) => c.ty(),
+            Values::Made(dv) => match dv.whole() {
+                Dv::K { .. } => ColType::Keyword,
+                Dv::F { .. } => ColType::F64,
+                _ => ColType::I64,
+            },
+        }
+    }
+
+    fn made(&self) -> &[Arc<str>] {
+        match self {
+            Values::Made(dv) => match dv.whole() {
+                Dv::K { dict, .. } => dict,
+                _ => &[],
+            },
+            Values::Col(_) => &[],
+        }
+    }
+
+    /// The code of a text, if a row has it, and how many are before it.
+    fn place(&self, text: &str) -> EsResult<(Option<u32>, u32)> {
+        if let Values::Col(c) = self {
+            return Ok((
+                c.dict().lookup(text.as_bytes())?,
+                c.dict().rank(text.as_bytes(), false)?,
+            ));
+        }
+        Ok(match self.made().binary_search_by(|t| (**t).cmp(text)) {
+            Ok(c) => (Some(c as u32), c as u32),
+            Err(c) => (None, c as u32),
+        })
+    }
+
+    fn text(&self, code: u32) -> EsResult<Arc<str>> {
+        Ok(match self {
+            Values::Col(c) => Arc::from(c.dict().get_str(code)?),
+            Values::Made(_) => self.made()[code as usize].clone(),
+        })
+    }
+}
+
+/// Copies the values of the rows `rows`, counted from `first`, to their places in `out`.
+fn copy<T: Copy + Default>(
+    (vals, has, from): (&[T], Option<&rdb_codec::Bitmap>, u32),
+    first: u32,
+    rows: &[u32],
+    out: &mut Vec<T>,
+    valid: &mut Vec<u64>,
+) {
+    let n = rows.last().map_or(0, |r| *r as usize + 1);
+    // (what is there of other rows is not looked at)
+    if out.len() < n {
+        out.resize(n, T::default());
+    }
+    valid.clear();
+    valid.resize(n.div_ceil(64), 0);
+    for &r in rows {
+        let Some(at) = (first + r).checked_sub(from).map(|at| at as usize) else {
+            continue;
+        };
+        if at < vals.len() && has.is_none_or(|h| h.get(at)) {
+            out[r as usize] = vals[at];
+            valid[r as usize / 64] |= 1 << (r % 64);
+        }
+    }
+}
+
 /// A source in one segment.
 pub(super) struct Src<'a> {
     s: &'a CompSource,
     /// `None`: no row has a value
-    col: Option<Col>,
+    col: Option<Values>,
     /// the number of the rows without a value; `None`: they are in no bucket
     null: Option<u64>,
     ints: Vec<i64>,
@@ -57,6 +139,10 @@ fn of_key(k: &TKey) -> Option<u64> {
 
 impl<'a> Src<'a> {
     pub(super) fn new(s: &'a CompSource, col: Option<Col>) -> Src<'a> {
+        Src::over(s, col.map(Values::Col))
+    }
+
+    fn over(s: &'a CompSource, col: Option<Values>) -> Src<'a> {
         let first = s.directed(false, true, || std::cmp::Ordering::Equal).is_lt();
         Src {
             s,
@@ -98,10 +184,9 @@ impl<'a> Src<'a> {
                         &own
                     }
                 };
-                let before = col.dict().rank(text.as_bytes(), false)?;
-                Some(match col.dict().lookup(text.as_bytes())? {
-                    Some(c) => of_code(c),
-                    None => before as u64 * 2 + 1,
+                Some(match col.place(text)? {
+                    (Some(c), _) => of_code(c),
+                    (None, before) => before as u64 * 2 + 1,
                 })
             }
             (ColType::F64, CompKind::Terms) | (_, CompKind::Histogram { .. }) => {
@@ -112,9 +197,28 @@ impl<'a> Src<'a> {
         Ok(e.map(|e| self.directed(e)))
     }
 
-    /// Reads the values of the rows `rows` (ascending offsets) of block `b`.
-    fn load(&mut self, b: usize, rows: &[u32]) -> EsResult<()> {
-        let Some(col) = &self.col else { return Ok(()) };
+    /// Reads the values of the rows `rows` (ascending offsets) of block `b`, which begins at the row `first`.
+    fn load(&mut self, b: usize, first: u32, rows: &[u32]) -> EsResult<()> {
+        let col = match &self.col {
+            None => return Ok(()),
+            Some(Values::Col(col)) => col,
+            Some(Values::Made(dv)) => {
+                let (dv, from) = match &**dv {
+                    Dv::Part { from, dv } => (&**dv, *from),
+                    dv => (dv, 0),
+                };
+                let valid = &mut self.valid;
+                match dv {
+                    Dv::I { vals, valid: v } => copy((vals, v.as_ref(), from), first, rows, &mut self.ints, valid),
+                    Dv::F { vals, valid: v } => copy((vals, v.as_ref(), from), first, rows, &mut self.floats, valid),
+                    Dv::K { codes, valid: v, .. } => {
+                        copy((codes, v.as_ref(), from), first, rows, &mut self.codes, valid)
+                    }
+                    _ => copy((&[], None, 0), first, rows, &mut self.ints, valid),
+                }
+                return Ok(());
+            }
+        };
         let few = rows.len() * 16 < col.rows_in_block(b);
         match (col.ty(), few) {
             (ColType::I64, true) => col.gather_i64(b, rows, &mut self.ints, &mut self.valid),
@@ -175,7 +279,7 @@ impl<'a> Src<'a> {
     /// The number of a key; `None`: no row of the segment has it.
     pub(super) fn number_of(&self, k: &TKey) -> EsResult<Option<u64>> {
         let e = match (&self.col, k) {
-            (Some(col), TKey::S(s)) => col.dict().lookup(s.as_bytes())?.map(of_code),
+            (Some(col), TKey::S(s)) => col.place(s)?.0.map(of_code),
             _ => of_key(k),
         };
         Ok(e.map(|e| self.directed(e)))
@@ -189,7 +293,7 @@ impl<'a> Src<'a> {
         let e = self.directed(e);
         let int = (e ^ SIGN) as i64;
         Ok(Some(match (col.ty(), &self.s.kind) {
-            (ColType::Keyword, _) => TKey::S(Arc::from(col.dict().get_str((e / 2 - 1) as u32)?)),
+            (ColType::Keyword, _) => TKey::S(col.text((e / 2 - 1) as u32)?),
             (ColType::F64, CompKind::Terms) | (_, CompKind::Histogram { .. }) => {
                 TKey::F(crate::vix::key_f64(int).to_bits())
             }
@@ -262,13 +366,13 @@ pub(super) fn scan<const N: usize>(
         }
         crate::util::paced(at.len());
         // (most rows end at the first source: the others are read for what is left)
-        srcs[0].load(b as usize, &at)?;
+        srcs[0].load(b as usize, first, &at)?;
         srcs[0].numbers(&mut at, &mut nums[0], |e| from <= e && e <= last);
         for i in 1..N {
             if at.is_empty() {
                 break;
             }
-            srcs[i].load(b as usize, &at)?;
+            srcs[i].load(b as usize, first, &at)?;
             lead.clone_from(&at);
             srcs[i].numbers(&mut at, &mut nums[i], |_| true);
             if at.len() < lead.len() {
@@ -307,7 +411,11 @@ pub(super) fn run(
     let (Kind::Composite { sources, size, after }, St::Comp(map, cut)) = (&d.kind, s) else {
         return Ok(false);
     };
+    if sources.len() > 4 {
+        return Ok(false);
+    }
     let mut srcs = Vec::with_capacity(sources.len());
+    let mut scripts = Vec::new();
     for s in sources {
         if ctx.runtime_field(&s.field).is_some() {
             return Ok(false);
@@ -318,16 +426,41 @@ pub(super) fn run(
         let other = f.ty.is_text()
             || matches!(f.ty, FType::DenseVector(_) | FType::Range(_))
             || crate::fielddata::enabled(f)
-            || scripts::is_computed(f)
             || st.seg.multi.contains_key(&f.col);
         if other {
             return Ok(false);
+        }
+        if scripts::is_computed(f) {
+            if matches!(f.ty, FType::Ip) && !matches!(s.kind, CompKind::Terms) {
+                return Ok(false);
+            }
+            scripts.push((srcs.len(), f));
+            srcs.push(Src::new(s, None));
+            continue;
         }
         let col = Col::open(&st.seg, f.col)?;
         if !matches!(s.kind, CompKind::Terms) && col.as_ref().is_some_and(|c| c.ty() == ColType::Keyword) {
             return Ok(false);
         }
         srcs.push(Src::new(s, col));
+    }
+    // (made last, when nothing else speaks against it: they are what takes the time)
+    let mut made = Vec::with_capacity(scripts.len());
+    for (_, f) in &scripts {
+        made.push((*f, scripts::column(ctx, st, f, false)?));
+    }
+    let plain = made
+        .iter()
+        .all(|(_, ((dv, multi), failed))| multi.is_none() && failed.is_none() && !matches!(dv.whole(), Dv::Missing));
+    // (a text in a histogram: the other collector knows what to say)
+    let mut kinds = scripts.iter().map(|(i, _)| &sources[*i].kind).zip(&made);
+    let wrong = kinds.any(|(k, (_, ((dv, _), _)))| matches!(dv.whole(), Dv::K { .. }) && !matches!(k, CompKind::Terms));
+    if !plain || wrong {
+        scripts::leave(ctx, st, made);
+        return Ok(false);
+    }
+    for ((i, _), (_, ((dv, _), _))) in scripts.iter().zip(&made) {
+        srcs[*i] = Src::over(&sources[*i], Some(Values::Made(dv.clone())));
     }
     let page = Page {
         d,
@@ -338,13 +471,17 @@ pub(super) fn run(
         docs,
         scores,
     };
-    match srcs.len() {
+    let done = match srcs.len() {
         1 => page.collect::<1>(srcs, sources, map, cut),
         2 => page.collect::<2>(srcs, sources, map, cut),
         3 => page.collect::<3>(srcs, sources, map, cut),
         4 => page.collect::<4>(srcs, sources, map, cut),
         _ => Ok(false),
+    }?;
+    if !done {
+        scripts::leave(ctx, st, made);
     }
+    Ok(done)
 }
 
 struct Page<'a, 'c> {
@@ -365,8 +502,14 @@ impl Page<'_, '_> {
         map: &mut CompMap,
         cut: &mut Option<Box<CompCut>>,
     ) -> EsResult<bool> {
-        let Some(block) = srcs.iter().find_map(|s| s.col.as_ref()).map(|c| c.block_rows() as u32) else {
-            return Ok(false);
+        let of_file = |s: &Src<'_>| match &s.col {
+            Some(Values::Col(c)) => Some(c.block_rows() as u32),
+            _ => None,
+        };
+        let block = match srcs.iter().find_map(of_file) {
+            Some(b) => b,
+            None if srcs.iter().any(|s| s.col.is_some()) => BLOCK,
+            None => return Ok(false),
         };
         let after = match self.after {
             None => None,
@@ -506,7 +649,19 @@ mod tests {
             let mut far = serde_json::Map::new();
             for i in 0..1 + rnd(5).min(4) {
                 let name = format!("s{i}");
-                let (mut src, other) = match rnd(14) {
+                let made = |f: &str, of: &str, kind: &str| {
+                    let source = format!("doc['{f}'].size() == 0 ? null : {of}");
+                    json!({"terms": {"script": {"source": source}, "value_type": kind}})
+                };
+                let (mut src, other) = match rnd(19) {
+                    14 => (made("n", "doc['n'].value % 50 * 3", "long"), json!(7)),
+                    15 => (made("d", "doc['d'].value / 4", "double"), json!(1.3)),
+                    16 => (made("k", "doc['k'].value.substring(0, 2)", "string"), json!("k35x")),
+                    17 => (made("many", "doc['many']", "string"), json!("m44")),
+                    18 => (
+                        json!({"histogram": {"script": {"source": "doc['m'].value * 1.5"}, "interval": 4}}),
+                        json!(8.0),
+                    ),
                     0 | 1 => (json!({"terms": {"field": "k"}}), json!("k35x")),
                     2 => (json!({"terms": {"field": "n"}}), json!(-7)),
                     3 => (json!({"terms": {"field": "d"}}), json!(1.3)),

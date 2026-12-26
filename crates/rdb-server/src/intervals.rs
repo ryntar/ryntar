@@ -8,6 +8,7 @@ use crate::error::{EsError, EsResult};
 use crate::graphquery::{toks_of, Graph, Tok};
 use crate::multiterm::TermMatcher;
 use crate::query::{limits, ShardCtx};
+use crate::rowscript::RowScript;
 use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
 use crate::text::{Postings, TextField};
 use rdb_common::sync::Arc;
@@ -36,6 +37,8 @@ enum Source {
     Extended(Box<Source>, i64, i64),
     /// the position before (`true`) or after an interval
     Beside(Box<Source>, bool),
+    /// those a script accepts
+    Script(Box<Source>, Arc<RowScript>),
     Related {
         a: Box<Source>,
         b: Box<Source>,
@@ -70,6 +73,7 @@ impl Source {
             MaxGaps(s, n) => of(format!("gaps {n}"), &[s.key()]),
             Extended(s, a, b) => of(format!("extended {a},{b}"), &[s.key()]),
             Beside(s, before) => of(format!("beside {before}"), &[s.key()]),
+            Script(s, code) => of(format!("script {:p}", Arc::as_ptr(code)), &[s.key()]),
             Related { a, b, rel, negate } => of(format!("{rel:?} {negate}"), &[a.key(), b.key()]),
             Nothing | Term(_) | Multi(_) => of(format!("= {self:?}"), &[]),
         }
@@ -90,6 +94,7 @@ impl PartialEq for Source {
             (MaxGaps(a, n), MaxGaps(b, m)) => a == b && n == m,
             (Extended(a, n, i), Extended(b, m, j)) => a == b && (n, i) == (m, j),
             (Beside(a, n), Beside(b, m)) => a == b && n == m,
+            (Script(a, n), Script(b, m)) => a == b && Arc::ptr_eq(n, m),
             (
                 Related { a, b, rel, negate },
                 Related {
@@ -355,6 +360,7 @@ fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef, made: &m
             let a = of_rule(a, ctx, f, made)?;
             relate(a, of_rule(b, ctx, f, made)?, *rel, *negate)?
         }
+        SpanQ::Script(a, script) => Source::Script(Box::new(of_rule(a, ctx, f, made)?), script.clone()),
         _ => return Err(EsError::illegal("not a rule of an [intervals] query")),
     };
     count_parts(&source, made)?;
@@ -419,9 +425,11 @@ impl Source {
             Source::Term(t) => t.len() / 64,
             Source::Nothing | Source::Multi(_) => 0,
             Source::Or(v) | Source::Block(v) | Source::Ordered(v) | Source::Unordered(v) => all(v),
-            Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Extended(s, ..) | Source::Beside(s, _) => {
-                s.parts()
-            }
+            Source::Repeated(s, _)
+            | Source::MaxGaps(s, _)
+            | Source::Extended(s, ..)
+            | Source::Beside(s, _)
+            | Source::Script(s, _) => s.parts(),
             Source::Related { a, b, .. } => a.parts() + b.parts(),
         }
     }
@@ -490,7 +498,9 @@ impl Source {
             Source::Block(parts) | Source::Ordered(parts) | Source::Unordered(parts) => {
                 parts.iter().map(Source::min_extent).sum()
             }
-            Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Related { a: s, .. } => s.min_extent(),
+            Source::Repeated(s, _) | Source::MaxGaps(s, _) | Source::Script(s, _) | Source::Related { a: s, .. } => {
+                s.min_extent()
+            }
             Source::Extended(s, before, after) => (before + s.min_extent() + after).min(END),
         }
     }
@@ -531,6 +541,7 @@ impl Source {
             Source::MaxGaps(s, n) => one(s, &|s| Node::MaxGaps(s, *n))?,
             Source::Extended(s, b, a) => one(s, &|s| Node::Extended(s, *b, *a))?,
             Source::Beside(s, before) => one(s, &|s| Node::Beside(s, *before))?,
+            Source::Script(s, code) => one(s, &|s| Node::Script(s, code.clone()))?,
             Source::Related { a, b, rel, negate } => match (a.bind(tf)?, b.bind(tf)?) {
                 (Node::Empty, _) => Node::Empty,
                 (a, Node::Empty) if *negate => a,
@@ -614,6 +625,7 @@ enum Node<'a> {
     MaxGaps(Box<Node<'a>>, i64),
     Extended(Box<Node<'a>>, i64, i64),
     Beside(Box<Node<'a>>, bool),
+    Script(Box<Node<'a>>, Arc<RowScript>),
     Related {
         a: Box<Node<'a>>,
         b: Box<Node<'a>>,
@@ -634,7 +646,11 @@ impl Node<'_> {
                 let first = it.next().unwrap_or_default();
                 it.fold(first, |all, n| all & n)
             }
-            Node::Repeated(s, _) | Node::MaxGaps(s, _) | Node::Extended(s, ..) | Node::Beside(s, _) => s.candidates(),
+            Node::Repeated(s, _)
+            | Node::MaxGaps(s, _)
+            | Node::Extended(s, ..)
+            | Node::Beside(s, _)
+            | Node::Script(s, _) => s.candidates(),
             Node::Related { a, negate: true, .. } => a.candidates(),
             Node::Related { a, b, .. } => a.candidates() & b.candidates(),
         }
@@ -687,6 +703,23 @@ impl Node<'_> {
                 let mut v = s.intervals(doc);
                 v.retain(|i| i.gaps <= *n);
                 v.into_iter().map(Interval::whole).collect()
+            }
+            Node::Script(s, code) => {
+                let mut v = s.intervals(doc);
+                v.retain(|i| {
+                    let accepted = FAILED
+                        .with_borrow(|f| f.is_none())
+                        .then(|| code.interval(i.start as i32, i.end as i32, i.gaps as i32));
+                    match accepted {
+                        Some(Ok(yes)) => yes,
+                        Some(Err(e)) => {
+                            FAILED.set(Some(e));
+                            false
+                        }
+                        None => false,
+                    }
+                });
+                v
             }
             Node::Extended(s, before, after) => s
                 .intervals(doc)
@@ -928,8 +961,18 @@ pub fn places(
     tf: &TextField,
     doc: u32,
 ) -> EsResult<Vec<(u32, u32)>> {
-    let list = of_rule(q, ctx, f, &mut 0)?.bind(tf)?.intervals(doc);
+    let list = checked(&of_rule(q, ctx, f, &mut 0)?.bind(tf)?, doc)?;
     Ok(list.iter().map(|i| (i.start as u32, i.end as u32 + 1)).collect())
+}
+
+thread_local! {
+    /// What went wrong in a script over intervals.
+    static FAILED: std::cell::RefCell<Option<EsError>> = const { std::cell::RefCell::new(None) };
+}
+
+fn checked(node: &Node, doc: u32) -> EsResult<Vec<Interval>> {
+    let list = node.intervals(doc);
+    FAILED.take().map_or(Ok(list), Err)
 }
 
 /// An `intervals` rule bound to a segment: its documents, and the score of each.
@@ -950,7 +993,7 @@ pub fn eval(
     }
     for doc in candidates {
         crate::util::paced(16);
-        let list = node.intervals(doc);
+        let list = checked(&node, doc)?;
         if list.is_empty() {
             continue;
         }

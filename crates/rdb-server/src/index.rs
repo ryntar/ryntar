@@ -1209,16 +1209,52 @@ pub enum Dv {
         valid: Option<Bitmap>,
         dict: Arc<Vec<Arc<str>>>,
     },
+    /// the values of the rows from `from` on alone, for those who go over a segment piece by piece
+    Part {
+        from: u32,
+        dv: Box<Dv>,
+    },
     Missing,
 }
 
 impl Dv {
+    /// The column that has a row, and the place of the row there; `None`: the row is not in the part.
+    #[inline]
+    pub fn place(&self, row: usize) -> Option<(&Dv, usize)> {
+        match self {
+            Dv::Part { from, dv } => {
+                let at = row.checked_sub(*from as usize)?;
+                (at < dv.rows()).then_some((dv, at))
+            }
+            dv => Some((dv, row)),
+        }
+    }
+
+    /// The column itself, where the numbers of the rows do not matter: for its type and its dictionary.
+    pub fn whole(&self) -> &Dv {
+        match self {
+            Dv::Part { dv, .. } => dv,
+            dv => dv,
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        match self {
+            Dv::F { vals, .. } => vals.len(),
+            Dv::I { vals, .. } => vals.len(),
+            Dv::K { codes, .. } => codes.len(),
+            Dv::Part { from, dv } => *from as usize + dv.rows(),
+            Dv::Missing => 0,
+        }
+    }
+
     #[inline]
     pub fn has(&self, row: usize) -> bool {
         match self {
             Dv::F { valid, .. } | Dv::I { valid, .. } | Dv::K { valid, .. } => {
                 valid.as_ref().is_none_or(|v| v.get(row))
             }
+            Dv::Part { .. } => self.place(row).is_some_and(|(dv, r)| dv.has(r)),
             Dv::Missing => false,
         }
     }
@@ -1227,6 +1263,7 @@ impl Dv {
         match self {
             Dv::F { vals, .. } if self.has(row) => Some(vals[row]),
             Dv::I { vals, .. } if self.has(row) => Some(vals[row] as f64),
+            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.f64(r)),
             _ => None,
         }
     }
@@ -1234,6 +1271,7 @@ impl Dv {
     pub fn i64(&self, row: usize) -> Option<i64> {
         match self {
             Dv::I { vals, .. } if self.has(row) => Some(vals[row]),
+            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.i64(r)),
             _ => None,
         }
     }
@@ -1247,6 +1285,7 @@ impl Dv {
             Dv::K { codes, valid, dict } => {
                 codes.len() * 4 + bm(valid) + dict.iter().map(|s| s.len() + 32).sum::<usize>()
             }
+            Dv::Part { dv, .. } => dv.bytes(),
             Dv::Missing => 16,
         }
     }
@@ -1256,12 +1295,14 @@ impl Dv {
     pub fn str_arc(&self, row: usize) -> Option<Arc<str>> {
         match self {
             Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).cloned(),
+            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.str_arc(r)),
             _ => None,
         }
     }
     pub fn str(&self, row: usize) -> Option<&str> {
         match self {
             Dv::K { codes, dict, .. } if self.has(row) => dict.get(codes[row] as usize).map(|s| &**s),
+            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.str(r)),
             _ => None,
         }
     }
@@ -1269,6 +1310,7 @@ impl Dv {
     pub fn code(&self, row: usize) -> Option<u32> {
         match self {
             Dv::K { codes, .. } if self.has(row) => Some(codes[row]),
+            Dv::Part { .. } => self.place(row).and_then(|(dv, r)| dv.code(r)),
             _ => None,
         }
     }
@@ -4924,7 +4966,14 @@ impl Index {
                             e
                         }
                         J::String(t) => {
-                            EsError::new(400, "number_format_exception", format!("For input string: \"{t}\""))
+                            // (as Java reads one: a whole number is not looked at in the way another is)
+                            let typ = match def.ty {
+                                FType::Long | FType::Integer | FType::Short | FType::Byte => {
+                                    "illegal_argument_exception"
+                                }
+                                _ => "number_format_exception",
+                            };
+                            EsError::new(400, typ, format!("For input string: \"{t}\""))
                         }
                         _ => EsError::illegal(format!("cannot parse [{x}]")),
                     })

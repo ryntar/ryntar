@@ -57,6 +57,8 @@ pub enum SpanQ {
         rel: Rel,
         negate: bool,
     },
+    /// intervals a script accepts
+    Script(Box<SpanQ>, Arc<crate::rowscript::RowScript>),
 }
 
 impl SpanQ {
@@ -68,7 +70,7 @@ impl SpanQ {
             SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => all(clauses),
             SpanQ::Adjacent(clauses) => clauses.iter().map(|(_, c)| c.leaves()).sum(),
             SpanQ::Not { include, exclude, .. } => include.leaves() + exclude.leaves(),
-            SpanQ::First { inner, .. } => inner.leaves(),
+            SpanQ::First { inner, .. } | SpanQ::Script(inner, _) => inner.leaves(),
             SpanQ::Filter { a, b, .. } => a.leaves() + b.leaves(),
         }
     }
@@ -391,6 +393,10 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         .next()
         .filter(|_| fo.len() == 1)
         .ok_or_else(|| bad("an intervals [filter] must hold exactly one relation"))?;
+    if fk == "script" {
+        let script = crate::rowscript::RowScript::of_query(fv, &crate::painless::context::INTERVAL)?;
+        return Ok(SpanQ::Script(Box::new(base), script));
+    }
     let (rel, negate) = match fk.as_str() {
         "containing" => (Rel::Containing, false),
         "not_containing" => (Rel::Containing, true),
@@ -601,6 +607,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
                 _ => return Err(EsError::illegal("not a span query")),
             }
         }
+        SpanQ::Script(..) => return Err(EsError::illegal("not a span query")),
     })
 }
 
@@ -891,7 +898,7 @@ pub(crate) fn wanted(
         }
         SpanQ::Near { clauses, .. } | SpanQ::Or(clauses) => clauses.iter().try_for_each(|c| wanted(c, analyze, out))?,
         SpanQ::Adjacent(clauses) => clauses.iter().try_for_each(|(_, c)| wanted(c, analyze, out))?,
-        SpanQ::Not { include: q, .. } | SpanQ::First { inner: q, .. } => wanted(q, analyze, out)?,
+        SpanQ::Not { include: q, .. } | SpanQ::First { inner: q, .. } | SpanQ::Script(q, _) => wanted(q, analyze, out)?,
         SpanQ::Filter { a, b, negate, .. } => {
             wanted(a, analyze, out)?;
             if !negate {

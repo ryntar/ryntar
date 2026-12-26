@@ -459,15 +459,15 @@ fn take(hits: &[J], o: &Options, seen: u64) -> usize {
     }
 }
 
-/// The script of a by-query request, with a stored script resolved; compiled once to fail early.
-fn script_of(srv: &Server, body: &J) -> EsResult<Option<J>> {
+/// The script of a by-query request, with a stored script resolved.
+fn script_of(
+    srv: &Server,
+    body: &J,
+    context: &'static crate::painless::Context,
+) -> EsResult<Option<crate::painless::Updates>> {
     match body.get("script") {
         None | Some(J::Null) => Ok(None),
-        Some(def) => {
-            let def = srv.script_def(def)?;
-            crate::painless::parse(&def)?;
-            Ok(Some(def))
-        }
+        Some(def) => crate::painless::Updates::new(&srv.script_def(def)?, context).map(Some),
     }
 }
 
@@ -528,7 +528,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let script = script_of(srv, &body)?;
+    let script = script_of(srv, &body, &crate::painless::context::UPDATE_BY_QUERY)?;
     let query = crate::querystring::from_url(&req.query)
         .or_else(|| body.get("query").cloned())
         .unwrap_or_else(|| json!({"match_all": {}}));
@@ -556,13 +556,14 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
                 for h in &hits[..n] {
                     let source = match &script {
                         None => Some(h["_source"].clone()),
-                        Some(def) => {
+                        Some(update) => {
                             let meta = [
                                 ("_index", h["_index"].clone()),
                                 ("_id", h["_id"].clone()),
-                                ("_version", h["_version"].clone()),
+                                ("_routing", h.get("_routing").cloned().unwrap_or(J::Null)),
+                                ("_version", json!(-1)),
                             ];
-                            match crate::painless::run_update(def, h["_source"].clone(), &meta, "index")?.0 {
+                            match update.run(h["_source"].clone(), &meta, "index")?.0 {
                                 crate::painless::Outcome::Index(src) => Some(src),
                                 crate::painless::Outcome::Delete => {
                                     lines.push_str(&meta_line("delete", &h["_index"], &h["_id"], &condition(h)));
@@ -584,6 +585,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
                 Ok(lines)
             })?;
             if lines.is_empty() {
+                s.batches += (n > 0) as u64;
                 return Ok(o.max_docs.is_none_or(|m| seen < m));
             }
             let go_on = n == 0 || bulk_of(srv, &hits[..n], lines, &mut s, &o)?;
@@ -606,7 +608,7 @@ fn concrete_target(srv: &Server, name: &str) -> EsResult<Option<rdb_common::sync
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let script = script_of(srv, &body)?;
+    let script = script_of(srv, &body, &crate::painless::context::REINDEX)?;
     let missing = |what: &str| {
         EsError::new(
             400,
@@ -708,7 +710,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         let lines = crate::api::guarded_reading(|| {
             let mut lines = String::new();
             for h in &hits[..n] {
-                let Some(def) = &script else {
+                let Some(update) = &script else {
                     lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
                     lines.push_str(&h["_source"].to_string());
                     lines.push('\n');
@@ -719,9 +721,22 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
                     ("_index", to_json.clone()),
                     ("_id", h["_id"].clone()),
                     ("_routing", to_routing(h)),
-                    ("_version", h["_version"].clone()),
+                    ("_version", json!(-1)),
                 ];
-                let (outcome, ctx) = crate::painless::run_update(def, h["_source"].clone(), &meta, action)?;
+                let (outcome, mut ctx) = update.run(h["_source"].clone(), &meta, action)?;
+                if !matches!(&ctx["_version"], J::Null) && ctx["_version"] != json!(-1) {
+                    return Err(EsError::new(
+                        400,
+                        "action_request_validation_exception",
+                        "Validation Failed: 1: internal versioning can not be used for optimistic concurrency control. \
+                         Please use `if_seq_no` and `if_primary_term` instead;",
+                    ));
+                }
+                for k in ["_index", "_id"] {
+                    if ctx[k].is_number() || ctx[k].is_boolean() {
+                        ctx[k] = J::String(ctx[k].to_string());
+                    }
+                }
                 let (dest, id, routing) = (&ctx["_index"], &ctx["_id"], extra(&ctx["_routing"]));
                 if !dest.is_string() || !(id.is_string() || id.is_null()) {
                     return Err(EsError::illegal(
@@ -746,6 +761,9 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             }
             Ok(lines)
         })?;
+        if lines.is_empty() {
+            s.batches += (n > 0) as u64;
+        }
         let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     });

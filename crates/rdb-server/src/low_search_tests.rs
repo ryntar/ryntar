@@ -602,3 +602,36 @@ fn a_shard_that_fails_or_is_late_takes_nothing_from_the_others() {
     assert_eq!(r["hits"]["total"]["value"], 200, "{r}");
     assert_eq!(r["aggregations"]["m"]["value"], 1099.0, "{r}");
 }
+
+/// A script field prints a double as one: 2.0 for 1.0 * 2.
+#[test]
+fn doubles_of_script_fields() {
+    let s = crate::oracle::server();
+    index(
+        &s,
+        "a",
+        json!({"n": {"type": "long"}, "v": {"type": "double"}}),
+        &[json!({"n": 1, "v": 1.0}), json!({"n": 2, "v": 2.0})],
+    );
+    let show = |script: J, doc: &str| {
+        let body = json!({"query": {"ids": {"values": [doc]}}, "script_fields": {"f": {"script": script}}});
+        search(&s, "a", body)["hits"]["hits"][0]["fields"]["f"][0].to_string()
+    };
+    for (src, doc, text) in [
+        ("doc['v'].value * 2", "0", "2.0"),
+        ("doc['n'].value * 2", "0", "2"),
+        ("1", "0", "1"),
+        ("2.0", "0", "2.0"),
+        ("(double) doc['n'].value", "1", "2.0"),
+        ("(int) doc['v'].value", "1", "2"),
+        ("Math.max(1, 2)", "0", "2.0"),
+        ("Math.round(doc['v'].value)", "1", "2"),
+        ("doc['v'].size()", "0", "1"),
+        ("doc['n'].value > 1.5 ? 2 : 3", "1", "2"),
+    ] {
+        assert_eq!(show(json!(src), doc), text, "{src}");
+    }
+    let params = json!({"source": "params.a * params.b", "params": {"a": 1, "b": 2.0}});
+    assert_eq!(show(params, "0"), "2.0");
+    assert_eq!(show(json!({"source": "1 + 1", "lang": "expression"}), "0"), "2.0");
+}

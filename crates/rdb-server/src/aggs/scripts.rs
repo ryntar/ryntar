@@ -7,8 +7,9 @@
 use super::ext::Column;
 use super::*;
 use crate::mapping::Mapping;
+use crate::painless::plan::Plain;
 use crate::painless::{Name, Program, V};
-use crate::scriptdoc::{explained, Bound, Names, SegDoc};
+use crate::scriptdoc::{Bound, Names, SegDoc};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -340,17 +341,29 @@ impl Script {
         self.lang() == "expression"
     }
 
-    fn explain(&self, e: EsError) -> EsError {
-        explained(e, self.source_text(), self.lang())
+    /// An error of the script as its language prints it: an expression has no places.
+    fn explain(&self, mut e: EsError) -> EsError {
+        if self.plain() && e.typ == "script_exception" {
+            e.extra.retain(|(k, _)| k != "position");
+            for (k, v) in &mut e.extra {
+                match k.as_str() {
+                    "lang" => *v = J::String(self.lang().into()),
+                    "script_stack" => *v = json!([]),
+                    _ => {}
+                }
+            }
+        }
+        e
     }
 
     fn program(&self) -> EsResult<(Rc<Program>, J)> {
         match self.lang() {
-            "painless" => crate::painless::parsed(&self.def),
+            "painless" => crate::painless::parsed_for(&self.def, &crate::painless::context::AGGS),
             "expression" => {
                 let mut def = self.def.clone();
                 def["lang"] = "painless".into();
-                crate::painless::parsed(&def)
+                // (it has `doc['f'].value`s, that are numbers here: what is checked of Painless is not for it)
+                crate::painless::parsed_kept(&def, &crate::painless::context::AGGS)
             }
             other => Err(EsError::illegal(format!("script_lang not supported [{other}]"))),
         }
@@ -485,6 +498,7 @@ impl Failed {
                 let mut to = Values::new(f, s, 1);
                 to.add(
                     0,
+                    0,
                     &list,
                     s.each,
                     matches!(f.ty, FType::Ip),
@@ -514,20 +528,14 @@ struct Run<'s> {
     scores: Option<Rc<[f32]>>,
     /// `_value` is given and taken as a number
     number: bool,
+    ip: bool,
 }
 
 impl<'s> Run<'s> {
     fn new(s: &'s Script, f: &FieldDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Run<'s>> {
         let (prog, params) = s.program()?;
         let names = Names::of(prog.doc_reads(), &[&params]);
-        let mut bound = Bound::new(
-            (prog, s.source_text()),
-            V::from_json(&params),
-            &names,
-            ctx,
-            st,
-            s.plain(),
-        )?;
+        let mut bound = Bound::new(prog, V::params(&params), &names, ctx, st, s.plain())?;
         let of = match &s.field {
             Some(name) => {
                 let one = Names {
@@ -547,6 +555,7 @@ impl<'s> Run<'s> {
             ));
         }
         Ok(Run {
+            ip: matches!(f.ty, FType::Ip),
             number: s.field.is_some() && !matches!(f.ty, FType::Keyword { .. } | FType::Ip),
             s,
             bound,
@@ -590,16 +599,11 @@ impl<'s> Run<'s> {
 /// What a script over the values of a number field gives is a number.
 fn return_number(v: &V) -> EsResult<()> {
     let java = match v {
-        V::Int(_) | V::Num(_) | V::Big(_) => return Ok(()),
+        V::Int(_) | V::Num(_) | V::Big(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::F32(_) => return Ok(()),
         V::Null => {
             return Err(EsError::new(500, "null_pointer_exception", "Cannot invoke \"java.lang.Number.doubleValue()\" because the return value of \"org.elasticsearch.script.AggregationScript.execute()\" is null"))
         }
-        V::Str(_) => "java.lang.String",
-        V::Bool(_) => "java.lang.Boolean",
-        V::Time(t) => t.type_name(),
-        V::Map(_) => "java.util.HashMap",
-        V::Set(_) => "java.util.HashSet",
-        _ => "java.util.ArrayList",
+        v => v.java_name(),
     };
     Err(EsError::new(500, "class_cast_exception", format!("class {java} cannot be cast to class java.lang.Number ({java} and java.lang.Number are in module java.base of loader 'bootstrap')")))
 }
@@ -619,9 +623,9 @@ enum Values {
 /// The number a value stands for where numbers are wanted.
 fn number(v: &V) -> EsResult<Option<f64>> {
     Ok(Some(match v {
-        V::Num(x) => *x,
-        V::Int(i) => *i as f64,
-        V::Big(u) => *u as f64,
+        V::Num(_) | V::Int(_) | V::Big(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::F32(_) => {
+            crate::painless::as_f64(v).unwrap_or(f64::NAN)
+        }
         V::Bool(b) => *b as u8 as f64,
         V::Time(t) => match t.millis() {
             Some(ms) => ms as f64,
@@ -642,9 +646,55 @@ fn no_number(v: &V) -> EsError {
 fn whole(v: &V) -> EsResult<Option<i64>> {
     Ok(match v {
         V::Int(i) => Some(*i),
+        V::I32(i) => Some(*i as i64),
         V::Time(t) if t.millis().is_some() => t.millis(),
         v => number(v)?.map(|x| x as i64),
     })
+}
+
+/// As much memory the columns of the scripts of an aggregation may take together, if its rows can be had piece by piece.
+/// (tests: little, so that they take the path)
+const COLUMNS: usize = if cfg!(test) { 256 } else { 64 << 20 };
+
+/// How many rows of a segment of `rows` a root aggregation is to be given at a time; `None`: all of them. The columns of
+/// a hundred scripts for all rows would be a hundred times what a column of the index is.
+pub(super) fn window(d: &AggDef, rows: u32) -> Option<u32> {
+    let columns = columns(d).filter(|n| *n > 0)?;
+    let n = (COLUMNS / 8 / columns).max(1);
+    // (a few words of the sets of rows at least)
+    let n = n.next_multiple_of(64);
+    (n < rows as usize).then_some(n as u32)
+}
+
+/// The columns made for the scripts of an aggregation; `None`: it needs more than the rows it is given, or keeps
+/// something of a segment.
+fn columns(d: &AggDef) -> Option<usize> {
+    let of = |f: &str| f.starts_with(MARK) as usize;
+    let own = match &d.kind {
+        Kind::Terms { min_doc_count: 0, .. } => return None,
+        // (its values may be written once more, with those that are missing)
+        Kind::Histogram { field, .. } | Kind::Range { field, .. } => 2 * of(field),
+        Kind::Terms { field, .. }
+        | Kind::Metric { field, .. }
+        | Kind::Cardinality { field, .. }
+        | Kind::ExtStats { field, .. }
+        | Kind::Percentiles { field, .. }
+        | Kind::Missing { field, .. }
+        | Kind::IpRange { field, .. }
+        | Kind::IpPrefix { field, .. } => of(field),
+        Kind::Composite { sources, .. } | Kind::MultiTerms { sources, .. } => {
+            sources.iter().map(|s| of(&s.field)).sum()
+        }
+        Kind::Nums { fields, .. } => fields.iter().map(|f| of(f)).sum(),
+        Kind::Filter(_)
+        | Kind::Filters { .. }
+        | Kind::TopHits { .. }
+        | Kind::BucketScript { .. }
+        | Kind::BucketSort { .. }
+        | Kind::Pipe(_) => 0,
+        _ => return None,
+    };
+    d.subs.iter().try_fold(own, |n, s| Some(n + columns(s)?))
 }
 
 /// The column of the field `f` of a script in a segment, and the rows whose script failed. It has the values of the rows
@@ -666,6 +716,12 @@ pub(super) fn column(
     };
     let text = matches!(f.ty, FType::Keyword { .. } | FType::Ip);
     let ip = matches!(f.ty, FType::Ip);
+    // (few rows have a column of their own)
+    let (from, rows) = match (docs.min(), docs.max()) {
+        (Some(a), Some(b)) if ((b - a) as usize) < rows / 2 => (Some(a), (b - a) as usize + 1),
+        _ => (None, rows),
+    };
+    let first = from.unwrap_or(0);
     crate::memgov::check_room(rows * if text { 4 } else { 8 }, "<agg>")?;
     let mut to = Values::new(f, s, rows);
     let mut has = rdb_codec::Bitmap::new(rows, false);
@@ -678,14 +734,17 @@ pub(super) fn column(
                 crate::memgov::check_search("<agg>")?;
             }
             crate::util::paced(16);
+            if to.plain(&mut run, row, first, &mut has)? {
+                continue;
+            }
             list.clear();
             let done = run.row(row, |v| spread(v, text, &mut list));
-            match done.and_then(|()| to.add(row, &list, s.each, ip, &mut has)) {
+            match done.and_then(|()| to.add(row, first, &list, s.each, ip, &mut has)) {
                 Ok(()) => {}
                 // (it is an error only where the row reaches the aggregation; want of memory is one now)
                 Err(e) if e.status == 429 => return Err(e),
                 Err(_) => {
-                    has.clear(row as usize);
+                    has.clear((row - first) as usize);
                     failed.insert(row);
                 }
             }
@@ -693,14 +752,57 @@ pub(super) fn column(
         Ok(())
     })?;
     let valid = (has.count_ones() < rows).then_some(has);
-    Ok((to.finish(valid), (!failed.is_empty()).then_some(failed)))
+    let (mut dv, multi) = to.finish(valid, first);
+    if let Some(from) = from {
+        dv = Dv::Part { from, dv: Box::new(dv) };
+    }
+    Ok(((Arc::new(dv), multi), (!failed.is_empty()).then_some(failed)))
+}
+
+type Made = (Column, Option<RoaringBitmap>);
+
+thread_local! {
+    /// Columns made by a collector that then left the segment to another one, which takes them from here.
+    static LEFT: RefCell<Vec<((usize, u64, u32), Made)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// (the mapping, which is of the request alone where it has fields of scripts: a thread that waits for its parts may be
+/// given some of another request)
+fn place(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> (usize, u64, u32) {
+    (std::ptr::from_ref(ctx.mapping) as usize, st.seg.id, f.col)
+}
+
+/// Leaves the columns of the fields `made` for [`left`].
+pub(super) fn leave(ctx: &ShardCtx<'_>, st: &SegState, made: Vec<(&FieldDef, Made)>) {
+    LEFT.with_borrow_mut(|l| l.extend(made.into_iter().map(|(f, c)| (place(ctx, st, f), c))));
+}
+
+/// What was left of the field `f`, once.
+pub(super) fn left(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> Option<Made> {
+    LEFT.with_borrow_mut(|l| {
+        let at = l.iter().position(|(of, _)| *of == place(ctx, st, f))?;
+        Some(l.swap_remove(at).1)
+    })
+}
+
+/// While it is held columns may be left; then they are gone.
+pub(super) struct Leaving(());
+
+pub(super) fn leaving() -> Leaving {
+    Leaving(())
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        LEFT.with_borrow_mut(Vec::clear);
+    }
 }
 
 /// The values in what a script returned: those of a list or a set, or itself.
 fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
     match &v {
         V::Null => return Ok(()),
-        V::List(l) => out.extend(l.borrow().iter().cloned()),
+        V::List(l) | V::Arr(l, _) => out.extend(l.borrow().iter().cloned()),
         V::Set(s) => out.extend(s.borrow().keys().map(V::from_key)),
         V::Vals(d) => out.extend(d.list()),
         _ => {
@@ -715,6 +817,19 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
             .for_each(|v| *v = V::Str(Rc::from("")));
     }
     Ok(())
+}
+
+/// The code of a text, which may be a new one.
+fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut rustc_hash::FxHashMap<Arc<str>, u32>) -> EsResult<u32> {
+    if let Some(c) = known.get(text) {
+        return Ok(*c);
+    }
+    crate::memgov::try_made(text.len() + 80, "<agg>")?;
+    let s: Arc<str> = Arc::from(text);
+    let c = dict.len() as u32;
+    dict.push(s.clone());
+    known.insert(s, c);
+    Ok(c)
 }
 
 impl Values {
@@ -734,15 +849,50 @@ impl Values {
         }
     }
 
-    /// The values of a row, from the smallest.
-    fn add(&mut self, row: u32, list: &[V], each: bool, ip: bool, has: &mut rdb_codec::Bitmap) -> EsResult<()> {
+    /// The value of a row where a script gives it in the shortest way; else it is not done.
+    #[inline]
+    fn plain(&mut self, run: &mut Run, row: u32, from: u32, has: &mut rdb_codec::Bitmap) -> EsResult<bool> {
+        if run.of.is_some() {
+            return Ok(false);
+        }
+        let score = run.scores.as_ref().and_then(|s| s.get(row as usize).copied());
+        if run.bound.go(row, score.unwrap_or(0.0)).is_err() {
+            return Ok(false);
+        }
+        let r = (row - from) as usize;
+        match (self, run.bound.plain()) {
+            (_, Some(Plain::Null)) => return Ok(true),
+            (Values::I(l, _), Some(Plain::Long(n) | Plain::Date(n))) => l[r] = n,
+            (Values::I(l, _), Some(Plain::Int(n))) => l[r] = n as i64,
+            (Values::F(l, _), Some(Plain::Num(x))) => l[r] = x,
+            (Values::F(l, _), Some(Plain::Long(n))) => l[r] = n as f64,
+            (Values::F(l, _), Some(Plain::Int(n))) => l[r] = n as f64,
+            (Values::K { codes, dict, known, .. }, Some(Plain::Text(s))) if !run.ip => {
+                codes[r] = coded(s, dict, known)?;
+            }
+            _ => return Ok(false),
+        }
+        has.set(r);
+        Ok(true)
+    }
+
+    /// The values of a row, from the smallest. The column begins at the row `from`.
+    fn add(
+        &mut self,
+        row: u32,
+        from: u32,
+        list: &[V],
+        each: bool,
+        ip: bool,
+        has: &mut rdb_codec::Bitmap,
+    ) -> EsResult<()> {
         if list.is_empty() {
             return Ok(());
         }
-        let r = row as usize;
+        let r = (row - from) as usize;
         /// The first goes into the column, the others beside it.
-        fn put<T: Copy>(row: u32, vals: &[T], first: &mut [T], more: &mut Vec<(u32, T)>) {
-            first[row as usize] = vals[0];
+        fn put<T: Copy>((row, r): (u32, usize), vals: &[T], first: &mut [T], more: &mut Vec<(u32, T)>) {
+            first[r] = vals[0];
             crate::memgov::made(vals.len() * 16, "<agg>");
             more.extend(vals[1..].iter().map(|v| (row, *v)));
         }
@@ -752,7 +902,7 @@ impl Values {
                 l => {
                     let mut l: Vec<i64> = l.iter().map(|v| Ok(whole(v)?.unwrap_or(0))).collect::<EsResult<_>>()?;
                     l.sort_unstable();
-                    put(row, &l, first, more);
+                    put((row, r), &l, first, more);
                 }
             },
             Values::F(first, more) => match list {
@@ -763,7 +913,7 @@ impl Values {
                         .map(|v| Ok(number(v)?.unwrap_or(0.0)))
                         .collect::<EsResult<_>>()?;
                     l.sort_unstable_by(f64::total_cmp);
-                    put(row, &l, first, more);
+                    put((row, r), &l, first, more);
                 }
             },
             Values::K {
@@ -790,37 +940,27 @@ impl Values {
                         }
                         false => text,
                     };
-                    l.push(match known.get(text) {
-                        Some(c) => *c,
-                        None => {
-                            crate::memgov::try_made(text.len() + 80, "<agg>")?;
-                            let s: Arc<str> = Arc::from(text);
-                            let c = dict.len() as u32;
-                            dict.push(s.clone());
-                            known.insert(s, c);
-                            c
-                        }
-                    });
+                    l.push(coded(text, dict, known)?);
                 }
                 if !each && l.len() > 1 {
                     l.sort_unstable();
                     l.dedup();
                 }
-                put(row, &l, codes, more);
+                put((row, r), &l, codes, more);
             }
         }
         has.set(r);
         Ok(())
     }
 
-    fn finish(self, valid: Option<rdb_codec::Bitmap>) -> Column {
+    fn finish(self, valid: Option<rdb_codec::Bitmap>, from: u32) -> (Dv, Option<Arc<crate::index::MultiCol>>) {
         use crate::index::{MultiCol, MvData};
         fn beside<T: Copy>(more: Vec<(u32, T)>, data: fn(Vec<T>) -> MvData) -> Option<Arc<MultiCol>> {
             (!more.is_empty()).then(|| Arc::new(MultiCol::build(&more, data)))
         }
         match self {
-            Values::I(vals, more) => (Arc::new(Dv::I { vals, valid }), beside(more, MvData::I)),
-            Values::F(vals, more) => (Arc::new(Dv::F { vals, valid }), beside(more, MvData::F)),
+            Values::I(vals, more) => (Dv::I { vals, valid }, beside(more, MvData::I)),
+            Values::F(vals, more) => (Dv::F { vals, valid }, beside(more, MvData::F)),
             Values::K {
                 mut codes,
                 mut more,
@@ -849,9 +989,9 @@ impl Values {
                     let row = more[at].0;
                     let end = at + more[at..].iter().take_while(|m| m.0 == row).count();
                     let mut all: Vec<u32> = more[at..end].iter().map(|m| m.1).collect();
-                    all.push(codes[row as usize]);
+                    all.push(codes[(row - from) as usize]);
                     all.sort_unstable();
-                    codes[row as usize] = all[0];
+                    codes[(row - from) as usize] = all[0];
                     more[at..end].iter_mut().zip(&all[1..]).for_each(|(m, c)| m.1 = *c);
                     at = end;
                 }
@@ -861,7 +1001,7 @@ impl Values {
                     valid,
                     dict: Arc::new(dict),
                 };
-                (Arc::new(dv), beside(more, MvData::K))
+                (dv, beside(more, MvData::K))
             }
         }
     }

@@ -553,7 +553,7 @@ mod tests {
                         }
                     }
                 }
-                Dv::Missing => unreachable!(),
+                Dv::Part { .. } | Dv::Missing => unreachable!(),
             }
             let m = col.block_meta(b);
             assert_eq!(m.null_count, nulls, "{what} block {b} null_count");

@@ -5,7 +5,8 @@
 //! a multi-bucket aggregation and summarize one of its metrics (`avg_bucket`, `max_bucket`, `min_bucket`,
 //! `sum_bucket`, `stats_bucket`, `extended_stats_bucket`, `percentiles_bucket`).
 use crate::error::{EsError, EsResult};
-use crate::script::{NoDoc, Program, Source, Val};
+use crate::painless::{context, V};
+use crate::rowscript::BucketScript;
 use serde_json::{json, Map, Value as J};
 
 #[derive(Debug)]
@@ -89,22 +90,11 @@ pub enum Op {
     MovingFn {
         window: usize,
         shift: i64,
-        func: MovFn,
+        script: BucketScript,
     },
-    Selector(Program, Source),
+    Selector(BucketScript),
     Normalize(Norm),
     Sibling(Sibling),
-}
-
-#[derive(Debug)]
-pub enum MovFn {
-    Max,
-    Min,
-    Sum,
-    UnweightedAvg,
-    LinearWeightedAvg,
-    StdDev,
-    Ewma(f64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,17 +216,10 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
             let script = v
                 .get("script")
                 .ok_or_else(|| EsError::parsing("[moving_fn] requires [script]"))?;
-            let src = match script {
-                J::String(s) => s.as_str(),
-                other => other
-                    .get("source")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| EsError::parsing("[moving_fn] [script] requires [source]"))?,
-            };
             Op::MovingFn {
                 window: window as usize,
                 shift: v.get("shift").and_then(|x| x.as_i64()).unwrap_or(0),
-                func: moving_function(src, script.get("params"))?,
+                script: BucketScript::parse(script, &context::MOVING_FN)?,
             }
         }
         "bucket_selector" => {
@@ -255,9 +238,9 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 Some(J::String(p)) => vec![("_value".to_string(), p.clone())],
                 _ => return Err(EsError::parsing("[bucket_selector] requires [buckets_path]")),
             };
-            let script = Source::parse(script)?;
+            let script = BucketScript::parse(script, &context::BUCKET_SELECTOR)?;
             return Ok(Some(Pipe {
-                op: Op::Selector(script.compile()?, script),
+                op: Op::Selector(script),
                 path: String::new(),
                 paths,
                 gap,
@@ -316,94 +299,7 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
     }))
 }
 
-/// `MovingFunctions.<name>(values, ...)` — the predefined window functions.
-fn moving_function(src: &str, params: Option<&J>) -> EsResult<MovFn> {
-    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    let body = compact.strip_prefix("return").unwrap_or(&compact).trim_end_matches(';');
-    let call = body
-        .strip_prefix("MovingFunctions.")
-        .ok_or_else(|| EsError::unsupported("[moving_fn] scripts other than a call of a MovingFunctions function"))?;
-    let (name, args) = call
-        .split_once('(')
-        .and_then(|(n, rest)| rest.strip_suffix(')').map(|a| (n, a)))
-        // the closing parenthesis must end this call: `max(values)+min(values)` is not one call
-        .filter(|(_, a)| {
-            a.chars().try_fold(0i32, |d, c| {
-                Some(d + (c == '(') as i32 - (c == ')') as i32).filter(|d| *d >= 0)
-            }) == Some(0)
-        })
-        .ok_or_else(|| EsError::parsing("[moving_fn] malformed script"))?;
-    Ok(match name {
-        "max" => MovFn::Max,
-        "min" => MovFn::Min,
-        "sum" => MovFn::Sum,
-        "unweightedAvg" => MovFn::UnweightedAvg,
-        "linearWeightedAvg" => MovFn::LinearWeightedAvg,
-        "stdDev" => MovFn::StdDev,
-        "ewma" => {
-            let alpha = args.split(',').nth(1).unwrap_or("");
-            let a = alpha
-                .parse::<f64>()
-                .ok()
-                .or_else(|| {
-                    alpha
-                        .strip_prefix("params.")
-                        .or_else(|| {
-                            alpha
-                                .strip_prefix("params[")?
-                                .strip_suffix(']')?
-                                .get(1..)?
-                                .strip_suffix(['\'', '"'])
-                        })
-                        .and_then(|p| params.and_then(|m| m.get(p)).and_then(|x| x.as_f64()))
-                })
-                .ok_or_else(|| EsError::parsing("[moving_fn] ewma requires a numeric alpha"))?;
-            MovFn::Ewma(a)
-        }
-        other => {
-            return Err(EsError::unsupported(format!(
-                "[moving_fn] function [MovingFunctions.{other}]"
-            )))
-        }
-    })
-}
-
-impl MovFn {
-    /// Value over a window (oldest first). An empty window sums to zero and has no other value.
-    fn apply(&self, w: &[f64]) -> Option<f64> {
-        if w.is_empty() {
-            return matches!(self, MovFn::Sum).then_some(0.0);
-        }
-        let n = w.len() as f64;
-        Some(match self {
-            MovFn::Max => w.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            MovFn::Min => w.iter().copied().fold(f64::INFINITY, f64::min),
-            MovFn::Sum => w.iter().sum(),
-            MovFn::UnweightedAvg => w.iter().sum::<f64>() / n,
-            MovFn::LinearWeightedAvg => {
-                let (mut sum, mut div) = (0.0, 0.0);
-                for (i, v) in w.iter().enumerate() {
-                    sum += v * (i + 1) as f64;
-                    div += (i + 1) as f64;
-                }
-                sum / div
-            }
-            MovFn::StdDev => {
-                let avg = w.iter().sum::<f64>() / n;
-                (w.iter().map(|v| (v - avg) * (v - avg)).sum::<f64>() / n).sqrt()
-            }
-            MovFn::Ewma(alpha) => {
-                let mut acc = w[0];
-                for v in &w[1..] {
-                    acc = alpha * v + (1.0 - alpha) * acc;
-                }
-                acc
-            }
-        })
-    }
-}
-
-fn num(v: f64) -> J {
+pub(crate) fn num(v: f64) -> J {
     if v.is_finite() {
         serde_json::Number::from_f64(v).map(J::Number).unwrap_or(J::Null)
     } else {
@@ -419,44 +315,29 @@ pub(crate) fn put(b: &mut Map<String, J>, name: &str, v: J) {
 
 /// Applies a parent pipeline to the buckets of its aggregation. `value_of(bucket, path)` reads a metric.
 pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> EsResult<()> {
-    if let Op::Selector(prog, script) = &p.op {
+    if let Op::Selector(script) = &p.op {
         // (the script sees the gaps: no bucket is left out because of one; a path replaces the parameter of
         // its name)
-        let set = |vars: &mut std::collections::HashMap<String, Val>, b: &Map<String, J>| {
-            for (var, path) in &p.paths {
-                crate::script::set_var(vars, var, p.gap.value(b, path).map_or(Val::Null, Val::Num));
-            }
+        let given = |b: &Map<String, J>| -> Vec<(String, Option<f64>)> {
+            p.paths
+                .iter()
+                .map(|(var, path)| (var.clone(), p.gap.value(b, path)))
+                .collect()
         };
-        let mut vars = script.params.clone();
+        let mut run = script.open()?;
         let mut keep = Vec::with_capacity(buckets.len());
         for (i, b) in buckets.iter().enumerate() {
             crate::util::paced(64);
-            set(&mut vars, b);
-            let kept = prog.eval(&vars, &NoDoc).map_err(|e| {
-                let mut vars = script.params.clone();
-                EsError::reduce_failure(script.runtime_error(
-                    |see| {
-                        for b in &buckets[..=i] {
-                            set(&mut vars, b);
-                            if !see(&vars) {
-                                break;
-                            }
-                        }
-                    },
-                    e,
-                ))
-            })?;
+            let before = || buckets[..i].iter().map(given).collect();
+            let kept = run.run(&given(b), before, None).map_err(EsError::reduce_failure)?;
             keep.push(match kept {
-                Val::Bool(b) => b,
+                V::Bool(b) => b,
+                // (an expression has only numbers)
+                V::Num(x) => x != 0.0,
                 other => {
-                    return Err(EsError::reduce_failure(EsError::new(
-                        400,
-                        "aggregation_execution_exception",
-                        format!(
-                            "bucket_selector script must return a boolean, got [{}]",
-                            other.to_json()
-                        ),
-                    )))
+                    let what = format!("bucket_selector script must return a boolean, got [{}]", other.said()?);
+                    let e = EsError::new(400, "aggregation_execution_exception", what);
+                    return Err(EsError::reduce_failure(e));
                 }
             });
         }
@@ -520,10 +401,11 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 }
             }
         }
-        Op::MovingFn { window, shift, func } => {
+        Op::MovingFn { window, shift, script } => {
             // the window moves over the values alone: a bucket without one takes no part and gets no result
             let all: Vec<f64> = values.iter().filter_map(present).collect();
             let at = |i: i64| i.clamp(0, all.len() as i64) as usize;
+            let mut run = script.open()?;
             let with_value = (0..values.len()).filter(|i| present(&values[*i]).is_some());
             for (n, i) in with_value.enumerate() {
                 crate::util::in_time();
@@ -531,7 +413,10 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
                 let end = (n as i64).saturating_add(*shift);
                 let start = end.saturating_sub((*window).try_into().unwrap_or(i64::MAX));
                 let w = &all[at(start)..at(end)];
-                set(i, json!({ "value": func.apply(w).map_or(J::Null, num) }));
+                let v = run
+                    .run(&Vec::new(), Vec::new, Some(w))
+                    .map_err(EsError::reduce_failure)?;
+                set(i, json!({ "value": crate::painless::as_f64(&v).map_or(J::Null, num) }));
             }
         }
         Op::Normalize(method) => {
@@ -862,7 +747,7 @@ mod tests {
         .is_err());
         assert!(parse(
             "moving_fn",
-            &json!({"buckets_path": "m", "window": 2, "script": "values.length"})
+            &json!({"buckets_path": "m", "window": 2, "script": "values.size()"})
         )
         .is_err());
         assert!(parse("serial_diff", &json!({"buckets_path": "m", "lag": 0})).is_err());

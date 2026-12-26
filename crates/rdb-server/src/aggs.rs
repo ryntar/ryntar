@@ -6,7 +6,6 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, limits, ShardCtx, Q};
-use crate::script;
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
@@ -553,7 +552,7 @@ pub enum Kind {
     },
     BucketScript {
         paths: Vec<(String, String)>,
-        script: script::Source,
+        script: Arc<crate::rowscript::BucketScript>,
         gap: crate::pipeline::Gap,
     },
     BucketSort {
@@ -977,7 +976,7 @@ pub struct TopMore {
     seq_no: bool,
     /// `stored_fields: _none_`: a hit has no `_id`
     no_id: bool,
-    script_fields: Vec<(String, Arc<crate::search::ScriptSort>)>,
+    script_fields: Vec<(String, (Arc<crate::rowscript::RowScript>, bool))>,
 }
 
 /// What a digest-backed aggregation reports.
@@ -1236,6 +1235,7 @@ impl CompSource {
                 Dv::K { .. } => dv.str_arc(row).map(TKey::S),
                 Dv::I { .. } => dv.i64(row).map(TKey::I),
                 Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
+                Dv::Part { .. } => dv.place(row).and_then(|(dv, r)| self.key(dv, r)),
                 Dv::Missing => None,
             },
             _ => dv.f64(row).and_then(|v| self.key_of(v)),
@@ -1275,7 +1275,7 @@ impl CompSource {
         use crate::index::MvVals;
         let v = match (&self.kind, m.vals()) {
             (CompKind::Terms, MvVals::K(c)) => {
-                return match dv {
+                return match dv.whole() {
                     Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
                     _ => None,
                 }
@@ -1306,7 +1306,7 @@ impl CompSource {
 
     /// The key documents without a value count as in a `multi_terms`.
     fn missing_key(&self, dv: &Dv) -> Option<TKey> {
-        let double = matches!(dv, Dv::F { .. }).then_some(FType::Double);
+        let double = matches!(dv.whole(), Dv::F { .. }).then_some(FType::Double);
         Some(missing_term_key(self.missing.as_ref()?, double.as_ref()))
     }
 
@@ -2560,7 +2560,7 @@ fn ip_row_keys<'a>(p: &'a Prep, row: u32, missing: &'a Option<J>) -> (Option<&'a
         return (missing.as_ref().and_then(|m| m.as_str()), Vec::new());
     };
     let mut rest = Vec::new();
-    if let (Some(m), Some(Dv::K { dict, .. })) = (&p.multi, dv) {
+    if let (Some(m), Some(Dv::K { dict, .. })) = (&p.multi, dv.map(Dv::whole)) {
         if let crate::index::MvVals::K(codes) = m.vals() {
             rest.extend(
                 m.range(row)
@@ -3613,7 +3613,10 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         _ => return Err(EsError::parsing("[bucket_script] requires buckets_path object")),
                     };
                     let script = match v.get("script") {
-                        Some(s) => script::Source::parse(s)?,
+                        Some(s) => Arc::new(crate::rowscript::BucketScript::parse(
+                            s,
+                            &crate::painless::context::BUCKET_SCRIPT,
+                        )?),
                         None => return Err(EsError::parsing("[bucket_script] requires script")),
                     };
                     Kind::BucketScript {
@@ -4499,7 +4502,8 @@ fn values_of(
     if !scripts::is_computed(f) {
         return Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()));
     }
-    let (column, failed) = scripts::column(ctx, st, f, all)?;
+    let left = scripts::left(ctx, st, f).filter(|_| !all);
+    let (column, failed) = left.map_or_else(|| scripts::column(ctx, st, f, all), Ok)?;
     if let Some(rows) = failed {
         bad.get_or_insert_default().add(rows, f);
     }
@@ -4516,7 +4520,11 @@ fn filled_column(
     shift: f64,
 ) -> (Arc<Dv>, Option<Arc<crate::index::MultiCol>>) {
     use crate::index::MvVals;
-    let n = rows as usize;
+    // (of the rows a part has, a part)
+    let (dv, from, n) = match dv {
+        Some(Dv::Part { from, dv }) => (Some(&**dv), Some(*from), dv.rows()),
+        dv => (dv, None, rows as usize),
+    };
     crate::memgov::take(n * 8, "<agg>");
     let value = |r: usize| dv.and_then(|dv| dv.f64(r)).or(fill);
     let valid = fill
@@ -4535,7 +4543,12 @@ fn filled_column(
         }
         Arc::new(crate::index::MultiCol::build(&further, crate::index::MvData::F))
     });
-    (Arc::new(Dv::F { vals, valid }), multi)
+    let dv = Dv::F { vals, valid };
+    let dv = match from {
+        Some(from) => Dv::Part { from, dv: Box::new(dv) },
+        None => dv,
+    };
+    (Arc::new(dv), multi)
 }
 
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
@@ -5035,12 +5048,12 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
     if let Some(k) = &p.const_key {
         return Some(k.clone());
     }
-    let dv = p.dv.as_ref()?;
-    match &**dv {
+    let (dv, row) = p.dv.as_ref()?.place(row)?;
+    match dv {
         Dv::K { .. } => dv.str_arc(row).map(TKey::S),
         Dv::I { .. } => dv.i64(row).map(TKey::I),
         Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
-        Dv::Missing => None,
+        Dv::Part { .. } | Dv::Missing => None,
     }
 }
 
@@ -5048,6 +5061,8 @@ fn key_of(p: &mut Prep, row: usize) -> Option<TKey> {
 enum NumCol<'a> {
     F(&'a [f64], Option<&'a rdb_codec::Bitmap>),
     I(&'a [i64], Option<&'a rdb_codec::Bitmap>),
+    /// some of the rows ([`Dv::Part`])
+    P(&'a Dv),
     None,
 }
 
@@ -5056,6 +5071,7 @@ impl NumCol<'_> {
         match dv {
             Some(Dv::F { vals, valid }) => NumCol::F(vals, valid.as_ref()),
             Some(Dv::I { vals, valid }) => NumCol::I(vals, valid.as_ref()),
+            Some(dv @ Dv::Part { .. }) if matches!(dv.whole(), Dv::F { .. } | Dv::I { .. }) => NumCol::P(dv),
             _ => NumCol::None,
         }
     }
@@ -5064,6 +5080,7 @@ impl NumCol<'_> {
         match self {
             NumCol::F(v, b) => (r < v.len() && b.is_none_or(|b| b.get(r))).then(|| v[r]),
             NumCol::I(v, b) => (r < v.len() && b.is_none_or(|b| b.get(r))).then(|| v[r] as f64),
+            NumCol::P(dv) => dv.f64(r),
             NumCol::None => None,
         }
     }
@@ -5221,7 +5238,7 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
                 ext_add_ints(m, vals, valid, all_rows);
                 true
             }
-            col @ NumCol::F(..) => {
+            col @ (NumCol::F(..) | NumCol::P(_)) => {
                 for row in rows_of() {
                     if let Some(v) = col.get(row as usize) {
                         m.add(v);
@@ -5554,6 +5571,15 @@ fn collect_combos(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    // (most rows are past the page by their first key alone; that is told before anything is made for them)
+    if let Some(last) = cut.as_ref().and_then(|c| c.key.as_ref()).filter(|_| size != usize::MAX) {
+        let one = p.mcomp.iter().all(|m| m.is_none());
+        if let (true, Some(k @ Some(_))) = (one, p.comp.first().map(|dv| sources[0].key(dv, row as usize))) {
+            if cmp_comp(&sources[..1], &[k], &last[..1]).is_gt() {
+                return Ok(());
+            }
+        }
+    }
     crate::memgov::made(sources.len() * 80, "<agg>");
     let mut keys: Vec<Vec<Option<TKey>>> = Vec::with_capacity(sources.len());
     for (i, (s, dv)) in sources.iter().zip(&p.comp).enumerate() {
@@ -5682,7 +5708,7 @@ fn collect_special(
             if let Some(m) = p.multi.clone() {
                 use crate::index::MvVals;
                 for i in m.range(row) {
-                    let k = match (m.vals(), p.dv.as_deref()) {
+                    let k = match (m.vals(), p.dv.as_deref().map(Dv::whole)) {
                         (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
                         (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
                         (MvVals::K(c), Some(Dv::K { dict, .. })) => {
@@ -5826,7 +5852,7 @@ fn collect_top(d: &AggDef, p: &Prep, s: &mut St, row: u32, score: f32, st: &SegS
 }
 
 /// The columns the `script_fields` of the `top_hits` of a shard read, by the address of the definition and the segment.
-type TopBinds = HashMap<(usize, u64), Vec<crate::rowscript::BoundScript>>;
+type TopBinds = HashMap<(usize, u64), Vec<crate::rowscript::SegScript>>;
 
 /// After the last document of a shard: the hits of the `top_hits` that stay are read. `hops`: the enclosing `nested` /
 /// `reverse_nested` aggregations.
@@ -5949,12 +5975,11 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         }
         let key = (std::ptr::from_ref(d) as usize, st.seg.id);
         if !m.script_fields.is_empty() && !binds.contains_key(&key) {
-            let of = m.script_fields.iter().map(|(_, sc)| sc.script.bind(ctx, st));
+            let of = m.script_fields.iter().map(|(_, (sc, _))| sc.bind(ctx, st));
             binds.insert(key, of.collect::<EsResult<_>>()?);
         }
-        for ((name, sc), bind) in m.script_fields.iter().zip(binds.get(&key).into_iter().flatten()) {
-            let shown = |v: &crate::script::Val| sc.field_value(v, ctx.mapping);
-            out.direct(name, J::Array(sc.script.values(bind, row, score, shown)?));
+        for ((name, (sc, quiet)), bind) in m.script_fields.iter().zip(binds.get(&key).into_iter().flatten()) {
+            out.scripted(name, sc, *quiet, |s| s.shown(bind, ctx, row, score))?;
         }
         let (fields, ignored) = out.finish();
         if !fields.is_empty() {
@@ -6329,7 +6354,7 @@ fn collect_extra(
         MvVals::F(v) => Some(v.get(i)),
         MvVals::K(_) => None,
     };
-    let key = |i: usize, dv: Option<&Dv>| match (m.vals(), dv) {
+    let key = |i: usize, dv: Option<&Dv>| match (m.vals(), dv.map(Dv::whole)) {
         (MvVals::I(v), _) => Some(TKey::I(v.get(i))),
         (MvVals::F(v), _) => Some(TKey::F(v.get(i).to_bits())),
         (MvVals::K(c), Some(Dv::K { dict, .. })) => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
@@ -6348,7 +6373,8 @@ fn collect_extra(
         (Kind::ExtStats { .. }, St::Ext(m)) => range.filter_map(num).for_each(|v| m.add(v)),
         (Kind::Percentiles { .. }, St::Pct(dg)) => dg.add_all(range.filter_map(num)),
         (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
-            if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, m.vals(), p.dv.as_deref()) {
+            let dv = p.dv.as_deref().map(Dv::whole);
+            if let (true, MvVals::K(codes), Some(Dv::K { dict, .. })) = (p.root, m.vals(), dv) {
                 if p.seen.is_empty() {
                     p.seen = vec![0u64; dict.len().div_ceil(64)];
                 }
@@ -6550,7 +6576,7 @@ fn collect_primary(
         (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
             // keyword: the key is a shared pointer to the segment dictionary; clone only for a new value
             if let Some(dv) = p.dv.as_deref() {
-                if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
+                if let (Dv::K { dict, .. }, Some(c)) = (dv.whole(), dv.code(r)) {
                     if p.root {
                         // root: only mark the code; strings — once per segment (flush_seen)
                         if p.seen.is_empty() {
@@ -6585,7 +6611,7 @@ fn collect_primary(
                     ..
                 } = &mut *p;
                 if let Some(dv) = dv.as_deref() {
-                    if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
+                    if let (Dv::K { dict, .. }, Some(c)) = (dv.whole(), dv.code(r)) {
                         let c = c as usize;
                         let idx = if *root {
                             if slots.is_empty() {
@@ -6945,14 +6971,42 @@ impl ShardAggs {
             let mut done = Vec::with_capacity(states.len());
             let mut kept = Vec::with_capacity(defs.len());
             for (d, s) in defs.into_iter().zip(states) {
+                let rows = scripts::window(&d, st.seg.rows);
                 (self.defs, self.states) = (vec![d], vec![s]);
-                out = out.and_then(|()| self.collect_all(ctx, st, docs, scores, kr));
+                out = out.and_then(|()| match rows {
+                    Some(n) => self.collect_windows(ctx, st, docs, scores, n),
+                    None => self.collect_all(ctx, st, docs, scores, kr),
+                });
                 kept.append(&mut self.defs);
                 done.append(&mut self.states);
             }
             (self.defs, self.states) = (kept, done);
             out
         })
+    }
+
+    /// The rows of a segment `n` at a time, as if each window of them were a segment: the columns of scripts have the
+    /// rows of a window alone.
+    fn collect_windows(
+        &mut self,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+        docs: &RoaringBitmap,
+        scores: Option<&[f32]>,
+        n: u32,
+    ) -> EsResult<()> {
+        let mut from = 0;
+        while from < st.seg.rows {
+            let to = from.saturating_add(n).min(st.seg.rows);
+            let mut some = RoaringBitmap::new();
+            some.insert_range(from..to);
+            some &= docs;
+            if !some.is_empty() {
+                crate::scorefn::among(st, &some, || self.collect_all(ctx, st, &some, scores, None))?;
+            }
+            from = to;
+        }
+        Ok(())
     }
 
     fn put_back(&mut self) {
@@ -6999,6 +7053,7 @@ impl ShardAggs {
             });
         }
         let mut paged = vec![false; self.defs.len()];
+        let _leaving = scripts::leaving();
         if ctx.new_exec && !self.wants_zero && !self.deferred {
             for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
                 *p = comp::run(d, s, ctx, st, docs, scores)?;
@@ -7099,24 +7154,40 @@ impl ShardAggs {
                 generic.push(i);
             }
         }
+        if let Some(i) = generic
+            .iter()
+            .position(|i| xstats::only_script(&self.defs[*i]))
+            .filter(|_| generic.len() == 1)
+        {
+            let i = generic.remove(i);
+            xstats::collect_rows(&self.defs[i], &mut preps[i], &mut self.states[i], docs, scores)?;
+        }
         if !generic.is_empty() {
-            for (k, row) in docs.iter().enumerate() {
-                // (buckets take memory as rows come: looked at now and then)
-                if k % 4096 == 0 {
-                    crate::memgov::check_search("<agg>")?;
+            let scripts = generic.iter().any(|i| xstats::has_script(&self.defs[*i]));
+            let mut rows = || {
+                for (k, row) in docs.iter().enumerate() {
+                    // (buckets take memory as rows come: looked at now and then)
+                    if k % 4096 == 0 {
+                        crate::memgov::check_search("<agg>")?;
+                    }
+                    let score = scores.map_or(0.0, |s| s[row as usize]);
+                    crate::util::paced(generic.len());
+                    for &i in &generic {
+                        collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
+                    }
                 }
-                let score = scores.map_or(0.0, |s| s[row as usize]);
-                crate::util::paced(generic.len());
-                for &i in &generic {
-                    collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
-                }
+                Ok(())
+            };
+            match scripts {
+                true => crate::api::guarded_reading(rows)?,
+                false => rows()?,
             }
         }
         // codes seen by root cardinalities → values
         // (hashed now: the estimate needs only the hashes, ES too hashes the values of a segment's ordinals)
         for ((d, p), s) in self.defs.iter().zip(preps.iter()).zip(self.states.iter_mut()) {
             if let (Kind::Cardinality { precision, .. }, St::Card(card), Some(Dv::K { dict, .. })) =
-                (&d.kind, s, p.dv.as_deref())
+                (&d.kind, s, p.dv.as_deref().map(Dv::whole))
             {
                 for (w, bits) in p.seen.iter().enumerate() {
                     let mut b = *bits;
@@ -9529,48 +9600,28 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
     {
         match &d.kind {
             Kind::BucketScript { paths, script, gap } => {
-                // (once per list of buckets of a parent: the last program is kept)
-                let prog = script.compiled()?;
-                // the variables of a run, set in the one copy of the parameters there is (a path replaces the parameter
-                // of its name); `false`: the gap policy leaves the bucket out
-                let set = |vars: &mut HashMap<String, script::Val>, b: &Map<String, J>| {
-                    for (var, p) in paths {
+                // the values of a bucket under the names of its paths; `None`: the gap policy leaves the bucket out
+                let given = |b: &Map<String, J>| {
+                    let one = |(var, p): &(String, String)| {
                         let v = gap.value(b, p);
-                        if gap.skips(v) {
-                            return false;
-                        }
-                        script::set_var(vars, var, v.map_or(script::Val::Null, script::Val::Num));
-                    }
-                    true
+                        (!gap.skips(v)).then(|| (var.clone(), v))
+                    };
+                    paths.iter().map(one).collect::<Option<Vec<_>>>()
                 };
-                let mut vars = script.params.clone();
+                let mut run = script.open()?;
                 for i in 0..buckets.len() {
                     crate::util::paced(64);
-                    if !set(&mut vars, &buckets[i]) {
-                        continue;
-                    }
-                    let v = prog.eval(&vars, &script::NoDoc).map_err(|e| {
-                        let mut vars = script.params.clone();
-                        EsError::reduce_failure(script.runtime_error(
-                            |see| {
-                                for b in &buckets[..=i] {
-                                    if set(&mut vars, b) && !see(&vars) {
-                                        break;
-                                    }
-                                }
-                            },
-                            e,
-                        ))
-                    })?;
-                    let x = match v {
-                        script::Val::Num(x) => x,
-                        script::Val::Int(x) => x as f64,
-                        script::Val::Null => continue,
-                        script::Val::Bool(_) | script::Val::Str(_) | script::Val::List(_) => {
+                    let Some(vars) = given(&buckets[i]) else { continue };
+                    let before = || buckets[..i].iter().filter_map(given).collect();
+                    let v = run.run(&vars, before, None).map_err(EsError::reduce_failure)?;
+                    let x = match crate::painless::as_f64(&v) {
+                        Some(x) => x,
+                        None if matches!(v, crate::painless::V::Null) => continue,
+                        None => {
                             return Err(EsError::reduce_failure(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]")));
                         }
                     };
-                    crate::pipeline::put(&mut buckets[i], &d.name, json!({"value": num_json(x)}));
+                    crate::pipeline::put(&mut buckets[i], &d.name, json!({"value": crate::pipeline::num(x)}));
                 }
             }
             Kind::Pipe(p) if !p.is_sibling() => {

@@ -1,7 +1,8 @@
 //! `InternalSqlScriptUtils` and `InternalQlScriptUtils`: the functions the scripts of a translated SQL query call
 //! (`_sql/translate`). A `null` that comes in goes out of most of them.
+use super::text::java_space;
 use super::time::{zone, Time};
-use super::{as_f64, compare, err, V};
+use super::{as_f64, compare, V};
 use crate::error::EsResult;
 use std::rc::Rc;
 
@@ -35,7 +36,14 @@ pub fn takes(class: &str, name: &str) -> Option<std::ops::RangeInclusive<usize>>
 }
 
 fn wrong(what: impl Into<String>) -> crate::error::EsError {
-    err(what)
+    let what = what.into();
+    let typ = match &*what {
+        "long overflow" | "/ by zero" => "arithmetic_exception",
+        w if w.starts_with("No enum constant") => "illegal_argument_exception",
+        w if w.starts_with("Cannot compute") || w.starts_with("A number is") => "ql_illegal_argument_exception",
+        _ => "invalid_argument_exception",
+    };
+    super::thrown(typ, what)
 }
 
 fn of_java(v: &V) -> &'static str {
@@ -45,7 +53,7 @@ fn of_java(v: &V) -> &'static str {
         V::Num(_) => "Double",
         V::Bool(_) => "Boolean",
         V::Time(_) => "ZonedDateTime",
-        v => v.type_name(),
+        _ => "Object",
     }
 }
 
@@ -210,11 +218,12 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
     if let Some(f) = crate::script::unary_math(name) {
         return Ok(V::Num(f(num(0)?)));
     }
-    let chars = |s: &str| s.chars().collect::<Vec<_>>();
-    let cut = |s: &[char], from: i64, n: i64| -> V {
+    // (as Java counts: a character outside the first plane is two)
+    let units = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    let cut = |s: &[u16], from: i64, n: i64| -> V {
         let from = from.clamp(0, s.len() as i64) as usize;
         let to = (from as i64).saturating_add(n.max(0)).min(s.len() as i64) as usize;
-        V::str(s[from..to].iter().collect::<String>())
+        V::str(String::from_utf16_lossy(&s[from..to]))
     };
     Ok(match name {
         "add" | "sub" | "mul" | "div" | "mod" => calculated(name, &a[0], &a[1])?,
@@ -299,7 +308,7 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "quarter" => V::Int(date(0)?.quarter(&zoned(1)?.0)),
         "weekOfYear" => V::Int(date(0)?.sql_week(&zoned(1)?.0)),
         "cast" => cast(&a[0], &text(1)?)?,
-        "ascii" => text(0)?.chars().next().map_or(V::Null, |c| V::Int(c as i64)),
+        "ascii" => text(0)?.encode_utf16().next().map_or(V::Null, |c| V::Int(c as i64)),
         "bitLength" => V::Int(text(0)?.len() as i64 * 8),
         "octetLength" => V::Int(text(0)?.len() as i64),
         "character" => match whole(0)? {
@@ -308,12 +317,12 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         },
         "charLength" => V::Int(text(0)?.encode_utf16().count() as i64),
         // (without the blanks at the end)
-        "length" => V::Int(text(0)?.trim_end().encode_utf16().count() as i64),
+        "length" => V::Int(text(0)?.trim_end_matches(java_space).encode_utf16().count() as i64),
         "lcase" => V::str(text(0)?.to_lowercase()),
         "ucase" => V::str(text(0)?.to_uppercase()),
-        "ltrim" => V::str(text(0)?.trim_start()),
-        "rtrim" => V::str(text(0)?.trim_end()),
-        "trim" => V::str(text(0)?.trim()),
+        "ltrim" => V::str(text(0)?.trim_start_matches(java_space)),
+        "rtrim" => V::str(text(0)?.trim_end_matches(java_space)),
+        "trim" => V::str(text(0)?.trim_matches(|c| c <= ' ')),
         "space" | "repeat" => {
             let (s, n) = match name {
                 "space" => (Rc::from(" "), whole(0)?),
@@ -325,19 +334,19 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
             super::check_len(s.len().saturating_mul(n as usize))?;
             V::str(s.repeat(n as usize))
         }
-        "left" => cut(&chars(&text(0)?), 0, whole(1)?),
+        "left" => cut(&units(&text(0)?), 0, whole(1)?),
         "right" => {
-            let (s, n) = (chars(&text(0)?), whole(1)?.max(0));
+            let (s, n) = (units(&text(0)?), whole(1)?.max(0));
             cut(&s, s.len() as i64 - n, n)
         }
         "substring" => {
             let n = whole(2)?;
             if n < 0 {
                 return Err(wrong(format!(
-                    "A positive number is required for [length]; received [{n}]"
+                    "[length] out of the allowed range [0, 2147483647], received [{n}]"
                 )));
             }
-            cut(&chars(&text(0)?), whole(1)?.saturating_sub(1), n)
+            cut(&units(&text(0)?), whole(1)?.saturating_sub(1), n)
         }
         "position" | "locate" => {
             let (what, s) = (text(0)?, text(1)?);
@@ -346,11 +355,18 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
             } else {
                 0
             };
-            let at = s.char_indices().nth(from).map_or(s.len(), |c| c.0);
+            // (from the middle of a pair nothing that is text begins)
+            let mut unit = 0;
+            let at = s.char_indices().find(|(_, c)| {
+                let here = unit;
+                unit += c.len_utf16();
+                here >= from
+            });
+            let at = at.map_or(s.len(), |c| c.0);
             V::Int(
                 s[at..]
                     .find(&*what)
-                    .map_or(0, |b| s[..at + b].chars().count() as i64 + 1),
+                    .map_or(0, |b| s[..at + b].encode_utf16().count() as i64 + 1),
             )
         }
         "replace" => {
@@ -359,13 +375,13 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
             V::str(s.replace(&*p, &r))
         }
         "insert" => {
-            let (s, start, n, with) = (chars(&text(0)?), whole(1)?, whole(2)?, text(3)?);
+            let (s, start, n, with) = (units(&text(0)?), whole(1)?, whole(2)?, text(3)?);
             if start < 1 || n < 0 || start as usize > s.len() + 1 {
                 return Ok(a[0].clone());
             }
             let from = start as usize - 1;
             let to = from.saturating_add(n as usize).min(s.len());
-            let (before, after): (String, String) = (s[..from].iter().collect(), s[to..].iter().collect());
+            let (before, after) = (String::from_utf16_lossy(&s[..from]), String::from_utf16_lossy(&s[to..]));
             super::check_len(before.len() + after.len() + with.len())?;
             V::str(format!("{before}{with}{after}"))
         }
@@ -421,7 +437,7 @@ fn cast(v: &V, to: &str) -> EsResult<V> {
         ))
     };
     let num = || match v {
-        V::Str(s) => s.trim().parse::<f64>().ok(),
+        V::Str(s) => s.trim_matches(|c| c <= ' ').parse::<f64>().ok(),
         V::Bool(b) => Some(*b as u8 as f64),
         V::Time(t) => t.millis().map(|m| m as f64),
         v => as_f64(v),
@@ -434,7 +450,7 @@ fn cast(v: &V, to: &str) -> EsResult<V> {
         kind @ ("LONG" | "INTEGER" | "SHORT" | "BYTE") => {
             let n = match v {
                 V::Int(i) => *i,
-                V::Str(s) if s.trim().parse::<i64>().is_ok() => s.trim().parse().map_err(|_| bad())?,
+                V::Str(s) if s.parse::<i64>().is_ok() => s.parse().map_err(|_| bad())?,
                 V::Time(t) => t.millis().ok_or_else(bad)?,
                 _ => {
                     let x = num().filter(|x| x.abs() < 9.3e18).ok_or_else(bad)?;
