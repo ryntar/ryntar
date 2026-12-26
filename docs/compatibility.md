@@ -979,8 +979,10 @@ a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) ans
 
 How it runs: conditions the index can answer are part of the search. The rows
 are read from doc values on the nodes of the shards, whatever index, alias or number of nodes; only a column that has
-none (a plain `text`, `geo_shape`, a field with `doc_values: false`) is read from `_source`, and only that one. TIMES
-`COUNT(*)` alone reads nothing. Groups are kept in memory that counts
+none (a plain `text`, `geo_shape`, a field with `doc_values: false`) is read from `_source`, and only that one.
+1M log rows on one Mac: groups, percentiles and sorts take 0.12-0.4 s on one server, 0.16-0.2 s on three nodes with three
+shards (4.0-4.4 s when the rows came from `_source`), the same through a filtered alias; with one `text` column 1.35 s and
+0.9 s. `COUNT(*)` alone reads nothing on one server without a filter; elsewhere it counts the rows, 0.1 s here. Groups are kept in memory that counts
 against the limit of searches (refused beyond it, as for aggregations), and a query can be cancelled as a task. A
 query without a `LIMIT` gives 1,000 rows, one with it 10,000 at most; a `LIMIT` before other commands takes as many as
 it says. The full `geopoint` corpus of Rally (60M documents) was not run.
