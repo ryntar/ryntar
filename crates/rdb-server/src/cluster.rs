@@ -3366,10 +3366,15 @@ struct ShardCtx {
     expires: Instant,
     /// Every use extends the context by this much, so a scroll or PIT in active use does not expire mid-way.
     keep_alive: Duration,
-    /// of a scroll or a point in time, not of a search that is running
-    held: bool,
-    /// the scroll it belongs to
-    scroll: Option<Scroll>,
+    of: Holder,
+}
+
+/// What a context was opened for.
+enum Holder {
+    /// a search that is running
+    Search,
+    PointInTime,
+    Scroll(Scroll),
 }
 
 /// A scroll, as each of its contexts knows it: what `_all` closes is found by this.
@@ -3410,18 +3415,17 @@ impl CtxTable {
         shard: u32,
         snap: Arc<crate::index::ShardSnapshot>,
         keep_alive: Duration,
-        hold: bool,
-        scroll: Option<Scroll>,
+        of: Holder,
     ) -> EsResult<()> {
         let now = Instant::now();
         self.sweep(now, self.map.len() >= util::MAX_SHARD_CONTEXTS / 2);
         // (scrolls and points in time take one half at most: the other is for the searches themselves, whose pins
         // live for the time of a request)
-        let held = |c: &ShardCtx| c.held;
+        let held = |of: &Holder| !matches!(of, Holder::Search);
         let full = self.map.len() >= util::MAX_SHARD_CONTEXTS
-            || hold
+            || held(&of)
                 && self.map.len() >= util::MAX_SHARD_CONTEXTS / 2
-                && self.map.values().filter(|c| held(c)).count() >= util::MAX_SHARD_CONTEXTS / 2;
+                && self.map.values().filter(|c| held(&c.of)).count() >= util::MAX_SHARD_CONTEXTS / 2;
         if full {
             return Err(util::too_many_contexts("search", util::MAX_SHARD_CONTEXTS));
         }
@@ -3434,8 +3438,7 @@ impl CtxTable {
                 snap,
                 expires: now + keep_alive,
                 keep_alive,
-                held: hold,
-                scroll,
+                of,
             },
         );
         Ok(())
@@ -3445,8 +3448,8 @@ impl CtxTable {
     fn close_scrolls(&mut self, owner: Option<&str>) -> HashSet<String> {
         let now = Instant::now();
         let mut closed = HashSet::new();
-        self.map.retain(|_, c| match &c.scroll {
-            Some(s) if s.owner.as_deref() == owner => {
+        self.map.retain(|_, c| match &c.of {
+            Holder::Scroll(s) if s.owner.as_deref() == owner => {
                 if c.expires > now {
                     closed.insert(s.id.clone());
                 }
@@ -3897,8 +3900,7 @@ impl Node {
             shard,
             snap,
             Duration::from_secs(60),
-            false,
-            None,
+            Holder::Search,
         )?;
         Ok((r, tok))
     }
@@ -3937,7 +3939,7 @@ impl Node {
         let ka = Duration::from_millis(b["keep_alive_ms"].as_u64().unwrap_or(60_000));
         let id = util::new_id();
         // (none: a point in time, or a node of 1.3.2 asks)
-        let scroll = serde_json::from_value(b["scroll"].clone()).unwrap_or_default();
+        let of = serde_json::from_value(b["scroll"].clone()).map_or(Holder::PointInTime, Holder::Scroll);
         let shard = i
             .shards
             .get(sh as usize)
@@ -3946,7 +3948,7 @@ impl Node {
         self.ctxs
             .lock()
             .map_err(err500)?
-            .insert(id.clone(), i, sh, sn, ka, true, scroll)?;
+            .insert(id.clone(), i, sh, sn, ka, of)?;
         Ok(id)
     }
 
@@ -7614,30 +7616,40 @@ mod tests {
         let i = s.cat().indices["i"].clone();
         let mut t = CtxTable::new();
         let mut n = 0;
-        let mut put = |t: &mut CtxTable, hold: bool, of: Option<(&str, &str)>| {
+        let mut put = |t: &mut CtxTable, of: Holder| {
             n += 1;
             let snap = i.shards[0].snapshot();
-            let of = of.map(|(id, owner)| Scroll {
+            t.insert(format!("c{n}"), i.clone(), 0, snap, Duration::from_secs(600), of)
+        };
+        let scroll = |id: &str, owner: &str| {
+            Holder::Scroll(Scroll {
                 id: id.into(),
                 owner: Some(owner.into()),
-            });
-            t.insert(format!("c{n}"), i.clone(), 0, snap, Duration::from_secs(600), hold, of)
+            })
         };
         const HALF: usize = util::MAX_SHARD_CONTEXTS / 2;
         for k in 0..HALF {
-            let of = [Some(("s1", "u")), Some(("s2", "u")), Some(("s3", "w")), None][k % 4];
-            put(&mut t, true, of).unwrap();
+            let of = match k % 4 {
+                0 => scroll("s1", "u"),
+                1 => scroll("s2", "u"),
+                2 => scroll("s3", "w"),
+                _ => Holder::PointInTime,
+            };
+            put(&mut t, of).unwrap();
         }
-        assert!(put(&mut t, true, None).is_err(), "the half of the held ones is full");
+        assert!(
+            put(&mut t, Holder::PointInTime).is_err(),
+            "the half of the held ones is full"
+        );
         for _ in 0..HALF {
-            put(&mut t, false, None).unwrap();
+            put(&mut t, Holder::Search).unwrap();
         }
-        assert!(put(&mut t, false, None).is_err(), "the table is full");
+        assert!(put(&mut t, Holder::Search).is_err(), "the table is full");
         assert!(t.close_scrolls(None).is_empty());
         let closed = t.close_scrolls(Some("u"));
         assert_eq!(closed, HashSet::from(["s1".into(), "s2".into()]));
         assert_eq!(t.map.len(), 2 * HALF - HALF / 2);
-        put(&mut t, true, None).unwrap();
+        put(&mut t, Holder::PointInTime).unwrap();
     }
 
     /// A state that comes whole shares with the one before what is the same.

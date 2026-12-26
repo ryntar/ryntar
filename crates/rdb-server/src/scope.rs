@@ -1699,13 +1699,13 @@ mod tests {
         Read PUT /x/_validate/query";
 
     /// The routes of the server by its sources, as method and path; a name in a path is `x`.
-    fn routes() -> std::collections::BTreeSet<(String, Vec<String>)> {
+    fn routes() -> crate::btree::BTreeSet<(String, Vec<String>)> {
         // arms of `match (method, parts)`: the method pattern, then the segments
         let arm =
             regex::Regex::new(r#"\(\s*(_|"[A-Z]+"(?:\s*\|\s*"[A-Z]+")*)\s*,\s*((?:\[[^\]]*\]\s*\|?\s*)+)\)"#).unwrap();
         let list = regex::Regex::new(r"\[([^\]]*)\]").unwrap();
         let word = regex::Regex::new(r#""([^"]+)""#).unwrap();
-        let mut all = std::collections::BTreeSet::new();
+        let mut all = crate::btree::BTreeSet::new();
         // (the arms of a part of the API begin after what leads to it)
         for (front, source) in [
             (&[][..], include_str!("api.rs")),
