@@ -43,7 +43,7 @@ mod agg;
 #[path = "esql_fun.rs"]
 mod fun;
 #[path = "esql_exec.rs"]
-mod native;
+pub(crate) mod native;
 #[path = "esql_parse.rs"]
 mod parse;
 #[path = "esql_time.rs"]

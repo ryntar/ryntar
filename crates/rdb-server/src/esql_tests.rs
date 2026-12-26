@@ -344,3 +344,98 @@ fn texts_are_read_from_the_keyword_under_them() {
     good(&s, "PUT /t/_doc/1?refresh=true", &long);
     assert_eq!(esql(&s, "FROM t | KEEP t7"), Ok(json!([[["Bbbbbbb", "a", "B"]]])));
 }
+
+/// What is read from columns is what `_source` tells, for every kind of field, in several segments, shards and indices.
+#[test]
+fn columns_and_source_tell_the_same() {
+    let s = crate::oracle::server();
+    let fields = json!({
+        "n": {"type": "long", "null_value": 7}, "i": {"type": "integer"}, "u": {"type": "unsigned_long"},
+        "d": {"type": "double"}, "f": {"type": "float"}, "h": {"type": "half_float"},
+        "sc": {"type": "scaled_float", "scaling_factor": 100}, "b": {"type": "boolean"}, "at": {"type": "date"},
+        "ns": {"type": "date_nanos"}, "ip": {"type": "ip"}, "v": {"type": "version"},
+        "k": {"type": "keyword", "ignore_above": 5, "copy_to": "all"},
+        "all": {"type": "keyword"}, "same": {"type": "alias", "path": "k"},
+        "nodv": {"type": "keyword", "doc_values": false}, "c": {"type": "constant_keyword", "value": "x"},
+        "t": {"type": "text", "fields": {"k": {"type": "keyword", "null_value": "none"}}},
+        "g": {"type": "geo_point"}, "o": {"properties": {"x": {"type": "short"}}}
+    });
+    let settings = json!({"number_of_shards": 2, "number_of_replicas": 0});
+    let made = json!({"settings": settings, "mappings": {"properties": fields}});
+    good(&s, "PUT /p1", &made.to_string());
+    good(
+        &s,
+        "PUT /p2",
+        r#"{"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"},"z":{"type":"long"}}}}"#,
+    );
+    for i in 0..60 {
+        let mut d = json!({
+            "n": i % 9, "i": [i, 3, i], "u": i * 11, "d": i as f64 / 3.0, "f": 0.1 * i as f64, "h": [1.1, i],
+            "sc": i as f64 / 7.0, "b": [i % 2 == 0, true], "at": [1767225600000i64 + i * 1000, "2024-05-06"],
+            "ns": "2024-05-06T01:02:03.123456789Z", "ip": ["10.0.0.9", format!("10.0.0.{i}")],
+            "v": ["1.10.0", "1.2.0"], "k": ["b", "a", "b", "too long"], "nodv": ["q", "p"],
+            "t": ["w", null, "a"], "g": [1.5, i], "o": [{"x": 2}, {"x": 1}]
+        });
+        match i % 5 {
+            0 => d["n"] = J::Null,
+            1 => d["k"] = json!([]),
+            2 => d = json!({"n": [5, null], "t": null}),
+            _ => {}
+        }
+        let refresh = if i % 13 == 0 { "?refresh=true" } else { "" };
+        good(&s, &format!("PUT /p1/_doc/{i}{refresh}"), &d.to_string());
+        good(
+            &s,
+            &format!("PUT /p2/_doc/{i}{refresh}"),
+            &json!({"n": i, "k": "p2", "z": i}).to_string(),
+        );
+    }
+    good(&s, "DELETE /p1/_doc/13", "");
+    good(&s, "PUT /p1/_doc/14", r#"{"n":100}"#);
+    good(&s, "POST /p1,p2/_refresh", "");
+    let limited = r#"{"actions":[{"add":{"index":"p1","alias":"some","filter":{"term":{"k":"a"}}}}]}"#;
+    good(&s, "POST /_aliases", limited);
+    for from in ["p1", "p1,p2", "p*,-p2", "some", "some,p2"] {
+        let mut queries = vec![
+            "WHERE n > 5 | LIMIT 1000".to_string(),
+            "WHERE n > 3 AND k == \"a\" | STATS c = COUNT(*), m = MAX(d) BY k, b".to_string(),
+            "STATS COUNT(*) BY b = BUCKET(at, 1 day) | SORT b".to_string(),
+            "SORT ip DESC, n | LIMIT 20 | KEEP ip, n, k".to_string(),
+            "EVAL x = MV_MAX(i) + n | STATS SUM(x), COUNT_DISTINCT(v), PERCENTILE(d, 50)".to_string(),
+            "INLINE STATS m = AVG(n) BY k | LIMIT 1000".to_string(),
+            "WHERE t.k == \"none\" | STATS COUNT(*)".to_string(),
+        ];
+        for f in fields
+            .as_object()
+            .unwrap()
+            .keys()
+            .chain([&"z".to_string(), &"t.k".to_string()])
+        {
+            queries.push(format!("KEEP {f} | LIMIT 1000"));
+        }
+        for q in queries {
+            let from = match q.contains("INLINE") {
+                true => from.to_string(),
+                false => format!("{from} METADATA _index"),
+            };
+            for filter in [J::Null, json!({"bool": {"filter": [{"range": {"n": {"gte": 2}}}]}})] {
+                let mut body = json!({"query": format!("FROM {from} | {q}")});
+                if !filter.is_null() {
+                    body["filter"] = filter;
+                }
+                let mut told = [true, false].map(|legacy| {
+                    let body = body.to_string();
+                    let (status, mut r, w) =
+                        crate::esql::native::with_legacy(legacy, || send(&s, "POST /_query", &body));
+                    let parts = ["columns", "values", "documents_found", "values_loaded", "error"];
+                    (status, parts.map(|p| r[p].take()), w)
+                });
+                let columns = told[1].clone();
+                assert_eq!(std::mem::take(&mut told[0]), columns, "{body}");
+            }
+        }
+    }
+    // (every text is null or has a null among its values; one document is deleted and one has none)
+    let none = good(&s, "POST /p1/_count", r#"{"query":{"term":{"t.k":"none"}}}"#);
+    assert_eq!(none["count"], 58);
+}
