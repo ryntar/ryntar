@@ -34,6 +34,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          other); flags, hashes and wakes after it; one key is evicted. Notifications are made outside, each on its own",
     ),
     ("rdb-kv/src/lib.rs", "refuse::whole(", 1, "the keys of a snapshot in the place of others: one record at a time"),
+    (
+        "rdb-kv/src/lib.rs",
+        "refuse::stored(",
+        1,
+        "what is on the disk, when the server starts: one record at a time, and no more than it had when it was accepted",
+    ),
     ("rdb-kv/src/lib.rs", "accepted(", 1, "records of a primary: they were accepted there"),
     ("rdb-kv/src/pubsub.rs", "firm(", 1, "one short message, that the primary is another one"),
     ("rdb-kv/src/replica.rs", "accepted(", 1, "the copy of a primary"),
@@ -52,6 +58,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ("rdb-server/src/http.rs", "Firm::new(", 1, "the times of an answer"),
     ("rdb-server/src/kvglue.rs", "unstoppable(", 1, "`refuse::whole`"),
     ("rdb-server/src/kvglue.rs", "accepted(", 1, "`refuse::accepted`"),
+    ("rdb-server/src/kvglue.rs", "acknowledged(", 1, "`refuse::stored`"),
     (
         "rdb-server/src/mcp.rs",
         "unstoppable(",
@@ -175,12 +182,13 @@ const THREADS: &[(&str, usize, &str)] = &[
     ("rdb-server/src/main.rs", 1, "a signal"),
 ];
 
-const MARKS: [&str; 7] = [
+const MARKS: [&str; 8] = [
     "Firm::new(",
     "firm(",
     "step(",
     "unstoppable(",
     "refuse::whole(",
+    "refuse::stored(",
     "acknowledged(",
     "accepted(",
 ];
