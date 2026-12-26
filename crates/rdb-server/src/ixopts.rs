@@ -178,10 +178,13 @@ pub fn enter(o: IndicesOptions) -> Within {
 pub fn enter_request(req: &Request) -> EsResult<Within> {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-    let o = match defaults(&req.method, &parts) {
+    let mut o = match defaults(&req.method, &parts) {
         Some(d) => d.with(|k| req.param(k))?,
         None => IndicesOptions::STRICT,
     };
+    if let (["_stats", ..] | [_, "_stats", ..], Some(v)) = (&parts[..], req.param("forbid_closed_indices")) {
+        o.forbid_closed = v.is_empty() || crate::snapshot::boolean(v)?;
+    }
     Ok(enter(o))
 }
 
@@ -201,7 +204,11 @@ mod tests {
             IndicesOptions::STRICT.with(move |k| l.iter().find(|(n, _)| n == k).map(|(_, v)| *v))
         };
         assert_eq!(o(&[]).unwrap(), IndicesOptions::STRICT);
-        assert_eq!(o(&[("expand_wildcards", "all")]).unwrap(), IndicesOptions::ALL);
+        let all = IndicesOptions {
+            forbid_closed: true,
+            ..IndicesOptions::ALL
+        };
+        assert_eq!(o(&[("expand_wildcards", "all")]).unwrap(), all);
         let none = o(&[("expand_wildcards", "open,none")]).unwrap();
         assert!(!none.expands());
         assert!(o(&[("expand_wildcards", "hidden")]).is_ok_and(|o| !o.expands() && o.hidden));

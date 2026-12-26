@@ -98,6 +98,11 @@ fn a_closed_index_is_not_read_or_written_until_it_is_opened() {
         assert_eq!(found("GET /c1,c2/_search?ignore_unavailable=true"), json!(1));
         assert_eq!(found("GET /c1*/_search"), json!(0));
         assert_eq!(call(s, "GET /c1*/_search?allow_no_indices=false", "").0, 404);
+        let of = good(s, "GET /c1/_stats/docs?forbid_closed_indices=false", "")["indices"]["c1"].clone();
+        assert_eq!(
+            (&of["status"], &of["total"]["docs"]["count"]),
+            (&json!("close"), &json!(2))
+        );
         // what it is may be asked, and changed
         assert!(good(s, "GET /c1/_mapping", "")["c1"].is_object());
         assert_eq!(good(s, "GET /c1*/_mapping", ""), json!({}));
