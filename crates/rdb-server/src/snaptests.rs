@@ -1188,6 +1188,34 @@ fn a_restore_takes_the_place_of_a_closed_index() {
     assert!(!s.cat().indices["two"].is_closed(), "what is restored is open");
 }
 
+/// The settings of a request are held to the limits of a new index, and what is refused leaves the closed one.
+#[test]
+fn a_restore_makes_no_more_replicas_than_an_index_may_have() {
+    let (d, rd) = (Dir::new("resreplicas"), Dir::new("repo"));
+    let s = server(&d.0);
+    let reg = Reg::new(fs(&rd.0));
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    bulk(&s, "a", 0..5, "one");
+    good(&s, "PUT", "/a/_alias/then", J::Null);
+    good(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    good(&s, "POST", "/a/_close", J::Null);
+    let uuid = s.cat().indices["a"].uuid.clone();
+    let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
+    let with = |n: u32| json!({"indices": "a", "index_settings": {"index.number_of_replicas": n}});
+    let e = bad(&s, "POST", restore, with(3500));
+    assert!(e.2.contains("[3500] replicas"), "{}", e.2);
+    assert_eq!(s.cat().indices["a"].uuid, uuid);
+    assert!(s.cat().aliases.contains_key("then"));
+    good(&s, "POST", restore, with(64));
+    assert_eq!(contents(&s, "a").len(), 5);
+    // the names of views are taken, too
+    good(&s, "PUT", "/_query/view/v", json!({"query": "ROW a = 1"}));
+    let to = |what: &str, to: &str| json!({"indices": "a", "rename_pattern": what, "rename_replacement": to});
+    assert!(bad(&s, "POST", restore, to("a", "v"))
+        .2
+        .contains("already exists as an ESQL view"));
+}
+
 /// The process is killed while it restores: the next start removes the files.
 #[test]
 fn a_restore_cut_short_is_removed_at_the_next_start() {

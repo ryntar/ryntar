@@ -961,13 +961,14 @@ pub(crate) fn alias_name_taken(name: &str) -> EsError {
     EsError::new(
         400,
         "invalid_alias_name_exception",
-        format!("Invalid alias name [{name}]: an index or data stream exists with the same name as the alias"),
+        format!("Invalid alias name [{name}]: an index, data stream, ESQL view, or ESQL dataset exists with the same name as the alias"),
     )
 }
 
-/// An alias has the name of no index and no data stream: the index would hide it.
+/// An alias has the name of no index, no data stream and no view: the index would hide it.
 pub(crate) fn check_alias_name(cat: &Catalog, name: &str) -> EsResult<()> {
-    if cat.indices.contains_key(name) || crate::datastream::is_in(&cat.meta, name) {
+    let taken = |is_in: fn(&crate::index::MetaDocs, &str) -> bool| is_in(&cat.meta, name);
+    if cat.indices.contains_key(name) || taken(crate::datastream::is_in) || taken(crate::esql::view::is_in) {
         return Err(alias_name_taken(name));
     }
     valid_alias_name(name)?;

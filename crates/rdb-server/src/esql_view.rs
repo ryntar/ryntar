@@ -28,16 +28,51 @@ fn query_of(srv: &Server, name: &str) -> Option<String> {
     srv.meta_doc(SECTION, name)?["query"].as_str().map(String::from)
 }
 
+pub(crate) fn is_in(meta: &crate::index::MetaDocs, name: &str) -> bool {
+    meta.get(SECTION).is_some_and(|s| s.contains_key(name))
+}
+
 /// The error that says an index can not have the name of a view.
+pub(crate) fn is_a_view(name: &str) -> EsError {
+    EsError::new(
+        400,
+        "invalid_index_name_exception",
+        format!("Invalid index name [{name}], already exists as an ESQL view"),
+    )
+}
+
 pub(crate) fn name_taken(meta: &crate::index::MetaDocs, name: &str) -> EsResult<()> {
-    match meta.get(SECTION).is_some_and(|s| s.contains_key(name)) {
-        true => Err(EsError::new(
-            400,
-            "invalid_index_name_exception",
-            format!("Invalid index name [{name}], already exists as an ESQL view"),
-        )),
+    match is_in(meta, name) {
+        true => Err(is_a_view(name)),
         false => Ok(()),
     }
+}
+
+/// Keeps a view, unless something else has its name by now: what that is.
+fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
+    let body = json!({ "query": query });
+    if let Some(n) = srv.node.get() {
+        let mut c = json!({"op": "meta_put", "section": SECTION, "name": name, "body": body});
+        // (the masters look at the names, all of them or none)
+        if n.masters_know(4) {
+            c["unique"] = true.into();
+        }
+        let r = n.propose_sync(c)?;
+        return Ok(r["what"].as_str().map(String::from));
+    }
+    let mut cat = srv.cat_mut();
+    let what = match () {
+        () if cat.indices.contains_key(name) => "concrete index",
+        () if cat.aliases.contains_key(name) => "alias",
+        () if crate::datastream::is_in(&cat.meta, name) => "data stream",
+        () => {
+            let of = cat.meta.entry(SECTION.to_string()).or_default();
+            of.insert(name.to_string(), Arc::new(body));
+            cat.put();
+            return Ok(None);
+        }
+    };
+    Ok(Some(what.into()))
 }
 
 /// The query with the views its first command names put before it: the texts one after another, and the commands.
@@ -216,16 +251,21 @@ pub(crate) fn route(srv: &Server, req: &Request, name: Option<&str>) -> EsResult
                     () => None,
                 }
             };
-            if let Some(what) = other.or_else(|| crate::datastream::get(srv, name).map(|_| "data stream")) {
-                return Err(EsError::new(
+            let taken = |what: &str| {
+                EsError::new(
                     400,
                     "resource_already_exists_exception",
                     format!("view [{name}] cannot be created, an existing {what} with that name is present"),
-                ));
+                )
+            };
+            if let Some(what) = other.or_else(|| crate::datastream::get(srv, name).map(|_| "data stream")) {
+                return Err(taken(what));
             }
             none_yet();
             Parser::new(&query, &Params::default())?.query()?;
-            srv.meta_put(SECTION, name, json!({"query": query}))?;
+            if let Some(what) = keep(srv, name, &query)? {
+                return Err(taken(&what));
+            }
             Ok(answer(json!({"acknowledged": true})))
         }
         ("DELETE", Some(names)) => {

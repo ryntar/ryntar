@@ -181,9 +181,19 @@ pub(crate) fn name_is_free(cat: &crate::index::Catalog, name: &str) -> EsResult<
     let what = match () {
         _ if cat.indices.contains_key(name) => format!("data stream [{name}] conflicts with index"),
         _ if cat.aliases.contains_key(name) => format!("{name} (alias) conflicts with data stream"),
+        _ if crate::esql::view::is_in(&cat.meta, name) => return Err(is_a_view(name)),
         _ => return Ok(()),
     };
     Err(name_taken(&what))
+}
+
+/// (as Elasticsearch 9.5.7 says it)
+pub(crate) fn is_a_view(name: &str) -> EsError {
+    EsError::new(
+        400,
+        "resource_already_exists_exception",
+        format!("data_stream [{name}] already exists as an ESQL view"),
+    )
 }
 
 pub(crate) fn name_taken(what: &str) -> EsError {

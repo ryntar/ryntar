@@ -41,14 +41,17 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
             let old = n.without_closing();
             if !old.is_empty() || !n.masters_know(4) {
                 return Err(EsError::unsupported(format!(
-                    "closing an index while nodes of an older version are in the cluster {old:?}"
+                    "closing an index while nodes that are of an older version, or masters that are away and may be, belong to the cluster {old:?}"
                 )));
             }
         }
         if close {
             // (whatever the journal is allowed to have in memory only)
             for i in &list {
-                let (status, r) = srv.call("POST", &format!("/{}/_flush", i.name), vec![], &J::Null);
+                // (who may close it by the name of an alias need not have a right on its own name)
+                let (status, r) = crate::scope::with_names([i.name.clone()], || {
+                    srv.call("POST", &format!("/{}/_flush", i.name), vec![], &J::Null)
+                });
                 if status >= 300 {
                     return Err(EsError::new(
                         500,

@@ -36,6 +36,9 @@ pub struct NodeInfo {
     /// What the memory of the node may be filled to; 0: there is no limit, or its version does not tell.
     #[serde(default, skip_serializing_if = "none")]
     pub memory: u64,
+    /// The commands of the state it knows ([`STATE_FORM`]); 0: its version does not tell.
+    #[serde(default, skip_serializing_if = "none")]
+    pub form: u64,
 }
 
 fn none(n: &u64) -> bool {
@@ -307,6 +310,26 @@ fn meta_body<'a>(s: &'a CState, c: &J, name: &str) -> &'a J {
     s.meta.get(section).and_then(|m| m.get(name)).map_or(&J::Null, |d| &**d)
 }
 
+/// Puts an index into the state, in the place of one with its name that a restore replaces.
+fn add_index(s: &mut CState, name: String, mut m: IndexMeta, aliases: J) {
+    // (a data stream the old one is a part of stays as it is)
+    if s.indices.remove(&name).is_some() {
+        s.aliases.values_mut().for_each(|m| drop(m.remove(&name)));
+        s.aliases.retain(|_, m| !m.is_empty());
+    }
+    m.routing = vec![Routing::default(); m.shards as usize];
+    for (an, ad) in m.body.get("aliases").and_then(|x| x.as_object()).into_iter().flatten() {
+        let of = s.aliases.entry(an.clone()).or_default();
+        let meta = AliasMeta {
+            filter: None,
+            ..AliasMeta::from_def(ad)
+        };
+        of.insert(name.clone(), meta);
+    }
+    s.indices.insert(name, Arc::new(m));
+    change_aliases_in(s, aliases);
+}
+
 /// The index `name` to change.
 fn index_mut<'a>(s: &'a mut CState, name: &str) -> Option<&'a mut IndexMeta> {
     s.indices.get_mut(name).map(Arc::make_mut)
@@ -365,49 +388,33 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             J::Bool(true)
         }
         "create_index" => {
-            // (`unique`: from masters that all look at it)
-            let taken = (c["unique"] == true).then(|| name_taken(s, &name, &c["aliases"]));
+            // (nothing changes before it is certain that all of it does)
+            // (`unique`: from masters that all look at it; `views`: at those too, of masters of form 4)
+            let taken = (c["unique"] == true).then(|| name_taken(s, &name, &c["aliases"], c["views"] == true));
             // (`instead`: the closed index that a restore takes the place of)
-            if let Some(old) = c["instead"].as_str() {
-                if s.indices.get(&name).is_some_and(|i| i.uuid == old) {
-                    // (a data stream it is a part of stays as it is)
-                    s.indices.remove(&name);
-                    s.aliases.values_mut().for_each(|m| drop(m.remove(&name)));
-                    s.aliases.retain(|_, m| !m.is_empty());
-                }
-            }
+            let old = c["instead"].as_str();
+            let old = old.and_then(|u| s.indices.get(&name).filter(|i| i.uuid == u));
+            let other = s.indices.get(&name).filter(|_| old.is_none());
             // (`rolls`: an alias and its write index, which another rollover may have moved on; from masters of form 4)
             let of = |a: &J| s.aliases.get(a.as_str()?).and_then(crate::datastream::written_to);
             let moved = c.get("rolls").is_some_and(|r| of(&r[0]).is_none_or(|w| r[1] != *w.0));
-            if s.indices.contains_key(&name) {
-                json!({"error": "exists", "uuid": s.indices[&name].uuid})
+            if let Some(other) = other {
+                json!({"error": "exists", "uuid": other.uuid})
             } else if moved {
                 json!({"error": "moved"})
             } else if let Some(what) = taken.flatten() {
-                json!({"error": "taken", "reason": what})
+                what
             } else {
+                let goes = old.map_or(0, |i| copies_of(i));
                 match serde_json::from_value::<IndexMeta>(take(&mut c, "meta")) {
-                    Ok(m) if shard_limit_exceeded(s, &m).is_some() => {
-                        json!({"error": "shard_limit", "reason": shard_limit_exceeded(s, &m)})
-                    }
-                    Ok(mut m) => {
-                        m.routing = vec![Routing::default(); m.shards as usize];
-                        if let Some(a) = m.body.get("aliases").and_then(|x| x.as_object()) {
-                            for (an, ad) in a {
-                                s.aliases.entry(an.clone()).or_default().insert(
-                                    name.clone(),
-                                    AliasMeta {
-                                        filter: None,
-                                        ..AliasMeta::from_def(ad)
-                                    },
-                                );
-                            }
-                        }
-                        s.indices.insert(name, Arc::new(m));
-                        change_aliases_in(s, take(&mut c, "aliases"));
-                        J::Bool(true)
-                    }
                     Err(e) => json!({"error": e.to_string()}),
+                    Ok(m) => match over_shard_limit(s, copies_of(&m), goes) {
+                        Some(reason) => json!({"error": "shard_limit", "reason": reason}),
+                        None => {
+                            add_index(s, name, m, take(&mut c, "aliases"));
+                            J::Bool(true)
+                        }
+                    },
                 }
             }
         }
@@ -440,8 +447,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         "mapping_merge" => match (
             index_mut(s, &name),
             serde_json::from_value::<Mapping>(take(&mut c, "mapping")),
+            // (what cannot be read changes nothing)
+            c.get("replace")
+                .is_some()
+                .then(|| serde_json::from_value::<Mapping>(take(&mut c, "replace")))
+                .transpose(),
         ) {
-            (Some(im), Ok(m)) => {
+            (Some(im), Ok(m), Ok(replace)) => {
                 // (`all`: every master does it, see `MappingMerge`)
                 let all = c["all"] == J::Bool(true);
                 im.mapping.merge_new_fields(&m, all);
@@ -449,16 +461,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                     im.mapping.merge_quiet(&m);
                 }
                 drop(m);
-                if c.get("replace").is_some() {
-                    if let Ok(full) = serde_json::from_value::<Mapping>(take(&mut c, "replace")) {
-                        // explicit mapping update (PUT _mapping): field parameters; columns already match
-                        let mut merged = full;
-                        merged.merge_new_fields(&im.mapping, all);
-                        if all {
-                            merged.merge_quiet(&im.mapping);
-                        }
-                        im.mapping = merged;
+                if let Some(mut merged) = replace {
+                    // explicit mapping update (PUT _mapping): field parameters; columns already match
+                    merged.merge_new_fields(&im.mapping, all);
+                    if all {
+                        merged.merge_quiet(&im.mapping);
                     }
+                    im.mapping = merged;
                 }
                 J::Bool(true)
             }
@@ -480,7 +489,7 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             }
             if let Some(names) = &several {
                 let more = replicas.map_or(0, |r| more_copies(s, names, r));
-                if let Some(reason) = (more > 0).then(|| over_shard_limit(s, more)).flatten() {
+                if let Some(reason) = (more > 0).then(|| over_shard_limit(s, more, 0)).flatten() {
                     // (nothing has changed)
                     return json!({"error": "shard_limit", "reason": reason});
                 }
@@ -627,6 +636,10 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
         }
         // (`expect`: only over this body, null for none)
         "meta_put" | "meta_delete" if c.get("expect").is_some_and(|e| *e != *meta_body(s, &c, &name)) => J::Bool(false),
+        // (`unique`: a view, of masters of form 4)
+        "meta_put" if c["unique"] == true && view_taken(s, &name).is_some() => {
+            json!({"error": "taken", "what": view_taken(s, &name)})
+        }
         "meta_put" => {
             let section = c["section"].as_str().unwrap_or("").to_string();
             s.meta
@@ -906,6 +919,10 @@ pub fn allocate(s: &CState) -> Vec<(String, String, u32, Routing, Routing)> {
     let zone = |n: &str| s.nodes.get(n).map(|x| x.zone.clone()).unwrap_or_default();
     let mut out = Vec::new();
     for (name, im) in &s.indices {
+        let data_nodes: Vec<_> = match data_nodes.iter().all(|(_, n)| n.form >= CLOSING) || !is_closed(im) {
+            true => data_nodes.clone(),
+            false => data_nodes.iter().filter(|(_, n)| n.form >= CLOSING).copied().collect(),
+        };
         for (sh, r0) in im.routing.iter().enumerate() {
             let mut r = r0.clone();
             for c in r0.copies() {
@@ -1725,12 +1742,30 @@ impl Node {
         least
     }
 
-    /// The nodes that are there and may be of a version that does not know what a closed index is: one would answer
-    /// from it and write to it as before.
+    /// Whether the cluster may have these indices too, all of them, in the place of those named.
+    pub(crate) fn has_room<'a>(&self, new: impl Iterator<Item = (&'a IndexMeta, Option<&'a str>)>) -> EsResult<()> {
+        let s = self.sm.get();
+        let (mut add, mut goes) = (0u64, 0u64);
+        for (m, old) in new {
+            add = add.saturating_add(copies_of(m));
+            goes += old.and_then(|o| s.indices.get(o)).map_or(0, |i| copies_of(i));
+        }
+        match over_shard_limit(&s, add, goes) {
+            Some(reason) => Err(shard_limit_error(&reason)),
+            None => Ok(()),
+        }
+    }
+
+    /// The nodes that may be of a version that does not know what a closed index is: one would answer from it and write to
+    /// it as before. A data node that is away and comes back as it was gets no copy of a closed index ([`allocate`]), and
+    /// the others tell it nothing of one ([`Node::open_by_uuid`]); a master may lead, and would not know that.
     pub(crate) fn without_closing(&self) -> Vec<String> {
-        const FORM: u64 = 4;
+        const FORM: u64 = CLOSING;
         let nodes = self.sm.get();
-        let others = nodes.nodes.iter().filter(|(id, n)| n.alive && **id != self.conf.id);
+        let others = nodes
+            .nodes
+            .iter()
+            .filter(|(id, n)| n.form < FORM && **id != self.conf.id && (n.alive || n.master));
         let knows = |addr: &str| {
             let form = self
                 .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
@@ -1741,7 +1776,8 @@ impl Node {
                 .is_some_and(|f| f >= FORM)
         };
         others
-            .filter(|(_, n)| !knows(&n.addr))
+            // (a master of an older version leaves out what the node told of itself)
+            .filter(|(_, n)| !n.alive || !knows(&n.addr))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1782,6 +1818,7 @@ impl Node {
                 draining: false,
                 kv: self.kv_addr.get().cloned().unwrap_or_default(),
                 memory: crate::memgov::GOV.ceiling() as u64,
+                form: STATE_FORM,
             };
             self.ask_again();
             let s = self.sm.get();
@@ -1792,6 +1829,7 @@ impl Node {
                     && n.kv == info.kv
                     // (masters before form 2 leave it out)
                     && (n.memory == info.memory || !self.masters_know(2))
+                    && (n.form == info.form || !self.masters_know(4))
                     && (!n.draining || self.draining.load(Ordering::Relaxed))
             });
             if !ok {
@@ -2245,6 +2283,15 @@ impl Node {
             .find(|i| i.uuid == uuid)
             .cloned()
             .ok_or_else(|| EsError::new(404, "index_not_found_exception", format!("no such index uuid [{uuid}]")))
+    }
+
+    /// [`Node::index_by_uuid`] for who reads documents: the node that asks may be of a version without closed indices.
+    fn open_by_uuid(&self, uuid: &str) -> EsResult<Arc<Index>> {
+        let i = self.index_by_uuid(uuid)?;
+        match i.is_closed() {
+            true => Err(EsError::index_closed(&i.name, &i.uuid)),
+            false => Ok(i),
+        }
     }
 
     fn node_addr(&self, id: &str) -> Option<String> {
@@ -3070,6 +3117,16 @@ const WIRE: u64 = 2;
 /// for an index of the name, and a new index that expects the write index of an alias (1.4).
 const STATE_FORM: u64 = 4;
 
+/// The form from which on a node knows what a closed index is.
+const CLOSING: u64 = 4;
+
+/// Whether the index is closed.
+fn is_closed(im: &IndexMeta) -> bool {
+    let mut all = im.settings_updates.iter().rev().chain([&im.body["settings"]]);
+    let told = all.find_map(|u| names_of(u).remove(crate::mapping::CLOSED));
+    told == Some(J::Bool(true))
+}
+
 /// Whether a master is away, and the least form of all of them. One that is away is taken for one of form 1 at most
 /// ([`Node::masters_know`]), and for one of form 0 if it `said` so when it answered last: it is slow, or starts again, and
 /// has the log still to apply.
@@ -3800,7 +3857,7 @@ impl Node {
 
     /// Statistics of a text field over one shard copy of this node (`_termvectors`).
     pub fn shard_text_stats(&self, b: &J) -> EsResult<J> {
-        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let i = self.open_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
         let sh = b["shard"].as_u64().unwrap_or(0) as usize;
         let s = i
             .shards
@@ -3879,7 +3936,7 @@ impl Node {
 
     /// The term and phrase suggestions of one shard copy of this node.
     pub fn shard_suggest(&self, b: &J) -> EsResult<J> {
-        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let i = self.open_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
         let sh = b["shard"].as_u64().unwrap_or(0) as u32;
         let started = self
             .copies
@@ -3930,10 +3987,7 @@ impl Node {
                 (x.index.clone(), x.shard, x.snap.clone())
             }
             None => {
-                let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
-                if i.is_closed() {
-                    return Err(EsError::index_closed(&i.name, &i.uuid));
-                }
+                let i = self.open_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
                 let sh = b["shard"].as_u64().unwrap_or(0) as u32;
                 let started = self
                     .copies
@@ -4057,7 +4111,7 @@ impl Node {
     }
 
     fn open_ctx(&self, b: &J) -> EsResult<String> {
-        let i = self.index_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
+        let i = self.open_by_uuid(b["uuid"].as_str().unwrap_or(""))?;
         let sh = b["shard"].as_u64().unwrap_or(0) as u32;
         let ka = Duration::from_millis(b["keep_alive_ms"].as_u64().unwrap_or(60_000));
         let id = util::new_id();
@@ -4353,7 +4407,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         }
         ("POST", ["_internal", "shard", "get"]) => {
             let b = body(req);
-            n.index_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| {
+            n.open_by_uuid(b["uuid"].as_str().unwrap_or("")).and_then(|i| {
                 // (the routing the other node knows may be older than what happened to this copy)
                 let sh = i.shard_of(b["id"].as_str().unwrap_or(""), b["routing"].as_str());
                 let started = n
@@ -4500,8 +4554,8 @@ const MAX_SHARDS_PER_NODE: u64 = 1000;
 /// The Elasticsearch shard limit: creating `m` must not take the cluster over
 /// `MAX_SHARDS_PER_NODE × data nodes` shard copies. It is what bounds index auto-creation by writes.
 /// Evaluated inside the state machine, so concurrent creations cannot overshoot it.
-fn shard_limit_exceeded(s: &CState, m: &IndexMeta) -> Option<String> {
-    over_shard_limit(s, m.shards as u64 * (1 + m.replicas as u64))
+fn copies_of(m: &IndexMeta) -> u64 {
+    m.shards as u64 * (1 + m.replicas as u64)
 }
 
 /// The shard copies that these indices get with `replicas` replicas and do not have.
@@ -4523,9 +4577,10 @@ fn replicas_of(update: &J) -> Option<u64> {
         .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|v| v.parse().ok())))
 }
 
-fn over_shard_limit(s: &CState, add: u64) -> Option<String> {
-    let copies = |shards: u32, replicas: u32| shards as u64 * (1 + replicas as u64);
-    let open: u64 = s.indices.values().map(|i| copies(i.shards, i.replicas)).sum();
+/// What is wrong with `add` more shard copies, once `goes` of those there are have gone.
+fn over_shard_limit(s: &CState, add: u64, goes: u64) -> Option<String> {
+    let open: u64 = s.indices.values().map(|i| copies_of(i)).sum();
+    let open = open.saturating_sub(goes);
     let max = MAX_SHARDS_PER_NODE * s.nodes.values().filter(|n| n.data).count().max(1) as u64;
     (open.saturating_add(add) > max).then(|| {
         format!(
@@ -4542,35 +4597,64 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
         Some("exists") => Ok(false),
         Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
         Some("moved") => Err(crate::datastream::moved_on()),
-        Some("taken") => Err(crate::datastream::name_taken(r["reason"].as_str().unwrap_or(name))),
+        Some("taken") => Err(match (r["alias"].as_str(), r["view"].as_str()) {
+            (Some(a), _) => crate::api::alias_name_taken(a),
+            (_, Some(v)) if r["of"] == "data_stream" => crate::datastream::is_a_view(v),
+            (_, Some(v)) => crate::esql::view::is_a_view(v),
+            _ => crate::datastream::name_taken(r["reason"].as_str().unwrap_or(name)),
+        }),
         Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
     }
 }
 
-/// What has the name of the index `index` already, or that of a data stream or an alias made with it (`changes`).
-fn name_taken(s: &CState, index: &str, changes: &J) -> Option<String> {
+/// What has the name of the index `index` already, or that of a data stream or an alias made with it (`changes`): the
+/// answer of the command. `views`: whether they are looked at.
+fn name_taken(s: &CState, index: &str, changes: &J, views: bool) -> Option<J> {
     let alias = |n: &str| s.aliases.get(n).is_some_and(|m| !m.is_empty());
     let stream = |n: &str| crate::datastream::is_in(&s.meta, n);
+    let view = |n: &str| views && crate::esql::view::is_in(&s.meta, n);
+    let taken = |reason: String| Some(json!({"error": "taken", "reason": reason}));
     if alias(index) {
-        return Some(format!("{index} (alias) conflicts with index"));
+        return taken(format!("{index} (alias) conflicts with index"));
     }
     if stream(index) {
-        return Some(format!("data stream [{index}] conflicts with index"));
+        return taken(format!("data stream [{index}] conflicts with index"));
+    }
+    if view(index) {
+        return Some(json!({"error": "taken", "view": index}));
     }
     let list = |k: &str| changes[k].as_array().into_iter().flatten();
     for x in list("meta").filter(|x| x[0] == crate::datastream::SECTION && x[3].is_null()) {
         let n = x[1].as_str().unwrap_or_default();
         if s.indices.contains_key(n) {
-            return Some(format!("data stream [{n}] conflicts with index"));
+            return taken(format!("data stream [{n}] conflicts with index"));
         }
         if alias(n) {
-            return Some(format!("{n} (alias) conflicts with data stream"));
+            return taken(format!("{n} (alias) conflicts with data stream"));
+        }
+        if view(n) {
+            return Some(json!({"error": "taken", "view": n, "of": "data_stream"}));
         }
     }
-    let made = list("set").filter_map(|x| x[0].as_str());
-    made.filter(|a| s.indices.contains_key(*a) || stream(a))
-        .map(|a| format!("{a} (alias of [{index}]) conflicts with index or data stream"))
-        .next()
+    for a in list("set").filter_map(|x| x[0].as_str()) {
+        if s.indices.contains_key(a) || stream(a) {
+            return taken(format!("{a} (alias of [{index}]) conflicts with index or data stream"));
+        }
+        if view(a) {
+            return Some(json!({"error": "taken", "alias": a}));
+        }
+    }
+    None
+}
+
+/// What has the name of a new view already.
+fn view_taken(s: &CState, name: &str) -> Option<&'static str> {
+    match () {
+        () if s.indices.contains_key(name) => Some("concrete index"),
+        () if s.aliases.get(name).is_some_and(|m| !m.is_empty()) => Some("alias"),
+        () if crate::datastream::is_in(&s.meta, name) => Some("data stream"),
+        () => None,
+    }
 }
 
 /// The first alias that `alias_changes` would make with the name of an index or a data stream; `gone`: the indices that go
@@ -4583,7 +4667,8 @@ fn alias_taken(s: &CState, changes: &J, gone: &J) -> Option<String> {
         .into_iter()
         .flatten()
         .filter_map(|x| x[0].as_str());
-    let mut taken = made.filter(|a| index(a) || crate::datastream::is_in(&s.meta, a));
+    let view = |a: &str| changes["views"] == true && crate::esql::view::is_in(&s.meta, a);
+    let mut taken = made.filter(|a| index(a) || crate::datastream::is_in(&s.meta, a) || view(a));
     taken.next().map(String::from)
 }
 
@@ -4609,8 +4694,11 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
     if n.masters_know(3) {
         c["unique"] = true.into();
     }
-    if let Some(r) = how.rolls.filter(|_| n.masters_know(4)) {
-        c["rolls"] = json!(r);
+    if n.masters_know(4) {
+        c["views"] = true.into();
+        if let Some(r) = how.rolls {
+            c["rolls"] = json!(r);
+        }
     }
     let r = n.propose_sync(c)?;
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
@@ -4960,7 +5048,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         let metas = list.iter().filter_map(|i| s.indices.get(&i.name));
         let more = metas.map(|m| r.saturating_sub(m.replicas as u64).saturating_mul(m.shards as u64));
         let more = more.fold(0, u64::saturating_add);
-        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more)).flatten() {
+        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more, 0)).flatten() {
             return Err(shard_limit_error(&reason));
         }
     }
@@ -5009,7 +5097,7 @@ fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
     if let Some(r) = replicas_of(update) {
         let s = n.sm.get();
         let more = more_copies(&s, &names, r);
-        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more)).flatten() {
+        if let Some(reason) = (more > 0).then(|| over_shard_limit(&s, more, 0)).flatten() {
             return Err(shard_limit_error(&reason));
         }
     }
@@ -5146,6 +5234,7 @@ pub(crate) fn change_aliases(
     let mut c = json!({"op": "alias_changes", "set": set, "remove": remove, "delete": delete});
     if n.masters_know(4) {
         c["unique"] = true.into();
+        c["views"] = true.into();
     }
     applied(&n.propose_sync(c)?)?;
     for i in gone {
@@ -7702,6 +7791,7 @@ mod tests {
                     draining: false,
                     kv: String::new(),
                     memory: 0,
+                    form: STATE_FORM,
                 },
             );
         }
@@ -8125,6 +8215,104 @@ mod tests {
         let old = json!({"op": "settings_update", "name": "x", "update": update});
         assert_eq!(apply_cmd(&mut s, &old), J::Bool(true));
         assert_eq!(s.indices["x"].replicas, 2_000_000_000);
+    }
+
+    /// A restore over a closed index that is refused leaves that index and its aliases; one that is done does not count
+    /// the copies of the index that goes.
+    #[test]
+    fn a_refused_index_leaves_the_one_it_would_replace() {
+        let mut s = state_with_shard();
+        assert_eq!(
+            apply_cmd(&mut s, &json!({"op": "set_aliases", "aliases": {"then": {"x": {}}}}))["error"],
+            J::Null
+        );
+        assert!(s.aliases.contains_key("then"));
+        let meta = |uuid: &str, replicas: u32| {
+            let mut m = IndexMeta::clone(&s.indices["x"]);
+            (m.uuid, m.replicas) = (uuid.into(), replicas);
+            serde_json::to_value(&m).unwrap()
+        };
+        let over = |meta: J| json!({"op": "create_index", "name": "x", "instead": "u", "unique": true, "meta": meta});
+        let (many, most, all) = (
+            meta("v", 2_000_000),
+            meta("v", 3),
+            meta("w", 3 * MAX_SHARDS_PER_NODE as u32 - 1),
+        );
+        let mut taken = over(most.clone());
+        taken["aliases"] = json!({"set": [["x", "x", {}]]});
+        for (c, why) in [
+            (over(many), "shard_limit"),
+            (taken, "taken"),
+            (over(json!({"uuid": 7})), ""),
+        ] {
+            let r = apply_cmd(&mut s, &c);
+            assert!(r["error"].as_str().is_some_and(|e| e.contains(why)), "{r}");
+            assert_eq!(s.indices["x"].uuid, "u", "{r}");
+            assert!(s.aliases.contains_key("then"), "{r}");
+        }
+        assert_eq!(apply_cmd(&mut s, &over(most)), J::Bool(true));
+        assert!(s.indices["x"].uuid == "v" && !s.aliases.contains_key("then"));
+        // (as many copies as there may be, with those of the old one gone)
+        let mut c = over(all);
+        c["instead"] = "v".into();
+        assert_eq!(apply_cmd(&mut s, &c), J::Bool(true));
+    }
+
+    /// The names of views are looked at with those of indices, aliases and data streams, where the state is changed.
+    #[test]
+    fn a_view_shares_its_name_with_nothing() {
+        let mut s = state_with_shard();
+        let view = |name: &str| json!({"op": "meta_put", "section": "esql_views", "name": name, "body": {"query": "ROW a = 1"}, "unique": true});
+        assert_eq!(apply_cmd(&mut s, &view("x"))["what"], "concrete index");
+        assert_eq!(apply_cmd(&mut s, &view("v")), J::Bool(true));
+        assert_eq!(apply_cmd(&mut s, &view("v")), J::Bool(true));
+        let meta = serde_json::to_value(&*s.indices["x"]).unwrap();
+        let make = |name: &str, aliases: J| json!({"op": "create_index", "name": name, "unique": true, "views": true, "meta": meta, "aliases": aliases});
+        assert_eq!(apply_cmd(&mut s, &make("v", J::Null))["view"], "v");
+        let alias = json!({"set": [["v", "y", {}]]});
+        assert_eq!(apply_cmd(&mut s, &make("y", alias.clone()))["alias"], "v");
+        let mut changes = json!({"op": "alias_changes", "unique": true, "views": true, "remove": [], "delete": []});
+        changes["set"] = json!([["v", "x", {}]]);
+        assert_eq!(apply_cmd(&mut s, &changes)["error"], "taken");
+        assert!(!s.indices.contains_key("y") && !s.aliases.contains_key("v"));
+        // (masters of an older version do not look at them, so none does while there may be one)
+        changes["views"] = J::Null;
+        assert_eq!(apply_cmd(&mut s, &changes), J::Bool(true));
+        assert_eq!(apply_cmd(&mut s, &view("v"))["what"], "alias");
+    }
+
+    /// A mapping that can not be read changes nothing.
+    #[test]
+    fn a_mapping_is_changed_whole_or_not_at_all() {
+        let mut s = state_with_shard();
+        let mapping =
+            serde_json::to_value(Mapping::from_json(&json!({"properties": {"a": {"type": "long"}}})).unwrap()).unwrap();
+        let mut c = json!({"op": "mapping_merge", "name": "x", "mapping": mapping, "replace": 7});
+        let before = serde_json::to_value(&s.indices["x"].mapping).unwrap();
+        assert!(apply_cmd(&mut s, &c)["error"].is_string());
+        assert_eq!(serde_json::to_value(&s.indices["x"].mapping).unwrap(), before);
+        c.as_object_mut().unwrap().remove("replace");
+        assert_eq!(apply_cmd(&mut s, &c), J::Bool(true));
+        assert_ne!(serde_json::to_value(&s.indices["x"].mapping).unwrap(), before);
+    }
+
+    /// A node that is away and never told that it knows closed indices may come back as it was.
+    #[test]
+    fn copies_of_a_closed_index_stay_off_old_nodes() {
+        let mut s = state_with_shard();
+        for n in s.nodes.values_mut() {
+            n.form = 3;
+        }
+        s.nodes.get_mut("a").unwrap().form = STATE_FORM;
+        let shut = json!({"op": "settings_update", "names": ["x"], "update": {crate::mapping::CLOSED: true}});
+        assert_eq!(apply_cmd(&mut s, &shut), J::Bool(true));
+        assert!(is_closed(&s.indices["x"]));
+        for _ in 0..4 {
+            for (name, _, sh, _, to) in allocate(&s) {
+                index_mut(&mut s, &name).unwrap().routing[sh as usize] = to;
+            }
+        }
+        assert_eq!(s.indices["x"].routing[0].copies(), ["a"]);
     }
 
     /// A change of several indices is one command: an index that is gone meanwhile does not hold back the others.

@@ -1026,6 +1026,18 @@ mod tests {
         n
     }
 
+    /// Who may manage an index by the name of an alias closes and opens it by that name, too (as Elasticsearch 9.5.7).
+    #[test]
+    fn an_alias_is_enough_to_close_an_index() {
+        let s = seeded();
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["hidden*"]));
+        for what in ["_block/write", "_close", "_open"] {
+            let method = if what.starts_with("_block") { "PUT" } else { "POST" };
+            refused(&s, a, &format!("{method} /open1/{what}"), "");
+            good(&s, a, &format!("{method} /hiddenalias/{what}"), "");
+        }
+    }
+
     #[test]
     fn wildcards_give_the_permitted_names() {
         let (s, r) = (seeded(), reader());

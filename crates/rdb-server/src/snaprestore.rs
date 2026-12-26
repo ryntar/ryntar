@@ -595,11 +595,9 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
             meta.shards
         )));
     }
-    if meta.replicas as u64 > MAX_REPLICAS as u64 {
-        return Err(bad(format!(
-            "number of replicas [{}] exceeds {MAX_REPLICAS}",
-            meta.replicas
-        )));
+    // (a request may ask for fewer: what it makes of them is looked at in the plan)
+    if meta.replicas as u64 > crate::api::MAX_SHARDS {
+        return Err(bad(format!("number of replicas [{}]", meta.replicas)));
     }
     if stored.len() != meta.shards as usize {
         return Err(bad(format!(
@@ -794,6 +792,12 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
             p.aliases.clear();
         }
         changes.apply(&at, &mut p.meta)?;
+        if p.meta.replicas > MAX_REPLICAS {
+            return Err(restore_err(format!(
+                "{at} cannot restore index [{name}] with [{}] replicas, more than {MAX_REPLICAS}",
+                p.meta.replicas
+            )));
+        }
         if let Some(s) = p.meta.body["settings"].as_object_mut() {
             // (what is restored is open)
             s.remove(crate::mapping::CLOSED);
@@ -868,6 +872,7 @@ fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> 
     if cat.aliases.contains_key(t) {
         return Err(invalid_name(t, "already exists as alias"));
     }
+    crate::esql::view::name_taken(&cat.meta, t)?;
     if is_stream(cat, t) {
         return Err(restore_err(format!(
             "{at} cannot restore index [{t}] because a data stream with the same name exists"
@@ -897,6 +902,9 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
                 "cannot restore alias [{a}] because an index with the same name exists"
             ));
         }
+        if crate::esql::view::is_in(&cat.meta, a) {
+            return Err(crate::api::alias_name_taken(a));
+        }
         if is_stream(cat, a) {
             return err(format!(
                 "cannot restore alias [{a}] because a data stream with the same name exists"
@@ -904,13 +912,23 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
         }
     }
     for (n, _) in &plan.streams {
+        if crate::esql::view::is_in(&cat.meta, n) {
+            return Err(crate::datastream::is_a_view(n));
+        }
         if cat.indices.contains_key(n) || cat.aliases.contains_key(n) || targets.contains(n.as_str()) {
             return err(format!(
                 "cannot restore data stream [{n}] because an index or alias with the same name exists"
             ));
         }
     }
-    if srv.node.get().is_none() {
+    // (all of the indices or none: the masters look at them one after the other)
+    if let Some(n) = srv.node.get() {
+        n.has_room(
+            plan.indices
+                .iter()
+                .map(|p| (&p.meta, p.instead.as_ref().map(|_| p.target.as_str()))),
+        )?;
+    } else {
         let open: u64 = cat.indices.values().map(|i| i.shard_count() as u64).sum();
         let new = plan.indices.iter().filter(|p| p.instead.is_none());
         let add: u64 = new.map(|p| p.meta.shards as u64).sum();
@@ -1301,12 +1319,15 @@ fn run_cluster(
         /// (the names may have been taken since they were looked at)
         #[serde(skip_serializing_if = "Option::is_none")]
         unique: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        views: Option<bool>,
         /// (the closed index whose place it takes)
         #[serde(skip_serializing_if = "Option::is_none")]
         instead: Option<&'a str>,
     }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
+    let views = n.masters_know(4).then_some(true);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = crate::memgov::guarded(|| {
@@ -1348,6 +1369,7 @@ fn run_cluster(
                     false => J::Null,
                 },
                 unique,
+                views,
                 instead: p.instead.as_deref(),
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
