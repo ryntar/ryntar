@@ -503,6 +503,29 @@ pub struct Requested {
     pub fields: Vec<Arc<RuntimeField>>,
 }
 
+impl Requested {
+    /// Runtime fields are computed from `_source`: the search reads it, and it is dropped again if it is not wanted
+    /// (`false`).
+    pub fn keep_source(&self, body: &mut J) -> EsResult<bool> {
+        let keep = match body.get("_source") {
+            None | Some(J::Bool(true)) => true,
+            Some(J::Bool(false)) => false,
+            Some(_) if self.fields.is_empty() => true,
+            Some(_) => {
+                return Err(EsError::unsupported(
+                    "a [_source] filter together with runtime [fields]",
+                ))
+            }
+        };
+        if !self.fields.is_empty() {
+            if let Some(o) = body.as_object_mut() {
+                o.remove("_source");
+            }
+        }
+        Ok(keep)
+    }
+}
+
 /// Takes `runtime_mappings` out of a search body and rewrites the queries on its fields. Returns the
 /// fields `fields` asks for, to be filled in the hits from `_source`.
 pub fn rewrite(body: &mut J) -> EsResult<Requested> {

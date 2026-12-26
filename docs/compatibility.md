@@ -635,7 +635,7 @@ the time limit and the cancelling of a search reach into it. It is limited to 65
 (`script.max_size_in_bytes`). Scripts stored and pipelines made with versions before 1.4 keep running where they
 relied on what the reference refuses; the same script inline is refused.
 
-About 1,300 scripts and 400 requests were compared (`testdata/es_recorded_painless.jsonl`,
+About 1,300 scripts and 1,100 requests were compared (`testdata/es_recorded_painless.jsonl`,
 `testdata/es_recorded_script_requests.jsonl`). Different: the values of a range field cannot be read (the
 reference gives their binary form); a lone half of a surrogate pair becomes U+FFFD where a string is cut there; the order
 in which a comparator is asked; lists that are views or cannot be changed in Java are copies here

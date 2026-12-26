@@ -151,6 +151,16 @@ impl Parser {
         self.deeper()
     }
 
+    /// One of expressions beside each other: the highest of them counts for [`Parser::taller`], not all together.
+    /// `(before, top)`: what was counted before the first, and with the highest so far.
+    fn beside(&mut self, (before, top): (usize, &mut usize)) -> R<E> {
+        self.chained = before;
+        let e = self.expr()?;
+        *top = self.chained.max(*top);
+        self.chained = *top;
+        Ok(e)
+    }
+
     /// The place after the type that begins at `i`, if one does.
     fn past_type(&self, mut i: usize) -> Option<usize> {
         match self.t.get(i).map(|t| &t.t)? {
@@ -374,11 +384,12 @@ impl Parser {
         let at = self.at();
         let ty = self.type_to(named);
         let mut vars = Vec::new();
+        let (before, mut top) = (self.chained, self.chained);
         loop {
             let at = self.at();
             let name = self.name()?;
             let init = match self.eat("=") {
-                true => Some(self.expr()?),
+                true => Some(self.beside((before, &mut top))?),
                 false => None,
             };
             vars.push((at, name, init));
@@ -868,6 +879,7 @@ impl Parser {
     /// Arguments after an opening parenthesis.
     fn arguments(&mut self) -> R<Vec<E>> {
         let mut args = Vec::new();
+        let (before, mut top) = (self.chained, self.chained);
         if self.eat(")") {
             return Ok(args);
         }
@@ -893,7 +905,7 @@ impl Parser {
             } else if let Some(k) = self.reference() {
                 args.push(E { at, k });
             } else {
-                args.push(self.expr()?);
+                args.push(self.beside((before, &mut top))?);
             }
             if !self.eat(",") {
                 break;
@@ -939,20 +951,21 @@ impl Parser {
                     self.i += 2;
                     return is(Ek::Map(vec![]));
                 }
-                let first = self.expr()?;
+                let (before, mut top) = (self.chained, self.chained);
+                let first = self.beside((before, &mut top))?;
                 if self.eat(":") {
-                    let mut l = vec![(first, self.expr()?)];
+                    let mut l = vec![(first, self.beside((before, &mut top))?)];
                     while self.eat(",") {
-                        let k = self.expr()?;
+                        let k = self.beside((before, &mut top))?;
                         self.close(":")?;
-                        l.push((k, self.expr()?));
+                        l.push((k, self.beside((before, &mut top))?));
                     }
                     self.close("]")?;
                     return is(Ek::Map(l));
                 }
                 let mut l = vec![first];
                 while self.eat(",") {
-                    l.push(self.expr()?);
+                    l.push(self.beside((before, &mut top))?);
                 }
                 self.close("]")?;
                 is(Ek::List(l))
@@ -983,9 +996,10 @@ impl Parser {
                 if self.eat("]") {
                     self.close("{")?;
                     let mut l = Vec::new();
+                    let (before, mut top) = (self.chained, self.chained);
                     if !self.eat("}") {
                         loop {
-                            l.push(self.expr()?);
+                            l.push(self.beside((before, &mut top))?);
                             if !self.eat(",") {
                                 break;
                             }

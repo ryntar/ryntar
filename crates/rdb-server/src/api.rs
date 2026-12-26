@@ -4534,22 +4534,7 @@ impl Server {
                 o.insert("query".into(), json!({"match_none": {}}));
             }
         }
-        // runtime fields are computed from `_source`: it is read, and dropped again if not wanted
-        let keep_source = match body.get("_source") {
-            None | Some(J::Bool(true)) => true,
-            Some(J::Bool(false)) => false,
-            Some(_) if runtime.fields.is_empty() => true,
-            Some(_) => {
-                return Err(EsError::unsupported(
-                    "a [_source] filter together with runtime [fields]",
-                ))
-            }
-        };
-        if !runtime.fields.is_empty() {
-            if let Some(o) = body.as_object_mut() {
-                o.remove("_source");
-            }
-        }
+        let keep_source = runtime.keep_source(&mut body)?;
         if let Some(i) = idx {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, i, sg, false)?;

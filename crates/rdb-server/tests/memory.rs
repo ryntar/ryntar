@@ -804,7 +804,7 @@ fn histogram(t: &Target, with: Value, aggs: Value) {
 fn script(t: &Target, source: String) {
     t.few();
     let aggs = json!({"m": {"scripted_metric": {
-        "init_script": "", "map_script": "", "combine_script": source, "reduce_script": "return 1"}}});
+        "init_script": "state.x = 1", "map_script": "state.x = 1", "combine_script": source, "reduce_script": "return 1"}}});
     t.json("POST", "/few/_search", json!({"size": 0, "aggs": aggs}));
 }
 
@@ -2191,6 +2191,8 @@ const ATTACKS: &[Attack] = &[
             puts.join(",")
         );
         script(t, source.clone());
+        // (an update gives nothing back)
+        let source = source.replace(" return 1", "");
         t.json("POST", "/few/_update/1", json!({"script": {"source": source}}));
         let adds = "l.add(1);".repeat(500);
         script(
@@ -2205,6 +2207,60 @@ const ATTACKS: &[Attack] = &[
             );
         }
         t.ok("DELETE", "/few", json!({}));
+    }),
+    ("what a script makes with the classes of Java", |t| {
+        let n = t.n(20_000_000);
+        let long = format!("def b = new StringBuilder(); for (int i = 0; i < {}; i++) {{ b.append('ab cd,') }} String s = b.toString();", t.n(4_000_000));
+        for source in [
+            format!("def a = []; for (int i = 0; i < 100; i++) {{ a.add(new long[{n}]) }} return a.size()"),
+            format!("def a = new String[{n}]; for (int i = 0; i < a.length; i++) {{ a[i] = 't' + i }} return a.length"),
+            format!("return IntStream.range(0, {n}).mapToObj(x -> 'v' + x).collect(Collectors.toList()).size()"),
+            format!("return IntStream.range(0, {n}).boxed().collect(Collectors.groupingBy(x -> x)).size()"),
+            format!("return String.format('%{n}d|%{n}d|%{n}d', new def[] {{1, 2, 3}}).length()"),
+            format!("{long} return s.splitOnToken(',').length + / /.split(s).length"),
+            format!("{long} return /[a-c]/.matcher(s).replaceAll('$0$0$0$0$0$0$0$0').length()"),
+            format!("{long} def l = []; Matcher m = /./.matcher(s); while (m.find()) {{ l.add(m.group()) }} return l.size()"),
+            format!("{long} def l = []; for (c in s.toCharArray()) {{ l.add(String.valueOf(c)) }} return String.join(s, l).length()"),
+            format!("Function f = x -> x; for (int i = 0; i < {n}; i++) {{ Function g = f; f = x -> g }} return 1"),
+            format!("BigInteger b = BigInteger.valueOf(3).pow({n}); return b.toString().length()"),
+            format!("{long} return s.toUpperCase().equalsIgnoreCase(s) ? s.encodeBase64() : ''"),
+        ] {
+            script(t, source.clone());
+            t.json("POST", "/few/_search", json!({"script_fields": {"f": {"script": {"source": source}}}}));
+        }
+    }),
+    ("what scripts make of the rows of a segment", |t| {
+        let i = t.ix();
+        t.many_docs(
+            &i,
+            (0..t.n(200_000)).map(|n| (n.to_string(), json!({"n": n, "k": format!("k{n}")}))),
+        );
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        let long = "String s = doc['k.keyword'].value; for (int i = 0; i < 7; i++) { s += s } return s";
+        let many = |script: &str| -> Value {
+            let one = |k: usize| json!({"stats": {"script": {"source": script, "params": {"k": k}}}});
+            (0..90)
+                .map(|k| (format!("s{k}"), one(k)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let metric = |map: &str| {
+            json!({"m": {"scripted_metric": {"init_script": "state.s = new HashSet(); state.l = []", "map_script": map,
+            "combine_script": "return state", "reduce_script": "return states.size()"}}})
+        };
+        for aggs in [
+            many("doc['n'].value + params.k"),
+            json!({"t": {"terms": {"script": long}}, "c": {"cardinality": {"script": long}}}),
+            json!({"c": {"composite": {"size": 10_000, "sources": [{"a": {"terms": {"script": long}}}]}}}),
+            metric("state.s.add(doc['k.keyword'].value)"),
+            metric("state.l.add([doc['n'].value, doc['k.keyword'].value])"),
+            json!({"t": {"terms": {"field": "n", "size": 1000}, "aggs": metric("state.s.add(doc['n'].value)")}}),
+        ] {
+            t.json("POST", &format!("/{i}/_search"), json!({"size": 0, "aggs": aggs}));
+        }
+        let sort = json!({"_script": {"type": "string", "script": long}});
+        t.json("POST", &format!("/{i}/_search"), json!({"size": 1000, "sort": [sort]}));
+        t.wipe(&i);
     }),
     // --- ES|QL
     ("a column replaced again and again", |t| {
@@ -2978,7 +3034,7 @@ const ATTACKS: &[Attack] = &[
         t.few();
         for (more, times) in [(140, 5), (180, 5), (24, 24), (t.n(20_000), 5), (3, t.n(20_000))] {
             let level = format!("{})", "+1".repeat(more));
-            let source = format!("return {}1{}", "(".repeat(times), level.repeat(times));
+            let source = format!("def x = {}1{}", "(".repeat(times), level.repeat(times));
             let script = json!({"script": {"source": source}});
             t.json("POST", "/few/_update/1", script.clone());
             t.send(
@@ -3766,13 +3822,13 @@ const ATTACKS: &[Attack] = &[
     }),
     ("scripted metrics of many statements", |t| {
         t.few();
-        let long = ";".repeat(t.n(65_000));
+        let long = "state.x=1;".repeat(t.n(6_500));
         for from in [0, 100, 200] {
             let aggs = map(48, |i| {
                 let combine = format!("{long}return {}", from + i);
                 (
                     format!("m{i}"),
-                    json!({"scripted_metric": {"init_script": "", "map_script": "", "combine_script": combine, "reduce_script": "return 1"}}),
+                    json!({"scripted_metric": {"init_script": "state.x = 1", "map_script": "state.x = 1", "combine_script": combine, "reduce_script": "return 1"}}),
                 )
             });
             t.json("POST", "/few/_search", json!({"size": 0, "aggs": aggs}));

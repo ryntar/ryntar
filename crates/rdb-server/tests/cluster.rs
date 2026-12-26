@@ -1882,7 +1882,8 @@ fn scripts_run_on_all_nodes_alike() {
         })
         .collect();
     c.call(1, "POST", "/sc/_bulk?refresh=true", &docs);
-    let q = json!({"size": 5, "track_scores": true,
+    let q = json!({"size": 5, "track_scores": true, "fields": ["last"], "_source": false,
+        "aggs": {"last": {"terms": {"field": "last"}}},
         "runtime_mappings": {"last": {"type": "long", "script": "Matcher m = /-(\\d)/.matcher(doc['k'].value); if (m.find()) { emit(Integer.parseInt(m.group(1))) }"}},
         "query": {"bool": {
             "must": {"script_score": {"query": {"match_all": {}}, "script": "int twice(int x) { return x * 2 } return twice((int) doc['n'].value)"}},
@@ -1901,16 +1902,31 @@ fn scripts_run_on_all_nodes_alike() {
             (&json!("116"), &json!(232.0), &json!(["116"]), &json!([116, 232, 348])),
             "{r}"
         );
+        assert_eq!(
+            (&h[0]["fields"]["last"], &h[0]["_source"]),
+            (&json!([4]), &J::Null),
+            "{r}"
+        );
+        let last = &r["aggregations"]["last"]["buckets"];
+        // (60 / (1 - 4) is below nothing)
+        assert_eq!(
+            last,
+            &json!([{"key": 4, "doc_count": 17}, {"key": 1, "doc_count": 16}]),
+            "{r}"
+        );
         let (status, e) = c.try_call(n, "POST", "/sc/_search", &bad.to_string()).unwrap();
         let why = &e["error"]["failed_shards"][0]["reason"];
         assert_eq!((status, &why["type"]), (400, &json!("script_exception")), "{e}");
         assert!(
-            why["position"]["offset"].is_number() && why["script_stack"].is_array(),
+            why["position"]["offset"].is_number() && why["script_stack"].is_array() && why["caused_by"].is_object(),
             "{e}"
         );
         all.push((r["hits"].clone(), why["position"].clone()));
     }
     assert!(all.iter().all(|a| *a == all[0]));
+    let wrong = json!({"runtime_mappings": {"r": {"type": "long", "script": "emit("}}, "fields": ["r"]});
+    let (status, e) = c.try_call(1, "POST", "/sc/_search", &wrong.to_string()).unwrap();
+    assert_eq!((status, &e["status"]), (400, &json!(400)), "{e}");
     for n in 0..3 {
         let up = r#"{"script":{"source":"int[] a = new int[] {1, 2, params.x}; for (v in a) { ctx._source.n += v }","params":{"x":3}}}"#;
         c.call(n, "POST", &format!("/sc/_update/{}?refresh=true", n * 10), up);

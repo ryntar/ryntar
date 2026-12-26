@@ -1406,6 +1406,7 @@ impl Node {
                         e.extra.push((k.into(), x.clone()));
                     }
                 }
+                keep_place(&mut e, &v);
                 Err(e)
             }
             Err(e) => Err(EsError::new(
@@ -3388,6 +3389,18 @@ impl BulkDedupe {
     }
 }
 
+/// Where a script failed on the other node, and why: its answer has it beside the type and the reason.
+fn keep_place(e: &mut EsError, answer: &J) {
+    if e.typ != "script_exception" {
+        return;
+    }
+    for k in ["script_stack", "script", "lang", "position", "caused_by"] {
+        if let Some(x) = answer["error"].get(k) {
+            e.extra.push((k.into(), x.clone()));
+        }
+    }
+}
+
 /// What the node at `addr` answered.
 fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> {
     match r {
@@ -3405,6 +3418,7 @@ fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> 
                     .unwrap_or("node_not_connected_exception")
                     .into();
             }
+            keep_place(&mut e, &v);
             Err(e)
         }
         Err(e) => Err(EsError::new(
@@ -6325,6 +6339,17 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
+    // (from here on the body has the definitions in the form in which the shards read them)
+    let runtime = match crate::runtime::rewrite(&mut b) {
+        Ok(r) => r,
+        // (read on the shards in Elasticsearch: its errors are shard failures)
+        Err(e) if e.typ == "mapper_parsing_exception" => {
+            let list = n.server.cat().resolve(&within, true)?;
+            return Err(EsError::shard_failure(e, list.first().map_or("", |i| i.name.as_str())));
+        }
+        Err(e) => return Err(e),
+    };
+    let keep_source = runtime.keep_source(&mut b)?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -6447,6 +6472,10 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     };
     if let Some(p) = pit {
         out["pit_id"] = p["id"].clone();
+    }
+    if !runtime.fields.is_empty() {
+        let mapping_of = |name: &str| n.server.cat().indices.get(name).map(|i| i.mapping());
+        crate::runtime::fill_hits(&mut out, &runtime, &mapping_of, keep_source)?;
     }
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
     crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
