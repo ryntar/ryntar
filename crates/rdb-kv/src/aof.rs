@@ -281,13 +281,11 @@ impl Records {
                 // (the value of a `SET` stays as it is, others are taken apart)
                 let whole = args == 3 && out.first().is_some_and(|c| c == b"SET");
                 let need = if whole { len } else { len.saturating_mul(2) };
-                if (crate::refuse::left() as u64) < need {
-                    return Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        format!("there is no memory for a value of {len} bytes"),
-                    ));
-                }
-                crate::refuse::found(len as usize);
+                // (it waits a little: what the records before took is free, but may have been counted just before)
+                crate::refuse::fits(need as usize).map_err(|e| {
+                    let what = format!("there is no memory for a value of {len} bytes: {e}");
+                    io::Error::new(io::ErrorKind::OutOfMemory, what)
+                })?;
                 v.reserve_exact(len as usize);
             }
             let got = (&mut self.r).take(len).read_to_end(&mut v)? as u64;
