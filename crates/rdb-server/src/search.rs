@@ -4153,7 +4153,7 @@ pub fn search_with(
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
         // (an index of one request would leave a series of its own)
-        if !index.starts_with(crate::percolate::TEMP_PREFIX) {
+        if !crate::percolate::is_live(&index) {
             crate::obs::observe(
                 "search_shard_seconds",
                 &[("stage", "query"), ("index", &index), ("shard", &sh)],
@@ -4303,6 +4303,13 @@ pub fn search_with(
                     (_, true) => 400,
                     // (a Java exception out of a script)
                     _ if matches!(e.typ.as_str(), "class_cast_exception" | "null_pointer_exception") => 500,
+                    // (a scroll or a point in time that was closed, or whose time is over)
+                    _ if failures
+                        .iter()
+                        .all(|f| f["reason"]["type"] == "search_context_missing_exception") =>
+                    {
+                        404
+                    }
                     _ => 503,
                 },
                 "search_phase_execution_exception",

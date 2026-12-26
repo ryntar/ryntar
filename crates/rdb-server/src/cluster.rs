@@ -1136,6 +1136,8 @@ pub struct Node {
     all_know: AtomicBool,
     /// What they knew when they were asked last (1 at most while one was away), and when that was.
     asked_know: Mutex<Option<(Instant, u64)>>,
+    /// what each master said when it answered last, by address
+    said_know: Mutex<HashMap<String, u64>>,
     /// segments known to be in the object store: base → (ext, size, crc32) of its files (no re-reading to publish)
     uploaded: Mutex<HashMap<String, Vec<(String, u64, u32)>>>,
     shard_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
@@ -1330,6 +1332,7 @@ impl Node {
             copies: Mutex::new(HashMap::new()),
             all_know: AtomicBool::new(false),
             asked_know: Mutex::new(None),
+            said_know: Mutex::default(),
             in_place: Mutex::new(HashMap::new()),
             uploaded: Mutex::new(HashMap::new()),
             shard_locks: Mutex::new(HashMap::new()),
@@ -1639,24 +1642,25 @@ impl Node {
     }
 
     fn ask_masters(&self) -> u64 {
-        let (mut away, mut least) = (false, STATE_FORM);
-        for (_, addr) in &self.conf.masters {
+        let ask = |addr: &String| {
             let form = self
                 .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
                 .timeout(Duration::from_secs(2))
                 .call();
             match form.map(|r| r.into_string()) {
-                Ok(Ok(t)) => least = least.min(t.trim().parse().unwrap_or(0)),
+                Ok(Ok(t)) => Some(t.trim().parse().unwrap_or(0)),
                 // (it does not know the path. 5xx: it starts, or stops)
-                Err(ureq::Error::Status(400..=499, _)) => least = 0,
-                Ok(Err(_)) | Err(_) => away = true,
+                Err(ureq::Error::Status(400..=499, _)) => Some(0),
+                Ok(Err(_)) | Err(_) => None,
             }
-        }
+        };
+        let answers: Vec<(&String, Option<u64>)> = self.conf.masters.iter().map(|(_, a)| (a, ask(a))).collect();
+        let (away, least) = {
+            let mut said = self.said_know.lock().unwrap_or_else(|p| p.into_inner());
+            least_form(&answers, &mut said)
+        };
         self.all_know.store(!away && least >= STATE_FORM, Ordering::Relaxed);
-        match away {
-            true => least.min(1),
-            false => least,
-        }
+        least
     }
 
     /// Highest state version among masters (the leader knows the last committed one).
@@ -2983,6 +2987,27 @@ const WIRE: u64 = 2;
 /// for an index of the name (1.4).
 const STATE_FORM: u64 = 4;
 
+/// Whether a master is away, and the least form of all of them. One that is away is taken for one of form 1 at most
+/// ([`Node::masters_know`]), and for one of form 0 if it `said` so when it answered last: it is slow, or starts again, and
+/// has the log still to apply.
+fn least_form(answers: &[(&String, Option<u64>)], said: &mut HashMap<String, u64>) -> (bool, u64) {
+    let (mut away, mut least) = (false, STATE_FORM);
+    for (addr, form) in answers {
+        let form = match form {
+            Some(f) => {
+                said.insert(addr.to_string(), *f);
+                *f
+            }
+            None => {
+                away = true;
+                said.get(*addr).map_or(1, |f| 1.min(*f))
+            }
+        };
+        least = least.min(form);
+    }
+    (away, least)
+}
+
 fn other_wire(node: &str) -> EsError {
     EsError::new(
         503,
@@ -3343,6 +3368,16 @@ struct ShardCtx {
     keep_alive: Duration,
     /// of a scroll or a point in time, not of a search that is running
     held: bool,
+    /// the scroll it belongs to
+    scroll: Option<Scroll>,
+}
+
+/// A scroll, as each of its contexts knows it: what `_all` closes is found by this.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Scroll {
+    id: String,
+    /// who opened it ([`crate::scope::caller`])
+    owner: Option<String>,
 }
 
 /// Pinned shard snapshots of this data node. Bounded in number ([`util::MAX_SHARD_CONTEXTS`]) and in lifetime
@@ -3376,6 +3411,7 @@ impl CtxTable {
         snap: Arc<crate::index::ShardSnapshot>,
         keep_alive: Duration,
         hold: bool,
+        scroll: Option<Scroll>,
     ) -> EsResult<()> {
         let now = Instant::now();
         self.sweep(now, self.map.len() >= util::MAX_SHARD_CONTEXTS / 2);
@@ -3399,9 +3435,26 @@ impl CtxTable {
                 expires: now + keep_alive,
                 keep_alive,
                 held: hold,
+                scroll,
             },
         );
         Ok(())
+    }
+
+    /// Closes the scrolls of `owner`; their ids.
+    fn close_scrolls(&mut self, owner: Option<&str>) -> HashSet<String> {
+        let now = Instant::now();
+        let mut closed = HashSet::new();
+        self.map.retain(|_, c| match &c.scroll {
+            Some(s) if s.owner.as_deref() == owner => {
+                if c.expires > now {
+                    closed.insert(s.id.clone());
+                }
+                false
+            }
+            _ => true,
+        });
+        closed
     }
 
     /// The live context `id`, with its expiry pushed out by its keep-alive.
@@ -3838,10 +3891,15 @@ impl Node {
         let tok = util::new_id();
         // the fetch phase follows within the same request: a short-lived pin of the snapshot that was searched,
         // released by the coordinator when the search is over (`free_ctxs`), or expiring after 60 s
-        self.ctxs
-            .lock()
-            .map_err(err500)?
-            .insert(tok.clone(), index, shard, snap, Duration::from_secs(60), false)?;
+        self.ctxs.lock().map_err(err500)?.insert(
+            tok.clone(),
+            index,
+            shard,
+            snap,
+            Duration::from_secs(60),
+            false,
+            None,
+        )?;
         Ok((r, tok))
     }
 
@@ -3878,6 +3936,8 @@ impl Node {
         let sh = b["shard"].as_u64().unwrap_or(0) as u32;
         let ka = Duration::from_millis(b["keep_alive_ms"].as_u64().unwrap_or(60_000));
         let id = util::new_id();
+        // (none: a point in time, or a node of 1.3.2 asks)
+        let scroll = serde_json::from_value(b["scroll"].clone()).unwrap_or_default();
         let shard = i
             .shards
             .get(sh as usize)
@@ -3886,7 +3946,7 @@ impl Node {
         self.ctxs
             .lock()
             .map_err(err500)?
-            .insert(id.clone(), i, sh, sn, ka, true)?;
+            .insert(id.clone(), i, sh, sn, ka, true, scroll)?;
         Ok(id)
     }
 
@@ -3969,11 +4029,9 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     if parts.first() == Some(&"_snapshot") {
         return crate::snapshot::route(&n.server, req, parts);
     }
-    // the temporary index of a `percolate` query lives on the node that rewrites the query only
-    if parts
-        .first()
-        .is_some_and(|p| p.starts_with(crate::percolate::TEMP_PREFIX))
-    {
+    // the temporary index of a `percolate` query lives on the node that rewrites the query only (another index whose name
+    // begins like that is one of the cluster)
+    if parts.first().is_some_and(|p| crate::percolate::is_live(p)) {
         return None;
     }
     let m = req.method.as_str();
@@ -4193,6 +4251,13 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", ["_internal", "ctx", "open"]) => n.open_ctx(&body(req)).and_then(|id| ok(json!({"id": id}))),
         ("POST", ["_internal", "ctx", "close"]) => {
             let b = body(req);
+            if b["scrolls"] == true {
+                let closed = match n.ctxs.lock() {
+                    Ok(mut m) => m.close_scrolls(b["owner"].as_str()),
+                    Err(_) => HashSet::new(),
+                };
+                return Some(ok(json!({ "closed": closed })));
+            }
             let removed = n
                 .ctxs
                 .lock()
@@ -6520,7 +6585,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let mut out = if let Some(ka) = scroll {
         // scroll: pin shard snapshots and return the first page
         let ms = ka.as_millis() as u64;
-        let pinned = &opened.insert(pin(n, shards, ms)?).shards;
+        let pinned = &opened.insert(pin(n, shards, ms, true)?).shards;
         let mut exec = Remote {
             node: n,
             shards: pinned.iter().map(|x| x.clone_rs()).collect(),
@@ -7000,8 +7065,12 @@ impl Drop for Pinned<'_> {
     }
 }
 
-/// Open a context on a single copy of each shard.
-fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Pinned<'_>> {
+/// Open a context on a single copy of each shard; `scroll`: for a scroll of the caller, not for a point in time.
+fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<'_>> {
+    let scroll = scroll.then(|| Scroll {
+        id: util::new_id(),
+        owner: crate::scope::caller().map(String::from),
+    });
     let mut out = Pinned {
         node: n,
         shards: Vec::with_capacity(shards.len()),
@@ -7012,7 +7081,7 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64) -> EsResult<Pinned<'_>> {
             if let Ok(v) = n.post(
                 &addr,
                 "/_internal/ctx/open",
-                &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms}),
+                &json!({"uuid": rs.uuid, "shard": rs.shard, "keep_alive_ms": ms, "scroll": scroll}),
             ) {
                 rs.ctx = Some((c, v["id"].as_str().unwrap_or("").into()));
                 return Ok(rs);
@@ -7131,7 +7200,7 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
         )
     })?;
     let ms = util::parse_keep_alive(ka)?.as_millis() as u64;
-    let pinned = pin(n, n.rshards(idx, req)?, ms)?;
+    let pinned = pin(n, n.rshards(idx, req)?, ms, false)?;
     let shards = &pinned.shards;
     let k = shards.len();
     let context = match n.server.cat().alias_filter(idx) {
@@ -7270,6 +7339,21 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
     ok(crate::api::with_took_first(out, t0))
 }
 
+/// Closes the scrolls of the caller on every node. (On one of 1.3.2 they stay until they expire.)
+fn close_all_scrolls(n: &Node) -> usize {
+    let what = json!({"scrolls": true, "owner": crate::scope::caller()});
+    let state = n.sm.get();
+    let nodes = state.nodes.values().filter(|x| x.alive && x.data).map(|x| &x.addr);
+    let close = |addr: &String| n.post(addr, "/_internal/ctx/close", &what);
+    // (a scroll has contexts on several nodes)
+    let closed: HashSet<String> = beside(nodes.collect(), "scrolls were not closed", close)
+        .into_iter()
+        .filter_map(|r| serde_json::from_value::<Vec<String>>(r.ok()?["closed"].take()).ok())
+        .flatten()
+        .collect();
+    closed.len()
+}
+
 fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> {
     let ids = crate::api::clear_scroll_ids(req, path_id)?;
     for id in &ids {
@@ -7280,6 +7364,9 @@ fn clear_scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Resp
         }
     }
     let mut freed = 0;
+    if ids.iter().any(|id| id == "_all") {
+        freed = close_all_scrolls(n);
+    }
     for id in &ids {
         if let Ok(st) = decode_scroll(id) {
             if close_ctxs(n, &decode_rs(&st["ctx"])) > 0 {
@@ -7471,6 +7558,86 @@ mod tests {
         let old = json!({"op": "settings_update", "names": ["x"], "update": changes[6]});
         apply_cmd(&mut s, &old);
         assert_eq!(s.indices["x"].settings_updates.len(), 6);
+    }
+
+    /// A master that is away does not hold the others back for good, but one that was known to be old is old still.
+    #[test]
+    fn a_master_that_is_away_is_what_it_was() {
+        let (a, b) = ("a:1".to_string(), "b:1".to_string());
+        let mut said = HashMap::new();
+        let now = STATE_FORM;
+        let mut ask = |x: Option<u64>, y: Option<u64>| least_form(&[(&a, x), (&b, y)], &mut said);
+        assert_eq!(ask(Some(now), None), (true, 1));
+        assert_eq!(ask(Some(now), Some(0)), (false, 0));
+        assert_eq!(ask(Some(now), None), (true, 0));
+        assert_eq!(ask(Some(now), Some(now)), (false, now));
+        assert_eq!(ask(None, Some(now)), (true, 1));
+    }
+
+    /// Every node has a copy of a shard that lost its primary: one of them becomes it, as a new copy of a new term.
+    #[test]
+    fn a_shard_whose_nodes_all_have_a_copy_gets_a_primary() {
+        let mut s = state_with_shard();
+        Arc::make_mut(s.indices.get_mut("x").unwrap()).replicas = 2;
+        let on = ["a", "b", "c"].map(String::from);
+        let was = Routing {
+            primary: None,
+            replicas: on.to_vec(),
+            // (none has started: that one would have been promoted when the primary went)
+            started: vec![],
+            term: 4,
+            published: true,
+            alloc: on.iter().cloned().zip(1..).collect(),
+        };
+        Arc::make_mut(s.indices.get_mut("x").unwrap()).routing[0] = was.clone();
+        let out = allocate(&s);
+        let [(_, _, 0, old, new)] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(*old, was);
+        let p = new.primary.clone().expect("a primary");
+        assert_eq!((new.term, new.replicas.len(), new.is_started(&p)), (5, 2, false));
+        assert!(!new.replicas.contains(&p));
+        for n in &on {
+            assert_eq!(new.alloc[n] != was.alloc[n], *n == p, "{n}: {new:?}");
+        }
+        assert_ne!(run_to_fixed_point(&mut s, 20), usize::MAX);
+        assert_eq!(s.health(None).0, "green");
+    }
+
+    /// Scrolls and points in time do not take the places of the searches, and a scroll is closed by who opened it.
+    #[test]
+    fn held_contexts_leave_room_for_searches() {
+        let s = crate::oracle::server();
+        let (st, r) = s.call("PUT", "/i", vec![], &J::Null);
+        assert_eq!(st, 200, "{r}");
+        let i = s.cat().indices["i"].clone();
+        let mut t = CtxTable::new();
+        let mut n = 0;
+        let mut put = |t: &mut CtxTable, hold: bool, of: Option<(&str, &str)>| {
+            n += 1;
+            let snap = i.shards[0].snapshot();
+            let of = of.map(|(id, owner)| Scroll {
+                id: id.into(),
+                owner: Some(owner.into()),
+            });
+            t.insert(format!("c{n}"), i.clone(), 0, snap, Duration::from_secs(600), hold, of)
+        };
+        const HALF: usize = util::MAX_SHARD_CONTEXTS / 2;
+        for k in 0..HALF {
+            let of = [Some(("s1", "u")), Some(("s2", "u")), Some(("s3", "w")), None][k % 4];
+            put(&mut t, true, of).unwrap();
+        }
+        assert!(put(&mut t, true, None).is_err(), "the half of the held ones is full");
+        for _ in 0..HALF {
+            put(&mut t, false, None).unwrap();
+        }
+        assert!(put(&mut t, false, None).is_err(), "the table is full");
+        assert!(t.close_scrolls(None).is_empty());
+        let closed = t.close_scrolls(Some("u"));
+        assert_eq!(closed, HashSet::from(["s1".into(), "s2".into()]));
+        assert_eq!(t.map.len(), 2 * HALF - HALF / 2);
+        put(&mut t, true, None).unwrap();
     }
 
     /// A state that comes whole shares with the one before what is the same.
