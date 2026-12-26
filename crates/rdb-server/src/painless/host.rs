@@ -99,13 +99,17 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         }
         "decayGeoLinear" | "decayGeoExp" | "decayGeoGauss" => {
             let len = |i: usize| -> EsResult<f64> {
-                let s = a[i].text()?;
-                crate::geo::parse_distance(&J::String(s.clone()))
-                    .ok_or_else(|| wrong(format!("failed to parse [{s}] as a distance")))
+                let s = J::String(a[i].text()?);
+                crate::geo::parse_distance(&s).ok_or_else(|| {
+                    let number = s.as_str().map_or("", |s| crate::geo::split_distance(s).0);
+                    let why = match number {
+                        "" => "empty String".to_string(),
+                        n => format!("For input string: \"{n}\""),
+                    };
+                    thrown("number_format_exception", why)
+                })
             };
-            let s = a[0].text()?;
-            let from = crate::geo::parse_point(&J::String(s.clone()))
-                .ok_or_else(|| wrong(format!("failed to parse [{s}] as a point")))?;
+            let from = origin(&a[0].text()?)?;
             let V::Map(at) = &a[4] else { return Err(coll::null()) };
             let at = point(&at.borrow()).ok_or_else(coll::null)?;
             let d = crate::geo::haversine_m(from.0, from.1, at.0, at.1) - len(2)?;
@@ -137,6 +141,57 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             None => return Err(EsError::unsupported(format!("[{name}] in a script"))),
         },
     })
+}
+
+/// The origin of a geo decay function, as (lat, lon): stricter than a point of a document.
+pub(crate) fn origin(s: &str) -> EsResult<(f64, f64)> {
+    // (an exception of Elasticsearch, not of Java: it is the root of the failure)
+    let refused = |why: String, cause: Option<(&str, String)>| {
+        let mut e = thrown("parse_exception", why);
+        if let Some((typ, why)) = cause {
+            e.extra
+                .push(("caused_by".into(), serde_json::json!({"type": typ, "reason": why})));
+        }
+        e.inner = Some(Box::new(e.clone()));
+        e
+    };
+    let point = || crate::geo::parse_point(&J::String(s.to_string()));
+    if s.to_uppercase().contains("POINT") {
+        return point().ok_or_else(|| refused("Invalid WKT format".into(), None));
+    }
+    if !s.contains(',') {
+        let (cell, len) = crate::geo::geohash_parse(s)
+            .map_err(|why| refused(why.clone(), Some(("illegal_argument_exception", why))))?;
+        let (lat, _, lon, _) = crate::geo::geohash_rect(cell, len);
+        return Ok((lat, lon));
+    }
+    // (`String.split` leaves out what is empty at the end)
+    let mut parts: Vec<&str> = s.split(',').collect();
+    while parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    if parts.len() > 3 {
+        let why = format!(
+            "failed to parse [{s}], expected 2 or 3 coordinates but found: [{}]",
+            parts.len()
+        );
+        return Err(refused(why, None));
+    }
+    let number = |i: usize, what: &str| -> EsResult<f64> {
+        let Some(p) = parts.get(i) else {
+            let why = format!("Index {i} out of bounds for length {}", parts.len());
+            return Err(thrown("array_index_out_of_bounds_exception", why));
+        };
+        crate::util_fmt::parse_java_double(p.trim()).ok_or_else(|| refused(format!("{what} must be a number"), None))
+    };
+    let at = (number(0, "latitude")?, number(1, "longitude")?);
+    if parts.len() == 3 {
+        let z = crate::util_fmt::java_double_string(number(2, "altitude")?);
+        let why = "Exception parsing coordinates: found Z value";
+        let why = format!("{why} [{z}] but [ignore_z_value] parameter is [false]");
+        return Err(refused(why, None));
+    }
+    Ok(at)
 }
 
 /// The curve of a decay function `distance` from the origin.

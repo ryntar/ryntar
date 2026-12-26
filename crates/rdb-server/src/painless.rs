@@ -48,7 +48,7 @@ pub use context::Context;
 pub use fault::thrown;
 pub use frozen::{written, Frozen};
 pub use held::{Holds, Kind, Known, Shared, Watch};
-pub(crate) use host::decayed;
+pub(crate) use host::{decayed, origin};
 pub use host::{of_field, point_of, vector_value};
 pub use num::float_text;
 pub use run::Room;

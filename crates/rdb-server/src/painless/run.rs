@@ -1200,7 +1200,9 @@ impl Program {
         if at == UNKNOWN {
             frames.push("<<< unknown portion of script >>>");
         }
+        let root = e.inner.take();
         let mut e = script_error("runtime error", &self.src, cause, &frames, place);
+        e.inner = root;
         // (what [`lib::explained`] says of a value)
         e.extra.splice(0..0, told);
         e

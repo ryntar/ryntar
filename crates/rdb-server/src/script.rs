@@ -1537,7 +1537,7 @@ fn geo_decay_consts(args: &[E; 4], p: &HashMap<String, Val>, doc: &dyn DocView) 
         }
     };
     let (lat, lon) = match ev(&args[0], p, doc)? {
-        Val::Str(s) => crate::geo::parse_point(&J::String(s)).ok_or_else(|| bad("origin"))?,
+        Val::Str(s) => crate::painless::origin(&s)?,
         _ => return Err(bad("origin")),
     };
     let scale = meters(ev(&args[1], p, doc)?, "scale")?;
@@ -1773,7 +1773,7 @@ impl Quick<'_> {
                         _ => None,
                     };
                     let meters = |e: &E| crate::geo::parse_distance(&J::String(text(e)?));
-                    let (lat, lon) = crate::geo::parse_point(&J::String(text(a)?))?;
+                    let (lat, lon) = crate::painless::origin(&text(a)?).ok()?;
                     let (F::C(decay), _) = sub(d)? else { return None };
                     let c = GeoDecayConsts {
                         lat,

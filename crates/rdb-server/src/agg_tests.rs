@@ -1758,3 +1758,62 @@ fn a_script_that_is_over_holds_no_segment() {
     }
     panic!("{} still hold a segment", held());
 }
+
+/// The origin of a geo decay function, as Elasticsearch 9.5.7 reads it, in every way a script is run.
+#[test]
+fn the_origin_of_a_decay_is_a_point() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /og",
+        r#"{"mappings":{"properties":{"g":{"type":"geo_point"}}}}"#,
+    );
+    good(&s, "PUT /og/_doc/1?refresh=true", r#"{"g":[4,52]}"#);
+    let parse = |why: &str| ("parse_exception", why.to_string());
+    let long = "Exception parsing coordinates: found Z value [3.0] but [ignore_z_value] parameter is [false]";
+    let wrong = [
+        ("no", "200km", parse("unsupported symbol [o] in geohash [no]")),
+        ("U1", "200km", parse("unsupported symbol [U] in geohash [U1]")),
+        ("", "200km", parse("empty geohash")),
+        ("a,b", "200km", parse("latitude must be a number")),
+        ("1, x", "200km", parse("longitude must be a number")),
+        ("1,2,3", "200km", parse(long)),
+        ("POINT(1", "200km", parse("Invalid WKT format")),
+        ("1,", "200km", ("script_exception", "runtime error".into())),
+        ("1,2", "5furlong", ("script_exception", "runtime error".into())),
+    ];
+    let ask = |origin: &str, scale: &str, more: &str| {
+        let src = format!("{more} return decayGeoGauss(params.o, params.s, '0km', 0.5, doc['g'].value)");
+        let sc = json!({"source": src, "params": {"o": origin, "s": scale}});
+        let q = json!({"query": {"script_score": {"query": {"match_all": {}}, "script": sc}}});
+        call(&s, "POST /og/_search", &q.to_string())
+    };
+    for more in ["", "for (int i = 0; i < 1; i++) { }"] {
+        for (origin, scale, (typ, why)) in &wrong {
+            let (status, r) = ask(origin, scale, more);
+            let root = &r["error"]["root_cause"][0];
+            assert_eq!(
+                (status, &root["type"], &root["reason"]),
+                (400, &json!(typ), &json!(why)),
+                "{origin} {r}"
+            );
+            assert_eq!(
+                r["error"]["failed_shards"][0]["reason"]["type"],
+                json!("script_exception"),
+                "{r}"
+            );
+        }
+        // (a geohash longer than twelve is read as far as that)
+        for (origin, score) in [
+            ("u1", 0.17485365),
+            ("u173zq37x014x", 0.9104095),
+            ("91,0", 0.0),
+            ("POINT(1 2)", 0.0),
+        ] {
+            let (status, r) = ask(origin, "200km", more);
+            let got = r["hits"]["hits"][0]["_score"].as_f64().unwrap_or(-1.0);
+            assert!(status == 200 && (got - score).abs() < 1e-7, "{origin} {r}");
+        }
+    }
+}

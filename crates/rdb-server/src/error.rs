@@ -498,6 +498,8 @@ impl EsError {
         }
         let mut root = match (&self.inner, std::ptr::eq(deepest, self)) {
             (_, false) => deepest.cause(),
+            // (a script that ended by an exception of Elasticsearch has that one as its root)
+            (Some(i), true) if i.typ == "script_exception" => i.inner.as_ref().unwrap_or(i).cause(),
             (Some(i), true) => i.cause(),
             (None, true) => cause.clone(),
         };
