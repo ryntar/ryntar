@@ -255,18 +255,17 @@ fn page_as_written(srv: &Server, method: &str, path: &str, query: Vec<(String, S
 
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path. `as_written`: a `_source` is the
-/// text it was sent as (see [`crate::util::raw_json`]).
+/// text it was sent as (see [`crate::util::raw_json`]). `search` has the `size` of a page.
 pub(crate) fn scan(
     srv: &Server,
     index: &str,
     which: &[(String, String)],
     mut search: J,
-    size: usize,
     as_written: bool,
     takes: impl Fn(&J) -> bool,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
 ) -> EsResult<()> {
-    search["size"] = json!(size);
+    let size = search["size"].as_u64().unwrap_or(0) as usize;
     search["sort"] = json!(["_doc"]);
     search["seq_no_primary_term"] = json!(true);
     search["version"] = json!(true);
@@ -540,8 +539,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({"query": query, "_source": false}),
-        o.batch,
+        json!({"query": query, "_source": false, "size": o.batch}),
         false,
         |h| o.takes(h),
         |hits| {
@@ -584,8 +582,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({ "query": query }),
-        o.batch,
+        json!({"query": query, "size": o.batch}),
         false,
         takes,
         |hits| {
@@ -727,7 +724,8 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let mut s = Stats::default();
     let mut seen = 0u64;
     let takes = |h: &J| o.takes(h);
-    let ended = scan(srv, &from, &[], search, o.batch, false, takes, |hits| {
+    search["size"] = json!(o.batch);
+    let ended = scan(srv, &from, &[], search, false, takes, |hits| {
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;

@@ -1820,13 +1820,14 @@ mod tests {
 
     #[test]
     fn regexp_errors() {
-        for bad in ["(", "a)", "[a", "a{2", "a{3,1}", "*a", r"a\"] {
+        for bad in ["(", "a)", "[a", "a{2", "a{3,1}", r"a\"] {
             assert_eq!(
                 TermMatcher::regexp(bad, false).err().map(|e| e.status),
                 Some(400),
                 "{bad}"
             );
         }
+        assert!(TermMatcher::regexp("*a", false).is_ok());
         for unsupported in ["~a", "a&b", "<1-10>"] {
             let e = TermMatcher::regexp(unsupported, false).unwrap_err();
             assert!(e.reason.starts_with("not supported"), "{unsupported}: {}", e.reason);

@@ -5578,7 +5578,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                 (_, true) => J::Bool(false),
                 _ => json!(names),
             };
-            let mut search = json!({"query": query, "_source": source});
+            let mut search = json!({"query": query, "_source": source, "size": PAGE});
             if wanted("_version") {
                 search["version"] = J::Bool(true);
             }
@@ -5588,7 +5588,6 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                 index,
                 &[],
                 search,
-                PAGE,
                 whole,
                 |_| true,
                 |hits| {
