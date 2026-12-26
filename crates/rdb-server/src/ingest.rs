@@ -3273,7 +3273,6 @@ fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i
             let (seconds, nanos) = (part(1, 16)?, part(16, 24)?);
             Some(seconds.checked_mul(1000)? - 10_000 + nanos / 1_000_000)
         }
-        "ISO8601" if s.contains(' ') => None,
         "ISO8601" => crate::datemath::parse_date(&s, "strict_date_optional_time", zone),
         f => crate::datemath::parse_date(&s, f, zone),
     })

@@ -529,6 +529,39 @@ fn check_similarity(name: &str, value: &J) -> EsResult<()> {
     )))
 }
 
+/// What a settings request changes in which of the indices: all of it in all of them, or with `preserve_existing` only
+/// what an index has no value of.
+pub(crate) fn to_change(
+    req: &crate::http::Request,
+    settings: &J,
+    indices: &[rdb_common::sync::Arc<crate::index::Index>],
+) -> EsResult<Vec<(J, Vec<rdb_common::sync::Arc<crate::index::Index>>)>> {
+    if !req.flag("preserve_existing") {
+        return Ok(vec![(settings.clone(), indices.to_vec())]);
+    }
+    let flat = by_name(settings);
+    let mut out: Vec<(J, Vec<_>)> = Vec::new();
+    for i in indices {
+        let now = i.settings.read().map_err(|_| EsError::illegal("settings"))?.clone();
+        // (every index has a number of replicas; a removal has nothing to remove or must not)
+        let missing = |(k, v): &(&String, &J)| {
+            !v.is_null() && k.as_str() != "index.number_of_replicas" && now.raw.get(k.as_str()).is_none()
+        };
+        let new: serde_json::Map<String, J> = flat
+            .iter()
+            .filter(missing)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let new = J::Object(new);
+        match out.iter_mut().find(|(of, _)| *of == new) {
+            Some((_, l)) => l.push(i.clone()),
+            None => out.push((new, vec![i.clone()])),
+        }
+    }
+    out.retain(|(new, _)| new.as_object().is_some_and(|o| !o.is_empty()));
+    Ok(out)
+}
+
 /// Checks a change of the settings of these indices. `reopen`: as if they were closed for it.
 pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate::index::Index>]) -> EsResult<()> {
     let flat = by_name(settings);

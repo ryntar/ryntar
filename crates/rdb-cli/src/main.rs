@@ -1,7 +1,7 @@
 //! `ryntar` — node launcher and utility commands.
 use rdb_common::config::{self, Config};
 use rdb_common::log::{Level, Module};
-use rdb_common::metrics::METRICS;
+use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,6 +32,7 @@ fn write_metrics(cfg: &Config) {
     if let Some(p) = &cfg.metrics_path {
         let mut out = String::new();
         METRICS.render_prometheus(&mut out);
+        TABLES.render_prometheus(&mut out);
         let tmp = p.with_extension("tmp");
         if std::fs::write(&tmp, out)
             .and_then(|_| std::fs::rename(&tmp, p))
@@ -99,21 +100,48 @@ fn run() -> Result<()> {
     }
     let cfg = Config::load(&cli, &env)?;
     cfg.apply_logging();
+    let load = ["table", "rows", "doubles", "batch-rows"];
+    let (valued, switches): (Vec<&str>, &[&str]) = match cmd.as_str() {
+        "gen" => (
+            [&load[..], &["shards", "loaders", "max-segments"]].concat(),
+            &["compact"],
+        ),
+        "bench" => (
+            vec![
+                "table",
+                "iters",
+                "cold-iters",
+                "params",
+                "conc-secs",
+                "only",
+                "result-cache",
+                "json",
+            ],
+            &[],
+        ),
+        "export" => (vec!["rows", "doubles"], &["header"]),
+        "e2e" => (load.to_vec(), &[]),
+        "compact" => (vec!["table"], &[]),
+        "config" | "serve" | "hwprobe" => (vec![], &[]),
+        other => {
+            return Err(Error::InvalidArgument(format!(
+                "unknown command '{other}'; see ryntar help"
+            )))
+        }
+    };
+    let flags = tools::Flags::parse(&cli.rest, &valued, switches)?;
     match cmd.as_str() {
         "config" => {
             print!("{}", cfg.to_toml());
             Ok(())
         }
         "serve" => serve(&cli, &env, cfg),
-        "gen" => tools::gen(&cfg, &tools::Flags(cli.rest)),
-        "bench" => tools::bench(&cfg, &tools::Flags(cli.rest)),
-        "export" => tools::export(&cfg, &tools::Flags(cli.rest)),
-        "e2e" => tools::e2e(&cfg, &tools::Flags(cli.rest)),
+        "gen" => tools::gen(&cfg, &flags),
+        "bench" => tools::bench(&cfg, &flags),
+        "export" => tools::export(&cfg, &flags),
+        "e2e" => tools::e2e(&cfg, &flags),
         "hwprobe" => hw::probe(&cfg.data_dir),
-        "compact" => tools::compact(&cfg, &tools::Flags(cli.rest)),
-        other => Err(Error::InvalidArgument(format!(
-            "unknown command '{other}'; see ryntar help"
-        ))),
+        _ => tools::compact(&cfg, &flags),
     }
 }
 

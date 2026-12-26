@@ -129,12 +129,14 @@ fn count(o: &Map<String, J>, key: &str, default: usize) -> EsResult<usize> {
 }
 
 /// Runs the suggesters of `suggest` over `index` and returns the `suggest` section of the response.
-/// `source` is the `_source` option of the request: the options show the source as the hits would.
+/// `source` is the `_source` option of the request: the options show the source as the hits would. `params`: those of
+/// its URL.
 pub fn run(
     srv: &Server,
     index: &str,
     suggest: &J,
     source: Option<&J>,
+    params: &[(String, String)],
     targets: &[crate::search::Target],
 ) -> EsResult<J> {
     let o = suggest
@@ -156,7 +158,7 @@ pub fn run(
         }
         let entry = if let Some(c) = d.get("completion") {
             let text = text.ok_or_else(|| EsError::illegal("[prefix] is required for a completion suggestion"))?;
-            completion(srv, index, text, c, source)?
+            completion(srv, index, text, c, source, params)?
         } else if let Some(t) = d.get("term") {
             let text = text.ok_or_else(|| EsError::illegal("[text] is required for a term suggestion"))?;
             return_entries(&mut out, name, term(text, t, targets)?);
@@ -173,7 +175,14 @@ pub fn run(
     Ok(J::Object(out))
 }
 
-fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) -> EsResult<J> {
+fn completion(
+    srv: &Server,
+    index: &str,
+    text: &str,
+    c: &J,
+    source: Option<&J>,
+    params: &[(String, String)],
+) -> EsResult<J> {
     let field = c
         .get("field")
         .and_then(|x| x.as_str())
@@ -202,9 +211,16 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     }
     let skip_dups = c.get("skip_duplicates").and_then(|x| x.as_bool()).unwrap_or(false);
     let prefix = analyze(text);
-    let found = crate::join::search_in(
+    // (the shards the request goes to)
+    let shards: Vec<(String, String)> = params
+        .iter()
+        .filter(|(k, _)| k == "routing" || k == "preference")
+        .cloned()
+        .collect();
+    let found = crate::join::search_wide_with(
         srv,
         index,
+        shards.clone(),
         json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001}),
     )?;
     // options are ranked by weight over the hits read here: past 10000 matches the best ones could be missed
@@ -216,9 +232,10 @@ fn completion(srv: &Server, index: &str, text: &str, c: &J, source: Option<&J>) 
     // the source shown, filtered as the request asks
     let shown = match source {
         None => None,
-        Some(f) => Some(crate::join::search_in(
+        Some(f) => Some(crate::join::search_wide_with(
             srv,
             index,
+            shards,
             json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
         )?),
     };
@@ -285,41 +302,65 @@ fn return_entries(out: &mut Map<String, J>, name: &str, entries: Vec<J>) {
     out.insert(name.to_string(), J::Array(entries));
 }
 
-/// Whether [`edits`] of two different words is at most `max`; `rows` is room for the last three rows of its table.
-fn within(a: &[char], b: &[char], max: usize, rows: &mut [Vec<usize>; 3]) -> bool {
-    if a == b || a.len().abs_diff(b.len()) > max {
-        return false;
-    }
-    let far = max + 1;
-    for r in rows.iter_mut() {
-        r.clear();
-        r.resize(b.len() + 1, far);
-    }
-    for (j, x) in rows[0].iter_mut().enumerate() {
-        *x = j.min(far);
-    }
-    for i in 1..=a.len() {
-        // (cells further than `max` from the diagonal cannot be within it)
-        let (lo, hi) = (i.saturating_sub(max).max(1), (i + max).min(b.len()));
-        let (cur, one, two) = (i % 3, (i + 2) % 3, (i + 1) % 3);
-        rows[cur][lo - 1] = if lo == 1 { i.min(far) } else { far };
-        let mut least = rows[cur][lo - 1];
-        for j in lo..=hi {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            let above = if j < i + max { rows[one][j] } else { far };
-            let mut d = (above + 1).min(rows[cur][j - 1] + 1).min(rows[one][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d = d.min(rows[two][j - 2] + 1);
-            }
-            rows[cur][j] = d.min(far);
-            least = least.min(d);
+/// Finds the terms of a dictionary within `max` [`edits`] of a word. The terms come in order, so a term goes on with the
+/// table of the one before from where the two differ, and those that begin with what is too far already are not looked
+/// at.
+struct Near<'w> {
+    word: &'w [char],
+    max: usize,
+    /// the characters the rows are of
+    term: Vec<char>,
+    /// the rows of the table, one after another: the first is that of no character
+    rows: Vec<usize>,
+    /// where all distances are too large
+    dead: Vec<u8>,
+}
+
+impl<'w> Near<'w> {
+    fn new(word: &'w [char], max: usize) -> Near<'w> {
+        Near {
+            word,
+            max,
+            term: Vec::new(),
+            rows: (0..=word.len()).collect(),
+            dead: Vec::new(),
         }
-        // (a transposition reaches over one row)
-        if least > max && rows[one].iter().all(|d| *d > max) {
+    }
+
+    /// Whether `term` is another word no more than `max` away.
+    fn holds(&mut self, term: &str) -> bool {
+        if !self.dead.is_empty() && term.as_bytes().starts_with(&self.dead) {
             return false;
         }
+        self.dead.clear();
+        let (w, wide) = (self.word, self.word.len() + 1);
+        let same = term.chars().zip(&self.term).take_while(|(a, b)| a == *b).count();
+        self.term.truncate(same);
+        self.rows.truncate((same + 1) * wide);
+        for (at, c) in term.char_indices().skip(same) {
+            self.term.push(c);
+            let i = self.term.len();
+            self.rows.push(i);
+            let (one, mut least) = ((i - 1) * wide, i);
+            for j in 1..wide {
+                let r = &self.rows;
+                let cost = usize::from(c != w[j - 1]);
+                let mut d = (r[one + j] + 1).min(r[r.len() - 1] + 1).min(r[one + j - 1] + cost);
+                if i > 1 && j > 1 && c == w[j - 2] && self.term[i - 2] == w[j - 1] {
+                    d = d.min(r[one - wide + j - 2] + 1);
+                }
+                self.rows.push(d);
+                least = least.min(d);
+            }
+            // (a transposition reaches over one row)
+            if least > self.max && self.rows[one..one + wide].iter().all(|d| *d >= self.max) {
+                self.dead.extend_from_slice(&term.as_bytes()[..at + c.len_utf8()]);
+                return false;
+            }
+        }
+        let d = self.rows[self.rows.len() - 1];
+        d > 0 && d <= self.max
     }
-    rows[a.len() % 3][b.len()] <= max
 }
 
 /// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
@@ -469,24 +510,17 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
             let prefix: String = word[..prefix_len].iter().collect();
             let mut cands: crate::btree::BTreeMap<String, u64> = crate::btree::BTreeMap::new();
-            let mut rows = Default::default();
             for (st, tf) in &segs {
-                for (i, cand) in tf.prefix(&prefix) {
-                    if cand == tok.term {
-                        continue;
+                let mut near = Near::new(&word, max_edits);
+                tf.each_prefixed(&prefix, |i, cand| {
+                    if near.holds(cand) {
+                        let n = live_freq(i, st, tf)?;
+                        if n > 0 {
+                            *cands.entry(cand.to_string()).or_default() += n;
+                        }
                     }
-                    let c: Vec<char> = cand.chars().collect();
-                    if c.len().abs_diff(word.len()) > max_edits || c.len() < prefix_len {
-                        continue;
-                    }
-                    if !cands.contains_key(&cand) && !within(&word, &c, max_edits, &mut rows) {
-                        continue;
-                    }
-                    let n = live_freq(i, st, tf)?;
-                    if n > 0 {
-                        *cands.entry(cand).or_default() += n;
-                    }
-                }
+                    Ok(())
+                })?;
             }
             for (cand, freq) in cands {
                 if (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
@@ -605,7 +639,7 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
 }
 
 #[test]
-fn within_agrees_with_the_whole_table() {
+fn near_agrees_with_the_whole_table() {
     let mut words = vec![Vec::new()];
     for n in 0..5 {
         let more: Vec<Vec<char>> = words
@@ -615,12 +649,14 @@ fn within_agrees_with_the_whole_table() {
             .collect();
         words.extend(more);
     }
-    let mut rows = Default::default();
+    let mut terms: Vec<String> = words.iter().map(|w| w.iter().collect()).collect();
+    terms.sort_unstable();
     for a in &words {
-        for b in &words {
-            for max in 1..=2 {
-                let ed = edits(a, b);
-                assert_eq!(within(a, b, max, &mut rows), ed > 0 && ed <= max, "{a:?} {b:?} {max}");
+        for max in 1..=2 {
+            let mut near = Near::new(a, max);
+            for b in &terms {
+                let ed = edits(a, &b.chars().collect::<Vec<_>>());
+                assert_eq!(near.holds(b), ed > 0 && ed <= max, "{a:?} {b:?} {max}");
             }
         }
     }

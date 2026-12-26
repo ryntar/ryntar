@@ -107,7 +107,8 @@ pub struct TermMatcher {
     /// ignores case)
     prefix: String,
     kind: Kind,
-    /// terms are lower-cased before matching (the pattern already is)
+    /// ASCII letters of the terms match in either case (those of the pattern are in lower case); others as they are, as
+    /// `AutomatonQueries` of Elasticsearch has it. (A regular expression knows the cases of all letters.)
     fold: bool,
     /// a literal every matching term holds, to look for over many terms at once ([`TermMatcher::codes`])
     need: Option<Box<Need>>,
@@ -120,9 +121,6 @@ struct Need {
     find: memchr::memmem::Finder<'static>,
     len: usize,
     shape: Shape,
-    /// terms that hold one of these characters are always tested: their lower case holds ASCII letters that
-    /// their own bytes do not (`İ` and the Kelvin sign; no other character, see the tests)
-    odd: Option<[memchr::memmem::Finder<'static>; 2]>,
 }
 
 /// What the literal of a [`Need`] decides about a term that holds it.
@@ -136,26 +134,16 @@ enum Shape {
     Test,
 }
 
-/// The characters whose lower case holds an ASCII letter although they are not ASCII themselves.
-const ODD: [&str; 2] = ["\u{130}", "\u{212a}"];
-
 impl Need {
     /// The literal of a wildcard pattern to search for (`None`: none worth it).
     fn of(toks: &[Tok], fold: bool) -> Option<Box<Need>> {
-        let ascii_run = |l: &[u8]| -> Vec<u8> {
-            // (under folding only ASCII text has its letters where the term has them)
-            l.split(|b| !b.is_ascii())
-                .max_by_key(|r| r.len())
-                .unwrap_or_default()
-                .to_vec()
-        };
         let exact = match toks {
             [Tok::Many, Tok::Lit(l, _), Tok::Many] => Some((l, Shape::Contains)),
             [Tok::Many, Tok::Lit(l, _)] => Some((l, Shape::EndsWith)),
             _ => None,
         };
         let (lit, shape) = match exact {
-            Some((l, shape)) if !fold || l.is_ascii() => (l.clone(), shape),
+            Some((l, shape)) => (l.clone(), shape),
             _ => {
                 // (the literal a case-sensitive pattern starts with is the prefix range already: every term there
                 // holds it, so only another one is worth a search)
@@ -163,7 +151,6 @@ impl Need {
                 let best = toks[skip..]
                     .iter()
                     .filter_map(|t| match t {
-                        Tok::Lit(l, _) if fold => Some(ascii_run(l)),
                         Tok::Lit(l, _) => Some(l.clone()),
                         _ => None,
                     })
@@ -182,7 +169,6 @@ impl Need {
             len: lit.len(),
             find: finder(&lit),
             shape,
-            odd: fold.then(|| ODD.map(|c| finder(c.as_bytes()))),
         }))
     }
 }
@@ -235,8 +221,8 @@ fn lit(l: Vec<u8>) -> Tok {
 }
 
 /// The position of the next try of the token after a `*` at or after `from`: a literal can only match where it
-/// occurs (`None`: nowhere), any other token anywhere. With `FOLD` the literal (lower case) is looked for in
-/// ASCII text of any case.
+/// occurs (`None`: nowhere), any other token anywhere. With `FOLD` the literal (lower case) is looked for with
+/// ASCII letters of any case.
 #[inline]
 fn resume<const FOLD: bool>(next: Option<&Tok>, s: &[u8], from: usize) -> Option<usize> {
     match next {
@@ -287,8 +273,7 @@ fn ends<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
     }
 }
 
-/// The glob `toks` over `s`; with `FOLD` the literals (lower case) match ASCII text of either case, which is the
-/// match of the lower-cased text when `s` is ASCII.
+/// The glob `toks` over `s`; with `FOLD` ASCII letters match the literals (lower case) in either case.
 fn glob<const FOLD: bool>(toks: &[Tok], s: &[u8]) -> bool {
     let (mut ti, mut si) = (0usize, 0usize);
     // where to resume after the last `*`: (token after it, position it has consumed up to)
@@ -342,7 +327,7 @@ impl TermMatcher {
             case_insensitive,
         };
         if case_insensitive {
-            let mut toks = vec![lit(value.to_lowercase().into_bytes())];
+            let mut toks = vec![lit(value.to_ascii_lowercase().into_bytes())];
             toks.push(Tok::Many);
             return TermMatcher {
                 source,
@@ -369,7 +354,7 @@ impl TermMatcher {
             case_insensitive,
         };
         let pattern = if case_insensitive {
-            pattern.to_lowercase()
+            pattern.to_ascii_lowercase()
         } else {
             pattern.to_string()
         };
@@ -520,15 +505,7 @@ impl TermMatcher {
     pub fn is_match(&self, term: &str) -> bool {
         match &self.kind {
             Kind::Prefix => term.starts_with(self.prefix.as_str()),
-            Kind::Glob(toks) if self.fold => {
-                // an ASCII term is matched in place with the literals folded: `to_lowercase` of ASCII text is the
-                // ASCII mapping
-                if term.is_ascii() {
-                    ends::<true>(toks, term.as_bytes()) && glob::<true>(toks, term.as_bytes())
-                } else {
-                    glob::<false>(toks, term.to_lowercase().as_bytes())
-                }
-            }
+            Kind::Glob(toks) if self.fold => ends::<true>(toks, term.as_bytes()) && glob::<true>(toks, term.as_bytes()),
             Kind::Glob(toks) => ends::<false>(toks, term.as_bytes()) && glob::<false>(toks, term.as_bytes()),
             Kind::Regex(re, _) => crate::util::regex_matches(re, term),
         }
@@ -651,23 +628,6 @@ impl TermMatcher {
                 at = end;
                 if at >= to {
                     break;
-                }
-            }
-            if let Some(odd) = &need.odd {
-                let before = cands.len();
-                for f in odd {
-                    let (mut t, mut at) = (a, from);
-                    while let Some(o) = f.find(&bytes[at..to]) {
-                        let p = at + o;
-                        t += offs[t + 1..=b].partition_point(|&e| e as usize <= p);
-                        cands.push((t, false));
-                        at = offs[t + 1] as usize;
-                    }
-                }
-                if cands.len() > before {
-                    // (a term found both ways is tested: both answers are the same)
-                    cands.sort_unstable();
-                    cands.dedup_by_key(|c| c.0);
                 }
             }
             for &(i, sure) in &cands {
@@ -1659,7 +1619,7 @@ mod tests {
                 let Kind::Glob(toks) = &m.kind else { unreachable!() };
                 for _ in 0..30 {
                     let term: String = (0..next(9)).map(|_| alphabet[next(alphabet.len())]).collect();
-                    let folded = if ci { term.to_lowercase() } else { term.clone() };
+                    let folded = if ci { term.to_ascii_lowercase() } else { term.clone() };
                     let want = glob_reference(toks, folded.as_bytes());
                     assert_eq!(glob::<false>(toks, folded.as_bytes()), want, "{pattern:?} {term:?}");
                     assert_eq!(m.is_match(&term), want, "{pattern:?} {term:?} ci {ci}");
@@ -1668,15 +1628,43 @@ mod tests {
         }
     }
 
-    /// Only `İ` and the Kelvin sign have ASCII letters in their lower case without being ASCII: the literal search
-    /// over folded chunks tests every term that holds one of them.
+    /// The answers of Elasticsearch 9.5.7: only ASCII letters have two cases, but in regular expressions.
     #[test]
-    fn odd_lower_cases() {
-        let odd: Vec<char> = (0x80..=0x10ffff)
-            .filter_map(char::from_u32)
-            .filter(|c| c.to_lowercase().any(|l| l.is_ascii()))
-            .collect();
-        assert_eq!(odd, ['\u{130}', '\u{212a}']);
+    fn letters_outside_ascii_have_one_case() {
+        let mut dict = [
+            "ΟΔΟΣΑ",
+            "ΟΔΟΣ",
+            "οδος",
+            "οδοσ",
+            "İstanbul",
+            "istanbul",
+            "ISTANBUL",
+            "Éa",
+            "éa",
+            "KELVIN\u{212a}",
+            "ſa",
+            "Sa",
+        ];
+        dict.sort_unstable();
+        for (p, found) in [
+            ("ΟΔΟΣ", &["ΟΔΟΣ", "ΟΔΟΣΑ"][..]),
+            ("οδος", &["οδος"]),
+            ("İ", &["İstanbul"]),
+            ("i", &["ISTANBUL", "istanbul"]),
+            ("É", &["Éa"]),
+            ("kelvin\u{212a}", &["KELVIN\u{212a}"]),
+            ("kelvink", &[]),
+            ("s", &["Sa"]),
+        ] {
+            assert_eq!(hits(&TermMatcher::prefix(p, true), &dict), found, "{p}");
+            assert_eq!(
+                hits(&TermMatcher::wildcard(&format!("{p}*"), true), &dict),
+                found,
+                "{p}"
+            );
+        }
+        let re = TermMatcher::regexp("É.*", true).unwrap();
+        assert_eq!(hits(&re, &dict), ["Éa", "éa"]);
     }
 
     /// [`TermMatcher::codes`] over packed chunks gives the codes [`TermMatcher::matches`] gives over the whole

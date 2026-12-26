@@ -69,7 +69,7 @@ service:
 # Node-to-node authentication. Every node must share one secret; without `existingSecret` the chart
 # generates a random one on first install and keeps it across upgrades. That needs Helm itself: tools that render the
 # chart without the cluster (`helm template`, Argo CD) would get a new secret with every rendering and take the nodes
-# apart, so set `existingSecret` with them.
+# apart: they are refused without `existingSecret`.
 clusterSecret:
   # name of an existing Secret with the key `secret` (at least 16 characters)
   existingSecret: ""

@@ -14,6 +14,14 @@ pub fn map_range<R: Send>(par: bool, n: usize, f: impl Fn(usize) -> R + Sync + S
     }
 }
 
+/// The size of the parts for [`map_chunks`] when each part has a state of its own that lives until all are
+/// merged: small parts share the work evenly, but there are never many times more of them than threads, or the
+/// states would take memory in proportion to the rows.
+pub fn chunk_of_state(items: usize, small: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    (items / (threads * 2)).clamp(1, small).max(items.div_ceil(threads * 8))
+}
+
 /// `f(part)` for slice parts of `chunk` elements (in sequential mode — a single part).
 pub fn map_chunks<T: Sync, R: Send>(
     par: bool,

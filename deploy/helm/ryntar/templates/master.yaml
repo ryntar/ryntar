@@ -44,6 +44,11 @@ spec:
           livenessProbe:
             httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
             periodSeconds: 10
+          readinessProbe:
+            # ready once it follows a leader and has all that was decided: a rolling update stops the next master then
+            httpGet: {path: /_health/ready, port: http{{ include "ryntar.probeScheme" . }}}
+            periodSeconds: 2
+            failureThreshold: 5
           resources: {{ toYaml .Values.master.resources | nindent 12 }}
           securityContext: {{ toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:

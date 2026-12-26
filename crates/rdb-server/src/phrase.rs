@@ -65,16 +65,8 @@ impl Dict {
     /// The search analyzer of the field.
     fn analyzer(field: &str, targets: &[Target]) -> EsResult<Option<Arc<Analyzer>>> {
         for tg in targets {
-            if let Some(crate::mapping::FType::Text {
-                analyzer,
-                search_analyzer,
-            }) = tg.index.mapping().get(field).map(|f| &f.ty)
-            {
-                return tg
-                    .index
-                    .analyzers
-                    .get(search_analyzer.as_deref().unwrap_or(analyzer))
-                    .map(Some);
+            if let Some(analyzer) = tg.index.mapping().get(field).and_then(|f| f.search_analyzer()) {
+                return tg.index.analyzers.get(analyzer).map(Some);
             }
         }
         Ok(None)

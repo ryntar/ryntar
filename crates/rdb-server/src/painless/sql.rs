@@ -194,7 +194,7 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
     let whole = |i: usize| num(i).map(|x| x as i64);
     let date = |i: usize| match &a[i] {
         V::Time(t) => Ok(t.clone()),
-        V::Str(s) => crate::datemath::parse_default(s)
+        V::Str(s) => crate::datemath::parse_sql(s)
             .map(|ms| Rc::new(Time::of_millis(ms)))
             .ok_or_else(|| wrong(format!("A date is required; received [{s}]"))),
         V::Int(ms) => Ok(Rc::new(Time::of_millis(*ms))),
@@ -462,7 +462,7 @@ fn cast(v: &V, to: &str) -> EsResult<V> {
         "DATETIME" => match v {
             V::Time(_) => v.clone(),
             V::Int(ms) => V::time(Time::of_millis(*ms)),
-            V::Str(s) => V::time(Time::of_millis(crate::datemath::parse_default(s).ok_or_else(bad)?)),
+            V::Str(s) => V::time(Time::of_millis(crate::datemath::parse_sql(s).ok_or_else(bad)?)),
             _ => return Err(bad()),
         },
         _ => {

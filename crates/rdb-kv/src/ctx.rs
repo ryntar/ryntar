@@ -402,8 +402,15 @@ impl<'a> Ctx<'a> {
             Some(_) => return Err(wrongtype()),
         };
         let (old, room) = had.unwrap_or_default();
-        // (a snapshot or a copy of the key has it too: the copy this one gets has no room to spare by itself)
-        let shared = self.peek(key).is_some_and(|e| Arc::strong_count(&e.val) > 1);
+        // (a snapshot or a copy of the key has it too: the copy this one gets has no room to spare by itself. A snapshot
+        // gets it only when somebody is about to change it, as here)
+        let h = self.kv.db.hash(key);
+        let shared = had.is_some()
+            && self
+                .lk
+                .shard(h)
+                .get_mut(h, key)
+                .is_some_and(|e| Arc::strong_count(&e.val) > 1);
         let len = len.max(old);
         self.grow(len - old)?;
         // (that room is taken here, before the change)
@@ -416,7 +423,6 @@ impl<'a> Ctx<'a> {
             // (twice as long, so that many short appends copy it a few times only; a long one by an eighth)
             let more = if old < 1 << 20 { old } else { old / 8 };
             let want = (len + 1).max(old + more);
-            let h = self.kv.db.hash(key);
             if let Some(e) = self.lk.shard(h).get_mut(h, key) {
                 if let Some(Value::Str(s)) = Arc::get_mut(&mut e.val) {
                     s.reserve_exact(want - old);

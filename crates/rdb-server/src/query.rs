@@ -4,6 +4,7 @@
 //! indices (keyword inverted index, block min/max). Full-text queries work over the segment's
 //! text index; BM25 statistics are computed over the whole shard, as in Lucene.
 use crate::error::{EsError, EsResult};
+use crate::geo::Validation;
 use crate::index::{parse_date, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef, Mapping};
 use crate::phrasematch::{Repeats, Sloppy};
@@ -282,12 +283,14 @@ pub enum Q {
         bottom: f64,
         right: f64,
         ignore_unmapped: bool,
+        boost: f32,
     },
     GeoShape {
         field: String,
         rings: crate::geo::QueryShape,
         relation: String,
         ignore_unmapped: bool,
+        boost: f32,
     },
     /// `geo_grid`: points of a geohash cell or of a map tile
     GeoGrid {
@@ -304,6 +307,7 @@ pub enum Q {
         meters: f64,
         relation: String,
         ignore_unmapped: bool,
+        boost: f32,
     },
     /// `geo_distance`: points within `meters` of (lat, lon)
     GeoDistance {
@@ -355,6 +359,7 @@ pub enum Q {
         /// `_id`, and the index it is in when `docs` name one
         ids: Vec<(String, Option<String>)>,
         organic: Box<Q>,
+        boost: f32,
     },
     /// documents the server itself has found, by id, each with its score (see [`Listed`])
     Listed(Arc<Listed>),
@@ -424,6 +429,26 @@ impl Q {
             Q::Pinned { organic, .. } => vec![organic],
             Q::Knn(knn) => knn.filter.iter().collect(),
             Q::Nested(n) => vec![&n.query],
+            _ => vec![],
+        }
+    }
+
+    /// [`Q::children`], to change them. (Of a `function_score` only the query: its filters choose no hits.)
+    pub fn children_mut(&mut self) -> Vec<&mut Q> {
+        match self {
+            Q::Bool {
+                must,
+                filter,
+                should,
+                must_not,
+                ..
+            } => must.iter_mut().chain(filter).chain(should).chain(must_not).collect(),
+            Q::DisMax { queries, .. } => queries.iter_mut().collect(),
+            Q::ConstantScore { filter, .. } => vec![filter],
+            Q::Boosting { positive, negative, .. } => vec![positive, negative],
+            Q::FunctionScore(fs) => vec![&mut Arc::make_mut(fs).query],
+            Q::ScriptScore { query, .. } | Q::Named { query, .. } | Q::Tolerant { query, .. } => vec![query],
+            Q::Pinned { organic, .. } => vec![organic],
             _ => vec![],
         }
     }
@@ -499,23 +524,144 @@ pub struct MultiMatchMore {
 }
 
 /// `auto_generate_synonyms_phrase_query`, on by default: its negation.
-pub(crate) fn split_synonyms(params: &J) -> bool {
-    match params.get("auto_generate_synonyms_phrase_query") {
-        Some(J::Bool(b)) => !b,
-        Some(J::String(s)) => s == "false",
-        _ => false,
+pub(crate) fn split_synonyms(name: &str, params: &J) -> EsResult<bool> {
+    Ok(bool_option(name, params, "auto_generate_synonyms_phrase_query")? == Some(false))
+}
+
+/// Queries whose option may be `null`: it is read as not given.
+const NULL_IS_NOTHING: &[&str] = &[
+    "boosting",
+    "function_score",
+    "geo_bounding_box",
+    "geo_distance",
+    "geo_grid",
+    "geo_polygon",
+    "geo_shape",
+    "more_like_this",
+    "nested",
+];
+
+/// Queries Elasticsearch reads with its `ObjectParser`, which words the errors of an option in its own way; `true`: as a
+/// `parsing_exception`.
+const OBJECTS: &[(&str, bool)] = &[
+    ("bool", false),
+    ("combined_fields", false),
+    ("distance_feature", false),
+    ("ids", true),
+    ("match_all", true),
+    ("pinned", true),
+    ("rank_feature", false),
+    ("script_score", false),
+];
+
+/// The error of an option whose value is of a kind it cannot have (`what`: "numeric", "of boolean type").
+fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError {
+    let token = token_name(v);
+    let e = match OBJECTS.iter().find(|o| o.0 == name) {
+        Some((_, parsing)) => {
+            let why = format!("[{name}] {key} doesn't support values of type: {token}");
+            match parsing {
+                true => EsError::parsing(why),
+                false => EsError::x_content(why),
+            }
+        }
+        None if v.is_null() || v.is_array() || v.is_object() => {
+            EsError::parsing(format!("[{name}] unknown token [{token}] after [{key}]"))
+        }
+        None => EsError::x_content(format!("Current token ({token}) not {what}")),
+    };
+    e.at_value(key)
+}
+
+/// The error `e` of the text an option has.
+fn bad_option(name: &str, key: &str, e: EsError) -> EsError {
+    let Some((_, parsing)) = OBJECTS.iter().find(|o| o.0 == name) else {
+        return e.at_value(key);
+    };
+    let why = format!("[{name}] failed to parse field [{key}]");
+    let mut w = match parsing {
+        true => EsError::parsing(why),
+        false => EsError::x_content(why),
+    };
+    w.extra.push(("caused_by".into(), J::Object(e.cause())));
+    w.at_value(key)
+}
+
+/// A number option of the query `name`, also given as a text, as the parsers of Elasticsearch read one.
+pub(crate) fn float_option(name: &str, body: &J, key: &str) -> EsResult<Option<f32>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(J::Null) if NULL_IS_NOTHING.contains(&name) => Ok(None),
+        Some(J::Number(n)) => Ok(n.as_f64().map(|x| x as f32)),
+        Some(J::String(s)) => crate::querystring::java_float(s).map(Some).ok_or_else(|| {
+            let why = match s.trim().is_empty() {
+                true => "empty String".to_string(),
+                false => format!("For input string: \"{s}\""),
+            };
+            bad_option(name, key, EsError::new(400, "number_format_exception", why))
+        }),
+        Some(v) => Err(no_such_kind(
+            name,
+            key,
+            v,
+            "numeric, can not use numeric value accessors",
+        )),
     }
 }
 
-pub(crate) fn boost_of(v: &J) -> EsResult<f32> {
-    let b = v.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
-    valid_boost(b, v)
+/// An option of the query `name` that is true or false, also given as a text.
+pub(crate) fn bool_option(name: &str, body: &J, key: &str) -> EsResult<Option<bool>> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(J::Null) if NULL_IS_NOTHING.contains(&name) => Ok(None),
+        Some(J::Bool(b)) => Ok(Some(*b)),
+        Some(J::String(s)) => match s.as_str() {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => {
+                let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+                Err(bad_option(name, key, EsError::illegal(why)))
+            }
+        },
+        Some(v) => Err(no_such_kind(name, key, v, "of boolean type")),
+    }
+}
+
+/// `operator` and `default_operator`: whether it is `and`.
+pub(crate) fn and_option(name: &str, body: &J, key: &str) -> EsResult<bool> {
+    let Some(v) = body.get(key) else { return Ok(false) };
+    let text = json_text(v).to_uppercase();
+    match text.as_str() {
+        "AND" => Ok(true),
+        "OR" => Ok(false),
+        _ => {
+            let why = format!("No enum constant org.elasticsearch.index.query.Operator.{text}");
+            Err(bad_option(name, key, EsError::illegal(why)))
+        }
+    }
+}
+
+/// The text a query of the full-text kind searches for.
+fn text_option(name: &str, body: &J) -> EsResult<String> {
+    match body.get("query") {
+        Some(v @ (J::String(_) | J::Number(_) | J::Bool(_))) => Ok(json_text(v)),
+        Some(v) => Err(no_such_kind(name, "query", v, "a text")),
+        None if name == "match" => Err(EsError::parsing("No text specified for text query")),
+        None => Err(EsError::illegal(format!("[{name}] requires query value"))),
+    }
+}
+
+fn analyzer_option(body: &J) -> Option<String> {
+    body.get("analyzer").filter(|a| !a.is_null()).map(json_text)
+}
+
+pub(crate) fn boost_of(name: &str, v: &J) -> EsResult<f32> {
+    valid_boost(float_option(name, v, "boost")?.unwrap_or(1.0), v)
 }
 
 /// [`boost_of`] for a query whose text may be long: the error names no more than the boost.
-pub(crate) fn boost_in(v: &J) -> EsResult<f32> {
-    let b = v.get("boost").and_then(|b| b.as_f64()).unwrap_or(1.0) as f32;
-    valid_boost(b, "query")
+pub(crate) fn boost_in(name: &str, v: &J) -> EsResult<f32> {
+    valid_boost(float_option(name, v, "boost")?.unwrap_or(1.0), "query")
 }
 
 /// `b` when it may be the boost of `of`: a negative one turns the bounds that skip blocks around (hits would be lost),
@@ -622,15 +768,8 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
 }
 
 /// The analyzer a text searched in a field goes through.
-fn analyzer_name(t: &FType) -> String {
-    match t {
-        FType::Text {
-            analyzer,
-            search_analyzer,
-        } => search_analyzer.as_ref().unwrap_or(analyzer).clone(),
-        FType::SearchAsYouType { analyzer } => analyzer.clone(),
-        _ => "keyword".into(),
-    }
+fn analyzer_name(f: &FieldDef) -> &str {
+    f.search_analyzer().unwrap_or("keyword")
 }
 
 /// The kind of a value as the parser of Elasticsearch names it.
@@ -658,10 +797,18 @@ pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i
                 let why = format!("Numeric value ({n}) out of range of int (-2147483648 - 2147483647)");
                 EsError::new(400, "input_coercion_exception", why).at_value(key)
             }),
-        Some(J::String(s)) => s.parse().map_err(|_| {
-            let why = format!("For input string: \"{s}\"");
-            EsError::new(400, "number_format_exception", why).at_value(key)
-        }),
+        // (the text of any number, whose fraction is cut)
+        Some(J::String(s)) => match s.trim().parse::<f64>() {
+            Ok(x) if (i32::MIN as f64..=i32::MAX as f64).contains(&x.trunc()) => Ok(x as i32),
+            Ok(_) => {
+                let why = format!("Value [{s}] is out of range for an integer");
+                Err(EsError::illegal(why).at_value(key))
+            }
+            Err(_) => {
+                let why = format!("For input string: \"{s}\"");
+                Err(EsError::new(400, "number_format_exception", why).at_value(key))
+            }
+        },
         Some(v) => {
             let why = format!("[{name}] unknown token [{}] after [{key}]", token_name(v));
             Err(EsError::parsing(why).at_value(key))
@@ -782,6 +929,7 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
                 Q::TermsSet { terms, .. } => terms.len(),
                 Q::Ids(ids, _) => ids.len(),
                 Q::Listed(l) => l.ids.len(),
+                Q::Runtime { pred, .. } => pred.terms(),
                 _ => 0,
             };
             if n > limits::MAX_TERMS_COUNT {
@@ -817,27 +965,27 @@ pub(crate) fn parse_inner(v: &J) -> EsResult<Q> {
 }
 
 /// `_name` of a query: at the top of its body, or inside the object of its single field.
-fn query_name(body: &J) -> Option<&str> {
+fn query_name(body: &J) -> Option<String> {
+    let text = |n: &J| (!n.is_null()).then(|| json_text(n));
     let o = body.as_object()?;
     if let Some(n) = o.get("_name") {
-        return n.as_str();
+        return text(n);
     }
     let mut fields = o.values().filter(|v| v.is_object());
     match (fields.next(), fields.next()) {
-        (Some(f), None) if o.len() <= 2 => f.get("_name").and_then(|n| n.as_str()),
+        (Some(f), None) if o.len() <= 2 => f.get("_name").and_then(text),
         _ => None,
     }
 }
 
 /// Options a query accepts; anything else is an error, as in Elasticsearch.
-fn only(name: &str, o: &serde_json::Map<String, J>, allowed: &[&str]) -> EsResult<()> {
+pub(crate) fn only(name: &str, o: &serde_json::Map<String, J>, allowed: &[&str]) -> EsResult<()> {
     match o.keys().find(|k| !allowed.contains(&k.as_str())) {
         Some(k) => Err(EsError::parsing(format!("[{name}] query does not support [{k}]")).at_value(k)),
         None => Ok(()),
     }
 }
 
-/// Wraps a query in [`Q::Tolerant`] when its options ask for leniency or for `zero_terms_query: all`.
 /// The options of a `match` query.
 const MATCH_KEYS: &[&str] = &[
     "query",
@@ -852,7 +1000,6 @@ const MATCH_KEYS: &[&str] = &[
     "lenient",
     "zero_terms_query",
     "auto_generate_synonyms_phrase_query",
-    "cutoff_frequency",
     "boost",
     "_name",
 ];
@@ -1011,26 +1158,27 @@ pub(crate) fn did_you_mean_above(name: &str, candidates: &[&str], least: f32) ->
 }
 
 /// `fuzzy_transpositions`
-fn transpositions(opts: &J) -> bool {
-    !matches!(opts.get("fuzzy_transpositions"), Some(J::Bool(false)))
-        && opts.get("fuzzy_transpositions").and_then(|x| x.as_str()) != Some("false")
+fn transpositions(name: &str, opts: &J) -> EsResult<bool> {
+    Ok(bool_option(name, opts, "fuzzy_transpositions")?.unwrap_or(true))
 }
 
-fn tolerant(q: Q, opts: &J) -> Q {
-    let lenient = opts.get("lenient").and_then(|x| x.as_bool()).unwrap_or(false);
-    let zero_terms_all = opts
-        .get("zero_terms_query")
-        .and_then(|x| x.as_str())
-        .is_some_and(|z| z.eq_ignore_ascii_case("all"));
-    if lenient || zero_terms_all {
-        Q::Tolerant {
+fn tolerant(name: &str, q: Q, lenient: bool, opts: &J) -> EsResult<Q> {
+    let zero_terms_all = match opts.get("zero_terms_query").map(json_text) {
+        Some(z) if z.eq_ignore_ascii_case("all") => true,
+        Some(z) if !z.eq_ignore_ascii_case("none") => {
+            let why = format!("Unsupported zero_terms_query value [{z}]");
+            return Err(bad_option(name, "zero_terms_query", EsError::parsing(why)));
+        }
+        _ => false,
+    };
+    Ok(match lenient || zero_terms_all {
+        true => Q::Tolerant {
             query: Box::new(q),
             lenient,
             zero_terms_all,
-        }
-    } else {
-        q
-    }
+        },
+        false => q,
+    })
 }
 
 /// Queries in queries while they are parsed (the limit of Elasticsearch, on some kinds, comes after that).
@@ -1057,10 +1205,17 @@ fn parse_q(v: &J) -> EsResult<Q> {
         )));
     }
     let q = index_name_query(parse_plain(v)?);
-    let named = v.as_object().and_then(|o| o.values().next()).and_then(query_name);
+    let one = v.as_object().and_then(|o| o.iter().next());
+    // (as text elsewhere)
+    if let Some((name, n @ J::Number(_))) = one.and_then(|(k, b)| Some((k, b.get("_name")?))) {
+        if OBJECTS.iter().any(|o| o.0 == name) {
+            return Err(no_such_kind(name, "_name", n, "a text"));
+        }
+    }
+    let named = one.and_then(|(_, b)| query_name(b));
     Ok(match named {
         Some(name) => Q::Named {
-            name: name.to_string(),
+            name,
             query: Box::new(q),
         },
         None => q,
@@ -1149,7 +1304,7 @@ fn parse_rank_feature(body: &J) -> EsResult<Q> {
     Ok(Q::RankFeature {
         field,
         func,
-        boost: boost_of(body)?,
+        boost: boost_of("rank_feature", body)?,
     })
 }
 
@@ -1315,7 +1470,7 @@ impl crate::querystring::Words for ShardCtx<'_> {
     }
 
     fn analyzer<'x>(&self, f: &'x FieldDef) -> std::borrow::Cow<'x, str> {
-        analyzer_name(&f.ty).into()
+        analyzer_name(f).into()
     }
 
     fn knows(&self, analyzer: &str) -> bool {
@@ -1429,6 +1584,67 @@ impl ShardCtx<'_> {
     }
 }
 
+/// `validation_method` of a geo query.
+fn validation_of(body: &J) -> EsResult<Validation> {
+    Validation::parse(body.get("validation_method")).map_err(|e| EsError::illegal(e).at_value("validation_method"))
+}
+
+/// The error of a query whose coordinates (what, value, the end of their range) there are not on the globe.
+fn coordinates(name: &str, lats: &[(&str, f64, f64)], lons: &[(&str, f64, f64)]) -> EsResult<()> {
+    let bad = lats.iter().chain(lons).filter(|(_, x, end)| !(-end..=*end).contains(x));
+    let why: String = bad
+        .enumerate()
+        .map(|(i, (what, x, _))| {
+            let x = crate::util_fmt::java_double_string(*x);
+            format!("{}: [{name}] {what} is invalid: {x};", i + 1)
+        })
+        .collect();
+    if why.is_empty() {
+        return Ok(());
+    }
+    let mut e = EsError::new(
+        400,
+        "query_shard_exception",
+        "couldn't validate latitude/ longitude values",
+    );
+    e.extra = vec![(
+        "caused_by".into(),
+        serde_json::json!({"type": "query_validation_exception", "reason": format!("Validation Failed: {why}")}),
+    )];
+    Err(e)
+}
+
+/// The error of a query Lucene does not make on `field`.
+fn on_field(field: &str, why: String) -> EsError {
+    let mut e = EsError::new(
+        400,
+        "query_shard_exception",
+        format!("Exception creating query on Field [{field}] {why}"),
+    );
+    e.extra = vec![(
+        "caused_by".into(),
+        serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
+    )];
+    e
+}
+
+/// Lucene takes no point beyond the range, whatever `validation_method` says.
+fn taken_by_lucene(field: &str, lat: f64, lon: f64) -> EsResult<()> {
+    match crate::geo::invalid_point(lat, lon) {
+        Some(why) => Err(on_field(field, why)),
+        None => Ok(()),
+    }
+}
+
+/// What a `geo_shape` query scores in Elasticsearch: the boost, and nothing when there is none.
+fn shape_score(boost: f32) -> f32 {
+    if boost == 1.0 {
+        0.0
+    } else {
+        boost
+    }
+}
+
 fn parse_plain(v: &J) -> EsResult<Q> {
     let o = v
         .as_object()
@@ -1452,9 +1668,20 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             Some(q) => Ok(vec![parse_q(q)?]),
         }
     };
+    // the options the body of the query has, and no others
+    let options = |allowed: &[&str]| body.as_object().map_or(Ok(()), |o| only(name, o, allowed));
+    // those beside the text of a field
+    let field_options = |p: &J, allowed: &[&str]| p.as_object().map_or(Ok(()), |o| only(name, o, allowed));
     Ok(match name.as_str() {
-        "match_all" => Q::MatchAll(boost_of(body)?),
-        "match_none" => Q::MatchNone,
+        "match_all" => {
+            options(&["boost", "_name"])?;
+            Q::MatchAll(boost_of(name, body)?)
+        }
+        "match_none" => {
+            options(&["boost", "_name"])?;
+            boost_of(name, body)?;
+            Q::MatchNone
+        }
         "rank_feature" => parse_rank_feature(body)?,
         "sparse_vector" => crate::sparse::parse(body)?,
         "weighted_tokens" => crate::sparse::parse_weighted(body)?,
@@ -1478,7 +1705,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         .get("value")
                         .cloned()
                         .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?;
-                    if m.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true) {
+                    if bool_option(name, p, "case_insensitive")? == Some(true) {
                         // the value as a pattern that matches only itself, in any letter case
                         let mut pattern = String::new();
                         for c in value_text(&value).chars() {
@@ -1491,13 +1718,13 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                             field,
                             matcher: Arc::new(crate::multiterm::TermMatcher::wildcard(&pattern, true)),
                             name: "term",
-                            boost: boost_of(p)?,
+                            boost: boost_of(name, p)?,
                         }
                     } else {
                         Q::Term {
                             field,
                             value,
-                            boost: boost_of(p)?,
+                            boost: boost_of(name, p)?,
                         }
                     }
                 }
@@ -1509,7 +1736,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
         }
         "terms" => {
-            let bo = boost_of(body)?;
+            let bo = boost_of(name, body)?;
             let (field, p) = terms_field(body)?;
             // a lookup (`{index, id, path}`) has been replaced by its values on the coordinator (see `rewrite`)
             let values = p.as_array().cloned().ok_or_else(|| {
@@ -1565,14 +1792,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 p.get("lte").cloned(),
             );
             if let Some(f) = p.get("from").filter(|x| !x.is_null()) {
-                if p.get("include_lower").and_then(|x| x.as_bool()).unwrap_or(true) {
+                if bool_option(name, p, "include_lower")?.unwrap_or(true) {
                     gte = Some(f.clone())
                 } else {
                     gt = Some(f.clone())
                 }
             }
             if let Some(t) = p.get("to").filter(|x| !x.is_null()) {
-                if p.get("include_upper").and_then(|x| x.as_bool()).unwrap_or(true) {
+                if bool_option(name, p, "include_upper")?.unwrap_or(true) {
                     lte = Some(t.clone())
                 } else {
                     lt = Some(t.clone())
@@ -1589,7 +1816,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 gte: nn(gte),
                 lt: nn(lt),
                 lte: nn(lte),
-                boost: boost_of(p)?,
+                boost: boost_of(name, p)?,
                 date,
                 relation,
             }
@@ -1606,7 +1833,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             .and_then(|f| f.as_str())
             .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?
             .to_string(),
-            boost: boost_of(body)?,
+            boost: boost_of(name, body)?,
         },
         "ids" => {
             let o = body
@@ -1628,7 +1855,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
                 None => vec![],
             };
-            Q::Ids(ids, boost_of(body)?)
+            Q::Ids(ids, boost_of(name, body)?)
         }
         "prefix" => {
             let (field, p) = single_field(name, body)?;
@@ -1645,18 +1872,18 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 x @ (J::Number(_) | J::Bool(_)) => x.to_string(),
                 _ => return Err(EsError::parsing("[prefix] malformed")),
             };
-            if p.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true) {
+            if bool_option(name, p, "case_insensitive")? == Some(true) {
                 Q::MultiTerm {
                     field,
                     matcher: Arc::new(crate::multiterm::TermMatcher::prefix(&value, true)),
                     name: "prefix",
-                    boost: boost_of(p)?,
+                    boost: boost_of(name, p)?,
                 }
             } else {
                 Q::Prefix {
                     field,
                     value,
-                    boost: boost_of(p)?,
+                    boost: boost_of(name, p)?,
                 }
             }
         }
@@ -1704,7 +1931,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 J::String(s) => s.clone(),
                 _ => return Err(EsError::parsing(format!("[{name}] query malformed"))),
             };
-            let ci = p.get("case_insensitive").and_then(|x| x.as_bool()) == Some(true);
+            let ci = bool_option(name, p, "case_insensitive")? == Some(true);
             let (matcher, name) = if name == "wildcard" {
                 (crate::multiterm::TermMatcher::wildcard(&value, ci), "wildcard")
             } else {
@@ -1721,16 +1948,29 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 field,
                 matcher: Arc::new(matcher),
                 name,
-                boost: boost_of(p)?,
+                boost: boost_of(name, p)?,
             }
         }
         "fuzzy" => {
             let (field, p) = single_field(name, body)?;
+            field_options(
+                p,
+                &[
+                    "value",
+                    "fuzziness",
+                    "prefix_length",
+                    "max_expansions",
+                    "transpositions",
+                    "rewrite",
+                    "boost",
+                    "_name",
+                ],
+            )?;
             let value = match p {
                 J::Object(m) => m
                     .get("value")
                     .map(json_text)
-                    .ok_or_else(|| EsError::parsing("[fuzzy] query requires a [value]"))?,
+                    .ok_or_else(|| EsError::illegal("query value cannot be null"))?,
                 v => json_text(v),
             };
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
@@ -1745,8 +1985,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 fuzz,
                 prefix_length,
                 max_expansions,
-                transpositions: p.get("transpositions").and_then(|x| x.as_bool()).unwrap_or(true),
-                boost: boost_of(p)?,
+                transpositions: bool_option(name, p, "transpositions")?.unwrap_or(true),
+                boost: boost_of(name, p)?,
             }
         }
         "bool" => {
@@ -1765,6 +2005,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     return Err(EsError::parsing(format!("[bool] query does not support [{k}]")));
                 }
             }
+            bool_option(name, body, "adjust_pure_negative")?;
             // a clause that fails to parse is reported as the field of `bool` it is in
             let clause = |k: &str| {
                 list(body.get(k).filter(|x| !x.is_null()))
@@ -1778,7 +2019,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             );
             if must.is_empty() && filter.is_empty() && should.is_empty() && must_not.is_empty() {
                 // (Elasticsearch's `BoolQueryBuilder`: no clauses is every document, scored 1)
-                return Ok(Q::MatchAll(boost_of(body)?));
+                return Ok(Q::MatchAll(boost_of(name, body)?));
             }
             Q::Bool {
                 // (a null is not read, as in Elasticsearch)
@@ -1787,7 +2028,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .get("minimum_should_match")
                     .filter(|x| !x.is_null() && !(must.is_empty() && filter.is_empty() && should.is_empty()))
                     .cloned(),
-                boost: boost_of(body)?,
+                boost: boost_of(name, body)?,
                 must,
                 filter,
                 should,
@@ -1795,18 +2036,31 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             }
         }
         "nested" => crate::nested::parse_query(body)?,
-        "constant_score" => Q::ConstantScore {
-            filter: Box::new(parse_q(
-                body.get("filter")
-                    .ok_or_else(|| EsError::parsing("[constant_score] requires a 'filter' element"))?,
-            )?),
-            boost: boost_of(body)?,
-        },
-        "dis_max" => Q::DisMax {
-            queries: list(body.get("queries"))?,
-            tie: body.get("tie_breaker").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-            boost: boost_of(body)?,
-        },
+        "constant_score" => {
+            options(&["filter", "boost", "_name"])?;
+            Q::ConstantScore {
+                filter: Box::new(parse_q(
+                    body.get("filter")
+                        .ok_or_else(|| EsError::parsing("[constant_score] requires a 'filter' element"))?,
+                )?),
+                boost: boost_of(name, body)?,
+            }
+        }
+        "dis_max" => {
+            options(&["queries", "tie_breaker", "boost", "_name"])?;
+            let queries = body.get("queries").ok_or_else(|| {
+                EsError::parsing("[dis_max] requires 'queries' field with at least one clause").at_end(&["dis_max"])
+            })?;
+            if queries.as_array().is_some_and(|q| q.is_empty()) {
+                let why = "[_na] query malformed, must start with start_object";
+                return Err(EsError::parsing(why).at_value("queries"));
+            }
+            Q::DisMax {
+                queries: list(Some(queries))?,
+                tie: float_option(name, body, "tie_breaker")?.unwrap_or(0.0),
+                boost: boost_of(name, body)?,
+            }
+        }
         "match" => {
             let (field, p) = single_field(name, body)?;
             if let J::Object(m) = p {
@@ -1817,27 +2071,23 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
             match p {
                 J::Object(m) => tolerant(
+                    name,
                     Q::Match {
                         field,
-                        query: m
-                            .get("query")
-                            .map(json_text)
-                            .ok_or_else(|| EsError::parsing("[match] requires query value"))?,
-                        and: m
-                            .get("operator")
-                            .and_then(|x| x.as_str())
-                            .is_some_and(|s| s.eq_ignore_ascii_case("and")),
+                        query: text_option(name, p)?,
+                        and: and_option(name, p, "operator")?,
                         fuzz: parse_fuzz(m.get("fuzziness"))?,
                         prefix_length,
                         max_expansions,
-                        transpositions: transpositions(p),
+                        transpositions: transpositions(name, p)?,
                         msm: m.get("minimum_should_match").cloned(),
-                        boost: boost_of(p)?,
-                        analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-                        split_synonyms: split_synonyms(p),
+                        boost: boost_of(name, p)?,
+                        analyzer: analyzer_option(p),
+                        split_synonyms: split_synonyms(name, p)?,
                     },
+                    bool_option(name, p, "lenient")?.unwrap_or(false),
                     p,
-                ),
+                )?,
                 v => Q::Match {
                     field,
                     query: json_text(v),
@@ -1855,14 +2105,20 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "match_phrase" => {
             let (field, p) = single_field(name, body)?;
+            field_options(p, &["query", "analyzer", "slop", "zero_terms_query", "boost", "_name"])?;
             match p {
-                J::Object(m) => Q::MatchPhrase {
-                    field,
-                    query: m.get("query").map(json_text).unwrap_or_default(),
-                    slop: slop_of(name, p)?,
-                    boost: boost_of(p)?,
-                    analyzer: m.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-                },
+                J::Object(_) => tolerant(
+                    name,
+                    Q::MatchPhrase {
+                        field,
+                        query: text_option(name, p)?,
+                        slop: slop_of(name, p)?,
+                        boost: boost_of(name, p)?,
+                        analyzer: analyzer_option(p),
+                    },
+                    false,
+                    p,
+                )?,
                 v => Q::MatchPhrase {
                     field,
                     query: json_text(v),
@@ -1874,32 +2130,67 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "match_phrase_prefix" => {
             let (field, p) = single_field(name, body)?;
+            field_options(
+                p,
+                &[
+                    "query",
+                    "analyzer",
+                    "slop",
+                    "max_expansions",
+                    "zero_terms_query",
+                    "boost",
+                    "_name",
+                ],
+            )?;
+            let query = match p {
+                J::Object(_) => text_option(name, p)?,
+                v => json_text(v),
+            };
             let most = int_option(name, p, "max_expansions", 50)?;
             if most < 0 {
                 return Err(EsError::illegal("No negative maxExpansions allowed."));
             }
-            Q::MatchPhrasePrefix {
+            let q = Q::MatchPhrasePrefix {
                 field,
-                query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
+                query,
                 slop: slop_of(name, p)?,
                 max_expansions: most.max(1) as usize,
-                boost: boost_of(p)?,
-                analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-            }
+                boost: boost_of(name, p)?,
+                analyzer: analyzer_option(p),
+            };
+            tolerant(name, q, false, p)?
         }
         "match_bool_prefix" => {
             let (field, p) = single_field(name, body)?;
+            field_options(
+                p,
+                &[
+                    "query",
+                    "analyzer",
+                    "operator",
+                    "minimum_should_match",
+                    "fuzziness",
+                    "prefix_length",
+                    "max_expansions",
+                    "fuzzy_transpositions",
+                    "fuzzy_rewrite",
+                    "boost",
+                    "_name",
+                ],
+            )?;
             fuzzy_options(name, p)?;
+            parse_fuzz(p.get("fuzziness"))?;
+            transpositions(name, p)?;
             Q::BoolPrefix {
                 field,
-                query: p.get("query").map(json_text).unwrap_or_else(|| json_text(p)),
-                boost: boost_of(p)?,
+                query: match p {
+                    J::Object(_) => text_option(name, p)?,
+                    v => json_text(v),
+                },
+                boost: boost_of(name, p)?,
                 more: Arc::new(crate::scoreform::PrefixMore {
-                    analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-                    and: p
-                        .get("operator")
-                        .and_then(|x| x.as_str())
-                        .is_some_and(|o| o.eq_ignore_ascii_case("and")),
+                    analyzer: analyzer_option(p),
+                    and: and_option(name, p, "operator")?,
                     msm: p.get("minimum_should_match").cloned(),
                 }),
             }
@@ -1999,36 +2290,28 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 fields: Arc::new(fields),
                 query,
                 typ,
-                and: body
-                    .get("operator")
-                    .and_then(|x| x.as_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("and")),
+                and: and_option(name, body, "operator")?,
                 fuzz,
                 prefix_length: prefix_length as usize,
-                tie: match body.get("tie_breaker").and_then(|x| x.as_f64()) {
-                    Some(t) => t as f32,
+                tie: match float_option(name, body, "tie_breaker")? {
+                    Some(t) => t,
                     // (`most_fields` and `bool_prefix` add up the fields)
                     None if sums => 1.0,
                     None => 0.0,
                 },
-                boost: boost_of(body)?,
+                boost: boost_of(name, body)?,
                 more: Arc::new(MultiMatchMore {
                     msm: body.get("minimum_should_match").cloned(),
                     slop: slop_of(name, body)?,
                     max_expansions: max_expansions as usize,
-                    transpositions: transpositions(body),
-                    lenient: match body.get("lenient") {
-                        Some(J::Bool(b)) => *b,
-                        Some(J::String(s)) => s == "true",
-                        _ => all,
-                    },
-                    split_synonyms: split_synonyms(body),
-                    analyzer: body.get("analyzer").and_then(|x| x.as_str()).map(String::from),
+                    transpositions: transpositions(name, body)?,
+                    lenient: bool_option(name, body, "lenient")?.unwrap_or(all),
+                    split_synonyms: split_synonyms(name, body)?,
+                    analyzer: analyzer_option(body),
                 }),
             };
             // (`lenient` is said of each field)
-            let zero = body.get("zero_terms_query").cloned().unwrap_or(J::Null);
-            tolerant(q, &serde_json::json!({ "zero_terms_query": zero }))
+            tolerant(name, q, false, body)?
         }
         "geo_bounding_box" => {
             let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
@@ -2079,11 +2362,33 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 },
             };
             if top < bottom {
-                return Err(EsError::new(
-                    400,
-                    "query_shard_exception",
-                    format!("top is below bottom corner: {top} vs. {bottom}"),
-                ));
+                let shown = crate::util_fmt::java_double_string;
+                return Err(EsError::illegal(format!(
+                    "top is below bottom corner: {} vs. {}",
+                    shown(top),
+                    shown(bottom)
+                )));
+            }
+            let method = validation_of(body)?;
+            if method == Validation::Strict {
+                coordinates(
+                    name,
+                    &[("top latitude", top, 90.0), ("bottom latitude", bottom, 90.0)],
+                    &[("left longitude", left, 180.0), ("right longitude", right, 180.0)],
+                )?;
+            }
+            let (mut top, mut left, mut bottom, mut right) = (top, left, bottom, right);
+            if method == Validation::Coerce {
+                // (once around the globe: every longitude, not none)
+                let all = (right - left) % 360.0 == 0.0 && right > left;
+                (top, left) = crate::geo::normalize_point(top, left, !all);
+                (bottom, right) = crate::geo::normalize_point(bottom, right, !all);
+                if all {
+                    (left, right) = (-180.0, 180.0);
+                }
+            }
+            for (lat, lon) in [(top, left), (bottom, right)] {
+                taken_by_lucene(&field, lat, lon)?;
             }
             Q::GeoBox {
                 field,
@@ -2091,23 +2396,66 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 left,
                 bottom,
                 right,
-                ignore_unmapped: ignores_unmapped(body)?,
+                ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                boost: boost_of(name, body)?,
             }
         }
         "geo_distance" => {
             let (field, p) = geo_field(
                 name,
                 body,
-                &["distance", "distance_type", "validation_method", "ignore_unmapped"],
+                &[
+                    "distance",
+                    "unit",
+                    "distance_type",
+                    "validation_method",
+                    "ignore_unmapped",
+                ],
             )?;
             let (lat, lon) = crate::geo::parse_point(p)
                 .ok_or_else(|| EsError::parsing("failed to parse [geo_distance] query. could not parse the point"))?;
             let distance = body
                 .get("distance")
                 .ok_or_else(|| EsError::parsing("geo_distance requires 'distance' to be specified"))?;
-            let meters = crate::geo::parse_distance(distance)
-                .filter(|m| *m >= 0.0)
-                .ok_or_else(|| EsError::illegal(format!("failed to parse distance [{}]", json_text(distance))))?;
+            let unit = match body.get("unit") {
+                None => 1.0,
+                Some(u) => {
+                    let u = json_text(u);
+                    crate::geo::unit_meters(&u)
+                        .ok_or_else(|| EsError::illegal(format!("No distance unit match [{u}]")))?
+                }
+            };
+            let distance = json_text(distance);
+            let (number, own) = crate::geo::split_distance(&distance);
+            let meters = crate::util_fmt::parse_java_double(number).ok_or_else(|| {
+                let why = match number.trim().is_empty() {
+                    true => "empty String".to_string(),
+                    false => format!("For input string: \"{number}\""),
+                };
+                EsError::new(400, "number_format_exception", why)
+            })? * own.unwrap_or(unit);
+            if meters <= 0.0 {
+                return Err(EsError::illegal("distance must be greater than zero"));
+            }
+            if !meters.is_finite() {
+                let why = format!(
+                    "radiusMeters: '{}' is invalid",
+                    crate::util_fmt::java_double_string(meters)
+                );
+                return Err(on_field(&field, why));
+            }
+            let (lat, lon) = match validation_of(body)? {
+                Validation::Strict => {
+                    coordinates(
+                        name,
+                        &[("center point latitude", lat, 90.0)],
+                        &[("center point longitude", lon, 180.0)],
+                    )?;
+                    (lat, lon)
+                }
+                _ => crate::geo::normalize_point(lat, lon, true),
+            };
+            taken_by_lucene(&field, lat, lon)?;
             let plane = match body.get("distance_type").and_then(|x| x.as_str()) {
                 None | Some("arc") => false,
                 Some("plane") => true,
@@ -2119,8 +2467,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 lon,
                 meters,
                 plane,
-                ignore_unmapped: ignores_unmapped(body)?,
-                boost: boost_of(body)?,
+                ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                boost: boost_of(name, body)?,
             }
         }
         "geo_shape" => {
@@ -2148,10 +2496,13 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 return Err(EsError::illegal(format!("Unknown shape operation [{relation}]")));
             }
             let kind = shape.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            // (the centre of a circle and a point are brought into the range, as in what is indexed)
+            let around = |(lat, lon): (f64, f64)| crate::geo::normalize_point(lat, lon, true);
             if kind.eq_ignore_ascii_case("circle") {
                 let (lat, lon) = shape
                     .get("coordinates")
                     .and_then(crate::geo::parse_point)
+                    .map(around)
                     .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
                 let meters = match shape.get("radius") {
                     None => {
@@ -2199,16 +2550,25 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     lon,
                     meters,
                     relation,
-                    ignore_unmapped: ignores_unmapped(body)?,
+                    ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                    boost: shape_score(boost_of(name, body)?),
                 });
             }
-            let rings =
-                crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+            let mut rings = crate::index::parse_shape(shape, true)
+                .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+            for part in rings.iter_mut().flatten().filter(|r| r.len() == 1) {
+                let (lat, lon) = around((part[0].1, part[0].0));
+                part[0] = (lon, lat);
+            }
             Q::GeoShape {
                 field,
-                rings: crate::geo::QueryShape::new(rings),
+                rings: match kind.eq_ignore_ascii_case("envelope") {
+                    true => crate::geo::QueryShape::envelope(rings),
+                    false => crate::geo::QueryShape::new(rings),
+                },
                 relation,
-                ignore_unmapped: ignores_unmapped(body)?,
+                ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                boost: shape_score(boost_of(name, body)?),
             }
         }
         "geo_grid" => {
@@ -2240,8 +2600,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             Q::GeoGrid {
                 field,
                 cell,
-                ignore_unmapped: ignores_unmapped(body)?,
-                boost: boost_of(body)?,
+                ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                boost: boost_of(name, body)?,
             }
         }
         "geo_polygon" => {
@@ -2255,6 +2615,24 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .map(|pt| crate::geo::parse_point(pt).map(|(lat, lon)| (lon, lat)))
                 .collect::<Option<_>>()
                 .ok_or_else(|| EsError::parsing("[geo_polygon] malformed point"))?;
+            let method = validation_of(body)?;
+            for (lon, lat) in ring.iter_mut() {
+                match method {
+                    Validation::Strict => {
+                        let bad = [
+                            ("latitude", *lat, crate::geo::valid_lat(*lat)),
+                            ("longitude", *lon, crate::geo::valid_lon(*lon)),
+                        ];
+                        if let Some((what, x, _)) = bad.into_iter().find(|b| !b.2) {
+                            let x = crate::util_fmt::java_double_string(x);
+                            let why = format!("illegal {what} value [{x}] for [geo_polygon]");
+                            return Err(EsError::new(400, "query_shard_exception", why));
+                        }
+                    }
+                    Validation::Coerce => (*lat, *lon) = crate::geo::normalize_point(*lat, *lon, true),
+                    Validation::IgnoreMalformed => {}
+                }
+            }
             if ring.len() < 3 {
                 return Err(EsError::parsing("too few points defined for geo_polygon query"));
             }
@@ -2265,7 +2643,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 field,
                 rings: crate::geo::QueryShape::new(vec![vec![ring]]),
                 relation: "intersects".into(),
-                ignore_unmapped: ignores_unmapped(body)?,
+                ignore_unmapped: bool_option(name, body, "ignore_unmapped")?.unwrap_or(false),
+                boost: boost_of(name, body)?,
             }
         }
         // ES queries that the server knows but does not execute
@@ -2283,9 +2662,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .map(Box::new)
                     .ok_or_else(|| EsError::parsing(format!("[boosting] query requires '{k}' query to be set")))
             };
-            let negative_boost = o
-                .get("negative_boost")
-                .and_then(|x| x.as_f64())
+            let negative_boost = float_option(name, body, "negative_boost")?
                 .ok_or_else(|| EsError::parsing("[boosting] query requires 'negative_boost' to be set"))?;
             if negative_boost < 0.0 {
                 return Err(EsError::illegal(
@@ -2295,8 +2672,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             Q::Boosting {
                 positive: part("positive")?,
                 negative: part("negative")?,
-                negative_boost: negative_boost as f32,
-                boost: boost_of(body)?,
+                negative_boost,
+                boost: boost_of(name, body)?,
             }
         }
         "terms_set" => {
@@ -2360,7 +2737,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 field,
                 terms,
                 required: Arc::new(required),
-                boost: boost_of(p)?,
+                boost: boost_of(name, p)?,
             }
         }
         "function_score" => Q::FunctionScore(Arc::new(crate::scorefn::FunctionScore::parse(body)?)),
@@ -2377,8 +2754,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     o.get("script")
                         .ok_or_else(|| EsError::illegal("script_score: script must not be null"))?,
                 )?),
-                min_score: o.get("min_score").and_then(|x| x.as_f64()).map(|x| x as f32),
-                boost: boost_of(body)?,
+                min_score: float_option(name, body, "min_score")?,
+                boost: boost_of(name, body)?,
             }
         }
         "script" => {
@@ -2391,7 +2768,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     o.get("script")
                         .ok_or_else(|| EsError::illegal("script cannot be null"))?,
                 )?),
-                boost: boost_of(body)?,
+                boost: boost_of(name, body)?,
             }
         }
         crate::eql::FILTER => Q::Eql(Arc::new(crate::eql::filter(body)?)),
@@ -2412,7 +2789,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .to_string(),
                 origin: need("origin")?,
                 pivot: need("pivot")?,
-                boost: boost_of(body)?,
+                boost: boost_of(name, body)?,
             }
         }
         "pinned" => {
@@ -2444,11 +2821,13 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     o.get("organic")
                         .ok_or_else(|| EsError::parsing("[pinned] query requires [organic]"))?,
                 )?),
+                boost: boost_in(name, body)?,
             }
         }
         LISTED => Q::Listed(Arc::new(Listed::parse(body)?)),
         "more_like_this" => Q::MoreLikeThis(Arc::new(crate::mlt::Mlt::parse(body)?)),
         "wrapper" => {
+            options(&["query"])?;
             let encoded = body
                 .get("query")
                 .and_then(|x| x.as_str())
@@ -2463,7 +2842,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             // the boost is given next to the rule
             body.as_object()
                 .and_then(|o| o.values().find(|v| v.is_object()))
-                .map_or(Ok(1.0), boost_of)?
+                .map_or(Ok(1.0), |b| boost_of(name, b))?
         }),
         span @ ("span_term" | "span_near" | "span_or" | "span_not" | "span_first" | "span_multi"
         | "span_containing" | "span_within" | "field_masking_span") => {
@@ -2473,8 +2852,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 "span_term" => body
                     .as_object()
                     .and_then(|o| o.values().find(|v| v.is_object()))
-                    .map_or(Ok(1.0), boost_of)?,
-                _ => boost_of(body)?,
+                    .map_or(Ok(1.0), |b| boost_of(name, b))?,
+                _ => boost_of(name, body)?,
             };
             Q::Positional(
                 Arc::new(crate::spans::Positional {
@@ -2553,6 +2932,16 @@ type SparseTokens = Arc<Vec<(String, f32)>>;
 
 pub(crate) type AggFilters = HashMap<(usize, u64), Arc<RoaringBitmap>>;
 
+/// What aggregations keep for the whole shard, one for all levels of nested objects.
+#[derive(Default)]
+pub(crate) struct AggKept {
+    /// the documents of the filters, by the address of the query and the segment: kept while aggregations are
+    /// collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
+    pub(crate) filters: rdb_common::sync::Mutex<Option<AggFilters>>,
+    /// the smallest term of a field in the dictionaries of the shard, by the level of nested objects and the field
+    pub(crate) least: rdb_common::sync::Mutex<HashMap<(String, String), Option<Arc<str>>>>,
+}
+
 pub struct ShardCtx<'a> {
     pub index: &'a Index,
     pub snap: &'a ShardSnapshot,
@@ -2577,6 +2966,8 @@ pub struct ShardCtx<'a> {
     /// When the work this search is a part of ends (see [`crate::search::until`]): what it found then is of no use, so it
     /// is left at the next segment.
     pub(crate) until: Option<std::time::Instant>,
+    /// What `spans` found of the patterns of the request in the dictionaries of all segments.
+    pub(crate) span_terms: crate::spans::PatternTerms,
     /// The tokens left of a pruned `sparse_vector` query, by the address of the query: statistics of all segments.
     sparse_kept: rdb_common::sync::Mutex<HashMap<String, SparseTokens>>,
     /// `knn` queries: the default `k` and the clauses already evaluated on this shard
@@ -2603,9 +2994,11 @@ pub struct ShardCtx<'a> {
     /// core predicates of `range` queries (bounds and date options as the key), converted once per request
     /// instead of once per segment (see `exec::clause::range_pred_cached`)
     pub(crate) range_preds: rdb_common::sync::Mutex<RangePreds>,
-    /// the documents of the filters of aggregations, by the address of the query and the segment: kept while
-    /// aggregations are collected for one bucket after another (`aggs::ext::replay`), `None` otherwise
-    pub(crate) agg_filters: rdb_common::sync::Mutex<Option<AggFilters>>,
+    pub(crate) agg_kept: Arc<AggKept>,
+    /// the context of the documents, which a `reverse_nested` aggregation goes back to from this one
+    pub(crate) up: rdb_common::sync::Mutex<Option<Arc<ShardCtx<'a>>>>,
+    /// The number of the shard (a snapshot does not know whose it is).
+    pub(crate) shard: u32,
     /// what this shard's part of the request holds in the query memory pool (`qmem`): given back when the
     /// context is dropped
     pub(crate) mem: crate::qmem::QueryMem,
@@ -2781,6 +3174,13 @@ pub(crate) fn half(x: f64) -> f64 {
 /// The numbers a `half_float` field takes for `h`, between these two. (Segments of older versions hold them as given.)
 fn half_around(h: f64) -> (Value, bool, Value, bool) {
     let step = half_step(h);
+    if h == 0.0 {
+        // (what is rounded to a zero keeps its sign)
+        return match h.is_sign_negative() {
+            true => (Value::F64(-step / 2.0), false, Value::F64(-0.0), true),
+            false => (Value::F64(0.0), true, Value::F64(step / 2.0), false),
+        };
+    }
     // (below a power of two they lie closer)
     let inner = match h.abs() {
         a if a > 2f64.powi(-14) && a == 2f64.powi(a.log2().floor() as i32) => step / 2.0,
@@ -2806,6 +3206,8 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
         });
     }
     Ok(match core_value(f, v)? {
+        // (its values are whole numbers of a part, which have one zero)
+        Some(Value::F64(x)) if f.scaling.is_some() => Meaning::One(Value::F64(x + 0.0)),
         Some(Value::F64(h)) if matches!(f.ty, FType::HalfFloat) && h.is_finite() => {
             let (lo, a, hi, b) = half_around(h);
             Meaning::Span(lo, a, hi, b)
@@ -2831,6 +3233,17 @@ fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -
         _ => date,
     };
     crate::datemath::resolve(v, up, opts).map_err(|e| EsError::new(400, "parse_exception", e))
+}
+
+/// Whether a zero of a double column is a value or a bound of the predicate.
+fn of_zero(p: &Pred) -> bool {
+    let zero = |v: &Value| matches!(v, Value::F64(x) if *x == 0.0);
+    match p {
+        Pred::Eq(_, v) => zero(v),
+        Pred::In(_, l) => l.iter().any(zero),
+        Pred::Range { lo, hi, .. } => [lo, hi].into_iter().flatten().any(|b| zero(&b.value)),
+        _ => false,
+    }
 }
 
 /// One predicate for values and spans of one column: the spans that touch are one, and those left are apart.
@@ -2994,6 +3407,8 @@ pub(crate) fn range_pred(
                     ))),
                 },
                 FType::Float | FType::HalfFloat => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
+                // (see `meaning`)
+                t if t.is_numeric() && f.scaling.is_some() => float_value(v).map(|x| Some(Value::F64(x + 0.0))),
                 t if t.is_numeric() => float_value(v).map(|x| Some(Value::F64(x))),
                 _ => Ok(None),
             },
@@ -3131,6 +3546,7 @@ impl<'a> ShardCtx<'a> {
             expanded: Default::default(),
             named: Default::default(),
             until: None,
+            span_terms: Default::default(),
             sparse_kept: Default::default(),
             knn: Default::default(),
             stat_segs: None,
@@ -3142,7 +3558,9 @@ impl<'a> ShardCtx<'a> {
             new_exec: !crate::exec::legacy_enabled(),
             term_lists: Arc::default(),
             range_preds: rdb_common::sync::Mutex::new(Vec::new()),
-            agg_filters: rdb_common::sync::Mutex::new(None),
+            agg_kept: Default::default(),
+            up: Default::default(),
+            shard: 0,
             mem: crate::qmem::QueryMem::new(index.query_budget()),
         }
     }
@@ -3318,9 +3736,15 @@ impl<'a> ShardCtx<'a> {
                     }
                     FType::DenseVector(_) => return Err(crate::vectors::no_query(f, "term")),
                     _ if f.ty.is_text() => {
-                        // (any of the terms, with a constant score: Lucene's `TermInSetQuery`)
-                        let alts: Vec<String> = values.iter().map(value_text).collect();
-                        let docs = self.text_terms(st, f, &[alts], false, *boost, false)?.docs;
+                        // (any of the terms, with a constant score: Lucene's `TermInSetQuery`, no clause for each)
+                        let tf = st.seg.text_field(f, &self.index.analyzers)?;
+                        let mut docs = RoaringBitmap::new();
+                        for v in values.iter() {
+                            crate::util::in_time();
+                            if let Some(p) = tf.term(&value_text(v)) {
+                                docs.extend(p.docs.iter().filter(|d| st.live(**d)));
+                            }
+                        }
                         return Ok(filt(docs, *boost));
                     }
                     _ => {}
@@ -3663,6 +4087,7 @@ impl<'a> ShardCtx<'a> {
                 bottom,
                 right,
                 ignore_unmapped,
+                boost,
             } => {
                 let f = self.geo_field(field, *ignore_unmapped)?;
                 let mut docs = RoaringBitmap::new();
@@ -3706,7 +4131,7 @@ impl<'a> ShardCtx<'a> {
                         }
                     }
                 }
-                filt(docs, 1.0)
+                filt(docs, *boost)
             }
             Q::Named { query, .. } => return self.eval(query, st, scored),
             Q::Knn(knn) => crate::vectors::eval_knn(self, knn, st, need)?,
@@ -3739,7 +4164,7 @@ impl<'a> ShardCtx<'a> {
                 boost,
             } => crate::scorefn::eval_distance_feature(self, field, origin, pivot, *boost, st, need)?,
             Q::Listed(l) => crate::scorefn::eval_listed(self, l, st, need)?,
-            Q::Pinned { ids, organic } => crate::scorefn::eval_pinned(self, ids, organic, st, need)?,
+            Q::Pinned { ids, organic, boost } => crate::scorefn::eval_pinned(self, ids, organic, *boost, st, need)?,
             Q::MoreLikeThis(m) => {
                 let q = self.expand_once(Arc::as_ptr(m) as usize, || m.expand(self))?;
                 return self.eval(&q, st, scored);
@@ -3858,6 +4283,7 @@ impl<'a> ShardCtx<'a> {
                 meters,
                 relation,
                 ignore_unmapped,
+                boost,
             } => {
                 let mut docs = RoaringBitmap::new();
                 match self.mapped_for(field, *ignore_unmapped, "shape")? {
@@ -3897,17 +4323,18 @@ impl<'a> ShardCtx<'a> {
                         ))
                     }
                 }
-                filt(docs, 1.0)
+                filt(docs, *boost)
             }
             Q::GeoShape {
                 field,
                 rings,
                 relation,
                 ignore_unmapped,
+                boost,
             } => {
                 let mut docs = RoaringBitmap::new();
                 let Some(f) = self.shape_field(field, *ignore_unmapped, rings, relation)? else {
-                    return Ok(filt(docs, 1.0));
+                    return Ok(filt(docs, *boost));
                 };
                 let bounds: Vec<_> = rings
                     .iter()
@@ -3974,7 +4401,7 @@ impl<'a> ShardCtx<'a> {
                         ))
                     }
                 }
-                filt(docs, 1.0)
+                filt(docs, *boost)
             }
         })
     }
@@ -4008,7 +4435,8 @@ impl<'a> ShardCtx<'a> {
     ) -> EsResult<RoaringBitmap> {
         match mk(f)? {
             Some(p) => {
-                if matches!(p, Pred::Or(_)) {
+                // (the scan of the core takes both zeros for one value)
+                if matches!(p, Pred::Or(_)) || of_zero(&p) {
                     let all = 0..st.seg.rows;
                     if let Some(leaf) = crate::exec::ColLeaf::new(st, Some(Arc::new(p.clone())), None, "terms")? {
                         let mut docs = leaf.window(all)?;
@@ -4205,16 +4633,19 @@ impl<'a> ShardCtx<'a> {
                             docs = Some(RoaringBitmap::new());
                             continue;
                         };
+                        let key = rdb_engine::segbuild::f64_key;
                         let (lo, hi) = (side(lo), side(hi));
+                        let (lo, hi) = (lo.map(|(b, at)| (key(b), at)), hi.map(|(b, at)| (key(b), at)));
                         let dv = st.seg.dv(f.col)?;
-                        let keep = RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize) {
-                            Some(x) => {
-                                lo.is_none_or(|(b, at)| x > b || (at && x == b))
-                                    && hi.is_none_or(|(b, at)| x < b || (at && x == b))
-                            }
-                            None => false,
-                        }))
-                        .unwrap_or_default();
+                        let keep =
+                            RoaringBitmap::from_sorted_iter(d.iter().filter(|&r| match dv.f64(r as usize).map(key) {
+                                Some(x) => {
+                                    lo.is_none_or(|(b, at)| x > b || (at && x == b))
+                                        && hi.is_none_or(|(b, at)| x < b || (at && x == b))
+                                }
+                                None => false,
+                            }))
+                            .unwrap_or_default();
                         docs = Some(keep);
                         continue;
                     }
@@ -4423,14 +4854,7 @@ impl<'a> ShardCtx<'a> {
         if let Some(a) = explicit {
             return self.index.analyzers.get(a);
         }
-        match &f.ty {
-            FType::Text {
-                analyzer,
-                search_analyzer,
-            } => self.index.analyzers.get(search_analyzer.as_deref().unwrap_or(analyzer)),
-            FType::SearchAsYouType { analyzer } => self.index.analyzers.get(analyzer),
-            _ => self.index.analyzers.get("keyword"),
-        }
+        self.index.analyzers.get(analyzer_name(f))
     }
 
     /// Field statistics per shard: (doc_count, sum_ttf).
@@ -4820,14 +5244,7 @@ impl<'a> ShardCtx<'a> {
             let mut out = Vec::new();
             let mut i = 0;
             while i < terms.len() {
-                let mut hit = None;
-                for len in (1..=syn.max_len.min(terms.len() - i)).rev() {
-                    if let Some(g) = syn.index.get(&terms[i..i + len]) {
-                        hit = Some((len, *g));
-                        break;
-                    }
-                }
-                match hit {
+                match syn.at_start(&terms[i..]) {
                     Some((len, g)) => {
                         out.push(syn.groups[g].clone());
                         i += len;
@@ -5103,7 +5520,7 @@ impl<'a> ShardCtx<'a> {
                     continue;
                 }
                 (Some(a), _) => a.clone(),
-                (_, t) => analyzer_name(t),
+                _ => analyzer_name(f).to_string(),
             };
             match texts.iter_mut().find(|t| t.0 == analyzer) {
                 Some(t) => t.1.push((path.clone(), *b)),
@@ -5358,7 +5775,7 @@ impl<'a> ShardCtx<'a> {
                     crate::util::in_time();
                     let name = match &more.analyzer {
                         Some(a) => a.clone(),
-                        None => self.field(f).map(|f| analyzer_name(&f.ty)).unwrap_or_default(),
+                        None => self.field(f).map(|f| analyzer_name(f).to_string()).unwrap_or_default(),
                     };
                     if asked.insert(name) && !empty(f, query, more.analyzer.as_deref())? {
                         is = false;
@@ -5403,6 +5820,9 @@ impl<'a> ShardCtx<'a> {
             Q::QueryString { ast, opts } => {
                 self.query_string(ast, opts)?;
             }
+            Q::MoreLikeThis(m) => {
+                m.fields(self)?;
+            }
             Q::Tolerant { lenient: true, .. } => return Ok(()),
             Q::GeoBox {
                 field, ignore_unmapped, ..
@@ -5420,6 +5840,7 @@ impl<'a> ShardCtx<'a> {
                 ignore_unmapped,
                 rings,
                 relation,
+                ..
             } => {
                 self.shape_field(field, *ignore_unmapped, rings, relation)?;
             }
@@ -5491,20 +5912,10 @@ impl<'a> ShardCtx<'a> {
         relation: &str,
     ) -> EsResult<Option<&FieldDef>> {
         let f = self.mapped_for(field, ignore_unmapped, "shape")?;
-        if f.is_some() && shape.is_unsupported(relation) {
-            let why = "found an unsupported shape Line";
-            let mut e = EsError::new(
-                400,
-                "query_shard_exception",
-                format!("Exception creating query on Field [{field}] {why}"),
-            );
-            e.extra = vec![(
-                "caused_by".into(),
-                serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
-            )];
-            return Err(e);
+        match f.and(shape.refused(relation)) {
+            Some(why) => Err(on_field(field, why.into())),
+            None => Ok(f),
         }
-        Ok(f)
     }
 
     fn value_check(&self, field: &str, value: &J, query: &str) -> EsResult<()> {
@@ -7261,19 +7672,6 @@ impl<'q> EditWalk<'q> {
             Some(c) => AfterDead::To(p, c),
             None => AfterDead::Past(p),
         }
-    }
-}
-
-/// `ignore_unmapped` of a geo query.
-fn ignores_unmapped(body: &J) -> EsResult<bool> {
-    match body.get("ignore_unmapped") {
-        None | Some(J::Null) => Ok(false),
-        Some(J::Bool(b)) => Ok(*b),
-        Some(J::String(s)) if s == "true" || s == "false" => Ok(s == "true"),
-        Some(v) => Err(EsError::illegal(format!(
-            "Failed to parse value [{}] as only [true] or [false] are allowed.",
-            json_text(v)
-        ))),
     }
 }
 

@@ -12,18 +12,42 @@ use rdb_engine::topn::{SortBy, SortSpec};
 use rdb_engine::{Expr, Pred};
 use rdb_format::storage::{LocalFs, Storage};
 use rdb_format::BlockCache;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub struct Flags(pub Vec<String>);
+/// The flags of a command.
+#[derive(Debug)]
+pub struct Flags(BTreeMap<String, String>);
 impl Flags {
+    /// `--name value`, `--name=value` for the names in `valued`, `--name` for those in `switches`. Anything else
+    /// is an error: a command that runs with the default of a mistyped flag works on another table than meant.
+    pub fn parse(args: &[String], valued: &[&str], switches: &[&str]) -> Result<Flags> {
+        let mut flags = BTreeMap::new();
+        let mut args = args.iter();
+        while let Some(a) = args.next() {
+            let Some(flag) = a.strip_prefix("--") else {
+                return Err(Error::invalid(format!("unexpected argument '{a}'")));
+            };
+            let (name, value) = match flag.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (flag, None),
+            };
+            let value = if valued.contains(&name) {
+                value
+                    .or_else(|| args.next().cloned())
+                    .ok_or_else(|| Error::invalid(format!("--{name}: a value is missing")))?
+            } else if switches.contains(&name) && value.is_none() {
+                String::new()
+            } else {
+                return Err(Error::invalid(format!("unknown option '{a}' of this command")));
+            };
+            flags.insert(name.to_string(), value);
+        }
+        Ok(Flags(flags))
+    }
     pub fn get(&self, name: &str) -> Option<&str> {
-        let flag = format!("--{name}");
-        self.0
-            .iter()
-            .position(|a| *a == flag)
-            .and_then(|i| self.0.get(i + 1))
-            .map(|s| s.as_str())
+        self.0.get(name).map(|v| v.as_str())
     }
     pub fn num(&self, name: &str, default: u64) -> Result<u64> {
         match self.get(name) {
@@ -35,7 +59,7 @@ impl Flags {
         }
     }
     pub fn has(&self, name: &str) -> bool {
-        self.0.iter().any(|a| *a == format!("--{name}"))
+        self.0.contains_key(name)
     }
 }
 
@@ -824,4 +848,26 @@ pub fn export(_cfg: &Config, f: &Flags) -> Result<()> {
         start += n as u64;
     }
     w.flush().map_err(io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_are_read_in_both_forms_and_unknown_ones_refused() {
+        let parse = |s: &str| {
+            let args: Vec<String> = s.split_whitespace().map(String::from).collect();
+            Flags::parse(&args, &["table", "rows"], &["compact"])
+        };
+        for s in ["--rows=5 --table x --compact", "--compact --rows 5 --table=x"] {
+            let f = parse(s).unwrap();
+            assert_eq!((f.num("rows", 1).unwrap(), f.get("table")), (5, Some("x")), "{s}");
+            assert!(f.has("compact"));
+        }
+        assert_eq!(parse("").unwrap().num("rows", 1).unwrap(), 1);
+        for s in ["--row 5", "--rows", "5", "--compact=1", "--table a b"] {
+            assert!(parse(s).is_err(), "{s}");
+        }
+    }
 }

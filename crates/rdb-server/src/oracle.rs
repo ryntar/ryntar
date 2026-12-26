@@ -2463,9 +2463,7 @@ impl Gen {
             let text = self.field_of(false, &[Kind::Text]).map(|f| f.name).unwrap_or_default();
             match self.r.below(4) {
                 0 => {
-                    // with size 0 too ES builds the sort and rejects it; the server does not (see the report)
                     b.insert("sort".into(), json!([{text.clone(): "asc"}]));
-                    b.insert("size".into(), json!(10));
                 }
                 1 => {
                     b.insert("aggs".into(), json!({"bad": {"terms": {"field": text}}}));

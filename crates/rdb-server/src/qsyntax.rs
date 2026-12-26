@@ -331,21 +331,16 @@ impl Lexer {
         }));
         // <REGEXPTERM: "/" (~["/"] | "\\/")* "/">
         out.push((k::REGEXPTERM, {
-            *read = (*read).max(i + 1);
-            if self.ch(i) == Some('/') {
-                let mut j = i + 1;
-                loop {
-                    *read = (*read).max(j + 1);
-                    match self.ch(j) {
-                        None => break Match::None,
-                        Some('/') => break Match::Len(j + 1 - i),
-                        Some('\\') if self.ch(j + 1) == Some('/') => j += 2,
-                        Some(_) => j += 1,
-                    }
-                }
-            } else {
-                Match::None
-            }
+            let rest = self.s.get(i..).unwrap_or_default();
+            let len = regexp_len(rest);
+            *read = (*read).max(match rest.first() {
+                // (without an end, or with one that could have been an escape, all of it was read)
+                Some('/') => len
+                    .filter(|&n| rest[n - 2] != '\\')
+                    .map_or(i + rest.len() + 1, |n| i + n),
+                _ => i + 1,
+            });
+            len.map_or(Match::None, Match::Len)
         }));
         out.push((k::RANGEIN_START, self.word(i, "[", read)));
         out.push((k::RANGEEX_START, self.word(i, "{", read)));
@@ -514,6 +509,21 @@ impl Lexer {
 }
 
 /// JavaCC's `add_escapes`.
+/// The length of the regular expression between slashes that `s` starts with, the slashes included; `None` without an
+/// end. The first slash that does not follow a backslash ends it. Where there is none, the last one does: a backslash
+/// may stand for itself, and the longest text is taken.
+pub(crate) fn regexp_len(s: &[char]) -> Option<usize> {
+    s.first().filter(|c| **c == '/')?;
+    let mut last = None;
+    for (i, _) in s.iter().enumerate().skip(1).filter(|(_, c)| **c == '/') {
+        last = Some(i + 1);
+        if s[i - 1] != '\\' {
+            break;
+        }
+    }
+    last
+}
+
 fn escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.encode_utf16() {

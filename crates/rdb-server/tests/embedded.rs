@@ -1290,33 +1290,93 @@ fn a_file_that_cannot_be_read_closes_its_index_only() {
     server.shutdown().unwrap();
 }
 
-/// A server that ends does not close its data under the searches nobody waits for, also those that were deleted.
+/// A search ends with its client: when that closes its connection, deletes the search or stops the server. Each of these
+/// would take minutes.
 #[test]
-fn a_shutdown_waits_for_async_searches() {
+fn a_search_ends_with_its_client() {
     let _one = alone();
     let dir = Dir::new("asyncend");
-    let server = Server::builder(config(&dir.0)).start().expect("start");
+    let start = || Server::builder(config(&dir.0)).start().expect("start");
+    let server = start();
     let docs: String = (0..20_000)
         .map(|n| format!("{{\"index\":{{}}}}\n{{\"n\":{n}}}\n"))
         .collect();
     let (st, r) = call(&server, None, "POST", "/d/_bulk?refresh=true", &docs);
     assert_eq!((st, &r["errors"]), (200, &json!(false)));
-    let source = "double x = doc['n'].value; for (int i = 0; i < 500; i++) { x += i % 7; } return x;";
-    let slow = json!({"sort": {"_script": {"type": "number", "script": {"source": source}}}});
-    let begin = || {
+    let source = "double x = doc['n'].value; for (int i = 0; i < 50000; i++) { x += i % 7; } return x;";
+    let slow = json!({"sort": {"_script": {"type": "number", "script": {"source": source}}}}).to_string();
+    let begin = |server: &Server| {
         let path = "/d/_async_search?wait_for_completion_timeout=1ms";
-        let (st, r) = call(&server, None, "POST", path, &slow.to_string());
+        let (st, r) = call(server, None, "POST", path, &slow);
         assert_eq!((st, &r["is_running"]), (200, &json!(true)), "{r}");
         r["id"].as_str().unwrap().to_string()
     };
-    let deleted = begin();
-    begin();
-    assert_eq!(
-        call(&server, None, "DELETE", &format!("/_async_search/{deleted}"), "").0,
-        200
+    let ends = |server: Server, what: &str| {
+        let t = Instant::now();
+        server.shutdown().expect("a clean end");
+        assert!(t.elapsed() < Duration::from_secs(20), "{what}: {:?}", t.elapsed());
+    };
+    begin(&server);
+    ends(server, "a search that nobody waits for");
+
+    let server = start();
+    let id = begin(&server);
+    let path = format!("/_async_search/{id}");
+    assert_eq!(call(&server, None, "DELETE", &path, "").0, 200);
+    assert_eq!(call(&server, None, "GET", &path, "").0, 404);
+    ends(server, "a deleted search");
+
+    let server = start();
+    let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+    let head = format!(
+        "POST /d/_search HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{slow}",
+        slow.len()
     );
-    server.shutdown().expect("a clean end");
-    let server = Server::builder(config(&dir.0)).start().expect("start again");
+    c.write_all(head.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // (it runs: nothing came yet)
+    c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    assert!(c.read(&mut [0; 1]).is_err());
+    drop(c);
+    ends(server, "a search whose client has gone");
+
+    // (the same of ES|QL: rows made of rows, functions over long values and text taken apart)
+    let digits = (0..60).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+    let many = format!(
+        "ROW a = [{digits}], b = [{digits}], c = [{digits}], d = [{digits}], e = [{digits}] | MV_EXPAND a | MV_EXPAND b \
+         | MV_EXPAND c | MV_EXPAND d | MV_EXPAND e"
+    );
+    for end in [
+        "STATS n = COUNT(*)",
+        "EVAL t = REPEAT(\"ab \", 20000), u = LENGTH(REPLACE(t, \"a+b\", \"c\")) | STATS n = SUM(u)",
+        "EVAL t = CONCAT(a::STRING, REPEAT(\" x\", 5000)) | GROK t \"%{NUMBER:n:int} %{GREEDYDATA:g}\" | STATS n = SUM(n)",
+        "EVAL t = CONCAT(a::STRING, REPEAT(\" x\", 5000)) | DISSECT t \"%{n} %{g}\" | STATS n = COUNT(g)",
+    ] {
+        let q = json!({"query": format!("{many} | {end}")});
+        let server = start();
+        let mut c = std::net::TcpStream::connect(server.addr()).expect("connect");
+        let body = q.to_string();
+        let head = format!(
+            "POST /_query HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        c.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        c.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert!(c.read(&mut [0; 1]).is_err(), "{end}");
+        drop(c);
+        ends(server, end);
+        let server = start();
+        let mut q = q;
+        q["wait_for_completion_timeout"] = json!("1ms");
+        let (st, r) = call(&server, None, "POST", "/_query/async", &q.to_string());
+        assert_eq!((st, &r["is_running"]), (200, &json!(true)), "{r}");
+        let path = format!("/_query/async/{}", r["id"].as_str().unwrap());
+        assert_eq!(call(&server, None, "DELETE", &path, "").0, 200);
+        ends(server, end);
+    }
+
+    let server = start();
     assert_eq!(call(&server, None, "GET", "/d/_count", "").1["count"], 20_000);
     server.shutdown().expect("a clean end");
 }

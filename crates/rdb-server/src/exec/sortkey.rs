@@ -9,7 +9,7 @@
 //! **Ranks.** The first key of a sort is also ranked: a `u64` per row whose ascending order is the order of
 //! `search::cmp_keys` on that key (direction and missing values included), equal exactly when `cmp_keys` finds
 //! the keys equal. Integers rank by their value with the sign bit flipped, doubles by their ordered bits with
-//! `-0.0` taken as `0.0` and every NaN as the one greatest value (the order `cmp_f64` gives), a descending sort by
+//! `-0.0` before `0.0` and every NaN as the one greatest value (the order `cmp_f64` gives), a descending sort by
 //! the complement. Keywords rank by dictionary code: `2 + 2c` ascending, `2 + 2(u32::MAX - c)` descending, so that
 //! a string between two codes of this segment (a `search_after` value, a bound from another segment, a custom
 //! `missing` string) has the odd rank between them ([`ColKey::rank_str`]); a row without a value ranks `0`
@@ -45,22 +45,10 @@ pub(crate) fn enc_i(v: i64) -> u64 {
     v as u64 ^ SIGN
 }
 
-/// Rank of a double, ascending, in the order of `cmp_f64` (`-0.0` equals `0.0`, NaN after everything).
+/// Rank of a double, ascending, in the order of `cmp_f64` (`-0.0` before `0.0`, NaN after everything).
 #[inline]
 pub(crate) fn enc_f(v: f64) -> u64 {
-    let f = if v == 0.0 {
-        0.0
-    } else if v.is_nan() {
-        f64::NAN
-    } else {
-        v
-    };
-    let b = f.to_bits();
-    if b >> 63 == 1 {
-        !b
-    } else {
-        b | SIGN
-    }
+    rdb_engine::segbuild::f64_key(v)
 }
 
 /// Rank of a score, ascending (`-0.0` equals `0.0`; NaN scores are not ranked, see `topk.rs`).
@@ -346,7 +334,7 @@ impl ColKey {
                 for b in 0..c.blocks() {
                     let m = c.block_meta(b);
                     if m.has_minmax {
-                        for x in [m.min, m.max] {
+                        for x in self.bounds(m.min, m.max) {
                             let v = match self.kind {
                                 ColKind::I => Val::I(x as i64),
                                 ColKind::F => Val::F(f64::from_bits(x)),
@@ -367,6 +355,15 @@ impl ColKey {
         Ok(best.map(|b| b.1))
     }
 
+    /// The bounds of a block, whose statistics do not tell the two zeros apart: it may have either.
+    fn bounds(&self, min: u64, max: u64) -> [u64; 2] {
+        let zero = |x: u64, z: f64| match self.kind {
+            ColKind::F if f64::from_bits(x) == 0.0 => z.to_bits(),
+            _ => x,
+        };
+        [zero(min, -0.0), zero(max, 0.0)]
+    }
+
     /// Best and worst rank of the rows of block `b` of the column (`None`: not known), from its statistics.
     pub(crate) fn block_ranks(&self, b: usize) -> Option<(u64, u64)> {
         let c = self.col.as_ref()?;
@@ -380,7 +377,7 @@ impl ColKey {
             worst = worst.max(r);
         };
         if m.has_minmax {
-            for x in [m.min, m.max] {
+            for x in self.bounds(m.min, m.max) {
                 take(self.rank_val(Some(match self.kind {
                     ColKind::I => Val::I(x as i64),
                     ColKind::F => Val::F(f64::from_bits(x)),
@@ -411,12 +408,7 @@ impl ColKey {
                     SK::I(v) => *v as f64,
                     _ => return Ok(None),
                 };
-                // the two zero keys share a rank: start at the first of them in the walk's direction
-                Some(if v == 0.0 {
-                    f64_key(if self.desc { 0.0 } else { -0.0 })
-                } else {
-                    f64_key(v)
-                })
+                Some(f64_key(v))
             }
             (ColKind::S, SK::S(Some(s))) => match &self.col {
                 Some(c) => Some(c.dict().rank(s.as_bytes(), false)? as i64),

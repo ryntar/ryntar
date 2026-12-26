@@ -9,7 +9,7 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
-use rdb_common::sync::{Arc, Mutex};
+use rdb_common::sync::Arc;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,14 +107,10 @@ const PHASES: [&str; 5] = ["hot", "warm", "cold", "frozen", "delete"];
 
 /// Whether the loop runs in this process (an index can be put under a policy only then).
 pub static RUNNER: AtomicBool = AtomicBool::new(false);
-/// Indices to look at on the next tick, whatever the poll interval.
-static DUE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn mark_due(name: &str) {
-    if let Ok(mut d) = DUE.lock() {
-        d.get_or_insert_with(HashSet::new).insert(name.to_string());
-    }
-}
+/// In the state of an index: when somebody asked for its next step, which is then looked at at once, whatever the poll
+/// interval. (In the state, as the one who asks is seldom on the node that runs the policies.)
+const ASKED: &str = "asked";
 
 /// The settings `index.lifecycle.*` this server knows.
 pub const SETTINGS: [&str; 7] = [
@@ -734,7 +730,8 @@ fn poll_interval(srv: &Server) -> Duration {
 /// all of them.
 pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     RUNNER.store(true, Ordering::Relaxed);
-    let mut checked: HashMap<String, Instant> = HashMap::new();
+    // when an index was looked at, and for whom ([`ASKED`])
+    let mut checked: HashMap<String, (Instant, J)> = HashMap::new();
     // (definitions that no index was in a minute ago)
     let mut idle: HashMap<String, Instant> = HashMap::new();
     let mut streams_run: Option<Instant> = None;
@@ -773,7 +770,6 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             }
             continue;
         }
-        let due = DUE.lock().ok().and_then(|mut d| d.take()).unwrap_or_default();
         let poll = poll_interval(&srv);
         let states = srv.meta(STATE);
         let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
@@ -793,9 +789,12 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 s.get("uuid").and_then(|u| u.as_str()) != Some(&i.uuid)
                     || s.get("policy").and_then(|p| p.as_str()) != Some(&policy)
             });
-            let late = checked.get(&i.name).is_none_or(|t| t.elapsed() >= poll);
-            if fresh || late || due.contains(&i.name) {
-                checked.insert(i.name.clone(), Instant::now());
+            let asked = states.get(&i.name).map_or(J::Null, |s| s[ASKED].clone());
+            let due = checked
+                .get(&i.name)
+                .is_none_or(|(t, a)| t.elapsed() >= poll || (!asked.is_null() && *a != asked));
+            if fresh || due {
+                checked.insert(i.name.clone(), (Instant::now(), asked));
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
                 while !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && more.as_ref().is_ok_and(|m| *m) {
@@ -904,6 +903,7 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
 
 /// `POST <target>/_ilm/retry`: indices in the `ERROR` step go back to the step that failed.
 pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
+    see_steps(srv);
     let indices = srv.cat().resolve(target, false)?;
     let states = srv.meta(STATE);
     let mut changes = Vec::new();
@@ -913,6 +913,7 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
             Some(mut s) if get_str(&s, "step") == "ERROR" && s.contains_key("failed_step") => {
                 let f = get_str(&s, "failed_step").to_string();
                 set_step(&mut s, None, &f);
+                s.insert(ASKED.into(), json!(now()));
                 changes.push((i.name.clone(), s));
             }
             _ => {
@@ -925,7 +926,6 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
     }
     for (n, s) in changes {
         srv.meta_put(STATE, &n, J::Object(s))?;
-        mark_due(&n);
     }
     Ok(json!({"acknowledged": true}))
 }
@@ -941,8 +941,16 @@ pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     Ok(json!({"has_failures": false, "failed_indexes": []}))
 }
 
+/// The step an index is on is written by the leader: who read it from another node may be ahead of this one.
+fn see_steps(srv: &Server) {
+    if let Some(n) = srv.node.get() {
+        n.catch_up();
+    }
+}
+
 /// `POST _ilm/move/<index>`: from the current step to another one.
 pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
+    see_steps(srv);
     let i = srv
         .cat()
         .indices
@@ -1006,6 +1014,7 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
         .map(String::from)
         .unwrap_or_else(|| first_step(&action).to_string());
     set_step(&mut st, Some(&action), &step);
+    st.insert(ASKED.into(), json!(now()));
     // (whatever a step under way made of it meanwhile)
     let mut left = 50;
     while !keep_state(srv, index, srv.meta_doc(STATE, index).as_deref(), st.clone())? {
@@ -1018,7 +1027,6 @@ pub fn move_to(srv: &Server, index: &str, body: &J) -> EsResult<J> {
             ));
         }
     }
-    mark_due(index);
     Ok(json!({"acknowledged": true}))
 }
 

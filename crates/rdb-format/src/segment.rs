@@ -1080,6 +1080,8 @@ impl SegmentReader {
             prev = Some(ent.id);
             dir.push(ent);
         }
+        let pinned = dir.len() * 40 + 256;
+        cache.pin(pinned);
         let file_id = hash_bytes(path.as_bytes()) ^ rdb_common::hash::hash_u64(size ^ ((dir_crc as u64) << 32));
         Ok(Arc::new(SegmentReader {
             storage,
@@ -1090,7 +1092,7 @@ impl SegmentReader {
             num_rows,
             data_end: dir_off,
             metas: (0..dir.len()).map(|_| rdb_common::sync::OnceLock::new()).collect(),
-            pinned: std::sync::atomic::AtomicUsize::new(cache.pin(dir.len() * 40 + 256)),
+            pinned: std::sync::atomic::AtomicUsize::new(pinned),
             dir,
             file,
             cache,
@@ -1143,8 +1145,8 @@ impl SegmentReader {
         }
     }
     fn pin(&self, bytes: usize) {
-        self.pinned
-            .fetch_add(self.cache.pin(bytes), std::sync::atomic::Ordering::Relaxed);
+        self.cache.pin(bytes);
+        self.pinned.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn column_type(&self, id: u32) -> Option<ColType> {
         self.dir_entry(id).map(|e| e.ty)
@@ -1352,7 +1354,6 @@ impl SegmentReader {
         Ok(Some(h))
     }
 
-    /// The whole column dictionary in code order (for merging segments).
     /// The bytes the dictionary of a keyword column is stored in, 0 for other columns.
     pub fn dict_bytes(&self, meta: &ColumnMeta) -> Result<usize> {
         if meta.kw.is_none() {
@@ -1361,13 +1362,15 @@ impl SegmentReader {
         Ok(self.dict_index(meta)?.chunks.iter().map(|c| c.1 as usize).sum())
     }
 
+    /// The whole column dictionary in code order, in one list: an error for one of more than 4 GiB, which the
+    /// chunks may hold.
     pub fn dict_all(&self, meta: &ColumnMeta) -> Result<StrVec> {
         let idx = self.dict_index(meta)?;
         let mut out = StrVec::with_capacity(Self::kw(meta)?.dict_count as usize, 0);
         for c in 0..idx.chunks.len() {
             let ch = self.dict_chunk(meta, &idx, c)?;
             for s in ch.iter() {
-                out.push(s);
+                out.try_push(s)?;
             }
         }
         Ok(out)
@@ -1587,7 +1590,10 @@ impl SegmentReader {
         rdb_common::stage::add(rdb_common::stage::Stage::Read, t.elapsed().as_nanos() as u64);
         let mut r = Rd::new(&o);
         let (s, e) = (r.u64()?, r.u64()?);
-        if s < (kw.dict_count as u64 + 1) * 8 || e < s + 4 || e > inv_len || e - s > (1 << 30) {
+        if s < (kw.dict_count as u64 + 1) * 8
+            || e > inv_len
+            || e.checked_sub(s).is_none_or(|n| !(4..=1 << 30).contains(&n))
+        {
             return Err(bad());
         }
         let b = self.read_raw(inv_off + s, (e - s) as usize)?;

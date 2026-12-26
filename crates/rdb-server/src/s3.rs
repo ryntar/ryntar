@@ -54,7 +54,8 @@ pub struct ClientConf {
 #[cfg(test)]
 pub static TEST_CLIENTS: Mutex<Vec<(String, ClientConf)>> = Mutex::new(Vec::new());
 
-static CONFS: LazyLock<Mutex<HashMap<String, (Instant, ClientConf)>>> = LazyLock::new(Default::default);
+/// The configurations, and when each was read (`None`: it is to be read again).
+static CONFS: LazyLock<Mutex<HashMap<String, (Option<Instant>, ClientConf)>>> = LazyLock::new(Default::default);
 
 impl Creds {
     pub fn new(access: &str, secret: &str, token: Option<String>) -> Creds {
@@ -156,16 +157,40 @@ pub fn client_conf(client: &str) -> EsResult<ClientConf> {
     {
         return Ok(c.clone());
     }
+    kept_conf(client, &|k| std::env::var(k).ok())
+}
+
+fn kept_conf(client: &str, env: &dyn Fn(&str) -> Option<String>) -> EsResult<ClientConf> {
     let mut m = CONFS.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some((at, c)) = m.get(client) {
+    if let Some((Some(at), c)) = m.get(client) {
         if at.elapsed() < CREDS_TTL {
             return Ok(c.clone());
         }
     }
-    let c = conf_from(client, &|k| std::env::var(k).ok())
-        .map_err(|e| EsError::new(500, "repository_exception", format!("s3 client [{client}]: {e}")))?;
-    m.insert(client.to_string(), (Instant::now(), c.clone()));
+    let c = match (conf_from(client, env), m.get(client)) {
+        (Ok(c), _) => c,
+        // (a file that is being replaced: the keys known so far are good for a while yet)
+        (Err(e), Some((_, held))) => {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "the s3 client goes on with the keys it has"; client = client, error = e.as_str());
+            held.clone()
+        }
+        (Err(e), None) => {
+            return Err(EsError::new(
+                500,
+                "repository_exception",
+                format!("s3 client [{client}]: {e}"),
+            ))
+        }
+    };
+    m.insert(client.to_string(), (Some(Instant::now()), c.clone()));
     Ok(c)
+}
+
+/// Has the next request read the configuration of the client again.
+fn read_again(client: &str) {
+    if let Some(c) = CONFS.lock().unwrap_or_else(|p| p.into_inner()).get_mut(client) {
+        c.0 = None;
+    }
 }
 
 /// A validated S3 repository target (`objstore::resolve_repo`).
@@ -481,7 +506,8 @@ impl S3Store {
         } else {
             format!("{}{path}?{q}", i.base)
         };
-        let mut r = i.agent.request(method, &url).set("Authorization", &auth);
+        let r = i.agent.request(method, &url).set("Authorization", &auth);
+        let mut r = crate::objstore::ending(r, i.t.read_timeout, body.len());
         for (k, v) in signed.iter().filter(|(k, _)| k != "host") {
             r = r.set(k, v);
         }
@@ -522,7 +548,9 @@ impl S3Store {
         let t0 = Instant::now();
         let name = || format!("s3 {what} [{}/{key}]", self.0.t.bucket);
         let mut last = String::new();
-        for n in 0..=self.0.t.retries {
+        let mut renewed = false;
+        let mut n = 0;
+        while n <= self.0.t.retries {
             match f(n) {
                 Ok(v) => {
                     crate::obs::count("storage_ops_total", &[("op", what), ("result", "ok")], 1);
@@ -539,6 +567,14 @@ impl S3Store {
                     if n < self.0.t.retries {
                         std::thread::sleep(backoff(n));
                     }
+                    n += 1;
+                }
+                // (once: the files of the two keys are replaced one after the other, and the pair may be of an old and a
+                // new one. An answer to HEAD does not say why it was refused)
+                Err(Fail::Status(403, code, _)) if !renewed && code != "NoCredentials" => {
+                    renewed = true;
+                    read_again(&self.0.t.client);
+                    std::thread::sleep(backoff(2));
                 }
                 Err(e @ Fail::Status(status, ..)) => {
                     STATS.errors.fetch_add(1, Ordering::Relaxed);
@@ -939,24 +975,49 @@ impl ObjectStore for S3Store {
 
     /// Aborts the multipart uploads of this repository started before `older` ago (their server died).
     fn sweep_abandoned(&self, older: Duration) -> EsResult<u64> {
-        // (a bucket may hold more than the repository: only its blobs are written in parts)
-        let full = self.full("blobs/");
-        let xml = self
-            .retry("multipart_list", &full, |_| {
-                let q = vec![("uploads", ""), ("prefix", full.as_str())];
-                let resp = self.send("GET", "", &q, &[], &[])?;
-                resp.into_string().map_err(|e| Fail::Retry(e.to_string()))
-            })
-            .map_err(|e| e.1)?;
+        // (a bucket may hold more than the repository: only what is copied from files is written in parts)
+        let mut found = Vec::new();
+        for dir in ["blobs/", "kv/"] {
+            let full = self.full(dir);
+            let mut after: Option<(String, String)> = None;
+            loop {
+                let xml = self
+                    .retry("multipart_list", &full, |_| {
+                        let mut q = vec![("uploads", ""), ("prefix", full.as_str())];
+                        if let Some((key, id)) = &after {
+                            q.extend([("key-marker", key.as_str()), ("upload-id-marker", id.as_str())]);
+                        }
+                        let resp = self.send("GET", "", &q, &[], &[])?;
+                        resp.into_string().map_err(|e| Fail::Retry(e.to_string()))
+                    })
+                    .map_err(|e| e.1)?;
+                for u in elements(&xml, "Upload") {
+                    let parts = (element(u, "Key"), element(u, "UploadId"), element(u, "Initiated"));
+                    if let (Some(key), Some(id), Some(at)) = parts {
+                        // (some services take the prefix for a whole name)
+                        if key.starts_with(&full) {
+                            found.push((key, id, at));
+                        }
+                    }
+                }
+                let next = (element(&xml, "NextKeyMarker"), element(&xml, "NextUploadIdMarker"));
+                let more = element(&xml, "IsTruncated").as_deref() == Some("true");
+                after = match next {
+                    (Some(key), id) if more => {
+                        Some((key, id.unwrap_or_default())).filter(|n| after.as_ref() != Some(n))
+                    }
+                    _ => None,
+                };
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
         let before = crate::util_fmt::date_string((crate::util::now_ms() - older.as_millis()) as i64);
         let mut n = 0;
-        for u in elements(&xml, "Upload") {
-            let (Some(key), Some(id), Some(at)) = (element(u, "Key"), element(u, "UploadId"), element(u, "Initiated"))
-            else {
-                continue;
-            };
+        for (key, id, at) in found {
             // (both are ISO 8601 in UTC: the order of the text is the order of time)
-            if at < before && key.starts_with(&full) {
+            if at < before {
                 self.retry("multipart_abort", &key, |_| {
                     match self.send("DELETE", &key, &[("uploadId", &id)], &[], &[]) {
                         Ok(_) | Err(Fail::Status(404, ..)) => Ok(()),
@@ -983,6 +1044,37 @@ impl ObjectStore for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_that_are_being_replaced() {
+        let dir = std::env::temp_dir().join(format!("s3keys-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = dir.file_name().unwrap().to_string_lossy().to_string();
+        let file = |k: &str| dir.join(k).to_string_lossy().to_string();
+        let prefix = env_prefix(&client);
+        let env = |k: &str| k.strip_prefix(&prefix)?.strip_suffix("_FILE").map(file);
+        let keys = || {
+            let c = kept_conf(&client, &env).ok()?.creds?;
+            Some((c.access, c.secret))
+        };
+        let write = |k: &str, v: &str| std::fs::write(file(k), v).unwrap();
+        let pair = |a: &str, s: &str| Some((a.to_string(), s.to_string()));
+        assert_eq!(keys(), None);
+        write("SESSION_TOKEN", "t");
+        write("ACCESS_KEY", "a1");
+        write("SECRET_KEY", "s1");
+        assert_eq!(keys(), pair("a1", "s1"));
+        // one file is gone for a moment
+        std::fs::remove_file(file("SECRET_KEY")).unwrap();
+        read_again(&client);
+        assert_eq!(keys(), pair("a1", "s1"));
+        write("ACCESS_KEY", "a2");
+        write("SECRET_KEY", "s2");
+        assert_eq!(keys(), pair("a1", "s1"), "it is read once in a while");
+        read_again(&client);
+        assert_eq!(keys(), pair("a2", "s2"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The examples of the Amazon S3 documentation ("Signature Calculations for the Authorization Header"), whose
     /// keys are published there as examples.

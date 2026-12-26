@@ -301,8 +301,9 @@ pub trait SegPart: Send + Sync {
     /// Suffixes (relative to `seg.base`, see the module documentation) of the files of this part the segment
     /// has. They depend on the segment, not only on the mapping: a column without multi-valued rows has no
     /// `.mv` file, a text index exists once built, old segments keep ids in their meta file. Used by
-    /// `Seg::file_suffixes` (cluster publication) and by the default [`SegPart::remove`].
-    fn suffixes(&self, seg: &Seg) -> Vec<String>;
+    /// `Seg::file_suffixes` (cluster publication) and by the default [`SegPart::remove`]. An error when it cannot be told:
+    /// a copy made without a file would stay without it.
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>>;
 
     /// At flush: the files of a new segment from the batch.
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut>;
@@ -319,7 +320,7 @@ pub trait SegPart: Send + Sync {
     /// Deletes the part's files of a segment whose last handle is closed (`Seg::drop`). Errors are ignored.
     /// `dir` lists the segment's directory once for all parts that look for left-over files.
     fn remove(&self, seg: &Seg, _dir: &DirFiles<'_>) {
-        for s in self.suffixes(seg) {
+        for s in self.suffixes(seg).unwrap_or_default() {
             let _ = seg.storage().delete(&format!("{}.{s}", seg.base));
         }
     }
@@ -401,8 +402,36 @@ pub(crate) fn rebuild_all(index: &Index, seg: &Seg, why: Rebuild) -> EsResult<()
 }
 
 /// The suffixes of every part's files of one segment or table (not of its tables).
-pub(crate) fn suffixes(seg: &Seg) -> Vec<String> {
-    parts().iter().flat_map(|p| p.suffixes(seg)).collect()
+pub(crate) fn suffixes(seg: &Seg) -> EsResult<Vec<String>> {
+    let mut out = Vec::new();
+    for p in parts() {
+        out.append(&mut p.suffixes(seg)?);
+    }
+    Ok(out)
+}
+
+/// The suffixes of a part with a file for each of some columns, those in the directory: `ext`, the column and `tail`.
+pub(crate) fn numbered(seg: &Seg, ext: &str, tail: &str) -> EsResult<Vec<String>> {
+    let Some((dir, name)) = seg.base.rsplit_once('/') else {
+        return Ok(Vec::new());
+    };
+    let lead = format!("{name}.");
+    let own = seg.suffix(ext);
+    let column = |s: &&str| {
+        let of = s.strip_prefix(&own).and_then(|rest| rest.strip_suffix(tail));
+        of.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut out: Vec<String> = seg
+        .storage()
+        .list(dir)?
+        .iter()
+        .filter_map(|f| f.rsplit('/').next())
+        .filter_map(|f| f.strip_prefix(&lead))
+        .filter(column)
+        .map(str::to_string)
+        .collect();
+    out.sort_by_key(|s| (s.len(), s.clone()));
+    Ok(out)
 }
 
 /// Deletes every part's files of one segment or table.
@@ -472,12 +501,12 @@ impl SegPart for IdsPart {
         "ids"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        if seg.idt.is_file() {
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        Ok(if seg.idt.is_file() {
             vec![seg.suffix("ids")]
         } else {
             Vec::new()
-        }
+        })
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -552,8 +581,9 @@ impl SegPart for IdsPart {
                     w.push(id, v, q)?;
                 }
                 None => {
-                    let (v, q) = cx.sources[si].seg.idt.ver(r);
-                    w.push(curs[si].get(r), v, q)?;
+                    // (the sources are deleted after the merge: an id that cannot be read ends it)
+                    let (id, v, q) = curs[si].read(r)?;
+                    w.push(id, v, q)?;
                 }
             }
         }
@@ -577,15 +607,15 @@ impl SegPart for VectorsPart {
         "vectors"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        if seg.vectors.is_empty() {
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        Ok(if seg.vectors.is_empty() {
             Vec::new()
-        } else if seg.storage().exists(&format!("{}vgr", seg.vec_base())).unwrap_or(false) {
+        } else if seg.storage().exists(&format!("{}vgr", seg.vec_base()))? {
             // the graphs (segments written before them, and segments of few vectors, have none)
             vec![seg.suffix("vec"), seg.suffix("vgr")]
         } else {
             vec![seg.suffix("vec")]
-        }
+        })
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -639,8 +669,8 @@ impl SegPart for MultiPart {
         "multi"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        seg.multi_suffixes()
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        Ok(seg.multi_suffixes())
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -678,28 +708,8 @@ impl SegPart for TextPart {
         "text"
     }
 
-    fn suffixes(&self, seg: &Seg) -> Vec<String> {
-        let Some((dir, name)) = seg.base.rsplit_once('/') else {
-            return Vec::new();
-        };
-        let Ok(list) = seg.storage().list(dir) else {
-            return Vec::new();
-        };
-        let lead = format!("{name}.");
-        let own = seg.suffix("tx");
-        let mut out: Vec<String> = list
-            .iter()
-            .filter_map(|f| f.rsplit('/').next())
-            .filter_map(|f| f.strip_prefix(&lead))
-            .filter(|s| {
-                s.strip_prefix(&own).is_some_and(|rest| {
-                    rest.len() > 1 && rest.ends_with('c') && rest[..rest.len() - 1].bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-            .map(str::to_string)
-            .collect();
-        out.sort_by_key(|s| (s.len(), s.clone()));
-        out
+    fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
+        numbered(seg, "tx", "c")
     }
 
     fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -829,6 +839,23 @@ mod tests {
     }
 
     /// With every wrapped part present (ids, vectors, multi-valued columns, text indexes, nested tables), the
+    /// A directory that cannot be read is an error: a copy without the files of it would look whole.
+    #[test]
+    fn an_unreadable_directory_has_no_suffixes() {
+        let dir = std::env::temp_dir().join(format!("ryntar-unread-{}", std::process::id()));
+        let s = server(Arc::new(rdb_format::storage::LocalFs::new(&dir).unwrap()));
+        ok(&s, "PUT", "/fs/_doc/1?refresh=true", &json!({"k": "a"}));
+        let index = index_of(&s, "fs");
+        let (seg, _) = index.shard_segments(0).remove(0);
+        assert!(seg.file_suffixes().is_ok());
+        let shard = dir.join(&index.uuid).join("0");
+        std::fs::rename(&shard, dir.join("away")).unwrap();
+        std::fs::write(&shard, "").unwrap();
+        assert!(seg.file_suffixes().is_err());
+        drop((seg, index, s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// files in storage are exactly the files `file_suffixes` lists, after flush, after the text indexes are
     /// built, and after a merge; the merged-away segments leave nothing behind (not even text build leftovers).
     #[test]
@@ -855,7 +882,7 @@ mod tests {
             let segs = index.shard_segments(0);
             let mut bases = Vec::new();
             for (seg, _) in &segs {
-                let listed: Vec<String> = seg.file_suffixes();
+                let listed: Vec<String> = seg.file_suffixes().unwrap();
                 let set: BTreeSet<String> = listed.iter().cloned().collect();
                 assert_eq!(set.len(), listed.len(), "{label}: duplicates in {listed:?}");
                 assert_eq!(files_of(&*storage, &seg.base), set, "{label}: {}", seg.base);
@@ -898,7 +925,7 @@ mod tests {
         storage.create(&leftover).expect("create").finish().expect("finish");
         let first = index.shard_segments(0).remove(0).0;
         assert_eq!(first.base, flushed[0]);
-        assert!(!first.file_suffixes().iter().any(|x| x.contains("tmp")));
+        assert!(!first.file_suffixes().unwrap().iter().any(|x| x.contains("tmp")));
         drop(first);
 
         ok(&s, "POST", "/fs/_forcemerge?max_num_segments=1", &J::Null);
@@ -978,13 +1005,10 @@ mod tests {
             "dummy"
         }
 
-        fn suffixes(&self, seg: &Seg) -> Vec<String> {
+        fn suffixes(&self, seg: &Seg) -> EsResult<Vec<String>> {
             let s = seg.suffix("dmy");
-            if self.mine(&seg.base) && seg.storage().exists(&format!("{}.{s}", seg.base)).unwrap_or(false) {
-                vec![s]
-            } else {
-                Vec::new()
-            }
+            let there = self.mine(&seg.base) && seg.storage().exists(&format!("{}.{s}", seg.base))?;
+            Ok(there.then_some(s).into_iter().collect())
         }
 
         fn build(&self, cx: &BuildCx<'_>) -> EsResult<PartOut> {
@@ -1118,7 +1142,7 @@ mod tests {
             let old: Vec<String> = index.shard_segments(0).iter().map(|(s, _)| s.base.clone()).collect();
             for (seg, _) in index.shard_segments(0) {
                 verify(&seg);
-                let suffixes = seg.file_suffixes();
+                let suffixes = seg.file_suffixes().unwrap();
                 assert!(suffixes.contains(&"dmy".to_string()), "{suffixes:?}");
                 assert!(suffixes.contains(&"n0dmy".to_string()), "{suffixes:?}");
             }
@@ -1155,7 +1179,7 @@ mod tests {
             }
             // a segment opened without its part file gets it rebuilt
             storage.delete(&format!("{}.dmy", seg.base)).expect("delete");
-            assert!(!seg.file_suffixes().contains(&"dmy".to_string()));
+            assert!(!seg.file_suffixes().unwrap().contains(&"dmy".to_string()));
             let again = index.open_segment(seg.id, &seg.base).expect("open");
             assert_eq!(
                 take_log(&dummy),
@@ -1165,7 +1189,7 @@ mod tests {
                 ]
             );
             verify(&again);
-            assert!(again.file_suffixes().contains(&"dmy".to_string()));
+            assert!(again.file_suffixes().unwrap().contains(&"dmy".to_string()));
             drop(again);
             // (the files stay while the published segment is open)
             assert!(storage.exists(&format!("{}.dmy", seg.base)).expect("exists"));

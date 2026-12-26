@@ -22,7 +22,7 @@ use crate::snapshot::{
     param_bool, rate, valid_snapshot_name, warn, CopyFail, Pace, INVALID_FILENAME_CHARS, INVALID_FILENAME_TEXT,
 };
 use crate::util;
-use rdb_common::sync::Mutex;
+use rdb_common::sync::{Arc, Mutex};
 use serde_json::{json, Map, Value as J};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -679,8 +679,6 @@ struct Plan {
     failed_shards: usize,
     /// what the rest of the restore takes when the indices are there and it is too late to refuse it
     room: usize,
-    /// the kv keys, read before anything is changed
-    keys: Vec<crate::snapshot::TempFile>,
 }
 
 /// `/_restore` takes only what Elasticsearch takes.
@@ -852,7 +850,6 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         global,
         failed_shards,
         room: 0,
-        keys: Vec::new(),
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
@@ -1587,37 +1584,108 @@ fn fetch_kv(
 }
 
 /// Applies the cluster-wide part of a snapshot as Elasticsearch does: the persistent settings and each kind of
-/// document are replaced as a whole, legacy templates are added to those there are.
+/// document are replaced as a whole, legacy templates are added to those there are. All of it is one change.
 fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
+    /// A command of the state of the cluster, written from the parts without copies of them.
+    #[derive(serde::Serialize)]
+    #[serde(untagged)]
+    enum Cmd<'a> {
+        Doc {
+            op: &'static str,
+            section: &'a str,
+            name: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            body: Option<&'a J>,
+        },
+        Templates {
+            op: &'static str,
+            name: &'static str,
+            body: &'a Templates,
+            expect: String,
+        },
+    }
+    #[derive(serde::Serialize)]
+    struct Many<'a> {
+        op: &'static str,
+        cmds: Vec<Cmd<'a>>,
+    }
+    use crate::templates::Templates;
+    // (section, name, what there is from now on)
+    let mut docs: Vec<(&str, String, Option<J>)> = Vec::new();
     for s in GLOBAL_SECTIONS {
         let J::Object(new) = g[s].take() else { continue };
-        for old in srv.meta(s).keys().filter(|k| !new.contains_key(*k)) {
-            srv.meta_delete(s, old)?;
-        }
-        for (k, v) in new {
-            srv.meta_put(s, &k, v)?;
-        }
+        let gone = srv.meta(s).into_iter().filter(|o| !new.contains_key(&o.0));
+        docs.extend(gone.map(|o| (s, o.0, None)));
+        docs.extend(new.into_iter().map(|(k, v)| (s, k, Some(v))));
     }
     let persistent = match g["persistent_settings"].take() {
         J::Null => json!({}),
         v => v,
     };
     if persistent != json!({}) || srv.meta("cluster_settings").contains_key("persistent") {
-        srv.meta_put("cluster_settings", "persistent", persistent)?;
+        docs.push(("cluster_settings", "persistent".into(), Some(persistent)));
     }
-    if let Ok(new) = serde_json::from_value::<crate::templates::Templates>(g["templates"].take()) {
-        // (over those there are by then)
-        srv.templates_update(|t| {
-            let mut all = new.clone();
-            for (k, v) in &t.legacy {
-                all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+    let templates = serde_json::from_value::<Templates>(g["templates"].take()).ok();
+    let over = |t: &Templates| {
+        let mut all = templates.clone()?;
+        for (k, v) in &t.legacy {
+            all.legacy.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        Some(all)
+    };
+    let Some(n) = srv.node.get() else {
+        let mut cat = srv.cat_mut();
+        for (s, k, v) in docs {
+            let of = cat.meta.entry(s.into()).or_default();
+            match v {
+                Some(v) => of.insert(k, v.into()),
+                None => of.remove(&k),
+            };
+        }
+        if let Some(all) = over(&cat.templates) {
+            cat.templates = all;
+        }
+        cat.put();
+        return srv.save_catalog();
+    };
+    if n.masters_know(2) {
+        let state = n.sm.get();
+        let all = over(&state.templates);
+        let mut cmds: Vec<Cmd> = (docs.iter())
+            .map(|(section, name, body)| Cmd::Doc {
+                op: if body.is_some() { "meta_put" } else { "meta_delete" },
+                section,
+                name,
+                body: body.as_ref(),
+            })
+            .collect();
+        cmds.extend(all.as_ref().map(|body| Cmd::Templates {
+            op: "templates_set",
+            name: "",
+            body,
+            expect: state.templates.digest(),
+        }));
+        let r = n.propose_sync(Many { op: "many", cmds })?;
+        if let Some(why) = r["error"].as_str() {
+            return Err(restore_err(format!("the global state was not restored: {why}")));
+        }
+    } else {
+        // (masters of a version before 1.3 take one after the other)
+        for (s, k, v) in docs {
+            match v {
+                Some(v) => srv.meta_put(s, &k, v)?,
+                None => drop(srv.meta_delete(s, &k)?),
             }
-            *t = all;
+        }
+    }
+    // (over those there are by then: here when somebody else has just changed them)
+    if over(&n.sm.get().templates).is_some_and(|all| all != n.sm.get().templates) {
+        srv.templates_update(|t| {
+            if let Some(all) = over(t) {
+                *t = all;
+            }
             Ok(())
         })?;
-    }
-    if srv.node.get().is_none() {
-        srv.save_catalog()?;
     }
     Ok(())
 }
@@ -1746,15 +1814,23 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
                  keys there are by those it has, or without [include_global_state]"
             )));
         }
-        plan.keys = check_kv(srv, &st, g)?;
+        if srv.node.get().is_some() || srv.kv.get().is_some() {
+            // (that they are whole is seen when they are read: that takes long, and nobody has to wait for it here)
+            for (name, size, _) in kv_blobs(g) {
+                let len = st.head(name)?;
+                if len.is_none() || size.is_some_and(|s| len != Some(s)) {
+                    return Err(restore_err(format!("missing blob [{name}] with the kv keys")));
+                }
+            }
+        }
     }
     if wait {
         run(srv, &st, &def, &mut plan, &jobs, note)?;
         crate::memgov::commit();
-        wait_started(srv, &plan);
+        let down = wait_started(srv, &plan);
         let names: Vec<&String> = plan.indices.iter().map(|p| &p.target).collect();
         let total: usize = plan.indices.iter().map(|p| p.shards.len()).sum();
-        let failed = plan.failed_shards;
+        let failed = (plan.failed_shards + down).min(total);
         return ok(json!({"snapshot": {"snapshot": snap, "indices": names,
             "shards": {"total": total, "failed": failed, "successful": total - failed}}}));
     }
@@ -1777,7 +1853,7 @@ pub fn restore(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult
 
 fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: Option<Claim>) -> EsResult<()> {
     let mut global = plan.global.take();
-    let keys = std::mem::take(&mut plan.keys);
+    let keys = global.as_ref().map_or(Ok(Vec::new()), |g| check_kv(srv, st, g))?;
     plan.room = global.as_ref().map_or(0, crate::util::json_heap);
     if let (Some(kv), false) = (srv.kv.get(), keys.is_empty()) {
         plan.room += kv.restore_needs(&paths_of(&keys)).map_err(keys_unread)?;
@@ -1797,24 +1873,32 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
     Ok(())
 }
 
-/// In a cluster: until the primary copies have started (bounded).
-fn wait_started(srv: &Server, plan: &Plan) {
-    let Some(n) = srv.node.get() else { return };
+/// In a cluster: until the primary copies have started (bounded). The number of those that did not.
+fn wait_started(srv: &Server, plan: &Plan) -> usize {
+    let Some(n) = srv.node.get() else { return 0 };
     let end = Instant::now() + Duration::from_secs(600);
-    while Instant::now() < end && !closing(srv) {
-        let s = n.sm.get();
-        let started = |p: &RestoreIndex| {
-            s.indices.get(&p.target).is_none_or(|im| {
-                im.routing
-                    .iter()
-                    .all(|r| r.primary.as_ref().is_some_and(|x| r.is_started(x)))
-            })
-        };
-        if plan.indices.iter().all(started) {
-            return;
+    loop {
+        let (coming, gone) = not_started(&n.sm.get().indices, &plan.indices);
+        if coming == 0 || Instant::now() >= end || closing(srv) {
+            return coming + gone;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// How many primaries of the restored indices are still to start, and how many never will: their index was deleted.
+fn not_started(there: &BTreeMap<String, Arc<IndexMeta>>, restored: &[RestoreIndex]) -> (usize, usize) {
+    let (mut coming, mut gone) = (0, 0);
+    for p in restored {
+        match there.get(&p.target).filter(|im| im.uuid == p.meta.uuid) {
+            Some(im) => {
+                let up = |r: &&Routing| r.primary.as_ref().is_some_and(|x| r.is_started(x));
+                coming += p.shards.len().saturating_sub(im.routing.iter().filter(up).count());
+            }
+            None => gone += p.shards.len(),
+        }
+    }
+    (coming, gone)
 }
 
 #[cfg(test)]
@@ -1915,6 +1999,27 @@ mod tests {
         meta["shards"] = json!(shards);
         let shard = json!({"seq": 5, "segs": [{"id": 1, "base": base, "files": [[ext, 3, 7]], "deletes": null}]});
         json!({"meta": meta, "shards": vec![shard; shard_entries], "aliases": {}})
+    }
+
+    #[test]
+    fn primaries_that_did_not_start_are_counted() {
+        let p = plan_index("restored", &index_payload(1, 1, "u/0/seg-00000001", "seg")).unwrap();
+        let mut im = p.meta.clone();
+        let mut r = Routing {
+            primary: Some("n".into()),
+            ..Default::default()
+        };
+        im.routing = vec![r.clone()];
+        let list = [p];
+        let state = |im: &IndexMeta| [("restored".to_string(), Arc::new(im.clone()))].into();
+        assert_eq!(not_started(&state(&im), &list), (1, 0));
+        r.started.push("n".into());
+        im.routing = vec![r];
+        assert_eq!(not_started(&state(&im), &list), (0, 0));
+        // it was deleted, or another one has its name
+        assert_eq!(not_started(&Default::default(), &list), (0, 1));
+        im.uuid = "another".into();
+        assert_eq!(not_started(&state(&im), &list), (0, 1));
     }
 
     #[test]

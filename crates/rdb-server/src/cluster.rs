@@ -376,8 +376,13 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                     s.aliases.retain(|_, m| !m.is_empty());
                 }
             }
+            // (`rolls`: an alias and its write index, which another rollover may have moved on; from masters of form 4)
+            let of = |a: &J| s.aliases.get(a.as_str()?).and_then(crate::datastream::written_to);
+            let moved = c.get("rolls").is_some_and(|r| of(&r[0]).is_none_or(|w| r[1] != *w.0));
             if s.indices.contains_key(&name) {
                 json!({"error": "exists", "uuid": s.indices[&name].uuid})
+            } else if moved {
+                json!({"error": "moved"})
             } else if let Some(what) = taken.flatten() {
                 json!({"error": "taken", "reason": what})
             } else {
@@ -1078,6 +1083,7 @@ pub struct NodeConf {
     pub zone: String,
     pub master: bool,
     pub data: bool,
+    pub coordinator: bool,
     pub masters: Vec<(String, String)>,
     pub store_url: String,
     /// write-ahead journal of acknowledged operations in the object store (survives the loss of every copy)
@@ -1169,6 +1175,8 @@ pub struct Node {
     /// The address of this node's kv module, once it listens (published in the cluster state).
     pub kv_addr: rdb_common::sync::OnceLock<String>,
     applied: AtomicU64,
+    /// See [`Node::wait_joined`].
+    joined: AtomicBool,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
     rr: AtomicU64,
     incarnation: String,
@@ -1366,6 +1374,7 @@ impl Node {
             draining: AtomicBool::new(false),
             kv_addr: rdb_common::sync::OnceLock::new(),
             applied: AtomicU64::new(0),
+            joined: AtomicBool::new(false),
             rr: AtomicU64::new(0),
             incarnation: util::uuid(),
         });
@@ -1391,9 +1400,13 @@ impl Node {
         crate::auth::sign(self.agent.get(url))
     }
 
-    /// What `/_health/ready` reports: shard copies are started and the node is not being drained.
+    /// What `/_health/ready` reports: shard copies are started and the node is not being drained. A node that is nothing
+    /// but a master is ready when the others can do without one more of them. (One with other roles goes on answering
+    /// reads without a majority.)
     pub fn probe_ready(&self) -> bool {
-        self.ready() && !self.draining.load(Ordering::Relaxed)
+        let only_master = self.conf.master && !self.conf.data && !self.conf.coordinator;
+        let in_step = || self.raft.as_ref().is_none_or(|r| r.in_step());
+        self.ready() && !self.draining.load(Ordering::Relaxed) && (!only_master || in_step())
     }
 
     /// Internal request; continues the trace of the current request (W3C traceparent).
@@ -1592,6 +1605,37 @@ impl Node {
     /// Whether the catalog of this node is that of the state it has.
     pub(crate) fn is_up_to_date(&self) -> bool {
         self.applied.load(Ordering::SeqCst) >= self.sm.version()
+    }
+
+    /// Returns once this node has, for the first time since its start, all that the cluster had decided: the state on its
+    /// disk is that of before, and until its catalog is made an index that exists is none it knows. (Elasticsearch opens
+    /// its port only then.) From there on it answers with what it knows, also when it loses the others.
+    pub(crate) fn wait_joined(&self) -> EsResult<()> {
+        const AT_MOST: Duration = Duration::from_secs(30);
+        if self.joined.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let end = Instant::now() + AT_MOST;
+        // the version of the state that has it all, once it is here
+        let mut all = None;
+        loop {
+            if all.is_none() && self.raft.as_ref().is_none_or(|r| r.is_current()) {
+                all = Some(self.sm.version()).filter(|v| *v > 0);
+            }
+            if all.is_some_and(|v| self.applied.load(Ordering::SeqCst) >= v) {
+                self.joined.store(true, Ordering::Release);
+                return Ok(());
+            }
+            let ended = self.stop.load(Ordering::Relaxed) || rdb_common::holders::is_over();
+            if ended || Instant::now() >= end {
+                return Err(EsError::new(
+                    503,
+                    "cluster_block_exception",
+                    "blocked by: [SERVICE_UNAVAILABLE/1/state not recovered / initialized];",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Acknowledgement as in ES (`acknowledged`): all live nodes have applied a state no lower than the current one.
@@ -2831,7 +2875,7 @@ impl Node {
             return Ok(fl.clone());
         }
         let mut fl = Vec::new();
-        for ext in seg.file_suffixes() {
+        for ext in seg.file_suffixes()? {
             let path = format!("{}.{ext}", seg.base);
             let size = index.storage().size(&path).map_err(EsError::from)?;
             let mut cr = objstore::CrcReader {
@@ -3022,8 +3066,8 @@ const WIRE: u64 = 2;
 /// Which commands of the cluster state this version knows; see [`Node::masters_know`]. 1: aliases and streams changed
 /// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
 /// fields without a column, one more index for a stream as it is by then. 3: mappings that expect the one they were made
-/// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, and changes of aliases that look
-/// for an index of the name (1.4).
+/// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, changes of aliases that look
+/// for an index of the name, and a new index that expects the write index of an alias (1.4).
 const STATE_FORM: u64 = 4;
 
 /// Whether a master is away, and the least form of all of them. One that is away is taken for one of form 1 at most
@@ -3849,7 +3893,7 @@ impl Node {
             shard: sh,
             index: i.clone(),
         };
-        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[t])
+        crate::suggest::run(&self.server, &i.name, &b["suggest"], None, &[], &[t])
     }
 
     /// The DFS phase on a shard: the query runs and the term statistics it looks up come back.
@@ -4354,7 +4398,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
         ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
-        ("GET", [idx, "_source", id]) => get_source(n, req, idx, id),
+        ("GET" | "HEAD", [idx, "_source", id]) => get_source(n, req, idx, id),
         ("POST", [idx, "_pit"]) => open_pit(n, req, idx),
         ("DELETE", ["_pit"]) => close_pit(n, req),
         ("POST" | "GET", ["_search", "scroll"]) | ("POST" | "GET", ["_search", "scroll", _]) => {
@@ -4447,6 +4491,7 @@ fn created(name: &str, r: &J) -> EsResult<bool> {
         None => Ok(true),
         Some("exists") => Ok(false),
         Some("shard_limit") => Err(shard_limit_error(r["reason"].as_str().unwrap_or("shard limit reached"))),
+        Some("moved") => Err(crate::datastream::moved_on()),
         Some("taken") => Err(crate::datastream::name_taken(r["reason"].as_str().unwrap_or(name))),
         Some(other) => Err(EsError::illegal(format!("cannot create index [{name}]: {other}"))),
     }
@@ -4492,16 +4537,30 @@ fn alias_taken(s: &CState, changes: &J, gone: &J) -> Option<String> {
     taken.next().map(String::from)
 }
 
-fn create_index_cmd(n: &Node, name: &str, b: &J, moves: Option<J>) -> EsResult<J> {
+/// How an index is made beside its body.
+#[derive(Default)]
+pub(crate) struct Making {
+    /// changes of aliases made together with it (`set` and `remove` as in `alias_changes`)
+    pub moves: Option<J>,
+    /// the body is whole, and the templates that match the name add nothing
+    pub composed: bool,
+    /// an alias and its write index: none is made when that is another one by then
+    pub rolls: Option<[String; 2]>,
+}
+
+fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
     // (a bulk may have written into other indices before this one: what is made of the templates may end even then)
     let (meta, moves) = crate::api::guarded_reading(|| {
-        let meta = new_index_meta(n, name, b)?;
-        let moves = with_aliases_of(name, &meta.body, moves)?;
+        let meta = new_index_meta(n, name, b, how.composed)?;
+        let moves = with_aliases_of(name, &meta.body, how.moves)?;
         Ok((meta, moves))
     })?;
     let mut c = json!({"op": "create_index", "name": name, "meta": meta, "aliases": moves});
     if n.masters_know(3) {
         c["unique"] = true.into();
+    }
+    if let Some(r) = how.rolls.filter(|_| n.masters_know(4)) {
+        c["rolls"] = json!(r);
     }
     let r = n.propose_sync(c)?;
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
@@ -4535,9 +4594,12 @@ fn with_aliases_of(name: &str, body: &J, moves: Option<J>) -> EsResult<Option<J>
 }
 
 /// The index `name` as the masters keep it.
-fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
+fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<IndexMeta> {
     // index templates contribute settings, mappings and aliases; the request goes on top
-    let b = &n.sm.get().templates.apply(name, b);
+    let b = &match composed {
+        true => b.clone(),
+        false => n.sm.get().templates.apply(name, b),
+    };
     crate::api::check_read_block(&b["settings"])?;
     if let Some(a) = b.get("aliases").and_then(|x| x.as_object()) {
         crate::api::check_own_aliases(name, a.keys())?;
@@ -4560,7 +4622,7 @@ fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
-    mapping.check_index_sort(&settings.sort)?;
+    mapping.check_index_sort(&settings)?;
     crate::nested::check_fields_limit(&mapping, &settings)?;
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
@@ -4598,13 +4660,13 @@ pub(crate) fn is_own(r: &J, uuid: &str) -> bool {
 
 /// Creates an index through the cluster state and waits for its primaries (for features of the server).
 pub(crate) fn create_index_for(n: &Node, name: &str, body: &J) -> EsResult<Arc<Index>> {
-    create_index_with(n, name, body, None)
+    create_index_with(n, name, body, Making::default())
 }
 
-/// [`create_index_for`]; `moves`: changes of aliases made together with it (`set` and `remove` as in `alias_changes`).
-pub(crate) fn create_index_with(n: &Node, name: &str, body: &J, moves: Option<J>) -> EsResult<Arc<Index>> {
+/// [`create_index_for`] with all that can be said of how.
+pub(crate) fn create_index_with(n: &Node, name: &str, body: &J, how: Making) -> EsResult<Arc<Index>> {
     crate::api::valid_index_name(name)?;
-    let r = create_index_cmd(n, name, body, moves)?;
+    let r = create_index_cmd(n, name, body, how)?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -4635,7 +4697,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
         ));
     }
     crate::esql::view::name_taken(&n.sm.get().meta, name)?;
-    let r = create_index_cmd(n, name, &b, None)?;
+    let r = create_index_cmd(n, name, &b, Making::default())?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
     }
@@ -4833,6 +4895,7 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = crate::api::body_json(req)?;
+    let b = crate::mapping::with_default_replicas(&b);
     let list = n.server.cat().resolve(expr, false)?;
     let s = crate::api::settings_to_update(&b)?;
     crate::ixsettings::change(s, req.flag("reopen"), &list)?;
@@ -4842,7 +4905,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(b.get("settings").unwrap_or(&b))?;
     }
-    if let Some(r) = replicas_of(&b) {
+    if let Some(r) = replicas_of(&b).filter(|_| !req.flag("preserve_existing")) {
         let s = n.sm.get();
         let metas = list.iter().filter_map(|i| s.indices.get(&i.name));
         let more = metas.map(|m| r.saturating_sub(m.replicas as u64).saturating_mul(m.shards as u64));
@@ -4853,7 +4916,8 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     }
     crate::api::check_copies(&b, list.len())?;
     // (the nodes are waited for once, not for each index)
-    let done = propose_settings(n, &list, &b);
+    let changes = crate::ixsettings::to_change(req, s, &list)?;
+    let done = changes.iter().try_for_each(|(s, of)| propose_settings(n, of, s));
     n.catch_up();
     done?;
     crate::expandrep::adjust(&n.server, &list)?;
@@ -4865,6 +4929,7 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
     if list.is_empty() {
         return Ok(());
     }
+    let update = &*crate::mapping::with_default_replicas(update);
     for i in list {
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(update)?;
@@ -5261,7 +5326,7 @@ fn write_index_unchecked(n: &Node, name: &str, create: bool, source: Option<&[u8
     crate::api::valid_index_name(name)?;
     n.server.with_templates(|t| t.check_auto_create(name))?;
     // losing the race to a concurrent creation of the same index is fine; hitting the shard limit is an error
-    created(name, &create_index_cmd(n, name, &J::Null, None)?)?;
+    created(name, &create_index_cmd(n, name, &J::Null, Making::default())?)?;
     wait_primaries(n, name, Duration::from_secs(30));
     n.server
         .cat()
@@ -6272,6 +6337,7 @@ fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Respo
 }
 
 fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: bool) -> EsResult<Response> {
+    crate::memgov::admit_write(req.body.len())?;
     let create = create || req.param("op_type") == Some("create");
     crate::api::Server::check_id(id.copied())?;
     let cas = crate::api::Server::cas_param(
@@ -6365,6 +6431,7 @@ fn single_delete(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
 }
 
 fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    crate::memgov::admit_write(req.body.len())?;
     crate::api::Server::check_id(Some(id))?;
     let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
     n.server
@@ -6501,22 +6568,10 @@ fn get_doc(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
 
 /// `_source` alone, from the node that has the document.
 fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
+    let filter = crate::api::source_filter(req)?;
     let list = n.server.cat().resolve(idx, false)?;
-    let d = stored_doc(n, req, &list, id)?.ok_or_else(|| {
-        EsError::new(
-            404,
-            "resource_not_found_exception",
-            format!("Document not found [{idx}]/[{id}]"),
-        )
-    })?;
-    if d.index.has_vectors.load(Ordering::Relaxed) {
-        let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
-        let all = search::SourceFilter::All;
-        if let Some(s) = crate::vectors::hit_source(&d.index, d.source.as_bytes(), &all, exclude)? {
-            return ok(s);
-        }
-    }
-    Ok(Response::json(200, d.source.into_bytes()))
+    let d = stored_doc(n, req, &list, id)?.ok_or_else(|| crate::api::no_source(idx, id))?;
+    crate::api::found_source(req, &d.index, d.source.as_bytes(), &filter)
 }
 
 /// Overall timeout of an internal shard refresh or force merge.
@@ -6542,7 +6597,9 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     }
     let n_jobs = jobs.len();
     crate::memgov::commit();
-    let post = |(a, b): (String, J)| n.post_timeout(&a, path, &b, Some(SHARD_OP_TIMEOUT));
+    // (the shards end what they began; who asked does not wait longer than it can)
+    let time = crate::search::time_left().map_or(SHARD_OP_TIMEOUT, |t| t.min(SHARD_OP_TIMEOUT));
+    let post = |(a, b): (String, J)| n.post_timeout(&a, path, &b, Some(time));
     let done = rdb_common::thread::side_by_side(jobs, post).into_iter();
     // (all of them have ended before one says that it failed)
     done.map(|r| r.unwrap_or_else(|_| Err(err500("a shard gave no answer"))))
@@ -6571,6 +6628,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
+    let joins = crate::joinagg::rewrite(&n.server, &mut b, &within)?;
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -6612,6 +6670,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     if let Some(o) = b.as_object_mut() {
         o.remove("pit");
     }
+    if pit.is_some() {
+        search::break_ties(&mut b);
+    }
     // a search with a `knn` section and a query scores the query with the statistics of all shards, as
     // `dfs_query_then_fetch` does
     let dfs = match req.param("search_type") {
@@ -6620,7 +6681,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
     };
     let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
-    let sreq = SearchReq::parse(&b, &params)?;
+    let sreq = SearchReq::parse(&b, &params);
     let shards = match &pit {
         Some(p) => {
             if idx.is_some() {
@@ -6638,6 +6699,10 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
     };
+    let sreq = sreq.map_err(|e| match crate::api::made_on_shards(&e) {
+        true => crate::api::shard_error_in(e, shards.first().map(|s| (s.index.as_str(), s.uuid.as_str()))),
+        false => e,
+    })?;
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
     {
         let cat = n.server.cat();
@@ -6688,7 +6753,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         }
         let o = exec.search(&sreq, allow_partial)?.0;
         match &suggest {
-            Some(sg) => with_suggestions(n, &exec, &within, sg, &b, o)?,
+            Some(sg) => with_suggestions(n, &exec, &within, sg, &b, &req.query, o)?,
             None => o,
         }
     };
@@ -6696,6 +6761,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         out["pit_id"] = p["id"].clone();
     }
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
+    crate::joinagg::fill(&n.server, &within, &mut out, &joins)?;
     crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
     let answer = ok(crate::api::with_took_first(out, t0))?;
     if let Some(p) = opened {
@@ -6909,39 +6975,28 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
     drop(cat);
     crate::datastream::lazy(req, false, &conditions)?;
     let dry_run = req.param("dry_run") == Some("true");
-    let (old, explicit_write) = crate::datastream::write_of(&n.server, target)?;
-    let new = match new {
-        Some(x) => x.to_string(),
-        None => crate::datastream::next_name(&old)?,
-    };
-    let write = n.server.cat().indices.get(&old).cloned();
-    let numbers = match &write {
-        Some(w) => {
-            let (docs, numbers) = rollover_measure(n, w)?;
-            Some((w.as_ref(), docs, numbers))
-        }
-        None => None,
-    };
-    let (go, results) = crate::datastream::conditions_met_with(numbers, &conditions);
-    let done = !dry_run && go;
-    if done {
-        let mut create = serde_json::Map::new();
-        for k in ["settings", "mappings", "aliases"] {
-            if let Some(v) = body.get(k) {
-                create.insert(k.into(), v.clone());
-            }
-        }
-        crate::datastream::create_rolled(&n.server, target, &old, &new, explicit_write, &J::Object(create))?;
-    }
-    ok(json!({
-        "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
-        "rolled_over": done, "dry_run": dry_run, "lazy": false, "conditions": results
-    }))
+    let new = new.copied();
+    ok(crate::datastream::rollover_alias(
+        &n.server,
+        target,
+        new,
+        &body,
+        dry_run,
+        &conditions,
+    )?)
 }
 
 /// Adds the `suggest` section to a search answer: term and phrase suggestions of every shard reduced as
 /// Elasticsearch reduces them, completion suggestions from searches of the coordinator.
-fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out: J) -> EsResult<J> {
+fn with_suggestions(
+    n: &Node,
+    exec: &Remote,
+    index: &str,
+    sg: &J,
+    b: &J,
+    params: &[(String, String)],
+    mut out: J,
+) -> EsResult<J> {
     let (shard, other) = crate::suggest::split_by_shard(sg);
     let mut all = serde_json::Map::new();
     if let Some(s) = &shard {
@@ -6951,7 +7006,7 @@ fn with_suggestions(n: &Node, exec: &Remote, index: &str, sg: &J, b: &J, mut out
         }
     }
     if let Some(o) = &other {
-        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), &[])? {
+        if let J::Object(m) = crate::suggest::run(&n.server, index, o, b.get("_source"), params, &[])? {
             all.extend(m);
         }
     }

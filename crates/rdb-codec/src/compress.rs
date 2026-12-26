@@ -54,6 +54,16 @@ pub fn unwrap_bounded(stored: &[u8], max_raw: usize) -> Result<std::borrow::Cow<
         return Err(Error::corrupt(format!("declared raw block size {raw_len} too large")));
     }
     let data = &rest[4..];
+    // (what the data can or says to hold is known before the memory for it is taken)
+    let possible = match tag {
+        // a byte of an lz4 block stands for 255 bytes at most
+        1 => raw_len <= data.len().saturating_mul(255),
+        2 => zstd::zstd_safe::get_frame_content_size(data).is_ok_and(|n| n.is_none_or(|n| n == raw_len as u64)),
+        _ => true,
+    };
+    if !possible {
+        return Err(Error::corrupt("decompressed size mismatch"));
+    }
     let out = match tag {
         1 => lz4_flex::block::decompress(data, raw_len).map_err(|e| Error::corrupt(format!("lz4: {e}")))?,
         2 => zstd::bulk::decompress(data, raw_len).map_err(|e| Error::corrupt(format!("zstd: {e}")))?,
@@ -86,6 +96,16 @@ mod tests {
         assert!(unwrap(&[]).is_err());
         assert!(unwrap(&[9, 0, 0, 0, 0]).is_err());
         assert!(unwrap(&[1, 0xff, 0xff, 0xff, 0xff, 0]).is_err());
+        // the most each codec can make of its input is still read
+        let zeros = vec![0u8; 8 << 20];
+        for c in [Compression::Lz4, Compression::Zstd] {
+            let mut out = Vec::new();
+            wrap(c, &zeros, &mut out);
+            assert_eq!(&*unwrap(&out).unwrap(), &zeros[..]);
+            // a size that is not that of the data
+            out[4] = 4;
+            assert!(unwrap(&out).is_err());
+        }
     }
 
     #[test]

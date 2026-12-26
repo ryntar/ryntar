@@ -138,6 +138,13 @@ pub fn write_json<T: Serialize>(storage: &dyn Storage, path: &str, v: &T) -> Res
     storage.put(path, &b)
 }
 
+/// The last file of a version in the directory of its shard. By a rename, which makes the entries of the
+/// directory durable: those of the segments and deletion maps written before it as well.
+pub fn write_shard_manifest(storage: &dyn Storage, table: &str, m: &ShardManifest) -> Result<()> {
+    let b = serde_json::to_vec(m).map_err(|e| Error::invalid(format!("serialize manifest: {e}")))?;
+    storage.put_atomic(&shard_manifest_path(table, m.shard, m.version), &b)
+}
+
 /// Atomically switch the table to version `version` (the commit point).
 pub fn publish_current(storage: &dyn Storage, table: &str, version: u64) -> Result<()> {
     storage.put_atomic(&current_path(table), format!("{version}\n").as_bytes())

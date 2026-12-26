@@ -8,7 +8,7 @@ use crate::analysis::Registry;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::ixopts::IndicesOptions;
-use crate::mapping::{FType, FieldDef, Mapping, Settings};
+use crate::mapping::{FType, FieldDef, IndexSort, Mapping, Settings};
 use crate::text::TextField;
 use crate::util;
 use crate::vectors::{VecCol, VecDir};
@@ -1743,27 +1743,27 @@ impl Seg {
     /// Suffixes of the files the segment consists of (what a copy of the segment has to carry): the core
     /// files, the files of the segment parts (`segparts`), then the same for each table of nested objects.
     /// A file is listed once even when two tables name it.
-    pub fn file_suffixes(&self) -> Vec<String> {
-        let mut out = self.own_suffixes();
+    pub fn file_suffixes(&self) -> EsResult<Vec<String>> {
+        let mut out = self.own_suffixes()?;
         for t in &self.nested {
-            for s in t.seg.own_suffixes() {
+            for s in t.seg.own_suffixes()? {
                 if !out.contains(&s) {
                     out.push(s);
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The core files and the part files of this segment or table, without its tables.
-    fn own_suffixes(&self) -> Vec<String> {
+    fn own_suffixes(&self) -> EsResult<Vec<String>> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
-        for s in crate::segparts::suffixes(self) {
+        for s in crate::segparts::suffixes(self)? {
             if !out.contains(&s) {
                 out.push(s);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Suffix (relative to `base`) of a file of this segment: for a table of nested objects with its tag.
@@ -2873,17 +2873,9 @@ pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> 
     };
     for f in mapping.fields.values() {
         match &f.ty {
-            FType::Text {
-                analyzer,
-                search_analyzer,
-            } => {
+            FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
                 for_index(analyzer)?;
-                if let Some(s) = search_analyzer {
-                    analyzers.get(s)?;
-                }
-            }
-            FType::SearchAsYouType { analyzer } => {
-                for_index(analyzer)?;
+                analyzers.get(f.search_analyzer().unwrap_or(analyzer))?;
             }
             _ => {}
         }
@@ -3098,12 +3090,12 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
         "MULTIPOINT" => of
             .map(|p| {
                 let p = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')).unwrap_or(p);
-                parse_shape(&J::String(format!("POINT ({p})")))
+                parse_shape(&J::String(format!("POINT ({p})")), false)
             })
             .collect::<Option<_>>()?,
         "GEOMETRYCOLLECTION" if level < 20 => of
             .map(|p| match crate::esql::wkt_geojson(p) {
-                Some(g) => parse_shape(&g),
+                Some(g) => parse_shape(&g, false),
                 None => wkt_parts(p, level + 1),
             })
             .collect::<Option<_>>()?,
@@ -3113,16 +3105,18 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
 }
 
 /// The parts of a shape: polygons, lines ([`crate::geo::line_part`]) and points. An array of shapes is one of all
-/// their parts.
-pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
+/// their parts. `close`: a ring of a polygon that is not closed is closed (`coerce`), and not refused.
+pub fn parse_shape(v: &J, close: bool) -> Option<Vec<Rings>> {
+    // (a document that was accepted is read as it was then)
+    let as_before = crate::memgov::is_acknowledged();
     if let J::String(s) = v {
         return match crate::esql::wkt_geojson(s) {
-            Some(g) => parse_shape(&g),
+            Some(g) => parse_shape(&g, close),
             None => wkt_parts(s, 0),
         };
     }
     let all = |of: &J| -> Option<Vec<Rings>> {
-        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(parse_shape).collect();
+        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(|s| parse_shape(s, close)).collect();
         each.map(|e| e.concat())
     };
     if v.is_array() {
@@ -3131,6 +3125,10 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
     let t = v.get("type")?.as_str()?.to_ascii_lowercase();
     let pt = |p: &J| -> Option<(f64, f64)> {
         let a = p.as_array()?;
+        // (numbers only, with an altitude at most: a text might also be `NaN`)
+        if !as_before && !(a.len() <= 3 && a.iter().all(J::is_number)) {
+            return None;
+        }
         Some((json_f64(a.first()?)?, json_f64(a.get(1)?)?))
     };
     let ring = |r: &J| -> Option<Vec<(f64, f64)>> { r.as_array()?.iter().map(pt).collect() };
@@ -3139,13 +3137,31 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
         None => false,
     };
     let poly = |p: &J| -> Option<Vec<Rings>> {
-        let rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
+        let mut rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
         if rings.is_empty() || rings.iter().any(Vec::is_empty) {
             return None;
+        }
+        for r in rings.iter_mut().filter(|_| !as_before) {
+            if close && r.first() != r.last() {
+                r.push(r[0]);
+            }
+            if r.len() < 4 || r.first() != r.last() {
+                return None;
+            }
         }
         Some(crate::geo::polygon(rings, left))
     };
     let c = v.get("coordinates");
+    let line = |l: &J| ring(l).filter(|l| as_before || l.len() >= 2).map(crate::geo::line_part);
+    // (nothing is a shape only as text)
+    let of = if t == "geometrycollection" {
+        v.get("geometries")
+    } else {
+        c
+    };
+    if !as_before && of?.as_array()?.is_empty() {
+        return None;
+    }
     Some(match t.as_str() {
         "polygon" => poly(c?)?,
         "multipolygon" => c?.as_array()?.iter().map(poly).collect::<Option<Vec<_>>>()?.concat(),
@@ -3153,23 +3169,40 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
         "envelope" => {
             let a = c?.as_array()?;
             let (p1, p2) = (pt(a.first()?)?, pt(a.get(1)?)?);
+            // (the top left corner, then the bottom right one)
+            if !as_before && (a.len() != 2 || p1.1 < p2.1) {
+                return None;
+            }
             crate::geo::envelope(p1.0, p1.1, p2.0, p2.1)
         }
         "geometrycollection" => all(v.get("geometries")?)?,
-        "linestring" => vec![crate::geo::line_part(ring(c?).filter(|l| !l.is_empty())?)],
+        "linestring" => vec![line(c?).filter(|l| !l.iter().all(Vec::is_empty))?],
         "multipoint" => c?
             .as_array()?
             .iter()
             .map(|q| pt(q).map(|q| vec![vec![q]]))
             .collect::<Option<Vec<_>>>()?,
         // every line a part of its own
-        "multilinestring" => c?
-            .as_array()?
-            .iter()
-            .map(|l| ring(l).map(crate::geo::line_part))
-            .collect::<Option<Vec<_>>>()?,
+        "multilinestring" => c?.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?,
         _ => return None,
     })
+}
+
+/// The mapping for the time of one value: under its lock, or without.
+enum MappingRead<B> {
+    Brief(B),
+    Own(Arc<Mapping>),
+}
+
+impl<B: std::ops::Deref<Target = Arc<Mapping>>> std::ops::Deref for MappingRead<B> {
+    type Target = Mapping;
+
+    fn deref(&self) -> &Mapping {
+        match self {
+            MappingRead::Brief(m) => m,
+            MappingRead::Own(m) => m,
+        }
+    }
 }
 
 /// Index blocks (`index.blocks.*`): (setting, id, description), in the order Elasticsearch reports them.
@@ -3703,7 +3736,8 @@ impl Index {
     }
 
     /// The mapping under its read lock, for the parse of one document: no reference count is touched per key.
-    /// Never hold it over work given to a thread pool.
+    /// Never hold it over work given to a thread pool, nor over an analysis that may take long: a writer that waits
+    /// for it lets no search in.
     fn mapping_brief(&self) -> impl std::ops::Deref<Target = Arc<Mapping>> + '_ {
         self.mapping.0.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -3787,7 +3821,8 @@ impl Index {
     pub(crate) fn parse_known(&self, root: &serde_json::Map<String, J>) -> EsResult<Option<ParsedDoc>> {
         let mut out = ParsedDoc::default();
         {
-            let m = self.mapping_brief();
+            // (the texts are analyzed meanwhile, see `check_analysis`: not under the lock)
+            let m = self.mapping();
             if !m.flattened.is_empty() {
                 return Ok(None);
             }
@@ -3801,7 +3836,7 @@ impl Index {
             if !self.known_into(&m, "".into(), root, &mut out, &mut count, limit, &mut names)? {
                 return Ok(None);
             }
-            // (under the same read of the mapping)
+            // (by the same mapping)
             self.finish_with(&m, &mut out, None)?;
         }
         Ok(Some(out))
@@ -4629,7 +4664,13 @@ impl Index {
     /// Indexes a value into a field. `follow` — whether the field's own `copy_to` applies (a value that
     /// arrived by `copy_to` is not copied further).
     fn index_value_from(&self, path: &str, v: &J, out: &mut ParsedDoc, follow: bool) -> EsResult<()> {
-        let mapping = self.mapping_brief();
+        let long = |v: &J| v.as_str().is_some_and(|t| t.len() > crate::analysis::unchecked());
+        let analyzed = self.analyzers.grows() || long(v) || v.as_array().is_some_and(|a| a.iter().any(long));
+        let mapping = if analyzed {
+            MappingRead::Own(self.mapping())
+        } else {
+            MappingRead::Brief(self.mapping_brief())
+        };
         let Some(f) = mapping.get(path) else { return Ok(()) };
         if follow && f.alias_of.is_some() {
             return Err(EsError::document_parsing(format!(
@@ -5152,7 +5193,11 @@ impl Index {
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
-                            let mut polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                            let close = def
+                                .extra
+                                .get("coerce")
+                                .is_some_and(|c| crate::mapping::json_word(c) == "true");
+                            let mut polys = parse_shape(x, close).ok_or_else(|| bad("geo_shape"))?;
                             // (an empty collection is no value)
                             if polys.is_empty() {
                                 return Ok(None);
@@ -5800,22 +5845,36 @@ impl Index {
 
     /// Publish buffered changes of all shards (refresh).
     pub fn refresh(&self) -> EsResult<()> {
+        self.refresh_on(std::thread::available_parallelism().map_or(4, |n| n.get()))
+    }
+
+    /// [`Self::refresh`] on at most `threads` threads.
+    pub fn refresh_on(&self, threads: usize) -> EsResult<()> {
         // (nobody misses what a search or a write has published on its way)
         crate::memgov::apart(|| {
             crate::memgov::commit();
-            self.refresh_now()
+            self.refresh_now(threads)
         })
     }
 
-    fn refresh_now(&self) -> EsResult<()> {
+    fn refresh_now(&self, threads: usize) -> EsResult<()> {
+        // (most shards of most refreshes have nothing to publish: no thread is made for them)
+        let due: Vec<&Shard> = (self.shards.iter())
+            .filter(|s| match s.write.try_lock() {
+                Ok(mut w) if !w.dirty => {
+                    w.forget_tombs();
+                    false
+                }
+                _ => true,
+            })
+            .collect();
         // the shards side by side: a shard's build is partly sequential (the term maps of a text field)
-        let results: Vec<EsResult<()>> = if self.shards.len() > 1 {
-            rdb_common::thread::side_by_side(self.shards.iter().collect(), |s| self.refresh_shard(s))
+        let results = match due[..] {
+            [one] => vec![self.refresh_shard(one)],
+            _ => rdb_common::thread::at_most(threads, due, |s| self.refresh_shard(s))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|_| Err(EsError::new(500, "exception", "refresh panicked"))))
-                .collect()
-        } else {
-            self.shards.iter().map(|s| self.refresh_shard(s)).collect()
+                .collect(),
         };
         if let Ok(mut t) = self.last_refresh.lock() {
             *t = std::time::Instant::now();
@@ -6325,26 +6384,30 @@ impl Index {
     /// Segment row order: index sort (index.sort.*) or indexing order.
     fn sort_order(&self, docs: &[&PendingDoc]) -> Vec<usize> {
         let mut order: Vec<usize> = (0..docs.len()).collect();
-        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        let sort = self.settings.read().map(|s| s.sort_keys()).unwrap_or_default();
         if sort.is_empty() {
             return order;
         }
         let mapping = self.mapping();
-        let keys: Vec<(u32, bool)> = sort
-            .iter()
-            .filter_map(|(f, desc)| mapping.get(f).map(|d| (d.col, *desc)))
+        let keys: Vec<(u32, IndexSort)> = sort
+            .into_iter()
+            .filter_map(|k| Some((mapping.get(&k.field)?.col, k)))
             .collect();
         drop(mapping);
-        fn get(d: &PendingDoc, col: u32) -> Option<&Val> {
-            d.doc.vals.iter().find(|(c, _)| *c == col).map(|(_, v)| v)
+        fn get(d: &PendingDoc, col: u32, largest: bool) -> Option<&Val> {
+            // (the further values are ascending)
+            let further = || d.doc.extra.iter().rfind(|(c, _)| *c == col);
+            let last = if largest { further() } else { None };
+            last.or_else(|| d.doc.vals.iter().find(|(c, _)| *c == col))
+                .map(|(_, v)| v)
         }
         order.sort_by(|&a, &b| {
-            for (col, desc) in &keys {
-                let (x, y) = (get(docs[a], *col), get(docs[b], *col));
+            for (col, key) in &keys {
+                let (x, y) = (get(docs[a], *col, key.largest), get(docs[b], *col, key.largest));
                 let o = match (x, y) {
                     (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Greater, // missing ones — at the end
-                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => key.of_missing(),
+                    (Some(_), None) => key.of_missing().reverse(),
                     (Some(x), Some(y)) => {
                         let o = match (x, y) {
                             (Val::S(a), Val::S(b)) => a.as_bytes().cmp(b.as_bytes()),
@@ -6352,7 +6415,7 @@ impl Index {
                             (Val::F(a), Val::F(b)) => a.total_cmp(b),
                             _ => std::cmp::Ordering::Equal,
                         };
-                        if *desc {
+                        if key.desc {
                             o.reverse()
                         } else {
                             o
@@ -6383,36 +6446,71 @@ impl Index {
             return Ok(None);
         }
         let mapping = self.mapping().clone();
-        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        let sort = self.settings.read().map(|s| s.sort_keys()).unwrap_or_default();
         if !sort.is_empty() {
-            let keys: Vec<(FieldDef, bool)> = sort
-                .iter()
-                .filter_map(|(f, desc)| mapping.get(f).map(|d| (d.clone(), *desc)))
+            let keys: Vec<(FieldDef, IndexSort)> = sort
+                .into_iter()
+                .filter_map(|k| Some((mapping.get(&k.field)?.clone(), k)))
                 .collect();
-            let mut dvs: Vec<Vec<Arc<Dv>>> = Vec::new();
-            for (d, _) in &keys {
-                dvs.push(segs.iter().map(|st| st.seg.dv(d.col)).collect::<EsResult<_>>()?);
+            // (with the further values of the rows, where the largest one counts)
+            type Column = (Arc<Dv>, Option<Arc<MultiCol>>);
+            let mut dvs: Vec<Vec<Column>> = Vec::new();
+            for (d, key) in &keys {
+                let of = |st: &SegState| {
+                    let further = key.largest.then(|| st.seg.multi.get(&d.col).cloned()).flatten();
+                    Ok((st.seg.dv(d.col)?, further))
+                };
+                dvs.push(segs.iter().map(of).collect::<EsResult<_>>()?);
             }
+            fn last(mv: &Option<Arc<MultiCol>>, row: usize) -> Option<(MvVals<'_>, usize)> {
+                let mv = mv.as_ref()?;
+                Some((mv.vals(), mv.range(row as u32).last()?))
+            }
+            let text = |(dv, mv): &Column, row: usize| -> Option<Arc<str>> {
+                match (last(mv, row), &**dv) {
+                    (Some((MvVals::K(c), i)), Dv::K { dict, .. }) => dict.get(c.get(i) as usize).cloned(),
+                    _ => dv.str_arc(row),
+                }
+            };
+            let float = |(dv, mv): &Column, row: usize| match last(mv, row) {
+                Some((MvVals::F(v), i)) => v.get(i),
+                Some((MvVals::I(v), i)) => v.get(i) as f64,
+                _ => dv.f64(row).unwrap_or(0.0),
+            };
+            let int = |(dv, mv): &Column, row: usize| match last(mv, row) {
+                Some((MvVals::I(v), i)) => v.get(i),
+                _ => dv.i64(row).unwrap_or(0),
+            };
             rows.sort_by(|a, b| {
-                for (k, (d, desc)) in keys.iter().enumerate() {
-                    let (da, db) = (&dvs[k][a.0 as usize], &dvs[k][b.0 as usize]);
+                for (k, (d, key)) in keys.iter().enumerate() {
+                    let (ca, cb) = (&dvs[k][a.0 as usize], &dvs[k][b.0 as usize]);
+                    let (da, db) = (&ca.0, &cb.0);
                     let (ra, rb) = (a.1 as usize, b.1 as usize);
                     let (ha, hb) = (da.has(ra), db.has(rb));
                     let o = match (ha, hb) {
                         (false, false) => std::cmp::Ordering::Equal,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => key.of_missing(),
+                        (true, false) => key.of_missing().reverse(),
                         (true, true) => {
                             let o = match &d.ty {
+                                FType::Keyword { .. } | FType::Ip | FType::Version
+                                    if ca.1.is_some() || cb.1.is_some() =>
+                                {
+                                    let (x, y) = (text(ca, ra), text(cb, rb));
+                                    x.as_deref()
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .cmp(y.as_deref().unwrap_or("").as_bytes())
+                                }
                                 FType::Keyword { .. } | FType::Ip | FType::Version => da
                                     .str(ra)
                                     .unwrap_or("")
                                     .as_bytes()
                                     .cmp(db.str(rb).unwrap_or("").as_bytes()),
-                                t if t.is_float() => da.f64(ra).unwrap_or(0.0).total_cmp(&db.f64(rb).unwrap_or(0.0)),
-                                _ => da.i64(ra).unwrap_or(0).cmp(&db.i64(rb).unwrap_or(0)),
+                                t if t.is_float() => float(ca, ra).total_cmp(&float(cb, rb)),
+                                _ => int(ca, ra).cmp(&int(cb, rb)),
                             };
-                            if *desc {
+                            if key.desc {
                                 o.reverse()
                             } else {
                                 o
@@ -6952,10 +7050,7 @@ impl Index {
         let write_src = || -> EsResult<Vec<(u64, u32, u32)>> {
             let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy_layout(base))?;
             // (indexed vectors are kept in the vector file only, see `vectors::stored_sources`)
-            let stripped = match child {
-                None => crate::vectors::stored_sources(self, docs, order),
-                Some(_) => None,
-            };
+            let stripped = crate::vectors::stored_sources(self, docs, order, child.is_some());
             let in_order: Vec<&[u8]> = match &stripped {
                 Some(s) => order
                     .iter()
@@ -8621,6 +8716,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A vector of another width than the first of its segment has its place in the source, for the vector file has none.
+    #[test]
+    fn a_vector_of_another_width_stays_in_the_source() {
+        let made = [2, 3].map(|dims| {
+            let (index, dir) = plain_index(&format!("width{dims}"));
+            let v = serde_json::json!({"type": "dense_vector", "dims": dims, "similarity": "l2_norm"});
+            index
+                .put_mapping(&serde_json::json!({"properties": {"v": v}}))
+                .expect("mapping");
+            (index, dir)
+        });
+        let docs = ["{\"v\":[1.0,2.0]}", "{\"v\":[1.0,2.0,3.0]}"];
+        let index = &made[0].0;
+        for (i, d) in docs.iter().enumerate() {
+            // (read by a mapping that has other dimensions, as one did that was asked before they were known)
+            let parsed = made[i].0.parse_doc(&serde_json::from_str(d).unwrap()).expect("parse");
+            let source = Arc::from(d.as_bytes());
+            index
+                .index_doc(i.to_string(), source, parsed, false, None)
+                .expect("index");
+        }
+        index.refresh().expect("refresh");
+        for (i, d) in docs.iter().enumerate() {
+            let (source, _, _) = index.get_doc(&i.to_string(), None, false).expect("get").expect("found");
+            assert_eq!(std::str::from_utf8(&source).unwrap(), *d);
+        }
+        for (index, dir) in made {
+            drop(index);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     fn plain_index(name: &str) -> (Arc<Index>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -8725,8 +8852,8 @@ mod tests {
                 .push(format!("{}/0/seg-{:08}", index.uuid, 901));
             let a = index.merge_streaming(0, 900, &segs).expect("merge").expect("rows");
             let b = index.merge_streaming(0, 901, &segs).expect("merge").expect("rows");
-            let names = a.file_suffixes();
-            assert_eq!(names, b.file_suffixes());
+            let names = a.file_suffixes().unwrap();
+            assert_eq!(names, b.file_suffixes().unwrap());
             assert!(names.iter().any(|n| n.starts_with("mv")), "{names:?}");
             for n in names {
                 let read = |s: &Seg| storage.read_all(&format!("{}.{n}", s.base)).expect("file");
@@ -9153,27 +9280,35 @@ impl StructCache {
         Ok(v)
     }
 
-    /// Removes the least recently used entry but `keep`; false when there is none.
-    fn evict_one(&self, g: &mut StructMap, keep: StructKey) -> bool {
-        let Some(victim) =
+    /// Removes the least recently used entries but `keep` until `enough` holds; whether it does. (The entries are
+    /// put in order once: looking for the oldest one anew for each victim takes their number squared, under
+    /// the lock every search needs.)
+    fn evict_until(&self, g: &mut StructMap, keep: StructKey, mut enough: impl FnMut(&StructMap) -> bool) -> bool {
+        if enough(g) {
+            return true;
+        }
+        let order: Vec<_> =
             g.0.iter()
                 .filter(|e| *e.0 != keep)
-                .min_by_key(|e| e.1.used.load(Ordering::Relaxed))
-                .map(|e| *e.0)
-        else {
-            return false;
-        };
-        if let Some(old) = g.0.remove(&victim) {
-            g.1 -= old.w;
-            self.release(old.charged);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
+                .map(|e| std::cmp::Reverse((e.1.used.load(Ordering::Relaxed), *e.0)))
+                .collect();
+        let mut order = std::collections::BinaryHeap::from(order);
+        while let Some(std::cmp::Reverse((_, victim))) = order.pop() {
+            if let Some(old) = g.0.remove(&victim) {
+                g.1 -= old.w;
+                self.release(old.charged);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+            if enough(g) {
+                return true;
+            }
         }
-        true
+        false
     }
 
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
     fn evict(&self, g: &mut StructMap, cap: usize, keep: StructKey) {
-        while g.1 > cap && self.evict_one(g, keep) {}
+        self.evict_until(g, keep, |g| g.1 <= cap);
     }
 
     /// Charges `bytes` more of entry `k` to the budget, evicting other entries while the budget has no room.
@@ -9182,17 +9317,11 @@ impl StructCache {
         if bytes == 0 {
             return;
         }
-        loop {
-            if b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok() {
-                if let Some(e) = g.0.get_mut(&k) {
-                    e.charged += bytes;
-                } else {
-                    b.release(rdb_common::mem::Pool::Cache, bytes);
-                }
-                return;
-            }
-            if !self.evict_one(g, k) {
-                return;
+        if self.evict_until(g, k, |_| b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok()) {
+            if let Some(e) = g.0.get_mut(&k) {
+                e.charged += bytes;
+            } else {
+                b.release(rdb_common::mem::Pool::Cache, bytes);
             }
         }
     }
@@ -9242,7 +9371,7 @@ impl StructCache {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
         let before = g.1;
         let keep = before.saturating_sub(bytes);
-        while g.1 > keep && self.evict_one(&mut g, (u64::MAX, u8::MAX, u32::MAX)) {}
+        self.evict(&mut g, keep, (u64::MAX, u8::MAX, u32::MAX));
         before - g.1
     }
 

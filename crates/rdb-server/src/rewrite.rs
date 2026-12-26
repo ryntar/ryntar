@@ -309,6 +309,12 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
                 _ => crate::join::parent_id(srv, target, &x)?,
             };
         }
+        // (those of the query itself were done before: only they tell the slots of the documents, as only they do in
+        // Elasticsearch)
+        J::Object(o) if o.len() == 1 && o.contains_key("percolate") => {
+            let mut unused = crate::percolate::Slots::default();
+            *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &o["percolate"], &mut unused)?;
+        }
         // (a field may be called so too)
         J::Object(o)
             if o.len() == 1

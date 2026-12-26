@@ -349,7 +349,7 @@ fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef, made: &m
             clauses,
             slop,
             in_order,
-        } => combine(all(clauses)?, *slop, *in_order)?,
+        } => combine(all(clauses)?, u32::try_from(*slop).unwrap_or(0), *in_order)?,
         SpanQ::Or(clauses) => or(all(clauses)?),
         SpanQ::Filter { a, b, rel, negate } => {
             let a = of_rule(a, ctx, f, made)?;

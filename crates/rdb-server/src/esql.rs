@@ -969,6 +969,8 @@ impl Warnings {
     const SHOWN: usize = 1_000;
     /// The expressions that are told of.
     const EXPRESSIONS: usize = 100;
+    /// The bytes of all the headers: clients and proxies refuse an answer with much more than that.
+    const HEADERS: usize = 32 << 10;
 
     fn failed(&mut self, at: Src, t: fun::Thrown) {
         self.failed_as(at, t, "null");
@@ -2046,7 +2048,9 @@ fn eval(e: &E, row: &[V], w: &mut Warnings) -> V {
         E::Col(i) => row[*i].copy(),
         e => {
             let v = eval_in(e, row, w);
-            crate::memgov::made(v.heap(), "esql");
+            let size = v.heap();
+            crate::util::paced(1 + size / 64);
+            crate::memgov::made(size, "esql");
             v
         }
     }
@@ -2222,6 +2226,8 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
         }
         E::Call(c, args) => {
             let vals: Vec<V> = args.iter().map(|a| eval(a, row, w)).collect();
+            // (many functions go through all of a value)
+            crate::util::paced(vals.iter().map(V::heap).sum::<usize>() / 64);
             c.run(&vals, w)
         }
         E::Fun(f, args, at) => {
@@ -2904,6 +2910,12 @@ thread_local! {
 }
 
 fn constant(e: E) -> E {
+    // (null, whatever the other side is)
+    if let E::Cmp(_, a, b, _) | E::Arith(_, a, b, ..) | E::Shift(a, b, ..) = &e {
+        if matches!(**a, E::Lit(V::Null)) || matches!(**b, E::Lit(V::Null)) {
+            return E::Lit(V::Null);
+        }
+    }
     if !e.parts().iter().all(|e| matches!(e, E::Lit(_))) {
         return e;
     }
@@ -4768,6 +4780,7 @@ impl<'a> Exec<'a> {
                 continue;
             }
             self.handled += 1;
+            crate::util::paced(8);
             if self.handled.is_multiple_of(16) {
                 if let Err(e) = crate::memgov::check_search("esql") {
                     (self.done, self.refused) = (true, Some(e));
@@ -4814,6 +4827,7 @@ impl<'a> Exec<'a> {
                 (Step::Expand(c), _) => {
                     if let V::M(all) = &mut row[*c] {
                         let all = std::mem::take(all);
+                        crate::util::paced(all.len() * row.len());
                         crate::memgov::made(all.len() * (row.iter().map(V::heap).sum::<usize>() + 32), "esql");
                         // (the last of them is taken first from the end)
                         for v in all.into_iter().rev() {
@@ -4826,6 +4840,7 @@ impl<'a> Exec<'a> {
                 }
                 (Step::Dig(e, dug, at), _) => {
                     let v = eval(e, &row, &mut self.w);
+                    crate::util::paced(v.heap());
                     let mut found = vec![Vec::new(); dug.names().len()];
                     let mut each = v.each().iter();
                     if let Err(t) = each.try_for_each(|v| dug.apart(fun::text(v), &mut found)) {
@@ -5733,11 +5748,14 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": resp.body.len()}));
     let mut had = std::collections::HashSet::new();
     let notes = deprecated.into_iter().chain(p.notes).chain(warnings.told(query));
+    let mut size = 0;
     for m in notes.filter(|m| had.insert(m.clone())) {
-        resp.headers.push((
-            "Warning".into(),
-            format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(&m)),
-        ));
+        let text = format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(&m));
+        size += text.len();
+        if size > Warnings::HEADERS {
+            break;
+        }
+        resp.headers.push(("Warning".into(), text));
     }
     Ok(resp)
 }

@@ -9,6 +9,7 @@
 
 use rdb_common::sync::Arc;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use serde_json::{json, Map, Value as J};
 
@@ -417,26 +418,120 @@ impl Rows<'_> {
 /// What a query asks of the values of a runtime field.
 #[derive(Debug)]
 pub enum Pred {
-    Any(Vec<J>),
+    Any(Wanted),
     /// gt, gte, lt, lte
     Range(Box<[Option<J>; 4]>),
     Exists,
     Pattern(Box<crate::multiterm::TermMatcher>),
 }
 
+/// The terms a query looks for, as values of the type of the field: read once, not for every document.
+#[derive(Debug)]
+pub enum Wanted {
+    Text(HashSet<String>),
+    Long(HashSet<i64>),
+    /// (by the bits, with one zero)
+    Double(HashSet<u64>),
+    Bool(HashSet<bool>),
+}
+
+impl Wanted {
+    fn of(rf: &RuntimeField, terms: &[J]) -> EsResult<Wanted> {
+        let read = |v: &J| match v {
+            J::Array(_) | J::Object(_) => Err(EsError::parsing(format!(
+                "[terms] unknown token [END_ARRAY] after [{}]",
+                rf.name
+            ))),
+            v => rf.convert(v).map_err(|_| {
+                let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+                let why = match rf.typ.as_str() {
+                    "boolean" => format!("Failed to parse value [{text}] as only [true] or [false] are allowed."),
+                    _ => format!("For input string: \"{text}\""),
+                };
+                EsError::new(400, "query_shard_exception", format!("failed to create query: {why}"))
+            }),
+        };
+        Ok(match rf.typ.as_str() {
+            "date" => {
+                let instant = |v: &J| Ok(rf.instant(v, false, None, None)?.as_i64().unwrap_or(0));
+                Wanted::Long(terms.iter().map(instant).collect::<EsResult<_>>()?)
+            }
+            "long" => {
+                let mut set = HashSet::new();
+                for v in terms {
+                    let text = v.as_str().map(str::trim);
+                    let number = v.as_f64().or_else(|| text.and_then(|t| t.parse().ok()));
+                    match (v.as_i64().or_else(|| text.and_then(|t| t.parse().ok())), number) {
+                        (Some(x), _) => {
+                            set.insert(x);
+                        }
+                        // (2.0 is 2; no whole number is 1.5)
+                        (None, Some(x)) => {
+                            let whole = x.fract() == 0.0 && x >= i64::MIN as f64 && x < i64::MAX as f64;
+                            set.extend(whole.then_some(x as i64));
+                        }
+                        (None, None) => {
+                            read(v)?;
+                        }
+                    }
+                }
+                Wanted::Long(set)
+            }
+            "double" => {
+                let bits = |v: &J| Ok((read(v)?.as_f64().unwrap_or(0.0) + 0.0).to_bits());
+                Wanted::Double(terms.iter().map(bits).collect::<EsResult<_>>()?)
+            }
+            "boolean" => {
+                let bit = |v: &J| Ok(read(v)? == J::Bool(true));
+                Wanted::Bool(terms.iter().map(bit).collect::<EsResult<_>>()?)
+            }
+            _ => {
+                let text = |v: &J| Ok(read(v)?.as_str().unwrap_or("").to_string());
+                Wanted::Text(terms.iter().map(text).collect::<EsResult<_>>()?)
+            }
+        })
+    }
+
+    fn has(&self, v: &J) -> bool {
+        match self {
+            Wanted::Text(s) => v.as_str().is_some_and(|v| s.contains(v)),
+            Wanted::Long(s) => v.as_i64().is_some_and(|v| s.contains(&v)),
+            Wanted::Double(s) => v.as_f64().is_some_and(|v| s.contains(&(v + 0.0).to_bits())),
+            Wanted::Bool(s) => v.as_bool().is_some_and(|v| s.contains(&v)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Wanted::Text(s) => s.len(),
+            Wanted::Long(s) => s.len(),
+            Wanted::Double(s) => s.len(),
+            Wanted::Bool(s) => s.len(),
+        }
+    }
+}
+
 impl Pred {
+    /// How many terms the query looks for.
+    pub fn terms(&self) -> usize {
+        match self {
+            Pred::Any(w) => w.len(),
+            _ => 0,
+        }
+    }
+
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
     pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
         let field = rf.name.as_str();
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = crate::query::boost_of;
+        let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),
         };
-        let one = |v: J| match rf.typ == "date" && !v.is_null() {
-            true => rf.instant(&v, false, None, None),
-            false => Ok(v),
+        let one = |key: &str| match value(key) {
+            J::Null => Err(EsError::illegal("field name is null or empty")),
+            v => Wanted::of(rf, &[v]).map(Pred::Any),
         };
         let check = |allowed: &[&str]| -> EsResult<()> {
             if let J::Object(o) = &p {
@@ -449,19 +544,19 @@ impl Pred {
         Ok(match kind {
             "term" => {
                 check(&["value", "boost", "_name"])?;
-                (Pred::Any(vec![one(value("value"))?]), boost(&p)?)
+                (one("value")?, boost(&p)?)
             }
             "match" => {
                 check(&["query", "boost", "_name"])?;
-                (Pred::Any(vec![one(value("query"))?]), boost(&p)?)
+                (one("query")?, boost(&p)?)
             }
-            "terms" => {
-                let all = p.as_array().cloned().unwrap_or_default();
-                (
-                    Pred::Any(all.into_iter().map(one).collect::<EsResult<_>>()?),
-                    boost(body)?,
-                )
-            }
+            "terms" => match &p {
+                J::Array(terms) if terms.contains(&J::Null) => {
+                    return Err(EsError::parsing("No value specified for terms query"))
+                }
+                J::Array(terms) => (Pred::Any(Wanted::of(rf, terms)?), boost(body)?),
+                _ => return Err(EsError::parsing(format!("[terms] query does not support [{field}]"))),
+            },
             "exists" => (Pred::Exists, boost(body)?),
             "range" => {
                 let date = rf.typ == "date";
@@ -505,9 +600,7 @@ impl Pred {
     pub fn test(&self, rf: &RuntimeField, values: &[J]) -> bool {
         match self {
             Pred::Exists => !values.is_empty(),
-            Pred::Any(want) => values
-                .iter()
-                .any(|v| want.iter().any(|w| rf.compare(v, w) == Some(Ordering::Equal))),
+            Pred::Any(want) => values.iter().any(|v| want.has(v)),
             Pred::Range(b) => values.iter().any(|v| {
                 let [gt, gte, lt, lte] = &**b;
                 let ok = |b: &Option<J>, good: &[Ordering]| {
@@ -545,10 +638,10 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
         RuntimeField::parse(name, def)?;
         parsed.push(name.clone());
     }
-    let known: std::collections::HashSet<&str> = parsed.iter().map(String::as_str).collect();
+    let known: HashSet<&str> = parsed.iter().map(String::as_str).collect();
     let mut query = |q: &mut J| {
         replace(q, &defs)?;
-        match mentions(q, &known) {
+        match unsupported_in(q, "query", &known) {
             Some(n) => Err(EsError::unsupported(format!(
                 "this query on the runtime field [{n}] (supported: {})",
                 LEAVES.join(", ")
@@ -570,8 +663,10 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
     let mut cols = Map::new();
     for key in ["aggs", "aggregations", "sort"] {
         if let Some(v) = o.get(key) {
-            let mut found = Default::default();
-            mentioned(v, &known, &mut found);
+            let mut found: HashSet<&str> = HashSet::new();
+            named(v, &known, key == "sort", false, &mut |n| {
+                found.insert(n);
+            });
             for n in parsed.iter().filter(|n| found.contains(n.as_str())) {
                 cols.insert(n.clone(), defs[n].clone());
             }
@@ -581,7 +676,7 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
         o.insert("__runtime_cols".into(), J::Object(cols));
     }
     for key in ["docvalue_fields", "highlight", "collapse", "script_fields", "rescore"] {
-        if let Some(n) = o.get(key).and_then(|v| mentions(v, &known)) {
+        if let Some(n) = o.get(key).and_then(|v| unsupported_in(v, key, &known)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }
     }
@@ -720,36 +815,74 @@ fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
     Ok(())
 }
 
-/// The runtime fields named anywhere in `v`, as [`mentions`] finds one.
-fn mentioned<'n>(v: &J, names: &std::collections::HashSet<&'n str>, out: &mut std::collections::HashSet<&'n str>) {
+/// Gives `found` the runtime fields used in `v` outside the `__runtime` queries: the names stand as keys, and as texts
+/// where the name of a field is asked for (`place`). A text anywhere else is what somebody looks for.
+///
+/// `queries`: `v` holds queries, whose leaves have the name of a field as their key and a value under it.
+fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found: &mut dyn FnMut(&'n str)) {
+    const PLACES: &[&str] = &[
+        "field",
+        "fields",
+        "default_field",
+        "path",
+        "sort",
+        "source_fields",
+        "docvalue_fields",
+        "minimum_should_match_field",
+        "use_field",
+    ];
+    const OF_ONE_FIELD: &[&str] = &[
+        "term",
+        "terms",
+        "terms_set",
+        "range",
+        "prefix",
+        "wildcard",
+        "regexp",
+        "fuzzy",
+        "match",
+        "match_phrase",
+        "match_phrase_prefix",
+        "match_bool_prefix",
+        "span_term",
+        "intervals",
+    ];
     match v {
         J::Object(o) if !o.contains_key("__runtime") => {
             for (k, x) in o {
-                out.extend(names.get(k.split(':').next().unwrap_or(k)));
-                mentioned(x, names, out);
+                if let Some(n) = names.get(k.split(':').next().unwrap_or(k)) {
+                    found(n);
+                }
+                match x {
+                    // (what a script is given)
+                    _ if k == "params" => {}
+                    J::Object(by_field) if queries && OF_ONE_FIELD.contains(&k.as_str()) => {
+                        for (f, options) in by_field {
+                            if let Some(n) = names.get(f.as_str()) {
+                                found(n);
+                            }
+                            named(options, names, false, false, found);
+                        }
+                    }
+                    _ => named(x, names, PLACES.contains(&k.as_str()), queries, found),
+                }
             }
         }
-        J::Array(a) => a.iter().for_each(|x| mentioned(x, names, out)),
-        J::String(s) => out.extend(names.get(s.as_str())),
+        J::Array(a) => a.iter().for_each(|x| named(x, names, place, queries, found)),
+        J::String(s) if place => {
+            if let Some(n) = names.get(s.split('^').next().unwrap_or(s)) {
+                found(n);
+            }
+        }
         _ => {}
     }
 }
 
-/// A runtime field named anywhere in `v` outside the `__runtime` queries: as a key, or as a text that names a field.
-fn mentions(v: &J, names: &std::collections::HashSet<&str>) -> Option<String> {
-    fn within(v: &J, names: &std::collections::HashSet<&str>, field: bool) -> Option<String> {
-        match v {
-            J::Object(o) if o.contains_key("__runtime") => None,
-            J::Object(o) => o.iter().find_map(|(k, x)| {
-                let base = k.split(':').next().unwrap_or(k);
-                let field = matches!(k.as_str(), "field" | "fields" | "default_field" | "path");
-                let named = names.get(base).map(|n| n.to_string());
-                named.or_else(|| within(x, names, field))
-            }),
-            J::Array(a) => a.iter().find_map(|x| within(x, names, field)),
-            J::String(s) if field => names.get(s.as_str()).map(|n| n.to_string()),
-            _ => None,
-        }
-    }
-    within(v, names, true)
+/// A runtime field that queries, or the part of a request called `part`, use without being able to.
+fn unsupported_in(v: &J, part: &str, names: &HashSet<&str>) -> Option<String> {
+    let mut first = None;
+    named(v, names, part == "docvalue_fields", true, &mut |n| {
+        first.get_or_insert_with(|| n.to_string());
+    });
+    first
 }

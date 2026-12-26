@@ -209,14 +209,16 @@ impl Drop for Mapping {
 
 enum Handle {
     File(File),
-    Map(Mapping),
+    Map(Arc<Mapping>),
 }
 
 pub struct LocalFs {
     root: PathBuf,
     mmap: bool,
     durable: bool,
-    handles: RwLock<HashMap<String, Arc<Handle>>>,
+    /// Held while a directory is looked for, made and its entry synced: nobody may find a directory there and
+    /// rely on it before its entry is durable.
+    dirs: Mutex<()>,
     /// Mappings handed out by `map`, shared per path while any `Arc` is alive.
     maps: Mutex<MapCache>,
 }
@@ -240,7 +242,7 @@ impl LocalFs {
             root,
             mmap,
             durable,
-            handles: RwLock::new(HashMap::new()),
+            dirs: Mutex::new(()),
             maps: Mutex::new(MapCache::default()),
         })
     }
@@ -249,9 +251,7 @@ impl LocalFs {
     }
     fn create_with(&self, path: &str, durable: bool) -> Result<Box<dyn StorageWrite>> {
         let full = self.full(path)?;
-        if let Some(p) = full.parent() {
-            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
-        }
+        self.make_dir_of(&full)?;
         self.forget(path);
         let file = io_ctx!(File::create(&full), "create {}", full.display())?;
         Ok(Box::new(LocalWriter {
@@ -268,10 +268,29 @@ impl LocalFs {
         }
         Ok(self.root.join(path))
     }
-    fn forget(&self, path: &str) {
-        if let Ok(mut h) = self.handles.write() {
-            h.remove(path);
+    /// Makes the directory `file` is in, with those above it, and their entries durable: an fsync of the file, or
+    /// of its directory, need not cover them.
+    fn make_dir_of(&self, file: &Path) -> Result<()> {
+        let dir = file.parent().unwrap_or(&self.root);
+        let _one = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
+        let new: Vec<&Path> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        if new.is_empty() {
+            return Ok(());
         }
+        io_ctx!(std::fs::create_dir_all(dir), "mkdir {}", dir.display())?;
+        if self.durable {
+            let synced = new.iter().filter_map(|d| d.parent()).try_for_each(sync_dir);
+            if synced.is_err() {
+                // (the next one has to find them missing, or it would not sync them)
+                for d in &new {
+                    let _ = std::fs::remove_dir(d);
+                }
+            }
+            synced?;
+        }
+        Ok(())
+    }
+    fn forget(&self, path: &str) {
         if let Ok(mut m) = self.maps.lock() {
             m.live.remove(path);
         }
@@ -294,13 +313,7 @@ impl LocalFs {
         }
         // created outside the lock: mmap of a large file is slow
         let full = self.full(path)?;
-        let file = File::open(&full).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::NotFound(format!("file {path}"))
-            } else {
-                Error::io(format!("open {}", full.display()), e)
-            }
-        })?;
+        let file = self.open_file(path)?;
         let len = io_ctx!(file.metadata(), "stat {}", full.display())?.len();
         let len = usize::try_from(len).map_err(|_| Error::corrupt(format!("{path}: too large to map ({len})")))?;
         let m = Arc::new(Mapping::new(&file, len, libc::MAP_SHARED, &full)?);
@@ -316,33 +329,15 @@ impl LocalFs {
         }
         Ok(m)
     }
-    fn handle(&self, path: &str) -> Result<Arc<Handle>> {
-        if let Some(h) = self.handles.read().ok().and_then(|m| m.get(path).cloned()) {
-            return Ok(h);
-        }
-        let h = Arc::new(self.open_handle(path)?);
-        if let Ok(mut m) = self.handles.write() {
-            m.insert(path.to_string(), h.clone());
-        }
-        Ok(h)
-    }
-
-    fn open_handle(&self, path: &str) -> Result<Handle> {
+    fn open_file(&self, path: &str) -> Result<File> {
         let full = self.full(path)?;
-        let file = File::open(&full).map_err(|e| {
+        File::open(&full).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::NotFound(format!("file {path}"))
             } else {
                 Error::io(format!("open {}", full.display()), e)
             }
-        })?;
-        let h = if self.mmap {
-            let len = io_ctx!(file.metadata(), "stat {}", full.display())?.len() as usize;
-            Handle::Map(Mapping::new(&file, len, libc::MAP_PRIVATE, &full)?)
-        } else {
-            Handle::File(file)
-        };
-        Ok(h)
+        })
     }
 }
 
@@ -407,14 +402,14 @@ fn sync_dir(p: &Path) -> Result<()> {
 }
 
 struct LocalFile {
-    handle: Arc<Handle>,
+    handle: Handle,
     path: String,
 }
 impl LocalFile {
     fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         let path = &self.path;
         let mut buf = vec![0u8; len];
-        match &*self.handle {
+        match &self.handle {
             Handle::File(f) => {
                 use std::os::unix::fs::FileExt;
                 f.read_exact_at(&mut buf, offset).map_err(|e| {
@@ -451,20 +446,11 @@ impl ReadAt for LocalFile {
 impl Storage for LocalFs {
     fn append(&self, path: &str) -> Result<Box<dyn Append>> {
         let full = self.full(path)?;
-        let dir = full.parent().unwrap_or(&self.root);
-        let made = !dir.exists();
-        io_ctx!(std::fs::create_dir_all(dir), "mkdir {}", dir.display())?;
+        self.make_dir_of(&full)?;
         self.forget(path);
         let file = io_ctx!(File::create(&full), "create {}", full.display())?;
         if self.durable {
-            sync_dir(dir)?;
-            // (the directory itself is new: its entry, up to the root of the storage)
-            for up in dir.ancestors().skip(1).take_while(|_| made) {
-                if !up.starts_with(&self.root) {
-                    break;
-                }
-                sync_dir(up)?;
-            }
+            sync_dir(full.parent().unwrap_or(&self.root))?;
         }
         Ok(Box::new(LocalAppend {
             file,
@@ -472,22 +458,22 @@ impl Storage for LocalFs {
             durable: self.durable,
         }))
     }
+    /// Through a descriptor for this read alone: one kept per path would stay open as long as the server runs.
+    /// Whoever reads a file many times has its own ([`Storage::open_read`]).
     fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
         LocalFile {
-            handle: self.handle(path)?,
+            handle: Handle::File(self.open_file(path)?),
             path: path.to_string(),
         }
         .read(offset, len)
     }
-    /// Own descriptor (or mapping) for the segment reader: closed together with the reader,
-    /// does not go into the shared descriptor map.
+    /// Own descriptor for the segment reader, closed together with the reader; a mapping is shared while anyone
+    /// has it, as creating one is expensive (hundreds of microseconds for a large file).
     fn open_read(&self, path: &str) -> Result<Option<Arc<dyn ReadAt>>> {
-        // a file mapping is expensive to create (hundreds of microseconds for a large file) — it is shared and
-        // cached; an ordinary descriptor is cheap and each reader has its own
         let handle = if self.mmap {
-            self.handle(path)?
+            Handle::Map(self.mapping(path, Advice::Random)?)
         } else {
-            Arc::new(self.open_handle(path)?)
+            Handle::File(self.open_file(path)?)
         };
         Ok(Some(Arc::new(LocalFile {
             handle,
@@ -495,8 +481,7 @@ impl Storage for LocalFs {
         })))
     }
     /// Files read whole (CURRENT, manifests, deletion maps) may be replaced by rename —
-    /// including by another process. So they are read by a fresh open, bypassing the descriptor cache:
-    /// only immutable segments read via `read_at` are cached.
+    /// including by another process: a fresh open reads the file of that moment.
     fn read_all(&self, path: &str) -> Result<Vec<u8>> {
         let full = self.full(path)?;
         match std::fs::read(&full) {
@@ -533,9 +518,7 @@ impl Storage for LocalFs {
     }
     fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);
-        if let Some(p) = t.parent() {
-            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
-        }
+        self.make_dir_of(&t)?;
         self.forget(from);
         self.forget(to);
         io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
@@ -548,9 +531,7 @@ impl Storage for LocalFs {
     }
     fn rename_unsynced(&self, from: &str, to: &str) -> Result<()> {
         let (f, t) = (self.full(from)?, self.full(to)?);
-        if let Some(p) = t.parent() {
-            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
-        }
+        self.make_dir_of(&t)?;
         self.forget(from);
         self.forget(to);
         io_ctx!(std::fs::rename(&f, &t), "rename {} -> {}", f.display(), t.display())?;
@@ -568,9 +549,7 @@ impl Storage for LocalFs {
     fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
         use std::os::fd::AsRawFd;
         let full = self.full(path)?;
-        if let Some(p) = full.parent() {
-            io_ctx!(std::fs::create_dir_all(p), "mkdir {}", p.display())?;
-        }
+        self.make_dir_of(&full)?;
         let f = io_ctx!(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -1041,9 +1020,8 @@ mod tests {
             fs.put("a/good", &vec![7u8; 2 * page]).unwrap();
             fs.put("a/bad", &vec![7u8; 4 * page]).unwrap();
             let (good, bad) = (fs.map("a/good").unwrap(), fs.map("a/bad").unwrap());
-            if mmap {
-                assert_eq!(fs.read_at("a/bad", 0, 3).unwrap(), [7; 3]);
-            }
+            let reader = fs.open_read("a/bad").unwrap().unwrap();
+            assert_eq!(reader.read_at(0, 3).unwrap(), [7; 3]);
             let cut = File::options().write(true).open(d.join("a/bad")).unwrap();
             cut.set_len(page as u64).unwrap();
             let before = crate::faults::count();
@@ -1055,13 +1033,53 @@ mod tests {
             assert!(failed.contains(&d.join("a/bad")) && !failed.contains(&d.join("a/good")));
             if mmap {
                 // (a page this mapping still has is as it was)
-                let r = fs.read_at("a/bad", 2 * page as u64, 10);
+                let r = reader.read_at(2 * page as u64, 10);
                 assert!(r.is_err() || r.unwrap() == [7; 10]);
             }
             assert_eq!(good.bytes()[page], 7);
-            drop((bad, fs));
+            drop((bad, reader, fs));
             assert!(!crate::faults::files().contains(&d.join("a/bad")));
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Files read by path are not kept open.
+    #[test]
+    fn reading_by_path_leaves_no_descriptor() {
+        let d = tmp("open");
+        for mmap in [false, true] {
+            let fs = LocalFs::with_options(&d, mmap, false).unwrap();
+            fs.put("f", b"0123456789").unwrap();
+            assert_eq!(fs.read_at("f", 2, 3).unwrap(), b"234");
+            let open = || {
+                (0..1024).any(|fd| {
+                    // SAFETY: a zeroed stat is a valid value to be filled in; a number that is no descriptor is an error.
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: as above.
+                    let ok = unsafe { libc::fstat(fd, &mut st) } == 0;
+                    let same = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(d.join("f")).unwrap());
+                    ok && st.st_ino as u64 == same
+                })
+            };
+            assert!(!open());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A new directory is there with its entry, or not at all.
+    #[test]
+    fn new_directories_are_made_for_every_kind_of_write() {
+        let d = tmp("dirs");
+        let fs = LocalFs::new(&d).unwrap();
+        fs.put("a/b/c/f", b"1").unwrap();
+        fs.rename("a/b/c/f", "d/e/f").unwrap();
+        fs.rename_unsynced("d/e/f", "g/h/f").unwrap();
+        fs.append("i/j/f").unwrap();
+        assert_eq!(fs.read_all("g/h/f").unwrap(), b"1");
+        // a directory that cannot be made: nothing is left of those above it that were new
+        fs.put("file", b"1").unwrap();
+        assert!(fs.put("file/x/f", b"1").is_err());
+        assert!(!d.join("file/x").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 

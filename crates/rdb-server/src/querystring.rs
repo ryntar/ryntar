@@ -374,26 +374,24 @@ impl Opts {
                 ))
             }
         }
-        let and = match p.get("default_operator").and_then(|x| x.as_str()) {
-            None => false,
-            Some(s) if s.eq_ignore_ascii_case("or") => false,
-            Some(s) if s.eq_ignore_ascii_case("and") => true,
-            Some(s) => {
-                return Err(EsError::illegal(format!(
-                    "[{name}] default operator [{s}] is not allowed"
-                )))
-            }
+        let and = crate::query::and_option(name, p, "default_operator")?;
+        let flag = |k: &str| crate::query::bool_option(name, p, k);
+        // (a negative number is taken as none at all)
+        let count = |k: &str, or: i32| -> EsResult<i32> {
+            let n = crate::query::int_option(name, p, k, or)?;
+            Ok(if n < 0 { or } else { n })
         };
+        flag("analyze_wildcard")?;
+        flag("allow_leading_wildcard")?;
+        flag("enable_position_increments")?;
+        flag("escape")?;
         let fuzziness = match p.get("fuzziness") {
             None => Fuzz::AUTO,
             f => crate::query::parse_fuzz(f)?,
         };
         Ok(Opts {
             // (a query over all fields is lenient unless told otherwise, even for the fields its text names)
-            lenient: p
-                .get("lenient")
-                .and_then(|x| x.as_bool())
-                .unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*")),
+            lenient: flag("lenient")?.unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*")),
             fields,
             and,
             effort: match p.get("max_determinized_states") {
@@ -401,21 +399,21 @@ impl Opts {
                 Some(v) => Some(crate::multiterm::effort_of(v)?),
             },
             analyzer: p.get("analyzer").and_then(|x| x.as_str()).map(String::from),
-            split_synonyms: crate::query::split_synonyms(p),
+            split_synonyms: crate::query::split_synonyms(name, p)?,
             msm: p.get("minimum_should_match").cloned(),
-            tie_breaker: p.get("tie_breaker").and_then(|x| x.as_f64()).map(|x| x as f32),
+            tie_breaker: crate::query::float_option(name, p, "tie_breaker")?,
             most_fields: ty == "most_fields",
             phrase: ty == "phrase",
-            phrase_slop: p.get("phrase_slop").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            phrase_slop: count("phrase_slop", 0)? as u32,
             fuzziness,
-            fuzzy_prefix_length: p.get("fuzzy_prefix_length").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-            fuzzy_max_expansions: p.get("fuzzy_max_expansions").and_then(|x| x.as_u64()).unwrap_or(50) as usize,
-            fuzzy_transpositions: p.get("fuzzy_transpositions").and_then(|x| x.as_bool()).unwrap_or(true),
+            fuzzy_prefix_length: count("fuzzy_prefix_length", 0)? as usize,
+            fuzzy_max_expansions: count("fuzzy_max_expansions", 50)? as usize,
+            fuzzy_transpositions: flag("fuzzy_transpositions")?.unwrap_or(true),
             date: Arc::new(
                 crate::datemath::DateOpts::new(None, p.get("time_zone").and_then(|x| x.as_str()))
                     .map_err(EsError::illegal)?,
             ),
-            boost: crate::query::boost_in(p)?,
+            boost: crate::query::boost_in(name, p)?,
             quote_analyzer: p.get("quote_analyzer").and_then(|x| x.as_str()).map(String::from),
             quote_field_suffix: p.get("quote_field_suffix").and_then(|x| x.as_str()).map(String::from),
             simple,
@@ -882,23 +880,11 @@ impl Classic {
             return Ok((self.boost(node)?, false));
         }
         if c == '/' {
-            self.at += 1;
-            let mut pattern = String::new();
-            loop {
-                match self.peek() {
-                    None => return Err("missing closing [/] of a regular expression".into()),
-                    Some('/') => break,
-                    Some('\\') if self.s.get(self.at + 1) == Some(&'/') => {
-                        pattern.push('/');
-                        self.at += 2;
-                    }
-                    Some(c) => {
-                        pattern.push(c);
-                        self.at += 1;
-                    }
-                }
-            }
-            self.at += 1;
+            let len = crate::qsyntax::regexp_len(&self.s[self.at..]);
+            let len = len.ok_or("missing closing [/] of a regular expression")?;
+            // (as it is written: the syntax of regular expressions knows `\\/`)
+            let pattern = self.s[self.at + 1..self.at + len - 1].iter().collect();
+            self.at += len;
             return Ok((self.boost(Node::Regex { field: f, pattern })?, false));
         }
         // `field:>=10`

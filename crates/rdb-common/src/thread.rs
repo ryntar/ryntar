@@ -122,10 +122,16 @@ pub fn scope<'env, T>(f: impl for<'scope> FnOnce(Scope<'scope, 'env>) -> T) -> T
 /// The parts of one request that run at a time in [`side_by_side`]: an index, or a request for many, may have thousands.
 pub const AT_ONCE: usize = 64;
 
-/// Runs `f` with each of `jobs` on a thread of its own, [`AT_ONCE`] of them at a time at most; the results are in the order
+/// [`at_most`] with [`AT_ONCE`] threads.
+pub fn side_by_side<I: Send, T: Send>(jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
+    at_most(AT_ONCE, jobs, f)
+}
+
+/// Runs `f` with each of `jobs` on a thread of its own, `most` of them at a time at most; the results are in the order
 /// of the jobs. An error is the payload of a panic. Where no thread is to be had, a job waits for those that run, and the
 /// last resort is the thread of the caller.
-pub fn side_by_side<I: Send, T: Send>(jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
+pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
+    let most = most.max(1);
     struct Done(crate::sync::mpsc::Sender<()>);
     impl Drop for Done {
         fn drop(&mut self) {
@@ -145,7 +151,7 @@ pub fn side_by_side<I: Send, T: Send>(jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -
         let mut all = Vec::with_capacity(jobs.len());
         for i in 0..jobs.len() {
             loop {
-                if running < AT_ONCE {
+                if running < most {
                     let (run, done) = (&run, Done(tx.clone()));
                     let work = move || {
                         let _done = done;
@@ -307,7 +313,7 @@ mod tests {
 
     #[test]
     fn jobs_run_side_by_side_but_not_all_at_once() {
-        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (now, most, most_of) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let jobs: Vec<usize> = (0..5 * AT_ONCE).collect();
         let out = side_by_side(jobs, |i| {
             most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
@@ -329,6 +335,18 @@ mod tests {
         let most = most.load(SeqCst);
         assert!((2..=AT_ONCE).contains(&most), "{most} at once");
         assert!(side_by_side(Vec::<u8>::new(), |x| x).is_empty());
+        // (a number of their own, one at least)
+        for n in [0, 1, 2] {
+            most_of.store(0, SeqCst);
+            let out = at_most(n, (0..12).collect(), |i: usize| {
+                most_of.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                t::sleep(std::time::Duration::from_millis(1));
+                now.fetch_sub(1, SeqCst);
+                i
+            });
+            assert!(out.into_iter().map(|r| r.unwrap()).eq(0..12));
+            assert!((1..=n.max(1)).contains(&most_of.load(SeqCst)), "{n}");
+        }
     }
 
     #[test]

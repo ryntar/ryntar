@@ -715,9 +715,11 @@ pub fn apply_sibling(p: &Pipe, siblings: &Map<String, J>) -> EsResult<J> {
             }
             let avg = sum / n;
             let sq: f64 = nums.iter().map(|v| v * v).sum();
-            let var = (sq / n - avg * avg).max(0.0);
+            // (`InternalExtendedStats`, operation for operation: another order ends in other last digits)
+            let around = sq - sum * sum / n;
+            let var = (around / n).max(0.0);
             let var_s = if n > 1.0 {
-                (sq - n * avg * avg).max(0.0) / (n - 1.0)
+                (around / (n - 1.0)).max(0.0)
             } else {
                 f64::NAN
             };

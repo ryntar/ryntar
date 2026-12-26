@@ -6,6 +6,7 @@
 //! penalty to long words so that compounds come apart. The dictionary is Lucene's build of IPADIC, repacked.
 use crate::analysis::{DictAttr, Token};
 use crate::lattice::{partition, Lattice, Link};
+use crate::longest::{Longest, Run};
 use std::io::Read;
 
 static ENTRIES: &[u8] = include_bytes!("../data/kuromoji/entries.bin.gz");
@@ -293,10 +294,8 @@ pub struct UserDict {
     /// per entry: the readings of its segments and its part of speech
     /// (shared by the tokens: a reading may be longer than all of the text)
     details: Vec<(Vec<rdb_common::sync::Arc<str>>, rdb_common::sync::Arc<str>)>,
-    /// surface → its entry
-    places: std::collections::HashMap<Vec<u16>, usize>,
-    /// first unit → the lengths of the surfaces that start with it, the longest first
-    starts: std::collections::HashMap<u16, Vec<usize>>,
+    /// the surfaces
+    places: Longest,
 }
 
 /// The part of speech that marks a user dictionary word on the lattice (its `word` is the entry).
@@ -361,33 +360,17 @@ impl UserDict {
             entries.push((surface, lens));
             details.push((readings.iter().map(|r| (*r).into()).collect(), parts[3].into()));
         }
-        let mut places = std::collections::HashMap::new();
-        let mut starts: std::collections::HashMap<u16, Vec<usize>> = Default::default();
-        for (i, (s, _)) in entries.iter().enumerate() {
-            if let Some(first) = s.first() {
-                places.entry(s.clone()).or_insert(i);
-                starts.entry(*first).or_default().push(s.len());
-            }
-        }
-        for l in starts.values_mut() {
-            l.sort_unstable_by(|a, b| b.cmp(a));
-            l.dedup();
-        }
+        let places = Longest::new(entries.iter().map(|e| e.0.as_slice()));
         Ok(UserDict {
             entries,
             details,
             places,
-            starts,
         })
     }
 
     /// The longest entry that starts at `pos`.
     fn longest(&self, text: &[u16], pos: usize) -> Option<usize> {
-        let lens = self.starts.get(text.get(pos)?)?;
-        lens.iter()
-            .filter_map(|n| text.get(pos..pos + n))
-            .inspect(|w| crate::analysis::work(2 * w.len()))
-            .find_map(|w| self.places.get(w).copied())
+        self.places.find(text, pos)
     }
 }
 
@@ -713,6 +696,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
     let mut trace = |arcs: &mut [Vec<Arc>], committed: usize, end: usize, index: usize| {
         commit(arcs, committed, end, index, text, d, o, &mut out)
     };
+    let mut run = Run::default();
     let mut pos = 0;
     while pos < n {
         if lattice.arcs[pos].is_empty() {
@@ -769,13 +753,9 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             let punct = is_punctuation(u);
             let mut len = 1;
             if d.chars[u as usize] & 0x80 != 0 {
-                while pos + len < n
-                    && len < MAX_UNKNOWN_WORD_LENGTH
-                    && d.class(text[pos + len]) == class
-                    && is_punctuation(text[pos + len]) == punct
-                {
-                    len += 1;
-                }
+                // (the places of a run have the same class: the rest of it is not looked at again)
+                let same = |i: usize| d.class(text[i]) == class && is_punctuation(text[i]) == punct;
+                len = run.end_from(pos, n, MAX_UNKNOWN_WORD_LENGTH, same) - pos;
             }
             if let Some(list) = d.unknown.get(class as usize) {
                 for m in list {

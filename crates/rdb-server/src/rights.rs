@@ -392,19 +392,35 @@ fn known() -> &'static (String, Mutex<HashMap<String, [u8; 32]>>) {
     K.get_or_init(|| (random(), Mutex::new(HashMap::new())))
 }
 
-fn right_password(user: &J, secret: &[u8]) -> bool {
+/// Whether the password was right before, and what [`known`] keeps of it.
+fn known_password(user: &J, secret: &[u8]) -> (bool, [u8; 32]) {
     let (salt, hash) = (user["salt"].as_str().unwrap_or(""), user["hash"].as_str().unwrap_or(""));
     let (key, known) = known();
     let mine = digest(&[key.as_bytes(), salt.as_bytes(), secret]);
-    let lock = || known.lock().unwrap_or_else(|e| e.into_inner());
-    if lock().get(hash).is_some_and(|d| auth::ct_eq(d, &mine)) {
+    let known = known.lock().unwrap_or_else(|e| e.into_inner());
+    (known.get(hash).is_some_and(|d| auth::ct_eq(d, &mine)), mine)
+}
+
+/// Whether [`sign_in`] has to derive a key to answer: every time but for a password that was right before.
+pub fn takes_long(srv: &Server, name: &[u8], secret: &[u8]) -> bool {
+    let (any, user) = srv.with_meta(USERS, |m| {
+        let user = std::str::from_utf8(name).ok().and_then(|n| m?.get(n)).cloned();
+        (m.is_some_and(|m| !m.is_empty()), user)
+    });
+    any && !user.is_some_and(|u| known_password(&u, secret).0)
+}
+
+fn right_password(user: &J, secret: &[u8]) -> bool {
+    let (salt, hash) = (user["salt"].as_str().unwrap_or(""), user["hash"].as_str().unwrap_or(""));
+    let (is_known, mine) = known_password(user, secret);
+    if is_known {
         return true;
     }
     let is = |d: String| auth::ct_eq(d.as_bytes(), hash.as_bytes());
     if hash.is_empty() || !is(derive(secret, salt)) && !derive_as_1_3(secret, salt).is_some_and(is) {
         return false;
     }
-    let mut known = lock();
+    let mut known = known().1.lock().unwrap_or_else(|e| e.into_inner());
     if known.len() >= 10_000 {
         known.clear();
     }

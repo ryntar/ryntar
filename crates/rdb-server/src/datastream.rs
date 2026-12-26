@@ -82,9 +82,15 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>) -> EsR
     if let Some(J::Object(p)) = props {
         p.entry("@timestamp").or_insert_with(|| json!({"type": "date"}));
     }
-    match (srv.node.get(), with) {
-        (Some(n), Some(w)) => crate::cluster::create_index_with(n, index, &body, Some(w)),
-        _ => srv.create_index_shared(index, &body),
+    // (only the template of the stream counts, not those that match the name of the index)
+    let how = crate::cluster::Making {
+        moves: with,
+        composed: true,
+        rolls: None,
+    };
+    match srv.node.get() {
+        Some(n) => crate::cluster::create_index_with(n, index, &body, how),
+        None => srv.keep_index(index, &body, true),
     }
 }
 
@@ -304,16 +310,18 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             }
         }
     };
-    let last = ds["indices"]
-        .as_array()
-        .and_then(|a| a.last()?.as_str())
-        .unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    newest(srv, &ds).map(Some).ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// The backing index the documents of a stream go to.
+fn newest(srv: &Server, ds: &J) -> Option<Arc<Index>> {
+    let last = ds["indices"].as_array()?.last()?.as_str()?;
+    srv.cat().indices.get(last).cloned()
+}
+
+/// The same of the stream `name`, if there is one.
+pub(crate) fn current(srv: &Server, name: &str) -> Option<Arc<Index>> {
+    newest(srv, &*get(srv, name)?)
 }
 
 /// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
@@ -643,26 +651,34 @@ pub fn write_of(srv: &Server, alias: &str) -> EsResult<(String, bool)> {
             format!("rollover target [{alias}] does not exist"),
         )
     })?;
+    written_to(members)
+        .map(|(w, named)| (w.clone(), named))
+        .ok_or_else(|| EsError::illegal(format!("rollover target [{alias}] does not point to a write index")))
+}
+
+/// [`write_of`] for the members of an alias.
+pub(crate) fn written_to(members: &crate::btree::BTreeMap<String, crate::index::AliasMeta>) -> Option<(&String, bool)> {
     let write = members.iter().find(|(_, m)| m.is_write == Some(true));
     // (the only member is written to unless the alias says that it is not)
     let mut only = members
         .iter()
         .filter(|(_, m)| members.len() == 1 && m.is_write.is_none());
-    match (write, only.next()) {
-        (Some((w, _)), _) => Ok((w.clone(), true)),
-        (None, Some((w, _))) => Ok((w.clone(), false)),
-        (None, None) => Err(EsError::illegal(format!(
-            "rollover target [{alias}] does not point to a write index"
-        ))),
-    }
+    write.map(|w| (w.0, true)).or_else(|| only.next().map(|w| (w.0, false)))
 }
+
+/// Another rollover has moved the alias on since its write index was looked up.
+pub(crate) fn moved_on() -> EsError {
+    EsError::new(409, MOVED_ON, "the alias has another write index by now")
+}
+
+const MOVED_ON: &str = "rollover_conflict_exception";
 
 /// Creates the index an alias rolls over to and gives it the alias, both or neither: an index left without the alias
 /// would be in the way of every later rollover, which wants the same name.
 pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
     let at = crate::util::now_ms() as u64;
     let i = match srv.node.get() {
-        Some(n) if !n.masters_know(1) => crate::cluster::create_index_with(n, new, body, None)?,
+        Some(n) if !n.masters_know(1) => crate::cluster::create_index_with(n, new, body, Default::default())?,
         Some(n) => {
             let moves = {
                 let cat = srv.cat();
@@ -684,7 +700,12 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
                 }
                 json!({"set": set, "remove": remove, "rolled": [[old, alias, at]]})
             };
-            let i = crate::cluster::create_index_with(n, new, body, Some(moves))?;
+            let how = crate::cluster::Making {
+                moves: Some(moves),
+                composed: false,
+                rolls: Some([alias.to_string(), old.to_string()]),
+            };
+            let i = crate::cluster::create_index_with(n, new, body, how)?;
             if srv.cat().aliases.get(alias).is_some_and(|m| m.contains_key(new)) {
                 return Ok(());
             }
@@ -713,6 +734,9 @@ pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_writ
     srv.change_aliases(|cat| {
         let mut aliases = cat.aliases.clone();
         if let Some(members) = aliases.get_mut(alias) {
+            if written_to(members).is_none_or(|w| w.0 != old) {
+                return Err(moved_on());
+            }
             let mut meta = members.get(old).cloned().unwrap_or_default();
             if explicit_write {
                 if let Some(m) = members.get_mut(old) {
@@ -833,6 +857,28 @@ pub fn rollover_alias(
     dry_run: bool,
     conditions: &[Condition],
 ) -> EsResult<J> {
+    // (as one after the other: when another rollover was first, this one looks again at the index that is written to now)
+    const TRIES: usize = 50;
+    let catch_up = || srv.node.get().into_iter().for_each(|n| n.catch_up());
+    let alone = srv.node.get().is_none() && !dry_run;
+    let _one = alone.then(|| srv.rollovers.lock().unwrap_or_else(|p| p.into_inner()));
+    for _ in 0..TRIES {
+        match rollover_once(srv, alias, new_name, body, dry_run, conditions) {
+            Err(e) if e.typ == MOVED_ON => catch_up(),
+            r => return r,
+        }
+    }
+    Err(moved_on())
+}
+
+fn rollover_once(
+    srv: &Server,
+    alias: &str,
+    new_name: Option<&str>,
+    body: &J,
+    dry_run: bool,
+    conditions: &[Condition],
+) -> EsResult<J> {
     let (old, explicit_write) = write_of(srv, alias)?;
     let new = match new_name {
         Some(n) => n.to_string(),
@@ -855,7 +901,18 @@ pub fn rollover_alias(
                 create.insert(k.into(), v.clone());
             }
         }
-        create_rolled(srv, alias, &old, &new, explicit_write, &J::Object(create))?;
+        let made = create_rolled(srv, alias, &old, &new, explicit_write, &J::Object(create));
+        let exists = made
+            .as_ref()
+            .is_err_and(|e| e.typ == "resource_already_exists_exception");
+        // (the other one took the next name, which was meant here, too)
+        if exists && new_name.is_none() {
+            srv.node.get().into_iter().for_each(|n| n.catch_up());
+            if write_of(srv, alias).is_ok_and(|w| w.0 != old) {
+                return Err(moved_on());
+            }
+        }
+        made?;
     }
     Ok(json!({
         "acknowledged": done, "shards_acknowledged": done, "old_index": old, "new_index": new,
@@ -1002,7 +1059,7 @@ pub fn describe(srv: &Server, expr: Option<&str>, req: &crate::http::Request) ->
             o["lifecycle"] = l;
         }
         if req.flag("verbose") {
-            o["maximum_timestamp"] = newest(srv, &name)?.into();
+            o["maximum_timestamp"] = newest_time(srv, &name)?.into();
         }
         out.push(o);
     }
@@ -1010,7 +1067,7 @@ pub fn describe(srv: &Server, expr: Option<&str>, req: &crate::http::Request) ->
 }
 
 /// The latest `@timestamp` of a stream, 0 for an empty one.
-fn newest(srv: &Server, name: &str) -> EsResult<i64> {
+fn newest_time(srv: &Server, name: &str) -> EsResult<i64> {
     let body = json!({"size": 0, "track_total_hits": false, "aggs": {"m": {"max": {"field": "@timestamp"}}}});
     let all = vec![("expand_wildcards".to_string(), "all".to_string())];
     let r = srv.dispatch(
@@ -1039,7 +1096,7 @@ pub fn stats(srv: &Server, expr: Option<&str>, req: &crate::http::Request) -> Es
         all_bytes += bytes;
         let mut o = json!({
             "data_stream": name, "backing_indices": list.len(), "store_size_bytes": bytes,
-            "maximum_timestamp": newest(srv, &name)?
+            "maximum_timestamp": newest_time(srv, &name)?
         });
         if human {
             o["store_size"] = crate::api::format_bytes(bytes).into();

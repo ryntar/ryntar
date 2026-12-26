@@ -297,6 +297,7 @@ pub(crate) fn scan(
     let result = crate::memgov::guarded(|| loop {
         check_whole(&page)?;
         crate::memgov::check_search("<by_query>")?;
+        crate::search::check_time("the documents from here on were not looked at")?;
         let mut hits = match page["hits"]["hits"].take() {
             J::Array(hits) => hits,
             _ => Vec::new(),
@@ -343,6 +344,7 @@ fn bulk(srv: &Server, lines: String, s: &mut Stats, o: &Options) -> EsResult<boo
         s.retries += 1;
         std::thread::sleep(std::time::Duration::from_millis(wait));
         crate::memgov::check_search("<by_query>")?;
+        crate::search::check_time("the rest of a batch found no memory and was not sent again")?;
     }
     let (go_on, full, _) = bulk_once(srv, lines, s, o)?;
     let whole = full.is_empty();
@@ -440,10 +442,10 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
 }
 
-/// A request that ends for want of memory after its first batches is answered with what they did, and why it ended.
+/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended.
 fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
     match ended {
-        Err(e) if e.status == 429 && s.written => {
+        Err(e) if (e.status == 429 || e.typ == "timeout_exception") && s.written => {
             s.failures.push(crate::memgov::unstoppable(|| {
                 let unread = if s.unread {
                     "; the last batch was written, but its documents are not counted here"
@@ -633,6 +635,14 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
     crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
 
+/// The index that writes to `name` go to, if there is one already.
+fn concrete_target(srv: &Server, name: &str) -> EsResult<Option<rdb_common::sync::Arc<crate::index::Index>>> {
+    match crate::datastream::current(srv, name) {
+        Some(i) => Ok(Some(i)),
+        None => srv.cat().write_index(name),
+    }
+}
+
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
@@ -668,12 +678,19 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         .get("index")
         .and_then(|x| x.as_str())
         .ok_or_else(|| missing("index"))?;
-    if from.split(',').any(|i| i == to) {
-        return Err(EsError::new(
-            400,
-            "action_request_validation_exception",
-            format!("Validation Failed: 1: reindex cannot write into an index its reading from [{to}];"),
-        ));
+    // (by the indices the names stand for: a batch is written with no regard to what another client did meanwhile)
+    if let Some(into) = concrete_target(srv, to)? {
+        let read = crate::join::indices_of(srv, &from).unwrap_or_default();
+        if read.iter().any(|i| i.name == into.name) {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                format!(
+                    "Validation Failed: 1: reindex cannot write into an index its reading from [{}];",
+                    into.name
+                ),
+            ));
+        }
     }
     let action = match dest.get("op_type").and_then(|x| x.as_str()).unwrap_or("index") {
         "index" => "index",

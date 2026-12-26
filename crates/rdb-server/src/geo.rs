@@ -44,24 +44,12 @@ pub(crate) fn enc_lat(lat: f64) -> i64 {
     }
     floor_div(lat, LAT_INV, LAT_DECODE)
 }
-pub(crate) fn enc_lat_ceil(lat: f64) -> i64 {
-    if lat >= 90.0 {
-        return i32::MAX as i64;
-    }
-    (lat / LAT_DECODE).ceil() as i64
-}
 #[inline]
 pub(crate) fn enc_lon(lon: f64) -> i64 {
     if lon >= 180.0 {
         return i32::MAX as i64;
     }
     floor_div(lon, LON_INV, LON_DECODE)
-}
-pub(crate) fn enc_lon_ceil(lon: f64) -> i64 {
-    if lon >= 180.0 {
-        return i32::MAX as i64;
-    }
-    (lon / LON_DECODE).ceil() as i64
 }
 
 /// Degrees of latitude per step of Lucene's 32-bit encoding.
@@ -76,16 +64,17 @@ pub fn encode(lat: f64, lon: f64) -> (i32, i32) {
     (enc_lat(lat) as i32, enc_lon(lon) as i32)
 }
 
-/// Point inside a rectangle (top_left, bottom_right), handling the date line crossing.
+/// Point inside a rectangle (top_left, bottom_right), handling the date line crossing. Its edges are taken to the lattice
+/// as the points are, so a point on an edge is inside: Elasticsearch looks for the rectangle as for any other shape.
 pub fn point_in_box(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right: f64) -> bool {
     let (la, lo) = (enc_lat(lat), enc_lon(lon));
-    if la < enc_lat_ceil(bottom) || la > enc_lat(top) {
+    if la < enc_lat(bottom) || la > enc_lat(top) {
         return false;
     }
     if left <= right {
-        lo >= enc_lon_ceil(left) && lo <= enc_lon(right)
+        lo >= enc_lon(left) && lo <= enc_lon(right)
     } else {
-        lo >= enc_lon_ceil(left) || lo <= enc_lon(right)
+        lo >= enc_lon(left) || lo <= enc_lon(right)
     }
 }
 
@@ -152,6 +141,9 @@ pub fn polygon(mut p: Rings, left: bool) -> Vec<Rings> {
     let west = shell.iter().fold(f64::INFINITY, |m, c| m.min(c.0));
     let east = shell.iter().fold(f64::NEG_INFINITY, |m, c| m.max(c.0));
     let twice: f64 = shell.windows(2).map(|w| w[0].0 * w[1].1 - w[1].0 * w[0].1).sum();
+    if west < -180.0 || east > 180.0 {
+        return around(p, west, east);
+    }
     if east - west <= 180.0 || east - west == 360.0 || twice == 0.0 || (twice < 0.0) == left {
         return vec![p];
     }
@@ -165,6 +157,28 @@ pub fn polygon(mut p: Rings, left: bool) -> Vec<Rings> {
     }
     parts.append(&mut over);
     parts
+}
+
+/// The parts of a polygon that goes beyond the range of longitudes, from `west` to `east`, each brought into it.
+fn around(p: Rings, west: f64, east: f64) -> Vec<Rings> {
+    let turn = |x: f64| ((x + 180.0) / 360.0).floor();
+    if !west.is_finite() || !east.is_finite() || east - west > 360.0 {
+        return vec![p];
+    }
+    let mut all = Vec::new();
+    let mut rest = vec![p];
+    let mut k = turn(west);
+    while !rest.is_empty() && k <= turn(east) {
+        let end = 180.0 + 360.0 * k;
+        let mut here: Vec<Rings> = rest.iter().flat_map(|p| beside(p, end, false)).collect();
+        rest = rest.iter().flat_map(|p| beside(p, end, true)).collect();
+        for c in here.iter_mut().flatten().flatten() {
+            c.0 -= 360.0 * k;
+        }
+        all.append(&mut here);
+        k += 1.0;
+    }
+    all
 }
 
 /// The parts of a polygon on one side of the meridian `x` (`east` of it, or not).
@@ -534,12 +548,33 @@ struct Edge {
 /// The shape of a query, as Lucene takes it: its vertices on the lattice. All that search with it share one, and its
 /// outline, which is made when it is first asked for.
 #[derive(Clone)]
-pub struct QueryShape(std::sync::Arc<(Vec<Rings>, rdb_common::sync::OnceLock<std::sync::Arc<Outline>>)>);
+pub struct QueryShape(std::sync::Arc<Shared>);
+
+struct Shared {
+    shape: Vec<Rings>,
+    outline: rdb_common::sync::OnceLock<std::sync::Arc<Outline>>,
+    /// why Lucene takes no such envelope: a corner beyond the range, which the lattice does not show any more
+    beyond: Option<String>,
+}
 
 impl QueryShape {
-    pub fn new(mut shape: Vec<Rings>) -> QueryShape {
+    pub fn new(shape: Vec<Rings>) -> QueryShape {
+        QueryShape::made(shape, None)
+    }
+
+    /// An envelope: it is not cut at the date line, as the other shapes are, but refused beyond it.
+    pub fn envelope(shape: Vec<Rings>) -> QueryShape {
+        let beyond = shape.iter().flatten().flatten().find_map(|&(x, y)| invalid_point(y, x));
+        QueryShape::made(shape, beyond)
+    }
+
+    fn made(mut shape: Vec<Rings>, beyond: Option<String>) -> QueryShape {
         quantize_shape(&mut shape);
-        QueryShape(std::sync::Arc::new((shape, Default::default())))
+        QueryShape(std::sync::Arc::new(Shared {
+            shape,
+            outline: Default::default(),
+            beyond,
+        }))
     }
 
     /// The point (latitude, longitude) that it is, if it is no more than one.
@@ -554,26 +589,31 @@ impl QueryShape {
         all().all(|p| p == Some(first)).then_some(first)
     }
 
-    /// Whether Lucene refuses to look for this relation.
-    pub fn is_unsupported(&self, relation: &str) -> bool {
-        relation == "within" && self.iter().any(is_line)
+    /// Why Lucene does not look for points in this relation to it: a line within which they are to be, or an envelope
+    /// beyond the range of coordinates.
+    pub fn refused(&self, relation: &str) -> Option<&str> {
+        if relation == "within" && self.iter().any(is_line) {
+            return Some("found an unsupported shape Line");
+        }
+        self.0.beyond.as_deref()
     }
 
     pub fn outline(&self) -> &std::sync::Arc<Outline> {
-        self.0 .1.get_or_init(|| std::sync::Arc::new(Outline::new(&self.0 .0)))
+        let s = &*self.0;
+        s.outline.get_or_init(|| std::sync::Arc::new(Outline::new(&s.shape)))
     }
 }
 
 impl std::ops::Deref for QueryShape {
     type Target = [Rings];
     fn deref(&self) -> &[Rings] {
-        &self.0 .0
+        &self.0.shape
     }
 }
 
 impl std::fmt::Debug for QueryShape {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.0 .0.fmt(f)
+        self.0.shape.fmt(f)
     }
 }
 
@@ -1193,22 +1233,108 @@ pub fn unit_meters(unit: &str) -> Option<f64> {
     })
 }
 
+/// The number of a distance and the meters of its unit, which is the longest one the text ends with: what comes before
+/// it may have letters of its own (`1e3km`).
+pub fn split_distance(s: &str) -> (&str, Option<f64>) {
+    let mut ends = s.char_indices().map(|(i, _)| i).filter(|&i| i + 13 >= s.len());
+    match ends.find_map(|i| Some((&s[..i], unit_meters(&s[i..])?))) {
+        Some((n, unit)) => (n, Some(unit)),
+        None => (s, None),
+    }
+}
+
 /// A distance such as `200km`, `1.5mi` or a bare number of meters → meters.
 pub fn parse_distance(v: &serde_json::Value) -> Option<f64> {
     match v {
         serde_json::Value::Number(n) => n.as_f64(),
         serde_json::Value::String(s) => {
-            let s = s.trim();
-            let split = s
-                .char_indices()
-                .find(|(_, c)| c.is_ascii_alphabetic())
-                .map_or(s.len(), |(i, _)| i);
-            let n: f64 = s[..split].trim().parse().ok()?;
-            let unit = s[split..].trim();
-            Some(n * if unit.is_empty() { 1.0 } else { unit_meters(unit)? })
+            let (n, unit) = split_distance(s);
+            Some(crate::util_fmt::parse_java_double(n)? * unit.unwrap_or(1.0))
         }
         _ => None,
     }
+}
+
+/// `validation_method`: what a query does with coordinates there are not.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Validation {
+    #[default]
+    Strict,
+    /// they are brought into the range, around the globe
+    Coerce,
+    IgnoreMalformed,
+}
+
+impl Validation {
+    pub fn parse(v: Option<&serde_json::Value>) -> Result<Validation, String> {
+        let Some(v) = v.filter(|v| !v.is_null()) else {
+            return Ok(Validation::Strict);
+        };
+        let name = crate::query::json_text(v);
+        Ok(match name.to_ascii_uppercase().as_str() {
+            "STRICT" => Validation::Strict,
+            "COERCE" => Validation::Coerce,
+            "IGNORE_MALFORMED" => Validation::IgnoreMalformed,
+            _ => {
+                return Err(format!(
+                    "operator needs to be either [COERCE, IGNORE_MALFORMED, STRICT], but not [{name}]"
+                ))
+            }
+        })
+    }
+}
+
+pub fn valid_lat(lat: f64) -> bool {
+    (-90.0..=90.0).contains(&lat)
+}
+
+pub fn valid_lon(lon: f64) -> bool {
+    (-180.0..=180.0).contains(&lon)
+}
+
+/// Why Lucene takes no point (lat, lon).
+pub fn invalid_point(lat: f64, lon: f64) -> Option<String> {
+    let shown = crate::util_fmt::java_double_string;
+    if !valid_lat(lat) {
+        return Some(format!(
+            "invalid latitude {}; must be between -90.0 and 90.0",
+            shown(lat)
+        ));
+    }
+    (!valid_lon(lon)).then(|| format!("invalid longitude {}; must be between -180.0 and 180.0", shown(lon)))
+}
+
+/// A point (lat, lon) brought into the range (Elasticsearch's `GeoUtils.normalizePoint`): over a pole it comes down on the
+/// other side. `lon`: whether its longitude is changed as well.
+pub fn normalize_point(mut lat: f64, mut lon: f64, turn: bool) -> (f64, f64) {
+    let centered = |x: f64, of: f64| {
+        let r = x % of;
+        let r = if r <= 0.0 { r + of } else { r };
+        if r > of / 2.0 {
+            r - of
+        } else {
+            r
+        }
+    };
+    let over = !valid_lat(lat) && !lat.is_nan();
+    let turn = turn && !lon.is_nan() && (over || !valid_lon(lon));
+    if over {
+        lat = centered(lat, 360.0);
+        let shifted = !valid_lat(lat);
+        if lat < -90.0 {
+            lat = -180.0 - lat;
+        } else if lat > 90.0 {
+            lat = 180.0 - lat;
+        }
+        if shifted {
+            lon += match turn {
+                true => 180.0,
+                false if centered(lon, 360.0) > 0.0 => -180.0,
+                false => 180.0,
+            };
+        }
+    }
+    (lat, if turn { centered(lon, 360.0) } else { lon })
 }
 
 /// A point in any of the forms Elasticsearch accepts: `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash,
@@ -1217,7 +1343,7 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
     use serde_json::Value as J;
     let num = |x: &J| match x {
         J::Number(n) => n.as_f64(),
-        J::String(s) => s.trim().parse().ok(),
+        J::String(s) => crate::util_fmt::parse_java_double(s),
         _ => None,
     };
     match v {
@@ -1237,7 +1363,10 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
                 if let Some(alt) = alt {
                     alt.trim().parse::<f64>().ok()?;
                 }
-                return Some((a.trim().parse().ok()?, b.trim().parse().ok()?));
+                return Some((
+                    crate::util_fmt::parse_java_double(a)?,
+                    crate::util_fmt::parse_java_double(b)?,
+                ));
             }
             let upper = s.to_ascii_uppercase();
             if let Some(rest) = upper.strip_prefix("POINT") {
@@ -1778,11 +1907,7 @@ impl GridCell {
                 let (n, w, s, e) = tile_rect(z as u32, x as u32, y as u32);
                 Ok(rect(s, n, w, e))
             }
-            GridCell::Hex(c) => {
-                let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
-                ring.push(ring[0]);
-                Ok(vec![vec![ring]])
-            }
+            GridCell::Hex(c) => Ok(hex_rings(c)),
         }
     }
 
@@ -1792,6 +1917,54 @@ impl GridCell {
         let (y, x) = (enc_lat(lat), enc_lon(lon));
         y >= rect.0 && y <= rect.1 && x >= rect.2 && x <= rect.3
     }
+}
+
+/// The outline of an H3 cell. One over the date line has a part on each side of it, one with a pole in it reaches it.
+pub fn hex_rings(cell: h3o::CellIndex) -> Vec<Vec<Vec<(f64, f64)>>> {
+    let mut ring: Vec<(f64, f64)> = cell.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
+    ring.push(ring[0]);
+    if ring.windows(2).all(|w| (w[0].0 - w[1].0).abs() <= 180.0) {
+        return vec![vec![ring]];
+    }
+    // the longitudes as they go on from vertex to vertex
+    for i in 1..ring.len() {
+        let turns = ((ring[i].0 - ring[i - 1].0) / 360.0).round();
+        ring[i].0 -= turns * 360.0;
+    }
+    let (first, last) = (ring[0], ring[ring.len() - 1]);
+    if (last.0 - first.0).abs() > 180.0 {
+        let pole = 90f64.copysign(first.1);
+        ring.extend([(last.0, pole), (first.0, pole), first]);
+    }
+    let mut out = Vec::new();
+    for turn in [-360.0, 0.0, 360.0] {
+        let moved: Vec<(f64, f64)> = ring.iter().map(|&(x, y)| (x + turn, y)).collect();
+        let part = side_of(&side_of(&moved, -180.0, true), 180.0, false);
+        if part.len() > 3 {
+            out.push(vec![part]);
+        }
+    }
+    out
+}
+
+/// The part of a closed ring to the east (or west) of the meridian `at`.
+fn side_of(ring: &[(f64, f64)], at: f64, east: bool) -> Vec<(f64, f64)> {
+    let within = |p: &(f64, f64)| if east { p.0 >= at } else { p.0 <= at };
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(ring.len() + 2);
+    for w in ring.windows(2) {
+        if within(&w[0]) {
+            out.push(w[0]);
+        }
+        if within(&w[0]) != within(&w[1]) {
+            let t = (at - w[0].0) / (w[1].0 - w[0].0);
+            out.push((at, w[0].1 + t * (w[1].1 - w[0].1)));
+        }
+    }
+    out.dedup();
+    if let Some(&p) = out.first() {
+        out.push(p);
+    }
+    out
 }
 
 /// The rows whose point lies in an H3 cell: the cell of its resolution the point (as doc values hold it) is in.

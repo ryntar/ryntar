@@ -260,7 +260,7 @@ fn for_each_term(an: &crate::analysis::Analyzer, shingle: u8, text: &str, f: &mu
         return;
     }
     an.analyze_stored(text, |toks| match toks {
-        Some(toks) => shingles(shingle, &toks, |term, w| f(term, w[0].pos)),
+        Some(toks) => shingles(shingle, &toks, |term, first, _| f(term, first.pos)),
         // (a text that was there before the field, which Elasticsearch does not index at all, or that came with more
         // memory than there is now)
         None => rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a text is left out of the index: its analyzer makes too much of it"; analyzer = an.name.as_str(), text_bytes = text.len() as u64),
@@ -1525,6 +1525,17 @@ impl TextField {
         }
     }
 
+    /// Gives `f` the terms with a prefix (in dictionary order) with their numbers, none of them copied: for a search of
+    /// the whole dictionary.
+    pub fn each_prefixed(&self, p: &str, mut f: impl FnMut(usize, &str) -> EsResult<()>) -> EsResult<()> {
+        let mut it = self.file.terms_from(p.as_bytes())?;
+        while it.next()? && it.term().starts_with(p.as_bytes()) {
+            crate::util::paced(1);
+            f(it.info().ord as usize, &String::from_utf8_lossy(it.term()))?;
+        }
+        Ok(())
+    }
+
     /// Terms with a prefix (in dictionary order), with their numbers.
     pub fn prefix<'a>(&'a self, p: &'a str) -> Box<dyn Iterator<Item = (usize, String)> + 'a> {
         let mut it = match self.file.terms_from(p.as_bytes()) {
@@ -1547,36 +1558,59 @@ pub fn shingle_for(shingle: u8, toks: Vec<crate::analysis::Token>) -> Vec<crate:
         return toks;
     }
     let mut out = Vec::new();
-    shingles(shingle, &toks, |term, w| {
-        out.push(crate::analysis::Token::word(
-            term.to_string(),
-            w[0].pos,
-            w[0].start as usize,
-            w[w.len() - 1].end as usize,
-        ))
+    shingles(shingle, &toks, |term, first, end| {
+        let mut t = crate::analysis::Token::word(term.to_string(), first.pos, first.start as usize, end as usize);
+        t.kind = crate::analysis::Kind::Shingle;
+        out.push(t);
     });
     out
 }
 
-/// The terms [`shingle_for`] makes, each with the tokens it is of, one after another: there are 39 for a word in an
-/// `_index_prefix`.
-fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str, &[crate::analysis::Token])) {
-    let join = |w: &[crate::analysis::Token]| w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(" ");
-    match shingle {
-        0 => toks.iter().for_each(|t| f(&t.term, std::slice::from_ref(t))),
-        255 => {
-            // _index_prefix: shingles of 1..=3 words, then edge n-grams of 1..=20 characters of each shingle
-            for i in 0..toks.len() {
-                for n in 1..=3usize.min(toks.len() - i) {
-                    let w = &toks[i..i + n];
-                    let term = join(w);
-                    for (at, c) in term.char_indices().take(20) {
-                        f(&term[..at + c.len_utf8()], w);
-                    }
-                }
+/// The terms [`shingle_for`] makes, each with its first token and where its last one ends, one after another: there
+/// are up to 20 for a word in an `_index_prefix`.
+///
+/// As Lucene's `FixedShingleFilter` does it: a shingle starts at a word, and a position a filter emptied (a stop word)
+/// is an empty word in it, also after the last word of the text.
+fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str, &crate::analysis::Token, u32)) {
+    if shingle == 0 {
+        return toks.iter().for_each(|t| f(&t.term, t, t.end));
+    }
+    // (the prefix field has the prefixes of the shingles of three words, and there are always two empty ones after the
+    // text for them)
+    let (size, more) = if shingle == 255 { (3, 2) } else { (shingle as u32, 0) };
+    let mut term = String::new();
+    for (i, first) in toks.iter().enumerate() {
+        term.clear();
+        term.push_str(&first.term);
+        let (mut last, mut words) = (first, 1);
+        for next in &toks[i + 1..] {
+            let empty = next.pos.saturating_sub(last.pos).saturating_sub(1).min(size - words);
+            (0..empty).for_each(|_| term.push(' '));
+            words += empty;
+            if words == size {
+                break;
+            }
+            term.push(' ');
+            term.push_str(&next.term);
+            (last, words) = (next, words + 1);
+            if words == size {
+                break;
             }
         }
-        n => toks.windows(n as usize).for_each(|w| f(&join(w), w)),
+        if words < size {
+            if last.after as u32 + more < size - words {
+                continue;
+            }
+            (words..size).for_each(|_| term.push(' '));
+        }
+        match shingle {
+            255 => {
+                for (at, c) in term.char_indices().take(20) {
+                    f(&term[..at + c.len_utf8()], first, last.end);
+                }
+            }
+            _ => f(&term, first, last.end),
+        }
     }
 }
 

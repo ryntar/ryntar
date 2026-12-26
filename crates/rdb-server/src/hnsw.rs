@@ -378,6 +378,82 @@ impl Building {
         }
     }
 
+    /// Gives every node a way to it from the entry on level 0. The lists keep the nearest neighbours that differ, so
+    /// of many equal vectors all but a few end up in no list, or in one far away: they are joined to each other here,
+    /// and then every part of the graph that is still apart to the rest (Lucene connects its components as well).
+    fn connect<S: Space>(&self, space: &S) {
+        let n = self.levels.len();
+        if n == 0 {
+            return;
+        }
+        let first = |node: u32, pick: &dyn Fn(u32, f32) -> bool| -> Option<u32> {
+            let list = self.l0[node as usize].lock().ok()?;
+            list.iter().find(|x| pick(x.0, x.1)).map(|x| x.0)
+        };
+        // where the next one that is put behind a node goes: the lists stay short, so what belongs to a full one goes to
+        // the last one that was put there
+        let mut place: std::collections::HashMap<u32, u32> = Default::default();
+        let mut put = |behind: u32, node: u32| {
+            let at = place.entry(behind).or_insert(behind);
+            if let Ok(mut list) = self.l0[*at as usize].lock() {
+                if list.iter().all(|x| x.0 != node) {
+                    list.push((node, space.sim(*at, node)));
+                }
+                // (a node that is full already takes one more, which leads on)
+                if list.len() >= self.max_conn(0) {
+                    *at = node;
+                }
+            }
+        };
+        // the vector each one is equal to, through those it knows of: `of[x]` is `x` for the first of them
+        let mut of: Vec<u32> = (0..n as u32).collect();
+        fn root(of: &mut [u32], mut x: u32) -> u32 {
+            while of[x as usize] != x {
+                of[x as usize] = of[of[x as usize] as usize];
+                x = of[x as usize];
+            }
+            x
+        }
+        for node in 0..n as u32 {
+            if node % 1024 == 0 {
+                crate::util::in_time();
+            }
+            let own = space.sim(node, node);
+            if let Some(twin) = first(node, &|x, s| s == own && space.sim(x, x) == own) {
+                let (a, b) = (root(&mut of, node), root(&mut of, twin));
+                of[a.max(b) as usize] = a.min(b);
+            }
+        }
+        for node in 0..n as u32 {
+            let one = root(&mut of, node);
+            if one != node {
+                put(one, node);
+            }
+        }
+        let mut found = vec![false; n];
+        let mut next: Vec<u32> = Vec::new();
+        let mut reach = |from: u32, found: &mut Vec<bool>| {
+            found[from as usize] = true;
+            next.push(from);
+            while let Some(x) = next.pop() {
+                if let Ok(list) = self.l0[x as usize].lock() {
+                    for (y, _) in list.iter() {
+                        if !std::mem::replace(&mut found[*y as usize], true) {
+                            next.push(*y);
+                        }
+                    }
+                }
+            }
+        };
+        reach(self.entry, &mut found);
+        for node in 0..n as u32 {
+            if !found[node as usize] {
+                put(first(node, &|x, _| found[x as usize]).unwrap_or(self.entry), node);
+                reach(node, &mut found);
+            }
+        }
+    }
+
     fn freeze(self) -> Graph {
         let n = self.levels.len();
         let take = |m: &Mutex<Vec<(u32, f32)>>| -> Vec<u32> {
@@ -549,6 +625,7 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
             memgov::raise(e);
         }
     }
+    b.connect(space);
     b.freeze()
 }
 
@@ -915,6 +992,27 @@ mod tests {
         assert!(found.iter().all(|s| s.node % 2 == 0));
         assert!(g.search(&sim, &|_| {}, 5, None, 3, None, &mut scored).is_none());
         assert!(Graph::decode(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn equal_vectors_are_all_found() {
+        // (among others: every third one is the same)
+        let mut p = points(6000);
+        p.0.iter_mut().step_by(3).for_each(|v| *v = [0.5; 4]);
+        let params = Params {
+            m: 16,
+            ef_construction: 100,
+        };
+        let g = build(&p, params, 1);
+        let sim = |x: u32| -p.0[x as usize].iter().map(|a| (a - 0.5) * (a - 0.5)).sum::<f32>();
+        let find = |ef: usize, accept: Option<&dyn Fn(u32) -> bool>| {
+            g.search(&sim, &|_| {}, ef, accept, usize::MAX, None, &mut 0).unwrap()
+        };
+        assert!(find(1000, None).iter().all(|s| s.score == 0.0));
+        assert_eq!(find(10, Some(&|x| x % 3 == 0 && x > 5900)).len(), 10);
+        // (and the lists stay as short as they were)
+        let lists = &g.levels[0].off;
+        assert!(lists.windows(2).all(|w| w[1] - w[0] <= 34));
     }
 
     #[test]

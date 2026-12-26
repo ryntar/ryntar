@@ -484,11 +484,24 @@ pub(crate) fn readonly(def: &J) -> bool {
     text_of(def, "readonly").as_deref() == Some("true")
 }
 
+/// A size of a repository setting, with the units of Elasticsearch.
+fn size(v: &str) -> Option<u64> {
+    match v.trim() {
+        "0" => Some(0),
+        v => crate::datastream::byte_size(v),
+    }
+}
+
+/// [`size`], as a repository stored by a version before 1.4.0 may have it as well: without a unit.
+pub(crate) fn stored_size(v: &str) -> Option<u64> {
+    size(v).or_else(|| rdb_common::config::parse_size(v))
+}
+
 /// Bytes per second of a repository setting; `None` — no limit.
 pub(crate) fn rate(def: &J, key: &str, default: Option<u64>) -> Option<u64> {
     match text_of(def, key) {
         None => default,
-        Some(s) => rdb_common::config::parse_size(&s).filter(|n| *n > 0),
+        Some(s) => stored_size(&s).filter(|n| *n > 0),
     }
 }
 
@@ -561,9 +574,9 @@ fn parse_repo(name: &str, b: &J) -> EsResult<J> {
 
 /// The values of the settings every type of repository has.
 fn check_values(def: &J) -> EsResult<()> {
-    for k in ["max_snapshot_bytes_per_sec", "max_restore_bytes_per_sec"] {
+    for k in ["max_snapshot_bytes_per_sec", "max_restore_bytes_per_sec", "buffer_size"] {
         if let Some(v) = text_of(def, k) {
-            if rdb_common::config::parse_size(&v).is_none() && v != "-1" {
+            if size(&v).is_none() && v != "-1" {
                 let why = format!(
                     "failed to parse setting [{k}] with value [{v}] as a size in bytes: unit is missing or unrecognized"
                 );
@@ -1189,7 +1202,11 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             .aliases
             .iter()
             .map(|(a, m)| (a.clone(), m.keys().cloned().collect::<Vec<_>>()));
-        (cat.indices.clone(), names.collect::<BTreeMap<_, _>>())
+        let names = names.collect::<BTreeMap<_, _>>();
+        let mut indices = cat.indices.clone();
+        // (the index of a query that runs is gone in a moment, and a snapshot that has it holds it back)
+        indices.retain(|n, _| !crate::percolate::is_live(n));
+        (indices, names)
     };
     let is_hidden = |i: &Index| {
         i.name.starts_with(".ds-")
@@ -1286,7 +1303,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
     if let Some(n) = cluster {
         missing_primaries(n, run)?;
     }
-    // (an index deleted meanwhile, which only `partial` allows, has no shards to offer)
+    // (an index deleted meanwhile, which only `partial` allows, is left out)
     for i in list {
         let mut shards = Vec::new();
         match (cluster, pins) {
@@ -1336,19 +1353,28 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                 }
             }
         }
-        let meta = match cluster {
+        let there = match cluster {
             Some(n) => match n.sm.get().indices.get(&i.name) {
-                Some(im) if im.uuid == i.uuid => Defined::Cluster(im.clone()),
-                _ => {
-                    return Err(snap_exc(
-                        &run.repo,
-                        &run.snap,
-                        &run.uuid,
-                        format!("index [{}] was deleted while the snapshot started", i.name),
-                    ))
-                }
+                Some(im) if im.uuid == i.uuid => Some(Defined::Cluster(im.clone())),
+                _ => None,
             },
-            None => local_meta(i)?,
+            None => match srv.cat().indices.get(&i.name) {
+                Some(x) if x.uuid == i.uuid => Some(local_meta(i)?),
+                _ => None,
+            },
+        };
+        let meta = match there {
+            Some(m) => m,
+            // (as in Elasticsearch: the others are what the snapshot is of)
+            None if run.partial => continue,
+            None => {
+                return Err(snap_exc(
+                    &run.repo,
+                    &run.snap,
+                    &run.uuid,
+                    format!("index [{}] was deleted while the snapshot started", i.name),
+                ))
+            }
         };
         let aliases: BTreeMap<String, J> = srv
             .cat()
@@ -1628,7 +1654,7 @@ fn wanted_segments(src: &Source) -> EsResult<Vec<SegFile>> {
                 };
                 let files = s
                     .seg
-                    .file_suffixes()
+                    .file_suffixes()?
                     .into_iter()
                     .map(|x| Ok((x.clone(), i.storage().size(&format!("{}.{x}", s.seg.base))?, 0)))
                     .collect::<EsResult<_>>()?;
@@ -2116,10 +2142,18 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     let mut reg = Registered::new(srv, run.clone())?;
     repo::wait_no_gc(&*st, rname, snap)?;
     let ruuid = repo::ensure_repo_uuid(&*st)?;
-    if def["uuid"] != ruuid.as_str() {
-        let mut d = def.clone();
-        d["uuid"] = json!(ruuid);
-        crate::memgov::apart(|| save_repo(srv, rname, Some(d)))?;
+    // (since the snapshot is registered nobody changes the repository, but somebody may have before)
+    let mut now = repos(srv).remove(rname).ok_or_else(|| repo_missing(rname))?;
+    if (&now["type"], &now["settings"]) != (&def["type"], &def["settings"]) {
+        return Err(concurrent(
+            rname,
+            snap,
+            "the repository was changed while the snapshot started",
+        ));
+    }
+    if now["uuid"] != ruuid.as_str() {
+        now["uuid"] = json!(ruuid);
+        crate::memgov::apart(|| save_repo(srv, rname, Some(now)))?;
     }
     if global {
         doc["global"] = global_state(srv);
@@ -2141,6 +2175,11 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
     // the moment of the snapshot is before the answer, whether or not the client waits for the end
     let pins = srv.node.get().map(|n| Pins::new(n.store.clone()));
     let copies = capture(srv, &run, &list, pins.as_ref())?;
+    if copies.len() < list.len() {
+        let taken: HashSet<&str> = copies.iter().map(|c| c.name.as_str()).collect();
+        locked(&run.shards).retain(|s| taken.contains(s.index.as_str()));
+        doc["indices"] = json!(copies.iter().map(|c| &c.name).collect::<Vec<_>>());
+    }
     drop(list);
     if wait {
         let res = crate::memgov::guarded(|| finish(srv, &st, &def, &run, claim, Taken { copies, kv }, doc));
@@ -3098,6 +3137,18 @@ fn abort_and_wait(st: &Store, rname: &str, snap: &str, v: &J) -> EsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_of_a_repository_has_a_unit() {
+        for (text, new, stored) in [
+            ("40mb", Some(40 << 20), Some(40 << 20)),
+            ("0", Some(0), Some(0)),
+            ("1000", None, Some(1000)),
+            ("40 cows", None, None),
+        ] {
+            assert_eq!((size(text), stored_size(text)), (new, stored), "{text}");
+        }
+    }
 
     /// A store in which a step of the maker and a step of whoever aborts it meet in a chosen order.
     struct Meeting {

@@ -16,7 +16,7 @@ use rdb_codec::Bitmap;
 use rdb_common::hash::hash_bytes;
 use rdb_common::log::{Level, Module};
 use rdb_common::mem::Pool;
-use rdb_common::metrics::METRICS;
+use rdb_common::metrics::{METRICS, TABLES};
 use rdb_common::{log, Error, Result};
 use rdb_format::manifest::{self, DeleteFile, SegmentEntry, ShardManifest, TableManifest, MANIFEST_FORMAT};
 use rdb_format::segment::WriteOpts;
@@ -239,9 +239,9 @@ impl Table {
             return Err(Error::invalid(format!("'{dir}' is not a table: '{f}' is there")));
         }
         for s in 0..opts.shards {
-            manifest::write_json(
+            manifest::write_shard_manifest(
                 &*storage,
-                &manifest::shard_manifest_path(dir, s, 0),
+                dir,
                 &ShardManifest {
                     format: MANIFEST_FORMAT,
                     shard: s,
@@ -661,11 +661,7 @@ impl Table {
                 version: new_version,
                 segments: entries,
             };
-            manifest::write_json(
-                &*self.storage,
-                &manifest::shard_manifest_path(&self.dir, shard, new_version),
-                &sm,
-            )?;
+            manifest::write_shard_manifest(&*self.storage, &self.dir, &sm)?;
             tm.shard_versions[shard as usize] = new_version;
         }
         manifest::write_json(
@@ -724,7 +720,7 @@ impl Table {
         drop(retired);
         drop(reuse);
         self.gc();
-        METRICS.ingest_commit_seconds.observe(started.elapsed());
+        TABLES.ingest_commit_seconds.observe(started.elapsed());
         Ok(new_version)
     }
 
@@ -824,8 +820,12 @@ impl Table {
         let live: Vec<Vec<u32>> = inputs.iter().map(|(_, v)| v.live().iter().collect()).collect();
         let total: usize = live.iter().map(|l| l.len()).sum();
         let mem = self.ctx.budget.reserve(Pool::Ingest, total * 24 + (1 << 16))?;
+        // The strings of the columns in memory (`total * 24` covers what a row takes otherwise): how long they are
+        // is known only as they are read.
+        let strings = std::cell::RefCell::new(self.ctx.budget.reserve(Pool::Ingest, 0)?);
         let materialize = |col: u32| -> Result<Option<Array>> {
             let ty = self.schema.ty(col)?;
+            let before = strings.borrow().bytes();
             let mut valid = Bitmap::new(total, true);
             let mut any = false;
             let mut pos = 0usize;
@@ -841,6 +841,8 @@ impl Table {
                     (Some(m), ColType::Keyword) => Some(view.reader.dict_all(m)?),
                     _ => None,
                 };
+                let dict_bytes = dict.as_ref().map_or(0, |d| d.heap_bytes());
+                strings.borrow_mut().grow(dict_bytes)?;
                 let br = view.reader.block_rows();
                 let (mut cur_block, mut fv, mut iv, mut bv) = (usize::MAX, Vec::new(), Vec::new(), None);
                 for &row in rows {
@@ -848,6 +850,12 @@ impl Table {
                     if let Some(m) = &meta {
                         let b = row as usize / br;
                         if b != cur_block {
+                            // twice: the column is put in the order of the sort key in a copy
+                            let held = before + dict_bytes + 2 * s.data_len();
+                            let mut mem = strings.borrow_mut();
+                            let more = held.saturating_sub(mem.bytes());
+                            mem.grow(more)?;
+                            drop(mem);
                             let blk = view.reader.block(m, b)?;
                             if ty == ColType::F64 {
                                 blk.decode_f64(&mut fv)?;
@@ -862,11 +870,11 @@ impl Table {
                         match ty {
                             ColType::F64 => f.push(if is_valid { fv[r] } else { 0.0 }),
                             ColType::I64 => i.push(if is_valid { iv[r] } else { 0 }),
-                            ColType::Keyword => s.push(if is_valid {
+                            ColType::Keyword => s.try_push(if is_valid {
                                 dict.as_ref().map_or(&[][..], |d| d.get(iv[r] as usize))
                             } else {
                                 b""
-                            }),
+                            })?,
                         }
                     } else {
                         match ty {
@@ -882,8 +890,14 @@ impl Table {
                     }
                     pos += 1;
                 }
+                let held = before + 2 * s.data_len();
+                let mut mem = strings.borrow_mut();
+                let more = held.saturating_sub(mem.bytes());
+                mem.grow(more)?;
+                mem.shrink_to(held);
             }
             if !any {
+                strings.borrow_mut().shrink_to(before);
                 return Ok(None);
             }
             let validity = (!valid.all()).then_some(valid);
@@ -912,7 +926,11 @@ impl Table {
             &self.schema,
             perm.as_deref(),
             self.opts.write_opts()?,
-            &mut |def| Ok(materialize(def.id)?.map(Cow::Owned)),
+            &mut |def| {
+                // (the column before is written)
+                strings.borrow_mut().shrink_to(0);
+                Ok(materialize(def.id)?.map(Cow::Owned))
+            },
             &mut |written| {
                 // I/O limit: not faster than `rate` bytes/s
                 if rate > 0 {
@@ -923,7 +941,7 @@ impl Table {
                 }
             },
         );
-        drop(mem);
+        drop((mem, strings));
         let summary = match summary {
             Ok(s) => s,
             Err(e) => {
@@ -993,7 +1011,7 @@ impl Table {
         let mut lists = HashMap::new();
         lists.insert(shard, drafts);
         self.publish(&cur, lists)?;
-        METRICS.merges_total.inc();
+        TABLES.merges_total.inc();
         log!(Module::Merge, Level::Info, "segments merged"; table = &self.dir, shard = shard, inputs = inputs.len(), rows = summary.rows, ms = started.elapsed().as_secs_f64() * 1e3);
         Ok(true)
     }
@@ -1173,7 +1191,7 @@ impl Txn<'_> {
             .lock()
             .map_err(|_| Error::Unavailable("txn lock poisoned".into()))?;
         staged.extend(ok);
-        METRICS.ingest_rows_total.add(batch.rows as u64);
+        TABLES.ingest_rows_total.add(batch.rows as u64);
         Ok(())
     }
 
@@ -1255,7 +1273,7 @@ impl Txn<'_> {
         })();
         match result {
             Ok(v) => {
-                METRICS.ingest_batches_total.inc();
+                TABLES.ingest_batches_total.inc();
                 Ok(v)
             }
             Err(e) => {

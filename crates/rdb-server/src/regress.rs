@@ -6,15 +6,11 @@ use serde_json::{json, Value as J};
 
 pub(crate) fn call(s: &Server, line: &str, body: &str) -> (u16, J) {
     let (method, url) = line.split_once(' ').unwrap();
-    let (path, q) = url.split_once('?').unwrap_or((url, ""));
-    let query = q.split('&').filter(|x| !x.is_empty());
+    let (path, query) = crate::http::parse_target(url);
     let r = s.handle(&Request {
         method: method.into(),
-        path: path.into(),
-        query: query
-            .map(|kv| kv.split_once('=').unwrap_or((kv, "")))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
+        path,
+        query,
         headers: vec![],
         body: body.as_bytes().to_vec(),
     });
@@ -49,21 +45,22 @@ fn an_encoded_slash_in_a_name_stays_in_the_name() {
     let s = crate::oracle::server();
     let reader: &'static Credential = Box::leak(Box::new(Credential::new("r", "x", Role::Read)));
     let entered = crate::scope::enter(Some(reader));
-    for line in [
-        "POST /x%2F_doc%2F1%3F/_terms_enum",
-        "POST /x%2F_doc%2F1/_terms_enum",
-        "POST /x%2F_doc/_terms_enum",
-        "POST /x%2F_doc/_search/template",
-        "POST /x%2F_doc/_eql/search",
-        "POST /x%2F_doc/_validate/query",
-        "GET /x%2F_doc/_termvectors/1",
-        "GET /x%2F_doc/_explain/1",
+    for (line, body) in [
+        ("POST /x%2F_doc%2F1%3F/_terms_enum", r#"{"field":"k","string":"T"}"#),
+        ("POST /x%2F_doc%2F1/_terms_enum", r#"{"field":"k","string":"T"}"#),
+        ("POST /x%2F_doc/_terms_enum", r#"{"field":"k","string":"T"}"#),
+        ("POST /x%2F_doc/_search/template", r#"{"source":{}}"#),
+        ("POST /x%2F_doc/_eql/search", r#"{"query":"any where true"}"#),
+        ("POST /x%2F_doc/_validate/query", "{}"),
+        ("GET /x%2F_doc/_termvectors/1", ""),
+        ("GET /x%2F_doc/_explain/1", r#"{"query":{"match_all":{}}}"#),
+        ("POST /x%2F_doc%2F1%3F/_search", "{}"),
     ] {
-        call(
-            &s,
-            line,
-            r#"{"field":"k","string":"T","query":"any where true","source":{}}"#,
-        );
+        let (status, r) = call(&s, line, body);
+        let index = crate::http::parse_target(&line.split_once(' ').unwrap().1.replace("%2F", "/")).0;
+        let index = &index[1..index.rfind("/_").unwrap()];
+        let why = format!("no such index [{index}]");
+        assert_eq!((status, &r["error"]["reason"]), (404, &json!(why)), "{line}: {r}");
     }
     drop(entered);
     assert_eq!(call(&s, "GET /x", "").0, 404, "a read wrote a document");
@@ -229,8 +226,7 @@ fn a_crash_keeps_the_columns_of_new_fields() {
     let storage: rdb_common::sync::Arc<dyn rdb_format::storage::Storage> =
         rdb_common::sync::Arc::new(rdb_format::storage::MemStorage::default());
     let s = crate::oracle::server_on(storage.clone());
-    good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
-    good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);
+    good(&s, "PUT /a", "");
     good(&s, "PUT /gone", "");
     good(&s, "DELETE /gone", "");
     good(
@@ -238,6 +234,11 @@ fn a_crash_keeps_the_columns_of_new_fields() {
         "PUT /made",
         r#"{"mappings":{"properties":{"k":{"type":"keyword"}}}}"#,
     );
+    // (last, as all that makes or changes an index saves the catalog)
+    good(&s, "PUT /a/_doc/1?refresh=true", r#"{"first":1}"#);
+    good(&s, "PUT /a/_doc/2?refresh=true", r#"{"second":"x","third":[1.5,2.5]}"#);
+    let saved = String::from_utf8(storage.read_all("catalog.json").unwrap()).unwrap();
+    assert!(saved.contains("made") && !saved.contains("third"), "{saved}");
     s.close_data();
     drop(s);
     let s = restarted(&storage);
@@ -621,6 +622,47 @@ fn values_rows_and_ties_have_limits() {
     }
     let r = call("GET", "/w*,-w1,-w2,v/_count", "").1;
     assert_eq!(r["count"], json!(402));
+}
+
+/// The segments of a shard are searched by several threads: the time of a request ends in all of them, and in no other
+/// request that shares them.
+#[test]
+fn the_time_of_a_search_is_its_own_in_every_thread() {
+    let s = crate::oracle::server();
+    let settings = r#"{"settings":{"refresh_interval":-1,"number_of_replicas":0}}"#;
+    good(&s, "PUT /p", settings);
+    const SEGMENTS: usize = 9;
+    for n in 0..SEGMENTS {
+        let lines: String = (0..100)
+            .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{}}}\n", n * 100 + i))
+            .collect();
+        good(&s, "POST /p/_bulk?refresh=true", &lines);
+    }
+    let segments = good(&s, "GET /p/_stats", "")["_all"]["primaries"]["segments"]["count"].clone();
+    assert!(
+        segments.as_u64() > Some(3),
+        "{segments}: nothing is left for the other threads"
+    );
+    let slow = "long x = 0; for (int i = 0; i < 5000; i++) { x += i } emit(x)";
+    let q = |timeout: Option<&str>| {
+        let mut q = json!({"runtime_mappings": {"slow": {"type": "long", "script": slow}},
+            "query": {"range": {"slow": {"gte": 0}}}, "track_total_hits": true});
+        if let Some(t) = timeout {
+            q["timeout"] = json!(t);
+        }
+        q.to_string()
+    };
+    let done = rdb_common::thread::side_by_side((0..6).collect(), |i| {
+        let q = q((i % 2 == 0).then_some("10ms"));
+        for _ in 0..2 {
+            let r = good(&s, "POST /p/_search", &q);
+            assert_eq!(r["timed_out"], json!(i % 2 == 0), "{r}");
+            if i % 2 == 1 {
+                assert_eq!(r["hits"]["total"]["value"], json!(100 * SEGMENTS), "{r}");
+            }
+        }
+    });
+    assert!(done.iter().all(|d| d.is_ok()));
 }
 
 /// A script over all rows of a segment is computed in parallel parts: as one document at a time gives it.

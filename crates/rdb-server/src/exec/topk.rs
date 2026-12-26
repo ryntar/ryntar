@@ -45,7 +45,6 @@ use crate::error::EsResult;
 use crate::index::SegState;
 use crate::query::ShardCtx;
 use crate::search::ColKind;
-use crate::vix::f64_key;
 use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
 use std::cmp::Ordering;
@@ -103,26 +102,32 @@ macro_rules! bump {
 /// The best `k`-th first key any shard of a request has found so far (see the module documentation).
 #[derive(Default)]
 pub struct SharedBound {
-    first: Mutex<Option<SK>>,
+    /// the key, and the shard it is from
+    first: Mutex<Option<(SK, usize)>>,
 }
 
 impl SharedBound {
     fn get(&self) -> Option<SK> {
-        self.first.lock().ok().and_then(|g| g.clone())
+        self.first.lock().ok().and_then(|g| g.as_ref().map(|b| b.0.clone()))
+    }
+
+    /// The shard whose candidates the bound counts on.
+    pub fn shard(&self) -> Option<usize> {
+        self.first.lock().ok().and_then(|g| g.as_ref().map(|b| b.1))
     }
 
     /// Offers the first key of a shard's `k`-th candidate.
-    fn offer(&self, spec: &SortSpec, k: &SK) {
+    fn offer(&self, spec: &SortSpec, k: &SK, shard: usize) {
         if let Ok(mut g) = self.first.lock() {
             let better = g.as_ref().is_none_or(|b| {
                 cmp_keys(
                     std::slice::from_ref(spec),
                     std::slice::from_ref(k),
-                    std::slice::from_ref(b),
+                    std::slice::from_ref(&b.0),
                 ) == Ordering::Less
             });
             if better {
-                *g = Some(k.clone());
+                *g = Some((k.clone(), shard));
             }
         }
     }
@@ -656,13 +661,6 @@ impl<'a> SegRank<'a> {
         let floor = self.floor();
         let bound = self.bound;
         let mut miss_pending = ck.has_missing && range.is_none() && floor.is_none_or(|f| ck.miss_rank >= f);
-        // the two zero keys of a double column, in walk order
-        let zeros = if ck.desc {
-            (f64_key(0.0), f64_key(-0.0))
-        } else {
-            (f64_key(-0.0), f64_key(0.0))
-        };
-        let is_f = ck.kind == ColKind::F;
         while let Some((key, rows)) = cur.next_group() {
             let r = ck.rank_of_vix_key(key);
             if let Some((lo, hi)) = range {
@@ -697,9 +695,8 @@ impl<'a> SegRank<'a> {
                 continue;
             }
             w.eq = self.starts.iter().any(|s| s.0 == r);
-            let zero = is_f && key == zeros.0;
             let with_missing = miss_pending && ck.miss_rank == r;
-            if !zero && !with_missing {
+            if !with_missing {
                 // the common case: the group's rows as they come
                 let mut flow = Flow::More;
                 for row in rows {
@@ -718,24 +715,13 @@ impl<'a> SegRank<'a> {
                 }
                 continue;
             }
-            // one group of several sources: collected, merged in row order
+            // the rows without a value belong to this group: collected, merged in row order
             let mut all: Vec<u32> = rows.collect();
-            if zero {
-                // the other zero key follows directly in the walk, if the segment has it
-                cur.seek(zeros.1, None);
-                match cur.next_group() {
-                    Some((k2, rows2)) if k2 == zeros.1 => all.extend(rows2),
-                    Some((k2, _)) => cur.seek(k2, None),
-                    None => {}
-                }
-            }
-            if with_missing {
-                miss_pending = false;
-                self.missing_rows(ck, |row| {
-                    all.push(row);
-                    Ok(true)
-                })?;
-            }
+            miss_pending = false;
+            self.missing_rows(ck, |row| {
+                all.push(row);
+                Ok(true)
+            })?;
             all.sort_unstable();
             all.dedup();
             for row in all {
@@ -1034,7 +1020,7 @@ pub(crate) fn sorted_shard(
                 local = Some(c.keys[0].clone());
                 local_doc = c.doc;
                 if let Some(s) = &shared {
-                    s.offer(spec0, &c.keys[0]);
+                    s.offer(spec0, &c.keys[0], shard_idx);
                 }
             }
         }

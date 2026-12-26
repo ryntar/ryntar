@@ -707,6 +707,16 @@ impl Templates {
         }
     }
 
+    /// Whether there is a template `name` under the name `field` of [`Templates::of`].
+    pub(crate) fn has(&self, field: &str, name: &str) -> bool {
+        match field {
+            "index" => self.index.contains_key(name),
+            "component" => self.component.contains_key(name),
+            "legacy" => self.legacy.contains_key(name),
+            _ => false,
+        }
+    }
+
     /// Names matching a comma-separated expression with wildcards.
     fn matching(&self, kind: Kind, expr: &str) -> Vec<String> {
         self.map(kind)
@@ -834,15 +844,35 @@ impl Templates {
         Ok(())
     }
 
+    /// Removes one template, those of one pattern or all of several names: as in Elasticsearch `*` may find nothing, a
+    /// pattern beside other names is a name, and a legacy template has only one.
     pub fn delete(&mut self, kind: Kind, expr: &str) -> EsResult<()> {
-        let found = self.matching(kind, expr);
-        if found.is_empty() {
+        let given: Vec<&str> = match kind {
+            Kind::Legacy => vec![expr],
+            _ => expr.split(',').collect(),
+        };
+        let all = self.map(kind);
+        let (found, missing) = match given[..] {
+            [one] => {
+                let found: Vec<String> = all.keys().filter(|n| crate::util::named(one, n)).cloned().collect();
+                let none = found.is_empty() && one != "*";
+                (found, if none { vec![one] } else { vec![] })
+            }
+            _ => {
+                let mut seen = std::collections::HashSet::new();
+                let given = given.into_iter().filter(|n| seen.insert(*n));
+                let (there, missing): (Vec<&str>, Vec<&str>) = given.partition(|n| all.contains_key(*n));
+                (there.into_iter().map(String::from).collect(), missing)
+            }
+        };
+        if !missing.is_empty() {
+            let missing = missing.join(",");
             return Err(match kind {
-                Kind::Component => EsError::new(404, "resource_not_found_exception", expr.to_string()),
+                Kind::Component => EsError::new(404, "resource_not_found_exception", missing),
                 _ => EsError::new(
                     404,
                     "index_template_missing_exception",
-                    format!("index_template [{expr}] missing"),
+                    format!("index_template [{missing}] missing"),
                 ),
             });
         }
@@ -1385,6 +1415,22 @@ mod tests {
         // a component in use cannot be removed
         assert_eq!(t.delete(Kind::Component, "base").unwrap_err().status, 400);
         assert_eq!(t.delete(Kind::Index, "nope").unwrap_err().status, 404);
+        // (recorded from Elasticsearch 9.5.7: of several names all or none, and patterns only alone)
+        for (names, missing) in [
+            ("logs,nope", "nope"),
+            ("nope,logs,no", "nope,no"),
+            ("logs*,logs", "logs*"),
+        ] {
+            let e = t.delete(Kind::Index, names).unwrap_err();
+            assert_eq!(e.reason, format!("index_template [{missing}] missing"));
+        }
+        assert_eq!(t.delete(Kind::Component, "base,nope").unwrap_err().reason, "nope");
+        assert_eq!(
+            t.delete(Kind::Legacy, "a,b").unwrap_err().reason,
+            "index_template [a,b] missing"
+        );
+        assert_eq!(t.delete(Kind::Legacy, "a*").unwrap_err().status, 404);
+        t.delete(Kind::Legacy, "*").unwrap();
         let sim = t.simulate_index("logs-app-7").unwrap();
         assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));

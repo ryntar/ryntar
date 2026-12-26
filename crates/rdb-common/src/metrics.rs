@@ -138,11 +138,11 @@ impl Histogram {
 }
 
 macro_rules! metrics {
-    ($( $kind:ident $name:ident $help:literal ),* $(,)?) => {
-        /// All process metrics. Static → updates without locks or allocations.
-        pub struct Metrics { $(pub $name: $kind),* }
-        pub static METRICS: Metrics = Metrics { $($name: $kind::new()),* };
-        impl Metrics {
+    ($(#[$doc:meta])* $all:ident $of:ident { $( $kind:ident $name:ident $help:literal ),* $(,)? }) => {
+        $(#[$doc])*
+        pub struct $of { $(pub $name: $kind),* }
+        pub static $all: $of = $of { $($name: $kind::new()),* };
+        impl $of {
             pub fn render_prometheus(&self, out: &mut String) {
                 $( metrics!(@render $kind, self.$name, concat!("ryntar_", stringify!($name)), $help, out); )*
             }
@@ -158,32 +158,41 @@ macro_rules! metrics {
 }
 
 metrics! {
-    Counter queries_total "Queries executed",
-    Counter queries_failed_total "Queries failed",
-    Counter queries_rejected_memory_total "Queries rejected by memory budget",
-    Counter slow_queries_total "Queries slower than the slow-log threshold",
-    Histogram query_seconds "Query latency",
-    Histogram stage_read_seconds "Time spent reading blocks from storage",
-    Histogram stage_decode_seconds "Time spent decoding blocks",
-    Counter rows_scanned_total "Rows examined by scans",
-    Counter blocks_read_total "Blocks read from storage",
-    Counter blocks_pruned_total "Blocks skipped by min/max or index",
-    Counter bytes_read_total "Bytes read from storage",
-    Counter bytes_written_total "Bytes written to storage",
-    Counter cache_hits_total "Block cache hits",
-    Counter cache_misses_total "Block cache misses",
-    Counter cache_evictions_total "Block cache evictions",
-    Gauge cache_bytes "Bytes held by the block cache",
-    Gauge memory_used_bytes "Tracked memory in use",
-    Gauge memory_limit_bytes "Configured memory limit",
-    Counter ingest_rows_total "Rows ingested",
-    Counter ingest_batches_total "Batches committed",
-    Histogram ingest_commit_seconds "Batch commit latency",
-    Counter merges_total "Segment merges completed",
-    Counter segments_written_total "Segments written",
-    Counter replication_files_total "Files copied by replication",
-    Counter replication_bytes_total "Bytes copied by replication",
-    Counter checksum_failures_total "Checksum mismatches detected",
+    /// The metrics of a process. Static → updates without locks or allocations.
+    METRICS Metrics {
+        Counter queries_total "Queries executed",
+        Counter queries_failed_total "Queries failed",
+        Counter queries_rejected_memory_total "Queries rejected by memory budget",
+        Counter slow_queries_total "Queries slower than the slow-log threshold",
+        Histogram query_seconds "Query latency",
+        Counter rows_scanned_total "Rows examined by scans",
+        Counter blocks_read_total "Blocks read from storage",
+        Counter blocks_pruned_total "Blocks skipped by min/max or index",
+        Counter bytes_read_total "Bytes read from storage",
+        Counter bytes_written_total "Bytes written to storage",
+        Counter cache_hits_total "Block cache hits",
+        Counter cache_misses_total "Block cache misses",
+        Counter cache_evictions_total "Block cache evictions",
+        Gauge cache_bytes "Bytes held by the block cache",
+        Gauge cache_owed_bytes "Bytes of segment metadata the memory budget has no room for",
+        Gauge memory_used_bytes "Tracked memory in use",
+        Gauge memory_limit_bytes "Configured memory limit",
+        Counter segments_written_total "Segments written",
+        Counter checksum_failures_total "Checksum mismatches detected",
+    }
+}
+
+metrics! {
+    /// The metrics of the tables of `rdb-engine`, which the server does not have: it would export zeros that look as if
+    /// nothing was ever written.
+    TABLES TableMetrics {
+        Counter ingest_rows_total "Rows ingested",
+        Counter ingest_batches_total "Batches committed",
+        Histogram ingest_commit_seconds "Batch commit latency",
+        Counter merges_total "Segment merges completed",
+        Counter replication_files_total "Files copied by replication",
+        Counter replication_bytes_total "Bytes copied by replication",
+    }
 }
 
 #[cfg(test)]

@@ -715,6 +715,43 @@ fn text_policies_and_ingest_errors() {
     assert_eq!(t.version(), 1);
 }
 
+/// The strings of a merged column are in the memory budget: a merge that would take more than there is ends with
+/// an error and leaves the table as it was.
+#[test]
+fn a_merge_counts_its_strings() {
+    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
+    let cache = || BlockCache::unbounded(1 << 20);
+    let t = Table::create(
+        st.clone(),
+        "t",
+        common::schema(),
+        opts(1),
+        cache(),
+        ExecCtx::for_tests(2),
+    )
+    .unwrap();
+    for part in ["a", "b"] {
+        let mut rows = gen_rows(1000, 1, part);
+        for (i, r) in rows.iter_mut().enumerate() {
+            r[9] = Value::Str(format!("{part}{i}-{}", "x".repeat(2000)).into_bytes());
+        }
+        t.write(&batch(&rows)).unwrap();
+    }
+    drop(t);
+    // (2000 rows of 24 bytes and a little, and 4 MB of tags)
+    let budget = MemoryBudget::new(64 << 20, 4 << 20, 4 << 20, 4 << 20);
+    let tight = ExecCtx::new(2, budget.clone(), 1_000_000, false).unwrap();
+    let t = Table::open(st.clone(), "t", cache(), tight).unwrap();
+    let e = t.compact_all().unwrap_err();
+    assert!(matches!(e, Error::MemoryExceeded { pool: "ingest", .. }), "{e}");
+    assert_eq!((t.snapshot().segment_count(), t.snapshot().live_rows()), (2, 2000));
+    assert_eq!(budget.pool_used(rdb_common::mem::Pool::Ingest), 0);
+    drop(t);
+    let t = Table::open(st, "t", cache(), ExecCtx::for_tests(2)).unwrap();
+    t.compact_all().unwrap();
+    assert_eq!((t.snapshot().segment_count(), t.snapshot().live_rows()), (1, 2000));
+}
+
 /// Stage 6: the result on 1 shard and on N shards matches (top-N, aggregations, exact total count).
 #[test]
 fn one_shard_and_many_shards_give_identical_results() {

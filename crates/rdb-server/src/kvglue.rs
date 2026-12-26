@@ -1720,6 +1720,32 @@ fn kv_call(
     Some(line()?.trim_end().to_string())
 }
 
+/// What `/_prometheus/metrics` tells of kv: whether each shard has a primary (every node of a cluster knows), and of the
+/// node itself how far its replicas are behind and whether its journal can be written.
+pub(crate) fn gauges(
+    node: Option<&crate::cluster::Node>,
+    kv: Option<&rdb_kv::Kv>,
+    g: &mut Vec<(&'static str, Vec<(&'static str, String)>, f64)>,
+) {
+    for (i, n) in node.map(shard_nodes_now).unwrap_or_default().iter().enumerate() {
+        let has = n.is_some() as u8;
+        g.push(("kv_shard_has_primary", vec![("shard", i.to_string())], has.into()));
+    }
+    let Some(kv) = kv else { return };
+    if let Some(a) = &kv.aof {
+        let failed = a.failed.load(Ordering::Relaxed) as u8;
+        g.push(("kv_journal_failed", vec![], failed.into()));
+    }
+    if !kv.repl.replica.load(Ordering::Relaxed) {
+        let (end, replicas) = (kv.repl.end(), kv.repl.replicas());
+        g.push(("kv_replicas", vec![], replicas.len() as f64));
+        for (addr, has) in replicas {
+            let behind = end.saturating_sub(has) as f64;
+            g.push(("kv_replica_lag_bytes", vec![("replica", addr)], behind));
+        }
+    }
+}
+
 /// The nodes that have the kv shards now, in the order of the shards (`None`: the shard has no primary); none when no
 /// node runs the module.
 fn shard_nodes_now(node: &crate::cluster::Node) -> Vec<Option<String>> {
