@@ -1367,7 +1367,7 @@ fn stack_floor() -> usize {
 /// Counts from nothing again: a script begins.
 fn fresh() {
     WORK.with(|w| w.set(0));
-    MADE.with(|m| m.set((0, 0)));
+    MADE.with(|m| m.set((0, m.get().1)));
 }
 
 pub fn as_f64(v: &V) -> Option<f64> {
@@ -1836,36 +1836,35 @@ pub fn run_update(
     Updates::new(def, context)?.run(source, meta, op)
 }
 
-/// A script that changes documents, for all those of a request: it is compiled once, and its parameters are made once as
-/// long as no run changes them.
+/// A script that changes documents, for all those of a request: it is compiled once, and its parameters are the same
+/// ones for all of them. (Elasticsearch does so too: what a run puts into a list or map there, the next one finds.)
 pub struct Updates {
     program: Rc<Program>,
-    given: J,
-    params: Option<Watch>,
+    params: V,
     stored: bool,
 }
 
 impl Updates {
     pub fn new(def: &J, context: &'static Context) -> EsResult<Updates> {
-        let (program, given) = parsed_for(def, context)?;
+        let (program, params) = parsed_for(def, context)?;
         Ok(Updates {
             program,
-            given,
-            params: None,
+            params: V::params(&params),
             stored: def.get(STORED).is_some(),
         })
     }
 
     fn params(&self) -> V {
-        match V::params(&self.given) {
-            // (a stored script may have used them for its own values)
-            V::Map(m) if !self.stored => V::Map(m.of_kind(Kind::Fixed)),
-            v => v,
+        match &self.params {
+            // (a stored script may have used them for its own values, each time anew)
+            V::Map(m) if self.stored => V::map(m.borrow().clone()),
+            V::Map(m) => V::Map(m.clone().of_kind(Kind::Fixed)),
+            v => v.clone(),
         }
     }
 
     /// See [`run_update`].
-    pub fn run(&mut self, source: J, meta: &[(&str, J)], op: &str) -> EsResult<(Outcome, J)> {
+    pub fn run(&self, source: J, meta: &[(&str, J)], op: &str) -> EsResult<(Outcome, J)> {
         let mut ctx = Map::new();
         ctx.insert("_source".into(), source);
         // (in the order of Elasticsearch: a script may go over the keys)
@@ -1881,13 +1880,8 @@ impl Updates {
             ctx.insert(k.into(), v);
         }
         let ctx = V::from_json(&J::Object(ctx));
-        let mut params = self.params.take().unwrap_or_else(|| Watch::new(self.params()));
         let program = &self.program;
-        let (out, same) = params.during(|p| program.run(vec![("ctx", ctx.clone()), ("params", p.clone())]));
-        out?;
-        if same {
-            self.params = Some(params);
-        }
+        program.run(vec![("ctx", ctx.clone()), ("params", self.params())])?;
         let mut after = ctx.checked_json()?;
         // (what an update does not know leaves the document as it is; a new one is created or not. A stored script may
         // have said `index` for that.)
@@ -2081,24 +2075,29 @@ mod tests {
         assert_eq!(tried(any).unwrap().run(vec![]).unwrap().to_json(), json!(200));
     }
 
-    /// The parameters are made once for the documents of a request, and anew after a run that changed them.
+    /// The documents of a request share the parameters, and what a run leaves in them (Elasticsearch 9.5.7 gave these
+    /// numbers for `_update_by_query` and `_reindex`, also over several pages).
     #[test]
     fn updates_share_their_parameters() {
-        let table: Map<String, J> = (0..1000).map(|i| (format!("k{i}"), json!([i]))).collect();
-        let def = json!({"source": "ctx._source.v = params.t[ctx._source.k]; if (ctx._source.k == 'k5') { params.t.k5.add(1); }",
-            "params": {"t": table}});
-        let mut u = Updates::new(&def, &context::UPDATE_BY_QUERY).unwrap();
-        let at = |u: &Updates| u.params.as_ref().map(|w| w.of.home());
-        let mut run = |k: &str| {
-            let (out, _) = u.run(json!({"k": k}), &[], "index").unwrap();
+        let def = json!({"source": "params.l.add(1); ctx._source.n = params.l.size(); \
+            params.m.k = (params.m.k == null ? 0 : params.m.k) + 1; ctx._source.k = params.m.k",
+            "params": {"l": [], "m": {}}});
+        let seen = |u: &Updates| {
+            let (out, _) = u.run(json!({}), &[], "index").unwrap();
             let Outcome::Index(src) = out else { panic!("{out:?}") };
-            (src["v"].clone(), at(&u))
+            src
         };
-        let first = run("k1");
-        assert_eq!(first.0, json!([1]));
-        assert_eq!(run("k2"), (json!([2]), first.1));
-        assert_eq!(run("k5").1, None);
-        assert_eq!(run("k5").0, json!([5, 1]));
+        let u = Updates::new(&def, &context::UPDATE_BY_QUERY).unwrap();
+        for i in 1..5 {
+            assert_eq!(seen(&u), json!({"n": i, "k": i}));
+        }
+        // (the map itself cannot be changed; a script stored by an older version may, for one document)
+        let mut def = json!({"source": "params.x = (params.x == null ? 0 : params.x) + 1; ctx._source.x = params.x"});
+        let u = Updates::new(&def, &context::UPDATE_BY_QUERY).unwrap();
+        assert!(u.run(json!({}), &[], "index").is_err());
+        def[STORED] = json!(true);
+        let u = Updates::new(&def, &context::UPDATE_BY_QUERY).unwrap();
+        assert_eq!((seen(&u), seen(&u)), (json!({"x": 1}), json!({"x": 1})));
     }
 
     #[test]

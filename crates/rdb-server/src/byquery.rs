@@ -526,7 +526,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
 pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let mut script = script_of(srv, &body, &crate::painless::context::UPDATE_BY_QUERY)?;
+    let script = script_of(srv, &body, &crate::painless::context::UPDATE_BY_QUERY)?;
     let query = crate::querystring::from_url(&req.query)
         .or_else(|| body.get("query").cloned())
         .unwrap_or_else(|| json!({"match_all": {}}));
@@ -552,7 +552,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             let lines = crate::api::guarded_reading(|| {
                 let mut lines = String::new();
                 for h in &hits[..n] {
-                    let source = match &mut script {
+                    let source = match &script {
                         None => Some(h["_source"].clone()),
                         Some(update) => {
                             let meta = [
@@ -606,7 +606,7 @@ fn concrete_target(srv: &Server, name: &str) -> EsResult<Option<rdb_common::sync
 pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let t0 = Instant::now();
     let body = crate::api::body_json(req)?;
-    let mut script = script_of(srv, &body, &crate::painless::context::REINDEX)?;
+    let script = script_of(srv, &body, &crate::painless::context::REINDEX)?;
     let missing = |what: &str| {
         EsError::new(
             400,
@@ -708,7 +708,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         let lines = crate::api::guarded_reading(|| {
             let mut lines = String::new();
             for h in &hits[..n] {
-                let Some(update) = &mut script else {
+                let Some(update) = &script else {
                     lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
                     lines.push_str(&h["_source"].to_string());
                     lines.push('\n');
