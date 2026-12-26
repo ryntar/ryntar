@@ -1151,10 +1151,19 @@ fn options_and_escapes_of_queries_are_read_as_elasticsearch_reads_them() {
     let b = json!({"span_term": {"t": "b"}});
     let first = |end: J| json!({"span_first": {"match": b, "end": end}});
     let not = |dist: J| json!({"span_not": {"include": b, "exclude": {"span_term": {"t": "a"}}, "dist": dist}});
+    let near = |slop: i64, order: bool| {
+        let clauses = json!([b, {"span_near": {"clauses": [{"span_term": {"t": "a"}}, b]}}]);
+        json!({"span_near": {"clauses": clauses, "slop": slop, "in_order": order}})
+    };
     let text = |q: &str| json!({"query_string": {"query": q, "default_field": "t"}});
     finds(
         &s,
         &[
+            // (a negative slop asks for clauses that overlap; a negative distance is none)
+            (near(-1, false), &["0"]),
+            (near(-2, false), &[]),
+            (near(-1, true), &[]),
+            (not(json!(-1)), &["0", "1"]),
             (first(json!("2")), &["0", "1"]),
             (first(json!(2.7)), &["0", "1"]),
             (first(json!("1")), &[]),
@@ -1534,7 +1543,7 @@ fn only_the_template_of_a_stream_makes_its_indices() {
 fn rollovers_side_by_side_leave_one_write_index() {
     let s = crate::oracle::server();
     good(&s, "PUT /r-000001", r#"{"aliases":{"r":{"is_write_index":true}}}"#);
-    let done = rdb_common::thread::each_of(&[0, 1, 2, 3, 4, 5, 6, 7], 8, |i| {
+    let done = rdb_common::thread::side_by_side((0..8).collect(), |i| {
         let line = match i % 2 {
             0 => format!("POST /r/_rollover/own-{i}0"),
             _ => "POST /r/_rollover".to_string(),

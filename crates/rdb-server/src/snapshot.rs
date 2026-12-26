@@ -154,7 +154,7 @@ fn valid_repo_name(repo: &str) -> EsResult<()> {
 // ------------------------------------------------------------------ request values
 
 /// A boolean of a URL parameter or a body, as Elasticsearch reads it.
-fn boolean(v: &str) -> EsResult<bool> {
+pub(crate) fn boolean(v: &str) -> EsResult<bool> {
     match v {
         "" | "true" => Ok(true),
         "false" => Ok(false),
@@ -1653,7 +1653,7 @@ fn wanted_segments(src: &Source) -> EsResult<Vec<SegFile>> {
                 };
                 let files = s
                     .seg
-                    .file_suffixes()
+                    .file_suffixes()?
                     .into_iter()
                     .map(|x| Ok((x.clone(), i.storage().size(&format!("{}.{x}", s.seg.base))?, 0)))
                     .collect::<EsResult<_>>()?;

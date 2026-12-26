@@ -69,7 +69,7 @@ fn analyze_stops_before_it_makes_too_much() {
         "POST /_analyze",
         &json!({"tokenizer": "keyword", "filter": [{"type": "kuromoji_completion"}], "text": long}),
     );
-    assert!(st == 200 || st == 400);
+    assert_eq!(st, 200);
 }
 
 /// Every tokenizer and filter reads a word of 1 MB and a text of 1 MB: through `_analyze`, in a document, in a query.

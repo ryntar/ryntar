@@ -29,9 +29,10 @@ pub enum SpanQ {
         slop: u32,
         in_order: bool,
     },
+    /// (a negative slop of `span_near`: only clauses that overlap by so many positions, in no order)
     Near {
         clauses: Vec<SpanQ>,
-        slop: u32,
+        slop: i64,
         in_order: bool,
     },
     Or(Vec<SpanQ>),
@@ -170,13 +171,18 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             key,
         )
     };
-    let num = |key: &str, default: i32| {
-        let n = crate::query::int_option(name, body, key, default)?;
-        u32::try_from(n).map_err(|_| bad(format!("[{name}] failed to parse field [{key}]")).at_value(key))
+    // (a distance below 0 is 0)
+    let distance = |key: &str| -> EsResult<u32> {
+        let n = crate::query::int_option(name, body, key, 0)?;
+        Ok(n.max(0).unsigned_abs())
     };
+    let options = |allowed: &[&str]| crate::query::only(name, obj(body, name)?, allowed);
     match name {
         "span_term" => {
             let (field, v) = crate::query::single_field(name, body)?;
+            if let J::Object(m) = v {
+                crate::query::only(name, m, &["value", "term", "boost", "_name"])?;
+            }
             let term = match v {
                 J::Object(m) => m.get("value").or(m.get("term")).cloned().unwrap_or(J::Null),
                 other => other.clone(),
@@ -189,27 +195,30 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             Ok((field, SpanQ::Term { term }))
         }
         "span_near" => {
+            options(&["clauses", "slop", "in_order", "boost", "_name"])?;
             let parts = list(body.get("clauses"), "clauses")?;
             let field = same_field(name, parts.iter().map(|p| p.0.clone()))?;
             Ok((
                 field,
                 SpanQ::Near {
                     clauses: parts.into_iter().map(|p| p.1).collect(),
-                    slop: num("slop", 0)?,
-                    in_order: body.get("in_order").and_then(|x| x.as_bool()).unwrap_or(true),
+                    slop: i64::from(crate::query::int_option(name, body, "slop", 0)?),
+                    in_order: crate::query::bool_option(name, body, "in_order")?.unwrap_or(true),
                 },
             ))
         }
         "span_or" => {
+            options(&["clauses", "boost", "_name"])?;
             let parts = list(body.get("clauses"), "clauses")?;
             let field = same_field(name, parts.iter().map(|p| p.0.clone()))?;
             Ok((field, SpanQ::Or(parts.into_iter().map(|p| p.1).collect())))
         }
         "span_not" => {
+            options(&["include", "exclude", "dist", "pre", "post", "boost", "_name"])?;
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
             let dist = match body.get("dist") {
-                Some(x) if !x.is_null() => Some(num("dist", 0)?),
+                Some(x) if !x.is_null() => Some(distance("dist")?),
                 _ => None,
             };
             Ok((
@@ -217,12 +226,13 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 SpanQ::Not {
                     include: Box::new(inc.1),
                     exclude: Box::new(exc.1),
-                    pre: dist.unwrap_or(num("pre", 0)?),
-                    post: dist.unwrap_or(num("post", 0)?),
+                    pre: dist.unwrap_or(distance("pre")?),
+                    post: dist.unwrap_or(distance("post")?),
                 },
             ))
         }
         "span_first" => {
+            options(&["match", "end", "boost", "_name"])?;
             let (field, inner) = part("match")?;
             if body.get("end").is_none_or(|x| x.is_null()) {
                 return Err(bad("[span_first] must include [end]"));
@@ -230,7 +240,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             if crate::query::int_option(name, body, "end", 0)? < 0 {
                 return Err(EsError::illegal("parameter [end] needs to be positive."));
             }
-            let end = num("end", 0)?;
+            let end = distance("end")?;
             Ok((
                 field,
                 SpanQ::First {
@@ -240,6 +250,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             ))
         }
         "span_containing" | "span_within" => {
+            options(&["big", "little", "boost", "_name"])?;
             let (big, little) = (part("big")?, part("little")?);
             let field = same_field(name, [big.0, little.0])?;
             let (a, b, rel) = if name == "span_containing" {
@@ -258,6 +269,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             ))
         }
         "span_multi" => {
+            options(&["match", "boost", "_name"])?;
             let m = obj(
                 body.get("match")
                     .ok_or_else(|| bad("[span_multi] must have [match] multi term query clause"))?,
@@ -279,7 +291,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                     _ => Err(bad(format!("[{kind}] malformed"))),
                 }
             };
-            let ci = p.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ci = crate::query::bool_option(kind, p, "case_insensitive")?.unwrap_or(false);
             let matcher = match kind.as_str() {
                 "prefix" => TermMatcher::prefix(&text(&["value", "prefix"])?, ci),
                 "wildcard" => TermMatcher::wildcard(&text(&["value", "wildcard"])?, ci),
@@ -332,7 +344,7 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
             )))
         }
     };
-    let in_order = p.get("ordered").and_then(|x| x.as_bool()).unwrap_or(false);
+    let in_order = crate::query::bool_option("intervals", p, "ordered")?.unwrap_or(false);
     let base = match kind.as_str() {
         "match" => SpanQ::Text {
             text: text("query")?,
@@ -363,7 +375,7 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
             } else {
                 SpanQ::Near {
                     clauses: parts,
-                    slop: gaps,
+                    slop: i64::from(gaps),
                     in_order,
                 }
             }
@@ -458,7 +470,7 @@ enum Node<'a> {
     Adjacent(Vec<(u32, Node<'a>)>),
     Near {
         clauses: Vec<Node<'a>>,
-        slop: u32,
+        slop: i64,
         in_order: bool,
     },
     Or(Vec<Node<'a>>),
@@ -766,7 +778,7 @@ fn merged(mut lists: Vec<Vec<Span>>) -> Vec<Span> {
 /// Ordered proximity with the gaps asked for before each clause, as Lucene's `NearSpansOrdered` finds it: every
 /// clause only moves forward, to the first span that starts where the one before ends or later. The positions left
 /// between the clauses (not those inside them) are the width, at most `slop`.
-fn ordered(lists: &[(u32, Vec<Span>)], slop: u32) -> Vec<Span> {
+fn ordered(lists: &[(u32, Vec<Span>)], slop: i64) -> Vec<Span> {
     let mut out = Vec::new();
     let Some(((gap, first), rest)) = lists.split_first() else {
         return out;
@@ -782,7 +794,7 @@ fn ordered(lists: &[(u32, Vec<Span>)], slop: u32) -> Vec<Span> {
             width += n.start - end - gap;
             end = n.end;
         }
-        if width <= slop {
+        if i64::from(width) <= slop {
             out.push(Span {
                 start: s.start - gap,
                 end,
@@ -796,7 +808,7 @@ fn ordered(lists: &[(u32, Vec<Span>)], slop: u32) -> Vec<Span> {
 /// Unordered proximity, as Lucene's `NearSpansUnordered` finds it: windows that hold one span of every clause, found
 /// by always advancing the clause whose span comes first. A window ends where the furthest span seen so far does, and
 /// its width is its whole length; the same window can come several times.
-fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
+fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: i64) -> Vec<Span> {
     let mut at = vec![0usize; lists.len()];
     let mut out = Vec::new();
     let mut end = lists.iter().map(|(_, l)| l[0].end).max().unwrap_or(0);
@@ -818,7 +830,7 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: u32) -> Vec<Span> {
         let i = heap[1];
         let top = cur(&at, i);
         let width = end - top.0;
-        if i64::from(width) - i64::from(covered) <= i64::from(slop) {
+        if i64::from(width) - i64::from(covered) <= slop {
             out.push(Span {
                 start: top.0,
                 end,

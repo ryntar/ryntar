@@ -126,6 +126,7 @@ const THREADS: &[(&str, usize, &str)] = &[
         1,
         "connections: each command is a `refuse::run`",
     ),
+    ("rdb-server/src/asyncs.rs", 1, "a job; its answer is moved, not copied"),
     (
         "rdb-server/src/cluster.rs",
         4,

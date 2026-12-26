@@ -54,6 +54,7 @@
 // Complex server types (tuples of buckets and passages) read more easily in place than through aliases.
 #![allow(clippy::type_complexity)]
 
+mod absent;
 mod admin;
 #[cfg(test)]
 mod agg_shape_tests;
@@ -66,6 +67,7 @@ mod analysis_files;
 #[cfg(test)]
 mod anatests;
 mod api;
+mod asyncs;
 mod auth;
 mod brstem;
 mod btree;
@@ -73,6 +75,8 @@ mod byquery;
 mod cat;
 mod charfilter;
 mod cjkfilters;
+#[cfg(test)]
+mod client_tests;
 mod cluster;
 mod col;
 mod datastream;
@@ -84,6 +88,7 @@ mod dissect;
 mod dmname;
 mod docapi;
 mod docpos;
+mod dslife;
 #[cfg(test)]
 mod edge_tests;
 mod embed;
@@ -91,6 +96,7 @@ mod eql;
 mod error;
 mod esql;
 mod exec;
+mod expandrep;
 mod fielddata;
 mod folding;
 mod geo;
@@ -116,6 +122,7 @@ mod ingest;
 mod ingestcheck;
 mod intervals;
 mod ip;
+mod ixopts;
 mod ixsettings;
 mod jmap;
 mod join;
@@ -131,6 +138,8 @@ mod langstem;
 mod lattice;
 mod layout;
 mod longest;
+#[cfg(test)]
+mod low_search_tests;
 mod mapping;
 mod marks;
 mod masks;
@@ -158,6 +167,7 @@ mod phrasematch;
 mod pipeline;
 mod pools;
 mod present;
+mod pretty;
 mod qmem;
 mod qrules;
 mod qsyntax;
@@ -171,6 +181,7 @@ mod retrievers;
 mod rewrite;
 mod rights;
 mod routes;
+mod rowscript;
 mod runtime;
 mod s3;
 mod scope;

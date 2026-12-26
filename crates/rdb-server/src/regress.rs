@@ -652,7 +652,7 @@ fn the_time_of_a_search_is_its_own_in_every_thread() {
         }
         q.to_string()
     };
-    let done = rdb_common::thread::each_of(&[0, 1, 2, 3, 4, 5], 6, |i| {
+    let done = rdb_common::thread::side_by_side((0..6).collect(), |i| {
         let q = q((i % 2 == 0).then_some("10ms"));
         for _ in 0..2 {
             let r = good(&s, "POST /p/_search", &q);
@@ -2079,7 +2079,11 @@ fn esql_keeps_the_warnings_it_gives() {
     let s = crate::oracle::server();
     let long = "x".repeat(5000);
     for i in 0..50 {
-        good(&s, &format!("PUT /q/_doc/{i}"), &json!({"k": long}).to_string());
+        good(
+            &s,
+            &format!("PUT /q/_doc/{i}"),
+            &json!({"k": format!("{i}{long}")}).to_string(),
+        );
     }
     good(&s, "POST /q/_refresh", "");
     let b = json!({"query": "FROM q | EVAL p = TO_GEOPOINT(k) | STATS COUNT(p)"}).to_string();
@@ -3136,7 +3140,7 @@ fn templates_are_checked_when_they_are_put() {
         json!({"index_patterns": ["q"], "foo": 1}),
         json!({"index_patterns": ["q"], "template": 3}),
         json!({"index_patterns": ["q"], "version": "x"}),
-        json!({"index_patterns": ["q"], "data_stream": {}, "template": {"lifecycle": {"data_retention": "7d"}}}),
+        json!({"index_patterns": ["q"], "data_stream": {}, "template": {"lifecycle": {"data_retention": "x"}}}),
     ] {
         assert_eq!(status("PUT /_index_template/t", b.clone()), 400, "{b}");
     }

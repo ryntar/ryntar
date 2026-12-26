@@ -280,7 +280,7 @@ pub fn value(f: &FieldDef, v: &J, format: Option<&str>, doc_values: bool) -> Opt
             f64_json(if doc_values {
                 x as f64
             } else {
-                x.to_string().parse().ok()?
+                crate::util_fmt::float_digits(x)
             })
         }
         FType::Date { format: mapped } => {

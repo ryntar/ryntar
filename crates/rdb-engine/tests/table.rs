@@ -12,10 +12,11 @@ use rdb_engine::table::{route, Table, TableOptions};
 use rdb_engine::text::Utf8Policy;
 use rdb_engine::topn::{SortBy, SortSpec};
 use rdb_engine::{Array, Batch, Expr, Pred};
-use rdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage};
+use rdb_format::storage::{FaultyStorage, LocalFs, MemStorage, Storage, StorageWrite};
 use rdb_format::{BlockCache, ColType, StrVec};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 fn opts(shards: u32) -> TableOptions {
     TableOptions {
@@ -312,20 +313,49 @@ fn deletes_and_compaction() {
     check(&table, &model, "load after deleting everything");
 }
 
+/// A storage where the next file to be created waits, once the gate is shut: it says that it is there, and goes on when
+/// it is told to.
+struct Gate {
+    inner: MemStorage,
+    shut: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+}
+
+impl Storage for Gate {
+    fn create(&self, path: &str) -> rdb_common::Result<Box<dyn StorageWrite>> {
+        let shut = self.shut.lock().unwrap().take();
+        if let Some((there, go)) = shut {
+            there.send(()).unwrap();
+            go.recv().unwrap();
+        }
+        self.inner.create(path)
+    }
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> rdb_common::Result<Vec<u8>> {
+        self.inner.read_at(path, offset, len)
+    }
+    fn size(&self, path: &str) -> rdb_common::Result<u64> {
+        self.inner.size(path)
+    }
+    fn exists(&self, path: &str) -> rdb_common::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn rename(&self, from: &str, to: &str) -> rdb_common::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn delete(&self, path: &str) -> rdb_common::Result<()> {
+        self.inner.delete(path)
+    }
+    fn list(&self, dir: &str) -> rdb_common::Result<Vec<String>> {
+        self.inner.list(dir)
+    }
+}
+
 #[test]
 fn merge_concurrent_with_deletes_and_writes() {
-    let st: Arc<dyn Storage> = Arc::new(MemStorage::new());
-    let mut o = opts(1);
-    o.merge_max_bytes_per_sec = 400_000; // slow the merge down so that changes land in its middle
-    let table = Table::create(
-        st,
-        "t",
-        schema(),
-        o,
-        BlockCache::unbounded(64 << 20),
-        ExecCtx::for_tests(4),
-    )
-    .unwrap();
+    let st = Arc::new(Gate {
+        inner: MemStorage::new(),
+        shut: Mutex::default(),
+    });
+    let table = new_table(st.clone(), 1);
     let mut model = Model::default();
     for i in 0..5 {
         let rows = gen_rows(600, 40 + i, &format!("m{i}-"));
@@ -340,10 +370,14 @@ fn merge_concurrent_with_deletes_and_writes() {
         .iter()
         .map(|e| e.id)
         .collect();
+    let (there, begun) = channel();
+    let (go, gate) = channel();
+    *st.shut.lock().unwrap() = Some((there, gate));
     rdb_common::thread::scope(|s| {
         let t = &table;
         let h = s.spawn(move || t.compact(0, &ids).unwrap());
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        // (it has read what it merges, and writes nothing yet)
+        begun.recv().unwrap();
         // while the merge runs: delete by predicate and update of existing keys
         t.delete(&Pred::Eq(1, Value::str("alpha"))).unwrap();
         let mut upd = gen_rows(300, 555, "m1-");
@@ -360,6 +394,7 @@ fn merge_concurrent_with_deletes_and_writes() {
         t.write(&batch(&upd)).unwrap();
         model.rows.retain(|_, r| r[1] != Value::str("alpha"));
         model.upsert(&upd);
+        go.send(()).unwrap();
         assert!(h.join().unwrap(), "the merge took place");
     });
     check(&table, &model, "merge concurrent with deletes and updates");

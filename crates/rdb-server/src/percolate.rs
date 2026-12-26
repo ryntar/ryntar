@@ -71,7 +71,7 @@ pub fn sweep(srv: &Server) {
 }
 
 /// The name prefix of the temporary indices documents are percolated in.
-pub const TEMP_PREFIX: &str = ".percolate-";
+const TEMP_PREFIX: &str = ".percolate-";
 
 /// The field of a hit with the documents a stored query matches.
 pub const SLOT: &str = "_percolator_document_slot";

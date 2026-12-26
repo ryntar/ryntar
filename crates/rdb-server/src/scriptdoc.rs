@@ -68,8 +68,13 @@ impl SegDoc {
             return Ok(Col::Refused(crate::search::id_fielddata()));
         }
         if let Some(rf) = ctx.runtime_field(name) {
-            let how = if rf.typ == "keyword" { As::Text } else { As::Number };
-            let (dv, multi) = rf.column(st, ctx.mapping)?;
+            let how = match rf.typ.as_str() {
+                "keyword" => As::Text,
+                "date" => As::Date,
+                "boolean" => As::Bool,
+                _ => As::Number,
+            };
+            let (dv, multi) = rf.column(st, ctx)?;
             return Ok(Col::Values(how, dv, Some(multi)));
         }
         let Some(f) = ctx.mapping.get(name).filter(|f| !crate::aggs::scripts::is_computed(f)) else {
@@ -268,6 +273,14 @@ impl Bound {
             Some(slot) => slot.1 = v,
             None => self.vars.push((name, v)),
         }
+    }
+
+    /// The parameters for the runs that follow.
+    pub fn set_params(&mut self, params: V) {
+        if let Some(source) = &mut self.source {
+            *source = params.clone();
+        }
+        self.set(self.prog.name("params"), params);
     }
 
     /// Goes to a row.

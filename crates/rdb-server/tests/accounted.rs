@@ -684,8 +684,8 @@ fn run_requests(cluster: bool) {
         data_dir: dir.join("data"),
         cluster_secret: cluster.then(|| "a secret of this test only".into()),
         cluster: cluster.then_some(alone),
-        // (nobody is there to take its shards)
-        drain_timeout: Duration::from_secs(1),
+        // (in a cluster nobody is there to take its shards; one server waits only for what still works)
+        drain_timeout: Duration::from_secs(if cluster { 1 } else { 60 }),
         kv: Some(KvConfig {
             addr: "127.0.0.1:0".into(),
             maxmemory: Some(2 << 30),

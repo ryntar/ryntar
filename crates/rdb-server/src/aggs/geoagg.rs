@@ -285,7 +285,7 @@ impl GridDef {
                 None => geo::tile_y(lat, n),
             };
             let x = geo::tile_x(lon, n);
-            if let (Some([top, left, bottom, right]), Some(t)) = (self.bounds, self.tiles) {
+            if let (Some([_, left, _, right]), Some(t)) = (self.bounds, self.tiles) {
                 let inside = t.min_y <= y
                     && t.max_y > y
                     && if right < left {
@@ -293,7 +293,8 @@ impl GridDef {
                     } else {
                         t.left <= x && t.right > x
                     };
-                if !inside && !in_bounds(lat, lon, top, left, bottom, right) {
+                // (a point on the edge of the box does not help its tile, which only touches it)
+                if !inside {
                     return None;
                 }
             }
@@ -332,7 +333,7 @@ impl GridDef {
         }
         let cell = geo::geohash_cell(lat, lon, self.precision);
         if let Some([top, left, bottom, right]) = self.bounds {
-            if !in_bounds(lat, lon, top, left, bottom, right) {
+            if !(bottom < lat && lat < top && left < lon && lon < right) {
                 let (min_lat, max_lat, min_lon, max_lon) = geo::geohash_rect(cell, self.precision);
                 // (cells that only touch the box are left out, as in Elasticsearch)
                 let inside = bottom < max_lat
@@ -392,10 +393,7 @@ impl GridDef {
                 if seen.len() as u64 > MAX_SHAPE_CELLS {
                     return Err(too_many());
                 }
-                let mut ring: Vec<(f64, f64)> = c.boundary().iter().map(|p| (p.lng(), p.lat())).collect();
-                ring.push(ring[0]);
-                let r = vec![vec![ring]];
-                if !meets(&r) {
+                if !meets(&geo::hex_rings(c)) {
                     continue;
                 }
                 let centre = h3o::LatLng::from(c);

@@ -259,6 +259,8 @@ struct Inner {
     leader: Option<String>,
     /// a follower: it has all that its leader said was decided, in the last message of the leader
     has_all: bool,
+    /// when a leader was last heard
+    led: Option<Instant>,
     commit: u64,
     applied: u64,
     deadline: Instant,
@@ -329,6 +331,9 @@ pub struct Raft {
 /// elsewhere.
 const LEADERLESS: Duration = Duration::from_secs(3);
 const HEARTBEAT: Duration = Duration::from_millis(150);
+/// Who heard a leader so lately wants no other one ([`Raft::on_prevote`]). Several heartbeats, and less than the shortest
+/// election timeout: when a leader is gone, those who heard it a moment later than others hold nobody up.
+const LED_NOW: Duration = Duration::from_millis(750);
 /// A message of so many bytes may take longer to arrive than a follower waits for its leader.
 const LONG: usize = 1 << 20;
 
@@ -467,6 +472,7 @@ impl Raft {
                 role: Role::Follower,
                 leader: None,
                 has_all: false,
+                led: None,
                 commit: applied,
                 applied,
                 deadline: Instant::now() + election_timeout(),
@@ -725,10 +731,79 @@ impl Raft {
             };
             match role {
                 Role::Leader => self.broadcast(),
-                _ if expired => self.campaign(),
+                _ if expired => self.stand(),
                 _ => {}
             }
             self.apply_committed();
+        }
+    }
+
+    /// Asks the other voters `what` and counts those for whom `grants` says yes to the answer (none: the peer does not
+    /// know the question). Whether they are a majority with this node, before its deadline and while `waits`.
+    fn ask(
+        self: &Arc<Self>,
+        what: &'static str,
+        req: J,
+        grants: impl Fn(&mut Inner, Option<&J>) -> bool + Copy + Send + 'static,
+        waits: impl Fn(&Inner) -> bool,
+    ) -> bool {
+        let (tx, votes) = rdb_common::sync::mpsc::channel();
+        for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
+            let (me, addr, req, tx) = (self.clone(), addr.clone(), req.clone(), tx.clone());
+            rdb_common::thread::spawn(move || {
+                let answer = match me.rpc_or_status(&addr, what, &req) {
+                    Ok(r) => Some(Some(r)),
+                    Err(Some(400..=499)) => Some(None),
+                    Err(_) => None,
+                };
+                let granted = answer.is_some_and(|r| {
+                    let mut i = me.lock();
+                    let rt = r.as_ref().and_then(|r| r["term"].as_u64()).unwrap_or(0);
+                    if rt > i.p.term {
+                        me.step_down(&mut i, rt);
+                        return false;
+                    }
+                    grants(&mut i, r.as_ref())
+                });
+                let _ = tx.send(granted);
+            });
+        }
+        drop(tx);
+        // (a majority decides: a voter that hangs is not waited for)
+        let end = self.lock().deadline;
+        let mut n = 1;
+        while n < self.quorum() && Instant::now() < end {
+            match votes.recv_timeout(Duration::from_millis(50)) {
+                Ok(granted) => n += usize::from(granted),
+                Err(rdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                // (another node won meanwhile: there is nothing to wait for)
+                Err(_) if !waits(&self.lock()) => break,
+                Err(_) => {}
+            }
+        }
+        n >= self.quorum()
+    }
+
+    /// Stands for election if a majority would vote for it. A node that was cut off, or stood still, hears here that the
+    /// others have a leader: a new term of its own would depose that one (Raft §9.6; Elasticsearch's `PreVoteCollector`).
+    fn stand(self: &Arc<Self>) {
+        let (term, req) = {
+            let mut i = self.lock();
+            if i.role == Role::Leader || Instant::now() <= i.deadline {
+                return;
+            }
+            i.leader = None;
+            i.deadline = Instant::now() + election_timeout();
+            let li = i.last_index();
+            let lt = i.term_at(li).unwrap_or(0);
+            let req = json!({"term": i.p.term + 1, "candidate": self.id, "last_index": li, "last_term": lt});
+            (i.p.term, req)
+        };
+        let waits = move |i: &Inner| i.leader.is_none() && i.p.term == term;
+        // (a master of version 1.3.2 or older knows only the vote itself: it is asked for that, as before)
+        let grants = |_: &mut Inner, r: Option<&J>| r.is_none_or(|r| r["granted"] == true);
+        if self.ask("prevote", req, grants, waits) && waits(&self.lock()) {
+            self.campaign();
         }
     }
 
@@ -748,40 +823,10 @@ impl Raft {
             (i.p.term, li, i.term_at(li).unwrap_or(0))
         };
         let req = json!({"term": term, "candidate": self.id, "last_index": li, "last_term": lt});
-        let (tx, votes) = rdb_common::sync::mpsc::channel();
-        for (_, addr) in self.peers.iter().filter(|p| p.0 != self.id) {
-            let addr = addr.clone();
-            let me = self.clone();
-            let req = req.clone();
-            let tx = tx.clone();
-            rdb_common::thread::spawn(move || {
-                let mut granted = false;
-                if let Some(r) = me.rpc(&addr, "vote", &req) {
-                    let rt = r["term"].as_u64().unwrap_or(0);
-                    let mut i = me.lock();
-                    if rt > i.p.term {
-                        me.step_down(&mut i, rt);
-                    } else {
-                        granted = r["granted"].as_bool() == Some(true) && i.role == Role::Candidate && i.p.term == term;
-                    }
-                }
-                let _ = tx.send(granted);
-            });
-        }
-        drop(tx);
-        // (a majority decides: a voter that hangs is not waited for)
-        let end = self.lock().deadline;
-        let mut n = 1;
-        while n < self.quorum() && Instant::now() < end {
-            match votes.recv_timeout(Duration::from_millis(50)) {
-                Ok(granted) => n += usize::from(granted),
-                Err(rdb_common::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                // (another node won meanwhile: there is nothing to wait for)
-                Err(_) if self.lock().role != Role::Candidate => break,
-                Err(_) => {}
-            }
-        }
-        let won = n >= self.quorum();
+        let grants = move |i: &mut Inner, r: Option<&J>| {
+            r.is_some_and(|r| r["granted"] == true) && i.role == Role::Candidate && i.p.term == term
+        };
+        let won = self.ask("vote", req, grants, |i| i.role == Role::Candidate);
         let mut i = self.lock();
         if won && i.role == Role::Candidate && i.p.term == term {
             // an empty entry of the current term: commits entries of previous terms (Raft §5.4.2)
@@ -1046,13 +1091,22 @@ impl Raft {
     }
 
     fn rpc(&self, addr: &str, what: &str, body: &impl Serialize) -> Option<J> {
-        let body = serde_json::to_string(body).ok()?;
+        self.rpc_or_status(addr, what, body).ok()
+    }
+
+    /// [`Raft::rpc`]; the error is the status of the answer, if there was one.
+    fn rpc_or_status(&self, addr: &str, what: &str, body: &impl Serialize) -> Result<J, Option<u16>> {
+        let body = serde_json::to_string(body).map_err(|_| None)?;
         let r = self
             .request(addr, what)
             .timeout(time_for(body.len()))
             .send_string(&body)
-            .ok()?;
-        serde_json::from_str(&r.into_string().ok()?).ok()
+            .map_err(|e| match e {
+                ureq::Error::Status(code, _) => Some(code),
+                ureq::Error::Transport(_) => None,
+            })?;
+        let text = r.into_string().map_err(|_| None)?;
+        serde_json::from_str(&text).map_err(|_| None)
     }
 
     /// Sends an [`Append`]. The text of a snapshot goes out as it is: one for each master, beside the one that is kept,
@@ -1083,6 +1137,31 @@ impl Raft {
 
     // ------------------------------------------------------------ RPC handlers
 
+    /// Whether this node would vote for the candidate, which has not begun a term yet. Nothing changes here. Who has a
+    /// leader wants no other.
+    pub fn on_prevote(&self, req: &J) -> J {
+        let term = req["term"].as_u64().unwrap_or(0);
+        let i = self.lock();
+        let led = match i.role {
+            Role::Leader => self.answered(&i) >= self.quorum(),
+            _ => i.led.is_some_and(|t| t.elapsed() < LED_NOW),
+        };
+        let granted = !led && self.may_lead(&i, req) && term > i.p.term;
+        json!({"term": i.p.term, "granted": granted})
+    }
+
+    /// Whether the candidate is a configured voter, and its log at least as up-to-date as the one here (Raft §5.4.1).
+    fn may_lead(&self, i: &Inner, req: &J) -> bool {
+        let li = i.last_index();
+        let own = (i.term_at(li).unwrap_or(0), li);
+        let of = |k: &str| req[k].as_u64().unwrap_or(0);
+        let known = self
+            .peers
+            .iter()
+            .any(|p| Some(p.0.as_str()) == req["candidate"].as_str());
+        known && (of("last_term"), of("last_index")) >= own
+    }
+
     pub fn on_vote(&self, req: &J) -> J {
         let term = req["term"].as_u64().unwrap_or(0);
         let cand = req["candidate"].as_str().unwrap_or("");
@@ -1094,14 +1173,8 @@ impl Raft {
         if term > i.p.term {
             i.enter_term(term);
         }
-        let li = i.last_index();
-        let lt = i.term_at(li).unwrap_or(0);
-        // election restriction (Raft §5.4.1): the candidate's log must be at least as up-to-date
-        let up_to_date = (
-            req["last_term"].as_u64().unwrap_or(0),
-            req["last_index"].as_u64().unwrap_or(0),
-        ) >= (lt, li);
-        let mut granted = term == i.p.term && up_to_date && i.p.voted_for.as_deref().is_none_or(|v| v == cand);
+        let mut granted =
+            term == i.p.term && self.may_lead(&i, req) && i.p.voted_for.as_deref().is_none_or(|v| v == cand);
         if granted && i.p.voted_for.is_none() {
             i.p.voted_for = Some(cand.to_string());
             i.dirty = true;
@@ -1139,6 +1212,7 @@ impl Raft {
         // same term: a candidate (or a deposed leader) recognises the leader; its vote of this term stays
         i.role = Role::Follower;
         i.leader = Some(req.leader);
+        i.led = Some(Instant::now());
         i.deadline = Instant::now() + election_timeout();
         // "could not persist": nothing is acknowledged and the leader keeps its position for this node
         let retry = |i: &Inner| json!({"term": i.p.term, "ok": false, "retry": true, "match": i.commit});
@@ -1170,6 +1244,7 @@ impl Raft {
                     i.applied = si;
                 }
                 // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
+                i.led = Some(Instant::now());
                 i.deadline = Instant::now() + election_timeout();
                 i.commit = if keep { i.commit.max(si) } else { si };
             } else if self.persist(&mut i).is_err() {
@@ -1430,6 +1505,68 @@ mod tests {
         r.on_vote(&json!({"term": 2, "candidate": "c", "last_index": 9, "last_term": 2}));
         assert!(!r.in_step(), "a new term without a leader");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Who has a leader, or a newer log, wants no other one; nothing changes by the question.
+    #[test]
+    fn a_vote_is_asked_for_before_a_term_begins() {
+        let (r, _, dir) = node("prevote");
+        append(&r, 3, 0, 0, vec![ent(3, 1)], 1);
+        let ask = |term: u64, candidate: &str, last: (u64, u64)| {
+            let q = json!({"term": term, "candidate": candidate, "last_term": last.0, "last_index": last.1});
+            let a = r.on_prevote(&q);
+            assert_eq!((&a["term"], r.lock().p.term), (&json!(3), 3), "{a}");
+            a["granted"] == true
+        };
+        assert!(!ask(4, "c", (3, 1)), "it hears a leader");
+        assert_eq!(r.leader().unwrap().0, "b");
+        r.lock().led = Instant::now().checked_sub(LED_NOW);
+        assert!(ask(4, "c", (3, 1)));
+        assert!(r.lock().p.voted_for.is_none());
+        for (term, candidate, last) in [(3, "c", (3, 1)), (4, "x", (3, 1)), (4, "c", (3, 0)), (4, "c", (2, 9))] {
+            assert!(!ask(term, candidate, last), "{term} {candidate} {last:?}");
+        }
+        {
+            let mut i = r.lock();
+            i.role = Role::Leader;
+            i.heard.insert("b".into(), Instant::now());
+        }
+        assert!(!ask(4, "c", (3, 1)), "it leads");
+        r.lock().heard.clear();
+        assert!(ask(4, "c", (3, 1)), "nobody answers it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A node that comes back while the others have a leader begins no term; with the word of a majority, and where the
+    /// others know no such question (masters of 1.3.2), it does.
+    #[test]
+    fn a_node_that_returns_leaves_the_leader_alone() {
+        let led = r#"{"term": 1, "granted": false}"#;
+        let stood = |name: &str, one: String, other: String| {
+            let (mut r, _, dir) = node(name);
+            append(&r, 1, 0, 0, vec![ent(1, 1)], 1);
+            (r.peers[1].1, r.peers[2].1) = (one, other);
+            let r = Arc::new(r);
+            r.stand();
+            assert_eq!(r.leader().map(|l| l.0).as_deref(), Some("b"), "its time is not over");
+            r.lock().deadline = Instant::now().checked_sub(Duration::from_millis(1)).unwrap();
+            r.stand();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(r.is_leader() || r.leader().is_none());
+            let term = r.lock().p.term;
+            (term, r.is_leader())
+        };
+        assert_eq!(stood("led", peer("200 OK", led), peer("200 OK", led)), (1, false));
+        assert_eq!(stood("free", voter(), "127.0.0.1:1".into()), (2, true));
+        assert_eq!(stood("lonely", "127.0.0.1:1".into(), "127.0.0.1:1".into()), (1, false));
+        // (one that knows no `prevote` grants no `vote` here either: the term begins, and is lost)
+        assert_eq!(
+            stood("old", peer("404 Not Found", "{}"), "127.0.0.1:1".into()),
+            (2, false)
+        );
+        // a newer term is taken over from the answer: else none of two nodes would ever ask in the right one
+        let later = r#"{"term": 7, "granted": false}"#;
+        assert_eq!(stood("behind", peer("200 OK", later), "127.0.0.1:1".into()), (7, false));
     }
 
     /// Changes go into the journal, not into a new state file, and a restart has them all, up to one that was not
@@ -1805,6 +1942,11 @@ mod tests {
 
     /// A peer that grants every vote.
     fn voter() -> String {
+        peer("200 OK", r#"{"term": 1, "granted": true, "ok": true, "match": 1}"#)
+    }
+
+    /// A peer that answers everything so.
+    fn peer(status: &'static str, body: &'static str) -> String {
         use std::io::{Read, Write};
         let (l, a) = frozen();
         rdb_common::thread::spawn(move || {
@@ -1818,11 +1960,10 @@ mod tests {
                         _ => break,
                     }
                 }
-                let b = r#"{"term": 1, "granted": true, "ok": true, "match": 1}"#;
                 let _ = write!(
                     s,
-                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{b}",
-                    b.len()
+                    "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
                 );
             }
         });

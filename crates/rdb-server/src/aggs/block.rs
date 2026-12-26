@@ -3257,6 +3257,7 @@ impl AutoPlan {
         let Some(f) = ctx.mapping.get(&def.field) else {
             return Ok(None);
         };
+        // (booleans are read row by row: their two values make one bucket)
         if !(f.ty.is_numeric() || matches!(f.ty, FType::Date { .. }))
             || super::scripts::is_computed(f)
             || st.seg.multi.contains_key(&f.col)

@@ -3,8 +3,8 @@ use crate::auth::{self, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
-    api, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot, tasks,
-    tls, util, vectors, ES_VERSION,
+    api, asyncs, cluster, http, ilmrun, index, memgov, merge_policy, objstore, obs, s3, search, snaprestore, snapshot,
+    tasks, tls, util, vectors, ES_VERSION,
 };
 use rdb_common::log::{Level, Module};
 use rdb_common::sync::{Arc, Condvar, Mutex};
@@ -631,6 +631,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         }),
         with_kv: cfg.kv.is_some(),
     });
+    let _ = core.api.me.set(Arc::downgrade(&core.api));
     let mut server = Server {
         core,
         addr: SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -1019,6 +1020,9 @@ impl Server {
         self.core.closed.store(true, Ordering::SeqCst);
         settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));
         settle("tasks", &tasks::running);
+        // (nobody can come for their answers any more)
+        asyncs::clear();
+        settle("async searches", &asyncs::running);
         settle("snapshots and restores", &|| snapshot::in_flight(&self.core.api));
         self.quit.store(true, Ordering::Relaxed);
         if self.clustered {
@@ -1047,6 +1051,7 @@ impl Server {
         index::STRUCTS.reset();
         vectors::clear_fresh();
         tasks::clear();
+        asyncs::clear();
         s3::reset();
         http::set_gzip_pool(None);
         if let Ok(mut c) = search::REQ_CACHE.lock() {

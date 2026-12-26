@@ -1372,17 +1372,27 @@ enum Rel {
     Contains,
 }
 
+/// The place of an expression in the text of the query: where it begins and ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Site(u32, u32);
+
+impl Site {
+    fn of(n: &Node) -> Site {
+        Site(n.at as u32, n.end as u32)
+    }
+}
+
 #[derive(Clone, Debug)]
 enum E {
     Lit(V),
     Col(usize),
-    Fun(Fun, Vec<E>),
+    Fun(Fun, Vec<E>, Site),
     Cmp(&'static str, Box<E>, Box<E>),
     And(Box<E>, Box<E>),
     Or(Box<E>, Box<E>),
     Not(Box<E>),
-    Arith(&'static str, Box<E>, Box<E>, Ty),
-    Neg(Box<E>),
+    Arith(&'static str, Box<E>, Box<E>, Ty, Site),
+    Neg(Box<E>, Site),
     IsNull(Box<E>, bool),
 }
 
@@ -1394,24 +1404,92 @@ struct Col {
 
 /// Warnings ES|QL adds as `Warning` headers when an expression fails and yields null.
 #[derive(Default)]
-struct Warnings(Vec<String>);
+struct Warnings {
+    /// the failures by the expression they are of
+    told: Vec<(Site, String)>,
+    /// the expression a function is called for
+    at: Site,
+}
+
+const ILLEGAL: &str = "java.lang.IllegalArgumentException";
+const ARITHMETIC: &str = "java.lang.ArithmeticException";
+const INVALID: &str = "org.elasticsearch.xpack.esql.core.InvalidArgumentException";
 
 impl Warnings {
-    /// The failures that are told of; one more is not kept, whatever number of rows fails.
+    /// The failures of an expression that are told of; one more is not kept, whatever number of rows fails.
     const MOST: usize = 20;
     /// The characters of a value a warning shows.
     const SHOWN: usize = 1_000;
+    /// The bytes of all the headers: clients and proxies refuse an answer with much more than that.
+    const HEADERS: usize = 32 << 10;
 
     fn add(&mut self, before: &str, value: &str, after: &str) {
-        if self.0.len() < Self::MOST {
+        self.of(ILLEGAL, before, value, after)
+    }
+
+    fn of(&mut self, class: &str, before: &str, value: &str, after: &str) {
+        if self.told.iter().filter(|t| t.0 == self.at).count() < Self::MOST {
             let cut = value
                 .char_indices()
                 .nth(Self::SHOWN)
                 .map_or(value, |(i, _)| &value[..i]);
-            self.0
-                .push(format!("java.lang.IllegalArgumentException: {before}{cut}{after}"));
+            self.told.push((self.at, format!("{class}: {before}{cut}{after}")));
         }
     }
+
+    /// An operator fails: its value is null.
+    fn fails(&mut self, at: Site, class: &str, why: &str) -> V {
+        self.at = at;
+        self.of(class, "", why, "");
+        V::Null
+    }
+
+    /// Those of another part of the query.
+    fn take(&mut self, more: Warnings) {
+        for (at, m) in more.told {
+            if self.told.iter().filter(|t| t.0 == at).count() < Self::MOST {
+                self.told.push((at, m));
+            }
+        }
+    }
+
+    /// The `Warning` headers of an answer: for every expression that failed that it did, and each reason once.
+    fn headers(&self, src: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut sites: Vec<Site> = Vec::new();
+        self.told.iter().for_each(|t| {
+            if !sites.contains(&t.0) {
+                sites.push(t.0)
+            }
+        });
+        let mut size = 0;
+        for site in sites {
+            let (l, c) = line_col(src, site.0 as usize);
+            let of = src.get(site.0 as usize..site.1 as usize).unwrap_or_default();
+            let first =
+                format!("evaluation of [{of}] failed, treating result as null. Only first 20 failures recorded.");
+            let why = self.told.iter().filter(|t| t.0 == site).map(|t| &t.1);
+            for m in std::iter::once(&first).chain(why) {
+                let m = warning_text(&format!("Line {l}:{c}: {m}"));
+                let m = format!("299 Elasticsearch-9.5.7 \"{m}\"");
+                if out.contains(&m) {
+                    continue;
+                }
+                size += m.len();
+                if size > Self::HEADERS {
+                    return out;
+                }
+                out.push(m);
+            }
+        }
+        out
+    }
+}
+
+/// `Math.round` of Java: a half goes up.
+fn java_round(d: f64) -> f64 {
+    let f = d.floor();
+    f + f64::from(d - f >= 0.5)
 }
 
 /// Why a field has no values in ES|QL.
@@ -1522,7 +1600,7 @@ impl<'a> Ctx<'a> {
                 if !t.numeric() && t != Ty::Null {
                     return Err(self.err(n, format!("argument of [{}] must be [numeric, date_period or time_duration], found value [{}] type [{}]", self.text(n), self.text(e), t.name())));
                 }
-                (E::Neg(Box::new(x)), t)
+                (E::Neg(Box::new(x), Site::of(n)), t)
             }
             Ast::Cast(e, to) => {
                 let f = match to.as_str() {
@@ -1603,7 +1681,7 @@ impl<'a> Ctx<'a> {
                         || tb == Ty::UnsignedLong && ta == Ty::Null =>
                     {
                         let t = Ty::UnsignedLong;
-                        (E::Arith(op, Box::new(a), Box::new(b), t), t)
+                        (E::Arith(op, Box::new(a), Box::new(b), t, Site::of(n)), t)
                     }
                     _ => {
                         if !(ta.numeric() || ta == Ty::Null) || !(tb.numeric() || tb == Ty::Null) {
@@ -1626,7 +1704,7 @@ impl<'a> Ctx<'a> {
                         } else {
                             Ty::Integer
                         };
-                        (E::Arith(op, Box::new(a), Box::new(b), t), t)
+                        (E::Arith(op, Box::new(a), Box::new(b), t, Site::of(n)), t)
                     }
                 }
             }
@@ -1662,6 +1740,9 @@ impl<'a> Ctx<'a> {
         let E::Lit(V::S(s)) = &e else { return Ok((e, t)) };
         if !matches!(n.ast, Ast::Str(_)) {
             return Ok((e, t));
+        }
+        if other.instant() {
+            without_zone("a date as a text")?;
         }
         let (v, name) = match other {
             Ty::Datetime | Ty::DateNanos => (
@@ -1782,6 +1863,9 @@ impl<'a> Ctx<'a> {
                 if !(t.string() || t.numeric() || matches!(t, Ty::Datetime | Ty::DateNanos | Ty::Null)) {
                     return Err(self.type_err(n, "", &a, t, "date_nanos or datetime or numeric or string"));
                 }
+                if t.string() {
+                    without_zone("[to_datetime] of a text")?;
+                }
                 Ty::Datetime
             }
             Fun::ToIp => {
@@ -1822,9 +1906,12 @@ impl<'a> Ctx<'a> {
                 Ty::Geohash | Ty::Geotile | Ty::Geohex | Ty::Datetime | Ty::DateNanos | Ty::Ip | Ty::Version
             )
         {
-            return Ok((E::Fun(Fun::CellString(t), vec![x]), out));
+            if t.instant() {
+                without_zone("[to_string] of a date")?;
+            }
+            return Ok((E::Fun(Fun::CellString(t), vec![x], Site::of(n)), out));
         }
-        Ok((E::Fun(f, vec![x]), out))
+        Ok((E::Fun(f, vec![x], Site::of(n)), out))
     }
 
     fn call(&self, n: &Node, name: &str, args: Vec<(E, Ty, Node)>) -> EsResult<(E, Ty)> {
@@ -1864,7 +1951,7 @@ impl<'a> Ctx<'a> {
                     }
                 }
                 Ok((
-                    E::Fun(Fun::StDistance, args.into_iter().map(|a| a.0).collect()),
+                    E::Fun(Fun::StDistance, args.into_iter().map(|a| a.0).collect(), Site::of(n)),
                     Ty::Double,
                 ))
             }
@@ -1888,7 +1975,7 @@ impl<'a> Ctx<'a> {
                     _ => Rel::Contains,
                 };
                 Ok((
-                    E::Fun(Fun::StRel(rel), args.into_iter().map(|a| a.0).collect()),
+                    E::Fun(Fun::StRel(rel), args.into_iter().map(|a| a.0).collect(), Site::of(n)),
                     Ty::Boolean,
                 ))
             }
@@ -1914,7 +2001,7 @@ impl<'a> Ctx<'a> {
                 } else {
                     (Fun::StGeotile, Ty::Geotile)
                 };
-                Ok((E::Fun(f, args.into_iter().map(|a| a.0).collect()), t))
+                Ok((E::Fun(f, args.into_iter().map(|a| a.0).collect(), Site::of(n)), t))
             }
             "st_envelope" => {
                 self.arity(n, &args, 1, 1)?;
@@ -1929,7 +2016,7 @@ impl<'a> Ctx<'a> {
                     ));
                 }
                 Ok((
-                    E::Fun(Fun::StEnvelope, args.into_iter().map(|a| a.0).collect()),
+                    E::Fun(Fun::StEnvelope, args.into_iter().map(|a| a.0).collect(), Site::of(n)),
                     Ty::GeoShape,
                 ))
             }
@@ -1950,7 +2037,10 @@ impl<'a> Ctx<'a> {
                     return Err(self.type_err(n, "second ", a1, *t1, "numeric"));
                 }
                 let ty = *t;
-                Ok((E::Fun(Fun::StSimplify, args.into_iter().map(|a| a.0).collect()), ty))
+                Ok((
+                    E::Fun(Fun::StSimplify, args.into_iter().map(|a| a.0).collect(), Site::of(n)),
+                    ty,
+                ))
             }
             "st_x" | "st_y" => {
                 self.arity(n, &args, 1, 1)?;
@@ -1959,7 +2049,10 @@ impl<'a> Ctx<'a> {
                     return Err(self.type_err(n, "", a, *t, "cartesian_point or geo_point"));
                 }
                 let f = if name == "st_x" { Fun::StX } else { Fun::StY };
-                Ok((E::Fun(f, args.into_iter().map(|a| a.0).collect()), Ty::Double))
+                Ok((
+                    E::Fun(f, args.into_iter().map(|a| a.0).collect(), Site::of(n)),
+                    Ty::Double,
+                ))
             }
             _ => Err(function_error(
                 self.src,
@@ -2003,12 +2096,15 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
             (V::B(false), V::B(false)) => V::B(false),
             _ => V::Null,
         },
-        E::Neg(x) => match eval(x, row, w) {
-            V::I(i) => i.checked_neg().map_or(V::Null, V::I),
+        E::Neg(x, at) => match eval(x, row, w) {
+            V::I(i) => match i.checked_neg() {
+                Some(i) => V::I(i),
+                None => w.fails(*at, ARITHMETIC, "long overflow"),
+            },
             V::D(d) => V::D(-d),
             _ => V::Null,
         },
-        E::Arith(op, a, b, t) => {
+        E::Arith(op, a, b, t, at) => {
             let (x, y) = (eval(a, row, w), eval(b, row, w));
             if x.is_null() || y.is_null() {
                 return V::Null;
@@ -2024,11 +2120,17 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                 };
                 if r.is_finite() {
                     V::D(r)
+                } else if y == 0.0 && matches!(*op, "/" | "%") {
+                    w.fails(*at, ARITHMETIC, "/ by zero")
                 } else {
-                    V::Null
+                    let r = crate::util_fmt::java_double_string(r);
+                    w.fails(*at, ARITHMETIC, &format!("not a finite double number: {r}"))
                 }
             } else {
                 let (V::I(x), V::I(y)) = (x, y) else { return V::Null };
+                if y == 0 && matches!(*op, "/" | "%") {
+                    return w.fails(*at, ARITHMETIC, "/ by zero");
+                }
                 let r = match *op {
                     "+" => x.checked_add(y),
                     "-" => x.checked_sub(y),
@@ -2037,14 +2139,23 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                     _ => x.checked_rem(y),
                 };
                 match r {
-                    Some(r) if *t == Ty::UnsignedLong && r < 0 => V::Null,
                     Some(r)
-                        if matches!(t, Ty::Long | Ty::UnsignedLong)
-                            || (r >= i32::MIN as i64 && r <= i32::MAX as i64) =>
+                        if match t {
+                            Ty::Long => true,
+                            Ty::UnsignedLong => r >= 0,
+                            _ => i32::try_from(r).is_ok(),
+                        } =>
                     {
                         V::I(r)
                     }
-                    _ => V::Null,
+                    _ => {
+                        let what = match t {
+                            Ty::Long => "long overflow",
+                            Ty::UnsignedLong => "unsigned_long overflow",
+                            _ => "integer overflow",
+                        };
+                        w.fails(*at, ARITHMETIC, what)
+                    }
                 }
             }
         }
@@ -2078,8 +2189,9 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                 _ => ord != Less,
             })
         }
-        E::Fun(f, args) => {
+        E::Fun(f, args, at) => {
             let vals: Vec<V> = args.iter().map(|a| eval(a, row, w)).collect();
+            w.at = *at;
             call(*f, &vals, w)
         }
     }
@@ -2196,24 +2308,52 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
             V::I(i) => V::D(*i as f64),
             V::D(d) => V::D(*d),
             V::B(b) => V::D(if *b { 1.0 } else { 0.0 }),
-            V::S(s) => s.trim().parse().map(V::D).unwrap_or(V::Null),
+            V::S(s) => match s.trim().parse() {
+                Ok(d) => V::D(d),
+                Err(_) => {
+                    w.of(INVALID, "Cannot parse number [", s, "]");
+                    V::Null
+                }
+            },
             _ => V::Null,
         },
         Fun::ToLong | Fun::ToInteger => {
+            let long = f == Fun::ToLong;
+            let within = |d: f64| match long {
+                // (2^63 itself is out of it)
+                true => (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&d),
+                false => (i32::MIN as f64..=i32::MAX as f64).contains(&d),
+            };
+            let number = |d: f64| {
+                let r = java_round(d);
+                (within(d) && within(r)).then_some(r as i64)
+            };
             let v = match &a[0] {
                 V::I(i) => Some(*i),
-                V::D(d) if d.is_finite() => Some(d.round() as i64),
+                V::D(d) => number(*d),
                 V::B(b) => Some(*b as i64),
-                V::S(s) => s
-                    .trim()
-                    .parse::<i64>()
-                    .ok()
-                    .or_else(|| s.trim().parse::<f64>().ok().map(|d| d.round() as i64)),
-                _ => None,
+                V::S(s) => match s.trim().parse::<i64>() {
+                    Ok(i) => Some(i),
+                    Err(_) => s.trim().parse::<f64>().ok().and_then(number),
+                },
+                _ => return V::Null,
             };
             match v {
-                Some(i) if f == Fun::ToLong || (i >= i32::MIN as i64 && i <= i32::MAX as i64) => V::I(i),
-                _ => V::Null,
+                Some(i) if long || i32::try_from(i).is_ok() => V::I(i),
+                _ => {
+                    let given = match &a[0] {
+                        V::S(s) => {
+                            w.of(INVALID, "Cannot parse number [", s, "]");
+                            return V::Null;
+                        }
+                        V::D(d) => crate::util_fmt::java_double_string(*d),
+                        V::I(i) => i.to_string(),
+                        _ => String::new(),
+                    };
+                    let of = if long { "long" } else { "integer" };
+                    w.of(INVALID, "[", &given, &format!("] out of [{of}] range"));
+                    V::Null
+                }
             }
         }
         Fun::ToBoolean => match &a[0] {
@@ -2455,40 +2595,44 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
 
 // ---------------------------------------------------------------- pushdown
 
-/// Constant folding: a function or operator whose arguments are all literals is evaluated once.
-fn fold(e: E) -> E {
+/// Constant folding: a function or operator whose arguments are all literals is evaluated once, and `w` told why it failed
+/// if it did: it is null then, and no row evaluates it again.
+fn fold(e: E, w: &mut Warnings) -> E {
     let lit = |e: &E| matches!(e, E::Lit(_));
-    let mut w = Warnings::default();
     match e {
-        E::Fun(f, args) => {
-            let args: Vec<E> = args.into_iter().map(fold).collect();
-            if args.iter().all(lit) {
-                E::Lit(eval(&E::Fun(f, args), &[], &mut w))
+        E::Fun(f, args, at) => {
+            let args: Vec<E> = args.into_iter().map(|a| fold(a, w)).collect();
+            let all = args.iter().all(lit);
+            let e = E::Fun(f, args, at);
+            if all {
+                E::Lit(eval(&e, &[], w))
             } else {
-                E::Fun(f, args)
+                e
             }
         }
-        E::Cmp(op, a, b) => E::Cmp(op, Box::new(fold(*a)), Box::new(fold(*b))),
-        E::And(a, b) => E::And(Box::new(fold(*a)), Box::new(fold(*b))),
-        E::Or(a, b) => E::Or(Box::new(fold(*a)), Box::new(fold(*b))),
-        E::Not(a) => E::Not(Box::new(fold(*a))),
-        E::Neg(a) => {
-            let a = fold(*a);
-            if lit(&a) {
-                E::Lit(eval(&E::Neg(Box::new(a)), &[], &mut w))
-            } else {
-                E::Neg(Box::new(a))
+        E::Cmp(op, a, b) => match (fold(*a, w), fold(*b, w)) {
+            // (whatever the other side is)
+            (E::Lit(V::Null), _) | (_, E::Lit(V::Null)) => E::Lit(V::Null),
+            (a, b) => E::Cmp(op, Box::new(a), Box::new(b)),
+        },
+        E::And(a, b) => E::And(Box::new(fold(*a, w)), Box::new(fold(*b, w))),
+        E::Or(a, b) => E::Or(Box::new(fold(*a, w)), Box::new(fold(*b, w))),
+        E::Not(a) => E::Not(Box::new(fold(*a, w))),
+        E::Neg(a, at) => {
+            let e = E::Neg(Box::new(fold(*a, w)), at);
+            match &e {
+                E::Neg(a, _) if lit(a) => E::Lit(eval(&e, &[], w)),
+                _ => e,
             }
         }
-        E::Arith(op, a, b, t) => {
-            let (a, b) = (fold(*a), fold(*b));
-            if lit(&a) && lit(&b) {
-                E::Lit(eval(&E::Arith(op, Box::new(a), Box::new(b), t), &[], &mut w))
-            } else {
-                E::Arith(op, Box::new(a), Box::new(b), t)
+        E::Arith(op, a, b, t, at) => {
+            let e = E::Arith(op, Box::new(fold(*a, w)), Box::new(fold(*b, w)), t, at);
+            match &e {
+                E::Arith(_, a, b, ..) if lit(a) && lit(b) => E::Lit(eval(&e, &[], w)),
+                _ => e,
             }
         }
-        E::IsNull(a, n) => E::IsNull(Box::new(fold(*a)), n),
+        E::IsNull(a, n) => E::IsNull(Box::new(fold(*a, w)), n),
         other => other,
     }
 }
@@ -2522,13 +2666,13 @@ impl Origins {
         match e {
             E::Lit(v) => E::Lit(v.copy()),
             E::Col(i) => E::Col(self.now[*i]),
-            E::Fun(f, a) => E::Fun(*f, a.iter().map(|x| self.placed(x)).collect()),
+            E::Fun(f, a, at) => E::Fun(*f, a.iter().map(|x| self.placed(x)).collect(), *at),
             E::Cmp(op, a, b) => E::Cmp(op, one(a), one(b)),
             E::And(a, b) => E::And(one(a), one(b)),
             E::Or(a, b) => E::Or(one(a), one(b)),
             E::Not(a) => E::Not(one(a)),
-            E::Neg(a) => E::Neg(one(a)),
-            E::Arith(op, a, b, t) => E::Arith(op, one(a), one(b), *t),
+            E::Neg(a, at) => E::Neg(one(a), *at),
+            E::Arith(op, a, b, t, at) => E::Arith(op, one(a), one(b), *t, *at),
             E::IsNull(a, n) => E::IsNull(one(a), *n),
         }
     }
@@ -2570,13 +2714,13 @@ fn inline_in(e: &E, origins: &[Origin], field: &dyn Fn(usize) -> Option<E>, left
             Origin::Expr(x) => inline_in(x, origins, field, left)?,
             Origin::Field(_) => field(*i)?,
         },
-        E::Fun(f, a) => E::Fun(*f, all(a)?),
+        E::Fun(f, a, at) => E::Fun(*f, all(a)?, *at),
         E::Cmp(op, a, b) => E::Cmp(op, one(a)?, one(b)?),
         E::And(a, b) => E::And(one(a)?, one(b)?),
         E::Or(a, b) => E::Or(one(a)?, one(b)?),
         E::Not(a) => E::Not(one(a)?),
-        E::Neg(a) => E::Neg(one(a)?),
-        E::Arith(op, a, b, t) => E::Arith(op, one(a)?, one(b)?, *t),
+        E::Neg(a, at) => E::Neg(one(a)?, *at),
+        E::Arith(op, a, b, t, at) => E::Arith(op, one(a)?, one(b)?, *t, *at),
         E::IsNull(a, n) => E::IsNull(one(a)?, *n),
         E::Lit(v) => E::Lit(v.clone()),
     })
@@ -2615,7 +2759,7 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
         }
     };
     match e {
-        E::Fun(Fun::StRel(rel), a) => {
+        E::Fun(Fun::StRel(rel), a, _) => {
             let (f, shape) = match (&a[0], &a[1]) {
                 (x, E::Lit(v)) if field(x).is_some() => (field(x)?, v.clone()),
                 (E::Lit(v), y) if field(y).is_some() && matches!(rel, Rel::Intersects | Rel::Disjoint) => {
@@ -2644,8 +2788,8 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
         E::Cmp(op, l, r) => {
             // ST_DISTANCE(field, point) <op> number, either way round
             let (d, num, op) = match (&**l, &**r) {
-                (E::Fun(Fun::StDistance, a), E::Lit(v)) => (a, v.f64()?, *op),
-                (E::Lit(v), E::Fun(Fun::StDistance, a)) => (
+                (E::Fun(Fun::StDistance, a, _), E::Lit(v)) => (a, v.f64()?, *op),
+                (E::Lit(v), E::Fun(Fun::StDistance, a, _)) => (
                     a,
                     v.f64()?,
                     match *op {
@@ -2656,8 +2800,8 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                         o => o,
                     },
                 ),
-                (E::Fun(g @ (Fun::StGeohash | Fun::StGeotile), a), E::Lit(V::Cell(c)))
-                | (E::Lit(V::Cell(c)), E::Fun(g @ (Fun::StGeohash | Fun::StGeotile), a))
+                (E::Fun(g @ (Fun::StGeohash | Fun::StGeotile), a, _), E::Lit(V::Cell(c)))
+                | (E::Lit(V::Cell(c)), E::Fun(g @ (Fun::StGeohash | Fun::StGeotile), a, _))
                     if *op == "==" && a.len() == 2 =>
                 {
                     let f = field(&a[0])?;
@@ -2941,6 +3085,8 @@ struct Plan {
     /// the index to read and the fields to load, or none for `ROW`
     source: Option<(String, Vec<(String, Ty)>)>,
     row: Vec<V>,
+    /// what failed in the making of the row
+    warned: Warnings,
     filter: Vec<J>,
     steps: Vec<Step>,
     cols: Vec<Col>,
@@ -2957,12 +3103,12 @@ impl Plan {
             match e {
                 E::Lit(_) => {}
                 E::Col(i) => used[*i] = true,
-                E::Fun(_, a) => a.iter().for_each(|x| mark(x, used)),
-                E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => {
+                E::Fun(_, a, _) => a.iter().for_each(|x| mark(x, used)),
+                E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, ..) => {
                     mark(a, used);
                     mark(b, used);
                 }
-                E::Not(a) | E::Neg(a) | E::IsNull(a, _) => mark(a, used),
+                E::Not(a) | E::Neg(a, _) | E::IsNull(a, _) => mark(a, used),
             }
         }
         // the columns that go into each step
@@ -3125,11 +3271,25 @@ const READ_ELSEWHERE: [&str; 6] = [
     "shape",
 ];
 
+fn has_values(srv: &Server, index: &str, field: &str) -> EsResult<bool> {
+    let q = json!({"query": {"exists": {"field": field}}, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+    let (status, r) = srv.call(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(index)),
+        vec![],
+        &q,
+    );
+    Ok(status >= 400 || crate::join::whole(r)?["hits"]["total"]["value"] != 0)
+}
+
 fn not_read(name: &str, declared: &str) -> EsError {
     unsupported(format!("field [{name}] of type [{declared}]"))
 }
 
 fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsResult<Plan> {
+    // what failed in the constants of the query
+    let failed = std::cell::RefCell::new(Warnings::default());
+    let fold = |e: E| fold(e, &mut failed.borrow_mut());
     let mut missing = Missing::new();
     let mut it = cmds.into_iter();
     let mut cols: Vec<Col>;
@@ -3137,6 +3297,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
     let mut p = Plan {
         source: None,
         row: vec![],
+        warned: Warnings::default(),
         filter: extra_filter.into_iter().collect(),
         steps: vec![],
         cols: vec![],
@@ -3156,10 +3317,9 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
         Some(Cmd::Row(fields)) => {
             cols = vec![];
             let cx = Ctx { src, missing: &missing };
-            let mut w = Warnings::default();
             for f in fields {
                 let (e, t) = cx.compile(&f.expr, &cols)?;
-                let v = eval(&fold(e), &p.row, &mut w);
+                let v = eval(&fold(e), &p.row, &mut p.warned);
                 let name = f.name.unwrap_or_else(|| cx.text(&f.expr).to_string());
                 if let Some(i) = cols.iter().position(|c| c.name == name) {
                     cols.remove(i);
@@ -3465,6 +3625,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
         .push(Step::Limit(if limited { MAX_LIMIT } else { DEFAULT_LIMIT }));
     p.cols = cols;
     p.missing = missing;
+    p.warned.take(failed.into_inner());
     Ok(p)
 }
 
@@ -3602,6 +3763,12 @@ impl<'a> Exec<'a> {
                 (self.done, self.refused) = (true, Some(e));
                 return;
             }
+        }
+        // (nobody waits for the answer any more; it is a question to the system)
+        if self.pushed.is_multiple_of(4096) && rdb_common::holders::is_over() {
+            let e = EsError::new(400, crate::memgov::CANCELLED, "the client of the query is gone");
+            (self.done, self.refused) = (true, Some(e));
+            return;
         }
         let stop = self.blocking();
         for i in 0..stop {
@@ -3748,8 +3915,7 @@ impl<'a> Exec<'a> {
                         ex.push(r);
                     }
                     let (r, w, _) = ex.finish()?;
-                    self.w.0.extend(w.0);
-                    self.w.0.truncate(Warnings::MOST);
+                    self.w.take(w);
                     let _ = (aggs, groups);
                     rows = r;
                 }
@@ -3771,9 +3937,9 @@ fn held(e: &E) -> usize {
         + match e {
             E::Lit(v) => v.heap(),
             E::Col(_) => 0,
-            E::Fun(_, a) => a.iter().map(held).sum(),
-            E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _) => held(a) + held(b),
-            E::Not(a) | E::Neg(a) | E::IsNull(a, _) => held(a),
+            E::Fun(_, a, _) => a.iter().map(held).sum(),
+            E::Cmp(_, a, b) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, ..) => held(a) + held(b),
+            E::Not(a) | E::Neg(a, _) | E::IsNull(a, _) => held(a),
         }
 }
 
@@ -3949,11 +4115,26 @@ fn shape_of_source(v: &J) -> Option<Shape> {
     })
 }
 
+thread_local! {
+    /// The time zone of the query, when it is not that of UTC.
+    static ZONE: std::cell::RefCell<Option<crate::tz::Zone>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An error where a text is read as a date or a date made a text: which zone holds there is not known here.
+fn without_zone(what: &str) -> EsResult<()> {
+    match ZONE.with_borrow(|z| z.is_some()) {
+        true => Err(unsupported(format!("{what} with a [time_zone] other than UTC"))),
+        false => Ok(()),
+    }
+}
+
 /// How the values of a type that keeps them in another form are written.
 fn written(ty: Ty) -> Option<fn(&V) -> String> {
     fn date(v: &V, format: &str) -> String {
         let V::I(ms) = v else { return String::new() };
-        crate::datemath::format_date(Some(format), *ms, &crate::tz::Zone::UTC)
+        ZONE.with_borrow(|z| {
+            crate::datemath::format_date(Some(format), *ms, z.as_ref().unwrap_or(&crate::tz::Zone::UTC))
+        })
     }
     fn text(v: &V, of: fn(&str) -> String) -> String {
         let V::S(k) = v else { return String::new() };
@@ -4031,12 +4212,29 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             .map_err(|e| EsError::x_content(format!("Failed to parse request body: {e}")))?
     };
     let o = body.as_object().cloned().unwrap_or_default();
+    let mut zone = None;
     for (k, v) in &o {
         match k.as_str() {
             "query" | "columnar" | "filter" | "locale" | "include_ccs_metadata" | "include_execution_metadata" => {}
             "profile" if v == &J::Bool(false) => {}
             "params" if v.as_array().is_some_and(|a| a.is_empty()) => {}
-            "profile" | "params" | "tables" | "time_zone" => {
+            "time_zone" => {
+                let name = v.as_str().unwrap_or_default();
+                zone = Some(
+                    crate::tz::Zone::parse(name)
+                        .ok_or_else(|| EsError::illegal(format!("Invalid time zone [{name}]")))?,
+                );
+            }
+            "settings" if v.is_object() => {
+                for (name, v) in v.as_object().into_iter().flatten() {
+                    match name.as_str() {
+                        // (says of the columns of BUCKET how wide it is)
+                        "column_metadata" if v.is_boolean() => {}
+                        _ => return Err(EsError::x_content(format!("Unknown setting [{name}] under [settings]"))),
+                    }
+                }
+            }
+            "profile" | "params" | "tables" => {
                 return Err(unsupported(format!(
                     "request option [{k}] is not supported by this server"
                 )))
@@ -4062,6 +4260,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
         )));
     }
     let columnar = o.get("columnar").and_then(|c| c.as_bool()).unwrap_or(false);
+    let _zone = crate::util::lend(&ZONE, zone.filter(|z| *z != crate::tz::Zone::UTC));
     let start = now_ms();
     let t0 = std::time::Instant::now();
     let cmds = Parser {
@@ -4079,17 +4278,23 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let c_exec = crate::obs::clock(&trace);
     // the fields nothing looks at are not read: neither what they have nor how many values matters
     let used = p.used();
-    if let Some((_, fields)) = &mut p.source {
+    if let Some((index, fields)) = &mut p.source {
         for (i, (name, ty)) in fields.iter_mut().enumerate() {
             if !used.get(i).copied().unwrap_or(false) {
                 *ty = Ty::Unsupported;
             } else if let Some(Lacks::Here(t)) = p.missing.get(name) {
-                return Err(not_read(name, t));
+                // (a field that no document has a value of is read all the same)
+                if has_values(srv, index, name)? {
+                    return Err(not_read(name, t));
+                }
+                *ty = Ty::Unsupported;
             }
         }
     }
+    let warned = std::mem::take(&mut p.warned);
     let p = p;
     let mut ex = Exec::new(&p.steps);
+    ex.w.take(warned);
     let mut documents = 0u64;
     let mut values = 0u64;
     let mut blocked = None;
@@ -4196,18 +4401,26 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
         None => ex.finish()?,
     };
     let took = t0.elapsed();
-    let columns: Vec<J> = p
-        .cols
-        .iter()
-        .map(|c| json!({"name": c.name, "type": c.ty.column()}))
+    let column = |c: &Col| {
+        let ty = match p.missing.get(&c.name) {
+            Some(Lacks::Here(t)) if c.ty == Ty::Unsupported => t,
+            _ => c.ty.column(),
+        };
+        json!({"name": c.name, "type": ty})
+    };
+    let drop_null = req.flag("drop_null_columns");
+    let shown: Vec<usize> = (0..p.cols.len())
+        .filter(|&i| !drop_null || rows.iter().any(|r| !r[i].is_null()))
         .collect();
+    let columns: Vec<J> = shown.iter().map(|&i| column(&p.cols[i])).collect();
     let values_json: Vec<J> = if columnar {
-        (0..p.cols.len())
-            .map(|i| J::Array(rows.iter().map(|r| render(&r[i], p.cols[i].ty)).collect()))
+        shown
+            .iter()
+            .map(|&i| J::Array(rows.iter().map(|r| render(&r[i], p.cols[i].ty)).collect()))
             .collect()
     } else {
         rows.iter()
-            .map(|r| J::Array(r.iter().zip(&p.cols).map(|(v, c)| render(v, c.ty)).collect()))
+            .map(|r| J::Array(shown.iter().map(|&i| render(&r[i], p.cols[i].ty)).collect()))
             .collect()
     };
     let took_ms = took.as_millis() as i64;
@@ -4223,25 +4436,32 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     out.insert("cpu_nanos".into(), json!(took.as_nanos() as u64));
     out.insert("start_time_in_millis".into(), json!(start));
     out.insert("expiration_time_in_millis".into(), json!(start + 432_000_000));
+    if drop_null {
+        out.insert("all_columns".into(), p.cols.iter().map(column).collect());
+    }
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
+    let told = |k: &str| o.get(k) == Some(&J::Bool(true));
+    if let Some((index, _)) = p.source.as_ref().filter(|_| told("include_execution_metadata")) {
+        let shards: usize = srv.cat().resolve(index, true)?.iter().map(|i| i.shards.len()).sum();
+        let here = json!({
+            "status": "successful", "indices": index, "took": took_ms,
+            "_shards": {"total": shards, "successful": shards, "skipped": 0, "failed": 0},
+        });
+        out.insert(
+            "_clusters".into(),
+            json!({
+                "total": 1, "successful": 1, "running": 0, "skipped": 0, "partial": 0, "failed": 0,
+                "details": {"(local)": here},
+            }),
+        );
+    }
     crate::obs::stage(&trace, 0, "execute", c_exec, || json!({"documents": documents}));
     let c = crate::obs::clock(&trace);
     let mut resp = crate::http::Response::json(200, json_bytes(&J::Object(out)));
     crate::obs::stage(&trace, 0, "serialize", c, || json!({"bytes": resp.body.len()}));
-    if !warnings.0.is_empty() {
-        let (l, c) = (1, 1);
-        resp.headers.push((
-            "Warning".into(),
-            format!("299 Elasticsearch-9.5.7 \"Line {l}:{c}: evaluation of an expression failed, treating result as null. Only first 20 failures recorded.\""),
-        ));
-        for m in warnings.0.iter() {
-            resp.headers.push((
-                "Warning".into(),
-                format!("299 Elasticsearch-9.5.7 \"{}\"", warning_text(m)),
-            ));
-        }
-    }
+    let headers = warnings.headers(query).into_iter();
+    resp.headers.extend(headers.map(|h| ("Warning".into(), h)));
     Ok(resp)
 }
 

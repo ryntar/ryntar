@@ -842,14 +842,14 @@ fn deleting_all_indices_deletes_them_on_every_node() {
         c.call(0, "PUT", &format!("/{i}"), r#"{"settings":{"number_of_replicas":0}}"#);
     }
     c.call(1, "DELETE", "/_all", "");
-    std::thread::sleep(Duration::from_secs(1));
+    // (the other nodes read the new state a moment later)
+    let end = Instant::now() + Duration::from_secs(30);
     for n in 0..3 {
         for i in ["d1", "d2"] {
-            assert_eq!(
-                c.try_call(n, "GET", &format!("/{i}"), "").expect("an answer").0,
-                404,
-                "{i} on {n}"
-            );
+            while c.try_call(n, "GET", &format!("/{i}"), "").expect("an answer").0 != 404 {
+                assert!(Instant::now() < end, "{i} is still on {n}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
     // (none is left: nothing to do, as with a wildcard)
@@ -977,14 +977,15 @@ fn joined_buckets_sources_settings_and_rollovers_of_a_cluster() {
 fn search_contexts(c: &Cluster, node: usize) -> u64 {
     let body = ureq::get(&format!("http://127.0.0.1:{}/_prometheus/metrics", c.ports[node]))
         .call()
-        .ok()
-        .and_then(|r| r.into_string().ok())
-        .unwrap_or_default();
-    body.lines()
+        .expect("the metrics")
+        .into_string()
+        .expect("text");
+    let value = body
+        .lines()
         .find(|l| l.contains("node_search_contexts") && !l.starts_with('#'))
         .and_then(|l| l.rsplit(' ').next())
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64
+        .and_then(|v| v.parse::<f64>().ok());
+    value.unwrap_or_else(|| panic!("no number of search contexts in {body}")) as u64
 }
 
 #[test]
@@ -1079,17 +1080,17 @@ fn wait_primary(c: &Cluster, alive: &[usize], what: &str) -> usize {
     }
 }
 
+/// What a writer was told: the values of its counter and the ids of its stream.
+type Acked = (Vec<u64>, Vec<String>);
+
 /// Writers of counters and stream entries, each with a log of what was acknowledged; they move to the node
 /// that takes writes when theirs refuses or goes.
-fn writers(
-    kv: Vec<u16>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<std::thread::JoinHandle<(u64, Vec<String>)>> {
+fn writers(kv: Vec<u16>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Vec<std::thread::JoinHandle<Acked>> {
     (0..4)
         .map(|w| {
             let (kv, stop) = (kv.clone(), stop.clone());
             rdb_common::thread::spawn(move || {
-                let (mut acked, mut ids, mut at) = (0u64, Vec::new(), w % kv.len());
+                let (mut counted, mut ids, mut at) = (Vec::new(), Vec::new(), w % kv.len());
                 let mut i = 0u64;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     i += 1;
@@ -1099,7 +1100,7 @@ fn writers(
                         redis(kv[at], &["XADD", &format!("s{w}"), "*", "i", &i.to_string()])
                     };
                     match r {
-                        Ok(r) if r.starts_with(':') => acked += 1,
+                        Ok(r) if r.starts_with(':') => counted.push(r[1..].parse().expect("a number")),
                         Ok(r) if !r.starts_with('-') && r != "(nil)" => ids.push(r),
                         _ => {
                             at = (at + 1) % kv.len();
@@ -1107,32 +1108,60 @@ fn writers(
                         }
                     }
                 }
-                (acked, ids)
+                (counted, ids)
             })
         })
         .collect()
 }
 
-fn check_writes(what: &str, port: u16, results: &[(u64, Vec<String>)]) {
-    for (w, (acked, ids)) in results.iter().enumerate() {
-        let n: u64 = redis(port, &["GET", &format!("c{w}")]).unwrap().parse().unwrap_or(0);
-        assert!(n >= *acked, "writer {w}: {acked} increments acknowledged, {n} kept");
-        let len: usize = redis(port, &["XLEN", &format!("s{w}")]).unwrap()[1..].parse().unwrap();
-        if len < ids.len() {
-            let gone: Vec<&String> = ids
-                .iter()
-                .filter(|id| redis(port, &["XRANGE", &format!("s{w}"), id, id]).unwrap() != "*1")
-                .collect();
-            panic!(
-                "{what}: writer {w}: {} entries acknowledged, {len} kept; gone: {gone:?}",
-                ids.len()
-            );
+/// Every acknowledged write is there. (There may be more: writes of which no answer came.)
+fn check_writes(what: &str, port: u16, results: &[Acked]) {
+    for (w, (counted, ids)) in results.iter().enumerate() {
+        // (a value told twice: the first of the two increments was lost, and one without an answer stands in its place)
+        for v in counted.windows(2) {
+            assert!(v[0] < v[1], "{what}: writer {w} was told {} after {}", v[1], v[0]);
         }
-        if let Some(last) = ids.last() {
-            let r = redis(port, &["XRANGE", &format!("s{w}"), last, last]).unwrap();
-            assert_eq!(r, "*1", "writer {w}: the last acknowledged entry {last} is gone");
+        let n: u64 = redis(port, &["GET", &format!("c{w}")]).unwrap().parse().unwrap_or(0);
+        let last = counted.last().copied().unwrap_or(0);
+        assert!(n >= last, "{what}: writer {w} was told {last}, the counter is {n}");
+        let kept: BTreeSet<String> = redis_strings(port, &["XRANGE", &format!("s{w}"), "-", "+"]);
+        let gone: Vec<&String> = ids.iter().filter(|id| !kept.contains(*id)).collect();
+        assert!(
+            gone.is_empty(),
+            "{what}: writer {w}: {} entries acknowledged, {} kept; gone: {gone:?}",
+            ids.len(),
+            kept.len()
+        );
+    }
+}
+
+/// All strings of the reply to a command, however deep.
+fn redis_strings(port: u16, args: &[&str]) -> BTreeSet<String> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("a connection");
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let words: String = args.iter().map(|a| format!("${}\r\n{a}\r\n", a.len())).collect();
+    (&s).write_all(format!("*{}\r\n{words}", args.len()).as_bytes())
+        .unwrap();
+    let mut r = BufReader::new(s);
+    let (mut left, mut all) = (1, BTreeSet::new());
+    while left > 0 {
+        left -= 1;
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let n = line[1..].trim_end().parse::<usize>();
+        match line.as_bytes()[0] {
+            b'*' => left += n.expect("a length"),
+            b'$' => {
+                let mut v = vec![0; n.expect("a length") + 2];
+                r.read_exact(&mut v).unwrap();
+                v.truncate(v.len() - 2);
+                all.insert(String::from_utf8(v).unwrap());
+            }
+            _ => panic!("{args:?}: {line}"),
         }
     }
+    all
 }
 
 #[test]
@@ -1163,9 +1192,9 @@ fn the_kv_module_fails_over_without_losing_acknowledged_writes() {
     c.nodes[p] = c.spawn(p);
     std::thread::sleep(Duration::from_secs(3));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
+    let results: Vec<Acked> = w.into_iter().map(|h| h.join().unwrap()).collect();
     assert!(
-        results.iter().all(|r| r.0 > 0 && !r.1.is_empty()),
+        results.iter().all(|r| !r.0.is_empty() && !r.1.is_empty()),
         "the writers wrote nothing"
     );
     check_writes("after the kill", c.kv[q], &results);
@@ -1655,6 +1684,35 @@ fn stats_segments_and_term_vectors_cover_every_shard() {
     }
 }
 
+/// A writer of the counters `w0` to `w49` for as long as slots move: how many `INCR` were acknowledged, and of how many
+/// it is not known whether they were done. An error that says that nothing was done is tried again, as clients of Redis
+/// Cluster do.
+fn counting(kv: Vec<u16>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> std::thread::JoinHandle<(u64, u64)> {
+    const AGAIN: [&str; 6] = ["-MOVED", "-ASK", "-TRYAGAIN", "-READONLY", "-CLUSTERDOWN", "-LOADING"];
+    rdb_common::thread::spawn(move || {
+        let (mut acked, mut unknown, mut n) = (0u64, 0u64, 0u64);
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            n += 1;
+            let k = format!("w{}", n % 50);
+            loop {
+                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
+                    Ok(r) if r.starts_with(':') => acked += 1,
+                    Ok(r) if AGAIN.iter().any(|a| r.starts_with(a)) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    r => {
+                        eprintln!("INCR {k}: {r:?}");
+                        unknown += 1;
+                    }
+                }
+                break;
+            }
+        }
+        (acked, unknown)
+    })
+}
+
 #[test]
 fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let c = Cluster::start_kv("kvgrow", true, &["--kv-shards", "2"]);
@@ -1718,27 +1776,8 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":3}"#);
     assert_eq!(r["count"], json!(3), "{r}");
     // writers keep going while slots move: TRYAGAIN is retried, as clients of Redis Cluster do
-    let kv = c.kv.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let st = stop.clone();
-    let w = rdb_common::thread::spawn(move || {
-        let mut acked = 0u64;
-        let mut n = 0u64;
-        while !st.load(std::sync::atomic::Ordering::Relaxed) {
-            n += 1;
-            let k = format!("w{}", n % 50);
-            loop {
-                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
-                    Ok(r) if r.starts_with(':') => {
-                        acked += 1;
-                        break;
-                    }
-                    _ => std::thread::sleep(Duration::from_millis(20)),
-                }
-            }
-        }
-        acked
-    });
+    let w = counting(c.kv.clone(), stop.clone());
     let t0 = Instant::now();
     loop {
         let s = c.call(0, "GET", "/_kv/_shards", "");
@@ -1761,7 +1800,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         std::thread::sleep(Duration::from_millis(500));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let acked = w.join().unwrap();
+    let (acked, unknown) = w.join().unwrap();
     // (every node knows the new owners)
     std::thread::sleep(Duration::from_secs(2));
     documents("after the move");
@@ -1790,7 +1829,9 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         let v = redis_routed(c.kv[2], &["GET", &format!("w{k}")]).unwrap();
         total += v.parse::<u64>().unwrap_or(0);
     }
-    assert_eq!(total, acked, "every acknowledged INCR is there");
+    assert!(acked > 0, "the writer wrote nothing");
+    let all = acked..=acked + unknown;
+    assert!(all.contains(&total), "INCR: {all:?} were done, {total} are there");
     // the keys of each slot are on one primary only
     let s = c.call(0, "GET", "/_kv/_shards", "");
     let slots: Vec<u64> = s["shards"]
@@ -1805,27 +1846,8 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
     // fewer shards: the slots of the shard that goes move to the others first, then its node joins them
     let r = c.call(0, "PUT", "/_kv/_shards", r#"{"count":2}"#);
     assert_eq!(r["acknowledged"], json!(true), "{r}");
-    let kv = c.kv.clone();
     let st = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let st2 = st.clone();
-    let w = rdb_common::thread::spawn(move || {
-        let mut acked = 0u64;
-        let mut n = 0u64;
-        while !st2.load(std::sync::atomic::Ordering::Relaxed) {
-            n += 1;
-            let k = format!("w{}", n % 50);
-            loop {
-                match redis_routed(kv[(n % 3) as usize], &["INCR", &k]) {
-                    Ok(r) if r.starts_with(':') => {
-                        acked += 1;
-                        break;
-                    }
-                    _ => std::thread::sleep(Duration::from_millis(20)),
-                }
-            }
-        }
-        acked
-    });
+    let w = counting(c.kv.clone(), st.clone());
     let t0 = Instant::now();
     loop {
         let s = c.call(0, "GET", "/_kv/_shards", "");
@@ -1846,7 +1868,7 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         std::thread::sleep(Duration::from_millis(500));
     }
     st.store(true, std::sync::atomic::Ordering::Relaxed);
-    let acked2 = w.join().unwrap();
+    let (acked2, unknown2) = w.join().unwrap();
     std::thread::sleep(Duration::from_secs(2));
     for i in 0..300 {
         for n in 0..3 {
@@ -1862,10 +1884,11 @@ fn kv_shards_grow_and_shrink_and_their_slots_move_without_losing_keys() {
         let v = redis_routed(c.kv[0], &["GET", &format!("w{k}")]).unwrap();
         total2 += v.parse::<u64>().unwrap_or(0);
     }
-    assert_eq!(
-        total2,
-        acked + acked2,
-        "every acknowledged INCR is there after the shrink"
+    assert!(acked2 > 0, "the writer wrote nothing");
+    let all = total + acked2..=total + acked2 + unknown2;
+    assert!(
+        all.contains(&total2),
+        "INCR: {all:?} were done after the shrink, {total2} are there"
     );
     let s = c.call(0, "GET", "/_kv/_shards", "");
     let slots: Vec<u64> = s["shards"]
@@ -2135,10 +2158,10 @@ fn a_kv_primary_that_leaves_loses_no_writes() {
     let q = wait_primary(&c, &rest, "after it left");
     std::thread::sleep(Duration::from_secs(1));
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let results: Vec<(u64, Vec<String>)> = w.into_iter().map(|h| h.join().unwrap()).collect();
+    let results: Vec<Acked> = w.into_iter().map(|h| h.join().unwrap()).collect();
     // (without writes there is nothing to lose)
     assert!(
-        results.iter().all(|(n, ids)| *n > 0 && !ids.is_empty()),
+        results.iter().all(|(n, ids)| !n.is_empty() && !ids.is_empty()),
         "the writers wrote nothing"
     );
     check_writes("after it left", c.kv[q], &results);
@@ -2682,5 +2705,377 @@ fn nested_queries_score_by_the_words_of_all_shards() {
         let one = of("one");
         assert!(!one.is_empty());
         assert_eq!(of("three"), one, "{q}");
+    }
+}
+
+/// `_all` closes the scrolls of every node, whichever is asked, and leaves the points in time.
+#[test]
+fn all_scrolls_are_closed_through_any_node() {
+    let c = Cluster::start("scrollall");
+    c.filtered("s");
+    let (status, r) = c.try_call(0, "DELETE", "/_search/scroll/_all", "").unwrap();
+    assert_eq!((status, &r["num_freed"]), (404, &json!(0)), "{r}");
+    let open = |n: usize| c.call(n, "POST", "/s/_search?scroll=1m&size=2", "")["_scroll_id"].clone();
+    let scrolls: Vec<J> = (0..3).map(open).collect();
+    let pit = c.call(0, "POST", "/s/_pit?keep_alive=1m", "")["id"].clone();
+    let r = c.call(1, "DELETE", "/_search/scroll/_all", "");
+    assert_eq!((&r["succeeded"], &r["num_freed"]), (&json!(true), &json!(3)), "{r}");
+    for (n, id) in scrolls.iter().enumerate() {
+        let next = json!({"scroll": "1m", "scroll_id": id}).to_string();
+        let (status, r) = c.try_call(n, "POST", "/_search/scroll", &next).unwrap();
+        assert_eq!(status, 404, "{r}");
+    }
+    let on_pit = json!({"pit": {"id": pit}, "size": 50}).to_string();
+    assert_eq!(hits(&c.call(2, "POST", "/_search", &on_pit)).count(), 12);
+}
+
+/// Every role holds on every node, also where the documents are on another one; the paths between the nodes are open to
+/// nobody without the secret of the cluster.
+#[test]
+fn roles_hold_on_every_node() {
+    let file = std::env::temp_dir().join(format!("ryntar-roles-{}", std::process::id()));
+    std::fs::write(
+        &file,
+        "root:admin:pw\nwrite:write:pw\nread:read:pw\nwatch:monitor:pw\npart:read=r*:pw\n",
+    )
+    .unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_as("roles", true, &args, Some(ROOT));
+    c.filtered("r");
+    c.filtered("other");
+    let doc = r#"{"k":"z","n":1}"#;
+    let line = "{\"index\":{\"_index\":\"r\",\"_id\":\"b\"}}\n{\"k\":\"z\"}\n";
+    // (write, read, watch, part, nobody, a wrong password)
+    let users = [
+        ("Basic d3JpdGU6cHc=", 200, 200, 200, 403),
+        ("Basic cmVhZDpwdw==", 200, 200, 403, 403),
+        ("Basic d2F0Y2g6cHc=", 403, 403, 403, 403),
+        ("Basic cGFydDpwdw==", 200, 403, 403, 403),
+        ("none", 401, 401, 401, 401),
+        ("Basic cmVhZDpubw==", 401, 401, 401, 401),
+    ];
+    for (user, read, other, write, manage) in users {
+        c.auth = Some(user);
+        for n in 0..3 {
+            // (201 is the 200 of a document that is new)
+            let status = |method: &str, path: &str, body: &str| {
+                let (st, r) = c.try_call(n, method, path, body).unwrap();
+                (if st == 201 { 200 } else { st }, r)
+            };
+            // (the documents of six shards: most of them are on other nodes)
+            for i in 1..=6 {
+                assert_eq!(status("GET", &format!("/r/_doc/{i}"), "").0, read, "{user} {n}");
+                assert_eq!(status("GET", &format!("/other/_doc/{i}"), "").0, other, "{user} {n}");
+                assert_eq!(status("PUT", &format!("/r/_doc/w{i}"), doc).0, write, "{user} {n}");
+            }
+            let (st, r) = status("POST", "/r/_search?size=0", "");
+            assert_eq!(st, read, "{user} {n} {r}");
+            assert_eq!(status("POST", "/_bulk", line).0, write, "{user} {n}");
+            assert_eq!(status("PUT", "/r/_settings", r#"{"refresh_interval":"1s"}"#).0, manage);
+            assert_eq!(status("DELETE", "/other", "").0, manage, "{user} {n}");
+        }
+    }
+    // the paths between the nodes: with the role of an administrator too
+    for user in [ROOT, "Basic cmVhZDpwdw==", "none"] {
+        c.auth = Some(user);
+        for n in 0..3 {
+            for (method, path) in [
+                ("GET", "/_internal/state"),
+                ("GET", "/_internal/raft/status"),
+                ("POST", "/_internal/raft/propose"),
+                ("POST", "/_internal/raft/prevote"),
+                ("POST", "/_internal/shard/bulk"),
+                ("POST", "/_internal/shard/get"),
+                ("POST", "/_internal/ctx/close"),
+                ("POST", "//_internal/shard/get"),
+            ] {
+                let (st, r) = c.try_call(n, method, path, "{}").unwrap();
+                assert!(matches!(st, 401 | 403), "{user} {method} {path}: {st} {r}");
+            }
+        }
+    }
+    c.auth = Some(ROOT);
+    assert_eq!(c.docs("other").len(), 12);
+    let _ = std::fs::remove_file(file);
+}
+
+/// Documents that a node acknowledged are found after `kill -9` of the node with the primaries, refreshed or not.
+#[test]
+fn acknowledged_documents_outlive_the_node_of_their_primary() {
+    let mut c = Cluster::start("docskill");
+    c.call(
+        0,
+        "PUT",
+        "/d",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1,"refresh_interval":"-1"}}"#,
+    );
+    let routing = |c: &Cluster, node: usize| {
+        let s = c.try_call(node, "GET", "/_cluster/state", "")?.1;
+        s["indices"]["d"]["routing"].as_array().cloned()
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    while c
+        .try_call(0, "GET", "/_cluster/health", "")
+        .is_none_or(|r| r.1["status"] != "green")
+    {
+        assert!(Instant::now() < end, "the copies do not start");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let first = routing(&c, 0).expect("routing")[0]["primary"].clone();
+    let p = (0..3)
+        .find(|i| first == json!(format!("n{i}")))
+        .expect("the node of the primary");
+    let rest: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let acked = std::sync::atomic::AtomicUsize::new(0);
+    let mut new = None;
+    let ids: Vec<String> = rdb_common::thread::scope(|s| {
+        let (c1, stop, acked, rest) = (&c, &stop, &acked, &rest);
+        let writers: Vec<_> = (0..3)
+            .map(|w| {
+                s.spawn(move || {
+                    let mut told = Vec::new();
+                    for round in 0.. {
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let ids: Vec<String> = (0..10).map(|i| format!("w{w}r{round}i{i}")).collect();
+                        let body: String = ids
+                            .iter()
+                            .map(|id| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"n\":{round}}}\n"))
+                            .collect();
+                        // (through a node that stays)
+                        let r = c1.try_call(rest[w % 2], "POST", "/d/_bulk", &body);
+                        let items = r.and_then(|r| r.1["items"].as_array().cloned()).unwrap_or_default();
+                        for (id, it) in ids.into_iter().zip(items) {
+                            if it["index"]["status"].as_u64().is_some_and(|s| s < 300) {
+                                told.push(id);
+                                acked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    told
+                })
+            })
+            .collect();
+        let wait = |n: usize, what: &str| {
+            let end = Instant::now() + Duration::from_secs(90);
+            while acked.load(std::sync::atomic::Ordering::Relaxed) < n {
+                assert!(Instant::now() < end, "{what}: the writers do not get on");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(300, "at the start");
+        let killed = Command::new("sh")
+            .args(["-c", &format!("kill -9 {}", c1.nodes[p].id())])
+            .status();
+        assert!(killed.is_ok_and(|s| s.success()));
+        // (until another copy is the primary, and has taken writes)
+        let end = Instant::now() + Duration::from_secs(90);
+        loop {
+            let now = routing(c1, rest[0]).unwrap_or_default();
+            if !now.is_empty() && now.iter().all(|r| r["primary"].is_string() && r["primary"] != first) {
+                new = Some(now);
+                break;
+            }
+            assert!(Instant::now() < end, "no copy was promoted: {now:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        wait(acked.load(std::sync::atomic::Ordering::Relaxed) + 300, "after the kill");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    assert!(new.is_some() && ids.len() >= 600);
+    let lost = |c: &Cluster, node: usize| -> Vec<String> {
+        let gone = |part: &[String]| {
+            let r = c.call(node, "POST", "/d/_mget", &json!({"ids": part}).to_string());
+            let docs = r["docs"].as_array().expect("docs").clone();
+            assert_eq!(docs.len(), part.len());
+            docs.into_iter()
+                .filter(|d| d["found"] != json!(true))
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+        };
+        ids.chunks(1000).flat_map(gone).collect()
+    };
+    assert_eq!(lost(&c, rest[0]), Vec::<String>::new(), "of {}", ids.len());
+    // and the searches find them
+    c.call(rest[1], "POST", "/d/_refresh", "");
+    let n = c.call(rest[1], "GET", "/d/_count", "")["count"]
+        .as_u64()
+        .expect("count");
+    assert!(n >= ids.len() as u64, "{n} of {}", ids.len());
+    // the node that was killed comes back: with what it has not heard of
+    let _ = c.nodes[p].wait();
+    c.nodes[p] = c.spawn(p);
+    let end = Instant::now() + Duration::from_secs(90);
+    while c
+        .try_call(p, "GET", "/_cluster/health", "")
+        .is_none_or(|r| r.1["status"] != "green")
+    {
+        assert!(Instant::now() < end, "the node does not come back");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(lost(&c, p), Vec::<String>::new(), "after its return");
+}
+
+/// A master that stood still for longer than an election takes finds the leader and its term as they were.
+#[cfg(unix)]
+#[test]
+fn a_master_that_was_frozen_does_not_depose_the_leader() {
+    let c = Cluster::start("frozen");
+    let status = |n: usize| {
+        let r = ureq::get(&format!("http://127.0.0.1:{}/_internal/raft/status", c.ports[n]))
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .call()
+            .expect("the status of a master");
+        serde_json::from_str::<J>(&r.into_string().unwrap()).unwrap()
+    };
+    // (every node knows the leader)
+    let end = Instant::now() + Duration::from_secs(30);
+    let (leader, term) = loop {
+        let all: Vec<J> = (0..3).map(status).collect();
+        if all[0]["leader"].is_string() && (1..3).all(|i| all[i]["leader"] == all[0]["leader"]) {
+            break (all[0]["leader"].clone(), all[0]["term"].clone());
+        }
+        assert!(Instant::now() < end, "no leader: {all:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let frozen = (0..3).find(|i| leader != json!(format!("n{i}"))).unwrap();
+    let signal = |s: &str| {
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill {s} {}", c.nodes[frozen].id())])
+            .status();
+        assert!(ok.is_ok_and(|s| s.success()), "kill {s}");
+    };
+    for _ in 0..3 {
+        signal("-STOP");
+        std::thread::sleep(Duration::from_secs(4));
+        signal("-CONT");
+        std::thread::sleep(Duration::from_secs(2));
+        for n in 0..3 {
+            let s = status(n);
+            assert_eq!((&s["leader"], &s["term"]), (&leader, &term), "n{n}: {s}");
+        }
+    }
+}
+
+/// What Kibana asks of a cluster: the options of index expressions, scripted fields, tasks, searches that go on without
+/// their client, streams and templates, asked of every node.
+#[test]
+fn a_cluster_answers_a_client_as_one_node_does() {
+    let c = Cluster::start("client");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"aliases":{"al":{}},
+        "mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"},"at":{"type":"date"}}}}"#;
+    c.call(0, "PUT", "/d", m);
+    for i in 0..12 {
+        let d = json!({"k": format!("k{}", i % 3), "n": i, "at": format!("2026-01-{:02}T00:00:00Z", i + 1)});
+        c.call(i % 3, "PUT", &format!("/d/_doc/{i}"), &d.to_string());
+    }
+    c.call(0, "POST", "/d/_refresh", "");
+    let auto = r#"{"settings":{"number_of_shards":1,"auto_expand_replicas":"0-1"}}"#;
+    c.call(1, "PUT", "/auto", auto);
+    let r = c.call(2, "GET", "/auto/_settings", "");
+    assert_eq!(r["auto"]["settings"]["index"]["number_of_replicas"], "1", "{r}");
+    let lz = r#"{"index_patterns":["lz*"],"data_stream":{},"template":{"settings":{"hidden":true}}}"#;
+    c.call(0, "PUT", "/_index_template/lz", lz);
+    c.call(1, "PUT", "/_data_stream/lz1", "");
+    for n in 0..3 {
+        // options
+        let status = |path: &str| c.try_call(n, "GET", path, "").expect("an answer").0;
+        assert_eq!(c.call(n, "GET", "/nope,.nope_1?ignore_unavailable=true", ""), json!({}));
+        assert_eq!(status("/nope"), 404);
+        assert_eq!(status("/d,nope/_search"), 404);
+        let r = c.call(n, "GET", "/d,nope/_search?ignore_unavailable=true&size=0", "");
+        assert_eq!(r["hits"]["total"]["value"], 12, "{r}");
+        assert_eq!(status("/no*/_count?allow_no_indices=false"), 404);
+        // (a name that is not there keeps the others from being deleted, unless it may be missing)
+        c.call(n, "PUT", "/gone", "");
+        let delete = |path: &str| c.try_call(n, "DELETE", path, "").expect("an answer").0;
+        assert_eq!((delete("/gone,nope"), status("/gone")), (404, 200));
+        assert_eq!(delete("/gone,nope?ignore_unavailable=true"), 200);
+        assert_eq!(
+            (
+                status("/gone"),
+                delete("/nope?ignore_unavailable=true"),
+                delete("/nope")
+            ),
+            (404, 200, 404)
+        );
+        let r = c.call(n, "GET", "/no*/_search?rest_total_hits_as_int=true", "");
+        assert_eq!((&r["hits"]["total"], &r["_shards"]["total"]), (&json!(0), &json!(0)));
+        assert!(c.call(n, "GET", "/d,nope?ignore_unavailable=true", "")["d"].is_object());
+        assert_eq!(
+            c.call(n, "GET", "/_alias/al", ""),
+            json!({"d": {"aliases": {"al": {}}}})
+        );
+        // runtime fields and dates as bounds
+        let q = json!({
+            "size": 0, "runtime_mappings": {"twice": {"type": "long",
+                "script": "if (doc['n'].size() == 0) { return; } long x = doc['n'].value; emit(x * 2);"}},
+            "query": {"range": {"twice": {"gte": 10}}},
+            "aggs": {"s": {"sum": {"field": "twice"}},
+                "r": {"range": {"field": "at", "ranges": [{"from": "2026-01-07", "to": "now+100y"}]}}}
+        });
+        let r = c.call(n, "POST", "/d/_search", &q.to_string());
+        assert_eq!(r["hits"]["total"]["value"], 7, "{r}");
+        assert_eq!(r["aggregations"]["s"]["value"], 112.0, "{r}");
+        assert_eq!(r["aggregations"]["r"]["buckets"][0]["doc_count"], 6, "{r}");
+        // an update answers with the document
+        let up = r#"{"script":{"source":"ctx._source.m = params.v","params":{"v":7}},"_source":["m"]}"#;
+        let r = c.call(n, "POST", &format!("/d/_update/{n}"), up);
+        assert_eq!(r["get"]["_source"], json!({"m": 7}), "{r}");
+        // a search kept for later
+        let r = c.call(
+            n,
+            "POST",
+            "/d/_async_search?wait_for_completion_timeout=10s&keep_on_completion=true",
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}}}}"#,
+        );
+        assert_eq!(
+            r["response"]["aggregations"]["k"]["buckets"].as_array().unwrap().len(),
+            3,
+            "{r}"
+        );
+        let id = r["id"].as_str().expect("an id");
+        assert_eq!(
+            c.call(n, "GET", &format!("/_async_search/{id}"), "")["is_running"],
+            false
+        );
+        c.call(n, "DELETE", &format!("/_async_search/{id}"), "");
+        // a task
+        let r = c.call(
+            n,
+            "POST",
+            "/d/_update_by_query?wait_for_completion=false&refresh=true&conflicts=proceed",
+            "",
+        );
+        let task = r["task"].as_str().expect("a task");
+        let r = c.call(
+            n,
+            "GET",
+            &format!("/_tasks/{task}?wait_for_completion=true&timeout=30s"),
+            "",
+        );
+        assert_eq!(
+            (&r["completed"], &r["response"]["total"]),
+            (&json!(true), &json!(12)),
+            "{r}"
+        );
+        // a stream that rolls over with its next write, at whatever node
+        let next = format!("-{:06}", n + 2);
+        let r = c.call(n, "POST", "/lz1/_rollover?lazy=true", "");
+        assert_eq!((&r["lazy"], &r["rolled_over"]), (&json!(true), &json!(false)), "{r}");
+        let r = c.call(
+            (n + 1) % 3,
+            "POST",
+            "/lz1/_doc",
+            r#"{"@timestamp":"2026-12-25T00:00:00Z"}"#,
+        );
+        assert!(r["_index"].as_str().unwrap().ends_with(&next), "{r}");
+        let r = c.call(n, "GET", "/_index_template/lz", "");
+        let t = &r["index_templates"][0]["index_template"];
+        assert_eq!(t["template"]["settings"]["index"]["hidden"], "true", "{r}");
     }
 }

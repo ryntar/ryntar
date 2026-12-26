@@ -2,10 +2,12 @@
 //! `_resolve/index`, cluster settings and the informational endpoints clients probe (`_license`, `_xpack`).
 //! Numbers come from the shards this node holds.
 use crate::api::{body_json, format_bytes, ok, Server};
+use crate::btree::BTreeSet;
 use crate::cat::{size, Cell};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
 use crate::index::Index;
+use crate::ixopts::IndicesOptions;
 use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 
@@ -366,7 +368,10 @@ pub(crate) fn stats_with(
         total.add(&n);
         shard_total += shards;
     }
-    let all = stats_object(&total, shard_total, &metrics);
+    let all = match list.is_empty() {
+        true => json!({}),
+        false => stats_object(&total, shard_total, &metrics),
+    };
     let mut out = json!({"_shards": shards_header(&list), "_all": {"primaries": all, "total": all}});
     if level != "cluster" {
         out["indices"] = J::Object(indices);
@@ -442,47 +447,91 @@ pub fn acknowledge_shards(srv: &Server, expr: Option<&str>) -> EsResult<Response
 }
 
 /// `GET /_resolve/index/{expr}`.
-pub fn resolve_index(srv: &Server, expr: &str) -> EsResult<Response> {
+pub fn resolve_index(srv: &Server, expr: &str, req: &Request) -> EsResult<Response> {
+    let modes = req.param("mode").map(|m| m.split(',').collect::<Vec<_>>());
+    if modes.is_some_and(|m| !m.contains(&"standard")) {
+        return ok(json!({"indices": [], "aliases": [], "data_streams": []}));
+    }
     let cat = srv.cat();
-    let matches = |name: &str| {
-        expr.split(',')
-            .any(|p| p == name || ((crate::util::named(p, name) || p == "_all") && !name.starts_with(".ds-")))
-    };
-    let mut indices = Vec::new();
-    for (name, _) in cat.indices.iter().filter(|(n, _)| matches(n)) {
-        let mut aliases: Vec<&String> = cat
-            .aliases
-            .iter()
-            .filter(|(_, m)| m.contains_key(name))
-            .map(|(a, _)| a)
-            .filter(|a| crate::scope::visible(&cat, a))
-            .collect();
+    let o = crate::ixopts::now();
+    // (the names as they are: an alias or a stream does not stand for its indices here)
+    let (mut indices, mut aliases, mut streams) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut wild = false;
+    for p in expr.split(',').filter(|p| !p.is_empty()) {
+        let (p, not) = match p.strip_prefix('-') {
+            Some(p) if wild => (p, true),
+            _ => (p, false),
+        };
+        let p = if p == "_all" { "*" } else { p };
+        wild |= p.contains('*');
+        let like = |o| {
+            (
+                cat.indices_like(p, o).cloned().collect::<BTreeSet<String>>(),
+                cat.aliases_like(p, o)
+                    .map(|a| a.0.clone())
+                    .collect::<BTreeSet<String>>(),
+                cat.streams_like(p, o)
+                    .map(|s| s.0.clone())
+                    .collect::<BTreeSet<String>>(),
+            )
+        };
+        if not {
+            let (i, a, s) = like(&IndicesOptions::ALL);
+            indices.retain(|n| !i.contains(n));
+            aliases.retain(|n| !a.contains(n));
+            streams.retain(|n| !s.contains(n));
+        } else if p.contains('*') && o.expands() {
+            let (i, a, s) = like(&o);
+            if i.is_empty() && a.is_empty() && s.is_empty() && !o.allow_no_indices {
+                return Err(EsError::index_not_found(p));
+            }
+            indices.extend(i);
+            aliases.extend(a);
+            streams.extend(s);
+        } else if cat.indices.contains_key(p) {
+            indices.insert(p.to_string());
+        } else if cat.aliases.contains_key(p) {
+            aliases.insert(p.to_string());
+        } else if crate::datastream::is_in(&cat.meta, p) {
+            streams.insert(p.to_string());
+        } else if !o.ignore_unavailable {
+            return Err(EsError::index_not_found(p));
+        }
+    }
+    let of = |name: &str, i: &crate::index::Index| {
+        let aliases = cat.aliases.iter().filter(|(_, m)| m.contains_key(name)).map(|(a, _)| a);
+        let mut aliases: Vec<&String> = aliases.filter(|a| crate::scope::visible(&cat, a)).collect();
         aliases.sort();
         let mut e = json!({"name": name});
         if !aliases.is_empty() {
             e["aliases"] = json!(aliases);
         }
-        e["attributes"] = json!(["open"]);
+        e["attributes"] = if i.is_hidden() {
+            json!(["hidden", "open"])
+        } else {
+            json!(["open"])
+        };
+        let all = cat.meta.get(crate::datastream::SECTION).into_iter().flatten();
+        let mut stream = all.filter(|(_, d)| d["indices"].as_array().is_some_and(|l| l.iter().any(|x| x == name)));
+        if let Some((s, _)) = stream.next() {
+            e["data_stream"] = json!(s);
+        }
         e["mode"] = json!("standard");
-        indices.push(e);
-    }
-    let aliases: Vec<J> = cat
-        .aliases
+        e
+    };
+    let indices: Vec<J> = indices
         .iter()
-        .filter(|(a, _)| matches(a))
+        .filter_map(|n| Some(of(n, cat.indices.get(n)?)))
+        .collect();
+    let aliases = aliases.iter().filter_map(|a| Some((a, cat.aliases.get(a)?)));
+    let aliases: Vec<J> = aliases
         .map(|(a, m)| json!({"name": a, "indices": m.keys().collect::<Vec<_>>()}))
         .collect();
-    let streams: Vec<J> = cat
-        .meta
-        .get("data_streams")
-        .into_iter()
-        .flatten()
-        .filter(|(n, _)| matches(n))
+    let docs = cat.meta.get(crate::datastream::SECTION);
+    let streams = streams.iter().filter_map(|n| Some((n, docs?.get(n)?)));
+    let streams: Vec<J> = streams
         .map(|(n, d)| json!({"name": n, "backing_indices": d["indices"], "timestamp_field": "@timestamp"}))
         .collect();
-    if indices.is_empty() && aliases.is_empty() && streams.is_empty() && !expr.contains('*') && expr != "_all" {
-        return Err(EsError::index_not_found(expr));
-    }
     ok(json!({"indices": indices, "aliases": aliases, "data_streams": streams}))
 }
 
@@ -981,6 +1030,7 @@ pub fn pending_tasks() -> EsResult<Response> {
 pub fn license(srv: &Server) -> EsResult<Response> {
     ok(json!({"license": {
         "status": "active", "uid": srv.cluster_uuid, "type": "basic",
+        "issue_date": crate::datemath::format_date(None, STARTED.1 as i64, &crate::tz::Zone::UTC),
         "issue_date_in_millis": STARTED.1 as u64, "max_nodes": 1000, "max_resource_units": null,
         "issued_to": srv.conf.cluster_name, "issuer": "ryntar", "start_date_in_millis": -1
     }}))
@@ -990,12 +1040,7 @@ pub fn xpack(srv: &Server) -> EsResult<Response> {
     ok(json!({
         "build": {"hash": "ryntar", "date": "2026-12-01T00:00:00.000Z"},
         "license": {"uid": srv.cluster_uuid, "type": "basic", "mode": "basic", "status": "active"},
-        "features": {
-            "security": {"available": true, "enabled": crate::auth::clients_enabled()},
-            "sql": {"available": false, "enabled": false},
-            "ilm": {"available": false, "enabled": false},
-            "ml": {"available": false, "enabled": false}
-        },
+        "features": crate::absent::features(),
         "tagline": "You know, for X"
     }))
 }

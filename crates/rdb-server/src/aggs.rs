@@ -390,6 +390,11 @@ fn missing_term(v: &J, ty: Option<&FType>, format: Option<&str>) -> EsResult<J> 
     })
 }
 
+/// Whether the values of a field of type `ty` are numbers to an aggregation (also `None`: there is no such field).
+fn has_numbers(ty: Option<&FType>) -> bool {
+    ty.is_none_or(|t| is_number_type(t) || matches!(t, FType::Boolean | FType::Date { .. }))
+}
+
 /// The key of a bound `missing` value ([`missing_term`]) of a field of type `ty`. A fraction is a double also in a
 /// field of integers, whose keys all become doubles then (see [`promote`]).
 fn missing_term_key(m: &J, ty: Option<&FType>) -> TKey {
@@ -519,8 +524,9 @@ pub enum Kind {
         keyed: bool,
         /// `date_range`: bounds are instants; the format and zone they are printed with
         date: Option<(Option<String>, crate::tz::Zone)>,
-        /// `date_range` without a format: the bounds as given, read again by the format of the field once
-        /// its type is known (`bind_ip`), with the reason they could not be read by the default one
+        /// `date_range` without a format, and a `range` with bounds of text: the bounds as given, read by the type
+        /// and the format of the field once they are known (`bind_ip`), with the reason they could not be read by
+        /// the default format of dates
         raw: Option<Arc<RawRanges>>,
         /// as in `Histogram`
         missing: Option<J>,
@@ -1116,29 +1122,43 @@ pub enum MissingOrder {
     Last,
 }
 
-/// The `after` value of a `terms` source over a field of a type, as its keys are compared with it.
-fn after_value(a: &mut J, ty: &FType) -> EsResult<()> {
-    let number = is_number_type(ty) || matches!(ty, FType::Boolean);
-    match (&*a, ty) {
-        (J::Bool(b), FType::Boolean) => *a = json!(*b as i64),
-        (J::String(_) | J::Bool(_), _) if number => {
-            let text = a.as_str().map_or_else(|| a.to_string(), String::from);
-            let bad = |_| params::not_a_number(&text);
-            *a = match text.parse::<i64>() {
-                Ok(n) => json!(n),
-                Err(_) => json!(text.parse::<f64>().map_err(bad)?),
-            };
+/// The `after` value of a source, as its keys are compared with it. `ty`: of the field; the keys of a histogram are
+/// numbers whatever that is. (The value of a source with a date format is a date, which was read with the request.)
+fn after_value(a: &mut J, kind: &CompKind, ty: Option<&FType>) -> EsResult<()> {
+    let whole = match (kind, ty) {
+        (CompKind::Date { format: Some(_), .. }, _) => return Ok(()),
+        (CompKind::Date { .. }, _) => true,
+        (CompKind::Histogram { .. }, _) => false,
+        (CompKind::Terms, Some(FType::Boolean)) => {
+            // (a number is no boolean here)
+            let text = a.as_str().map_or_else(|| J::String(a.to_string()), J::from);
+            *a = json!(boolean(&text)? as i64);
+            return Ok(());
         }
-        (J::Number(_) | J::Bool(_), FType::Keyword { .. }) => {
+        (CompKind::Terms, Some(t)) if is_number_type(t) => !t.is_float(),
+        (CompKind::Terms, Some(FType::Date { .. })) => true,
+        (CompKind::Terms, Some(FType::Keyword { .. })) => {
             let java = match &*a {
                 J::Bool(_) => "Boolean",
                 J::Number(n) if n.is_f64() => "Double",
                 J::Number(n) if n.as_i64().is_some_and(|n| i32::try_from(n).is_ok()) => "Integer",
-                _ => "Long",
+                J::Number(_) => "Long",
+                _ => return Ok(()),
             };
             return Err(EsError::illegal(format!("invalid value, expected string, got {java}")));
         }
-        _ => {}
+        _ => return Ok(()),
+    };
+    if !a.is_number() {
+        let text = a.as_str().map_or_else(|| a.to_string(), String::from);
+        *a = match text.parse::<i64>() {
+            Ok(n) => json!(n),
+            Err(_) => json!(text.parse::<f64>().map_err(|_| params::not_a_number(&text))?),
+        };
+    }
+    // (a fraction is cut off)
+    if whole && a.as_i64().is_none() {
+        *a = json!(a.as_f64().unwrap_or(0.0) as i64);
     }
     Ok(())
 }
@@ -1450,14 +1470,72 @@ fn range_key(r: &J) -> Option<String> {
     }
 }
 
-/// A `from`/`to` bound of a `range` aggregation: a number, or a numeric string as Elasticsearch coerces it;
+/// A `from`/`to` bound of a range of distances: a number, or a numeric string as Elasticsearch coerces it;
 /// null or absent is unbounded, anything else a 400 (never silently unbounded).
 fn range_bound(r: &J, key: &str) -> EsResult<Option<f64>> {
+    range_given(r, key)?.map(|x| bound_of(&x, None, None)).transpose()
+}
+
+/// A bound of a `range` as given: a number or a text, which only the type of the field gives a meaning
+/// ([`bound_of`]).
+fn range_given(r: &J, key: &str) -> EsResult<Option<J>> {
     match r.get(key) {
         None | Some(J::Null) => Ok(None),
-        Some(J::Number(n)) => Ok(n.as_f64()),
-        Some(J::String(s)) => s.trim().parse::<f64>().map(Some).map_err(|_| params::not_a_number(s)),
-        Some(other) => Err(EsError::illegal(format!("[{key}] must be a number, got [{other}]"))),
+        Some(x @ (J::Number(_) | J::String(_))) => Ok(Some(x.clone())),
+        Some(other) => {
+            let token = match other {
+                J::Bool(_) => "VALUE_BOOLEAN",
+                J::Array(_) => "START_ARRAY",
+                _ => "START_OBJECT",
+            };
+            let why = EsError::x_content(format!("[range] {key} doesn't support values of type: {token}"));
+            let mut out = EsError::x_content("[range] failed to parse field [ranges]");
+            out.extra = vec![("caused_by".into(), J::Object(why.cause()))];
+            Err(out)
+        }
+    }
+}
+
+/// The number a bound of a `range` stands for in a field of type `ty`: of a text over dates the instant, rounded down,
+/// by the format of the aggregation or of the field.
+fn bound_of(x: &J, ty: Option<&FType>, format: Option<&str>) -> EsResult<f64> {
+    let (n, s) = match x {
+        J::String(s) => (None, s),
+        x => (x.as_f64(), &String::new()),
+    };
+    match (n, ty) {
+        (Some(n), _) => Ok(n),
+        (_, Some(FType::Date { .. })) => {
+            let opts = crate::datemath::DateOpts {
+                format: date_format(format, ty).map(String::from),
+                zone: crate::tz::Zone::UTC,
+                now: crate::util::now_ms() as i64,
+                texts: true,
+            };
+            let at = crate::datemath::resolve(x, false, &opts);
+            at.map(|ms| ms as f64)
+                .map_err(|e| EsError::new(400, "parse_exception", e))
+        }
+        (_, Some(FType::Boolean)) => Ok(f64::from(u8::from(boolean(x)?))),
+        // (a field the aggregation does not take is refused by its type, not for the bounds)
+        (_, Some(t)) if !is_number_type(t) => Ok(0.0),
+        // (a text is read as the numbers of the answer are written)
+        _ => match format {
+            Some(f) => {
+                let read = crate::decfmt::DecFmt::parse(f).map_err(EsError::illegal)?.read(s);
+                read.ok_or_else(|| {
+                    let mut e = EsError::new(
+                        500,
+                        "runtime_exception",
+                        format!("Cannot parse the value [{s}] using the pattern [{f}]"),
+                    );
+                    let why = format!("Unparseable number: \"{s}\"");
+                    e.extra = vec![("caused_by".into(), json!({"type": "parse_exception", "reason": why}))];
+                    e
+                })
+            }
+            None => s.trim().parse::<f64>().map_err(|_| params::not_a_number(s)),
+        },
     }
 }
 
@@ -1885,10 +1963,9 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                     match (*kind == MetricKind::ValueCount, &t) {
                         (true, Some(FType::Ip | FType::Version)) => {}
                         (true, None | Some(FType::Keyword { .. })) => *m = json!(0),
-                        _ if t
-                            .as_ref()
-                            .is_some_and(|t| t.is_text() || matches!(t, FType::Keyword { .. })) => {}
-                        _ => *m = missing_number(m, t.as_ref(), Some((d.format.as_deref(), None)))?,
+                        // (a field of another type is refused for that, not for the value)
+                        _ if !has_numbers(t.as_ref()) => {}
+                        _ => *m = missing_number(m, t.as_ref(), t.as_ref().map(|_| (d.format.as_deref(), None)))?,
                     }
                 }
             }
@@ -1900,8 +1977,8 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 *m = missing_term(m, ty(field).as_ref(), None)?;
             }
             Kind::ExtStats { field, missing, .. } | Kind::Percentiles { field, missing, .. } => {
-                let t = ty(field).filter(|t| is_number_type(t) || matches!(t, FType::Boolean | FType::Date { .. }));
-                if let Some(m) = missing {
+                let t = ty(field);
+                if let Some(m) = missing.as_mut().filter(|_| has_numbers(t.as_ref())) {
                     *m = missing_number(m, t.as_ref(), t.as_ref().map(|_| (d.format.as_deref(), None)))?;
                 }
             }
@@ -1916,15 +1993,23 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                 return Err(EsError::unsupported("[top_hits] sorted on [version] fields"));
             }
             Kind::Composite { sources, after, .. } => {
+                for s in sources.iter() {
+                    let java = match after.as_ref().and_then(|a| a.get(&s.name)) {
+                        Some(J::Object(_)) => "HashMap",
+                        Some(J::Array(_)) => "ArrayList",
+                        _ => continue,
+                    };
+                    return Err(EsError::illegal(format!(
+                        "Invalid value for [after.{}], expected comparable, got [{java}]",
+                        s.name
+                    )));
+                }
                 for (at, s) in sources.iter_mut().enumerate() {
-                    if !matches!(s.kind, CompKind::Terms) {
-                        continue;
-                    }
-                    let Some(t) = ty(&s.field) else { continue };
-                    s.boolean = matches!(t, FType::Boolean);
+                    let t = ty(&s.field);
+                    s.boolean = matches!((&s.kind, &t), (CompKind::Terms, Some(FType::Boolean)));
                     let a = after.as_mut().and_then(|a| a.get_mut(&s.name)).filter(|a| !a.is_null());
                     if let Some(a) = a {
-                        after_value(a, &t).map_err(|e| after_error(&d.name, at, e))?;
+                        after_value(a, &s.kind, t.as_ref()).map_err(|e| after_error(&d.name, at, e))?;
                     }
                 }
                 // versions are stored as keys (see `version`); `after` gives them as text
@@ -2034,13 +2119,24 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             }
             Kind::Range {
                 field,
-                missing: Some(m),
+                ranges,
+                date: None,
+                raw,
+                missing,
                 fill,
                 ..
             } => {
                 let t = ty(field).filter(|t| !matches!(t, FType::Range(_)));
-                let date = matches!(t, Some(FType::Date { .. })).then_some((d.format.as_deref(), None));
-                *fill = missing_number(m, t.as_ref(), date)?.as_f64();
+                if let Some(raw) = raw {
+                    let read = |x: &Option<J>| x.as_ref().map(|x| bound_of(x, t.as_ref(), d.format.as_deref()));
+                    for (r, (from, to)) in ranges.iter_mut().zip(&raw.bounds) {
+                        (r.1, r.2) = (read(from).transpose()?, read(to).transpose()?);
+                    }
+                }
+                if let Some(m) = missing {
+                    let date = matches!(t, Some(FType::Date { .. })).then_some((d.format.as_deref(), None));
+                    *fill = missing_number(m, t.as_ref(), date)?.as_f64();
+                }
             }
             Kind::Histogram {
                 field,
@@ -2210,7 +2306,7 @@ fn check_bounds(
     Ok(())
 }
 
-fn is_number_type(t: &FType) -> bool {
+pub(crate) fn is_number_type(t: &FType) -> bool {
     matches!(
         t,
         FType::Long | FType::Integer | FType::Short | FType::Byte | FType::Double | FType::Float | FType::HalfFloat
@@ -2380,27 +2476,49 @@ fn ip_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
             }
             return Ok(());
         }
-        Kind::Metric { kind, .. } => match kind {
-            MetricKind::Sum => "sum",
-            MetricKind::Min => "min",
-            MetricKind::Max => "max",
-            MetricKind::Avg => "avg",
-            MetricKind::Stats | MetricKind::ValueCount => "stats",
+        _ => match of_numbers(d) {
+            Some(name) => name,
+            None => return Ok(()),
         },
-        Kind::ExtStats { .. } => "extended_stats",
+    };
+    Err(crate::ip::no_such_agg(&f.path, name))
+}
+
+/// The name of an aggregation that computes with the numbers of a field (`None`: it does not).
+fn of_numbers(d: &AggDef) -> Option<&'static str> {
+    Some(match &d.kind {
+        Kind::Metric {
+            kind: MetricKind::ValueCount,
+            ..
+        } => return None,
         Kind::Percentiles { shape, ranks, .. } => match shape {
             PctShape::Mad => "median_absolute_deviation",
             PctShape::Boxplot => "boxplot",
             _ if *ranks => "percentile_ranks",
             _ => "percentiles",
         },
-        Kind::Histogram { date: true, .. } => "date_histogram",
-        Kind::Histogram { .. } => "histogram",
-        Kind::Range { date: Some(_), .. } => "date_range",
-        Kind::Range { .. } => "range",
-        _ => return Ok(()),
+        Kind::Metric { .. } | Kind::ExtStats { .. } | Kind::Histogram { .. } | Kind::Range { .. } => agg_name(d),
+        _ => return None,
+    })
+}
+
+/// Refuses a field of a type an aggregation over numbers does not take.
+fn numbers_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
+    let Some(name) = of_numbers(d) else { return Ok(()) };
+    let refused = match f.ty {
+        FType::Keyword { .. } => true,
+        FType::Boolean => matches!(name, "median_absolute_deviation" | "boxplot" | "date_histogram"),
+        FType::Date { .. } => matches!(name, "median_absolute_deviation" | "boxplot"),
+        _ => false,
     };
-    Err(crate::ip::no_such_agg(&f.path, name))
+    match refused {
+        true => Err(EsError::illegal(format!(
+            "Field [{}] of type [{}] is not supported for aggregation [{name}]",
+            f.path,
+            f.type_name()
+        ))),
+        false => Ok(()),
+    }
 }
 
 /// Aggregations over `version` fields: those that count or group by the stored keys, which print them
@@ -3360,26 +3478,27 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                         "No [ranges] specified for the [{name}] aggregation"
                     )))
                 }
-                "range" => Kind::Range {
-                    field: field_of(v, k)?,
-                    ranges: v
-                        .get("ranges")
-                        .and_then(|r| r.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .map(|r| -> EsResult<_> {
-                                    Ok((range_key(r), range_bound(r, "from")?, range_bound(r, "to")?))
-                                })
-                                .collect::<EsResult<Vec<_>>>()
-                        })
-                        .transpose()?
-                        .unwrap_or_default(),
-                    keyed: flag("keyed", false),
-                    date: None,
-                    raw: None,
-                    missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
-                    fill: None,
-                },
+                "range" => {
+                    let (mut ranges, mut bounds) = (Vec::new(), Vec::new());
+                    for r in v.get("ranges").and_then(|r| r.as_array()).into_iter().flatten() {
+                        let given = (range_given(r, "from")?, range_given(r, "to")?);
+                        let number = |x: &Option<J>| x.as_ref().and_then(|x| x.as_f64());
+                        ranges.push((range_key(r), number(&given.0), number(&given.1)));
+                        bounds.push(given);
+                    }
+                    let texts = bounds
+                        .iter()
+                        .any(|(a, z)| [a, z].iter().any(|x| matches!(x, Some(J::String(_)))));
+                    Kind::Range {
+                        field: field_of(v, k)?,
+                        ranges,
+                        keyed: flag("keyed", false),
+                        date: None,
+                        raw: texts.then(|| Arc::new(RawRanges { bounds, error: None })),
+                        missing: v.get("missing").filter(|m| !m.is_null()).cloned(),
+                        fill: None,
+                    }
+                }
                 "ip_range" => parse_ip_range(v)?,
                 "ip_prefix" => parse_ip_prefix(v)?,
                 "time_series" => parse_time_series(v)?,
@@ -3794,6 +3913,7 @@ pub enum St {
     Top(
         #[serde(with = "top_wire")] Vec<(Vec<crate::search::SK>, J, f32, String, String, J)>,
         u64,
+        #[serde(skip)] Vec<TopRef>,
     ),
     /// the state of a `Kind::X`
     X(Box<ext::XSt>),
@@ -3921,7 +4041,7 @@ fn new_state(d: &AggDef) -> St {
                 .collect(),
         ),
         Kind::Histogram { .. } => St::Hist(BTreeMap::new(), Vec::new()),
-        Kind::TopHits { .. } => St::Top(Vec::new(), 0),
+        Kind::TopHits { .. } => St::Top(Vec::new(), 0, Vec::new()),
         Kind::Composite { .. } | Kind::IpPrefix { .. } | Kind::TimeSeries { .. } => St::Comp(CompMap::default(), None),
         Kind::MultiTerms { .. } => St::MTerms(CompMap::default(), 0, 0),
         Kind::Nums { op, .. } => St::Nums(op.start()),
@@ -3957,6 +4077,9 @@ fn live_rows(st: &SegState) -> RoaringBitmap {
 }
 
 /// Node prepared for a segment: columns and precomputed filters.
+/// In [`Prep::slots`]: the request rules the term out.
+const REFUSED: u32 = u32::MAX - 1;
+
 struct Prep<'a> {
     /// `nested` / `reverse_nested`: the level the sub-aggregations are collected at (`None` — the segment
     /// has no such objects)
@@ -3966,8 +4089,13 @@ struct Prep<'a> {
     docs: Vec<Arc<RoaringBitmap>>,
     /// root aggregation (one state per request): bucket slots can be cached by ordinals
     root: bool,
-    /// segment dictionary code → bucket index in BMap (u32::MAX — not yet); only for root terms
+    /// segment dictionary code → bucket index in BMap (u32::MAX — not yet, [`REFUSED`] — it has none); only for
+    /// root terms
     slots: Vec<u32>,
+    /// whether the `include` / `exclude` of a terms takes a term of the segment dictionary, once it was asked
+    takes: rustc_hash::FxHashMap<u32, bool>,
+    /// room for the key of a row of a composite aggregation
+    key: Vec<Option<TKey>>,
     /// root cardinality over keyword: segment dictionary codes seen (bit set)
     seen: Vec<u64>,
     /// _index metafield: one key for the whole shard
@@ -3991,8 +4119,6 @@ struct Prep<'a> {
     /// the sort keys of a `top_hits` collected by [`collect_top`], and the position of the segment's first
     /// row in the shard
     top: Option<Box<(crate::search::SegKeys, i64)>>,
-    /// the columns its `script_fields` read, once one is computed
-    binds: Vec<crate::hitfields::SegBinding>,
     /// the columns of a range field. Such a field always has `multi` set — an empty structure when no row
     /// of the segment has several ranges — so its rows leave the single-value path with the one check
     /// that path already makes.
@@ -4017,6 +4143,8 @@ impl Prep<'_> {
             docs: Vec::new(),
             root: false,
             slots: Vec::new(),
+            takes: Default::default(),
+            key: Vec::new(),
             seen: Vec::new(),
             const_key: None,
             multi: None,
@@ -4026,7 +4154,6 @@ impl Prep<'_> {
             special: Special::No,
             mcomp: Vec::new(),
             top: None,
-            binds: Vec::new(),
             range: None,
             x: None,
             subs: Vec::new(),
@@ -4045,7 +4172,7 @@ enum Special {
     HistBounds,
     /// a cardinality with a `missing` value
     CardMissing,
-    /// a `top_hits` that needs more than the value of a single-valued column: see [`collect_top`]
+    /// a `top_hits`: see [`collect_top`]
     TopHits,
     /// a `Kind::X`: see [`ext::collect`]
     X,
@@ -4346,7 +4473,7 @@ fn kept_docs(
     find: impl FnOnce() -> EsResult<RoaringBitmap>,
 ) -> EsResult<Arc<RoaringBitmap>> {
     let key = (std::ptr::from_ref(q) as usize, st.seg.id);
-    let kept = match ctx.agg_filters.lock().as_deref() {
+    let kept = match ctx.agg_kept.filters.lock().as_deref() {
         Ok(Some(m)) => m.get(&key).cloned(),
         _ => None,
     };
@@ -4354,7 +4481,7 @@ fn kept_docs(
         return Ok(b);
     }
     let docs = Arc::new(find()?);
-    if let Ok(Some(m)) = ctx.agg_filters.lock().as_deref_mut() {
+    if let Ok(Some(m)) = ctx.agg_kept.filters.lock().as_deref_mut() {
         m.insert(key, docs.clone());
     }
     Ok(docs)
@@ -4512,6 +4639,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             range_field_check(d, f, kind)?;
         } else if matches!(f.ty, FType::DenseVector(_)) {
             return Err(vector_field_error(d, f));
+        } else if matches!(f.ty, FType::Keyword { .. } | FType::Boolean | FType::Date { .. }) && of_numbers(d).is_some()
+        {
+            numbers_check(d, f)?;
         } else if let Kind::IpRange { .. } | Kind::IpPrefix { .. } = &d.kind {
             return Err(EsError::illegal(format!(
                 "Field [{}] of type [{}] is not supported for aggregation [{}]",
@@ -4580,7 +4710,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         _ => ignored,
     };
     let ignored = match rt {
-        Some(rf) => Some(rf.column(st, ctx.mapping)?),
+        Some(rf) => Some(rf.column(st, ctx)?),
         None => terms.or(ignored),
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
@@ -4592,7 +4722,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
             NumsOp::WeightedAvg | NumsOp::TTest(..) => {
                 for name in fields {
                     if let Some(rf) = ctx.runtime_field(name).filter(|rf| rf.typ != "keyword") {
-                        let (dv, multi) = rf.column(st, ctx.mapping)?;
+                        let (dv, multi) = rf.column(st, ctx)?;
                         comp.push(dv);
                         mcomp.push(Some(multi).filter(|m| m.multi_rows() > 0));
                         continue;
@@ -4691,7 +4821,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                         s.field
                     )));
                 }
-                let (dv, multi) = rf.column(st, ctx.mapping)?;
+                let (dv, multi) = rf.column(st, ctx)?;
                 comp.push(dv);
                 mcomp.push(Some(multi));
                 continue;
@@ -4750,7 +4880,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         Kind::Composite { .. } if !mcomp.is_empty() => Special::CompMulti,
         Kind::Histogram { hard_bounds, .. } if range.is_none() && *hard_bounds != (None, None) => Special::HistBounds,
         Kind::Cardinality { missing: Some(_), .. } if range.is_none() => Special::CardMissing,
-        Kind::TopHits { .. } if top_is_special(d, ctx, st) => Special::TopHits,
+        Kind::TopHits { .. } => Special::TopHits,
         Kind::X(_) => Special::X,
         _ => Special::No,
     };
@@ -4793,7 +4923,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         _ => multi.or_else(|| Some(no_multi())),
     };
     let top = match (&d.kind, special) {
-        (Kind::TopHits { sort, .. }, Special::TopHits) => {
+        (Kind::TopHits { sort, .. }, _) if !sort.is_empty() => {
             let before = ctx.snap.segs.iter().take_while(|s| !Arc::ptr_eq(&s.seg, &st.seg));
             let base: i64 = before.map(|s| s.seg.rows as i64).sum();
             Some(Box::new((crate::search::SegKeys::new(sort, ctx, st)?, base)))
@@ -4808,7 +4938,6 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         comp,
         mcomp,
         top,
-        binds: Vec::new(),
         special,
         skip: is_pipeline(&d.kind) || matches!(d.kind, Kind::Missing { never: true, .. }),
         range,
@@ -4818,6 +4947,8 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         docs,
         root: false,
         slots: Vec::new(),
+        takes: Default::default(),
+        key: Vec::new(),
         seen: Vec::new(),
         const_key,
         subs: d.subs.iter().map(|s| prep(s, ctx, st)).collect::<EsResult<_>>()?,
@@ -4839,7 +4970,6 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
-        binds: Vec::new(),
         special: Special::HistField,
         skip: false,
         range: None,
@@ -4849,6 +4979,8 @@ fn hist_prep<'a>(hidden: FieldDef, st: &SegState) -> EsResult<Prep<'a>> {
         docs: Vec::new(),
         root: false,
         slots: Vec::new(),
+        takes: Default::default(),
+        key: Vec::new(),
         seen: Vec::new(),
         const_key: None,
         subs: Vec::new(),
@@ -4881,7 +5013,6 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         comp: Vec::new(),
         mcomp: Vec::new(),
         top: None,
-        binds: Vec::new(),
         special: Special::No,
         skip: false,
         range: None,
@@ -4891,6 +5022,8 @@ fn prep_nested<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Pr
         docs: Vec::new(),
         root: false,
         slots: Vec::new(),
+        takes: Default::default(),
+        key: Vec::new(),
         seen: Vec::new(),
         const_key: None,
         subs,
@@ -5126,7 +5259,12 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
             }
             true
         }
-        (Kind::Terms { missing: None, .. }, St::Terms { buckets, .. }) if p.const_key.is_none() => {
+        (
+            Kind::Terms {
+                missing: None, filter, ..
+            },
+            St::Terms { buckets, .. },
+        ) if p.const_key.is_none() => {
             let Some(Dv::K { codes, valid, dict }) = p.dv.as_deref() else {
                 return false;
             };
@@ -5156,8 +5294,14 @@ fn fast_inner<I: Iterator<Item = u32> + Clone>(d: &AggDef, p: &mut Prep, s: &mut
                 }
                 let c = codes[r] as usize;
                 let idx = match slots[c] {
+                    REFUSED => continue,
                     u32::MAX => {
-                        let e = buckets.entry(TKey::S(dict[c].clone()));
+                        let key = TKey::S(dict[c].clone());
+                        if filter.as_ref().is_some_and(|f| !f.accepts(&key)) {
+                            slots[c] = REFUSED;
+                            continue;
+                        }
+                        let e = buckets.entry(key);
                         let i = e.index();
                         e.or_insert_with(|| Bucket {
                             count: 0,
@@ -5410,8 +5554,6 @@ fn collect_combos(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
-    // (the list of a source with its keys, then a key of all of them for each combination)
-    let of_key = sources.len() * std::mem::size_of::<Option<TKey>>() + 128;
     crate::memgov::made(sources.len() * 80, "<agg>");
     let mut keys: Vec<Vec<Option<TKey>>> = Vec::with_capacity(sources.len());
     for (i, (s, dv)) in sources.iter().zip(&p.comp).enumerate() {
@@ -5436,6 +5578,7 @@ fn collect_combos(
     }
     // every combination, the last source varying fastest
     let mut at = vec![0usize; keys.len()];
+    let mut key: Vec<Option<TKey>> = keys.iter().map(|k| k[0].clone()).collect();
     let mut turn = 0u32;
     loop {
         turn += 1;
@@ -5443,44 +5586,53 @@ fn collect_combos(
             crate::util::in_time();
             crate::memgov::tick("<agg>");
         }
-        crate::memgov::made(of_key, "<agg>");
-        let key: Vec<Option<TKey>> = at.iter().zip(&keys).map(|(i, k)| k[*i].clone()).collect();
-        if size == usize::MAX && map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS && !map.contains_key(&key) {
-            return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
-        }
-        if size != usize::MAX && !map.contains_key(&key) {
-            if !comp_admits(sources, cut, after, &key) {
-                if !advance(&mut at, &keys) {
-                    return Ok(());
-                }
-                continue;
-            }
-            if map.len() >= comp_prune_at(size) {
-                comp_prune(sources, map, cut, after, size);
-                if !comp_admits(sources, cut, after, &key) {
-                    if !advance(&mut at, &keys) {
-                        return Ok(());
-                    }
-                    continue;
-                }
+        if let Some(b) = comp_bucket(d, sources, (size, after), (map, cut), &key)? {
+            b.count += 1;
+            for (i, sd) in d.subs.iter().enumerate() {
+                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
             }
         }
-        let b = map.entry(key).or_insert_with(|| Bucket {
-            count: 0,
-            subs: d.subs.iter().map(new_state).collect(),
-        });
-        b.count += 1;
-        for (i, sd) in d.subs.iter().enumerate() {
-            collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
-        }
-        if !advance(&mut at, &keys) {
+        if !advance(&mut at, &keys, &mut key) {
             return Ok(());
         }
     }
 }
 
+/// The bucket of a key of a composite or `multi_terms` aggregation, made if the key can be in the answer (`None`: it
+/// cannot). A key is copied for a new bucket only.
+fn comp_bucket<'m>(
+    d: &AggDef,
+    sources: &[CompSource],
+    // (`usize::MAX`: not a page, never cut)
+    (size, after): (usize, Option<&Map<String, J>>),
+    (map, cut): (&'m mut CompMap, &mut Option<Box<CompCut>>),
+    key: &[Option<TKey>],
+) -> EsResult<Option<&'m mut Bucket>> {
+    if !map.contains_key(key) {
+        if size == usize::MAX {
+            if map.len() >= limits::MAX_SHARD_HISTOGRAM_BUCKETS {
+                return Err(limits::too_many_buckets(limits::MAX_SHARD_HISTOGRAM_BUCKETS));
+            }
+        } else {
+            if !comp_admits(sources, cut, after, key) {
+                return Ok(None);
+            }
+            if map.len() >= comp_prune_at(size) {
+                comp_prune(sources, map, cut, after, size);
+                if !comp_admits(sources, cut, after, key) {
+                    return Ok(None);
+                }
+            }
+        }
+        crate::memgov::made(std::mem::size_of_val(key) + 128, "<agg>");
+        let subs = d.subs.iter().map(new_state).collect();
+        map.insert(key.to_vec(), Bucket { count: 0, subs });
+    }
+    Ok(map.get_mut(key))
+}
+
 /// The next combination of `collect_combos`, the last source varying fastest; `false` after the last one.
-fn advance(at: &mut [usize], keys: &[Vec<Option<TKey>>]) -> bool {
+fn advance(at: &mut [usize], keys: &[Vec<Option<TKey>>], key: &mut [Option<TKey>]) -> bool {
     let mut pos = keys.len();
     loop {
         if pos == 0 {
@@ -5488,10 +5640,16 @@ fn advance(at: &mut [usize], keys: &[Vec<Option<TKey>>]) -> bool {
         }
         pos -= 1;
         at[pos] += 1;
-        if at[pos] < keys[pos].len() {
+        let more = at[pos] < keys[pos].len();
+        if !more {
+            at[pos] = 0;
+        }
+        if keys[pos].len() > 1 {
+            key[pos].clone_from(&keys[pos][at[pos]]);
+        }
+        if more {
             return true;
         }
-        at[pos] = 0;
     }
 }
 
@@ -5608,95 +5766,138 @@ fn collect_special(
                 }
             }
         }
-        (Kind::TopHits { .. }, s) => collect_top(d, p, s, row, score, ctx, st)?,
+        (Kind::TopHits { .. }, s) => collect_top(d, p, s, row, score, st)?,
         (Kind::X(x), St::X(s)) => ext::collect(d, x, p, s, row, score, ctx, st)?,
         _ => {}
     }
     Ok(())
 }
 
-/// Whether the hits of a `top_hits` in this segment need [`collect_top`]: they carry more than their source,
-/// or a sort key is not the value a single-valued column holds for the row.
-fn top_is_special(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> bool {
-    use crate::search::SortField;
-    let Kind::TopHits { sort, more, .. } = &d.kind else {
-        return false;
-    };
-    // (hits without a sort are in score order, which the common path does not keep)
-    more.is_some()
-        || sort.is_empty()
-        || sort.iter().any(|s| match &s.field {
-            SortField::Score => false,
-            SortField::Field(name) => {
-                s.mode.is_some()
-                    || s.missing_value.is_some()
-                    || s.missing_first
-                    || match ctx.mapping.get(name) {
-                        Some(f) => {
-                            st.seg.multi.contains_key(&f.col)
-                                || !(f.ty.is_numeric()
-                                    || matches!(
-                                        f.ty,
-                                        FType::Keyword { .. }
-                                            | FType::Ip
-                                            | FType::Version
-                                            | FType::Date { .. }
-                                            | FType::Boolean
-                                    ))
-                        }
-                        None => true,
-                    }
-            }
-            _ => true,
-        })
+/// A hit of a `top_hits` while its shard is collected: what is needed to find its place among the others. The rest is
+/// read once it is known which hits stay ([`read_top`]).
+#[derive(Clone, Debug)]
+pub struct TopRef {
+    keys: Vec<crate::search::SK>,
+    score: f32,
+    /// the segment of the document by its id, which its tables of nested objects share
+    seg: u64,
+    row: u32,
 }
 
-/// A row of a `top_hits` whose keys come from the sort machinery of the search (every sort a search takes:
-/// modes over arrays, `missing`, distance, script, `_doc`), with the further members of the hit.
-fn collect_top(
-    d: &AggDef,
-    p: &mut Prep,
-    s: &mut St,
-    row: u32,
-    score: f32,
-    ctx: &ShardCtx<'_>,
-    st: &SegState,
-) -> EsResult<()> {
-    let (
-        Kind::TopHits {
-            size,
-            from,
-            sort,
-            source,
-            exclude_vectors,
-            more,
-            ..
-        },
-        St::Top(list, seen),
-    ) = (&d.kind, s)
-    else {
+/// A row of a `top_hits`.
+fn collect_top(d: &AggDef, p: &Prep, s: &mut St, row: u32, score: f32, st: &SegState) -> EsResult<()> {
+    let (Kind::TopHits { size, from, sort, .. }, St::Top(_, seen, list)) = (&d.kind, s) else {
         return Ok(());
     };
+    let before = *seen;
     *seen += 1;
+    let cap = from + size;
+    if cap == 0 {
+        let count = match sort.is_empty() {
+            true => "TotalHitCountCollectorManager",
+            false => "TotalHitCountCollector",
+        };
+        return Err(EsError::illegal(format!(
+            "numHits must be > 0; please use {count} if you just need the total hit count"
+        )));
+    }
     let keys = match &p.top {
         Some(top) => top.0.of(row, score, top.1 + row as i64)?,
         None => Vec::new(),
     };
-    let cap = *from + *size;
-    let probe: TopRow = (keys, J::Null, score, String::new(), String::new(), J::Null);
-    // (once the list was cut its first rows are in order: a row that does not come before the last of them is in no
-    // answer, and nothing of it is read)
-    if cap > 0
-        && *seen as usize > cap * 4 + 64
-        && list.len() >= cap
-        && top_cmp(sort, &probe, &list[cap - 1]).is_ge()
-        && list[..cap].is_sorted_by(|a, b| top_cmp(sort, a, b).is_le())
-    {
+    let order = |a: &TopRef, b: &TopRef| top_order(sort, (&a.keys, a.score), (&b.keys, b.score));
+    let seg = st.seg.id;
+    let hit = TopRef { keys, score, seg, row };
+    // (once the list was cut its first rows are the best so far, in order: a row that does not come before the last of
+    // them is in no answer)
+    if before > list.len() as u64 && order(&hit, &list[cap - 1]).is_ge() {
         return Ok(());
     }
-    let keys = probe.0;
+    crate::memgov::made(
+        std::mem::size_of::<TopRef>() + hit.keys.len() * std::mem::size_of::<crate::search::SK>(),
+        "<agg>",
+    );
+    list.push(hit);
+    if list.len() > cap * 4 + 64 {
+        list.sort_by(order);
+        list.truncate(cap);
+    }
+    Ok(())
+}
+
+/// The columns the `script_fields` of the `top_hits` of a shard read, by the address of the definition and the segment.
+type TopBinds = HashMap<(usize, u64), Vec<crate::rowscript::BoundScript>>;
+
+/// After the last document of a shard: the hits of the `top_hits` that stay are read. `hops`: the enclosing `nested` /
+/// `reverse_nested` aggregations.
+fn read_top<'d>(
+    defs: &'d [AggDef],
+    states: &mut [St],
+    ctx: &ShardCtx<'_>,
+    hops: &mut Vec<&'d AggDef>,
+    binds: &mut TopBinds,
+) -> EsResult<()> {
+    for (d, s) in defs.iter().zip(states) {
+        if let (Kind::TopHits { size, from, sort, .. }, St::Top(list, _, found)) = (&d.kind, &mut *s) {
+            crate::memgov::check_search("<agg>")?;
+            let mut found = std::mem::take(found);
+            found.sort_by(|a, b| top_order(sort, (&a.keys, a.score), (&b.keys, b.score)));
+            found.truncate(from + size);
+            for hit in found {
+                let Some(root) = ctx.snap.segs.iter().find(|s| s.seg.id == hit.seg) else {
+                    continue;
+                };
+                let row = ext::with_level(ctx, root, hops, &mut |ctx, st| top_row(d, &hit, ctx, st, binds))?;
+                list.extend(row);
+            }
+            continue;
+        }
+        if !has_top(&d.subs) {
+            continue;
+        }
+        let hop = matches!(d.kind, Kind::Nested { .. } | Kind::ReverseNested { .. });
+        if hop {
+            hops.push(d);
+        }
+        each_subs(s, &mut |subs| read_top(&d.subs, subs, ctx, hops, binds))?;
+        if hop {
+            hops.pop();
+        }
+    }
+    Ok(())
+}
+
+fn has_top(defs: &[AggDef]) -> bool {
+    defs.iter()
+        .any(|d| matches!(d.kind, Kind::TopHits { .. }) || has_top(&d.subs))
+}
+
+/// Calls `f` with the states of the sub-aggregations of every bucket of a state.
+fn each_subs(s: &mut St, f: &mut dyn FnMut(&mut [St]) -> EsResult<()>) -> EsResult<()> {
+    match s {
+        St::Terms { buckets, .. } => buckets.values_mut().try_for_each(|b| f(&mut b.subs)),
+        St::One(b) | St::Rev(b, _) => f(&mut b.subs),
+        St::Many(bs) => bs.iter_mut().try_for_each(|b| f(&mut b.subs)),
+        St::Hist(h, _) => h.values_mut().try_for_each(|b| f(&mut b.subs)),
+        St::Comp(map, _) | St::MTerms(map, ..) => map.values_mut().try_for_each(|b| f(&mut b.subs)),
+        St::X(x) => ext::each_subs(x, f),
+        _ => Ok(()),
+    }
+}
+
+/// A hit with what the answer shows of it. `ctx` and `st` are those of the level it was collected at.
+fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &mut TopBinds) -> EsResult<TopRow> {
+    let Kind::TopHits {
+        source,
+        exclude_vectors,
+        more,
+        ..
+    } = &d.kind
+    else {
+        return Err(EsError::new(500, "exception", "not a top_hits"));
+    };
+    let (row, score) = (hit.row, hit.score);
     let raw = st.seg.source(row)?;
-    // (the list keeps it, a few times as many as are asked for)
     crate::memgov::take(raw.len(), "<agg>");
     let nested_level = st.seg.child.is_some();
     let (id, nested, src) = if nested_level {
@@ -5746,14 +5947,14 @@ fn collect_top(
                 out.read_ignored(ctx.mapping, &doc, names, &m.fields);
             }
         }
-        if p.binds.len() < m.script_fields.len() {
-            for (_, sc) in &m.script_fields {
-                p.binds.push(crate::hitfields::SegBinding::new(&sc.prog, ctx, st)?);
-            }
+        let key = (std::ptr::from_ref(d) as usize, st.seg.id);
+        if !m.script_fields.is_empty() && !binds.contains_key(&key) {
+            let of = m.script_fields.iter().map(|(_, sc)| sc.script.bind(ctx, st));
+            binds.insert(key, of.collect::<EsResult<_>>()?);
         }
-        for ((name, sc), bind) in m.script_fields.iter().zip(&p.binds) {
-            let v = bind.prog.eval(&sc.params, &bind.row(row, score))?;
-            out.direct(name, J::Array(vec![sc.field_value(&v, ctx.mapping)]));
+        for ((name, sc), bind) in m.script_fields.iter().zip(binds.get(&key).into_iter().flatten()) {
+            let shown = |v: &crate::script::Val| sc.field_value(v, ctx.mapping);
+            out.direct(name, J::Array(sc.script.values(bind, row, score, shown)?));
         }
         let (fields, ignored) = out.finish();
         if !fields.is_empty() {
@@ -5764,12 +5965,7 @@ fn collect_top(
         }
     }
     let last = top_last(nested, extra);
-    list.push((keys, src, score, ctx.index.name.clone(), id, last));
-    if list.len() > (from + size) * 4 + 64 {
-        list.sort_by(|a, b| top_cmp(sort, a, b));
-        list.truncate(from + size);
-    }
-    Ok(())
+    Ok((hit.keys.clone(), src, score, ctx.index.name.clone(), id, last))
 }
 
 /// The metadata fields of a hit besides its `_id`: they are the document's, a nested object has none.
@@ -5818,10 +6014,19 @@ fn cut_top(d: &AggDef, list: &mut Vec<TopRow>) {
 /// Order of the hits of a `top_hits`: by the sort, or by score when there is none. Hits that compare equal
 /// stay as collected — in shard, then document order, as Elasticsearch breaks ties.
 fn top_cmp(sort: &[crate::search::SortSpec], a: &TopRow, b: &TopRow) -> std::cmp::Ordering {
+    top_order(sort, (&a.0, a.2), (&b.0, b.2))
+}
+
+/// [`top_cmp`] of the sort keys and scores of two hits.
+fn top_order(
+    sort: &[crate::search::SortSpec],
+    a: (&[crate::search::SK], f32),
+    b: (&[crate::search::SK], f32),
+) -> std::cmp::Ordering {
     if sort.is_empty() {
-        b.2.total_cmp(&a.2)
+        b.1.total_cmp(&a.1)
     } else {
-        crate::search::cmp_keys(sort, &a.0, &b.0)
+        crate::search::cmp_keys(sort, a.0, b.0)
     }
 }
 
@@ -6158,7 +6363,7 @@ fn collect_extra(
                 }
             }
         }
-        (Kind::Terms { .. }, St::Terms { buckets, .. }) => {
+        (Kind::Terms { filter, .. }, St::Terms { buckets, .. }) => {
             // values are ascending: comparing with the previous one skips repeats (numbers may repeat)
             let mut prev = key_of(p, r);
             for i in range {
@@ -6168,6 +6373,15 @@ fn collect_extra(
                 }
                 prev = k.clone();
                 let Some(k) = k else { continue };
+                if let Some(f) = filter {
+                    let takes = match m.vals() {
+                        MvVals::K(c) => *p.takes.entry(c.get(i)).or_insert_with(|| f.accepts(&k)),
+                        _ => f.accepts(&k),
+                    };
+                    if !takes {
+                        continue;
+                    }
+                }
                 let b = buckets.entry(k).or_insert_with(|| Bucket {
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
@@ -6276,34 +6490,26 @@ fn collect_primary(
             }
         }
         (Kind::Composite { sources, size, after }, St::Comp(map, cut)) => {
-            crate::memgov::made(sources.len() * std::mem::size_of::<Option<TKey>>() + 128, "<agg>");
-            let mut key: Vec<Option<TKey>> = Vec::with_capacity(sources.len());
+            let mut key = std::mem::take(&mut p.key);
+            key.clear();
             for (s, dv) in sources.iter().zip(&p.comp) {
                 match s.key(dv, r) {
                     Some(k) => key.push(Some(k)),
                     None if s.missing_bucket => key.push(None),
                     // a document without one of the values is in no bucket
-                    None => return Ok(()),
-                }
-            }
-            if !map.contains_key(&key) {
-                if !comp_admits(sources, cut, after.as_ref(), &key) {
-                    return Ok(());
-                }
-                if map.len() >= comp_prune_at(*size) {
-                    comp_prune(sources, map, cut, after.as_ref(), *size);
-                    if !comp_admits(sources, cut, after.as_ref(), &key) {
+                    None => {
+                        p.key = key;
                         return Ok(());
                     }
                 }
             }
-            let b = map.entry(key).or_insert_with(|| Bucket {
-                count: 0,
-                subs: d.subs.iter().map(new_state).collect(),
-            });
-            b.count += 1;
-            for (i, sd) in d.subs.iter().enumerate() {
-                collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+            let b = comp_bucket(d, sources, (*size, after.as_ref()), (map, cut), &key)?;
+            p.key = key;
+            if let Some(b) = b {
+                b.count += 1;
+                for (i, sd) in d.subs.iter().enumerate() {
+                    collect_one(sd, &mut p.subs[i], &mut b.subs[i], row, score, ctx, st)?;
+                }
             }
         }
         (Kind::TimeSeries { .. }, St::Comp(map, _)) => {
@@ -6366,12 +6572,17 @@ fn collect_primary(
                 set.insert(k);
             }
         }
-        (Kind::Terms { missing, .. }, St::Terms { buckets, .. }) => {
+        (Kind::Terms { missing, filter, .. }, St::Terms { buckets, .. }) => {
             // fast path: keyword by segment dictionary ordinal. For a root aggregation — an array of slots
             // "code → bucket index" (no string hashing on every row), otherwise — lookup by key.
             if p.const_key.is_none() {
                 let Prep {
-                    dv, root, slots, subs, ..
+                    dv,
+                    root,
+                    slots,
+                    subs,
+                    takes,
+                    ..
                 } = &mut *p;
                 if let Some(dv) = dv.as_deref() {
                     if let (Dv::K { dict, .. }, Some(c)) = (dv, dv.code(r)) {
@@ -6381,8 +6592,13 @@ fn collect_primary(
                                 *slots = vec![u32::MAX; dict.len()];
                             }
                             match slots[c] {
+                                REFUSED => return Ok(()),
                                 u32::MAX => {
                                     let key = TKey::S(dict[c].clone());
+                                    if filter.as_ref().is_some_and(|f| !f.accepts(&key)) {
+                                        slots[c] = REFUSED;
+                                        return Ok(());
+                                    }
                                     let e = buckets.entry(key);
                                     let i = e.index();
                                     e.or_insert_with(|| Bucket {
@@ -6396,6 +6612,11 @@ fn collect_primary(
                             }
                         } else {
                             let key = TKey::S(dict[c].clone());
+                            if let Some(f) = filter {
+                                if !*takes.entry(c as u32).or_insert_with(|| f.accepts(&key)) {
+                                    return Ok(());
+                                }
+                            }
                             let e = buckets.entry(key);
                             let i = e.index();
                             e.or_insert_with(|| Bucket {
@@ -6419,7 +6640,8 @@ fn collect_primary(
                     .as_ref()
                     .map(|m| missing_term_key(m, p.field.as_ref().map(|f| &f.ty)))
             });
-            if let Some(k) = k {
+            // (terms the request rules out form no bucket: what is below them is not collected)
+            if let Some(k) = k.filter(|k| filter.as_ref().is_none_or(|f| f.accepts(k))) {
                 let b = buckets.entry(k).or_insert_with(|| Bucket {
                     count: 0,
                     subs: d.subs.iter().map(new_state).collect(),
@@ -6507,97 +6729,6 @@ fn collect_primary(
                 }
             }
         }
-        (
-            Kind::TopHits {
-                size,
-                from,
-                sort,
-                source,
-                exclude_vectors,
-                ..
-            },
-            St::Top(list, seen),
-        ) => {
-            *seen += 1;
-            let mapping = ctx.mapping;
-            let mut keys = Vec::new();
-            for s in sort {
-                keys.push(match &s.field {
-                    crate::search::SortField::Field(f) => match mapping.get(f) {
-                        Some(fd) => {
-                            let dv = st.seg.dv(fd.col)?;
-                            match &fd.ty {
-                                FType::Keyword { .. } | FType::Ip | FType::Version => {
-                                    crate::search::SK::S(dv.str(r).map(Arc::from))
-                                }
-                                t if t.is_float() => {
-                                    dv.f64(r)
-                                        .map(crate::search::SK::F)
-                                        .unwrap_or(crate::search::SK::F(if s.desc {
-                                            f64::NEG_INFINITY
-                                        } else {
-                                            f64::INFINITY
-                                        }))
-                                }
-                                t => match dv.i64(r) {
-                                    Some(x) => crate::search::SK::I(x),
-                                    None => crate::search::missing_int(s, t)?,
-                                },
-                            }
-                        }
-                        None => crate::search::SK::S(None),
-                    },
-                    _ => crate::search::SK::Score(score),
-                });
-            }
-            // Once the list was cut to its `from + size` best (it then holds fewer rows than were seen), those
-            // stay sorted at its head and later rows are appended: a row whose keys are not smaller than the
-            // last of them sorts after at least `from + size` rows in every later sort (stable, by keys
-            // alone), so it can never be a hit, and on the clause executor its source is not read (plan task
-            // 5.4).
-            let n = from + size;
-            if ctx.new_exec
-                && n > 0
-                && list.len() as u64 + 1 != *seen
-                && list.len() >= n
-                && crate::search::cmp_keys(sort, &keys, &list[n - 1].0) != std::cmp::Ordering::Less
-            {
-                return Ok(());
-            }
-            let cut = |list: &mut Vec<TopRow>| {
-                if list.len() > n * 4 + 64 {
-                    list.sort_by(|a, b| crate::search::cmp_keys(sort, &a.0, &b.0));
-                    list.truncate(n);
-                }
-            };
-            let raw = st.seg.source(row)?;
-            crate::memgov::take(raw.len(), "<agg>");
-            if st.seg.child.is_some() {
-                // a nested object: identified by its document and position, its source is the object
-                let (id, nested, src) = crate::nested::top_hit(ctx, st, row, &raw, source)?;
-                list.push((keys, src, score, ctx.index.name.clone(), id, nested));
-                cut(list);
-                return Ok(());
-            }
-            let vectors = if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
-                crate::vectors::hit_source(ctx.index, &raw, source, *exclude_vectors)?
-            } else {
-                None
-            };
-            let src = match vectors {
-                Some(src) => src,
-                None => top_source(&raw, source),
-            };
-            list.push((
-                keys,
-                src,
-                score,
-                ctx.index.name.clone(),
-                st.seg.idt.id(r as u32).to_string(),
-                top_last(J::Null, top_meta(st, r as u32)),
-            ));
-            cut(list);
-        }
         // everything else is uncommon and lives in `collect_rare`
         (_, s) => return collect_rare(d, p, s, row, score, ctx, st),
     }
@@ -6609,6 +6740,10 @@ fn field_type(ctx: &ShardCtx<'_>, name: &str) -> Option<FType> {
     match ctx.runtime_field(name).map(|f| f.typ.as_str()) {
         Some("long") => Some(FType::Long),
         Some("double") => Some(FType::Double),
+        Some("boolean") => Some(FType::Boolean),
+        Some("date") => Some(FType::Date {
+            format: "strict_date_optional_time||epoch_millis".into(),
+        }),
         Some(_) => Some(FType::Keyword { ignore_above: None }),
         None => ctx.mapping.get(name).map(|f| f.ty.clone()),
     }
@@ -7020,6 +7155,13 @@ impl ShardAggs {
             }
         }
         xstats::settle(&self.defs)?;
+        if has_top(&self.defs) {
+            let read = || read_top(&self.defs, &mut self.states, ctx, &mut Vec::new(), &mut TopBinds::new());
+            match crate::util::cut_short(read) {
+                Some(r) => r?,
+                None => whole = false,
+            }
+        }
         Ok(whole)
     }
 
@@ -7186,7 +7328,7 @@ impl ShardAggs {
                             walk(&d.subs, &mut b.subs, single);
                         }
                     }
-                    (Kind::TopHits { .. }, St::Top(list, _)) => cut_top(d, list),
+                    (Kind::TopHits { .. }, St::Top(list, ..)) => cut_top(d, list),
                     // only the sum value goes to the coordinator, without compensation
                     (_, St::Met(m)) => m.sum.delta = 0.0,
                     (_, St::Ext(m)) => {
@@ -7652,7 +7794,7 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             }
         }
         (St::Hist(_, pending), St::Hist(b, _)) => pending.push(b.into_iter().collect()),
-        (St::Top(a, seen), St::Top(b, more)) => {
+        (St::Top(a, seen, _), St::Top(b, more, _)) => {
             a.extend(b);
             *seen += more;
             cut_top(d, a);
@@ -8282,11 +8424,18 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
     Ok(match (&d.kind, s) {
         (Kind::Metric { kind, field, .. }, St::Met(m)) => {
             let fty = ty(field);
-            let date = matches!(fty, Some(FType::Date { .. }));
+            // (what the values of a field are written as, beside the number: dates, and true and false)
+            let flags = matches!(fty, Some(FType::Boolean));
+            let date = flags || matches!(fty, Some(FType::Date { .. }));
             let format = date_format(d.format.as_deref(), fty.as_ref());
             // a value past the range of a long (the sum of many dates) is printed as null, as ES does
             let fmt_date = |v: f64| {
-                if v.is_finite() && v.abs() < 9.223_372_036_854_775e18 {
+                if flags {
+                    match kind {
+                        MetricKind::Stats => J::Bool(v != 0.0),
+                        _ => J::String((v != 0.0).to_string()),
+                    }
+                } else if v.is_finite() && v.abs() < 9.223_372_036_854_775e18 {
                     J::String(date_text(format, v as i64))
                 } else {
                     J::Null
@@ -8556,9 +8705,10 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
         ) => {
             // (only for a `moving_percentiles`: a copy of the digest)
             let kept = (!*ranks && KEPT_CARDS.with(|k| k.borrow().is_some())).then(|| dg.clone());
-            // percentiles of a date field are dates; ranks are always percents
+            // (also the percents of ranks are written as if they were values of the field)
             let fty = ty(field);
-            let date = !*ranks && matches!(fty, Some(FType::Date { .. }));
+            let flags = matches!(fty, Some(FType::Boolean));
+            let date = flags || matches!(fty, Some(FType::Date { .. }));
             let format = date_format(d.format.as_deref(), fty.as_ref());
             let mut map = Map::new();
             let mut list = Vec::new();
@@ -8569,7 +8719,10 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     dg.quantile(*p / 100.0)
                 };
                 let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
-                let text = v.filter(|_| date).map(|x| date_text(format, x as i64));
+                let text = v.filter(|_| date).map(|x| match flags {
+                    true => (x != 0.0).to_string(),
+                    false => date_text(format, x as i64),
+                });
                 if *keyed {
                     // keys are printed the way Java prints a double: 50.0, 99.9, 1.0E-4
                     let key = crate::util_fmt::java_double_string(*p);
@@ -8770,14 +8923,20 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 .as_ref()
                 .or_else(|| matches!(fty, Some(FType::Date { .. })).then_some(&utc));
             let numf = number_format(d, &|f: &str| cx.types.get(f).cloned());
+            let flags = matches!(fty, Some(FType::Boolean));
             let text = |v: f64| match (as_date, &numf) {
+                _ if flags => (v != 0.0).to_string(),
                 (Some((format, zone)), _) => {
                     crate::datemath::format_date(date_format(format.as_deref(), fty.as_ref()), v as i64, zone)
                 }
                 (None, Some(f)) => f.f64(v),
                 (None, None) => fmt_num(v),
             };
-            let strings = as_date.is_some() || numf.is_some();
+            let shown = |v: f64| match flags {
+                true => J::Bool(v != 0.0),
+                false => J::String(text(v)),
+            };
+            let strings = flags || as_date.is_some() || numf.is_some();
             // (the buckets come by their bounds, an open one first and last; a shard sends them as the request has them)
             let mut sorted: Vec<_> = ranges.iter().zip(bs).collect();
             sorted.sort_by(|((_, f1, t1), _), ((_, f2, t2), _)| {
@@ -8786,6 +8945,8 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 low(f1).total_cmp(&low(f2)).then(high(t1).total_cmp(&high(t2)))
             });
             for ((key, from, to), b) in sorted {
+                // (an infinite bound is none)
+                let (from, to) = (from.filter(|x| !x.is_infinite()), to.filter(|x| !x.is_infinite()));
                 let k = key
                     .clone()
                     .unwrap_or_else(|| format!("{}-{}", from.map_or("*".into(), text), to.map_or("*".into(), text)));
@@ -8794,15 +8955,15 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     o.insert("key".into(), J::String(k.clone()));
                 }
                 if let Some(f) = from {
-                    o.insert("from".into(), json!(f));
+                    o.insert("from".into(), num_json(f));
                     if strings {
-                        o.insert("from_as_string".into(), J::String(text(*f)));
+                        o.insert("from_as_string".into(), shown(f));
                     }
                 }
                 if let Some(t) = to {
-                    o.insert("to".into(), json!(t));
+                    o.insert("to".into(), num_json(t));
                     if strings {
-                        o.insert("to_as_string".into(), J::String(text(*t)));
+                        o.insert("to_as_string".into(), shown(t));
                     }
                 }
                 o.insert("doc_count".into(), json!(b.count));
@@ -9084,7 +9245,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 ip_sorts,
                 ..
             },
-            St::Top(mut list, total),
+            St::Top(mut list, total, _),
         ) => {
             list.sort_by(|a, b| top_cmp(sort, a, b));
             // hits in score order report the best score of the bucket
@@ -9403,6 +9564,7 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
                     })?;
                     let x = match v {
                         script::Val::Num(x) => x,
+                        script::Val::Int(x) => x as f64,
                         script::Val::Null => continue,
                         script::Val::Bool(_) | script::Val::Str(_) | script::Val::List(_) => {
                             return Err(EsError::reduce_failure(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]")));

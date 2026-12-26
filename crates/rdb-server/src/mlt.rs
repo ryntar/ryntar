@@ -211,7 +211,7 @@ impl Mlt {
         }
         Ok(Mlt {
             names: body.get("fields").map(strings),
-            strict: crate::query::bool_option(NAME, &body, "fail_on_unsupported_field", true)?,
+            strict: crate::query::bool_option(NAME, &body, "fail_on_unsupported_field")?.unwrap_or(true),
             like: likes(body.get("like"), "like")?,
             unlike: likes(body.get("unlike"), "unlike")?,
             min_term_freq: int("min_term_freq", 2)?,
@@ -229,8 +229,8 @@ impl Mlt {
             analyzer: body.get("analyzer").and_then(|x| x.as_str()).map(String::from),
             minimum_should_match: body.get("minimum_should_match").cloned().unwrap_or(json!("30%")),
             boost_terms,
-            include: crate::query::bool_option(NAME, &body, "include", false)?,
-            boost: crate::query::boost_of(&body)?,
+            include: crate::query::bool_option(NAME, &body, "include")?.unwrap_or(false),
+            boost: crate::query::boost_of(NAME, &body)?,
         })
     }
 

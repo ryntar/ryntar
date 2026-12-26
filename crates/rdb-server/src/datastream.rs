@@ -54,6 +54,11 @@ pub fn all(srv: &Server) -> crate::index::Docs {
     srv.meta(SECTION)
 }
 
+/// Whether wildcards leave out the stream `name`: its template says so, or its name begins with a dot.
+pub(crate) fn is_hidden(name: &str, ds: &J) -> bool {
+    ds["hidden"].as_bool().unwrap_or_else(|| name.starts_with('.'))
+}
+
 pub(crate) fn indices_of(ds: &J) -> Vec<String> {
     ds["indices"]
         .as_array()
@@ -193,12 +198,15 @@ pub(crate) fn name_taken(what: &str) -> EsError {
 
 /// Creates the stream `name`; its template must exist and declare `data_stream`.
 pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
-    if get(srv, name).is_some() {
-        return Err(EsError::new(
+    let exists = || {
+        EsError::new(
             400,
             "resource_already_exists_exception",
             format!("data_stream [{name}] already exists"),
-        ));
+        )
+    };
+    if get(srv, name).is_some() {
+        return Err(exists());
     }
     let Some(template) = srv.with_templates(|t| t.data_stream_template(name)) else {
         return Err(EsError::illegal(format!(
@@ -208,8 +216,15 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
     valid_stream_name(name)?;
     name_is_free(&srv.cat(), name)?;
     let backing = backing_name(name, 1);
-    let doc = json!({"template": template, "generation": 1, "indices": [backing]});
-    let made = add_backing(srv, name, &backing, doc.clone(), None)?;
+    let mut doc = json!({"template": template, "generation": 1, "indices": [backing]});
+    if let J::Object(doc) = &mut doc {
+        doc.extend(srv.with_templates(|t| t.of_data_stream(&template)));
+    }
+    let made = add_backing(srv, name, &backing, doc.clone(), None).map_err(|e| match e.typ.as_str() {
+        // (made by another request meanwhile)
+        "resource_already_exists_exception" if get(srv, name).is_some() => exists(),
+        _ => e,
+    })?;
     // (an index or an alias made meanwhile; one made from here on is refused for the stream. The masters look at both
     // at once)
     let taken = name_is_free(&srv.cat(), name);
@@ -218,6 +233,50 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
         return taken.map(|()| made);
     }
     Ok(made)
+}
+
+/// Of a stream that is to roll over with its next write: the generation it had when that was asked.
+const LAZY: &str = "lazy_rollover";
+
+/// Whether the next write to the stream makes its next index.
+fn rolls_on_write(ds: &J) -> bool {
+    ds[LAZY].is_u64() && ds[LAZY] == ds["generation"]
+}
+
+/// Whether the request asks for a rollover with the next write.
+pub(crate) fn lazy(req: &crate::http::Request, stream: bool, conditions: &[Condition]) -> EsResult<bool> {
+    if !req.param("lazy").map_or(Ok(false), crate::snapshot::boolean)? {
+        return Ok(false);
+    }
+    if !stream {
+        return Err(EsError::illegal(
+            "Lazy rollover can be applied only on a data stream. Please remove the query parameter 'lazy'.",
+        ));
+    }
+    if !conditions.is_empty() {
+        return Err(EsError::illegal(
+            "Lazy rollover can be used only without any conditions. Please remove the conditions from the request body \
+             or the query parameter 'lazy'.",
+        ));
+    }
+    Ok(true)
+}
+
+/// `POST <stream>/_rollover?lazy`: the next write to the stream makes its next index.
+pub(crate) fn rollover_later(srv: &Server, name: &str, dry_run: bool) -> EsResult<J> {
+    let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
+    if !dry_run {
+        srv.meta_change(SECTION, name, |now| {
+            let mut ds = now.cloned().ok_or_else(|| EsError::index_not_found(name))?;
+            ds[LAZY] = ds["generation"].clone();
+            Ok(ds)
+        })?;
+    }
+    Ok(json!({
+        "acknowledged": !dry_run, "shards_acknowledged": false, "old_index": indices_of(&ds).last(),
+        "new_index": backing_name(name, ds["generation"].as_u64().unwrap_or(1) + 1),
+        "rolled_over": false, "dry_run": dry_run, "lazy": true, "conditions": {}
+    }))
 }
 
 /// The index a write to `name` goes to when `name` is a data stream (or would become one): `None` when it is
@@ -232,6 +291,15 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
     }
     check_doc(name, create_op, source)?;
     let ds = match existing {
+        Some(ds) if rolls_on_write(&ds) => {
+            let done = rollover(srv, name, false, &[]);
+            let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
+            // (another write may have done it meanwhile)
+            match done {
+                Err(e) if rolls_on_write(&ds) => return Err(e),
+                _ => ds,
+            }
+        }
         Some(ds) => ds,
         None => {
             srv.with_templates(|t| t.check_auto_create(name))?;
@@ -242,16 +310,18 @@ pub fn write_index(srv: &Server, name: &str, create_op: bool, source: Option<&[u
             }
         }
     };
-    let last = ds["indices"]
-        .as_array()
-        .and_then(|a| a.last()?.as_str())
-        .unwrap_or_default();
-    srv.cat()
-        .indices
-        .get(last)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| EsError::index_not_found(name))
+    newest(srv, &ds).map(Some).ok_or_else(|| EsError::index_not_found(name))
+}
+
+/// The backing index the documents of a stream go to.
+fn newest(srv: &Server, ds: &J) -> Option<Arc<Index>> {
+    let last = ds["indices"].as_array()?.last()?.as_str()?;
+    srv.cat().indices.get(last).cloned()
+}
+
+/// The same of the stream `name`, if there is one.
+pub(crate) fn current(srv: &Server, name: &str) -> Option<Arc<Index>> {
+    newest(srv, &*get(srv, name)?)
 }
 
 /// Whether the text of a document has a value of `@timestamp`: found without a tree of the document, which takes many
@@ -758,7 +828,7 @@ pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<Strin
     check_no_write_index(&cat, &list)?;
     let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
     if names.is_empty() {
-        if !crate::util::names_many(expr) {
+        if !crate::util::may_name_nothing(expr) {
             return Err(EsError::index_not_found(expr));
         }
         return Ok(None);
@@ -893,46 +963,173 @@ pub fn rollover_with(
     }))
 }
 
-/// `GET _data_stream[/<expr>]`.
-pub fn describe(srv: &Server, expr: Option<&str>) -> EsResult<J> {
-    let mut out = Vec::new();
-    for (name, ds) in all(srv) {
-        if let Some(e) = expr {
-            if !e.split(',').any(|p| crate::util::named(p, &name)) {
-                continue;
+/// The streams that `expr` names, with the options of the request.
+pub(crate) fn named(srv: &Server, expr: &str) -> EsResult<Vec<(String, Arc<J>)>> {
+    let o = crate::ixopts::now();
+    let cat = srv.cat();
+    let mut out = crate::btree::BTreeMap::new();
+    for p in expr.split(',').filter(|p| !p.is_empty()) {
+        let (p, out_of) = match p.strip_prefix('-') {
+            Some(p) if !out.is_empty() => (p, true),
+            _ => (p, false),
+        };
+        let p = if p == "_all" { "*" } else { p };
+        if p.contains('*') && o.expands() {
+            let mut any = false;
+            for (n, ds) in cat.streams_like(p, &o) {
+                any = true;
+                match out_of {
+                    true => drop(out.remove(n)),
+                    false => drop(out.insert(n.clone(), ds.clone())),
+                }
+            }
+            if !any && !out_of && !o.allow_no_indices {
+                return Err(EsError::index_not_found(p));
+            }
+        } else if out_of {
+            out.remove(p);
+        } else {
+            match cat.meta.get(SECTION).and_then(|d| d.get(p)) {
+                Some(ds) => drop(out.insert(p.to_string(), ds.clone())),
+                None if o.ignore_unavailable => {}
+                // (what is there, but is no stream, is passed over)
+                None if cat.indices.contains_key(p) || cat.aliases.contains_key(p) => {}
+                None => return Err(EsError::index_not_found(p)),
             }
         }
-        let indices: Vec<J> = indices_of(&ds)
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// `GET _data_stream[/<expr>]`.
+pub fn describe(srv: &Server, expr: Option<&str>, req: &crate::http::Request) -> EsResult<J> {
+    let mut out = Vec::new();
+    for (name, ds) in named(srv, expr.unwrap_or("*"))? {
+        let list = indices_of(&ds);
+        let status = srv.health_of(&list).to_ascii_uppercase();
+        let template = ds["template"].as_str().unwrap_or_default();
+        let (settings, meta) = srv.with_templates(|t| t.settings_and_meta(template));
+        let prefer_ilm = crate::dslife::prefers_ilm(settings.get("index.lifecycle.prefer_ilm"));
+        let policy = settings.get("index.lifecycle.name").filter(|n| !n.is_null());
+        let set = |i: &Arc<Index>, k: &str| i.settings.read().ok().and_then(|s| s.raw.get(k).cloned());
+        let indices: Vec<J> = list
             .iter()
             .map(|i| {
-                let uuid = srv.cat().indices.get(i).map(|x| x.uuid.clone()).unwrap_or_default();
-                json!({"index_name": i, "index_uuid": uuid, "managed_by": "Unmanaged", "prefer_ilm": true, "index_mode": "standard"})
+                let i_now = srv.cat().indices.get(i).cloned();
+                let uuid = i_now.as_ref().map(|x| x.uuid.clone()).unwrap_or_default();
+                let policy = i_now.as_ref().and_then(|x| set(x, "index.lifecycle.name"));
+                let prefer = i_now.as_ref().and_then(|x| set(x, "index.lifecycle.prefer_ilm"));
+                let prefer = crate::dslife::prefers_ilm(prefer.as_ref());
+                let mut o = json!({
+                    "index_name": i, "index_uuid": uuid, "prefer_ilm": prefer, "index_mode": "standard",
+                    "managed_by": crate::dslife::manager(&ds, policy.is_some(), prefer)
+                });
+                if let Some(p) = policy {
+                    o["ilm_policy"] = p;
+                }
+                o
             })
             .collect();
-        out.push(json!({
+        let mut o = json!({
             "name": name,
             "timestamp_field": {"name": "@timestamp"},
             "indices": indices,
             "generation": ds["generation"],
-            "status": "GREEN",
+            "status": status,
             "template": ds["template"],
-            "next_generation_managed_by": "Unmanaged",
-            "prefer_ilm": true,
-            "hidden": false,
+            "next_generation_managed_by": crate::dslife::manager(&ds, policy.is_some(), prefer_ilm),
+            "prefer_ilm": prefer_ilm,
+            "hidden": is_hidden(&name, &ds),
             "system": false,
             "allow_custom_routing": false,
             "replicated": false,
-            "rollover_on_write": false,
+            "rollover_on_write": rolls_on_write(&ds),
             "index_mode": "standard",
             "settings": {},
             "mappings": {},
             "failure_store": {"enabled": false, "rollover_on_write": true, "indices": []}
-        }));
-    }
-    if let Some(e) = expr {
-        if out.is_empty() && !e.contains('*') {
-            return Err(EsError::index_not_found(e));
+        });
+        if let Some(m) = meta {
+            o["_meta"] = m;
         }
+        if let Some(p) = policy {
+            o["ilm_policy"] = p.clone();
+        }
+        if let Some(l) = crate::dslife::shown(&ds, req.flag("include_defaults")) {
+            o["lifecycle"] = l;
+        }
+        if req.flag("verbose") {
+            o["maximum_timestamp"] = newest_time(srv, &name)?.into();
+        }
+        out.push(o);
+    }
+    Ok(json!({ "data_streams": out }))
+}
+
+/// The latest `@timestamp` of a stream, 0 for an empty one.
+fn newest_time(srv: &Server, name: &str) -> EsResult<i64> {
+    let body = json!({"size": 0, "track_total_hits": false, "aggs": {"m": {"max": {"field": "@timestamp"}}}});
+    let all = vec![("expand_wildcards".to_string(), "all".to_string())];
+    let r = srv.dispatch(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(name)),
+        all,
+        &body,
+    )?;
+    Ok(r["aggregations"]["m"]["value"].as_f64().unwrap_or(0.0) as i64)
+}
+
+/// `GET _data_stream[/<expr>]/_stats`.
+pub fn stats(srv: &Server, expr: Option<&str>, req: &crate::http::Request) -> EsResult<J> {
+    let (mut out, mut all_bytes, mut backing) = (Vec::new(), 0, 0);
+    let (mut total, mut good) = (0, 0);
+    let human = req.flag("human");
+    for (name, ds) in named(srv, expr.unwrap_or("*"))? {
+        let list = indices_of(&ds);
+        let path = format!("/{}/_stats/store", crate::util::url_encode(&name));
+        let all = vec![("expand_wildcards".to_string(), "all".to_string())];
+        let r = srv.dispatch("GET", &path, all, &J::Null)?;
+        total += r["_shards"]["total"].as_u64().unwrap_or(0);
+        good += r["_shards"]["successful"].as_u64().unwrap_or(0);
+        let bytes = r["_all"]["total"]["store"]["size_in_bytes"].as_u64().unwrap_or(0);
+        backing += list.len();
+        all_bytes += bytes;
+        let mut o = json!({
+            "data_stream": name, "backing_indices": list.len(), "store_size_bytes": bytes,
+            "maximum_timestamp": newest_time(srv, &name)?
+        });
+        if human {
+            o["store_size"] = crate::api::format_bytes(bytes).into();
+        }
+        out.push(o);
+    }
+    let mut r = json!({
+        "_shards": {"total": total, "successful": good, "failed": 0},
+        "data_stream_count": out.len(), "backing_indices": backing, "total_store_size_bytes": all_bytes,
+        "data_streams": out
+    });
+    if human {
+        r["total_store_size"] = crate::api::format_bytes(all_bytes).into();
+    }
+    Ok(r)
+}
+
+/// `GET _data_stream/<expr>/_settings|_mappings|_options`: a stream has none of its own here, its template has.
+pub fn parts_of(srv: &Server, expr: &str, what: &str) -> EsResult<J> {
+    let mut out = Vec::new();
+    for (name, ds) in named(srv, expr)? {
+        let mut o = json!({"name": name});
+        if what != "_options" {
+            let template = ds["template"].as_str().unwrap_or_default();
+            let t = match srv.with_templates(|t| t.simulate(Some(template), None)) {
+                Ok(mut s) => s["template"].take(),
+                Err(_) => json!({}),
+            };
+            let key = what.trim_start_matches('_');
+            o[key] = json!({});
+            o[format!("effective_{key}")] = t.get(key).cloned().unwrap_or_else(|| json!({}));
+        }
+        out.push(o);
     }
     Ok(json!({ "data_streams": out }))
 }
@@ -949,13 +1146,7 @@ pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) 
 }
 
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
-    let names: Vec<(String, Arc<J>)> = all(srv)
-        .into_iter()
-        .filter(|(n, _)| expr.split(',').any(|p| crate::util::named(p, n)))
-        .collect();
-    if names.is_empty() && !expr.contains('*') {
-        return Err(EsError::index_not_found(expr));
-    }
+    let names = named(srv, expr)?;
     for (name, ds) in names {
         // (those that are still there)
         let mut list = indices_of(&ds);

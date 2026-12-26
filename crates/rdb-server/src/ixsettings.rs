@@ -7,7 +7,7 @@ use serde_json::{Map, Value as J};
 use std::time::Duration;
 
 /// Name (after `index.`), then whether it may be changed (`d` at any time, `s` on a closed index, `f` never, `p`: it is
-/// not for users), then what it takes (`b` true or false, `t` a time, `z` a size, `n` a number, `e` one of a list, `w`
+/// not for users), then what it takes (`b` true or false, `t` a time, `z` a size, `n` a number, `r` a range of replicas, `e` one of a list, `w`
 /// anything), then the least value, `f` for a number with a fraction, or the list. Taken from the answers of
 /// Elasticsearch to each of them.
 const KNOWN: &str = "\
@@ -15,7 +15,7 @@ allocation.existing_shards_allocator p;\
 allocation.max_retries dn 0;\
 analyze.max_char_count dn 1;\
 analyze.max_token_count dn 1;\
-auto_expand_replicas dw;\
+auto_expand_replicas dr;\
 blocks.metadata db;\
 blocks.read db;\
 blocks.read_only db;\
@@ -377,6 +377,9 @@ fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
                 if let Some(least) = least.filter(|l| n < *l) {
                     return bad(&format!(" must be >= {least}"));
                 }
+            }
+            b'r' => {
+                crate::expandrep::range(&text)?;
             }
             b'e' => {
                 let all = known.more.first().copied().unwrap_or("");

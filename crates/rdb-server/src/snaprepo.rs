@@ -61,7 +61,7 @@ const READERS: usize = 8;
 fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> EsResult<R> + Sync) -> EsResult<Vec<R>> {
     let may_end = crate::memgov::is_stoppable();
     let failed = AtomicBool::new(false);
-    let all = rdb_common::thread::each_of(items, READERS, |x| {
+    let all = rdb_common::thread::at_most(READERS, items.iter().collect(), |x| {
         if failed.load(Ordering::Relaxed) {
             return Ok(None);
         }

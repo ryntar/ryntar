@@ -77,6 +77,7 @@ mod tests {
             missing_value: None,
             mode: None,
             unmapped: None,
+            format: None,
         }];
         let mut seed = 7u64;
         for round in 0..200 {

@@ -908,7 +908,7 @@ fn int_json(n: i128) -> J {
 
 /// The number as a float of Java prints it: 1.1, not 1.10000002384185791015625.
 fn float_json(x: f32) -> J {
-    json!(x.to_string().parse::<f64>().unwrap_or(x as f64))
+    json!(crate::util_fmt::float_digits(x))
 }
 
 fn literal(e: &Expr) -> Option<J> {

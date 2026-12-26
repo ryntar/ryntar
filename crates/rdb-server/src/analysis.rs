@@ -22,6 +22,8 @@ pub struct Token {
     pub kind: Kind,
     /// Stemmers leave the term as it is.
     pub keyword: bool,
+    /// Of the last token of a text: how many positions after it a filter emptied (`u8::MAX`: that many or more).
+    pub after: u8,
     /// What a dictionary tokenizer says of the word, when a filter of the chain asks for it.
     pub attr: Option<Box<DictAttr>>,
 }
@@ -204,6 +206,7 @@ impl Token {
             len: 1,
             kind: Kind::Word,
             keyword: false,
+            after: 0,
             attr: None,
         }
     }
@@ -524,9 +527,30 @@ impl WordSet {
 #[derive(Debug, Default)]
 pub struct Synonyms {
     /// word sequence → group number
-    pub index: HashMap<Vec<String>, usize>,
+    index: HashMap<Vec<String>, usize>,
     pub groups: Vec<Vec<Vec<String>>>,
-    pub max_len: usize,
+    /// first word of a sequence → the lengths of those that begin with it, the longest first
+    lens: HashMap<String, Vec<usize>>,
+}
+
+impl Synonyms {
+    fn put(&mut self, words: Vec<String>, group: usize) {
+        if let Some(first) = words.first() {
+            let lens = self.lens.entry(first.clone()).or_default();
+            if let Err(at) = lens.binary_search_by(|l| words.len().cmp(l)) {
+                lens.insert(at, words.len());
+            }
+        }
+        self.index.insert(words, group);
+    }
+
+    /// The longest sequence `words` begins with: its length and its group.
+    pub fn at_start(&self, words: &[String]) -> Option<(usize, usize)> {
+        self.lens
+            .get(words.first()?)?
+            .iter()
+            .find_map(|&len| Some((len, *self.index.get(words.get(..len)?)?)))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1191,6 +1215,17 @@ impl Filter {
         )
     }
 
+    /// Whether the filter takes words out of the text and leaves their positions empty.
+    fn drops(&self) -> bool {
+        matches!(
+            self,
+            Filter::Stop(_)
+                | Filter::StopSet(_)
+                | Filter::Keep(_)
+                | Filter::Dictionary(DictionaryStep::JapaneseStopTags(_) | DictionaryStep::KoreanStopTags(_))
+        )
+    }
+
     /// Apply the filter to the token stream.
     fn apply(&self, toks: Vec<Token>, text: &str) -> Vec<Token> {
         // (in place: the tokens are not moved unless one is dropped)
@@ -1358,7 +1393,7 @@ impl Filter {
                 }
                 out
             }
-            Filter::Shingle(o) => shingles(o, toks),
+            Filter::Shingle(o) => shingles(o, toks, 0, 0),
             Filter::Synonyms(syn) => apply_synonyms(syn, toks),
             Filter::SynonymFlat(map) if map.is_empty() => toks,
             Filter::SynonymGraph(map) if map.is_empty() => toks,
@@ -1477,27 +1512,41 @@ pub struct ShingleOpts {
 
 /// Lucene's `ShingleFilter`: at every position the token itself (if `unigrams`), then the shingles of
 /// `min..=max` tokens starting there; a position left empty (a removed stop word) is the filler token.
-fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
-    // one slot per position, with fillers in the gaps
-    let mut slots: Vec<Token> = Vec::with_capacity(toks.len());
-    for t in toks {
-        let from = slots.last().map_or(0, |l| l.pos + 1);
-        {
-            for p in from..t.pos {
-                slots.push(Token::word(o.filler.clone(), p, t.start as usize, t.start as usize));
-            }
+/// `after`: how many positions were emptied after the last token, whose fillers end where the text does (`text_end`).
+fn shingles(o: &ShingleOpts, toks: Vec<Token>, after: u32, text_end: usize) -> Vec<Token> {
+    // one slot per position, with fillers in the gaps (a word may be the same as the filler: they are told apart); no
+    // shingle reaches over more than `max - 1` of them
+    struct Slot {
+        t: Token,
+        filler: bool,
+    }
+    let widest = (o.max - 1) as u32;
+    let gap = |slots: &mut Vec<Slot>, positions: std::ops::Range<u32>, at: usize| {
+        for pos in positions.take(widest as usize) {
+            charge(std::mem::size_of::<Slot>() + o.filler.len());
+            slots.push(Slot {
+                t: Token::word(o.filler.clone(), pos, at, at),
+                filler: true,
+            });
         }
-        if slots.last().is_some_and(|l| l.pos == t.pos) {
-            // (stacked tokens: the first one takes part)
+    };
+    let mut slots: Vec<Slot> = Vec::with_capacity(toks.len());
+    let mut next = 0;
+    for t in toks {
+        // (stacked tokens: the first one takes part)
+        if t.pos < next {
             continue;
         }
-        slots.push(t);
+        gap(&mut slots, next..t.pos, t.start as usize);
+        next = t.pos + 1;
+        slots.push(Slot { t, filler: false });
     }
+    gap(&mut slots, next..next.saturating_add(after), text_end);
     let mut out = Vec::new();
     let mut any = false;
     for i in 0..slots.len() {
-        if o.unigrams && slots[i].term != o.filler {
-            out.push(slots[i].clone());
+        if o.unigrams && !slots[i].filler {
+            out.push(slots[i].t.clone());
         }
         for n in o.min.max(2)..=o.max {
             if n > slots.len() - i {
@@ -1505,17 +1554,17 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
             }
             let w = &slots[i..i + n];
             work(n);
-            if w.iter().all(|t| t.term == o.filler) {
+            if w.iter().all(|s| s.filler) {
                 continue;
             }
             any = true;
             // (the separator is there n - 1 times)
-            fits(w.iter().map(|t| 16 + t.term.len()).sum::<usize>() + (n - 1).saturating_mul(o.sep.len()));
+            fits(w.iter().map(|s| 16 + s.t.term.len()).sum::<usize>() + (n - 1).saturating_mul(o.sep.len()));
             let mut t = Token::word(
-                w.iter().map(|t| t.term.as_str()).collect::<Vec<_>>().join(&o.sep),
-                w[0].pos,
-                w[0].start as usize,
-                w[n - 1].end as usize,
+                w.iter().map(|s| s.t.term.as_str()).collect::<Vec<_>>().join(&o.sep),
+                w[0].t.pos,
+                w[0].t.start as usize,
+                w[n - 1].t.end as usize,
             );
             t.kind = Kind::Shingle;
             // (counted in the sizes given at a position, the single word being the first)
@@ -1524,7 +1573,7 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>) -> Vec<Token> {
         }
     }
     if !any && !o.unigrams && o.unigrams_if_none {
-        return slots.into_iter().filter(|t| t.term != o.filler).collect();
+        return slots.into_iter().filter(|s| !s.filler).map(|s| s.t).collect();
     }
     out
 }
@@ -1536,14 +1585,7 @@ fn apply_synonyms(syn: &Synonyms, toks: Vec<Token>) -> Vec<Token> {
     let mut i = 0;
     let terms: Vec<String> = toks.iter().map(|t| t.term.clone()).collect();
     while i < toks.len() {
-        let mut matched = None;
-        for len in (1..=syn.max_len.min(toks.len() - i)).rev() {
-            if let Some(g) = syn.index.get(&terms[i..i + len]) {
-                matched = Some((len, *g));
-                break;
-            }
-        }
-        match matched {
+        match syn.at_start(&terms[i..]) {
             Some((len, g)) => {
                 let base = toks[i].pos;
                 let (s, e) = (toks[i].start, toks[i + len - 1].end);
@@ -1681,9 +1723,23 @@ impl Analyzer {
         self.filtered(toks, text)
     }
     fn filtered(&self, mut toks: Vec<Token>, text: &str) -> Vec<Token> {
+        // the positions of the words dropped at the end of the text, which no token shows
+        let mut after = 0u32;
+        let past = |toks: &[Token]| toks.last().map_or(0, |t| t.pos + 1);
         for f in &self.filters {
             next_pass(&toks, f.in_place());
+            if let Filter::Shingle(o) = f {
+                toks = shingles(o, toks, std::mem::take(&mut after), text.len());
+                continue;
+            }
+            let was = past(&toks);
             toks = f.apply(toks, text);
+            if f.drops() {
+                after += was.saturating_sub(past(&toks));
+            }
+        }
+        if let Some(t) = toks.last_mut() {
+            t.after = after.min(u8::MAX as u32) as u8;
         }
         toks
     }
@@ -3132,7 +3188,6 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                 let g = syn.groups.len();
                 syn.groups.push(variants.clone());
                 for v in variants {
-                    syn.max_len = syn.max_len.max(v.len());
                     match syn.index.get(&v).copied() {
                         // (a word of several lines stands for the words of all of them)
                         Some(old) if own.contains_key(&old) => {
@@ -3149,12 +3204,12 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                             let more = syn.groups[g].iter().filter(|w| !syn.groups[old].contains(w));
                             all.extend(more.cloned());
                             own.insert(syn.groups.len(), all.iter().cloned().collect());
-                            syn.index.insert(v, syn.groups.len());
+                            syn.put(v, syn.groups.len());
                             syn.groups.push(all);
                         }
                         Some(_) => {}
                         None => {
-                            syn.index.insert(v, g);
+                            syn.put(v, g);
                         }
                     }
                 }

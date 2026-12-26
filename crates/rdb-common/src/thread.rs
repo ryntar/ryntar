@@ -119,34 +119,70 @@ pub fn scope<'env, T>(f: impl for<'scope> FnOnce(Scope<'scope, 'env>) -> T) -> T
     t::scope(|s| f(Scope(s)))
 }
 
-/// `f` of every item, in order, on at most `most` threads, the caller's among them. `Err`: it panicked. With fewer
-/// threads than asked for, when the system gives no more, the work only takes longer.
-pub fn each_of<T: Sync, R: Send>(items: &[T], most: usize, f: impl Fn(&T) -> R + Sync) -> Vec<t::Result<R>> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let next = AtomicUsize::new(0);
-    let work = || {
-        let mut done = Vec::new();
-        loop {
-            let k = next.fetch_add(1, Ordering::Relaxed);
-            let Some(x) = items.get(k) else { return done };
-            done.push((k, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(x)))));
+/// The parts of one request that run at a time in [`side_by_side`]: an index, or a request for many, may have thousands.
+pub const AT_ONCE: usize = 64;
+
+/// [`at_most`] with [`AT_ONCE`] threads.
+pub fn side_by_side<I: Send, T: Send>(jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
+    at_most(AT_ONCE, jobs, f)
+}
+
+/// Runs `f` with each of `jobs` on a thread of its own, `most` of them at a time at most; the results are in the order
+/// of the jobs. An error is the payload of a panic. Where no thread is to be had, a job waits for those that run, and the
+/// last resort is the thread of the caller.
+pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
+    let most = most.max(1);
+    struct Done(crate::sync::mpsc::Sender<()>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
         }
-    };
-    let mut done = scope(|s| {
-        let others: Vec<_> = (1..most.min(items.len()))
-            .map_while(|_| Builder::new().spawn_scoped(s.0, work).ok())
-            .collect();
-        let mut done = work();
-        for h in others {
-            match h.join() {
-                Ok(d) => done.extend(d),
-                Err(e) => std::panic::resume_unwind(e),
+    }
+    enum At<'scope, T> {
+        Thread(ScopedJoinHandle<'scope, T>),
+        Here(t::Result<T>),
+    }
+    let jobs: Vec<crate::sync::Mutex<Option<I>>> = jobs.into_iter().map(|j| crate::sync::Mutex::new(Some(j))).collect();
+    let take = |i: usize| jobs[i].lock().unwrap_or_else(|p| p.into_inner()).take();
+    let run = |i: usize| take(i).map(&f);
+    let (tx, over) = crate::sync::mpsc::channel();
+    let results: Vec<t::Result<Option<T>>> = scope(|s| {
+        let mut running = 0;
+        let mut all = Vec::with_capacity(jobs.len());
+        for i in 0..jobs.len() {
+            loop {
+                if running < most {
+                    let (run, done) = (&run, Done(tx.clone()));
+                    let work = move || {
+                        let _done = done;
+                        run(i)
+                    };
+                    if let Ok(h) = Builder::new().spawn_scoped(s.0, work) {
+                        running += 1;
+                        all.push(At::Thread(h));
+                        break;
+                    }
+                    // (the work that was not begun has said that it is over)
+                    let _ = over.recv();
+                    if running == 0 {
+                        let here = std::panic::AssertUnwindSafe(|| run(i));
+                        all.push(At::Here(std::panic::catch_unwind(here)));
+                        break;
+                    }
+                }
+                let _ = over.recv();
+                running -= 1;
             }
         }
-        done
+        let end = |a: At<'_, _>| match a {
+            At::Thread(h) => h.join(),
+            At::Here(r) => r,
+        };
+        all.into_iter().map(end).collect()
     });
-    done.sort_unstable_by_key(|d| d.0);
-    done.into_iter().map(|d| d.1).collect()
+    // (each was there to be taken once)
+    let whole = |r: t::Result<Option<T>>| r.and_then(|x| x.ok_or_else(|| Box::new("the job was gone") as _));
+    results.into_iter().map(whole).collect()
 }
 
 thread_local! {
@@ -272,6 +308,47 @@ fn lowest() -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn jobs_run_side_by_side_but_not_all_at_once() {
+        let (now, most, most_of) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        let jobs: Vec<usize> = (0..5 * AT_ONCE).collect();
+        let out = side_by_side(jobs, |i| {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            t::sleep(std::time::Duration::from_millis(2));
+            now.fetch_sub(1, SeqCst);
+            // (one that ends in a panic holds up none)
+            if i == 7 {
+                std::panic::resume_unwind(Box::new("seven"));
+            }
+            2 * i
+        });
+        assert_eq!(out.len(), 5 * AT_ONCE);
+        for (i, r) in out.into_iter().enumerate() {
+            match r {
+                Ok(x) => assert_eq!(x, 2 * i),
+                Err(p) => assert_eq!((i, p.downcast_ref::<&str>()), (7, Some(&"seven"))),
+            }
+        }
+        let most = most.load(SeqCst);
+        assert!((2..=AT_ONCE).contains(&most), "{most} at once");
+        assert!(side_by_side(Vec::<u8>::new(), |x| x).is_empty());
+        // (a number of their own, one at least)
+        for n in [0, 1, 2] {
+            most_of.store(0, SeqCst);
+            let out = at_most(n, (0..12).collect(), |i: usize| {
+                most_of.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+                t::sleep(std::time::Duration::from_millis(1));
+                now.fetch_sub(1, SeqCst);
+                i
+            });
+            assert!(out.into_iter().map(|r| r.unwrap()).eq(0..12));
+            assert!((1..=n.max(1)).contains(&most_of.load(SeqCst)), "{n}");
+        }
+    }
+
     #[test]
     fn the_stack_left_is_known() {
         #[inline(never)]

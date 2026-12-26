@@ -902,12 +902,14 @@ enum T {
     Str(String),
     Id(String),
     Op(&'static str),
+    /// `/pattern/flags`
+    Re(String, String),
 }
 
-const OPS: [&str; 53] = [
-    ">>>=", ">>>", "<<=", ">>=", "&=", "|=", "^=", "<<", ">>", "===", "!==", "?.", "?:", "->", "++", "--", "+=", "-=",
-    "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "!", "=", "?", ":", ".",
-    ",", ";", "(", ")", "[", "]", "{", "}", "&", "|", "^", "~", "@", "#",
+const OPS: [&str; 55] = [
+    "==~", "=~", ">>>=", ">>>", "<<=", ">>=", "&=", "|=", "^=", "<<", ">>", "===", "!==", "?.", "?:", "->", "++", "--",
+    "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "<", ">", "!", "=", "?",
+    ":", ".", ",", ";", "(", ")", "[", "]", "{", "}", "&", "|", "^", "~", "@", "#",
 ];
 
 fn lex(src: &str) -> EsResult<Vec<T>> {
@@ -928,6 +930,26 @@ fn lex(src: &str) -> EsResult<Vec<T>> {
                 i += 1;
             }
             i += 2;
+        } else if ch == '/'
+            && !matches!(
+                out.last(),
+                Some(T::Int(_) | T::Num(_) | T::Str(_) | T::Id(_) | T::Op(")" | "]"))
+            )
+        {
+            // (a slash after a value divides it)
+            let start = i + 1;
+            i = start;
+            while c.get(i).is_some_and(|x| *x != '/' && *x != '\n') {
+                i += if c[i] == '\\' { 2 } else { 1 };
+            }
+            if c.get(i) != Some(&'/') {
+                return Err(compile_err("unexpected character [/]."));
+            }
+            let text = c[start..i].iter().collect();
+            i += 1;
+            let flags: String = c[i..].iter().take_while(|x| x.is_ascii_alphabetic()).collect();
+            i += flags.len();
+            out.push(T::Re(text, flags));
         } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             let start = i;
             let mut float = false;
@@ -1062,6 +1084,8 @@ enum Expr {
     Step(Box<Expr>, i64, bool),
     Cast(String, Box<Expr>),
     InstanceOf(Box<Expr>, String),
+    /// `text =~ /pattern/`; `==~` has the pattern for the whole text
+    Matches(Box<Expr>, regex::Regex),
 }
 
 #[derive(Clone, Debug)]
@@ -1124,7 +1148,8 @@ const TYPES: [&str; 47] = [
 ];
 
 /// Classes with functions or constants a script may use.
-const CLASSES: [&str; 30] = [
+const CLASSES: [&str; 31] = [
+    "System",
     "Math",
     "Integer",
     "Long",
@@ -1535,7 +1560,7 @@ impl Parser {
                 "|" => 3,
                 "^" => 4,
                 "&" => 5,
-                "==" | "!=" | "===" | "!==" => 6,
+                "==" | "!=" | "===" | "!==" | "=~" | "==~" => 6,
                 "<" | "<=" | ">" | ">=" => 7,
                 "<<" | ">>" | ">>>" => 8,
                 "+" | "-" => 9,
@@ -1548,6 +1573,14 @@ impl Parser {
             self.taller()?;
             chain += 1;
             self.i += 1;
+            if matches!(op, "=~" | "==~") {
+                let Some(T::Re(text, flags)) = self.peek().cloned() else {
+                    return Err(compile_err(format!("[{op}] takes a pattern written as /pattern/ here")));
+                };
+                self.i += 1;
+                lhs = Expr::Matches(Box::new(lhs), pattern(&text, &flags, op == "==~")?);
+                continue;
+            }
             let rhs = self.binary(prec)?;
             lhs = match op {
                 "||" => Expr::Or(Box::new(lhs), Box::new(rhs)),
@@ -1785,11 +1818,97 @@ impl Parser {
                     self.i += 1;
                     Expr::Static(String::new(), w, self.arguments()?)
                 }
+                // `Character::isDigit`: a function of one value
+                class if (TYPES.contains(&class) || CLASSES.contains(&class)) && self.is(":") => {
+                    if !matches!(self.t.get(self.i + 1), Some(T::Op(":"))) {
+                        return Ok(Expr::Var(self.name(&w)));
+                    }
+                    self.i += 2;
+                    let name = self.ident()?;
+                    let x = self.declared("__referred");
+                    let of = Expr::Var(x);
+                    let body = match (class, name.as_str()) {
+                        (_, "new") => Expr::New(w, vec![]),
+                        ("Character" | "Math" | "Objects" | "Collections" | "Arrays", _)
+                        | (_, "valueOf" | "parseInt" | "parseLong" | "parseDouble" | "parseFloat" | "parseBoolean") => {
+                            Expr::Static(w, name, vec![of])
+                        }
+                        _ => Expr::Call(Box::new(of), name, vec![], false),
+                    };
+                    Expr::Lambda(vec![x], Box::new(Stmt::Expr(body)))
+                }
                 _ => Expr::Var(self.name(&w)),
             },
             other => return Err(compile_err(format!("unexpected [{other:?}]"))),
         })
     }
+}
+
+/// A pattern of Java. (What needs to go back in the text, as `\\1` or `(?=a)`, there is not.)
+fn pattern(text: &str, flags: &str, whole: bool) -> EsResult<regex::Regex> {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut within = 0usize;
+    let mut c = text.chars();
+    while let Some(x) = c.next() {
+        match x {
+            // (these know the letters of ASCII only)
+            '\\' => {
+                let set = match c.next() {
+                    Some('d') => "0-9",
+                    Some('w') => "0-9A-Za-z_",
+                    Some('s') => r" \t\n\x0B\x0C\r",
+                    Some('D') => "^0-9",
+                    Some('W') => "^0-9A-Za-z_",
+                    Some('S') => r"^ \t\n\x0B\x0C\r",
+                    // (a slash is written so in a script)
+                    Some('/') => {
+                        out.push('/');
+                        continue;
+                    }
+                    Some(o) => {
+                        out.extend(['\\', o]);
+                        continue;
+                    }
+                    None => return Err(compile_err("Error compiling regex: a lone [\\] at the end")),
+                };
+                out.push('[');
+                out.push_str(set);
+                out.push(']');
+                continue;
+            }
+            '[' => within += 1,
+            ']' => within = within.saturating_sub(1),
+            _ => {}
+        }
+        out.push(x);
+    }
+    if whole {
+        out = format!(r"\A(?:{out})\z");
+    }
+    let mut b = regex::RegexBuilder::new(&out);
+    b.size_limit(1 << 20);
+    for f in flags.chars() {
+        match f {
+            'i' | 'u' | 'U' => b.case_insensitive(flags.contains('i')),
+            'm' => b.multi_line(true),
+            's' => b.dot_matches_new_line(true),
+            'x' => b.ignore_whitespace(true),
+            f => return Err(compile_err(format!("Unknown flag [{f}] of a pattern"))),
+        };
+    }
+    b.build().map_err(|e| {
+        let why = e.to_string();
+        compile_err(format!(
+            "Error compiling regex: {}",
+            why.lines().last().unwrap_or_default()
+        ))
+    })
+}
+
+/// `Character.isDigit`: the decimal digits of all scripts.
+fn is_digit(c: char) -> bool {
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    c.is_ascii_digit() || (!c.is_ascii() && get_general_category(c) == GeneralCategory::DecimalNumber)
 }
 
 /// A compiled script.
@@ -1926,6 +2045,7 @@ impl DocReads {
             | Expr::Flip(a)
             | Expr::Step(a, ..)
             | Expr::Cast(_, a)
+            | Expr::Matches(a, _)
             | Expr::InstanceOf(a, _) => self.expr(a),
             Expr::Index(a, b) | Expr::Bin(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Elvis(a, b) => {
                 self.expr(a);
@@ -2816,6 +2936,13 @@ impl Run<'_> {
                     },
                     None => JavaRandom::unseeded(),
                 })),
+                "Date" => V::time(match args.first() {
+                    Some(a) => match self.eval(a)? {
+                        V::Int(ms) => Time::instant(ms),
+                        other => return Err(err(format!("cannot make a Date of a [{}]", other.type_name()))),
+                    },
+                    None => Time::instant(crate::util::now_ms() as i64),
+                }),
                 other => return Err(err(format!("cannot create an object of type [{other}]"))),
             },
             Expr::ListLit(items) => {
@@ -2912,6 +3039,14 @@ impl Run<'_> {
                     _ => v,
                 }
             }
+            Expr::Matches(x, re) => match self.eval(x)? {
+                V::Str(s) => {
+                    copied(s.len())?;
+                    V::Bool(re.is_match(&s))
+                }
+                V::Null => return Err(err("cannot match a null value against a pattern")),
+                other => return Err(err(format!("cannot match a [{}] against a pattern", other.type_name()))),
+            },
             Expr::InstanceOf(x, ty) => {
                 let v = self.eval(x)?;
                 V::Bool(matches!(
@@ -3455,6 +3590,10 @@ impl Run<'_> {
                 let text = |i: usize| -> EsResult<String> { arg(i)?.text() };
                 let chars = || s.chars().collect::<Vec<char>>();
                 match name {
+                    "chars" => {
+                        copied(s.len())?;
+                        V::list(s.encode_utf16().map(|c| V::Int(c as i64)).collect())
+                    }
                     "length" => V::Int(s.chars().count() as i64),
                     "isEmpty" => V::Bool(s.is_empty()),
                     "toLowerCase" | "toUpperCase" => {
@@ -3614,6 +3753,7 @@ pub fn sql_value(name: &str, a: &[crate::script::Val]) -> EsResult<crate::script
     use crate::script::Val;
     let of = |v: &Val| match v {
         Val::Num(x) => V::Num(*x),
+        Val::Int(x) => V::Int(*x),
         Val::Bool(b) => V::Bool(*b),
         Val::Str(s) => V::Str(Rc::from(s.as_str())),
         Val::Null => V::Null,
@@ -3750,6 +3890,46 @@ fn static_call(class: &str, name: &str, a: &[V]) -> EsResult<V> {
             _ => return Err(err(format!("{class}.{name} takes two values"))),
         },
         ("Collections", "emptySet") => V::set(Default::default()),
+        ("System", "currentTimeMillis") => V::Int(crate::util::now_ms() as i64),
+        ("System", "nanoTime") => {
+            thread_local!(static SINCE: std::time::Instant = std::time::Instant::now());
+            V::Int(SINCE.with(|s| s.elapsed().as_nanos() as i64))
+        }
+        ("Character", _) if a.len() == 1 => {
+            let c = match &a[0] {
+                V::Int(n) => u32::try_from(*n).ok().and_then(char::from_u32),
+                V::Str(s) if s.chars().nth(1).is_none() => s.chars().next(),
+                _ => return Err(err(format!("[Character.{name}] takes a character"))),
+            };
+            let c = c.unwrap_or('\u{fffd}');
+            match name {
+                "isDigit" => V::Bool(is_digit(c)),
+                "isLetter" | "isAlphabetic" => V::Bool(c.is_alphabetic()),
+                "isLetterOrDigit" => V::Bool(c.is_alphabetic() || is_digit(c)),
+                "isUpperCase" => V::Bool(c.is_uppercase()),
+                "isLowerCase" => V::Bool(c.is_lowercase()),
+                "isWhitespace" => V::Bool(c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')),
+                "toUpperCase" | "toLowerCase" => {
+                    let to = match name {
+                        "toUpperCase" => c.to_uppercase().next(),
+                        _ => c.to_lowercase().next(),
+                    }
+                    .unwrap_or(c);
+                    match &a[0] {
+                        V::Int(_) => V::Int(to as i64),
+                        _ => V::str(to.to_string()),
+                    }
+                }
+                "getNumericValue" => V::Int(c.to_digit(36).map_or(-1, i64::from)),
+                "toString" | "valueOf" => V::str(c.to_string()),
+                _ => return Err(err(format!("static method [java.lang.Character, {name}/1] not found"))),
+            }
+        }
+        ("Collections", "singleton") if a.len() == 1 => {
+            let mut one = Table::hashed();
+            one.insert(a[0].key()?, ());
+            V::set(one)
+        }
         ("Collections", "singletonList") | ("List", "of") => {
             copied(a.len())?;
             V::list(a.to_vec())
@@ -3872,6 +4052,8 @@ impl Program {
             asked: None,
         };
         let out = self.body_of(&mut run);
+        let work = WORK.with(|w| w.get()) / WORK_PER_STEP;
+        DONE.with(|d| d.set(d.get().saturating_add(run.steps + work)));
         *room = run.vars;
         out
     }

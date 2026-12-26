@@ -127,6 +127,20 @@ pub fn java_double(d: f64, out: &mut String) {
 /// `digits` (no trailing zeros) × 10^(`exp` - digits + 1), laid out as `Double.toString` does for `a`.
 /// [`java_double`] as a new string: a double turned into text by Elasticsearch (`String.valueOf(double)`), as in
 /// the keys of range buckets, of keyed histograms and of keyed percentiles.
+/// A number as Java's `Double.parseDouble` reads it.
+pub fn parse_java_double(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let plain = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !matches!(plain, "NaN" | "Infinity") && !plain.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        // (Rust knows more names of infinity)
+        return None;
+    }
+    match plain.ends_with(['f', 'F', 'd', 'D']) {
+        true => s[..s.len() - 1].parse().ok(),
+        false => s.parse().ok(),
+    }
+}
+
 pub fn java_double_string(d: f64) -> String {
     let mut s = String::with_capacity(24);
     java_double(d, &mut s);
@@ -172,7 +186,7 @@ impl serde_json::ser::Formatter for EsFormatter {
     }
     fn write_f32<W: ?Sized + std::io::Write>(&mut self, w: &mut W, value: f32) -> std::io::Result<()> {
         // (a float is written by the digits of its own shortest form, as Java's `Float.toString` does)
-        let v = value.to_string().parse::<f64>().unwrap_or(value as f64);
+        let v = float_digits(value);
         self.write_f64(w, v)
     }
     /// (a control character without a short escape has its digits in upper case)
@@ -534,4 +548,40 @@ mod tests {
         );
         assert_eq!(civil_from_days(0), (1970, 1, 1));
     }
+}
+
+/// The number whose digits are those Java prints a float by: the fewest that name it, two at least, and of two such
+/// as near to it the even one (18516.8125 is 18516.812).
+pub(crate) fn float_digits(x: f32) -> f64 {
+    if x == 0.0 || !x.is_finite() {
+        return x as f64;
+    }
+    let short = format!("{x:e}");
+    let digits = short
+        .bytes()
+        .take_while(|b| *b != b'e')
+        .filter(u8::is_ascii_digit)
+        .count();
+    let even = format!("{x:.n$e}", n = digits.max(2) - 1);
+    let text = if even.parse::<f32>() == Ok(x) { even } else { short };
+    text.parse().unwrap_or(x as f64)
+}
+
+#[cfg(test)]
+#[test]
+fn digits_of_a_float() {
+    for (x, d) in [
+        (18516.0 + 13.0 / 16.0, 18516.812),
+        (4517.0 + 17.0 / 32.0, 4517.5312),
+        (6.0 + 253.0 / 256.0, 6.9882812),
+        (73.0 / 512.0, 0.14257812),
+        (1.1, 1.1),
+        (-0.3, -0.3),
+        (16777216.0, 16777216.0),
+        (f32::MAX, 3.4028235e38),
+    ] {
+        assert_eq!(float_digits(x), d);
+    }
+    // a subnormal has two digits: 8.4E-45, not 8E-45
+    assert_eq!(float_digits(f32::from_bits(6)), 8.4e-45);
 }

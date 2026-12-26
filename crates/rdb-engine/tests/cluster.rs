@@ -312,11 +312,13 @@ fn interrupted_replication_is_invisible() {
     let dst = Arc::new(MemStorage::new());
     replicate_shards(&*src, &*dst, "t", &[0, 1]).unwrap();
     primary.write(&to_batch(&schema(), &gen_rows(900, 2, "b-"))).unwrap();
+    let mut interrupted = 0;
     for budget in [0i64, 500, 5_000, 20_000, 60_000] {
         let faulty = FaultyStorage::new(dst.clone(), budget);
         if replicate_shards(&*src, &faulty, "t", &[0, 1]).is_ok() {
             break;
         }
+        interrupted += 1;
         // the partially downloaded version is not visible: CURRENT is unchanged, the table opens and serves the old data
         let t = Table::open(dst.clone(), "t", BlockCache::unbounded(8 << 20), ctx.clone()).unwrap();
         assert_eq!(
@@ -329,6 +331,8 @@ fn interrupted_replication_is_invisible() {
             "recovery removed the partially downloaded files"
         );
     }
+    // (one that began to copy among them)
+    assert!(interrupted > 1, "{interrupted} deliveries were interrupted");
     replicate_shards(&*src, &*dst, "t", &[0, 1]).unwrap();
     let t = Table::open(dst, "t", BlockCache::unbounded(8 << 20), ctx).unwrap();
     assert_eq!((t.version(), t.snapshot().live_rows()), (3, 1500));
