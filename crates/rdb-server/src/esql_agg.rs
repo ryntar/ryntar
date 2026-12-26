@@ -320,15 +320,20 @@ impl Agg {
         st.n += 1;
         for v in v.each() {
             for o in outs {
-                let at = all.partition_point(|(k, _)| {
-                    let order = cmp_v(k, v);
-                    order.is_eq() || order.is_gt() == greatest
-                });
-                if at >= most {
-                    continue;
+                // (from `most` on those before are in order: the last of them is what a value has to be better than)
+                if all.len() >= most {
+                    let better = |(k, _): &(V, V)| {
+                        let order = cmp_v(v, k);
+                        order.is_ne() && order.is_gt() == greatest
+                    };
+                    if !most.checked_sub(1).is_some_and(|last| better(&all[last])) {
+                        continue;
+                    }
                 }
-                all.insert(at, (v.copy(), o.copy()));
-                all.truncate(most);
+                all.push((v.copy(), o.copy()));
+                if all.len() == most || all.len() == most.saturating_add(most.max(64)) {
+                    cut(all, most, greatest);
+                }
             }
         }
     }
@@ -376,7 +381,8 @@ impl Agg {
             (AggKind::StdDev, Some(More::Spread(_, m2))) => told(finite_number((m2 / n).sqrt())),
             (AggKind::Values, Some(More::Values(all, _))) => V::many(all),
             (AggKind::Sample(_), Some(More::Drawn(all, _))) => V::many(all),
-            (AggKind::Top(..), Some(More::Pairs(all))) => {
+            (AggKind::Top(most, greatest), Some(More::Pairs(mut all))) => {
+                cut(&mut all, most, greatest);
                 let second = self.args.len() > 1;
                 V::many(all.into_iter().map(|(k, o)| if second { o } else { k }).collect())
             }
@@ -387,6 +393,13 @@ impl Agg {
             _ => V::Null,
         }
     }
+}
+
+/// Puts pairs in order, equal ones as they came, and drops those past the first `most`.
+fn cut(all: &mut Vec<(V, V)>, most: usize, greatest: bool) {
+    crate::util::paced(1 + all.len() / 16);
+    all.sort_by(|(a, _), (b, _)| if greatest { cmp_v(b, a) } else { cmp_v(a, b) });
+    all.truncate(most);
 }
 
 impl Geo {

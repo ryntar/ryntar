@@ -1045,13 +1045,14 @@ impl Server {
         }
         // (the stopper of a server that failed to start waits for this)
         self.term.set();
-        settle("background threads", &|| {
-            self.threads.iter().filter(|t| !t.is_finished()).count()
-        });
+        let running = || self.threads.iter().filter(|t| !t.is_finished());
+        settle("background threads", &|| running().count());
         // what was written since the flush before `stop`
         let failed = if flush { self.core.flush().err() } else { None };
         vectors::forget_waiting();
         settle("vector graph builds", &vectors::graphs_pending);
+        // (which ones: nothing else tells it afterwards)
+        left.extend(running().map(|t| format!("the thread [{}]", t.thread().name().unwrap_or("?"))));
         if !left.is_empty() || failed.is_some() {
             return self.unfinished(left, failed);
         }

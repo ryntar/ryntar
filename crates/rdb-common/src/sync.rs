@@ -59,16 +59,67 @@ pub fn firm<T>(f: impl FnOnce() -> T) -> T {
 ///
 /// A thread that waits for its turn must hold no lock that the one who has it may ask for.
 #[derive(Debug, Default)]
-pub struct Turn(std::sync::Mutex<()>);
+pub struct Turn {
+    taken: std::sync::Mutex<bool>,
+    free: std::sync::Condvar,
+}
+
+/// The turn of a thread, which ends with it.
+#[derive(Debug)]
+pub struct Taken<'a>(&'a Turn);
 
 impl Turn {
     pub const fn new() -> Turn {
-        Turn(std::sync::Mutex::new(()))
+        Turn {
+            taken: std::sync::Mutex::new(false),
+            free: std::sync::Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.taken.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether somebody has the turn now.
+    pub fn is_taken(&self) -> bool {
+        *self.state()
     }
 
     /// Waits for the turn, which ends with what is returned.
-    pub fn wait(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    pub fn wait(&self) -> Taken<'_> {
+        let mut taken = self.state();
+        while *taken {
+            taken = self.free.wait(taken).unwrap_or_else(|p| p.into_inner());
+        }
+        *taken = true;
+        Taken(self)
+    }
+
+    /// Waits for the turn as long as `goes_on`, which is asked again and again while another has it, and once the turn has come.
+    pub fn wait_while<E>(&self, mut goes_on: impl FnMut() -> Result<(), E>) -> Result<Taken<'_>, E> {
+        const ASK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
+        loop {
+            let mine = {
+                let mut taken = self.state();
+                if *taken {
+                    let woken = self.free.wait_timeout(taken, ASK_AGAIN);
+                    taken = woken.unwrap_or_else(|p| p.into_inner()).0;
+                }
+                (!std::mem::replace(&mut *taken, true)).then(|| Taken(self))
+            };
+            // (without the lock: it may be ended here. And with the turn: the one before may have had it for long)
+            goes_on()?;
+            if let Some(mine) = mine {
+                return Ok(mine);
+            }
+        }
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *self.0.state() = false;
+        self.0.free.notify_one();
     }
 }
 
@@ -290,6 +341,30 @@ impl<T> Deref for LazyLock<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_is_waited_for_while_it_is_worth_it() {
+        let turn = Turn::new();
+        let (held, asked) = (turn.wait(), Cell::new(0));
+        let no = |n: u32| {
+            asked.set(asked.get() + 1);
+            if asked.get() < n {
+                Ok(())
+            } else {
+                Err(asked.get())
+            }
+        };
+        assert_eq!(turn.wait_while(|| no(3)).unwrap_err(), 3);
+        assert!(turn.is_taken());
+        drop(held);
+        // (it came, and is not wanted any more: the next one has it)
+        assert_eq!(turn.wait_while(|| no(1)).unwrap_err(), 4);
+        assert!(!turn.is_taken());
+        let held = turn.wait_while(|| Ok::<(), ()>(())).unwrap();
+        assert!(turn.is_taken() && !is_firm());
+        drop(held);
+        assert!(!turn.is_taken());
+    }
 
     #[test]
     fn the_holder_of_a_lock_is_firm() {

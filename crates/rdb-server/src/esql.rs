@@ -25,7 +25,7 @@ use crate::index::Index;
 
 use agg::{is_aggregate, kahan, Agg, AggKind, AggState};
 use parse::{Ast, Cmd, Field, Node, Params, Parser, STAR};
-pub(crate) use rows::{Asked, Page, Reader, WIRE as ROWS_WIRE};
+pub(crate) use rows::{Asked, Page, Parked, Reader, MOST_BYTES as PAGE_BYTES, WIRE as ROWS_WIRE};
 
 /// The `LIMIT` Elasticsearch adds to a query without one, and the largest it accepts.
 const DEFAULT_LIMIT: usize = 1000;
@@ -962,6 +962,8 @@ struct Col {
     union: Option<Arc<Vec<Ty>>>,
     /// the field of the index it is, for a search in it
     field: Option<search::Indexed>,
+    /// how an index has its values, while a condition on it is one that Elasticsearch gives to the index
+    kept: Option<Kept>,
 }
 
 impl Col {
@@ -974,6 +976,7 @@ impl Col {
             width: None,
             union: None,
             field: None,
+            kept: None,
         }
     }
 }
@@ -1150,6 +1153,35 @@ fn same(a: &Node, b: &Node) -> bool {
         (Ast::Like(a, p, r), Ast::Like(b, q, s)) => r == s && p == q && same(a, b),
         _ => false,
     }
+}
+
+/// A condition as Elasticsearch simplifies those of `WHERE` before it looks at any row: a null joined by `OR` is left out,
+/// and one joined by `AND` is all there is.
+fn without_null(e: &E) -> E {
+    let null = |e: &E| matches!(e, E::Lit(V::Null));
+    crate::memgov::made(std::mem::size_of::<E>() + 16, "esql");
+    match e.over(&mut |x| Some(without_null(x))).unwrap_or(E::Lit(V::Null)) {
+        E::Or(a, b) if null(&a) => *b,
+        E::Or(a, b) if null(&b) => *a,
+        E::And(a, b) if null(&a) || null(&b) => E::Lit(V::Null),
+        e => e,
+    }
+}
+
+/// Whether two expressions with the same text were also compiled to the same, in the same unit.
+fn alike(a: &E, b: &E) -> bool {
+    let own = match (a, b) {
+        (E::Lit(v), E::Lit(w)) => group_key(v) == group_key(w),
+        (E::Col(i), E::Col(k)) => i == k,
+        (E::Fun(f, ..), E::Fun(g, ..)) => std::mem::discriminant(f) == std::mem::discriminant(g),
+        (E::Cmp(o, ..), E::Cmp(p, ..)) => o == p,
+        (E::Arith(o, _, _, t, _), E::Arith(p, _, _, u, _)) => o == p && t == u,
+        (E::Shift(_, _, s, t, _), E::Shift(_, _, z, u, _)) => s == z && t == u,
+        (E::Neg(_, t, _), E::Neg(_, u, _)) => t == u,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    };
+    let (a, b) = (a.parts(), b.parts());
+    own && a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| alike(a, b))
 }
 
 /// Whether `part` is the expression or a part of it.
@@ -1359,6 +1391,8 @@ impl<'a> Ctx<'a> {
     /// A constant text as a value of the type `to`; what is no constant text stays as it is.
     fn cast_text(&self, a: &mut fun::Arg, to: Ty) -> EsResult<()> {
         let s = match (&a.0, &a.2.ast) {
+            // (it is one already: what is kept of an address or a version is no text of it)
+            _ if a.1 != Ty::Null && !a.1.string() => return Ok(()),
             (E::Lit(V::S(s)), Ast::Str(_) | Ast::Val(V::S(_), Ty::Keyword)) => s.clone(),
             _ => return Ok(()),
         };
@@ -1552,7 +1586,13 @@ impl<'a> Ctx<'a> {
                 _ => None,
             }
         };
+        let lit_key = |e: &E| match e {
+            E::Lit(v) => Some(group_key(v)),
+            _ => None,
+        };
         let mut joined: Vec<(E, Node, Vec<E>, bool, usize)> = vec![];
+        // the constants of each
+        let mut had_there: Vec<std::collections::HashSet<String>> = vec![];
         let mut out: Vec<Option<E>> = Vec::with_capacity(all.len());
         for (i, (e, at)) in all.into_iter().enumerate() {
             let Some((x, of, with, nets)) = asked(&e, at) else {
@@ -1560,17 +1600,17 @@ impl<'a> Ctx<'a> {
                 continue;
             };
             crate::util::paced(joined.len());
-            let had = joined.iter_mut().find(|j| same(&j.1, &of));
-            let Some(j) = had else {
+            // (what is compared as nanoseconds here may be a date there)
+            let had = joined.iter().position(|j| same(&j.1, &of) && alike(&j.0, &x));
+            let Some((j, keys)) = had.map(|k| (&mut joined[k], &mut had_there[k])) else {
+                had_there.push(with.iter().filter_map(lit_key).collect());
                 joined.push((x, of, with, nets, i));
                 out.push(Some(e));
                 continue;
             };
             let mut more = false;
             for v in with {
-                let E::Lit(new) = &v else { continue };
-                let key = group_key(new);
-                if !j.2.iter().any(|h| matches!(h, E::Lit(h) if group_key(h) == key)) {
+                if lit_key(&v).is_some_and(|k| keys.insert(k)) {
                     j.2.push(v);
                     more = true;
                 }
@@ -1681,6 +1721,30 @@ impl<'a> Ctx<'a> {
         if args.iter().all(|a| a.1 == Ty::Null) {
             return Ok((E::Lit(V::Null), Ty::Boolean));
         }
+        // (all of them of the other kind of dates)
+        let other = |u: Ty| u == Ty::Null || u.instant() && u != t;
+        let (x, t) = match t.instant() && args.iter().all(|a| other(a.1)) {
+            true => {
+                let ns = |e: E, of: Ty| match of {
+                    Ty::Datetime => folded(E::Arith(
+                        "ns",
+                        Box::new(e),
+                        Box::new(E::Lit(V::I(0))),
+                        Ty::DateNanos,
+                        Src::of(n),
+                    )),
+                    _ => e,
+                };
+                for a in &mut args {
+                    a.0 = ns(std::mem::replace(&mut a.0, E::Lit(V::Null)), a.1);
+                    if a.1 != Ty::Null {
+                        a.1 = Ty::DateNanos;
+                    }
+                }
+                (ns(x, t), Ty::DateNanos)
+            }
+            false => (x, t),
+        };
         for (i, (_, u, a)) in args.iter().enumerate() {
             let alike =
                 t == Ty::Null || *u == Ty::Null || t == *u || t.numeric() && u.numeric() || t.string() && u.string();
@@ -2292,6 +2356,10 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
                         many = true;
                         false
                     }
+                    // (a list knows the two zeros apart, which `==` does not)
+                    (x, y) if matches!(x, V::D(_)) || matches!(y, V::D(_)) => {
+                        x.f64().zip(y.f64()).is_some_and(|(x, y)| x.to_bits() == y.to_bits())
+                    }
                     (x, y) => ordered(x, y).is_some_and(|o| o.is_eq()),
                 });
                 if hit {
@@ -2371,6 +2439,7 @@ fn arith(op: &str, x: &V, y: &V, t: Ty) -> fun::R {
         (V::Null, _) | (_, V::Null) => return Ok(V::Null),
         (V::M(_), _) | (_, V::M(_)) => return Err(fun::many_values()),
         // (a date among nanoseconds: what is out of their range stays above or below all of them)
+        (x, _) if op == "place" => return Ok(x.f64().map_or(V::Null, |d| V::I(placed_number(d)))),
         (V::I(ms), _) if op == "ns" => return Ok(V::I(ms.saturating_mul(1_000_000))),
         (V::Period(a, b, c), V::Period(d, e, f)) => {
             let of = |x: i32, y: i32| match op {
@@ -3046,17 +3115,122 @@ fn constant(e: E) -> E {
 
 /// [`folded`] for all of an expression.
 fn fold(e: E) -> E {
-    match e.over(&mut |x| Some(fold(x.clone()))) {
-        Some(x) => folded(x),
-        None => e,
+    // (each part is made once: a copy of all below at every step takes the square of the length)
+    fn of(e: &E) -> Option<E> {
+        e.over(&mut of).map(folded)
+    }
+    of(&e).unwrap_or(e)
+}
+
+/// How an index has the values of a field that it can search: conditions Elasticsearch gives to the index compare what is
+/// kept there, in the order of the index, and those it looks at row by row compare the values of the column.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kept {
+    /// a whole number between these
+    Whole(i64, i64),
+    Half,
+    Float,
+    Double,
+    /// as a whole number of this many parts
+    Scaled(f64),
+    /// as the values of the column are
+    Same,
+}
+
+impl Kept {
+    fn of(m: &crate::mapping::Mapping, f: &crate::mapping::FieldDef) -> Option<Kept> {
+        use crate::mapping::FType;
+        if matches!(f.ty, FType::Text { .. }) {
+            // (a text is searched by its words, unless a keyword under it has it whole)
+            return keyword_under(m, f).map(|_| Kept::Same);
+        }
+        if !f.index || f.constant.is_some() || f.nested.is_some() || f.token_count.is_some() {
+            return None;
+        }
+        Some(match f.ty {
+            _ if f.scaling.is_some() => Kept::Scaled(f.scaling?),
+            _ if f.declared.as_deref() == Some("unsigned_long") => Kept::Same,
+            FType::Long => Kept::Whole(i64::MIN, i64::MAX),
+            FType::Integer => Kept::Whole(i32::MIN.into(), i32::MAX.into()),
+            FType::Short => Kept::Whole(i16::MIN.into(), i16::MAX.into()),
+            FType::Byte => Kept::Whole(i8::MIN.into(), i8::MAX.into()),
+            FType::HalfFloat => Kept::Half,
+            FType::Float => Kept::Float,
+            FType::Double => Kept::Double,
+            _ => Kept::Same,
+        })
+    }
+
+    /// A number as the index would have it, if it would have it at all.
+    fn number(self, d: f64) -> Option<f64> {
+        let d = match self {
+            Kept::Half => crate::query::half(d),
+            Kept::Float => f64::from(d as f32),
+            _ => d,
+        };
+        d.is_finite().then_some(d)
+    }
+}
+
+/// The place of a number in the order of an index, in which -0.0 is below 0.0; and back.
+fn placed_number(d: f64) -> i64 {
+    let bits = d.to_bits() as i64;
+    bits ^ ((bits >> 63) & i64::MAX)
+}
+
+fn number_at(place: i64) -> f64 {
+    f64::from_bits((place ^ ((place >> 63) & i64::MAX)) as u64)
+}
+
+/// A comparison of a field with a constant as the index makes it; `None`: as it is made of rows.
+fn compared_there(op: &'static str, x: &E, kept: Kept, v: &V, at: Src) -> Option<E> {
+    let with = |op, x: E, v| Some(E::Cmp(op, Box::new(x), Box::new(E::Lit(v)), at));
+    match (kept, v) {
+        (Kept::Half | Kept::Float | Kept::Double, V::I(_) | V::D(_)) => {
+            // (the bounds of a half are floats)
+            let equal = matches!(op, "==" | "!=");
+            let kept = if kept == Kept::Half && !equal {
+                Kept::Float
+            } else {
+                kept
+            };
+            let d = kept.number(v.f64()?)?;
+            let place = E::Arith("place", Box::new(x.clone()), Box::new(E::Lit(V::I(0))), Ty::Long, at);
+            with(op, place, V::I(placed_number(d)))
+        }
+        (Kept::Scaled(parts), V::I(_) | V::D(_)) if matches!(op, "==" | "!=") => {
+            let whole = (v.f64()? * parts + 0.5).floor();
+            with(op, x.clone(), V::D(whole / parts))
+        }
+        // (a double is compared with a long exactly, and one past the longs is none of them)
+        (Kept::Whole(..), V::D(d)) if d.is_finite() => {
+            const PAST: f64 = 9_223_372_036_854_775_808.0;
+            let all = |yes: bool| with(if yes { ">=" } else { "<" }, x.clone(), V::I(i64::MIN));
+            if d.abs() >= PAST {
+                return all(match op {
+                    "==" => false,
+                    "!=" => true,
+                    "<" | "<=" => *d > 0.0,
+                    _ => *d < 0.0,
+                });
+            }
+            let (below, exact) = (d.floor() as i64, d.fract() == 0.0);
+            match op {
+                "==" | "!=" if !exact => all(op == "!="),
+                "<" if !exact => with("<=", x.clone(), V::I(below)),
+                ">=" if !exact => with(">", x.clone(), V::I(below)),
+                _ => with(op, x.clone(), V::I(below)),
+            }
+        }
+        _ => None,
     }
 }
 
 /// Where a column comes from while the plan is still row-for-row over the index: a field of the index (with its type
-/// when a condition on it can be a part of the search), or an expression of earlier columns.
+/// when a condition on it can be a part of the search, and how it is kept there), or an expression of earlier columns.
 #[derive(Clone)]
 enum Origin {
-    Field(String, Option<Ty>),
+    Field(String, Option<Ty>, Option<Kept>),
     Expr(E),
 }
 
@@ -3126,7 +3300,7 @@ fn inline_src(e: &E, origins: &Origins, src: &[(String, Ty)]) -> Option<E> {
         return None;
     }
     let field = |i: usize| match &origins.all[i] {
-        Origin::Field(f, _) => src.iter().position(|(n, _)| n == f).map(E::Col),
+        Origin::Field(f, ..) => src.iter().position(|(n, _)| n == f).map(E::Col),
         Origin::Expr(_) => None,
     };
     inline_in(&origins.placed(e), &origins.all, &field, &Cell::new(MAX_INLINED))
@@ -3155,8 +3329,7 @@ fn turned(op: &'static str) -> &'static str {
 /// A constant as a search takes it, for a field of the type.
 fn searched(v: &V, ty: Ty) -> Option<J> {
     Some(match (v, ty) {
-        (V::I(i), Ty::Integer | Ty::Long | Ty::Double | Ty::Datetime) => json!(i),
-        (V::D(d), Ty::Integer | Ty::Long | Ty::Double) if d.is_finite() => json!(d),
+        (V::I(i), Ty::Datetime) => json!(i),
         (V::S(s), Ty::Keyword) => json!(s),
         (V::S(s), Ty::Ip) => json!(crate::ip::key_text(s)),
         (V::B(b), Ty::Boolean) => json!(b),
@@ -3164,31 +3337,105 @@ fn searched(v: &V, ty: Ty) -> Option<J> {
     })
 }
 
-/// A comparison of a field with a constant, as a filter.
-fn push_compared(op: &str, field: &str, ty: Ty, v: &V) -> Option<J> {
+/// The whole numbers a condition can be true for: those between the two, both included.
+fn whole_bounds(op: &str, v: &V) -> Option<(i64, i64)> {
+    let (at, up) = match v {
+        V::I(i) => (Some(*i), Some(*i)),
+        V::D(d) if d.is_nan() => return Some((0, -1)),
+        // (where doubles are further apart than whole numbers the nearest double is what a row is compared by)
+        V::D(d) if d.abs() >= 9_007_199_254_740_992.0 => {
+            return Some(match op {
+                "==" => (d.next_down() as i64, d.next_up() as i64),
+                "<" | "<=" => (i64::MIN, d.next_up() as i64),
+                _ => (d.next_down() as i64, i64::MAX),
+            })
+        }
+        V::D(d) if d.fract() != 0.0 => (None, None),
+        V::D(d) => (Some(*d as i64), Some(*d as i64)),
+        _ => return None,
+    };
+    let floor = v.f64()?.floor() as i64;
+    Some(match (op, at.zip(up)) {
+        ("==", Some((a, b))) => (a, b),
+        ("==", None) => (0, -1),
+        ("<", Some((a, _))) => match a.checked_sub(1) {
+            Some(a) => (i64::MIN, a),
+            None => (0, -1),
+        },
+        ("<=", Some((a, _))) => (i64::MIN, a),
+        ("<" | "<=", None) => (i64::MIN, floor),
+        (">", Some((a, _))) => match a.checked_add(1) {
+            Some(a) => (a, i64::MAX),
+            None => (0, -1),
+        },
+        (">=", Some((a, _))) => (a, i64::MAX),
+        _ => (floor + 1, i64::MAX),
+    })
+}
+
+/// A comparison of a field with a constant, as a filter: it finds at least what the rows and the index would. (A search
+/// refuses numbers its field can not have: they are above or below all of them.)
+fn push_compared(op: &str, field: &str, ty: Ty, kept: Option<Kept>, v: &V) -> Option<J> {
+    let none = || Some(json!({"match_none": {}}));
+    let any = || Some(json!({"exists": {"field": field}}));
     if v.is_null() {
-        return Some(json!({"match_none": {}}));
+        return none();
+    }
+    if op == "!=" {
+        return any();
     }
     if let (Ty::DateNanos, V::I(ns)) = (ty, v) {
         // (it has the milliseconds: all rows of the one this is in are looked at)
         let ms = ns.div_euclid(1_000_000);
         let range = match op {
             "==" => json!({"gte": ms, "lte": ms, "format": "epoch_millis"}),
-            "!=" => return Some(json!({"exists": {"field": field}})),
             "<" | "<=" => json!({"lte": ms, "format": "epoch_millis"}),
             _ => json!({"gte": ms, "format": "epoch_millis"}),
         };
         return Some(json!({"range": {field: range}}));
     }
+    if ty.numeric() {
+        if let Some(Kept::Whole(min, max)) = kept {
+            let (lo, hi) = whole_bounds(op, v)?;
+            if lo > hi || lo > max || hi < min {
+                return none();
+            }
+            return match (lo > min, hi < max) {
+                (false, false) => any(),
+                (true, true) if lo == hi => Some(json!({"term": {field: {"value": lo}}})),
+                (true, true) => Some(json!({"range": {field: {"gte": lo, "lte": hi}}})),
+                (true, false) => Some(json!({"range": {field: {"gte": lo}}})),
+                (false, true) => Some(json!({"range": {field: {"lte": hi}}})),
+            };
+        }
+        let d = v.f64()?;
+        let kept = match kept? {
+            Kept::Half if op != "==" => Kept::Float,
+            k @ (Kept::Half | Kept::Float | Kept::Double) => k,
+            _ => return None,
+        };
+        let Some(d) = kept.number(d) else {
+            // (above or below all, or not a number)
+            return match op {
+                "<" | "<=" if d > 0.0 => any(),
+                ">" | ">=" if d < 0.0 => any(),
+                _ => none(),
+            };
+        };
+        // (the bound itself is looked at row by row: it may be a constant that was rounded, or one of the two zeros)
+        return Some(match op {
+            "==" if d == 0.0 => json!({"range": {field: {"gte": -0.0, "lte": 0.0}}}),
+            "==" => json!({"term": {field: {"value": d}}}),
+            "<" | "<=" => json!({"range": {field: {"lte": d + 0.0}}}),
+            _ => json!({"range": {field: {"gte": if d == 0.0 { -0.0 } else { d }}}}),
+        });
+    }
     let x = searched(v, ty)?;
     let name = match op {
-        // (a whole number is never this one)
-        "==" if matches!(v, V::D(_)) && ty != Ty::Double => return None,
         "==" if ty == Ty::Datetime => {
             return Some(json!({"range": {field: {"gte": x, "lte": x, "format": "epoch_millis"}}}))
         }
         "==" => return Some(json!({"term": {field: {"value": x}}})),
-        "!=" => return Some(json!({"exists": {"field": field}})),
         _ if ty == Ty::Boolean => return None,
         "<" => "lt",
         "<=" => "lte",
@@ -3206,7 +3453,7 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
     let field = |e: &E| -> Option<String> {
         match e {
             E::Col(i) => match &origins[*i] {
-                Origin::Field(f, _) => Some(f.clone()),
+                Origin::Field(f, ..) => Some(f.clone()),
                 Origin::Expr(_) => None,
             },
             _ => None,
@@ -3214,10 +3461,27 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
     };
     let typed = |e: &E| match e {
         E::Col(i) => match &origins[*i] {
-            Origin::Field(f, Some(t)) => Some((f.as_str(), *t)),
+            Origin::Field(f, Some(t), kept) => Some((f.as_str(), *t, *kept)),
             _ => None,
         },
         _ => None,
+    };
+    // a field, or the place of its value in an order (see [`compared_there`] and `compared`), and a constant for it
+    let against = |e: &E, v: &V| -> Option<(String, Ty, Option<Kept>, V)> {
+        Some(match (e, v) {
+            (E::Arith("place", x, ..), V::I(at)) => {
+                let (f, t, kept) = typed(x)?;
+                (f.to_string(), t, kept, V::D(number_at(*at)))
+            }
+            (E::Arith("ns", x, ..), v) => {
+                let (f, _, kept) = typed(x)?;
+                (f.to_string(), Ty::DateNanos, kept, v.copy())
+            }
+            _ => {
+                let (f, t, kept) = typed(e)?;
+                (f.to_string(), t, kept, v.copy())
+            }
+        })
     };
     match e {
         E::And(a, b) => match (push(a, origins), push(b, origins)) {
@@ -3229,23 +3493,47 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
             Some(json!({"bool": {"should": [a, b], "minimum_should_match": 1}}))
         }
         E::In(x, all, _) => {
-            let (f, ty) = typed(x)?;
+            let (f, ty, _) = typed(match &**x {
+                E::Arith("place" | "ns", x, ..) => x,
+                x => x,
+            })?;
+            let one = |v: &E| match v {
+                E::Lit(v) => {
+                    let (f, ty, kept, v) = against(x, v)?;
+                    push_compared("==", &f, ty, kept, &v)
+                }
+                _ => None,
+            };
             if ty.instant() {
                 // (a list of dates is as many ranges)
-                let each = all.iter().map(|v| match v {
-                    E::Lit(v) => push_compared("==", f, ty, v),
-                    _ => None,
-                });
-                let each: Vec<J> = each.collect::<Option<_>>()?;
+                let each: Vec<J> = all.iter().map(one).collect::<Option<_>>()?;
                 return (each.len() <= 1024).then(|| json!({"bool": {"should": each, "minimum_should_match": 1}}));
             }
             let mut values = Vec::with_capacity(all.len());
+            let mut ranges = vec![];
             for v in all {
                 match v {
                     E::Lit(V::Null) => {}
-                    E::Lit(v @ (V::S(_) | V::I(_) | V::B(_))) if ty != Ty::Datetime => values.push(searched(v, ty)?),
+                    v @ E::Lit(_) if ty.numeric() => {
+                        let mut q = one(v)?;
+                        match q.get_mut("term").map(|t| t[f]["value"].take()) {
+                            Some(x) => values.push(x),
+                            None if q.get("match_none").is_some() => {}
+                            None => ranges.push(q),
+                        }
+                    }
+                    E::Lit(v @ (V::S(_) | V::B(_))) => values.push(searched(v, ty)?),
                     _ => return None,
                 }
+            }
+            if !ranges.is_empty() {
+                if ranges.len() > 1024 || values.len() > 65_536 {
+                    return None;
+                }
+                if !values.is_empty() {
+                    ranges.push(json!({"terms": {f: values}}));
+                }
+                return Some(json!({"bool": {"should": ranges, "minimum_should_match": 1}}));
             }
             crate::memgov::made(64 * values.len(), "esql");
             Some(match values.len() {
@@ -3256,7 +3544,7 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
             })
         }
         E::Like(x, patterns, _) => {
-            let (f, _) = typed(x).filter(|(_, t)| *t == Ty::Keyword)?;
+            let (f, ..) = typed(x).filter(|(_, t, _)| *t == Ty::Keyword)?;
             let each = patterns.iter().map(|p| {
                 let start = p.literal_prefix();
                 (!start.is_empty()).then(|| json!({"prefix": {f: {"value": start}}}))
@@ -3291,10 +3579,13 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
             }
         }
         E::Cmp(op, l, r, _) => {
-            match (typed(l), &**r, typed(r), &**l) {
-                (Some((f, t)), E::Lit(v), ..) => return push_compared(op, f, t, v),
-                (_, _, Some((f, t)), E::Lit(v)) => return push_compared(turned(op), f, t, v),
-                _ => {}
+            let of = match (&**l, &**r) {
+                (l, E::Lit(v)) => against(l, v).map(|of| (*op, of)),
+                (E::Lit(v), r) => against(r, v).map(|of| (turned(op), of)),
+                _ => None,
+            };
+            if let Some((op, (f, t, kept, v))) = of {
+                return push_compared(op, &f, t, kept, &v);
             }
             // ST_DISTANCE(field, point) <op> number, either way round
             let (d, num, op) = match (&**l, &**r) {
@@ -3689,7 +3980,13 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
         return Ok((expr, vec![none], Missing::new()));
     }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
-        if e.typ == "index_not_found_exception" {
+        // (beside one that is there the columns are known, and the search does not find it)
+        let some = || {
+            names
+                .iter()
+                .any(|n| srv.cat().resolve(n, true).is_ok_and(|l| !l.is_empty()))
+        };
+        if e.typ == "index_not_found_exception" && !some() {
             EsError::new(400, "verification_exception", format!("Unknown index [{expr}]"))
         } else {
             e
@@ -3837,20 +4134,25 @@ const METADATA: [(&str, Ty); 7] = [
     ("_index_mode", Ty::Keyword),
 ];
 
-/// The fields a condition on which can be a part of the search with the same result: one plain field in every index.
-fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<bool>> {
+/// The fields a condition on which can be a part of the search with the same result: one plain field in every index. And
+/// how they are kept, those that an index can search.
+fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<(bool, Option<Kept>)>> {
     use crate::mapping::FType;
     let mut out: Vec<bool> = (cols.iter())
         .map(|c| !matches!(c.ty, Ty::Unsupported | Ty::Flattened) && c.union.is_none())
         .collect();
     if crate::scope::is_limited() && crate::scope::is_nothing(expr) {
-        return Ok(vec![false; cols.len()]);
+        return Ok(vec![(false, None); cols.len()]);
     }
+    // (`None`: no index has it so far)
+    let mut kept: Vec<Option<Option<Kept>>> = vec![None; cols.len()];
     for index in srv.cat().resolve(expr, true)? {
         let m = index.mapping();
-        for (c, ok) in cols.iter().zip(&mut out).filter(|(_, ok)| **ok) {
+        for ((c, ok), kept) in cols.iter().zip(&mut out).zip(&mut kept).filter(|((_, ok), _)| **ok) {
             // (a field an index does not have is null there)
             let Some(f) = m.get(&c.name) else { continue };
+            let how = Kept::of(&m, f);
+            *kept = Some(kept.map_or(how, |k| k.filter(|_| k == how)));
             *ok = f.index
                 && f.alias_of.is_none()
                 && f.null_value.is_none()
@@ -3867,6 +4169,8 @@ fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<bool>> {
                         | FType::Short
                         | FType::Byte
                         | FType::Double
+                        | FType::Float
+                        | FType::HalfFloat
                         | FType::Date { .. }
                         | FType::Boolean
                         | FType::Ip
@@ -3884,7 +4188,7 @@ fn searchable(srv: &Server, expr: &str, cols: &[Col]) -> EsResult<Vec<bool>> {
                 );
         }
     }
-    Ok(out)
+    Ok(out.into_iter().zip(kept).map(|(ok, k)| (ok, k.flatten())).collect())
 }
 
 /// The keys and columns of a `STATS`, compiled.
@@ -3932,6 +4236,7 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
             width,
             union: None,
             field: None,
+            kept: None,
             name: column_name(src, g),
             ty: t,
             fixed: None,
@@ -4195,10 +4500,15 @@ impl Planning {
             }),
             _ => None,
         };
+        let kept = match &e {
+            E::Col(i) => self.cols[*i].kept,
+            _ => None,
+        };
         self.cols.push(Col {
             fixed,
             same,
             field,
+            kept,
             ..Col::new(name, ty)
         });
         self.p.steps.push(Step::Eval(vec![e]));
@@ -4207,6 +4517,7 @@ impl Planning {
 
     /// Keeps the rows for which a condition is true. What is nothing but calls of full text is a search of its own.
     fn filter(&mut self, e: E) {
+        let e = without_null(&e);
         if !search::asked(&e) {
             return self.filter_rows(e);
         }
@@ -4225,7 +4536,7 @@ impl Planning {
                 let over = self.pushable.then(|| inline(&c, &self.origins)).flatten().map(fold);
                 let place = |e: &E| match e {
                     E::Col(i) => match &self.origins.all[*i] {
-                        Origin::Field(f, _) => self.fields().iter().position(|(n, _)| n == f).map(E::Col),
+                        Origin::Field(f, ..) => self.fields().iter().position(|(n, _)| n == f).map(E::Col),
                         Origin::Expr(_) => None,
                     },
                     _ => None,
@@ -4255,6 +4566,7 @@ impl Planning {
             true => self.denied(e),
             false => e,
         };
+        let e = self.there(e);
         if self.pushable {
             let mut cs = Vec::new();
             // (what cannot be pushed is looked at row by row)
@@ -4281,10 +4593,96 @@ impl Planning {
         self.p.steps.push(Step::Where(e));
     }
 
+    /// The conditions that Elasticsearch gives to the index as a whole, as the index decides them.
+    fn there(&self, e: E) -> E {
+        match e {
+            E::And(a, b) => E::And(Box::new(self.there(*a)), Box::new(self.there(*b))),
+            e if self.of_index(&e) => self.decided(e),
+            e => e,
+        }
+    }
+
+    fn constant(&self, e: &E) -> Option<V> {
+        match e {
+            E::Lit(v) => Some(v.copy()),
+            E::Col(i) => self.cols.get(*i)?.fixed.as_ref().map(V::copy),
+            _ => None,
+        }
+    }
+
+    fn kept(&self, e: &E) -> Option<Kept> {
+        match e {
+            // (a date that is compared with nanoseconds is still the field)
+            E::Arith("ns", x, ..) => self.kept(x),
+            E::Col(i) => self.cols.get(*i)?.kept,
+            _ => None,
+        }
+    }
+
+    /// Whether a condition is made only of fields an index can search and of constants for them.
+    fn of_index(&self, e: &E) -> bool {
+        search::given_to_index(e, &|e| self.kept(e).is_some(), &|e| self.constant(e).is_some())
+    }
+
+    fn decided(&self, e: E) -> E {
+        let one = |op: &'static str, x: &E, v: &V, at: Src| match (x, v) {
+            // (dates have milliseconds: what is compared with one is cut to them)
+            (E::Arith("ns", x, ..), V::I(ns)) => Some(E::Cmp(
+                op,
+                x.clone(),
+                Box::new(E::Lit(V::I(ns.div_euclid(1_000_000)))),
+                at,
+            )),
+            _ => compared_there(op, x, self.kept(x)?, v, at),
+        };
+        match e {
+            E::And(a, b) => E::And(Box::new(self.decided(*a)), Box::new(self.decided(*b))),
+            E::Or(a, b) => E::Or(Box::new(self.decided(*a)), Box::new(self.decided(*b))),
+            E::Not(x, at) => E::Not(Box::new(self.decided(*x)), at),
+            E::Quiet(x) => E::Quiet(Box::new(self.decided(*x))),
+            E::Cmp(op, a, b, at) => {
+                let made = match (self.constant(&a), self.constant(&b)) {
+                    (None, Some(v)) => one(op, &a, &v, at),
+                    (Some(v), None) => one(turned(op), &b, &v, at),
+                    _ => None,
+                };
+                made.unwrap_or(E::Cmp(op, a, b, at))
+            }
+            E::In(x, all, at) => {
+                // (all of them over one expression, or none)
+                let each: Option<Vec<E>> = (all.iter())
+                    .map(|v| match self.constant(v)? {
+                        V::Null => Some(E::Lit(V::Null)),
+                        v => one("==", &x, &v, at),
+                    })
+                    .collect();
+                let (mut over, mut never) = (None, None);
+                let mut values = Vec::with_capacity(all.len());
+                for e in each.into_iter().flatten() {
+                    match e {
+                        E::Cmp("==", x, v, _) => {
+                            values.push(*v);
+                            over = Some(x);
+                        }
+                        E::Lit(v) => values.push(E::Lit(v)),
+                        // (it is none of the numbers there are)
+                        e => never = Some(e),
+                    }
+                }
+                match (over, never) {
+                    (Some(x), _) => E::In(x, values, at),
+                    (None, Some(e)) if values.is_empty() => e,
+                    _ => E::In(x, all, at),
+                }
+            }
+            e => e,
+        }
+    }
+
     /// A condition that is denied is one question to the index, which tells of it as a whole.
     fn denied(&self, e: E) -> E {
         let field = |x: &E| match x {
-            E::Col(i) => matches!(self.origins.all[self.origins.now[*i]], Origin::Field(_, Some(_))),
+            E::Col(i) => matches!(self.origins.all[self.origins.now[*i]], Origin::Field(_, Some(_), _)),
             _ => false,
         };
         let plain = |x: &E| matches!(x, E::Lit(_));
@@ -4496,10 +4894,13 @@ fn planned(
                 });
             }
             let plain = searchable(srv, &expr, &fc)?;
+            for (c, (_, kept)) in fc.iter_mut().zip(&plain) {
+                c.kept = *kept;
+            }
             let mut origins: Vec<Origin> = fc
                 .iter()
                 .zip(plain)
-                .map(|(c, ok)| Origin::Field(c.name.clone(), ok.then_some(c.ty)))
+                .map(|(c, (ok, kept))| Origin::Field(c.name.clone(), ok.then_some(c.ty), kept))
                 .collect();
             for (name, at) in metas {
                 let Some((name, ty)) = METADATA.iter().find(|m| m.0 == name) else {
@@ -4507,7 +4908,7 @@ fn planned(
                 };
                 s.p.metas += 1;
                 fc.push(Col::new(*name, *ty));
-                origins.push(Origin::Field(name.to_string(), None));
+                origins.push(Origin::Field(name.to_string(), None, None));
             }
             s.p.unions = (fc.iter().filter(|c| c.union.is_some()).map(|c| c.name.clone())).collect();
             s.origins.now = (0..fc.len()).collect();
@@ -4709,7 +5110,7 @@ fn planned(
                 let mut g = grouped(&cx, &s.cols, &aggs, &by)?;
                 // (a condition of all of them is one of the rows)
                 let common = aggs.first().and_then(|f| f.filter.as_ref());
-                if let Some(c) = common.filter(|c| by.is_empty() && search::asks(c).is_some()) {
+                if let Some(c) = common.filter(|_| by.is_empty()) {
                     let every = |f: &Field| f.filter.as_ref().is_some_and(|x| same(x, c));
                     if aggs.iter().all(every) {
                         s.filter(condition(&cx, c, &s.cols)?);
@@ -4782,6 +5183,7 @@ fn planned(
                 s.p.steps.push(Step::Sort(keys));
             }
             Cmd::Limit(n) => {
+                s.cols.iter_mut().for_each(|c| c.kept = None);
                 if s.pushable {
                     s.p.native.limit_first = true;
                 }
@@ -4791,6 +5193,7 @@ fn planned(
             Cmd::LimitBy(n, exprs) => {
                 // (rows are counted per group in their order: nothing after it can be pushed below it)
                 s.closed();
+                s.cols.iter_mut().for_each(|c| c.kept = None);
                 let mut keys = Vec::with_capacity(exprs.len());
                 for x in &exprs {
                     let (e, t) = cx.at(Place::Key).compile(x, &s.cols)?;
@@ -4900,6 +5303,7 @@ fn planned(
                 s.cols[i].fixed = None;
                 s.cols[i].same = next_same();
                 s.cols[i].field = None;
+                s.cols[i].kept = None;
                 s.p.steps.push(Step::Expand(i));
             }
             Cmd::Dissect(input, pattern, at, between) => {

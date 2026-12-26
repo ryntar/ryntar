@@ -1556,8 +1556,8 @@ fn next_move(
     None
 }
 
-/// The entry `shards` of `kv` is read, changed and written back under this lock, on the leader of the masters only.
-static SHARDS: Mutex<()> = Mutex::new(());
+/// The entry `shards` of `kv` is read, changed and written back by one at a time, on the leader of the masters only.
+static SHARDS: rdb_common::sync::Turn = rdb_common::sync::Turn::new();
 
 /// Puts the number of shards that was asked for (`PUT /_kv/_shards`, on any node) into the entry `shards`; whether
 /// there was one.
@@ -1606,7 +1606,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     let Some((from, to, shard, src, dst)) = next_move(&s, count, target, &table, &waits) else {
         if target < count && owners(&table) == owners(&even_table(target)) {
             // (the shards being removed hold no slot: they go, their nodes join the others as replicas)
-            let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
+            let _entry = SHARDS.wait();
             let s = node.sm.get();
             let (now, members) = layout(&s);
             if (now, target_of(&s, now)) != (count, target) || slot_table(&s, now) != table {
@@ -1643,7 +1643,7 @@ fn reshard_step(node: &crate::cluster::Node, auth: Option<&(String, String)>) ->
     failed().remove(&from);
     {
         // (the entry as it is now: the copy took a while)
-        let _entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
+        let _entry = SHARDS.wait();
         let s = node.sm.get();
         let (now, members) = layout(&s);
         let mut o = owners(&slot_table(&s, now));
@@ -2115,7 +2115,7 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
             continue;
         };
         term = crate::raft::Led::term();
-        let entry = SHARDS.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = SHARDS.wait();
         if apply_wanted(&node) {
             continue;
         }

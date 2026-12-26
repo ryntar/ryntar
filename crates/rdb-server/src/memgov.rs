@@ -502,8 +502,20 @@ fn may_end() -> bool {
 }
 
 /// Runs work that may be ended at any allocation (see the module documentation); the error arrives at [`guarded`].
+#[track_caller]
 pub fn stoppable<T>(f: impl FnOnce() -> T) -> T {
+    not_firm("stoppable");
     with_stop(true, f)
+}
+
+/// Stoppable work under a lock of this project ([`rdb_common::sync`]) is not stoppable: nothing is refused there, and
+/// what takes much ends the server. Tests and debug builds end where such work begins.
+#[inline]
+#[track_caller]
+fn not_firm(what: &str) {
+    if (cfg!(debug_assertions) || is_watched()) && rdb_common::sync::is_firm() && !must() && !std::thread::panicking() {
+        panic!("{what} work begins in a critical section, where nothing can be refused");
+    }
 }
 
 /// Runs work that must not be ended within [`stoppable`] work.
@@ -523,7 +535,9 @@ enum Phase {
 }
 
 /// Runs a request: it may be ended at any allocation until it calls [`commit`]. The error arrives at [`guarded`].
+#[track_caller]
 pub fn request<T>(f: impl FnOnce() -> T) -> T {
+    not_firm("the request's");
     struct Back {
         phase: Phase,
         stoppable: bool,
@@ -784,7 +798,11 @@ pub fn along<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
 }
 
 /// [`along`] on the thread itself; `stoppable`: whether the one it works for is.
+#[track_caller]
 pub fn along_as<T>(stoppable: bool, f: impl FnOnce() -> T) -> T {
+    if stoppable {
+        not_firm("stoppable");
+    }
     with_stop(stoppable, f)
 }
 
@@ -1219,7 +1237,9 @@ thread_local! {
 
 /// Runs a request or a part of it: what [`raise`] sent up is its error. (That nobody waits for the request any more is one
 /// of the whole: a part, as the script of one row, does not keep it.)
+#[track_caller]
 pub fn guarded<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
+    not_firm("guarded");
     struct Back(u32);
     impl Drop for Back {
         fn drop(&mut self) {

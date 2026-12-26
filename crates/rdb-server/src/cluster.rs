@@ -1181,7 +1181,9 @@ pub struct Node {
     ahead_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
     /// One request of this node at a time changes the templates: all of them are written, over those the change was made
     /// from, so many at once would only spoil each other's work ([`Server::templates_update`]).
-    pub(crate) templates_turn: rdb_common::sync::Turn,
+    templates_turn: rdb_common::sync::Turn,
+    /// when a request of this node last failed for want of a master
+    masterless: Mutex<Option<Instant>>,
     /// objects that nothing referred to when the garbage collection last looked
     unreferenced: Mutex<HashMap<(String, u32), HashSet<String>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
@@ -1232,6 +1234,22 @@ fn nothing_kept(e: &EsError) -> bool {
     matches!(
         e.typ.as_str(),
         "master_not_discovered_exception" | "node_closed_exception"
+    )
+}
+
+/// How long a request waits for a master, unless it says so itself (`master_timeout`).
+const MASTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The header that tells a master how many milliseconds the request of another node waits for a leader. (One of 1.3 does not
+/// know it, and waits as long as it always did.)
+const MASTER_WAIT: &str = "x-ryntar-master-wait";
+
+/// The error of a request whose turn to change the state of the cluster did not come in time.
+pub(crate) fn too_late() -> EsError {
+    EsError::new(
+        503,
+        "process_cluster_event_timeout_exception",
+        "failed to process cluster event within the time the request waits for the master",
     )
 }
 
@@ -1386,6 +1404,7 @@ impl Node {
             ahead: Mutex::default(),
             ahead_locks: Mutex::default(),
             templates_turn: rdb_common::sync::Turn::new(),
+            masterless: Mutex::new(None),
             unreferenced: Mutex::default(),
             gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(CtxTable::new()),
@@ -1540,6 +1559,34 @@ impl Node {
 
     /// Has the masters do `cmd`. An error of the memory comes before anybody has seen it.
     pub fn propose<T: Serialize>(&self, cmd: T) -> EsResult<J> {
+        let r = self.proposed(cmd);
+        if r.as_ref().is_err_and(|e| e.typ == "master_not_discovered_exception") {
+            *self.masterless.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        }
+        r
+    }
+
+    /// The turn of a request that changes the templates. It waits no longer than it would for a master, and not at all once
+    /// there is none for those before it.
+    pub(crate) fn templates_turn(&self) -> EsResult<rdb_common::sync::Taken<'_>> {
+        let (began, end) = (Instant::now(), crate::raft::master_by(MASTER_TIMEOUT));
+        self.templates_turn.wait_while(|| {
+            crate::util::in_time();
+            let masterless = *self.masterless.lock().unwrap_or_else(|p| p.into_inner());
+            if masterless.is_some_and(|t| t >= began) || rdb_common::holders::is_over() {
+                return Err(crate::raft::no_master());
+            }
+            if Instant::now() < end {
+                return Ok(());
+            }
+            Err(match self.raft.as_ref().is_some_and(|r| r.leader().is_none()) {
+                true => crate::raft::no_master(),
+                false => too_late(),
+            })
+        })
+    }
+
+    fn proposed<T: Serialize>(&self, cmd: T) -> EsResult<J> {
         let cmd: Arc<serde_json::value::RawValue> = crate::api::guarded_reading(move || {
             let text = serde_json::value::to_raw_value(&cmd).map_err(err500)?;
             drop(cmd);
@@ -1554,11 +1601,16 @@ impl Node {
                 let mut out = None;
                 let again = may_come_twice(&cmd);
                 // (a master without a leader looks for one for a while before it answers)
-                let end = Instant::now() + Duration::from_secs(30);
-                while last.is_none() || Instant::now() < end {
+                let end = crate::raft::master_by(MASTER_TIMEOUT);
+                while last.is_none() || Instant::now() < end && !rdb_common::holders::is_over() {
                     for (_, addr) in &self.conf.masters {
+                        // (each of them for a while, or one that knows no leader would be asked all the time)
+                        let left = end
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(15));
                         let r = self
                             .req(addr, "/_internal/raft/propose")
+                            .set(MASTER_WAIT, &left.as_millis().to_string())
                             .send_string(cmd.get())
                             .map_err(Box::new);
                         // (it never reached a master)
@@ -1693,6 +1745,15 @@ impl Node {
         }
     }
 
+    /// Waits until this node has the state the masters have: the next change is made from it.
+    pub(crate) fn hears_of_it(&self) {
+        let target = self.remote_version();
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.sm.version() < target && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Whether every master runs a version that knows the commands of `form` ([`STATE_FORM`]): a master that does not
     /// would leave them out, and its state would differ from that of the others. One that does not answer is taken for
     /// one of form 1: the commands before that put whole tables in the place of what others changed, those before form 2
@@ -1761,7 +1822,18 @@ impl Node {
         }
     }
 
-    /// The nodes that may be of a version that does not know what a closed index is: one would answer from it and write to
+    /// Refuses `what` while a node may be there that does not know of it.
+    pub(crate) fn none_older(&self, what: &str) -> EsResult<()> {
+        let old = self.without_closing();
+        if old.is_empty() && self.masters_know(CLOSING) {
+            return Ok(());
+        }
+        Err(EsError::unsupported(format!(
+            "{what} while nodes that are of an older version, or masters that are away and may be, belong to the cluster {old:?}"
+        )))
+    }
+
+    /// The nodes that may be of a version that does not know what a closed index is, or a view: one would answer from it and write to
     /// it as before. A data node that is away and comes back as it was gets no copy of a closed index ([`allocate`]), and
     /// the others tell it nothing of one ([`Node::open_by_uuid`]); a master may lead, and would not know that.
     pub(crate) fn without_closing(&self) -> Vec<String> {
@@ -2225,7 +2297,7 @@ impl Node {
         }
         for (uuid, shard) in to_reset {
             let lock = self.shard_lock(&uuid, shard);
-            let _g = (lock.wait(), rdb_common::sync::Firm::new());
+            let _g = lock.wait();
             // (a recovery of the copy that went ends first)
             let installs = self.install_lock(&uuid, shard);
             let _i = installs.wait();
@@ -2238,7 +2310,7 @@ impl Node {
                 continue;
             }
             if let Some(i) = self.server.cat().indices.values().find(|i| i.uuid == uuid).cloned() {
-                let _ = i.reset_shard(shard);
+                let _ = crate::memgov::unstoppable(|| i.reset_shard(shard));
             }
         }
         for (name, uuid, shard, primary, alloc) in start_recovery {
@@ -2777,7 +2849,13 @@ impl Node {
         // (what fails there fails here again, once the documents can be found on this node)
         let _ = self.send_ahead(index, shard);
         let lock = self.shard_lock(&index.uuid, shard);
-        let _g = (lock.wait(), rdb_common::sync::Firm::new());
+        let _g = lock.wait();
+        // (it ends where it says so, not at any allocation: a manifest that is stored is that of this copy)
+        crate::memgov::unstoppable(|| self.publish_held(index, shard))
+    }
+
+    /// [`Node::publish`], while the shard is held.
+    fn publish_held(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
         // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
@@ -3515,7 +3593,7 @@ struct ShardCtx {
     keep_alive: Duration,
     of: Holder,
     /// where the reader of ES|QL is in it
-    rows: Arc<Mutex<Option<crate::esql::Reader>>>,
+    rows: Arc<crate::esql::Parked>,
 }
 
 /// What a context was opened for.
@@ -4085,15 +4163,10 @@ impl Node {
         };
         let after = b["after"].as_u64().unwrap_or(0);
         let most = b["most"].as_u64().unwrap_or(1) as usize;
-        let mut rows = rows.lock().unwrap_or_else(|p| p.into_inner());
-        // (what an error leaves behind is not gone on with)
-        let mut reader = match rows.take() {
-            Some(r) => r,
-            None => crate::esql::Reader::asked(index, shard, snap, &b["asked"])?,
-        };
-        let page = reader.page(after, most)?;
-        *rows = Some(reader);
-        Ok(page)
+        // (told by a node since 1.4)
+        let limit = b["bytes"].as_u64().map_or(crate::esql::PAGE_BYTES, |n| n as usize);
+        let make = || crate::esql::Reader::asked(index, shard, snap, &b["asked"]);
+        rows.page(make, (after, most, limit))
     }
 
     fn shard_rows_wire(&self, b: &J) -> EsResult<Vec<u8>> {
@@ -4235,7 +4308,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 "propose" => crate::api::guarded_reading(|| {
                     util::read_deep(&req.body).map_err(|e| EsError::x_content(e.to_string()))
                 })
-                .and_then(|cmd| raft.propose(cmd))
+                .and_then(|cmd| {
+                    let limit = req.header(MASTER_WAIT).and_then(|ms| ms.parse().ok());
+                    crate::raft::patient(limit.map(Duration::from_millis), || raft.propose(cmd))
+                })
                 .map(|r| json!({"result": r}))
                 .and_then(ok),
                 _ => return None,
@@ -5946,7 +6022,10 @@ impl Replicas<'_> {
     /// What fails stays in `at`, to be sent again.
     fn send(&mut self, n: &Node, at: &mut Unfinished) -> EsResult<()> {
         // (nothing but the network may keep them from the replicas)
-        let _firm = rdb_common::sync::Firm::new();
+        crate::memgov::unstoppable(|| self.send_held(n, at))
+    }
+
+    fn send_held(&mut self, n: &Node, at: &mut Unfinished) -> EsResult<()> {
         if at.journal.is_none() {
             if at.rops.is_empty() {
                 return Ok(());
@@ -7434,11 +7513,11 @@ impl ShardPages<'_> {
     }
 
     /// See [`crate::esql::Reader::page`].
-    pub(crate) fn page(&self, i: usize, after: u64, most: usize) -> EsResult<crate::esql::Page> {
+    pub(crate) fn page(&self, i: usize, (after, most, limit): (u64, usize, usize)) -> EsResult<crate::esql::Page> {
         let rs = &self.pinned.shards[i];
         let n = self.pinned.node;
         let (node, id) = rs.ctx.as_ref().ok_or_else(|| err500("a shard without a context"))?;
-        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most});
+        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most, "bytes": limit});
         let page = match *node == n.conf.id {
             true => crate::api::guarded_reading(|| reading_part(|| n.shard_rows(&body))),
             false => {

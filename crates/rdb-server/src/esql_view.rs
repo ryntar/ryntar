@@ -52,11 +52,11 @@ pub(crate) fn name_taken(meta: &crate::index::MetaDocs, name: &str) -> EsResult<
 fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
     let body = json!({ "query": query });
     if let Some(n) = srv.node.get() {
+        // (one of 1.3 finds no views, and gives their names to aliases and indices)
+        n.none_older("keeping a view")?;
         let mut c = json!({"op": "meta_put", "section": SECTION, "name": name, "body": body});
-        // (the masters look at the names, all of them or none)
-        if n.masters_know(4) {
-            c["unique"] = true.into();
-        }
+        // (the masters look at the names)
+        c["unique"] = true.into();
         let r = n.propose_sync(c)?;
         return Ok(r["what"].as_str().map(String::from));
     }

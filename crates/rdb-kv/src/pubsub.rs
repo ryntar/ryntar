@@ -278,7 +278,11 @@ fn write_now(s: &TcpStream, m: &[u8]) -> std::io::Result<usize> {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-    #[cfg(not(target_os = "linux"))]
+    // (macOS heeds MSG_DONTWAIT only where it reads: a client that reads nothing kept everybody waiting for 10 s. This is
+    // MSG_NBIO of its kernel, which its headers for programs leave out.)
+    #[cfg(target_vendor = "apple")]
+    let flags = libc::MSG_DONTWAIT | 0x20000;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let flags = libc::MSG_DONTWAIT;
     let mut at = 0;
     while at < m.len() {
@@ -450,6 +454,11 @@ impl PubSub {
         crate::refuse::run(|| self.publish_in(ch, msg))
     }
 
+    /// Says what is said once: it is not refused for want of memory.
+    pub(crate) fn announce(&self, ch: &[u8], msg: &[u8]) {
+        rdb_common::sync::firm(|| self.publish_in(ch, msg));
+    }
+
     fn publish_in(&self, ch: &[u8], msg: &[u8]) -> i64 {
         let direct: Vec<Arc<Conn>> = self
             .channels
@@ -502,5 +511,26 @@ impl PubSub {
     }
     pub fn channel_count(&self) -> usize {
         self.channels.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a socket does not take at once is left, whoever reads at its other end.
+    #[test]
+    fn a_client_that_does_not_read_is_not_waited_for() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        for size in [1000, 100_000, 8_000_000] {
+            let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, _) = l.accept().unwrap();
+            // (where it waits, the test is over rather than for ever)
+            s.set_write_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            let m = vec![0; size];
+            let start = std::time::Instant::now();
+            while write_now(&s, &m).unwrap() == size {}
+            assert!(start.elapsed().as_secs() < 4, "{size}: {:?}", start.elapsed());
+        }
     }
 }

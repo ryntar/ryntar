@@ -969,3 +969,280 @@ fn an_object_of_the_source_keeps_its_text() {
     let q = "FROM sp METADATA _source | EVAL j = JSON_EXTRACT(_source, \"$.a\"), n = JSON_EXTRACT(_source, \"$.a.b\") | KEEP j, n";
     assert_eq!(esql(&s, q), Ok(json!([[r#"{ "b": 1.50,  "c":"x" }"#, "1.50"]])));
 }
+
+/// An index that is not there is told of as Elasticsearch does: alone, and beside one that is.
+#[test]
+fn an_index_that_is_not_there() {
+    let s = crate::oracle::server();
+    let ask = |method: &str, path: &str, body: &str| {
+        let r = s.handle(&crate::oracle::request(method, path, body));
+        let v: J = serde_json::from_slice(&r.body).unwrap();
+        (r.status, v["error"]["reason"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(ask("PUT", "/pub1/_doc/1", r#"{"a":1}"#).0, 201);
+    for (from, status, why) in [
+        ("nothere", 400, "Unknown index [nothere]"),
+        ("nothere,gone", 400, "Unknown index [nothere,gone]"),
+        ("zz*,nothere", 400, "Unknown index [zz*,nothere]"),
+        ("pub1,nothere", 404, "no such index [nothere]"),
+        ("pub*,nothere", 404, "no such index [nothere]"),
+        ("nothere,pub1,gone", 404, "no such index [nothere]"),
+    ] {
+        let (st, reason) = ask("POST", "/_query", &json!({"query": format!("FROM {from}")}).to_string());
+        assert_eq!((st, &*reason), (status, why), "{from}");
+    }
+}
+
+/// Columns made of a long expression are planned in the time of its length, not of its square.
+#[test]
+fn columns_of_a_long_expression() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /few/_doc/1?refresh=true", r#"{"n":1}"#);
+    let sum = vec!["n"; 950].join("+");
+    let evals: Vec<String> = (0..300).map(|i| format!("a{i}=x+x")).collect();
+    let started = std::time::Instant::now();
+    let r = esql(
+        &s,
+        &format!("FROM few | EVAL x={sum} | EVAL {} | KEEP a299", evals.join(",")),
+    );
+    assert_eq!(r, Ok(json!([[1900]])));
+    // (it took 15 s)
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+/// The rows of a condition where Elasticsearch gives it to its index, and where it is worked out for every row.
+fn found(s: &Server, condition: &str) -> (Result<J, String>, Result<J, String>) {
+    let ids = |q: String| {
+        esql(s, &q).map(|v| {
+            let ids = v.as_array().unwrap().iter().map(|r| r[0].clone());
+            J::Array(ids.collect())
+        })
+    };
+    (
+        ids(format!("FROM cmp | WHERE {condition} | SORT id | KEEP id")),
+        ids(format!(
+            "FROM cmp | EVAL w = {condition} | WHERE w IS NOT NULL AND w | SORT id | KEEP id"
+        )),
+    )
+}
+
+/// The index of the recorded conditions.
+fn compared_index() -> (Server, std::str::Lines<'static>) {
+    let s = crate::oracle::server();
+    let mut lines = include_str!("testdata/es_recorded_esql_conditions.jsonl").lines();
+    good(&s, "PUT /cmp", lines.next().unwrap());
+    let docs: J = crate::jsonin::from_str(lines.next().unwrap()).unwrap();
+    for d in docs.as_array().unwrap() {
+        good(&s, &format!("PUT /cmp/_doc/{}", d["id"]), &d.to_string());
+    }
+    good(&s, "POST /cmp/_refresh", "");
+    (s, lines)
+}
+
+/// Conditions on fields of all types with constants at and past their limits, fractions, zeros of both signs and dates of
+/// both units, alone and joined (`testdata/es_recorded_esql_conditions.jsonl`: the index, its documents, then the
+/// condition with what Elasticsearch 9.5.7 finds, and what it finds row by row if that is something else; 400 for what
+/// it refuses). It answers some of them wrongly, which are not in there: a date compared with constants of both units
+/// (500, or some of the rows), contradictions under `NOT` (also the rows without a value), and a null that a function
+/// gave among constants under `NOT`.
+#[test]
+fn conditions_as_recorded() {
+    let (s, lines) = compared_index();
+    let mut wrong = Vec::new();
+    for line in lines {
+        let l: J = crate::jsonin::from_str(line).unwrap();
+        let condition = l[0].as_str().unwrap();
+        let (there, here) = found(&s, condition);
+        let by_row = l.get(2).unwrap_or(&l[1]);
+        for (want, got) in [(&l[1], there), (by_row, here)] {
+            let same = match &got {
+                Ok(ids) => ids == want || want.is_u64() && by_row == ids,
+                Err(_) => want.is_u64(),
+            };
+            if !same {
+                wrong.push(format!("{condition}: {got:?}, not {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} are wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+fn below(seed: &mut u64, n: usize) -> usize {
+    *seed = (seed.wrapping_mul(6_364_136_223_846_793_005)).wrapping_add(1_442_695_040_888_963_407);
+    (*seed >> 33) as usize % n
+}
+
+/// Some comparison of a field with some of the constants.
+fn one_of(seed: &mut u64, f: &str, of: &[&str]) -> String {
+    let (a, b) = (of[below(seed, of.len())], of[below(seed, of.len())]);
+    match below(seed, 8) {
+        0..=2 => format!("{f} == {a}"),
+        3 | 4 => format!("{a} == {f}"),
+        5 => format!("{f} IN ({a}, {b})"),
+        6 => format!("{f} IN ({a})"),
+        _ => format!("{f} {} {a}", ["<", "<=", ">", ">=", "!="][below(seed, 5)]),
+    }
+}
+
+/// Conditions joined into one, or pushed into the search, find what each of them finds alone.
+#[test]
+fn conditions_joined_are_the_same() {
+    let (s, _) = compared_index();
+    // (no zeros and no parts of a millisecond: those are looked for in another way in an index)
+    let numbers = [
+        "1",
+        "2",
+        "2.0",
+        "2.5",
+        "-1",
+        "-128",
+        "-129",
+        "127",
+        "128",
+        "32767",
+        "32768",
+        "2147483647",
+        "2147483648",
+        "-2147483649",
+        "9223372036854775807",
+        "1e19",
+        "-1e19",
+        "1e300",
+        "-1e300",
+        "NULL",
+    ];
+    let dates = [
+        "\"2020-01-01\"",
+        "\"2021-01-01\"",
+        "TO_DATETIME(\"2020-01-01\")",
+        "TO_DATETIME(\"2021-01-01\")",
+        "TO_DATE_NANOS(\"2020-01-01\")",
+        "TO_DATE_NANOS(\"2021-01-01\")",
+        "\"2021-01-01T00:00:00.001Z\"",
+        "NULL",
+    ];
+    let ips = [
+        "\"1.2.3.4\"",
+        "TO_IP(\"1.2.3.4\")",
+        "\"::1\"",
+        "TO_IP(\"::ffff:1.2.3.5\")",
+        "NULL",
+    ];
+    let versions = ["\"1.2.0\"", "TO_VERSION(\"1.10.0\")", "\"x\"", "NULL"];
+    let texts = ["\"a\"", "\"\"", "\"é\"", "k", "t", "CONCAT(\"a\", \" b\")", "NULL"];
+    let fields: [(&str, &[&str]); 14] = [
+        ("yt", &numbers),
+        ("sh", &numbers),
+        ("i", &numbers),
+        ("n", &numbers),
+        ("x", &numbers),
+        ("sf", &numbers),
+        ("f", &numbers),
+        ("h", &numbers),
+        ("d", &dates),
+        ("dn", &dates),
+        ("ip", &ips),
+        ("v", &versions),
+        ("k", &texts),
+        ("t", &texts),
+    ];
+    let mut seed = 5u64;
+    let mut answered = 0;
+    for _ in 0..4_000 {
+        let (f, of) = fields[below(&mut seed, fields.len())];
+        let (a, b, own) = (
+            one_of(&mut seed, f, of),
+            one_of(&mut seed, f, of),
+            one_of(&mut seed, f, of),
+        );
+        let (g, other) = fields[below(&mut seed, fields.len())];
+        let c = match below(&mut seed, 3) {
+            0 => one_of(&mut seed, g, other),
+            _ => own,
+        };
+        let (joined, alone) = match below(&mut seed, 3) {
+            0 => (
+                format!("({a} OR {b}) AND {c}"),
+                "(COALESCE(p, false) OR COALESCE(q, false)) AND COALESCE(r, false)",
+            ),
+            1 => (
+                format!("{a} OR {b} OR {c}"),
+                "COALESCE(p, false) OR COALESCE(q, false) OR COALESCE(r, false)",
+            ),
+            // (of what has a value: `NOT` of nothing is nothing)
+            _ if [&a, &b, &c].iter().any(|x| x.contains("NULL")) => continue,
+            _ => (
+                format!("NOT ({a} OR {b}) OR {c}"),
+                "CASE(p OR q, false, p IS NULL OR q IS NULL, false, true) OR COALESCE(r, false)",
+            ),
+        };
+        let both =
+            |q: String| esql(&s, &q).map(|v| (v.as_array().unwrap().iter()).map(|r| r[0].clone()).collect::<Vec<J>>());
+        let joined = both(format!("FROM cmp | WHERE {joined} | SORT id | KEEP id"));
+        let apart = both(format!(
+            "FROM cmp | EVAL p = {a}, q = {b}, r = {c} | WHERE {alone} | SORT id | KEEP id"
+        ));
+        assert_eq!(joined.is_ok(), apart.is_ok(), "{a}, {b}, {c}: {joined:?} {apart:?}");
+        if joined.is_ok() {
+            answered += 1;
+            assert_eq!(joined, apart, "{a}, {b}, {c}");
+        }
+    }
+    assert!(answered > 2_000, "{answered}");
+}
+
+/// `TOP` keeps the first of all values in their order, those that are equal as they came, however they come; it takes no
+/// longer when each of them goes before all the others.
+#[test]
+fn top_of_many_values() {
+    let s = crate::oracle::server();
+    good(
+        &s,
+        "PUT /tops",
+        r#"{"mappings":{"properties":{"v":{"type":"long"},"o":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..200)
+        .map(|d| {
+            let v: Vec<i64> = (0..1_000).map(|i| d * 1_000 + i).collect();
+            format!("{{\"index\":{{\"_id\":\"{d}\"}}}}\n{}\n", json!({"v": v, "o": d % 7}))
+        })
+        .collect();
+    good(&s, "POST /tops/_bulk?refresh=true", &docs);
+    let started = std::time::Instant::now();
+    for order in ["desc", "asc"] {
+        let r = esql(&s, &format!("FROM tops | STATS t = TOP(v, 100000, \"{order}\")")).unwrap();
+        let t = r[0][0].as_array().unwrap();
+        assert_eq!(t.len(), 100_000);
+        let want = |i: i64| if order == "desc" { 199_999 - i } else { i };
+        assert!(t.iter().zip(0..).all(|(v, i)| *v == json!(want(i))), "{order}");
+    }
+    // (22 s when it put each value into its place)
+    let took = started.elapsed();
+    assert!(took.as_secs() < 6, "{took:?}");
+    for most in [1, 2, 3, 30, 199, 200, 500] {
+        for order in ["desc", "asc"] {
+            let r = esql(&s, &format!("FROM tops | STATS t = TOP(o, {most}, \"{order}\")")).unwrap();
+            let mut all: Vec<i64> = (0..200).map(|d| d % 7).collect();
+            all.sort_by_key(|o| if order == "desc" { -o } else { *o });
+            all.truncate(most);
+            let want = if most == 1 { json!(all[0]) } else { json!(all) };
+            assert_eq!(r[0][0], want, "{most} {order}");
+        }
+    }
+}
+
+/// Thousands of conditions on one field are put into one without comparing each with all.
+#[test]
+fn many_conditions_become_one() {
+    let (s, _) = compared_index();
+    let all: Vec<String> = (0..40)
+        .map(|c| {
+            let of: Vec<String> = (0..500).map(|i| (2 * (500 * c + i)).to_string()).collect();
+            format!("n IN ({})", of.join(", "))
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let r = esql(&s, &format!("FROM cmp | WHERE {} | SORT id | KEEP n", all.join(" OR ")));
+    assert_eq!(r.unwrap(), json!([[0], [2], [128]]));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

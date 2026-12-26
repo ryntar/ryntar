@@ -610,7 +610,11 @@ static FUNCTIONS: &[Fx] = &[
     to(&["to_double", "to_dbl"], &[p(&[Boolean, Datetime, Integer, Long, Double, UnsignedLong, Keyword, Text], "boolean or counter_double or counter_integer or counter_long or datetime or numeric or string")], Double, |_, a| {
         Ok(match &a[0] {
             V::B(b) => V::D(f64::from(u8::from(*b))),
-            V::S(s) => V::D(java_f64(s).ok_or_else(|| not_a_number(s))?),
+            V::S(s) => match java_f64(s).ok_or_else(|| not_a_number(s))? {
+                d if d.is_nan() => return Err(invalid(format!("[{s}] cannot be parsed as a number (NaN)"))),
+                d if d.is_infinite() => return Err(invalid(format!("Number [{s}] is too large"))),
+                d => V::D(d),
+            },
             v => v.f64().map_or(V::Null, V::D),
         })
     }),
@@ -1578,6 +1582,11 @@ pub(super) fn wider(a: Ty, b: Ty) -> Ty {
 impl Call {
     fn path_text<'v>(&self, a: &'v [V]) -> &'v str {
         text(&a[1])
+    }
+
+    /// The first of its names.
+    pub fn name(&self) -> &'static str {
+        self.f.names[0]
     }
 
     /// Whether this is `CIDR_MATCH`.

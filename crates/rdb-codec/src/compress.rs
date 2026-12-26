@@ -34,6 +34,17 @@ pub fn wrap_level(codec: Compression, zstd_level: i32, raw: &[u8], out: &mut Vec
     }
 }
 
+/// The length of what [`unwrap`] gives, as the header says (nothing is decoded; a damaged one may say anything up to
+/// the largest there is).
+pub fn unwrapped_len(stored: &[u8]) -> usize {
+    match stored {
+        [] => 0,
+        [0, rest @ ..] => rest.len(),
+        [_, a, b, c, d, ..] => (u32::from_le_bytes([*a, *b, *c, *d]) as usize).min(MAX_RAW),
+        _ => 0,
+    }
+}
+
 /// Unwrap; for uncompressed data returns a slice without copying.
 pub fn unwrap(stored: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
     unwrap_bounded(stored, MAX_RAW)

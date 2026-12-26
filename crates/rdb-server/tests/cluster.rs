@@ -27,7 +27,22 @@ impl Drop for Cluster {
             let _ = n.kill();
             let _ = n.wait();
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // (a panic of a node is told, whatever the test failed of)
+        for i in 0..3 {
+            let log = std::fs::read_to_string(self.dir.join(format!("n{i}.log"))).unwrap_or_default();
+            let lines: Vec<&str> = log.lines().collect();
+            for (at, _) in lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.contains("panicked at"))
+                .take(5)
+            {
+                eprintln!("n{i}: {}", lines[at..lines.len().min(at + 2)].join(" "));
+            }
+        }
+        if std::env::var_os("KEEP").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -485,7 +500,8 @@ fn an_index_is_closed_and_opened_on_every_node() {
     for n in 0..3 {
         status(&c, n, "GET", "/x/_doc/29", 200);
     }
-    c.call(0, "POST", "/x/_refresh", "");
+    // (a primary of the node that began again may still start)
+    status(&c, 0, "POST", "/x/_refresh", 200);
     assert_eq!(c.call(1, "GET", "/x/_count", "")["count"], json!(30));
     let restore = "/_snapshot/r/s/_restore?wait_for_completion=true";
     let r = c.try_call(0, "POST", restore, r#"{"indices":"x"}"#).expect("an answer");
@@ -497,6 +513,254 @@ fn an_index_is_closed_and_opened_on_every_node() {
         status(&c, n, "GET", "/x/_doc/29", 404);
     }
     assert_eq!(c.call(1, "GET", "/was/_count", "")["count"], json!(20));
+}
+
+/// An index is closed while its shards are copied to other nodes, a node of them dies: it stays closed, and opened again
+/// it has every document it had, on every copy.
+#[test]
+fn an_index_is_closed_while_its_shards_recover() {
+    let mut c = Cluster::start("closerec");
+    let made = r#"{"settings":{"number_of_shards":2,"number_of_replicas":0}}"#;
+    c.call(0, "PUT", "/x", made);
+    let mut written = 0;
+    let settle = |c: &Cluster, method: &str, path: &str, body: &str| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = c.try_call(0, method, path, body);
+            if r.as_ref().is_some_and(|r| r.0 < 300) {
+                return;
+            }
+            assert!(Instant::now() < end, "{method} {path}: {r:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    for round in 0..6 {
+        let pad = "p".repeat(2000);
+        let docs: String = (written..written + 1500)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"pad\":\"{pad}\"}}\n"))
+            .collect();
+        let r = c.call(0, "POST", "/x/_bulk", &docs);
+        assert_eq!(r["errors"], json!(false), "{r}");
+        written += 1500;
+        let copies = |n: u8| format!("{{\"index.number_of_replicas\":{n}}}");
+        settle(&c, "PUT", "/x/_settings", &copies(2));
+        // (at another moment of the recovery every time)
+        std::thread::sleep(Duration::from_millis(40 * round));
+        settle(&c, "POST", "/x/_close", "");
+        if round % 2 == 1 {
+            let n = 1 + round as usize / 2 % 2;
+            c.nodes[n].kill().expect("kill");
+            c.nodes[n].wait().expect("wait");
+            c.nodes[n] = c.spawn(n);
+        }
+        let (status, r) = c.try_call(0, "GET", "/x/_count", "").expect("an answer");
+        assert_eq!(
+            (status, &r["error"]["type"]),
+            (400, &json!("index_closed_exception")),
+            "{r}"
+        );
+        settle(&c, "POST", "/x/_open", "");
+        settle(&c, "GET", "/_cluster/health/x?wait_for_status=green&timeout=20s", "");
+        settle(&c, "POST", "/x/_refresh", "");
+        for n in 0..3 {
+            let end = Instant::now() + Duration::from_secs(30);
+            loop {
+                let r = c.try_call(n, "GET", "/x/_count?preference=_local", "");
+                if r.as_ref().is_some_and(|(_, r)| r["count"] == json!(written)) {
+                    break;
+                }
+                assert!(Instant::now() < end, "round {round}, node {n} has not {written}: {r:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        settle(&c, "PUT", "/x/_settings", &copies(0));
+    }
+}
+
+/// A node of 1.3 knows no views and no closed indices: while there may be one among the masters neither is made, or it
+/// would give the name of a view to an alias, and write to the closed index.
+#[test]
+fn a_view_waits_for_the_last_master_that_may_be_old() {
+    let mut c = Cluster::start("oldviews");
+    c.call(0, "PUT", "/x", "");
+    // (nobody heard of the third what it is, since the first began)
+    for n in [2, 0] {
+        c.nodes[n].kill().expect("kill");
+        c.nodes[n].wait().expect("wait");
+    }
+    c.nodes[0] = c.spawn(0);
+    let ask = |c: &Cluster, node: usize, (method, path, body): (&str, &str, &str), want: u16| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = c.try_call(node, method, path, body);
+            if let Some((status, r)) = r.as_ref().filter(|r| r.0 == want) {
+                return (*status, r.clone());
+            }
+            // (one that must be refused is not accepted meanwhile either)
+            assert!(
+                want == 200 || r.as_ref().is_none_or(|r| r.0 >= 300),
+                "{method} {path}: {r:?}"
+            );
+            assert!(Instant::now() < end, "{method} {path} is not {want}: {r:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let view = ("PUT", "/_query/view/v", r#"{"query":"FROM x"}"#);
+    let close = ("POST", "/x/_close", "");
+    for asked in [view, close] {
+        let (_, r) = ask(&c, 0, asked, 400);
+        let why = r["error"]["reason"].as_str().unwrap_or("").to_string();
+        assert!(why.contains("older version"), "{r}");
+    }
+    c.nodes[2] = c.spawn(2);
+    ask(&c, 0, view, 200);
+    for (n, asked) in [("PUT", "/x/_alias/v", ""), ("PUT", "/v", "")].into_iter().enumerate() {
+        ask(&c, n + 1, asked, 400);
+    }
+    ask(&c, 0, close, 200);
+}
+
+/// What another node asks for its rows may be damaged on the way, or be of a version that is not known: it is refused, or
+/// answered, and the node goes on.
+#[test]
+fn damaged_requests_for_rows_are_refused() {
+    let mut c = Cluster::start("rowsforged");
+    let made = r#"{"settings":{"number_of_shards":1,"number_of_replicas":2},"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"},"t":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/x", made);
+    let docs: String = (0..50)
+        .map(|i| format!("{{\"index\":{{}}}}\n{{\"n\":{i},\"k\":\"k{i}\",\"t\":\"some words\"}}\n"))
+        .collect();
+    c.call(0, "POST", "/x/_bulk?refresh=true", &docs);
+    let uuid = c.call(0, "GET", "/x/_settings", "")["x"]["settings"]["index"]["uuid"].clone();
+    let ask = |c: &Cluster, path: &str, body: &[u8]| -> (u16, Vec<u8>) {
+        let r = ureq::post(&format!("http://127.0.0.1:{}{path}", c.ports[1]))
+            .set("x-ryntar-cluster-auth", "a secret of this test only")
+            .set("content-type", "application/json")
+            .timeout(Duration::from_secs(30))
+            .send_bytes(body);
+        let r = match r {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => panic!("the node is gone after {}: {e}", String::from_utf8_lossy(body)),
+        };
+        let (status, mut out) = (r.status(), vec![]);
+        std::io::Read::read_to_end(&mut r.into_reader(), &mut out).expect("an answer");
+        (status, out)
+    };
+    let open = |c: &Cluster| {
+        let b = json!({"uuid": uuid, "shard": 0, "keep_alive_ms": 60_000});
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (status, r) = ask(c, "/_internal/ctx/open", b.to_string().as_bytes());
+            if status == 200 {
+                return serde_json::from_slice::<J>(&r).expect("json")["id"].clone();
+            }
+            assert!(Instant::now() < end, "{status}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let good = |ctx: J| {
+        json!({"ctx": ctx, "after": 0, "most": 10, "bytes": 100_000, "asked": {
+            "fields": [["n", "Long"], ["k", "Keyword"], ["t", "Text"]], "own": [false, false, false], "metas": 3,
+            "search": {"query": {"range": {"n": {"gte": 5}}}}, "scored": false, "questions": []}})
+    };
+    let b = good(open(&c));
+    let (status, page) = ask(&c, "/_internal/shard/rows", b.to_string().as_bytes());
+    assert!(
+        status == 200 && !page.is_empty(),
+        "{status} {}",
+        String::from_utf8_lossy(&page)
+    );
+    let max = json!(u64::MAX);
+    let deep = {
+        let mut q = json!({"match_all": {}});
+        for _ in 0..90 {
+            q = json!({"bool": {"must": [q]}});
+        }
+        q
+    };
+    let changes: Vec<(&str, J)> = vec![
+        ("/ctx", json!("nothing")),
+        ("/ctx", J::Null),
+        ("/after", max.clone()),
+        ("/after", json!(-1)),
+        ("/after", json!("x")),
+        ("/most", max.clone()),
+        ("/most", json!(0)),
+        ("/bytes", max.clone()),
+        ("/bytes", json!(0)),
+        ("/asked", J::Null),
+        ("/asked", json!([])),
+        ("/asked/metas", max),
+        ("/asked/metas", json!(4)),
+        ("/asked/metas", json!(0)),
+        ("/asked/own", json!([])),
+        ("/asked/own", json!([true, true, true])),
+        ("/asked/fields", json!([])),
+        (
+            "/asked/fields",
+            json!([["n", "Nothing"], ["k", "Keyword"], ["t", "Text"]]),
+        ),
+        ("/asked/fields", json!([["n", "Keyword"], ["k", "Long"], ["t", "Ip"]])),
+        (
+            "/asked/fields",
+            json!([["gone", "Long"], ["", "Keyword"], ["_source", "Text"]]),
+        ),
+        (
+            "/asked/fields",
+            json!([["\u{0}answers", "Long"], ["_score", "Double"], ["_id", "Keyword"]]),
+        ),
+        ("/asked/scored", json!(true)),
+        ("/asked/search", J::Null),
+        ("/asked/search", json!({"query": {"nope": {}}})),
+        ("/asked/search", json!({"query": deep})),
+        ("/asked/search", json!({"size": u64::MAX, "from": u64::MAX})),
+        ("/asked/questions", json!([[{"query": {"match_all": {}}}, true]])),
+        ("/asked/questions", json!([[{"query": {"nope": {}}}, false]])),
+        ("/asked/questions", json!([1])),
+    ];
+    for (at, v) in changes {
+        let mut b = good(open(&c));
+        *b.pointer_mut(at).expect("a place") = v.clone();
+        let (status, r) = ask(&c, "/_internal/shard/rows", b.to_string().as_bytes());
+        let r = String::from_utf8_lossy(&r);
+        assert!(status != 500 || !r.contains("panic"), "{at} {v}: {status} {r}");
+    }
+    // bytes that changed, or did not come
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let ctx = open(&c);
+    for i in 0..400 {
+        let mut b = good(ctx.clone()).to_string().into_bytes();
+        match i % 3 {
+            0 => b.truncate(next(b.len())),
+            1 => {
+                let at = next(b.len());
+                b[at] = b"0123456789{}[]\",:-e\x00\xff"[next(21)];
+            }
+            _ => {
+                let (a, z) = (next(b.len()), next(b.len()));
+                b.swap(a, z);
+            }
+        }
+        ask(&c, "/_internal/shard/rows", &b);
+    }
+    assert!(c.nodes[1].try_wait().is_ok_and(|e| e.is_none()), "the node ended");
+    let log = std::fs::read_to_string(c.dir.join("n1.log")).unwrap_or_default();
+    assert!(!log.contains("panicked"), "{log}");
+    for n in 0..3 {
+        let r = c.call(
+            n,
+            "POST",
+            "/_query",
+            r#"{"query":"FROM x | WHERE n >= 5 | STATS c = COUNT(k), s = SUM(n)"}"#,
+        );
+        assert_eq!(r["values"], json!([[45, 1215]]), "{r}");
+    }
 }
 
 /// The blocks of the metadata hold in a cluster, whatever node is asked.
@@ -729,6 +993,57 @@ fn many_templates_at_once_through_one_node() {
     });
     let r = c.call(1, "GET", "/_component_template/c*", "");
     assert_eq!(r["component_templates"].as_array().map(|a| a.len()), Some(100), "{r}");
+}
+
+/// Changes of templates that wait for one another do not wait for one who is not there: with the majority of the masters
+/// gone all of them are told so when the first one is, or when their own time is over.
+#[test]
+fn templates_without_a_master_are_refused_in_time() {
+    let mut c = Cluster::start("templatesalone");
+    for n in 1..3 {
+        let _ = c.nodes[n].kill();
+        let _ = c.nodes[n].wait();
+    }
+    let put = |k: usize, limit: &str| {
+        let started = Instant::now();
+        let body = format!(r#"{{"index_patterns":["a{k}-*"]}}"#);
+        let (status, r) = c
+            .try_call(0, "PUT", &format!("/_index_template/a{k}{limit}"), &body)
+            .expect("an answer");
+        (started.elapsed(), status, r)
+    };
+    std::thread::sleep(Duration::from_secs(4));
+    let put = &put;
+    let limits = [
+        "",
+        "?master_timeout=2s",
+        "",
+        "?master_timeout=500ms",
+        "",
+        "?master_timeout=2s",
+        "",
+        "",
+    ];
+    let took: Vec<_> = rdb_common::thread::scope(|s| {
+        let all: Vec<_> = (limits.iter().enumerate())
+            .map(|(k, limit)| (*limit, s.spawn(move || put(k, limit))))
+            .collect();
+        all.into_iter()
+            .map(|(limit, t)| (limit, t.join().expect("a request")))
+            .collect()
+    });
+    for (limit, (took, status, r)) in took {
+        assert_eq!(status, 503, "{r}");
+        assert_eq!(r["error"]["type"], "master_not_discovered_exception", "{r}");
+        // (they were answered after 15 s, 30 s, 45 s, ...)
+        let most = if limit.is_empty() { 20 } else { 5 };
+        assert!(took < Duration::from_secs(most), "{limit}: {took:?}");
+    }
+    // a change of anything else waits as long as it says, too
+    let started = Instant::now();
+    let r = c.try_call(0, "PUT", "/other?master_timeout=1s", "").expect("an answer");
+    assert_eq!(r.0, 503, "{}", r.1);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
 /// A snapshot holds the kv keys of every shard, and a restore puts each where its slot is.

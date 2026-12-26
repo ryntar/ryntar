@@ -302,6 +302,31 @@ impl Target {
         self.json("POST", "/_query", json!({ "query": q }));
     }
 
+    /// Every step of ES|QL that keeps rows or values, over the column `c` of `from`.
+    #[track_caller]
+    fn keeps(&self, from: &str, c: &str) {
+        for step in [
+            "EVAL z = LENGTH(@::string) | STATS MAX(z)",
+            "KEEP @",
+            "SORT @ | LIMIT 1000",
+            "EVAL z = @ | SORT z DESC | LIMIT 1000",
+            "STATS COUNT(*) BY @",
+            "STATS z = VALUES(@)",
+            "STATS z = TOP(@, 1000, \"desc\")",
+            "STATS z = SAMPLE(@, 1000)",
+            "STATS z = COUNT_DISTINCT(@), y = MAX(@)",
+            "INLINE STATS z = MAX(@) | STATS COUNT(z)",
+            "LIMIT 3 BY @ | STATS COUNT(*)",
+            "MV_EXPAND @ | STATS COUNT(*)",
+            "MV_EXPAND @ | STATS COUNT(*) BY @",
+            "EVAL z = CONCAT(@::string, \"a\"), y = CONCAT(z, z) | SORT y",
+            "EVAL z = @::string | DISSECT z \"%{a} %{b}\" | STATS COUNT(b)",
+            "EVAL z = @::string | GROK z \"%{WORD:a} %{GREEDYDATA:b}\" | STATS MAX(b)",
+        ] {
+            self.esql(format!("{from} | {}", step.replace('@', c)));
+        }
+    }
+
     /// An index with one document, `few`.
     fn few(&self) {
         self.ok("PUT", "/few/_doc/1?refresh=true", json!({"n": 1, "t": "a b"}));
@@ -2484,9 +2509,234 @@ const ATTACKS: &[Attack] = &[
             many("COUNT(*)", t.n(100_000))
         ));
     }),
+    ("large sources of ES|QL", |t| {
+        let i = t.ix();
+        let no = json!({"type": "text", "index": false});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"t": no, "id": {"type": "long"}}}}),
+        );
+        for id in 0..25 {
+            t.docs(&i, std::iter::once(json!({"id": id, "t": "a b ".repeat(t.n(2 << 20))})));
+        }
+        t.send_from("=", "POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+        t.keeps(&format!("FROM {i}"), "t");
+        t.keeps(
+            &format!("FROM {i} METADATA _source | EVAL s = JSON_EXTRACT(_source, \"t\")"),
+            "s",
+        );
+        t.esql(format!("FROM {i} METADATA _source, _id | SORT _id"));
+        t.wipe(&i);
+    }),
+    ("keywords of ES|QL without doc values", |t| {
+        let i = t.ix();
+        let k = json!({"type": "keyword", "doc_values": false, "index": false});
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"properties": {"k": k, "id": {"type": "long"}}}}),
+        );
+        let text = "a b ".repeat(8000);
+        t.many_docs(
+            &i,
+            (0..t.n(6000)).map(|id| (id.to_string(), json!({"id": id, "k": format!("{id} {text}")}))),
+        );
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        t.keeps(&format!("FROM {i}"), "k");
+        t.wipe(&i);
+    }),
+    ("keywords of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"k": {"type": "keyword"}, "id": {"type": "long"}}}}),
+        );
+        let text = "a b ".repeat(8000);
+        t.many_docs(
+            &i,
+            (0..t.n(6000)).map(|id| (id.to_string(), json!({"id": id, "k": format!("{id} {text}")}))),
+        );
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        t.keeps(&format!("FROM {i}"), "k");
+        t.wipe(&i);
+    }),
+    ("long lists of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {
+                "k": {"type": "keyword"}, "n": {"type": "long"}, "x": {"type": "double"}, "id": {"type": "long"},
+                "f": {"type": "long", "doc_values": false},
+            }}}),
+        );
+        for id in 0..40 {
+            let of = |n: usize| (0..t.n(n)).map(move |k| k * 40 + id);
+            let k: Vec<String> = of(50_000).map(|n| format!("key {n}")).collect();
+            let (n, x): (Vec<usize>, Vec<f64>) = of(200_000).map(|n| (n, n as f64 / 2.0)).unzip();
+            t.docs(&i, std::iter::once(json!({"id": id, "k": k, "n": n, "x": x, "f": n})));
+        }
+        for c in ["k", "n", "x", "f"] {
+            t.keeps(&format!("FROM {i}"), c);
+        }
+        t.wipe(&i);
+    }),
+    ("signed in as admin: rights that are asked for", |t| {
+        // (the rights of the caller, who may do everything)
+        let names = |n: usize, c: &str| -> Vec<String> { (0..t.n(n)).map(|i| format!("{c}{i}")).collect() };
+        let both = ["read", "write", "manage", "indices:data/read/search", "indices:admin/*"];
+        let asked = |index: Value, application: Value| json!({"cluster": ["monitor"], "index": index, "application": application});
+        let app = |p: Value, r: Value| json!([{"application": "kibana-.kibana", "privileges": p, "resources": r}]);
+        let long = "a*".repeat(t.n(4 << 20));
+        // (made one at a time: they are in the memory of the server's process)
+        let bodies: &[&dyn Fn() -> Value] =
+            &[&|| asked(json!([{"names": names(20_000, "n"), "privileges": both}]), json!([]))];
+        for body in bodies {
+            t.json("POST", "/_security/user/_has_privileges", body());
+        }
+        // (many groups: as a text, their trees are larger than what the server has)
+        let groups = |kind: &str, one: &dyn Fn(usize) -> String, n: usize| {
+            let all: Vec<String> = (0..t.n(n)).map(one).collect();
+            t.send(
+                "POST",
+                "/_security/user/_has_privileges",
+                &format!("{{\"{kind}\":[{}]}}", all.join(",")),
+            );
+        };
+        groups("index", &|_| r#"{"names":["a"],"privileges":["read"]}"#.into(), 500_000);
+        let of = |app: &str| format!(r#"{{"application":"{app}","privileges":["a"],"resources":["*"]}}"#);
+        groups("application", &|_| of("kibana"), 300_000);
+        groups("application", &|i| of(&format!("app-{i}")), 300_000);
+    }),
+    ("signed in as admin: rights of roles with many groups", |t| {
+        let i = t.ix();
+        let user = json!({"password": "of this test only", "roles": [i]});
+        t.ok("PUT", &format!("/_security/user/u{i}"), user);
+        let sign = json!({"grant_type": "password", "username": format!("u{i}"), "password": "of this test only"});
+        let (status, text) = t.send_from("=", "POST", "/_security/profile/_activate", &sign.to_string());
+        assert_eq!(status, 200, "{text}");
+        let uid = text
+            .split("\"uid\":\"")
+            .nth(1)
+            .and_then(|t| t.split('"').next())
+            .expect("a profile")
+            .to_string();
+        let slow = format!("{}b", "*a".repeat(t.n(20_000)));
+        let hard = "a".repeat(t.n(2 << 20));
+        let group = |n: String, p: Value| json!({"names": [n], "privileges": p});
+        let of = |n: usize, f: &dyn Fn(usize) -> Value| Value::Array((0..t.n(n)).map(f).collect());
+        let role = |indices: Value, applications: Value| json!({"cluster": ["monitor"], "indices": indices, "applications": applications});
+        let app = |p: String, r: String| json!({"application": "kibana-*", "privileges": [p], "resources": [r]});
+        let roles: &[&dyn Fn() -> Value] = &[
+            &|| role(of(100_000, &|n| group(format!("n{n}*"), json!(["all"]))), json!([])),
+            &|| {
+                role(
+                    of(100_000, &|n| group(format!("n{n}"), json!([format!("indices:x/{n}*")]))),
+                    json!([]),
+                )
+            },
+            &|| role(of(50, &|n| group(format!("{slow}{n}"), json!(["read"]))), json!([])),
+            &|| role(json!([]), of(100_000, &|n| app(format!("a:{n}*"), format!("s{n}*")))),
+            &|| role(json!([]), of(50, &|n| app(format!("{slow}{n}"), format!("{slow}{n}")))),
+        ];
+        for r in roles {
+            t.json("PUT", &format!("/_security/role/{i}"), r());
+            for (names, privileges) in [
+                (json!([hard]), json!(["read", "indices:x/1"])),
+                (json!(["n1", "n2", "x"]), json!(["read"])),
+            ] {
+                let index = json!([{"names": names, "privileges": privileges}]);
+                let application =
+                    json!([{"application": "kibana-.kibana", "privileges": ["a:1", hard, "all"], "resources": names}]);
+                let asked = json!({"cluster": ["all"], "index": index, "application": application});
+                t.json(
+                    "POST",
+                    "/_security/profile/_has_privileges",
+                    json!({"uids": [uid], "privileges": asked}),
+                );
+            }
+            t.send("GET", &format!("/_security/role/{i}"), "");
+        }
+        t.send("DELETE", &format!("/_security/role/{i}"), "");
+        t.send("DELETE", &format!("/_security/user/u{i}"), "");
+    }),
+    ("signed in as admin: privileges of applications", |t| {
+        let app = format!("app-{}", t.ix());
+        let put = |of: Value| t.json("PUT", "/_security/privilege", json!({ &app: of }));
+        // (they pack well, and what is kept is what they are unpacked)
+        let actions: Vec<String> = (0..t.n(200_000))
+            .map(|a| format!("saved_object:something/of/kibana/{}", a % 50))
+            .collect();
+        put(json!({"one": {"actions": actions}}));
+        for part in 0..8 {
+            let of = |n: usize| {
+                (
+                    format!("p{part}.{n}"),
+                    json!({"actions": ["a:b", "a:c"], "metadata": {"m": "x".repeat(100)}}),
+                )
+            };
+            put(map(t.n(40_000), of));
+        }
+        put(json!({"wide": {"actions": ["a:b"], "metadata": {"m": "x".repeat(t.n(48 << 20))}}}));
+        t.send("GET", "/_security/privilege", "");
+        t.send("GET", &format!("/_security/privilege/{app}"), "");
+        let list = vec!["p1.1"; t.n(1_000)].join(",");
+        t.send("GET", &format!("/_security/privilege/{app}/{list}"), "");
+        let names: Vec<String> = (0..t.n(90_000)).map(|n| format!("p1.{n}")).collect();
+        let asked = |p: Value| json!({"application": [{"application": &app, "privileges": p, "resources": ["*"]}]});
+        t.json("POST", "/_security/user/_has_privileges", asked(json!(["one", "wide"])));
+        t.json("POST", "/_security/user/_has_privileges", asked(json!(names)));
+        for part in 0..8 {
+            let list: Vec<String> = (0..t.n(3_000)).map(|n| format!("p{part}.{n}")).collect();
+            t.send("DELETE", &format!("/_security/privilege/{app}/{}", list.join(",")), "");
+        }
+        put(json!({"small": {"actions": ["a:b"]}}));
+    }),
+    ("small documents of ES|QL", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {
+                "k": {"type": "keyword"}, "t": {"type": "text"}, "l": {"type": "keyword"}, "id": {"type": "long"},
+            }}}),
+        );
+        let doc = |id: usize| json!({"id": id, "k": format!("key {id}"), "t": format!("word {id}"), "l": ["a", "b", format!("c {id}")]});
+        t.many_docs(&i, (0..t.n(200_000)).map(|id| (id.to_string(), doc(id))));
+        t.send_from("=", "POST", &format!("/{i}/_refresh"), "");
+        for c in ["k", "t", "l"] {
+            t.keeps(&format!("FROM {i}"), c);
+        }
+        t.keeps(
+            &format!("FROM {i} METADATA _score, _id | WHERE MATCH(t, \"word\")"),
+            "_id",
+        );
+        t.keeps(&format!("FROM {i} | EVAL s = SCORE(MATCH(t, \"word\"))::string"), "s");
+        t.wipe(&i);
+    }),
+    ("shapes of ES|QL from documents", |t| {
+        let i = t.ix();
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"mappings": {"properties": {"g": {"type": "geo_shape", "index": false, "doc_values": false}}}}),
+        );
+        for id in 0..20 {
+            let shape = format!("LINESTRING({}1 1)", "1 1,".repeat(t.n(500_000)));
+            t.docs(&i, std::iter::once(json!({"id": id, "g": shape})));
+        }
+        t.keeps(&format!("FROM {i} | EVAL s = g::string"), "s");
+        t.esql(format!("FROM {i} | KEEP g"));
+        t.esql(format!("FROM {i} | STATS ST_EXTENT_AGG(g)"));
+        t.wipe(&i);
+    }),
     // --- EQL
     ("long sequences", |t| {
         let i = t.ix();
+        let date = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}}}});
+        t.ok("PUT", &format!("/{i}"), date);
         t.docs(
             &i,
             (0..2500).map(|i| json!({"@timestamp": 1_700_000_000_000u64 + i, "l": vec![1; 200]})),
@@ -3244,8 +3494,11 @@ const ATTACKS: &[Attack] = &[
         }
         let long = json!({"index.routing.allocation.exclude.a": "v".repeat(t.n(4_000_000))});
         t.json("PUT", &format!("/{i}-*/_settings"), long);
-        t.send("PUT", &format!("/{i}-*/_block/write"), "");
-        t.send("DELETE", &format!("/{i}-*/_block/write"), "");
+        // (a block is not put on a pattern of names)
+        let names: Vec<String> = (0..t.n(60)).map(|k| format!("{i}-{k}")).collect();
+        let names = names.join(",");
+        t.send("PUT", &format!("/{names}/_block/write"), "");
+        t.send("DELETE", &format!("/{names}/_block/write"), "");
         t.wipe(&format!("{i}-"));
     }),
     ("names of restored indices", |t| {
@@ -5458,6 +5711,9 @@ fn credentials() -> Vec<rdb_server::Credential> {
     use rdb_server::{Credential, Role};
     if !signs_in() {
         return vec![];
+    }
+    if std::env::var(CHILD).is_ok_and(|n| n.starts_with("signed in as admin")) {
+        return vec![Credential::new("basic", "of this test only", Role::Admin)];
     }
     let patterns = (0..2_000)
         .map(|p| format!("none-{p}-*"))

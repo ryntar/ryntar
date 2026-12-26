@@ -38,12 +38,7 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
     let list: Vec<Arc<Index>> = list.into_iter().filter(|i| i.is_closed() != close).collect();
     if !list.is_empty() {
         if let Some(n) = srv.node.get().filter(|_| close) {
-            let old = n.without_closing();
-            if !old.is_empty() || !n.masters_know(4) {
-                return Err(EsError::unsupported(format!(
-                    "closing an index while nodes that are of an older version, or masters that are away and may be, belong to the cluster {old:?}"
-                )));
-            }
+            n.none_older("closing an index")?;
         }
         if close {
             // (whatever the journal is allowed to have in memory only)

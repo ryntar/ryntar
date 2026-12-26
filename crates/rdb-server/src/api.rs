@@ -174,7 +174,7 @@ pub struct Server {
     /// `Catalog::changes` of that one
     saved_changes: std::sync::atomic::AtomicU64,
     /// Rollovers of aliases of a single node, one after another: the new index and the move of the alias are two steps.
-    pub(crate) rollovers: rdb_common::sync::Mutex<()>,
+    pub(crate) rollovers: rdb_common::sync::Turn,
     /// entries of the catalog that this version cannot read: the names that lead to them, and their text. They are
     /// written back as they were, so that the version that wrote them has them again.
     unread: rdb_common::sync::Mutex<Vec<(Vec<String>, RawJson)>>,
@@ -1524,7 +1524,9 @@ impl Server {
     }
 
     fn route_permitted(&self, req: &Request) -> EsResult<Response> {
-        util::for_client(ends_with_its_client(req), || self.route_of_client(req))
+        let limit = req.param("master_timeout").and_then(util::parse_duration);
+        let routed = || self.route_of_client(req);
+        util::for_client(ends_with_its_client(req), || crate::raft::patient(limit, routed))
     }
 
     fn route_of_client(&self, req: &Request) -> EsResult<Response> {
@@ -2450,7 +2452,8 @@ impl Server {
                 // (all of them are written: only over those the change was made from, or that of another would be lost)
                 let known = n.masters_know(2);
                 // (those of this node one after another; what is left are changes through other nodes)
-                let _turn = n.templates_turn.wait();
+                let turn = n.templates_turn()?;
+                let end = crate::raft::master_by(std::time::Duration::from_secs(30));
                 for left in (0..50).rev() {
                     crate::util::in_time();
                     let state = n.sm.get();
@@ -2461,26 +2464,26 @@ impl Server {
                         Ok(t)
                     })?;
                     let done = crate::memgov::if_unchanged(|| {
-                        let r = n.propose_sync(Set {
+                        let r = n.propose(Set {
                             op: "templates_set",
                             name: "",
                             body: &t,
                             expect: known.then(|| before.digest()),
                         })?;
+                        n.hears_of_it();
                         // (or this very change was there already: its answer was lost, and it was sent again)
                         Ok(r != false || n.sm.get().templates == t)
                     })?;
                     if done {
                         break;
                     }
-                    if left == 0 {
-                        return Err(EsError::new(
-                            503,
-                            "process_cluster_event_timeout_exception",
-                            "the templates are being changed by others all the time",
-                        ));
+                    if left == 0 || std::time::Instant::now() >= end {
+                        return Err(crate::cluster::too_late());
                     }
                 }
+                // (the next one need not wait until all nodes know of this one)
+                drop(turn);
+                n.catch_up();
             }
             None => {
                 let mut cat = self.cat_mut();

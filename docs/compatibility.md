@@ -951,6 +951,10 @@ with several values (some 4,700 recorded answers are tests: `testdata/es_recorde
   in the places Elasticsearch allows (`WHERE`, the `WHERE` of an aggregate, `EVAL` within `SCORE`) and with its scores.
   They are searches of the index (the queries of `_search`), also within `OR` and beside other functions; `MATCH` of a
   column that no index has compares the values. The scores are those of each shard, as in a search.
+* A view cannot be made while a node older than 1.4.0 is in the cluster (400): that one would give its name to an alias or
+  an index. What a user may not read fails behind a view, too, and the error names it, as in Elasticsearch.
+* A condition of indexed fields and constants alone is answered by the index and compares as it does, as in Elasticsearch:
+  `x == -0.0` does not find 0.0 there, where a value is worked out for every row (`COALESCE(x == -0.0, false)`) it does.
 * Views and indices together in `FROM`, with the columns of all of them; a view that does not fit the others is refused
   with the text of Elasticsearch.
 * Several values of a field: a function gives null and a warning, `STATS ... BY` puts the row into the group of each.
