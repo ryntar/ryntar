@@ -140,6 +140,10 @@ pub(super) fn prepare(srv: &Server, p: &Plan, expr: &str, fields: &[(String, Ty)
     if p.native.extra_filter {
         return None;
     }
+    // (a node of a cluster has some of the shards)
+    if srv.node.get().is_some() {
+        return None;
+    }
     let names: Vec<&str> = expr.split(',').map(str::trim).collect();
     if names
         .iter()

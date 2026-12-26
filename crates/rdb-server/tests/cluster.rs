@@ -3296,3 +3296,41 @@ fn rows_of_esql_come_from_the_shards_of_all_nodes() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// A query that looks at no field, or at points only, is answered from the columns of the node that is asked: only
+/// where that node has all of the index.
+#[test]
+fn esql_counts_the_rows_of_all_nodes() {
+    let c = Cluster::start("esqlcount");
+    let made = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"p":{"type":"geo_point"}}}}"#;
+    c.call(0, "PUT", "/g1", made);
+    let docs: String = (0..300)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"p\":[{}, 1.5]}}\n", i % 3))
+        .collect();
+    assert_eq!(c.call(1, "POST", "/g1/_bulk?refresh=true", &docs)["errors"], false);
+    for node in 0..3 {
+        let esql = |q: &str| {
+            let r = c.call(node, "POST", "/_query", &json!({ "query": q }).to_string());
+            r["values"].clone()
+        };
+        assert_eq!(esql("FROM g1 | STATS c = COUNT(*)"), json!([[300]]), "node {node}");
+        assert_eq!(
+            esql("FROM g1 | EVAL x = 1 | STATS SUM(x)"),
+            json!([[300]]),
+            "node {node}"
+        );
+        assert_eq!(esql("FROM g1 | STATS COUNT(p)"), json!([[300]]), "node {node}");
+        let rows = esql("FROM g1 | KEEP p | LIMIT 1000");
+        assert_eq!(rows.as_array().map(Vec::len), Some(300), "node {node}");
+        let near = esql("FROM g1 | WHERE ST_X(p) > 1.5 | STATS c = ST_CENTROID_AGG(p), n = COUNT(*)");
+        assert_eq!(near[0][1], 100, "node {node}");
+        let sorted = esql(
+            r#"FROM g1 | EVAL d = ST_DISTANCE(p, TO_GEOPOINT("POINT (0 1.5)")) | SORT d DESC | LIMIT 150 | STATS MIN(d), COUNT(*)"#,
+        );
+        assert_eq!(sorted[0][1], 150, "node {node}");
+        assert!(
+            sorted[0][0].as_f64().is_some_and(|d| d > 100_000.0),
+            "node {node}: {sorted}"
+        );
+    }
+}
