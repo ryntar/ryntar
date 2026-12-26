@@ -441,6 +441,10 @@ fn snapshots_across_servers_of_one_process() {
 fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     let _one = alone();
     let dir = Dir::new("limits");
+    // (a request to the route says that it is there, and ends when it is told to)
+    let (there, begun) = std::sync::mpsc::channel();
+    let (go, gate) = std::sync::mpsc::channel();
+    let ends = std::sync::Mutex::new((there, gate));
     let server = Server::builder(Config {
         http: HttpLimits {
             max_body: 1000,
@@ -451,8 +455,10 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
         slowlog_ms: Some(500),
         ..config(&dir.0)
     })
-    .route("POST", "/app/slow", |req| {
-        std::thread::sleep(Duration::from_millis(700));
+    .route("POST", "/app/slow", move |req| {
+        let (there, gate) = &*ends.lock().unwrap();
+        there.send(()).unwrap();
+        gate.recv().unwrap();
         // (the one place in flight is this request's own: a request inside needs none)
         req.database().request("PUT", "/late/_doc/1", "{}")
     })
@@ -461,8 +467,11 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
     assert_eq!(call(&server, None, "POST", "/app/slow", &"x".repeat(1001)).0, 413);
     rdb_common::thread::scope(|sc| {
         let slow = sc.spawn(|| call(&server, None, "POST", "/app/slow", "").0);
-        std::thread::sleep(Duration::from_millis(250));
+        begun.recv().unwrap();
         assert_eq!(call(&server, None, "GET", "/", "").0, 429);
+        // (longer than the slow log allows)
+        std::thread::sleep(Duration::from_millis(600));
+        go.send(()).unwrap();
         assert_eq!(slow.join().unwrap(), 201);
     });
     // the slow log counts the route (and has a line about it on stderr)
@@ -478,9 +487,14 @@ fn limits_apply_to_routes_and_a_shutdown_waits_for_them() {
         c.read_to_string(&mut out).unwrap();
         out
     });
-    std::thread::sleep(Duration::from_millis(250));
+    begun.recv().unwrap();
+    let later = rdb_common::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        go.send(()).unwrap();
+    });
     let t = Instant::now();
     server.shutdown().unwrap();
+    later.join().unwrap();
     assert!(t.elapsed() < Duration::from_secs(20));
     let out = slow.join().unwrap();
     assert!(out.starts_with("HTTP/1.1 200"), "{out}");
@@ -544,6 +558,78 @@ fn sigterm_during_the_start_of_the_program_stops_it_cleanly() {
     for i in 0..20 {
         assert_eq!(count(&server, &format!("s{i}")), 1);
     }
+    server.shutdown().unwrap();
+}
+
+/// What the program acknowledged is there after `kill -9`, though nothing was refreshed: it is in the journal.
+#[test]
+fn acknowledged_documents_outlive_a_kill_of_the_program() {
+    let _one = alone();
+    let dir = Dir::new("kill9");
+    let start = |port: u16| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ryntar-server"))
+            .args(["--http-addr", &format!("127.0.0.1:{port}"), "--data-dir"])
+            .arg(&dir.0)
+            .args(["--memory-limit", "256MB"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let began = Instant::now();
+    let (mut program, base) = 'started: loop {
+        // (a port that is free now may be taken before the program has it: it ends then)
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let mut program = start(port);
+        let base = format!("http://127.0.0.1:{port}");
+        while program.try_wait().unwrap().is_none() {
+            if ureq::get(&base).call().is_ok() {
+                break 'started (program, base);
+            }
+            if began.elapsed() > Duration::from_secs(60) {
+                let _ = program.kill();
+                panic!("the program does not start");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let send = |method: &str, path: &str, body: &str| -> Value {
+        let r = ureq::request(method, &format!("{base}{path}")).set("content-type", "application/json");
+        serde_json::from_str(&r.send_string(body).unwrap().into_string().unwrap()).unwrap()
+    };
+    let mut told = Vec::new();
+    let mut write = || {
+        send(
+            "PUT",
+            "/d",
+            r#"{"settings":{"number_of_shards":2,"refresh_interval":"-1"}}"#,
+        );
+        for round in 0..20 {
+            let ids: Vec<String> = (0..50).map(|i| format!("r{round}i{i}")).collect();
+            let line = |id: &String| format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n{{\"n\":{round}}}\n");
+            let r = send("POST", "/d/_bulk", &ids.iter().map(line).collect::<String>());
+            assert_eq!(r["errors"], false, "{r}");
+            told.extend(ids);
+        }
+        send("PUT", "/d/_doc/one", r#"{"n":-1}"#);
+        told.push("one".into());
+        let gone = ureq::delete(&format!("{base}/d/_doc/r0i0")).call().unwrap();
+        assert_eq!(gone.status(), 200);
+    };
+    let wrote = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut write));
+    // (SIGKILL)
+    program.kill().unwrap();
+    program.wait().unwrap();
+    wrote.expect("the writes");
+    let server = Server::builder(config(&dir.0)).start().unwrap();
+    for id in &told {
+        let there = call(&server, None, "GET", &format!("/d/_doc/{id}"), "").0;
+        assert_eq!(there, if id == "r0i0" { 404 } else { 200 }, "{id}");
+    }
+    assert_eq!(call(&server, None, "POST", "/d/_refresh", "").0, 200);
+    assert_eq!(count(&server, "d"), told.len() as u64 - 1);
     server.shutdown().unwrap();
 }
 

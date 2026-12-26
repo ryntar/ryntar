@@ -68,7 +68,7 @@ fn analyze_stops_before_it_makes_too_much() {
         "POST /_analyze",
         &json!({"tokenizer": "keyword", "filter": [{"type": "kuromoji_completion"}], "text": long}),
     );
-    assert!(st == 200 || st == 400);
+    assert_eq!(st, 200);
 }
 
 #[test]
