@@ -5246,11 +5246,14 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
             let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::caller());
-            own && pits.remove(id).is_some()
+            own.then(|| pits.remove(id)).flatten()
         };
+        // (one over no index holds nothing)
+        let freed = removed.as_ref().is_some_and(|p| !p.targets.is_empty());
+        let removed = removed.is_some();
         Ok(Response::json(
             if removed { 200 } else { 404 },
-            serde_json::to_vec(&json!({"succeeded": removed, "num_freed": removed as u32})).unwrap_or_default(),
+            serde_json::to_vec(&json!({"succeeded": removed, "num_freed": freed as u32})).unwrap_or_default(),
         ))
     }
 

@@ -1234,6 +1234,72 @@ fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
     let _ = std::fs::remove_file(file);
 }
 
+/// What Kibana needs to sign a user in: privileges of applications, roles that name them and profiles are those of the
+/// cluster, whichever node is asked.
+#[test]
+fn users_sign_in_to_an_application_on_every_node() {
+    let file = std::env::temp_dir().join(format!("ryntar-profiles-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    // (root:pw, then ann:secret1)
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_as("profiles", true, &args, Some(ROOT));
+    let many: Vec<String> = (0..9000).map(|i| format!("\"ui:some/feature/{i}\"")).collect();
+    let all = format!(
+        r#"{{"kibana-.kibana":{{"all":{{"actions":["login:",{}]}}}}}}"#,
+        many.join(",")
+    );
+    c.call(0, "PUT", "/_security/privilege", &all);
+    let role = r#"{"applications":[{"application":"kibana-.kibana","privileges":["all"],"resources":["space:a"]}]}"#;
+    c.call(1, "PUT", "/_security/role/r", role);
+    c.call(
+        2,
+        "PUT",
+        "/_security/user/ann",
+        r#"{"password":"secret1","roles":["r"]}"#,
+    );
+    let sign = r#"{"grant_type":"password","username":"ann","password":"secret1"}"#;
+    let uid = c.call(0, "POST", "/_security/profile/_activate", sign)["uid"].clone();
+    let uid = uid.as_str().unwrap();
+    for n in 0..3 {
+        let data = format!(r#"{{"data":{{"kibana":{{"n{n}":{n}}}}}}}"#);
+        c.call(n, "POST", &format!("/_security/profile/{uid}/_data"), &data);
+        assert_eq!(c.call(n, "POST", "/_security/profile/_activate", sign)["uid"], uid);
+    }
+    let asked = r#"{"application":[{"application":"kibana-.kibana","privileges":["login:","ui:some/feature/8999","ui:x"],"resources":["space:a","space:b"]}]}"#;
+    let t0 = Instant::now();
+    for n in 0..3 {
+        // (a node may be behind the others for a moment)
+        loop {
+            c.auth = Some(ROOT);
+            let p = c.call(n, "GET", &format!("/_security/profile/{uid}?data=kibana"), "");
+            c.auth = Some("Basic YW5uOnNlY3JldDE=");
+            let (_, has) = c.try_call(n, "POST", "/_security/user/_has_privileges", asked).unwrap();
+            let of = &has["application"]["kibana-.kibana"];
+            let yes = serde_json::json!({"login:": true, "ui:some/feature/8999": true, "ui:x": false});
+            let no = serde_json::json!({"login:": false, "ui:some/feature/8999": false, "ui:x": false});
+            let data = serde_json::json!({"kibana": {"n0": 0, "n1": 1, "n2": 2}});
+            if p["profiles"][0]["data"] == data && of["space:a"] == yes && of["space:b"] == no {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{p} {has}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(c.try_call(n, "GET", "/_security/privilege", "").unwrap().0, 403);
+    }
+    c.auth = Some(ROOT);
+    // (nor is anything of it in the state of the cluster that is shown)
+    assert!(!c
+        .call(1, "GET", "/_cluster/state", "")
+        .to_string()
+        .contains("security_"));
+    // a point in time over no index is closed like any other
+    let pit = c.call(1, "POST", "/none/_pit?keep_alive=1m&ignore_unavailable=true", "")["id"].clone();
+    let closed = c.call(2, "DELETE", "/_pit", &format!(r#"{{"id":{pit}}}"#));
+    assert_eq!(closed, serde_json::json!({"succeeded": true, "num_freed": 0}));
+    let _ = std::fs::remove_file(file);
+}
+
 /// The nodes of a cluster whose clients have credentials follow each other all the same.
 #[test]
 fn kv_replicas_follow_where_clients_sign_in() {

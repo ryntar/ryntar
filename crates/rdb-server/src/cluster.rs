@@ -7333,10 +7333,11 @@ fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
     })?;
     let (shards, _) = decode_pit(id)?;
     let freed = close_ctxs(n, &shards);
-    let ok_ = freed > 0;
+    // (one over no index at all holds nothing, and is closed as often as one likes)
+    let ok_ = freed > 0 || shards.is_empty();
     Ok(Response::json(
         if ok_ { 200 } else { 404 },
-        serde_json::to_vec(&json!({"succeeded": ok_, "num_freed": if ok_ { 1 } else { 0 }})).unwrap_or_default(),
+        serde_json::to_vec(&json!({"succeeded": ok_, "num_freed": u32::from(freed > 0)})).unwrap_or_default(),
     ))
 }
 
