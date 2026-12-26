@@ -3494,8 +3494,11 @@ const ATTACKS: &[Attack] = &[
         }
         let long = json!({"index.routing.allocation.exclude.a": "v".repeat(t.n(4_000_000))});
         t.json("PUT", &format!("/{i}-*/_settings"), long);
-        t.send("PUT", &format!("/{i}-*/_block/write"), "");
-        t.send("DELETE", &format!("/{i}-*/_block/write"), "");
+        // (a block is not put on a pattern of names)
+        let names: Vec<String> = (0..t.n(60)).map(|k| format!("{i}-{k}")).collect();
+        let names = names.join(",");
+        t.send("PUT", &format!("/{names}/_block/write"), "");
+        t.send("DELETE", &format!("/{names}/_block/write"), "");
         t.wipe(&format!("{i}-"));
     }),
     ("names of restored indices", |t| {
