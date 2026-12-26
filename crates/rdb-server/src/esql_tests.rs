@@ -608,6 +608,40 @@ fn a_document_older_than_its_field_has_no_value() {
     look("merged");
 }
 
+/// Where the index has a value is asked once for many pages of rows; every page gets its own part of the answer.
+#[test]
+fn values_of_source_over_many_pages() {
+    let s = crate::oracle::server();
+    let made =
+        r#"{"settings":{"number_of_shards":1},"mappings":{"dynamic":false,"properties":{"id":{"type":"long"}}}}"#;
+    good(&s, "PUT /many", made);
+    let put = |ids: std::ops::Range<u32>| {
+        let line = |i: u32| {
+            let kn = if i % 3 == 0 {
+                J::Null
+            } else {
+                json!(format!("v{}", i % 7))
+            };
+            format!("{{\"index\":{{}}}}\n{}\n", json!({"id": i, "kn": kn}))
+        };
+        good(&s, "POST /many/_bulk?refresh=true", &ids.map(line).collect::<String>());
+    };
+    put(0..4500);
+    let kn = r#"{"properties":{"kn":{"type":"keyword","doc_values":false}}}"#;
+    good(&s, "PUT /many/_mapping", kn);
+    put(4500..20000);
+    good(&s, "POST /many/_forcemerge?max_num_segments=1", "");
+    let held = |from: u32| (from..20000).filter(|i| i % 3 != 0).count();
+    let sum = |from: u32| (from..20000).filter(|i| i % 3 != 0).map(u64::from).sum::<u64>();
+    let q = "FROM many | WHERE kn IS NOT NULL | STATS c = COUNT(*), s = SUM(id), least = MIN(id)";
+    assert_eq!(esql(&s, q), Ok(json!([[held(4500), sum(4500), 4501]])));
+    let q = "FROM many | STATS c = COUNT(kn), all = COUNT(*)";
+    assert_eq!(esql(&s, q), Ok(json!([[held(4500), 20000]])));
+    // (a scored search has all rows of a segment at once)
+    let q = "FROM many METADATA _score | WHERE id >= 9000 | STATS c = COUNT(kn)";
+    assert_eq!(esql(&s, q), Ok(json!([[held(9000)]])));
+}
+
 /// The zone of a request, also when it stands before the query.
 #[test]
 fn a_zone_is_that_of_texts_and_of_answers() {

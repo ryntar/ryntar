@@ -352,6 +352,8 @@ pub(crate) struct Reader {
     /// of the segment, by row
     scores: Option<Vec<f32>>,
     answers: Vec<Res>,
+    /// of the rows that were found last, by column: where the index has a value ([`From::Written`])
+    held: Vec<Option<RoaringBitmap>>,
     columns: Vec<Option<Column>>,
 }
 
@@ -421,6 +423,7 @@ impl Reader {
             rows: VecDeque::new(),
             scores: None,
             answers: Vec::new(),
+            held: Vec::new(),
             columns: Vec::new(),
         };
         for s in &r.searches {
@@ -460,6 +463,7 @@ impl Reader {
         self.found = None;
         self.scores = None;
         self.answers.clear();
+        self.held.clear();
         self.columns.clear();
     }
 
@@ -497,6 +501,12 @@ impl Reader {
                 }
             };
             crate::memgov::try_made(4 * some.len() as usize, "esql")?;
+            // (once for the rows of a window: such a question may cost a look at all of the segment)
+            let held = |c: &From| match c {
+                From::Written(_, Some(q)) if !some.is_empty() => self.among(q, &some).map(Some),
+                _ => Ok(None),
+            };
+            self.held = self.cols.iter().map(held).collect::<EsResult<_>>()?;
             self.rows.extend(some.iter());
             self.next = end;
             if self.columns.is_empty() {
@@ -570,15 +580,15 @@ impl Reader {
                     None => Cells::Same(V::Null),
                 },
                 From::Told => Cells::Any(hits.iter().map(|h| meta_value(&self.asked.fields[i].0, h)).collect()),
-                From::Written(ty, seen) => {
-                    let has = seen.as_ref().map(|q| self.among(q, &rows)).transpose()?;
+                From::Written(ty, _) => {
+                    let has = &self.held[i];
                     let reader = crate::present::Reader {
                         mapping: &self.mapping,
                         analyzers: &self.of.index.analyzers,
                         index: &self.of.index.name,
                     };
                     let name = &self.asked.fields[i].0;
-                    let of = |(src, r): (&J, &u32)| match &has {
+                    let of = |(src, r): (&J, &u32)| match has {
                         Some(has) if !has.contains(*r) => Ok(V::Null),
                         _ => field_value(&reader, name, *ty, src),
                     };
@@ -634,11 +644,10 @@ impl Reader {
     }
 
     /// Which of these rows of the segment match.
-    fn among(&self, q: &Q, rows: &[u32]) -> EsResult<RoaringBitmap> {
+    fn among(&self, q: &Q, rows: &RoaringBitmap) -> EsResult<RoaringBitmap> {
         let st = &self.of.snap.segs[self.seg];
-        let rows = RoaringBitmap::from_sorted_iter(rows.iter().copied()).unwrap_or_default();
         let c = exec::compile(&self.context(&self.searches[0]), q, st, false)?;
-        exec::live_matches(&*c, st, Some(&Within::Set(&rows)))
+        exec::live_matches(&*c, st, Some(&Within::Set(rows)))
     }
 
     /// What a search tells of these rows of the segment.
