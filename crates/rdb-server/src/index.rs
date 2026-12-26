@@ -169,6 +169,16 @@ impl<'s> Waiting<'s> {
     }
 }
 
+/// The values of a field in a document, with its nulls (a point of two numbers is one value).
+fn values_of<'v>(f: &FieldDef, v: &'v J) -> Vec<&'v J> {
+    match v {
+        J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => {
+            a.iter().collect()
+        }
+        x => vec![x],
+    }
+}
+
 impl ParsedDoc {
     /// Before parsing makes `bytes` more: an error when the memory of the process does not allow them. The memory is
     /// looked at once a megabyte has come together, and once per document (`Index::parse_doc`).
@@ -3902,16 +3912,7 @@ impl Index {
                 {
                     return Ok(false);
                 }
-                // as in `index_value_from`
-                let null = f.null_value.as_ref();
-                let values: Vec<&J> = match v {
-                    J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                        .iter()
-                        .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                        .collect(),
-                    J::Null => null.into_iter().collect(),
-                    x => vec![x],
-                };
+                let values = values_of(f, v);
                 if values.is_empty() {
                     continue;
                 }
@@ -4637,15 +4638,7 @@ impl Index {
         }
         // the common case — no copy_to, a scalar type — reads the definitions in place, without copies
         if (!follow || f.copy_to.is_empty()) && !matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
-            let null = f.null_value.as_ref();
-            let values: Vec<&J> = match v {
-                J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                    .iter()
-                    .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                    .collect(),
-                J::Null => null.into_iter().collect(),
-                x => vec![x],
-            };
+            let values = values_of(f, v);
             if values.is_empty() {
                 return Ok(());
             }
@@ -4681,16 +4674,7 @@ impl Index {
             FType::DenseVector(spec) => return crate::vectors::index_value(self, &f, spec, v, out),
             _ => {}
         }
-        // an explicit null is indexed as the field's `null_value`, if it has one
-        let null = f.null_value.as_ref();
-        let values: Vec<&J> = match v {
-            J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => a
-                .iter()
-                .filter_map(|x| if x.is_null() { null } else { Some(x) })
-                .collect(),
-            J::Null => null.into_iter().collect(),
-            x => vec![x],
-        };
+        let values = values_of(&f, v);
         if values.is_empty() {
             return Ok(());
         }
@@ -4706,7 +4690,10 @@ impl Index {
             for target in &f.copy_to {
                 if self.mapping_brief().get(target).is_none() {
                     // an unmapped target is mapped by the first value it receives, like any new field
-                    if self.add_dynamic(target, values[0])? {
+                    let Some(first) = values.iter().find(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    if self.add_dynamic(target, first)? {
                         self.change_own(|m| {
                             if let Some(t) = m.fields.get_mut(target) {
                                 t.copy_from.push(f.source_path.clone());
@@ -4766,7 +4753,7 @@ impl Index {
     fn index_defs<'d>(
         &self,
         defs: impl Iterator<Item = &'d FieldDef>,
-        values: &[&J],
+        values: &[&'d J],
         out: &mut ParsedDoc,
     ) -> EsResult<()> {
         // (every field gets a copy of its own; strings only where strings are kept)
@@ -4779,7 +4766,21 @@ impl Index {
                 _ => 0,
             })
             .sum();
+        // an explicit null is the `null_value` of a field, and every multi-field has its own or none
+        let nulls = values.iter().any(|v| v.is_null());
         for def in defs {
+            let own: Vec<&J>;
+            let values = match nulls {
+                true => {
+                    let of = |v: &&'d J| if v.is_null() { def.null_value.as_ref() } else { Some(*v) };
+                    own = values.iter().filter_map(of).collect();
+                    &own[..]
+                }
+                false => values,
+            };
+            if values.is_empty() {
+                continue;
+            }
             if def.ty.is_text() {
                 if let Some(o) = values.iter().find(|x| x.is_object()) {
                     let typ = def.declared.as_deref().unwrap_or_else(|| def.ty.name());
