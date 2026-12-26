@@ -25,6 +25,8 @@ const STOPWORDS: [&str; 33] = [
 const MAX_EXPANSIONS: usize = 200;
 /// The most fields of an index, as in RediSearch.
 const MAX_FIELDS: usize = 1024;
+/// The most TEXT fields of one, as in RediSearch: a term says in which of them it is with a bit for each.
+const MAX_TEXT_FIELDS: usize = 128;
 /// Each key that is written is compared with all of them.
 const MAX_PREFIXES: usize = 1024;
 const MAX_STOPWORDS: usize = 1 << 16;
@@ -48,6 +50,10 @@ macro_rules! tryr {
 
 fn too_many_fields() -> Reply {
     Reply::err(format!("Schema is limited to {MAX_FIELDS} fields"))
+}
+
+fn too_many_text_fields() -> Reply {
+    Reply::err(format!("Schema is limited to {MAX_TEXT_FIELDS} TEXT fields"))
 }
 
 /// When a query has to be done, looked at every so many steps.
@@ -100,6 +106,8 @@ pub struct Field {
     pub sortable: bool,
     pub unf: bool,
     pub noindex: bool,
+    /// The bit of a TEXT field in the mask of a term.
+    pub bit: u128,
 }
 
 #[derive(Clone, Debug)]
@@ -643,6 +651,19 @@ fn query_time(ms: &[u8]) -> Result<std::time::Duration, Reply> {
     })
 }
 
+fn text_fields(ix: &Index) -> usize {
+    let text = |f: &&Field| matches!(f.kind, Kind::Text { .. });
+    ix.fields.iter().filter(text).count()
+}
+
+/// Whether the arguments of a definition can be kept as they are: it is stored as JSON, and other versions read it.
+fn storable(a: &[Bytes]) -> Result<(), Reply> {
+    match a.iter().all(|x| std::str::from_utf8(x).is_ok()) {
+        true => Ok(()),
+        false => Err(Reply::err("The definition of an index must be valid UTF-8")),
+    }
+}
+
 fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
     let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     let mut i = 0;
@@ -720,6 +741,11 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
         if ix.fields.iter().any(|f| f.name == name) {
             return Err(Reply::err(format!("Duplicate field in schema - {name}")));
         }
+        // (an index of an earlier version may have more of them: those past the last bit share it, as they did there)
+        let bit = match kind {
+            Kind::Text { .. } => 1u128 << text_fields(ix).min(MAX_TEXT_FIELDS - 1),
+            _ => 0,
+        };
         ix.fields.push(Field {
             path,
             name,
@@ -727,6 +753,7 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
             sortable,
             unf,
             noindex,
+            bit,
         });
     }
     Ok(())
@@ -736,8 +763,14 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
 
 struct TermEnt {
     freq: u32,
-    mask: u64,
+    /// The fields it is in (see [`Field::bit`]), in two halves: one number of this size would leave a hole of eight bytes
+    /// in each term.
+    mask: [u64; 2],
     pos: Vec<u32>,
+}
+
+fn halves(m: u128) -> [u64; 2] {
+    [m as u64, (m >> 64) as u64]
 }
 
 struct Doc {
@@ -930,10 +963,12 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                         let add = |t: &str, score: f32, d: &mut Doc| {
                             let e = d.terms.entry(t.to_string()).or_insert(TermEnt {
                                 freq: 0,
-                                mask: 0,
+                                mask: [0; 2],
                                 pos: Vec::new(),
                             });
-                            e.mask |= 1u64 << fi.min(63);
+                            for (m, b) in e.mask.iter_mut().zip(halves(f.bit)) {
+                                *m |= b;
+                            }
                             e.freq += (score as u32).max(1);
                             e.pos.push(pos);
                             d.max_freq = d.max_freq.max(e.freq);
@@ -1351,11 +1386,11 @@ enum Node {
     Terms {
         /// (one that several words of the query found is there once)
         list: Vec<Arc<str>>,
-        mask: u64,
+        mask: u128,
     },
     Token {
         t: String,
-        mask: u64,
+        mask: u128,
         verbatim: bool,
     },
     Phrase {
@@ -1369,12 +1404,12 @@ enum Node {
         s: String,
         prefix: bool,
         suffix: bool,
-        mask: u64,
+        mask: u128,
     },
     Fuzzy {
         t: String,
         d: usize,
-        mask: u64,
+        mask: u128,
     },
     Tag {
         field: usize,
@@ -1397,7 +1432,7 @@ enum Node {
 }
 
 impl Node {
-    fn set_mask(&mut self, m: u64) {
+    fn set_mask(&mut self, m: u128) {
         match self {
             Node::Token { mask, .. }
             | Node::Affix { mask, .. }
@@ -1631,7 +1666,7 @@ struct Parser<'a> {
 
 const MAX_QUERY_DEPTH: usize = 128;
 
-const ALL_FIELDS: u64 = u64::MAX;
+const ALL_FIELDS: u128 = u128::MAX;
 
 impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
@@ -1650,7 +1685,7 @@ impl Parser<'_> {
         self.ix.fields.iter().position(|f| f.name == name)
     }
 
-    fn mask_of(&self, names: &[String]) -> u64 {
+    fn mask_of(&self, names: &[String]) -> u128 {
         fields_mask(self.ix, names)
     }
 
@@ -2075,10 +2110,10 @@ fn expand(n: Node, ix: &Index, verbatim: bool) -> Node {
             mask,
             verbatim: false,
         } if !verbatim => {
-            let stems =
-                ix.fields.iter().enumerate().any(|(i, f)| {
-                    mask & (1u64 << i.min(63)) != 0 && matches!(f.kind, Kind::Text { nostem: false, .. })
-                });
+            let stems = ix
+                .fields
+                .iter()
+                .any(|f| mask & f.bit != 0 && matches!(f.kind, Kind::Text { nostem: false, .. }));
             if !stems {
                 return Node::Token {
                     t,
@@ -2327,9 +2362,9 @@ fn near(a: &str, b: &[char], d: usize) -> bool {
     prev[b.len()] <= d
 }
 
-fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u64) -> Option<R<'a>> {
+fn term<'a>(d: &'a Doc, st: &Stats, t: &str, mask: u128) -> Option<R<'a>> {
     let e = d.terms.get(t)?;
-    if e.mask & mask == 0 {
+    if e.mask.iter().zip(halves(mask)).all(|(e, m)| e & m == 0) {
         return None;
     }
     Some(R::Term {
@@ -2483,16 +2518,12 @@ fn parse_query(
 }
 
 /// The text fields among `names`, as the mask of terms has them.
-fn fields_mask(ix: &Index, names: &[String]) -> u64 {
-    let text = |n: &String| {
-        ix.fields
-            .iter()
-            .position(|f| f.name == *n && matches!(f.kind, Kind::Text { .. }))
-    };
+fn fields_mask(ix: &Index, names: &[String]) -> u128 {
+    let text = |n: &String| ix.fields.iter().find(|f| f.name == *n).map(|f| f.bit);
     // (the list may be much longer than the schema)
     let mut seen = HashSet::new();
     let once = names.iter().filter(|n| seen.insert(n.as_str()));
-    once.filter_map(text).fold(0, |m, i| m | 1u64 << i.min(63))
+    once.filter_map(text).fold(0, |m, b| m | b)
 }
 
 /// The documents a query matches, with their scores, in the order of their ids.
@@ -2502,7 +2533,7 @@ fn run_query(
     q: (&str, &[(String, String)]),
     verbatim: bool,
     stop: bool,
-    mask: Option<u64>,
+    mask: Option<u128>,
     (cost, time): (&std::cell::OnceCell<Until>, std::time::Duration),
 ) -> Result<Vec<(Arc<Doc>, f64)>, Reply> {
     let node = parse_query(q, ix, verbatim, stop)?;
@@ -3093,6 +3124,9 @@ fn fmt_score(x: f64) -> String {
 }
 
 pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if let Err(e) = storable(&a[1..]) {
+        return e;
+    }
     let name = String::from_utf8_lossy(&a[1]).to_string();
     if c.kv
         .ft
@@ -3110,6 +3144,7 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Ok(i) if i.stopwords.len() > MAX_STOPWORDS => {
             return Reply::err(format!("An index is limited to {MAX_STOPWORDS} stopwords"))
         }
+        Ok(i) if text_fields(&i) > MAX_TEXT_FIELDS => return too_many_text_fields(),
         Ok(i) => i,
         Err(e) => return e,
     };
@@ -3158,19 +3193,19 @@ fn save(c: &mut Ctx, ix: &Index) -> Result<(), Reply> {
         crate::refuse::kept(6 * v.len() + 300 * n + 1000)?;
     }
     crate::refuse::commit();
-    c.kv.meta_local(&k, Some(v.as_str().into()));
+    c.kv.meta_local(&k, Some(v.as_bytes().into()));
     c.journal(vec![b"RYNTAR.META".to_vec(), k.into_bytes(), v.into_bytes()]);
     Ok(())
 }
 
 /// An index from its metadata (`load` of the journal and snapshots).
-pub fn load(ft: &mut Ft, name: &str, v: Option<&str>) {
+pub fn load(ft: &mut Ft, name: &str, v: Option<&[u8]>) {
     ft.forget(name);
     let Some(v) = v else {
         ft.idx.shift_remove(name);
         return;
     };
-    let Ok(J::Arr(parts)) = json::parse(v.as_bytes()) else {
+    let Ok(J::Arr(parts)) = json::parse(v) else {
         return;
     };
     let mut ix: Option<Index> = None;
@@ -3274,8 +3309,15 @@ pub fn alter(c: &mut Ctx, a: &[Bytes]) -> Reply {
     if add.is_empty() {
         return Reply::err("No fields provided");
     }
+    if let Err(e) = storable(add) {
+        return e;
+    }
+    let had = text_fields(&ix);
     if let Err(e) = add_fields(&mut ix, add) {
         return e;
+    }
+    if text_fields(&ix) > MAX_TEXT_FIELDS.max(had) {
+        return too_many_text_fields();
     }
     ix.args.push(add.to_vec());
     if let Err(e) = save(c, &ix) {

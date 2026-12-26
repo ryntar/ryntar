@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 rustc-hash = "2"
 foldhash = "0.2"
+memchr = "2"
 libc.workspace = true
 
 [dev-dependencies]

@@ -388,7 +388,7 @@ pub fn timeout(b: &[u8]) -> Result<f64, Reply> {
 
 /// Whether this client may take from `key` now: blocked clients are served in the order they came.
 fn turn(c: &Ctx, key: &[u8]) -> bool {
-    c.no_block || c.kv.blk.first(key, c.client)
+    c.no_block || c.kv.blk.first(key, c.client, crate::block::Line::LISTS)
 }
 
 fn bpop(c: &mut Ctx, a: &[Bytes], left: bool) -> Reply {

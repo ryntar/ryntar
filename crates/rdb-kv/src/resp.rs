@@ -9,6 +9,8 @@ pub enum Reply {
     /// The whole message with its code, e.g. `ERR syntax error`.
     Err(String),
     Int(i64),
+    /// `#t` or `#f` in RESP3, 1 or 0 in RESP2.
+    Bool(bool),
     Bulk(Vec<u8>),
     /// A missing value: `$-1` in RESP2.
     Nil,
@@ -24,6 +26,8 @@ pub enum Reply {
     Push(Vec<Reply>),
     /// Text of `INFO` and the like: `=` (verbatim, `txt`) in RESP3, a bulk string in RESP2.
     Verbatim(String),
+    /// One after another with nothing around them, as `SUBSCRIBE a b` answers.
+    Several(Vec<Reply>),
 }
 
 impl Reply {
@@ -44,7 +48,7 @@ impl Reply {
             }
             *left -= own;
             match r {
-                Reply::Array(a) | Reply::Set(a) | Reply::Push(a) => all(a.iter(), left),
+                Reply::Array(a) | Reply::Set(a) | Reply::Push(a) | Reply::Several(a) => all(a.iter(), left),
                 Reply::Map(m) => all(m.iter().flat_map(|(k, v)| [k, v]), left),
                 _ => true,
             }
@@ -58,7 +62,7 @@ impl Reply {
             + match self {
                 Reply::Simple(s) | Reply::Err(s) | Reply::DoubleText(s) | Reply::Verbatim(s) => 16 + s.len(),
                 Reply::Bulk(b) => 16 + b.len(),
-                Reply::Array(v) | Reply::Set(v) | Reply::Push(v) => v.iter().map(Reply::mem).sum(),
+                Reply::Array(v) | Reply::Set(v) | Reply::Push(v) | Reply::Several(v) => v.iter().map(Reply::mem).sum(),
                 Reply::Map(m) => m.iter().map(|(k, v)| k.mem() + v.mem()).sum(),
                 _ => 0,
             }
@@ -123,6 +127,8 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
             out.extend_from_slice(b"\r\n");
         }
         Reply::Int(i) => line(out, b':', i.to_string().as_bytes()),
+        Reply::Bool(b) if v3 => line(out, b'#', if *b { b"t" } else { b"f" }),
+        Reply::Bool(b) => line(out, b':', if *b { b"1" } else { b"0" }),
         Reply::Bulk(b) => bulk(out, b),
         Reply::Nil => out.extend_from_slice(if v3 { b"_\r\n" } else { b"$-1\r\n" }),
         Reply::NilArray => out.extend_from_slice(if v3 { b"_\r\n" } else { b"*-1\r\n" }),
@@ -138,6 +144,7 @@ pub fn write(out: &mut Vec<u8>, r: &Reply, v3: bool) {
                 write(out, x, v3);
             }
         }
+        Reply::Several(a) => a.iter().for_each(|x| write(out, x, v3)),
         Reply::Push(a) => {
             line(out, if v3 { b'>' } else { b'*' }, a.len().to_string().as_bytes());
             for x in a {

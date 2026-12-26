@@ -84,15 +84,9 @@ pub fn scan(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 pub fn dbsize(c: &mut Ctx, _a: &[Bytes]) -> Reply {
-    if dbs::used() {
-        let (db, now) = (c.db, c.now);
-        return Reply::Int(
-            c.lk.shards()
-                .map(|g| g.all().filter(|e| dbs::of(&e.key) == db && !e.expired(now)).count())
-                .sum::<usize>() as i64,
-        );
-    }
-    Reply::Int(c.lk.shards().map(|g| g.count).sum::<usize>() as i64)
+    // (as the shards count them, expired ones that nothing looked at since included, as in Redis)
+    let db = c.db;
+    Reply::Int(c.lk.shards().map(|g| g.keys_of(db).0).sum::<usize>() as i64)
 }
 
 pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {

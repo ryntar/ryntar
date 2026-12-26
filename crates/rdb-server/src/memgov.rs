@@ -780,7 +780,12 @@ pub fn is_stoppable() -> bool {
 /// Work for another thread that is as [`stoppable`] there as it is here.
 pub fn along<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let on = STOPPABLE.get();
-    move || with_stop(on, f)
+    move || along_as(on, f)
+}
+
+/// [`along`] on the thread itself; `stoppable`: whether the one it works for is.
+pub fn along_as<T>(stoppable: bool, f: impl FnOnce() -> T) -> T {
+    with_stop(stoppable, f)
 }
 
 /// The allocator of the program around `A`: counts for the governor what it gives out and refuses what a

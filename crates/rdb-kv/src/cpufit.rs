@@ -2,8 +2,8 @@
 //! process may run on, the connection threads are kept to as many CPUs as the quota. Spread over all CPUs, 50
 //! busy threads use a period's quota up in its first part and then all wait for the next: half the
 //! throughput, and stalls of a period (100 ms) at p99.9. The CPUs are the least busy ones; every 10 seconds
-//! the choice is looked at again, with the load of other processes on each CPU, and threads move at their
-//! next command. `KV_NO_CPU_FIT` turns it off.
+//! the choice is looked at again, with the load of other processes on each CPU and the quota there is then (a running
+//! container may get another one), and threads move at their next command. `KV_NO_CPU_FIT` turns it off.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -48,21 +48,12 @@ pub fn start(kv: Arc<crate::Kv>) {
     if std::env::var_os("KV_NO_CPU_FIT").is_some() {
         return;
     }
-    let Some(n) = quota() else { return };
+    // (looked at once: later a thread may see only the CPUs it was put on)
     let cpus = allowed();
-    if cpus.len() <= n {
+    if cpus.len() < 2 {
         return;
     }
-    let Some(a) = ticks() else { return };
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    let Some(b) = ticks() else { return };
-    let busy: Vec<(usize, u64)> = cpus.iter().map(|&c| (c, busy_of(&a, &b, c))).collect();
-    let chosen = least(&busy, n);
-    eprintln!(
-        "kv: a CPU quota of {n} of {} CPUs: connections run on CPUs {chosen:?}",
-        cpus.len()
-    );
-    choose(chosen);
+    look(&cpus, std::time::Duration::from_millis(100));
     let _ = rdb_common::thread::Builder::new()
         .name("kv-cpufit".into())
         .spawn(move || {
@@ -75,7 +66,7 @@ pub fn start(kv: Arc<crate::Kv>) {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 follow(&mut mine);
-                rebalance(&cpus, n);
+                look(&cpus, std::time::Duration::from_secs(1));
             }
         });
 }
@@ -158,37 +149,48 @@ fn least(busy: &[(usize, u64)], n: usize) -> Vec<usize> {
     out
 }
 
-/// Moves to other CPUs when other processes keep ours much busier than the least busy ones.
+/// Fits the choice to the quota there is now and to what other processes do in the next `time`.
 #[cfg(target_os = "linux")]
-fn rebalance(cpus: &[usize], n: usize) {
-    let Some(a) = ticks() else { return };
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let Some(b) = ticks() else { return };
-    let own = busy_own(&a, &b);
+fn look(cpus: &[usize], time: std::time::Duration) {
     let set = SET.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    // (our own ticks are taken as spread evenly over our CPUs)
-    let share = own / set.len().max(1) as u64;
-    let other: Vec<(usize, u64)> = cpus
-        .iter()
-        .map(|&c| {
-            let busy = busy_of(&a, &b, c);
-            (
-                c,
-                if set.contains(&c) {
-                    busy.saturating_sub(share)
-                } else {
-                    busy
-                },
-            )
-        })
-        .collect();
-    let load = |s: &[usize]| -> u64 { other.iter().filter(|(c, _)| s.contains(c)).map(|x| x.1).sum() };
-    let better = least(&other, n);
-    // (a second has about 100 ticks a CPU: move for a gain of at least a third of a CPU)
-    if better != set && load(&set) > load(&better) + 33 {
-        eprintln!("kv: other processes use CPUs {set:?}: connections move to {better:?}");
-        choose(better);
+    let n = quota().unwrap_or(cpus.len());
+    let mut other = Vec::new();
+    // (without a quota below the CPUs it does not matter who uses them)
+    if n < cpus.len() {
+        let Some(a) = ticks() else { return };
+        std::thread::sleep(time);
+        let Some(b) = ticks() else { return };
+        // (our own ticks are taken as spread evenly over our CPUs)
+        let share = busy_own(&a, &b) / set.len().max(1) as u64;
+        other.extend(cpus.iter().map(|&c| {
+            let own = if set.contains(&c) { share } else { 0 };
+            (c, busy_of(&a, &b, c).saturating_sub(own))
+        }));
     }
+    if let Some(chosen) = next(&set, cpus, n, &other) {
+        eprintln!(
+            "kv: {n} of {} CPUs may be used: connections run on CPUs {chosen:?}",
+            cpus.len()
+        );
+        choose(chosen);
+    }
+}
+
+/// Which of `cpus` to run on from now on with a quota of `n`, when that is not `set` (empty: on any); `other`: how busy
+/// other processes keep each.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn next(set: &[usize], cpus: &[usize], n: usize, other: &[(usize, u64)]) -> Option<Vec<usize>> {
+    if n >= cpus.len() {
+        // (the quota that was there is gone)
+        return (!set.is_empty() && set != cpus).then(|| cpus.to_vec());
+    }
+    let better = least(other, n);
+    if set.len() != n {
+        return Some(better);
+    }
+    let load = |s: &[usize]| -> u64 { other.iter().filter(|(c, _)| s.contains(c)).map(|x| x.1).sum() };
+    // (a second has about 100 ticks a CPU: move for a gain of at least a third of a CPU)
+    (better != set && load(set) > load(&better) + 33).then_some(better)
 }
 
 #[cfg(target_os = "linux")]
@@ -203,5 +205,23 @@ mod tests {
     fn least_takes_the_least_busy_in_cpu_order() {
         assert_eq!(super::least(&[(0, 50), (1, 5), (2, 90), (3, 5)], 2), vec![1, 3]);
         assert_eq!(super::least(&[(0, 0), (1, 0), (2, 0)], 2), vec![0, 1]);
+    }
+
+    #[test]
+    fn the_choice_follows_the_quota() {
+        use super::next;
+        let cpus = [0, 1, 2, 3];
+        let busy = [(0, 50), (1, 5), (2, 90), (3, 5)];
+        // (no quota: nothing is chosen; one comes, another one, and none again)
+        assert_eq!(next(&[], &cpus, 4, &[]), None);
+        assert_eq!(next(&[], &cpus, 2, &busy), Some(vec![1, 3]));
+        assert_eq!(next(&[1, 3], &cpus, 2, &busy), None);
+        assert_eq!(next(&[1, 3], &cpus, 3, &busy), Some(vec![0, 1, 3]));
+        assert_eq!(next(&[0, 1, 3], &cpus, 1, &busy), Some(vec![1]));
+        assert_eq!(next(&[1], &cpus, 8, &[]), Some(cpus.to_vec()));
+        assert_eq!(next(&cpus, &cpus, 4, &[]), None);
+        // (other processes: only for a gain that is worth it)
+        assert_eq!(next(&[0, 1], &cpus, 2, &busy), Some(vec![1, 3]));
+        assert_eq!(next(&[0, 1], &cpus, 2, &[(0, 30), (1, 5), (2, 90), (3, 5)]), None);
     }
 }

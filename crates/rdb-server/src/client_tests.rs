@@ -92,6 +92,19 @@ fn index_expressions_take_their_options() {
     ok(&s, "PUT", "/r0", json!({"settings": {"number_of_replicas": 0}}));
     let r = ok(&s, "POST", "/r0/_refresh", J::Null);
     assert_eq!(r["_shards"], json!({"total": 1, "successful": 1, "failed": 0}));
+    // (a name that is not there keeps the others from being deleted, unless it may be missing)
+    let delete = |path: &str| call(&s, "DELETE", path, J::Null).0;
+    assert_eq!((delete("/a1,nope"), names("/a1").0), (404, 200));
+    assert_eq!(delete("/a1,nope?ignore_unavailable=true"), 200);
+    assert_eq!(
+        (names("/a1").0, delete("/nope?ignore_unavailable=true"), delete("/nope")),
+        (404, 200, 404)
+    );
+    // (where there are data streams, what belongs to one is looked at first)
+    let t = json!({"index_patterns": ["st*"], "data_stream": {}});
+    ok(&s, "PUT", "/_index_template/st", t);
+    ok(&s, "PUT", "/_data_stream/st1", J::Null);
+    assert_eq!((delete("/nope?ignore_unavailable=true"), delete("/nope")), (200, 404));
 }
 
 #[test]

@@ -28,6 +28,10 @@ struct St {
     /// Those of them that take their keys still, or the records that came meanwhile: with the offset they have to
     /// reach, once they acknowledged anything. Writes do not wait for them.
     loading: BTreeMap<u64, Option<u64>>,
+    /// How far those are that write the records into a file while a replica takes the keys, by their number.
+    keepers: BTreeMap<u64, u64>,
+    /// The number of the next of them.
+    next: u64,
     /// A write larger than a part of the backlog that replicas have not taken yet: where it begins and ends, and
     /// since when it waits. Without it a replica would start over, for ever if such writes go on.
     large: Option<(u64, u64, Instant)>,
@@ -107,6 +111,11 @@ impl St {
     fn end(&self) -> u64 {
         self.start + self.buf.len() as u64
     }
+
+    /// Nobody waits for the records.
+    fn alone(&self) -> bool {
+        self.replicas.is_empty() && self.keepers.is_empty()
+    }
 }
 
 /// The records that are read at a time for one replica.
@@ -169,6 +178,15 @@ pub fn encoded_len(r: &[Bytes]) -> u64 {
     n
 }
 
+/// The record that says of which history the keys are, and up to where.
+pub fn history_record(id: &str, off: u64) -> Vec<Bytes> {
+    vec![
+        b"RYNTAR.REPL".to_vec(),
+        id.as_bytes().to_vec(),
+        off.to_string().into_bytes(),
+    ]
+}
+
 /// 40 hex digits, as the replication ids of Redis.
 pub fn new_id() -> String {
     format!(
@@ -222,13 +240,13 @@ impl Repl {
             // (a queue in memory has no errors)
             let _ = resp::write_cmd(&mut st.buf, r);
             // (nobody waits for them: more than are kept are not collected first)
-            if st.replicas.is_empty() && st.large.is_none() && st.buf.len() > BACKLOG {
+            if st.alone() && st.large.is_none() && st.buf.len() > BACKLOG {
                 let over = st.buf.len() - BACKLOG;
                 st.buf.forget(over);
                 st.start += over as u64;
             }
         }
-        if n > BACKLOG / 4 && st.large.is_none() && !st.replicas.is_empty() {
+        if n > BACKLOG / 4 && st.large.is_none() && !st.alone() {
             st.large = Some((from, st.end(), Instant::now()));
         }
         // (what a write of this thread waits for on replicas: its own records, not those of later writers)
@@ -236,12 +254,17 @@ impl Repl {
         FED.with(|f| f.set(f.get().max(end)));
         let mut over = st.buf.len().saturating_sub(BACKLOG);
         if let Some((from, to, at)) = st.large {
-            let waits = st.replicas.values().any(|r| r.1 < to);
+            let waits = st.replicas.values().any(|r| r.1 < to) || st.keepers.values().any(|k| *k < to);
             if waits && at.elapsed() < LARGE_WAIT && st.buf.len() < 4 * BACKLOG + 2 * n.max((to - from) as usize) {
                 over = over.min(from.saturating_sub(st.start) as usize);
             } else {
                 st.large = None;
             }
+        }
+        // (a replica that takes the keys would begin anew, and one is never through if that goes on: what has to go to its
+        // file is kept longer, for a disk that is slow for a while)
+        if let Some(first) = st.keepers.values().min().filter(|_| st.buf.len() < 4 * BACKLOG + 2 * n) {
+            over = over.min(first.saturating_sub(st.start) as usize);
         }
         if over > 0 {
             st.buf.forget(over);
@@ -252,17 +275,30 @@ impl Repl {
     }
 
     /// Starts keeping records (under every lock of the store: nothing is written meanwhile); the offset of the
-    /// state the caller takes.
-    pub fn begin(&self) -> u64 {
+    /// state the caller takes, and the number under which it says how far it is ([`Repl::keep`]).
+    pub fn begin(&self) -> (u64, u64) {
         self.on.store(true, Relaxed);
-        self.end()
+        let mut st = lock(&self.st);
+        let (no, off) = (st.next, st.end());
+        st.next += 1;
+        st.keepers.insert(no, off);
+        (no, off)
+    }
+
+    pub fn keep(&self, no: u64, off: u64) {
+        lock(&self.st).keepers.insert(no, off);
+    }
+
+    pub fn unkeep(&self, no: u64) {
+        lock(&self.st).keepers.remove(&no);
     }
 
     /// Can a replica continue from `off` of history `id`?
     /// Starts keeping records (if a replica may continue at all).
     pub fn can_continue(&self, id: &str, off: u64) -> bool {
         let st = lock(&self.st);
-        if off < st.start || off > st.end() {
+        // (keys without a history are half of a copy)
+        if id.is_empty() || off < st.start || off > st.end() {
             return false;
         }
         self.on.store(true, Relaxed);
@@ -303,11 +339,14 @@ impl Repl {
 
     /// The records of the journal that say which history this is, and which one it goes on from.
     pub fn history(&self) -> Vec<Vec<Bytes>> {
-        let rec = |name: &str, id: String, off: u64| vec![name.into(), id.into_bytes(), off.to_string().into_bytes()];
-        let mut all = vec![rec("RYNTAR.REPL", self.id(), self.end())];
+        let mut all = vec![history_record(&self.id(), self.end())];
         let (id, off) = lock(&self.prev).clone();
         if !id.is_empty() {
-            all.push(rec("RYNTAR.PREV", id, off));
+            all.push(vec![
+                b"RYNTAR.PREV".to_vec(),
+                id.into_bytes(),
+                off.to_string().into_bytes(),
+            ]);
         }
         all
     }
@@ -493,7 +532,7 @@ mod tests {
     #[test]
     fn a_replica_that_catches_up_does_not_count_yet() {
         let r = Repl::default();
-        let from = r.begin();
+        let (_, from) = r.begin();
         r.attach(1, "a".into(), from, true);
         let rec = vec![vec![b"SET".to_vec(), b"k".to_vec(), b"v".to_vec()]];
         r.feed(&rec);
@@ -503,5 +542,30 @@ mod tests {
         r.feed(&rec);
         r.ack(1, end);
         assert_eq!(r.ready(), 1);
+    }
+
+    /// A replica that takes the keys gets every record that comes meanwhile, those of a write above the backlog too, also
+    /// when it is the only one.
+    #[test]
+    fn records_are_kept_for_a_copy_of_the_keys() {
+        let r = Repl::default();
+        let (no, from) = r.begin();
+        let of = |n: usize| vec![vec![b"SET".to_vec(), b"k".to_vec(), vec![b'x'; n]]];
+        r.feed(&of(BACKLOG + (1 << 20)));
+        for _ in 0..3 {
+            r.feed(&of(1 << 20));
+        }
+        let (mut out, mut off) = (Vec::new(), from);
+        while off < r.end() {
+            out.clear();
+            off = r.read(off, &mut out, Duration::ZERO).unwrap();
+            r.keep(no, off);
+        }
+        // (what it has goes, and nothing is kept for one that is gone)
+        r.feed(&of(1 << 20));
+        assert!(r.read(from, &mut out, Duration::ZERO).is_none());
+        r.unkeep(no);
+        r.feed(&of(BACKLOG));
+        assert!(r.read(off, &mut out, Duration::ZERO).is_none());
     }
 }

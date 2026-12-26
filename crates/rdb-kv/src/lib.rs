@@ -6,6 +6,7 @@
 //! shards (in one order, so they cannot deadlock), `MULTI`/`EXEC` and whole-keyspace commands hold all of them.
 pub mod aof;
 pub mod block;
+mod cjson;
 pub mod clients;
 pub mod cluster;
 pub mod cmd;
@@ -69,6 +70,9 @@ pub trait Hooks: Send + Sync {
 
 /// The longest id a document may have: a hash with a longer key is in no index.
 pub const LONGEST_ID: usize = 512;
+
+const BETWEEN_COPIES: &str =
+    "ERR this replica takes the keys of its primary anew: the snapshot on disk stays until they are whole";
 
 /// A part of the hashes of the declared indices ([`Kv::hashes`]).
 #[derive(Default)]
@@ -205,12 +209,39 @@ pub struct ClientInfo {
     pub replica: bool,
 }
 
+impl ClientInfo {
+    /// Its type, as `CLIENT LIST TYPE` and `CLIENT KILL TYPE` name them.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            c if c.replica => "replica",
+            c if c.pubsub => "pubsub",
+            _ => "normal",
+        }
+    }
+}
+
 /// A rewrite of the journal that goes on.
 struct Rewriting(Arc<aof::Aof>);
 
 impl Drop for Rewriting {
     fn drop(&mut self) {
         self.0.rewriting.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The keys are being replaced, see [`Kv::restore_as`].
+struct Replacing<'a>(&'a AtomicBool);
+
+impl<'a> Replacing<'a> {
+    fn new(on: &'a AtomicBool) -> Self {
+        on.store(true, Ordering::SeqCst);
+        Replacing(on)
+    }
+}
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -253,7 +284,7 @@ pub struct Kv {
     pub crowded: AtomicBool,
     /// Settings of the embedding program (stream sinks), journaled with the data.
     /// (shared: the code of a library of functions is as long as it likes, and nobody copies it to look at it)
-    meta: RwLock<BTreeMap<String, Arc<str>>>,
+    meta: RwLock<BTreeMap<String, Arc<[u8]>>>,
     hooks: RwLock<Option<Arc<dyn Hooks>>>,
     pub cfg: Config,
     pub stop: Arc<AtomicBool>,
@@ -291,6 +322,8 @@ pub struct Kv {
     pub(crate) imports: std::sync::Mutex<Vec<migrate::Import>>,
     /// When slots were last cleared to be copied here (ms since the epoch).
     pub(crate) import_at: AtomicI64,
+    /// See [`Replacing`].
+    replacing: AtomicBool,
     /// Goes up when slots begin or end to move, or the owner of some changes.
     pub(crate) slots_gen: AtomicU64,
     /// About how many bytes the built documents of `FT.SEARCH` take.
@@ -402,7 +435,14 @@ pub struct Opts {
     /// The state of the slots ([`Kv::slots_gen`]) in which the command was found to belong here: a write is refused
     /// when they changed before it had its locks.
     pub slots: Option<u64>,
+    /// Errors of a script that read like those of the cluster are marked ([`OF_SCRIPT`]).
+    pub marks: bool,
+    /// The keys go because their slots do: the shard that has them now looks after their documents.
+    pub leaves: bool,
 }
+
+/// Before the text of an error that a script made and that reads like one of the cluster, for who sends commands on.
+pub(crate) const OF_SCRIPT: &str = "RYNTAR.OFSCRIPT ";
 
 /// What running a command gave.
 pub struct Out {
@@ -423,6 +463,9 @@ pub enum Step {
     Data(Vec<Bytes>, u32),
     /// `EVAL`, `FCALL` and the like.
     Script(Vec<Bytes>, u32),
+    /// `INFO`, `FUNCTION` and others that look at the store from outside of the table: with the locks there are
+    /// ([`session::held`]).
+    Held(Vec<Bytes>),
     /// Already done: it needs no key.
     Done(Reply),
 }
@@ -511,6 +554,7 @@ impl Kv {
             has_caught_up: AtomicBool::new(false),
             imports: Default::default(),
             import_at: AtomicI64::new(0),
+            replacing: AtomicBool::new(false),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
             sentinel_view: RwLock::new(None),
@@ -559,10 +603,7 @@ impl Kv {
                 return;
             }
             if r[0] == b"RYNTAR.META" && r.len() == 3 {
-                kv.meta_local(
-                    &String::from_utf8_lossy(&r[1]),
-                    Some(String::from_utf8_lossy(&r[2]).into()),
-                );
+                kv.meta_local(&String::from_utf8_lossy(&r[1]), Some(r[2].as_slice().into()));
                 return;
             }
             if r[0] == b"RYNTAR.UNMETA" && r.len() == 2 {
@@ -653,7 +694,7 @@ impl Kv {
         self.index_of(key)
     }
 
-    pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<str>>) {
+    pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<[u8]>>) {
         if k.starts_with(script::LIB_PREFIX) {
             self.lua_gen.fetch_add(1, Ordering::AcqRel);
         }
@@ -672,12 +713,12 @@ impl Kv {
     }
 
     /// The settings of the embedding program.
-    pub fn meta(&self) -> Vec<(String, Arc<str>)> {
+    pub fn meta(&self) -> Vec<(String, Arc<[u8]>)> {
         self.meta_of("")
     }
 
     /// Those whose names begin with `prefix`, named without it.
-    pub fn meta_of(&self, prefix: &str) -> Vec<(String, Arc<str>)> {
+    pub fn meta_of(&self, prefix: &str) -> Vec<(String, Arc<[u8]>)> {
         self.meta
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -691,15 +732,11 @@ impl Kv {
         self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(k)
     }
 
-    pub fn set_meta(&self, k: &str, v: &str) {
+    pub fn set_meta(&self, k: &str, v: &[u8]) {
         refuse::commit();
         let _lk = self.db.lock_all();
         self.meta_local(k, Some(v.into()));
-        self.journal(&[vec![
-            b"RYNTAR.META".to_vec(),
-            k.as_bytes().to_vec(),
-            v.as_bytes().to_vec(),
-        ]]);
+        self.journal(&[vec![b"RYNTAR.META".to_vec(), k.as_bytes().to_vec(), v.to_vec()]]);
     }
 
     pub fn del_meta(&self, k: &str) {
@@ -867,6 +904,8 @@ impl Kv {
                 };
             }
         }
+        // (half a gigabyte of payload is read here, while nobody waits for its shard)
+        let payload_whole = (spec.name == "restore").then(|| cmd::dump::whole(&argv[3]));
         // (what was built for this command stays until it has run)
         let mut _built = None;
         let searches = rec.is_none() && !o.loading && spec.name.starts_with("ft.");
@@ -901,12 +940,14 @@ impl Kv {
         }
         let mut c = Ctx::new(self, lk, now_ms());
         c.loading = o.loading;
+        c.leaves = o.leaves;
         c.fed = rec.is_some();
         c.no_block = !o.may_block;
         c.alone = rec.is_none() && !o.loading;
         c.client = o.client;
         c.v3 = o.v3;
         c.db = o.db;
+        c.payload_whole = payload_whole;
         let reply = apply(&mut c, spec, argv);
         let noted = rec.is_none_or(|r| may_note(self, r));
         let firm = rdb_common::sync::Firm::new();
@@ -953,7 +994,7 @@ impl Kv {
             ..Default::default()
         };
         // (first: half of the keys must not pass for all of them)
-        self.repl.reset("", 0);
+        self.leave_history();
         let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
     }
 
@@ -1045,10 +1086,12 @@ impl Kv {
         c.client = o.client;
         c.v3 = o.v3;
         c.no_block = true;
-        if writes && self.slots_moved(o) {
+        let (places, gen) = self.places();
+        if writes && o.slots.is_some_and(|g| g != gen) {
             replies.extend((0..n).map(|_| moved_since()));
             return (true, 0);
         }
+        c.places = Some(places);
         for (k, ver) in watch {
             if c.watched(k) != *ver {
                 let fx = std::mem::take(&mut c.fx);
@@ -1074,6 +1117,15 @@ impl Kv {
                     c.v3 = o.v3;
                     recs.append(&mut c.fx.journal);
                     // (what it did is noted: from here on only its reply may be refused)
+                    drop(held);
+                    replies.push(room.keep(r));
+                    continue;
+                }
+                Step::Held(argv) => {
+                    let r = session::held(&mut c, &argv);
+                    let held = rdb_common::sync::Firm::new();
+                    c.owe(0);
+                    recs.append(&mut c.fx.journal);
                     drop(held);
                     replies.push(room.keep(r));
                     continue;
@@ -1265,7 +1317,7 @@ impl Kv {
 
     /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
     /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than are attached.
-    pub(crate) fn no_writes(&self) -> Option<Reply> {
+    pub fn no_writes(&self) -> Option<Reply> {
         if let Some(e) = self.aof.as_ref().and_then(|a| a.refusal()) {
             return Some(e);
         }
@@ -1458,17 +1510,9 @@ impl Kv {
     /// The whole store at this moment, to be written out afterwards (the snapshots of ryntar take it): only
     /// the capture holds the locks, the values are shared, not copied.
     pub fn dump(&self) -> Result<Dump, String> {
-        let mut entries = capture(&mut self.db.lock_all())?;
+        let entries = self.db.capture(&mut self.db.lock_all());
         // (what an unfinished move left of the slots of other shards is not this shard's)
-        if let Some(v) = self.cluster() {
-            if let Some(mine) = v.mine() {
-                entries.retain(|e| mine.owns(cluster::slot(&e.key)));
-            }
-        }
-        Ok(Dump {
-            entries,
-            meta: self.meta_records(),
-        })
+        Ok(Dump::new(entries, self.meta_records(), self.cluster()))
     }
 
     /// Replaces the whole store with the records of dumps (`restore` of a snapshot with its global state): keys,
@@ -1524,10 +1568,11 @@ impl Kv {
             r => r?,
         };
         refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        let _replacing = o.loading.then(|| Replacing::new(&self.replacing));
         if o.loading {
             // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
             // them must not be taken for all of them)
-            self.repl.reset("", 0);
+            self.leave_history();
         }
         let done = refuse::whole(|| refuse::accepted(|| self.replace_all(paths, o)));
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
@@ -1614,7 +1659,7 @@ impl Kv {
                     self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
                 Some(b"RYNTAR.META") if r.len() == 3 => {
-                    self.set_meta(&String::from_utf8_lossy(&r[1]), &String::from_utf8_lossy(&r[2]));
+                    self.set_meta(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
                 Some(_) => {
                     // (internal records of streams, RYNTAR.XPEL and the like, run as when a journal is read)
@@ -1642,77 +1687,150 @@ impl Kv {
         Ok(self.db.len())
     }
 
-    /// Writes a snapshot now; the journal starts over after it.
+    /// The keys are about to be of no history, and the files stay with the one they have: no snapshot sees one of the two
+    /// without the other.
+    fn leave_history(&self) {
+        // (the disk first, then the keys)
+        let _turn = self.aof.as_ref().map(|a| a.turn());
+        let _all = self.db.lock_all();
+        self.outdated();
+        self.repl.reset("", 0);
+    }
+
+    /// The keys are replaced without records of that: see [`aof::Aof::outdated`].
+    pub(crate) fn outdated(&self) {
+        if let Some(a) = &self.aof {
+            a.outdated();
+        }
+    }
+
+    /// Puts the keys on disk, those of `history`, after they were replaced without records of that. A snapshot that runs
+    /// already is of the state before. Ends early when `over`.
+    pub(crate) fn settle_keys(self: &Arc<Self>, history: (&str, u64), over: &dyn Fn() -> bool) -> Result<(), String> {
+        let Some(aof) = &self.aof else { return Ok(()) };
+        aof.outdated();
+        loop {
+            while aof.rewriting.load(Ordering::Relaxed) && !over() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if over() {
+                return Err("stopped before the keys were on disk".into());
+            }
+            match self.rewrite_as(true, Some(history)) {
+                Err(e) if e.contains("already in progress") => {}
+                r => break r?,
+            }
+        }
+        // (writes are acknowledged again)
+        aof.flush(true).map_err(|e| e.to_string())
+    }
+
+    /// Whether the files are the last whole copy this replica has: its keys are being replaced, or they were and are not
+    /// on disk yet, and only [`Kv::settle_keys`] knows when they are whole again and of which history. (One that became
+    /// the primary has what it has.)
+    fn between_copies(&self) -> bool {
+        self.aof.as_ref().is_some_and(|a| a.owed())
+            && (self.repl.replica.load(Ordering::SeqCst) || self.replacing.load(Ordering::SeqCst))
+    }
+
+    /// Writes a snapshot; the journal starts over after it. Without `wait` it is made by a thread of its own from the
+    /// start: that one waits for the disk before it has the state of the keys.
     pub fn rewrite(self: &Arc<Self>, wait: bool) -> Result<(), String> {
+        self.rewrite_as(wait, None)
+    }
+
+    /// [`Kv::rewrite`] that says the keys are those of `history` (its id and the offset) instead of the one the store has
+    /// now; it waits.
+    fn rewrite_as(self: &Arc<Self>, wait: bool, history: Option<(&str, u64)>) -> Result<(), String> {
         let Some(aof) = self.aof.clone() else {
             return Err("ERR the journal is off (no data directory)".into());
         };
+        if history.is_none() && self.between_copies() {
+            return Err(BETWEEN_COPIES.into());
+        }
         if aof.rewriting.swap(true, Ordering::SeqCst) {
             return Err("ERR Background append only file rewriting already in progress".into());
         }
         // (however this ends, a panic or a thread that cannot start included)
         let busy = Rewriting(aof.clone());
+        if wait || history.is_some() {
+            return self.snapshot(busy, history, false);
+        }
+        let me = self.clone();
+        rdb_common::thread::Builder::new()
+            .name("kv-snapshot".into())
+            .spawn(move || {
+                if me.snapshot(busy, None, true).is_err() {
+                    aof.rewrite_failed.store(true, Ordering::SeqCst);
+                }
+            })
+            .map(|_| ())
+            .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
+    }
+
+    /// The work of [`Kv::rewrite_as`]. In the `background` it does not begin any more once the server stops: who waits for
+    /// that finds the journal at rest.
+    fn snapshot(&self, busy: Rewriting, history: Option<(&str, u64)>, background: bool) -> Result<(), String> {
+        let r = self.snapshot_as(&busy.0, history, background);
+        if let Err(e) = &r {
+            rdb_log(&format!("kv: snapshot failed: {e}"));
+        }
+        r
+    }
+
+    fn snapshot_as(&self, aof: &aof::Aof, history: Option<(&str, u64)>, background: bool) -> Result<(), String> {
         let failed = |e: std::io::Error| format!("ERR journal rotation failed: {e}");
+        let turn = aof.turn();
+        if background && self.stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // (what the journal was given is written before the keys are locked: little is left to do then)
+        let _ = aof.flush_in(&turn, false);
         let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
-            let v = capture(&mut lk).map_err(|e| format!("ERR there is no memory for a snapshot now: {e}"))?;
+            // (once more: a replica may have begun to take new keys since)
+            if history.is_none() && self.between_copies() {
+                return Err(BETWEEN_COPIES.into());
+            }
             let old = aof.rotate().map_err(failed)?;
-            (old, v, self.repl.history())
+            let known = match history {
+                Some((id, off)) => vec![repl::history_record(id, off)],
+                None => self.repl.history(),
+            };
+            (old, self.db.capture(&mut lk), known)
         };
         let gen = old.settle().map_err(failed)?;
         let mut meta: Vec<MetaRec> = repl_rec.into_iter().map(MetaRec::Own).collect();
+        // (these change with a record in the journal, or, when all is replaced, by who had the turn first)
         meta.extend(self.meta_records());
-        let me = self.clone();
-        let job = move || {
-            let r = busy.0.write_snapshot(gen, entries, meta);
-            drop(busy);
-            match r {
-                Ok(()) => {
-                    if let Some(a) = &me.aof {
-                        a.whole_again(gen);
-                    }
-                    me.stats.dirty.store(0, Ordering::Relaxed);
-                    Ok(())
-                }
-                Err(e) => {
-                    rdb_log(&format!("kv: snapshot failed: {e}"));
-                    Err(format!("ERR snapshot failed: {e}"))
-                }
-            }
-        };
-        if wait {
-            job()
-        } else {
-            rdb_common::thread::Builder::new()
-                .name("kv-snapshot".into())
-                .spawn(move || {
-                    let _ = job();
-                })
-                .map(|_| ())
-                .map_err(|e| format!("ERR the snapshot thread cannot start: {e}"))
-        }
+        drop(turn);
+        aof.write_snapshot(gen, &entries, meta)
+            .map_err(|e| format!("ERR snapshot failed: {e}"))?;
+        aof.whole_again(gen);
+        self.stats.dirty.store(0, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Runs a command as a trusted internal client (the HTTP API, stream sinks): no blocking, no authentication.
     pub fn call(self: &Arc<Self>, argv: Vec<Bytes>) -> Reply {
-        self.call_as(argv, &Opts::default())
+        self.call_as(&argv, &Opts::default())
     }
 
-    fn call_as(self: &Arc<Self>, argv: Vec<Bytes>, o: &Opts) -> Reply {
+    fn call_as(self: &Arc<Self>, argv: &[Bytes], o: &Opts) -> Reply {
         if argv.is_empty() {
             return Reply::err("ERR empty command");
         }
-        if session::is_script_cmd(&argv) {
-            let r = self.script(&argv, o);
+        if session::is_script_cmd(argv) {
+            let r = self.script(argv, o);
             return self.durable(r.seq, r.reply);
         }
-        if let Some(r) = session::admin(self, &argv, false) {
+        if let Some(r) = session::admin(self, argv, false) {
             return r;
         }
         if cmd::lookup(&argv[0]).is_some_and(|s| s.flags & cmd::INTERNAL != 0) {
-            return unknown_command(&argv);
+            return unknown_command(argv);
         }
-        let out = self.run(&argv, o);
+        let out = self.run(argv, o);
         self.durable(out.seq, out.reply)
     }
 }
@@ -1729,32 +1847,57 @@ impl Kv {
         self.call_where(argv, false)
     }
 
+    /// [`Kv::call_here`] of a command that reads entries (`XREADGROUP`): as many as fit in about `bytes`, one at least.
+    pub fn call_part(self: &Arc<Self>, argv: Vec<Bytes>, bytes: usize) -> Reply {
+        cmd::smaller(bytes, || self.call_where(argv, false))
+    }
+
+    /// While the slot of the keys moves this waits as a proxy does, for the caller knows nothing of slots: the shards say
+    /// TRYAGAIN for a moment, and MOVED when they know more than this node.
     fn call_where(self: &Arc<Self>, argv: Vec<Bytes>, forward: bool) -> Reply {
+        for _ in 1..if forward { 100 } else { 1 } {
+            let r = self.call_once(&argv, forward);
+            // (nothing ran. What a script says is marked)
+            let again = matches!(&r, Reply::Err(e) if e.starts_with("TRYAGAIN") || e.starts_with("MOVED "));
+            if !again || time_is_up() || self.stop.load(Ordering::Relaxed) {
+                return session::unmarked(r);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        session::unmarked(self.call_once(&argv, forward))
+    }
+
+    fn call_once(self: &Arc<Self>, argv: &Vec<Bytes>, forward: bool) -> Reply {
         use cluster::Route;
         // (before the view: a write is refused when the slots changed since)
         let slots_now = self.slots_gen.load(Ordering::Acquire);
-        let mut o = Opts::default();
-        let there = |a: &str, argv: Vec<Bytes>| {
+        let mut o = Opts {
+            marks: true,
+            ..Default::default()
+        };
+        let there = |a: &str| {
             // (nothing waits here for a key to be written; in a transaction no command does)
             let waits = argv
                 .first()
                 .and_then(|n| cmd::lookup(n))
                 .is_some_and(|s| s.flags & cmd::BLOCKING != 0);
+            let alone;
             let cmds = match waits {
-                true => vec![vec![b"MULTI".to_vec()], argv, vec![b"EXEC".to_vec()]],
-                false => vec![argv],
+                true => {
+                    alone = [vec![b"MULTI".to_vec()], argv.clone(), vec![b"EXEC".to_vec()]];
+                    &alone[..]
+                }
+                false => std::slice::from_ref(argv),
             };
             let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
             let gone = || time_is_up() || std::time::Instant::now() > until;
             // (what it changes there is changed whatever becomes of its reply here)
-            let writes = cmds[cmds.len() / 2]
-                .first()
-                .is_none_or(|n| cmd::lookup(n).is_none_or(|s| s.write()));
+            let writes = argv.first().is_none_or(|n| cmd::lookup(n).is_none_or(|s| s.write()));
             if writes {
                 refuse::commit();
             }
             let sent = refuse::run(
-                || match proxy::Upstreams::default().call_for(self, a, false, &cmds, &gone) {
+                || match proxy::Upstreams::default().call_for(self, a, false, cmds, &gone) {
                     Ok(r) => {
                         let last = r.last().and_then(|r| proxy::reply(r));
                         match last {
@@ -1763,7 +1906,6 @@ impl Kv {
                             Some(Reply::Err(_)) if waits => r.get(1).and_then(|r| proxy::reply(r)),
                             r => r,
                         }
-                        .map(session::unmarked)
                         .unwrap_or_else(|| Reply::err("ERR a bad reply of another shard"))
                     }
                     Err(e) => Reply::err(format!("CLUSTERDOWN the primary {a} cannot be reached: {e}")),
@@ -1793,9 +1935,9 @@ impl Kv {
                 let mut last: Option<Reply> = None;
                 for a in proxy::primaries(&v) {
                     let r = if me.as_ref() == Some(&a) {
-                        self.call_as(argv.clone(), &o)
+                        self.call_as(argv, &o)
                     } else {
-                        there(&a, argv.clone())
+                        there(&a)
                     };
                     match &r {
                         Reply::Err(e) if e.starts_with("NOTBUSY") && last.is_some() => {}
@@ -1811,9 +1953,9 @@ impl Kv {
                 let mut first = None;
                 for a in proxy::primaries(&v) {
                     let r = if me.as_ref() == Some(&a) {
-                        self.call_as(argv.clone(), &o)
+                        self.call_as(argv, &o)
                     } else {
-                        there(&a, argv.clone())
+                        there(&a)
                     };
                     if r.is_err() {
                         return r;
@@ -1829,8 +1971,8 @@ impl Kv {
                 let (mut told, mut n, mut left): (Option<Reply>, i64, _) = (None, 0, cmd::max_reply());
                 for a in proxy::primaries(&v) {
                     let r = match me.as_ref() == Some(&a) {
-                        true => self.call_as(argv.clone(), &o),
-                        false => there(&a, argv.clone()),
+                        true => self.call_as(argv, &o),
+                        false => there(&a),
                     };
                     left = match left.checked_sub(r.mem()) {
                         Some(l) => l,
@@ -1856,22 +1998,20 @@ impl Kv {
                     "ERR '{name}' is not served over HTTP where kv has shards: use a Redis Cluster client, or a node of a shard"
                 ));
             }
-            let (keys, write) = match (session::script_keys(&name, &argv), cmd::lookup(first)) {
-                (Some(k), _) => (k, !name.ends_with("_ro")),
-                (None, Some(spec)) => (spec.keys(&argv).collect(), spec.write()),
-                (None, None) => (Vec::new(), false),
+            let write = match cmd::lookup(first) {
+                Some(spec) => spec.write(),
+                None => session::is_script_cmd(argv) && !name.ends_with("_ro"),
             };
-            let slots: Vec<u16> = keys
+            let slots: Vec<u16> = session::key_places(argv)
                 .into_iter()
                 .filter_map(|i| argv.get(i))
                 .map(|k| cluster::slot(k))
                 .collect();
             // (what no key gives a shard goes where scripts are loaded: to a primary)
-            let of_scripts =
-                matches!(name.as_str(), "script" | "function") || session::script_keys(&name, &argv).is_some();
+            let of_scripts = matches!(name.as_str(), "script" | "function") || session::is_script_cmd(argv);
             if slots.is_empty() && forward && of_scripts && !v.am_primary() {
                 return match proxy::primaries(&v).first() {
-                    Some(a) => there(a, argv),
+                    Some(a) => there(a),
                     None => Reply::err("CLUSTERDOWN no shard has a primary"),
                 };
             }
@@ -1879,7 +2019,7 @@ impl Kv {
                 match v.route(&slots, write, false) {
                     Route::Here if write && slots.iter().any(|&s| self.slot_moving(s)) => return moved_since(),
                     Route::Here => {}
-                    Route::Moved(_, a) if forward => return there(&a, argv),
+                    Route::Moved(_, a) if forward => return there(&a),
                     Route::Moved(s, a) => return Reply::err(format!("MOVED {s} {a}")),
                     Route::Cross => return Reply::err("CROSSSLOT Keys in request don't hash to the same slot"),
                     Route::Down => return Reply::err("CLUSTERDOWN Hash slot not served"),
@@ -1907,6 +2047,11 @@ impl Kv {
     pub fn holds(&self, key: &[u8]) -> bool {
         self.cluster()
             .is_none_or(|v| matches!(v.route(&[cluster::slot(key)], true, false), cluster::Route::Here))
+    }
+
+    /// Another number whenever slots went to another shard, or began to move.
+    pub fn slots_version(&self) -> u64 {
+        self.slots_gen.load(Ordering::Acquire)
     }
 
     /// Which shard has `key`. A slot that is being copied here is still elsewhere: its keys wait for the move to end.
@@ -1942,8 +2087,11 @@ pub enum Place {
 
 /// A capture of the whole store ([`Kv::dump`]).
 pub struct Dump {
-    entries: Vec<db::Entry>,
+    entries: db::Capture,
     meta: Vec<MetaRec>,
+    /// Only the keys of the slots this node has in there; None: all.
+    view: Option<Arc<cluster::View>>,
+    written: std::sync::atomic::AtomicUsize,
 }
 
 /// A record of what the store knows besides the keys.
@@ -1951,7 +2099,7 @@ pub(crate) enum MetaRec {
     Own(Vec<Bytes>),
     /// A name and its value, the one of the store: the texts of all libraries together may be a large part of the memory
     /// there is, and nothing refuses the threads that write them out.
-    Meta(String, Arc<str>),
+    Meta(String, Arc<[u8]>),
 }
 
 impl MetaRec {
@@ -1960,7 +2108,7 @@ impl MetaRec {
         match self {
             MetaRec::Own(r) => resp::write_cmd(w, r),
             MetaRec::Meta(k, v) => {
-                let parts = [b"RYNTAR.META", k.as_bytes(), v.as_bytes()].map(resp::Part::Bytes);
+                let parts = [b"RYNTAR.META", k.as_bytes(), v].map(resp::Part::Bytes);
                 resp::write_parts(w, &parts)
             }
         }
@@ -1995,37 +2143,56 @@ impl Kv {
 
     /// How many keys of database 0 are in hash slot `s`.
     pub fn count_in_slot(&self, s: u16) -> usize {
-        let now = now_ms();
-        let here = |e: &&db::Entry| !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s;
-        (0..db::SHARDS)
-            .map(|i| self.db.shard(i).all().filter(here).count())
-            .sum()
+        self.db.count_in_slot(s)
     }
 
     /// Up to `max` keys of database 0 in hash slot `s`.
-    pub fn keys_in_slot(&self, s: u16, max: usize) -> Vec<Bytes> {
+    /// `held`: every shard is locked already.
+    pub(crate) fn keys_in_slot(&self, s: u16, max: usize, mut held: Option<&mut db::Locked>) -> Vec<Bytes> {
         let now = now_ms();
+        // (it ends with the last key there is: an empty slot costs nothing)
+        let mut left = match held.as_deref_mut() {
+            Some(lk) => self.db.count_in_slot_held(s, lk),
+            None => self.count_in_slot(s),
+        };
         let mut out = Vec::new();
-        for i in 0..db::SHARDS {
-            for e in self.db.shard(i).all() {
-                if out.len() >= max {
-                    return out;
+        self.db.each(held, |sh| {
+            if left == 0 || out.len() >= max {
+                return;
+            }
+            for e in sh.all() {
+                if dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
+                    left = left.saturating_sub(1);
+                    if !e.expired(now) {
+                        out.push(e.key.clone());
+                    }
                 }
-                if !e.expired(now) && dbs::of(&e.key) == 0 && cluster::slot(&e.key) == s {
-                    out.push(e.key.clone());
+                if left == 0 || out.len() >= max {
+                    return;
                 }
             }
-        }
+        });
         out
     }
 }
 
 impl Dump {
-    pub fn keys(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn new(entries: db::Capture, meta: Vec<MetaRec>, view: Option<Arc<cluster::View>>) -> Dump {
+        Dump {
+            entries,
+            meta,
+            view,
+            written: Default::default(),
+        }
     }
 
-    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written.
+    /// The keys that [`Dump::write_to`] wrote.
+    pub fn keys(&self) -> usize {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Writes the dump as RESP records, those a snapshot of the journal holds; returns the bytes written. This can be
+    /// done once: what is written is given up.
     /// Keys that expired since the capture are written with their expiry and go when they are read back.
     pub fn write_to(&self, w: &mut dyn Write) -> io::Result<u64> {
         struct Counted<'a>(&'a mut dyn Write, u64);
@@ -2044,8 +2211,14 @@ impl Dump {
         for r in &self.meta {
             r.write(&mut out)?;
         }
-        for e in &self.entries {
-            aof::write_entry(&mut out, e)?;
+        let mine = self.view.as_ref().and_then(|v| v.mine());
+        for i in 0..db::Capture::PARTS {
+            for e in self.entries.part(i).map_err(io::Error::other)?.iter() {
+                if mine.is_none_or(|m| m.owns(cluster::slot(&e.key))) {
+                    aof::write_entry(&mut out, e)?;
+                    self.written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         out.flush()?;
         drop(out);
@@ -2064,22 +2237,6 @@ pub fn oom() -> Reply {
 
 fn rdb_log(s: &str) {
     eprintln!("{s}");
-}
-
-/// The entries of all keys: their values are shared, their names are not. There may be many, so the memory is looked
-/// for first, and where there is none this fails, as a `fork` of Redis does: the journal goes on without a snapshot.
-pub(crate) fn capture(lk: &mut db::Locked) -> Result<Vec<db::Entry>, String> {
-    let (mut n, mut bytes) = (0, 0);
-    for e in lk.shards().flat_map(|g| g.all()) {
-        n += 1;
-        bytes += e.key.len() + 16;
-    }
-    refuse::fits(bytes + n * std::mem::size_of::<db::Entry>())?;
-    let mut out = Vec::with_capacity(n);
-    for g in lk.shards() {
-        out.extend(g.all().cloned());
-    }
-    Ok(out)
 }
 
 /// About what the record of a dump takes as a value. (Of JSON each value has a place of its own, however short its text
@@ -2166,6 +2323,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     // (what a command before left behind says nothing about this one)
     json::too_many();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
+    num::reads_records(c.loading);
     let mut r = if c.fed {
         fed(c, spec, argv)
     } else if c.loading {
@@ -2277,21 +2435,20 @@ fn cron(kv: Arc<Kv>) {
             kv.db.recount();
         }
         if let Some(a) = &kv.aof {
-            // (what a failed sync lost of the journal is on disk again with a snapshot of all keys)
-            if a.lost() && tick >= later && tick.is_multiple_of(50) && !a.rewriting.load(Ordering::Relaxed) {
-                if let Err(e) = kv.rewrite(false) {
-                    rdb_log(&format!("kv: snapshot after a failed sync: {e}"));
-                    later = tick + 100;
-                }
+            if a.rewrite_failed.swap(false, Ordering::SeqCst) {
+                later = tick + 100;
             }
+            if tick < later || a.rewriting.load(Ordering::SeqCst) || kv.between_copies() {
+                continue;
+            }
+            // (what a failed sync lost of the journal is on disk again with a snapshot of all keys. A replica that became
+            // the primary before its keys were there takes writes once they are)
+            let lost = a.lost() && (tick.is_multiple_of(50) || a.owed());
             let size = a.journal_size();
             let min = kv.cfg.rewrite_min;
-            if min > 0
-                && tick >= later
-                && size >= min
-                && size >= 2 * a.snapshot_size.load(Ordering::Relaxed)
-                && !a.rewriting.load(Ordering::Relaxed)
-            {
+            let long = min > 0 && size >= min && size >= 2 * a.snapshot_size.load(Ordering::Relaxed);
+            // (only begun here: expired keys do not wait for the disk)
+            if lost || long {
                 if let Err(e) = kv.rewrite(false) {
                     rdb_log(&format!("kv: automatic snapshot: {e}"));
                     later = tick + 100;

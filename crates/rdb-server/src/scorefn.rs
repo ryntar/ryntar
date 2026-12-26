@@ -582,6 +582,33 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
     })
 }
 
+/// Results of a modifier for values seen shortly before: many documents share a few values (0 above all), and a logarithm
+/// takes ten times as long as a look here.
+struct Known([(u64, f64); 64]);
+
+impl Known {
+    fn new() -> Known {
+        // (these bits are a NaN, and every modifier makes a NaN of it)
+        Known([(u64::MAX, f64::NAN); 64])
+    }
+
+    #[inline]
+    fn of(&mut self, modifier: Modifier, v: f64) -> f64 {
+        if matches!(
+            modifier,
+            Modifier::None | Modifier::Square | Modifier::Sqrt | Modifier::Reciprocal
+        ) {
+            return modifier.of(v);
+        }
+        let bits = v.to_bits();
+        let at = &mut self.0[(bits.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize];
+        if at.0 != bits {
+            *at = (bits, modifier.of(v));
+        }
+        at.1
+    }
+}
+
 impl Modifier {
     #[inline]
     fn of(self, v: f64) -> f64 {
@@ -859,6 +886,7 @@ fn arithmetic_only(
     let w = weight.unwrap_or(1.0) as f64;
     let mut scores = vec![0f32; rows];
     let part = |(p, out): (usize, &mut [f32])| -> Option<()> {
+        let mut known = Known::new();
         for (i, out) in out.chunks_mut(512).enumerate() {
             let from = p * PART + i * 512;
             let of = |row: usize| base.map_or(1.0, |s| s[row]);
@@ -874,7 +902,7 @@ fn arithmetic_only(
                     missing,
                     ..
                 } => (from..from + out.len())
-                    .map(|r| dv.f64(r).or(*missing).map(|v| modifier.of(v * factor)))
+                    .map(|r| dv.f64(r).or(*missing).map(|v| known.of(*modifier, v * factor)))
                     .collect(),
                 _ => return None,
             };
@@ -1080,35 +1108,47 @@ pub fn eval_script_score(
 }
 
 thread_local! {
-    /// The rows of a segment (told by its address) outside which nobody asks what a script says.
-    static AMONG: std::cell::RefCell<Option<(usize, RoaringBitmap)>> = const { std::cell::RefCell::new(None) };
+    /// The rows of a segment (told by its address) outside which nobody asks what a script says, for each call of
+    /// [`among`] this thread is in. (Not a copy of the rows: they are megabytes, and most requests have no script.)
+    static AMONG: std::cell::RefCell<Vec<(usize, *const RoaringBitmap)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Runs `f`, of whose results only the rows `docs` of `st` count: a script need not run on the others, and must not: it
 /// may read what only the documents have that the other conditions leave.
 pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T {
-    struct Back(Option<(usize, RoaringBitmap)>);
+    struct Back;
     impl Drop for Back {
         fn drop(&mut self) {
-            AMONG.with_borrow_mut(|a| *a = self.0.take());
+            AMONG.with_borrow_mut(|a| a.pop());
         }
     }
-    let at = st as *const SegState as usize;
-    let _back = Back(AMONG.with_borrow_mut(|a| {
-        let docs = match a {
-            Some((of, outer)) if *of == at => &*outer & docs,
-            _ => docs.clone(),
-        };
-        a.replace((at, docs))
-    }));
+    AMONG.with_borrow_mut(|a| a.push((st as *const SegState as usize, docs)));
+    let _back = Back;
+    f()
+}
+
+/// Runs `f`, a part of some work, knowing no rows of [`among`]: a thread that waits for its own parts may be given one of
+/// another request, for the same segment and with other rows.
+pub fn apart<T>(f: impl FnOnce() -> T) -> T {
+    struct Back(Vec<(usize, *const RoaringBitmap)>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            AMONG.with_borrow_mut(|a| *a = std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(AMONG.take());
     f()
 }
 
 /// Those of the rows `all` of a segment whose results count ([`among`]).
 pub fn only_among(st: &SegState, mut all: RoaringBitmap) -> RoaringBitmap {
     AMONG.with_borrow(|a| {
-        if let Some((_, docs)) = a.as_ref().filter(|a| a.0 == st as *const SegState as usize) {
-            all &= docs;
+        // (what counts within what counts: up to the last call for another segment)
+        let of = st as *const SegState as usize;
+        for (_, docs) in a.iter().rev().take_while(|a| a.0 == of) {
+            // SAFETY: the call of `among` that put the pointer here has not returned (its guard takes it away, also when
+            // it unwinds), and it borrows the rows until then; the list belongs to this thread alone.
+            all &= unsafe { &**docs };
         }
     });
     all
@@ -1408,6 +1448,26 @@ pub fn eval_terms_set(
 
 #[cfg(test)]
 mod tests {
+    /// The rows that count reach what is run within, not a part that a waiting thread takes over from others.
+    #[test]
+    fn a_part_of_other_work_knows_no_rows() {
+        let s = crate::oracle::server();
+        crate::oracle::http(&s, "PUT", "/a/_doc/1?refresh=true", br#"{"n":1}"#);
+        let rows = |v: &[u32]| v.iter().copied().collect::<RoaringBitmap>();
+        let index = s.catalog.read().unwrap().indices.get("a").cloned().unwrap();
+        let snap = index.shards[0].snapshot();
+        let st = &snap.segs[0];
+        among(st, &rows(&[1, 2, 3]), || {
+            among(st, &rows(&[2, 3, 4]), || {
+                assert_eq!(only_among(st, rows(&[0, 1, 2, 3, 4])), rows(&[2, 3]));
+                let part = || only_among(st, rows(&[0, 1, 2]));
+                assert_eq!(crate::exec::Mode::current().run(part), rows(&[0, 1, 2]));
+            });
+            assert_eq!(only_among(st, rows(&[0, 1, 2])), rows(&[1, 2]));
+        });
+        assert_eq!(only_among(st, rows(&[0, 1])), rows(&[0, 1]));
+    }
+
     use super::*;
     use serde_json::json;
 

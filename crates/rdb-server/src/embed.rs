@@ -995,6 +995,9 @@ impl Server {
         self.core.closed.store(true, Ordering::SeqCst);
         settle("requests of the program", &|| self.core.calls.load(Ordering::SeqCst));
         settle("tasks", &tasks::running);
+        // (nobody can come for their answers any more)
+        asyncs::clear();
+        settle("async searches", &asyncs::running);
         settle("snapshots and restores", &|| snapshot::in_flight(&self.core.api));
         self.quit.store(true, Ordering::Relaxed);
         if self.clustered {

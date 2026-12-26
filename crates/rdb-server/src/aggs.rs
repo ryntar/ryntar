@@ -14,6 +14,7 @@ use std::collections::HashMap;
 
 mod autodate;
 mod block;
+mod comp;
 #[cfg(test)]
 pub(crate) use block::cov as block_cov;
 
@@ -32,6 +33,7 @@ pub(crate) use rsampler::random_seed;
 mod sig;
 mod suborder;
 mod vwh;
+mod wide;
 mod xstats;
 pub use xstats::Compiled;
 
@@ -1159,6 +1161,23 @@ fn after_error(agg: &str, at: usize, e: EsError) -> EsError {
 }
 
 impl CompSource {
+    /// The values of the field `field`, ascending.
+    fn of_terms(field: &str) -> CompSource {
+        CompSource {
+            name: String::new(),
+            field: field.to_string(),
+            kind: CompKind::Terms,
+            desc: false,
+            missing_bucket: false,
+            ip: false,
+            version: false,
+            boolean: false,
+            missing: None,
+            missing_order: MissingOrder::Default,
+            format: None,
+        }
+    }
+
     /// Two keys of the source of which one or both may be none, in the direction of the source.
     fn directed(&self, a: bool, b: bool, values: impl FnOnce() -> std::cmp::Ordering) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
@@ -1202,47 +1221,13 @@ impl CompSource {
                 Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
                 Dv::Missing => None,
             },
-            CompKind::Histogram { interval } => dv
-                .f64(row)
-                .map(|v| TKey::F(((v / interval).floor() * interval).to_bits())),
-            CompKind::Date {
-                interval,
-                offset,
-                months,
-                zone,
-                shift,
-                ..
-            } => dv.f64(row).map(|v| {
-                let v = v - shift;
-                let v = match zone {
-                    Some(z) => z.to_local(v as i64) as f64,
-                    None => v,
-                };
-                TKey::I(if *months > 0 {
-                    crate::util_fmt::month_floor(v as i64, *months)
-                } else {
-                    (((v - offset) / interval).floor() * interval + offset) as i64
-                })
-            }),
+            _ => dv.f64(row).and_then(|v| self.key_of(v)),
         }
     }
 
-    /// The key a further value of a multi-valued row contributes (`i` — its index in the values of `m`).
-    fn key_extra(&self, dv: &Dv, m: &crate::index::MultiCol, i: usize) -> Option<TKey> {
-        use crate::index::MvVals;
-        let v = match (&self.kind, m.vals()) {
-            (CompKind::Terms, MvVals::K(c)) => {
-                return match dv {
-                    Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
-                    _ => None,
-                }
-            }
-            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
-            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
-            (_, MvVals::K(_)) => return None,
-            (_, MvVals::I(v)) => v.get(i) as f64,
-            (_, MvVals::F(v)) => v.get(i),
-        };
+    /// The key of the value `v` of a histogram source.
+    #[inline]
+    fn key_of(&self, v: f64) -> Option<TKey> {
         Some(match &self.kind {
             CompKind::Histogram { interval } => TKey::F(((v / interval).floor() * interval).to_bits()),
             CompKind::Date {
@@ -1266,6 +1251,25 @@ impl CompSource {
             }
             CompKind::Terms => return None,
         })
+    }
+
+    /// The key a further value of a multi-valued row contributes (`i` — its index in the values of `m`).
+    fn key_extra(&self, dv: &Dv, m: &crate::index::MultiCol, i: usize) -> Option<TKey> {
+        use crate::index::MvVals;
+        let v = match (&self.kind, m.vals()) {
+            (CompKind::Terms, MvVals::K(c)) => {
+                return match dv {
+                    Dv::K { dict, .. } => dict.get(c.get(i) as usize).map(|s| TKey::S(s.clone())),
+                    _ => None,
+                }
+            }
+            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
+            (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
+            (_, MvVals::K(_)) => return None,
+            (_, MvVals::I(v)) => v.get(i) as f64,
+            (_, MvVals::F(v)) => v.get(i),
+        };
+        self.key_of(v)
     }
 
     /// The distinct keys of a row, ascending: of its value in the column and of its further values.
@@ -1321,6 +1325,32 @@ impl CompSource {
         self.directed(k.is_some(), !after.is_null(), || self.cmp_values(k, after))
     }
 
+    /// The integer key the `after` value of this source stands for.
+    fn after_int(&self, a: &J) -> i64 {
+        match &self.kind {
+            // the response key is an instant (or its formatted form): back to wall-clock time
+            CompKind::Date {
+                zone, format, shift, ..
+            } => {
+                let utc = crate::tz::Zone::UTC;
+                let zone = zone.as_ref().unwrap_or(&utc);
+                let opts = crate::datemath::DateOpts {
+                    format: format.clone(),
+                    zone: zone.clone(),
+                    now: 0,
+                    texts: format.is_some(),
+                };
+                crate::datemath::resolve(a, false, &opts)
+                    .map(|ms| zone.to_local(ms.saturating_sub(*shift as i64)))
+                    .unwrap_or(i64::MIN)
+            }
+            _ => a
+                .as_i64()
+                .or_else(|| a.as_f64().map(|f| f.floor() as i64))
+                .unwrap_or(i64::MIN),
+        }
+    }
+
     fn cmp_values(&self, k: &Option<TKey>, after: &J) -> std::cmp::Ordering {
         match (k, after) {
             (None, _) => std::cmp::Ordering::Equal,
@@ -1328,31 +1358,7 @@ impl CompSource {
                 Some(a) => s.as_bytes().cmp(a.as_bytes()),
                 None => s.as_bytes().cmp(a.to_string().as_bytes()),
             },
-            (Some(TKey::I(local)), a) => {
-                let want = match &self.kind {
-                    // the response key is an instant (or its formatted form): back to wall-clock time
-                    CompKind::Date {
-                        zone, format, shift, ..
-                    } => {
-                        let utc = crate::tz::Zone::UTC;
-                        let zone = zone.as_ref().unwrap_or(&utc);
-                        let opts = crate::datemath::DateOpts {
-                            format: format.clone(),
-                            zone: zone.clone(),
-                            now: 0,
-                            texts: format.is_some(),
-                        };
-                        crate::datemath::resolve(a, false, &opts)
-                            .map(|ms| zone.to_local(ms.saturating_sub(*shift as i64)))
-                            .unwrap_or(i64::MIN)
-                    }
-                    _ => a
-                        .as_i64()
-                        .or_else(|| a.as_f64().map(|f| f.floor() as i64))
-                        .unwrap_or(i64::MIN),
-                };
-                local.cmp(&want)
-            }
+            (Some(TKey::I(local)), a) => local.cmp(&self.after_int(a)),
             (Some(TKey::F(bits)), a) => f64::from_bits(*bits).total_cmp(&a.as_f64().unwrap_or(f64::NEG_INFINITY)),
         }
     }
@@ -4253,6 +4259,9 @@ pub struct ShardAggs {
     /// [`ShardAggs::finish_collect`])
     #[serde(skip)]
     deferred: bool,
+    /// what is below some root aggregations is collected after the last segment (`wide`); `None`: not decided yet
+    #[serde(skip)]
+    later: Option<Vec<wide::Later>>,
 }
 
 /// Whether some `terms` aggregation of the tree reports its empty buckets.
@@ -6690,6 +6699,7 @@ impl ShardAggs {
         let mut a = ShardAggs {
             wants_zero: wants_zero(&defs),
             deferred: ext::begin_shard(&defs),
+            later: None,
             defs,
             states,
             single_shard: false,
@@ -6824,7 +6834,19 @@ impl ShardAggs {
         kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
         if ctx.mapping.computed.is_none() {
-            return self.collect_all(ctx, st, docs, scores, kr);
+            let wide = ctx.new_exec && !self.deferred && !self.wants_zero && scores.is_none();
+            if self.later.is_none() {
+                self.later = Some(match wide {
+                    true => wide::choose(&self.defs, ctx, st, docs)?,
+                    false => Vec::new(),
+                });
+            }
+            let mut later = std::mem::take(&mut self.later);
+            wide::take(later.as_deref_mut().unwrap_or_default(), &mut self.defs, ctx, st, docs);
+            self.later = later;
+            let out = self.collect_all(ctx, st, docs, scores, kr);
+            self.put_back();
+            return out;
         }
         // the column of a script is as large as that of a field and there may be a hundred of them: the root aggregations
         // are collected one after another, each with its columns
@@ -6842,6 +6864,10 @@ impl ShardAggs {
             (self.defs, self.states) = (kept, done);
             out
         })
+    }
+
+    fn put_back(&mut self) {
+        wide::put_back(self.later.as_deref_mut().unwrap_or_default(), &mut self.defs);
     }
 
     /// All root aggregations together.
@@ -6883,12 +6909,18 @@ impl ShardAggs {
                 false => None,
             });
         }
+        let mut paged = vec![false; self.defs.len()];
+        if ctx.new_exec && !self.wants_zero && !self.deferred {
+            for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
+                *p = comp::run(d, s, ctx, st, docs, scores)?;
+            }
+        }
         let mut preps: Vec<Prep> = self
             .defs
             .iter()
-            .zip(plans.iter().zip(&geo))
-            .map(|(d, (b, g))| {
-                if b.is_some() || g.is_some() {
+            .zip(plans.iter().zip(&geo).zip(&paged))
+            .map(|(d, ((b, g), paged))| {
+                if b.is_some() || g.is_some() || *paged {
                     Ok(Prep::idle())
                 } else {
                     prep(d, ctx, st)
@@ -7011,8 +7043,18 @@ impl ShardAggs {
     }
 
     /// After the last segment of the shard: the aggregations that choose their documents or buckets from
-    /// the whole shard collect their sub-aggregations now.
-    pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<()> {
+    /// the whole shard collect their sub-aggregations now. `false`: the time of the search was over in it.
+    pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<bool> {
+        self.put_back();
+        let later = self.later.take().unwrap_or_default();
+        let mut whole = true;
+        if !later.is_empty() {
+            wide::choose_buckets(&later, &self.defs, &mut self.states);
+            match crate::util::cut_short(|| wide::collect(&later, &self.defs, &mut self.states, ctx)) {
+                Some(r) => r?,
+                None => whole = false,
+            }
+        }
         if self.deferred {
             ext::replay_all(&self.defs, &mut self.states, ctx, &mut ext::Walk::default())?;
         }
@@ -7023,7 +7065,8 @@ impl ShardAggs {
                 }
             }
         }
-        xstats::settle(&self.defs)
+        xstats::settle(&self.defs)?;
+        Ok(whole)
     }
 
     /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
@@ -7050,18 +7093,6 @@ impl ShardAggs {
             } else {
                 u64::MAX
             }
-        }
-        /// How many buckets a shard sends: `shard_size`, by default `size` in key order (every shard cuts at
-        /// the same place) and `size * 1.5 + 10` otherwise.
-        fn shard_keep(order: &[(OrderKey, bool)], size: usize, shard_size: Option<usize>) -> usize {
-            let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
-            shard_size
-                .unwrap_or(if key_order {
-                    size
-                } else {
-                    (size as f64 * 1.5 + 10.0) as usize
-                })
-                .max(size)
         }
         fn walk(defs: &[AggDef], states: &mut [St], single: bool, zero: &Zero, path: &str) {
             for (d, s) in defs.iter().zip(states.iter_mut()) {
@@ -7125,7 +7156,8 @@ impl ShardAggs {
                         top_buckets(&mut list, ssz, order, &d.subs);
                         *truncated_len = list.len();
                         let kept: u64 = list.iter().map(|(_, b)| b.count).sum();
-                        *other = total - kept;
+                        // (`wide` may have left some out before)
+                        *other += total - kept;
                         let min = list.iter().map(|(_, b)| b.count).min().unwrap_or(0);
                         *error = shard_error(order, list.len(), ssz, single, min);
                         if !by_sub {
@@ -7490,6 +7522,19 @@ fn sort_by_cached<T>(
             j = k;
         }
     }
+}
+
+/// How many buckets a shard sends: `shard_size`, by default `size` in key order (every shard cuts at
+/// the same place) and `size * 1.5 + 10` otherwise.
+fn shard_keep(order: &[(OrderKey, bool)], size: usize, shard_size: Option<usize>) -> usize {
+    let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
+    shard_size
+        .unwrap_or(if key_order {
+            size
+        } else {
+            (size as f64 * 1.5 + 10.0) as usize
+        })
+        .max(size)
 }
 
 /// Best `n` buckets in `order` (linear selection + sorting only the selected ones).

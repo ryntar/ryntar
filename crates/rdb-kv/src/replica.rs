@@ -68,6 +68,7 @@ impl Kv {
             loading: true,
             ..Default::default()
         };
+        self.leave_history();
         if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], &o).reply {
             return Err(e);
         }
@@ -77,12 +78,10 @@ impl Kv {
         for (k, _) in self.meta() {
             self.meta_local(&k, None);
         }
-        self.repl.reset(&crate::repl::new_id(), 0);
+        let id = crate::repl::new_id();
+        self.repl.reset(&id, 0);
         // (the journal of the keys goes with them)
-        if self.aof.is_some() {
-            self.rewrite(true)?;
-        }
-        Ok(())
+        self.settle_keys((&id, 0), &|| self.stop.load(Relaxed))
     }
 
     /// Whether the replica that sends this `RYNTAR.SYNC <id> <offset>` can go on from what it has.
@@ -93,21 +92,14 @@ impl Kv {
     }
 
     /// The keys and the offset they are at, taken together; records after it are kept for the replica.
-    pub fn begin_sync(&self) -> Result<(Dump, u64, String), String> {
+    pub(crate) fn begin_sync(self: &Arc<Self>) -> (Dump, Keeper, String) {
         let (entries, off);
         {
             let mut lk = self.db.lock_all();
-            entries = crate::capture(&mut lk)?;
-            off = self.repl.begin();
+            entries = self.db.capture(&mut lk);
+            off = Keeper::new(self);
         }
-        Ok((
-            Dump {
-                entries,
-                meta: self.meta_records(),
-            },
-            off,
-            self.repl.id(),
-        ))
+        (Dump::new(entries, self.meta_records(), None), off, self.repl.id())
     }
 
     /// Applies a record that is no command (`MULTI` and `EXEC` around a transaction, what the store knows besides the
@@ -120,7 +112,7 @@ impl Kv {
         match (r[0].to_ascii_lowercase().as_slice(), r.len()) {
             (b"ryntar.index", 3) => self.declare_index_local(&text(1), &r[2]),
             (b"ryntar.unindex", 2) => self.drop_index_local(&text(1)),
-            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(text(2).into())),
+            (b"ryntar.meta", 3) => self.meta_local(&text(1), Some(r[2].as_slice().into())),
             (b"ryntar.unmeta", 2) => self.meta_local(&text(1), None),
             _ => {}
         }
@@ -216,6 +208,10 @@ impl Kv {
                 if self.repl.continue_as(id) {
                     self.note_history();
                 }
+                // (the keys are those of an earlier sync that ended before they were on disk)
+                if self.aof.as_ref().is_some_and(|a| a.owed()) {
+                    self.settle_keys((id, o), &over)?;
+                }
                 o
             }
             ["+FULL", id, o] => {
@@ -241,29 +237,14 @@ impl Kv {
                     ..Default::default()
                 };
                 self.restore_as(std::slice::from_ref(&tmp.0), &o2).map_err(e)?;
-                self.repl.reset(id, o);
-                // (a snapshot with the history and offset: the journal of a replica starts from it)
-                if let Some(aof) = &self.aof {
-                    // (one that runs already is of the state before: a replica with the new offset and the old keys on
-                    // disk would continue from there after a restart)
-                    let kept = loop {
-                        while aof.rewriting.load(Relaxed) && !over() {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        if over() {
-                            break Err("stopped before the keys were on disk".to_string());
-                        }
-                        match self.rewrite(true) {
-                            Err(e) if e.contains("already in progress") => {}
-                            r => break r.map(|_| ()),
-                        }
-                    };
-                    if let Err(e) = kept {
-                        // (nor may it continue without one: the next copy is whole again)
-                        self.repl.reset("", 0);
-                        return Err(e);
-                    }
+                if !self.repl.replica.load(Relaxed) {
+                    return Ok(());
                 }
+                // (it has every record up to here, and says so at once: should the primary go now, this may be the only
+                // copy. On disk the older keys keep their own history until these are there, so a restart does not take
+                // the one for the other, and no write is acknowledged before)
+                self.repl.reset(id, o);
+                self.settle_keys((id, o), &over)?;
                 crate::rdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }
@@ -452,6 +433,45 @@ struct Spool {
     job: Option<std::thread::JoinHandle<()>>,
 }
 
+/// The records from an offset on, which are kept for a replica that takes the keys still.
+pub(crate) struct Keeper {
+    kv: Arc<Kv>,
+    no: u64,
+    off: u64,
+}
+
+impl Keeper {
+    /// From now on (under every lock of the store: nothing is written meanwhile).
+    fn new(kv: &Arc<Kv>) -> Keeper {
+        let (no, off) = kv.repl.begin();
+        Keeper {
+            kv: kv.clone(),
+            no,
+            off,
+        }
+    }
+
+    /// The next records, see [`crate::repl::Repl::read`]; false: they are gone.
+    fn read(&mut self, out: &mut Vec<u8>) -> bool {
+        match self.kv.repl.read(self.off, out, Duration::from_millis(50)) {
+            Some(end) => self.off = end,
+            None => return false,
+        }
+        true
+    }
+
+    /// What was read is not needed any more.
+    fn has(&self) {
+        self.kv.repl.keep(self.no, self.off);
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.kv.repl.unkeep(self.no);
+    }
+}
+
 /// Whether the disk that holds `f` has less than a tenth and less than 1 GB free.
 fn nearly_full(f: &std::fs::File) -> bool {
     use std::os::fd::AsRawFd;
@@ -466,33 +486,32 @@ fn nearly_full(f: &std::fs::File) -> bool {
 }
 
 impl Spool {
-    fn start(kv: &Arc<Kv>, from: u64) -> std::io::Result<Spool> {
-        let file = Removed(kv.temp_path("records"));
+    fn start(mut keeper: Keeper) -> std::io::Result<Spool> {
+        let file = Removed(keeper.kv.temp_path("records"));
         let mut f = std::fs::File::create_new(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
-        let (kv, l, d) = (kv.clone(), len.clone(), done.clone());
+        let (l, d) = (len.clone(), done.clone());
         let job = rdb_common::thread::Builder::new()
             .name("kv-repl-spool".into())
             .spawn(move || {
                 let mut out = Vec::new();
-                let mut off = from;
+                let from = keeper.off;
                 let mut checked = from;
-                while !d.load(Relaxed) && !kv.stop.load(Relaxed) {
+                while !d.load(Relaxed) && !keeper.kv.stop.load(Relaxed) {
                     out.clear();
-                    let end = kv.repl.read(off, &mut out, Duration::from_millis(50));
                     // (the primary needs the disk for its own journal: a replica that takes too long starts over)
-                    if off - checked >= 16 << 20 {
-                        checked = off;
+                    if keeper.off - checked >= 16 << 20 {
+                        checked = keeper.off;
                         if nearly_full(&f) {
                             crate::rdb_log("kv: the disk is nearly full: the records for a new replica are not kept");
                             return l.store(u64::MAX, Relaxed);
                         }
                     }
-                    match end.filter(|_| f.write_all(&out).is_ok()) {
-                        Some(end) => off = end,
-                        None => return l.store(u64::MAX, Relaxed),
+                    if !keeper.read(&mut out) || f.write_all(&out).is_err() {
+                        return l.store(u64::MAX, Relaxed);
                     }
-                    l.store(off - from, std::sync::atomic::Ordering::Release);
+                    keeper.has();
+                    l.store(keeper.off - from, std::sync::atomic::Ordering::Release);
                 }
             })?;
         Ok(Spool {
@@ -605,14 +624,9 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 );
                 return;
             };
-            let (dump, o, id) = match kv.begin_sync() {
-                Ok(s) => s,
-                Err(e) => {
-                    crate::rdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
-                    return;
-                }
-            };
-            spool = match Spool::start(kv, o) {
+            let (dump, records, id) = kv.begin_sync();
+            let o = records.off;
+            spool = match Spool::start(records) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     crate::rdb_log(&format!("kv: the records for a new replica cannot be kept: {e}"));
@@ -643,7 +657,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             let len = match len {
                 Ok(n) => n,
                 Err(e) => {
-                    crate::rdb_log(&format!("kv: the dump for a replica cannot be written: {e}"));
+                    crate::rdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
                     return;
                 }
             };

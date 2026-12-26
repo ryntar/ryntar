@@ -1095,13 +1095,7 @@ impl SearchReq {
         // samplers, a top_metrics sorted by it)
         let hits = self.size > 0
             || self.scripts.as_ref().is_some_and(|s| s.scores)
-            || self.aggs.as_ref().is_some_and(|a| {
-                let text = a.to_string();
-                (text.contains("\"map_script\"") && text.contains("_score"))
-                    || ["\"top_hits\"", "sampler\"", "\"top_metrics\""]
-                        .iter()
-                        .any(|k| text.contains(k))
-            });
+            || self.aggs.as_ref().is_some_and(aggs_need_scores);
         self.min_score.is_some()
             || self.query.forces_scores()
             || (hits
@@ -1114,6 +1108,29 @@ impl SearchReq {
                         SortField::Script(sc) => sc.script.uses_score(),
                         _ => false,
                     })))
+    }
+}
+
+/// Whether something in the aggregations `v` of a request reads the scores of the documents: a sampler, `top_hits` and
+/// `top_metrics` that do not sort by fields alone, a script. (These may be names of aggregations too.)
+fn aggs_need_scores(v: &J) -> bool {
+    match v {
+        J::Object(o) => o.iter().any(|(k, v)| match k.as_str() {
+            "top_hits" => {
+                let sorted = match v.get("sort") {
+                    Some(J::Array(a)) => !a.is_empty(),
+                    s => s.is_some_and(|s| !s.is_null()),
+                };
+                !sorted || v.get("track_scores").is_some() || v.to_string().contains("_score") || aggs_need_scores(v)
+            }
+            "top_metrics" => v.to_string().contains("_score") || aggs_need_scores(v),
+            "scripted_metric" => {
+                v.get("map_script").is_some_and(|s| s.to_string().contains("_score")) || aggs_need_scores(v)
+            }
+            k => k.ends_with("sampler") || aggs_need_scores(v),
+        }),
+        J::Array(a) => a.iter().any(aggs_need_scores),
+        _ => false,
     }
 }
 
@@ -3165,7 +3182,7 @@ fn search_shard(
     }
     if let Some(a) = agg.as_mut() {
         let _t = crate::obs::timer(&trace, 2, "shard.aggs.finish", || json!({"shard": t.shard}));
-        a.finish_collect(&ctx)?;
+        timed_out |= !a.finish_collect(&ctx)?;
     }
     let t_trim = crate::obs::clock(&trace);
     if req.collapse.is_some() {
@@ -4240,7 +4257,7 @@ pub fn search_with(
         let (index, shard, node) = exec.describe(i);
         let sh = shard.to_string();
         // (an index of one request would leave a series of its own)
-        if !index.starts_with(crate::percolate::TEMP_PREFIX) {
+        if !crate::percolate::is_live(&index) {
             crate::obs::observe(
                 "search_shard_seconds",
                 &[("stage", "query"), ("index", &index), ("shard", &sh)],
@@ -4390,6 +4407,13 @@ pub fn search_with(
                     (_, true) => 400,
                     // (a Java exception out of a script)
                     _ if matches!(e.typ.as_str(), "class_cast_exception" | "null_pointer_exception") => 500,
+                    // (a scroll or a point in time that was closed, or whose time is over)
+                    _ if failures
+                        .iter()
+                        .all(|f| f["reason"]["type"] == "search_context_missing_exception") =>
+                    {
+                        404
+                    }
                     _ => 503,
                 },
                 "search_phase_execution_exception",

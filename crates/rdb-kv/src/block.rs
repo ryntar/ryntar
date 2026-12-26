@@ -1,14 +1,36 @@
 //! Clients waiting in `BLPOP`, `BLMOVE`, `XREAD BLOCK` and the like: they are served in the order they came,
 //! per key, and woken by the writes to the keys they wait for.
 use crate::types::Bytes;
+use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+/// The clients that wait for one key stand in lines. In a line only the first may take: the others are not woken before it
+/// is their turn. A command that takes one type of value does not stand in the way of one that takes another.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Line(u64);
+
+impl Line {
+    /// Those that only read (`XREAD`): what one gets is there for all of them.
+    pub const READERS: Line = Line(0);
+    pub const LISTS: Line = Line(1);
+    pub const ZSETS: Line = Line(2);
+
+    /// The consumers of a group of a stream.
+    pub fn group(name: &[u8]) -> Line {
+        let mut h = rustc_hash::FxHasher::default();
+        name.hash(&mut h);
+        Line(h.finish() | 1 << 63)
+    }
+}
+
 #[derive(Default)]
 struct Client {
+    line: Line,
     /// The last wake-up of this client, and the one it last tried after.
     want: u64,
     tried: u64,
@@ -16,7 +38,7 @@ struct Client {
     unblock: Option<bool>,
     cv: Arc<Condvar>,
     /// The writers that woke it (see `TOKEN`), and the wake-up each of them waits for.
-    by: Vec<(u64, u64)>,
+    by: FxHashMap<u64, u64>,
 }
 
 thread_local! {
@@ -40,7 +62,8 @@ fn token() -> u64 {
 
 #[derive(Default)]
 struct St {
-    queues: HashMap<Bytes, VecDeque<u64>>,
+    /// The lines of each key (few as a rule), in the order they began.
+    queues: HashMap<Bytes, Vec<(Line, VecDeque<u64>)>>,
     /// Clients of `XREADGROUP` per key: they wait for the key to go too (`total_blocking_keys_on_nokey`).
     nokey: HashMap<Bytes, usize>,
     clients: HashMap<u64, Client>,
@@ -57,7 +80,7 @@ impl St {
             false => 0,
         };
         let (q, k) = (&self.queues, &self.nokey);
-        let queues = grown(q.len(), q.capacity(), size_of::<(Bytes, VecDeque<u64>)>());
+        let queues = grown(q.len(), q.capacity(), size_of::<(Bytes, Vec<u64>)>());
         match nokey {
             true => queues + grown(k.len(), k.capacity(), size_of::<(Bytes, usize)>()),
             false => queues,
@@ -67,7 +90,7 @@ impl St {
     /// The writers for whom this thread wakes clients.
     fn writers(&self) -> Vec<u64> {
         match self.clients.get(&TRYING.with(Cell::get)) {
-            Some(c) => c.by.iter().map(|b| b.0).collect(),
+            Some(c) => c.by.keys().copied().collect(),
             None => vec![token()],
         }
     }
@@ -76,28 +99,31 @@ impl St {
         let Some(c) = self.clients.get_mut(&id) else { return };
         c.want = c.tried.max(c.want) + 1;
         for w in writers {
-            match c.by.iter_mut().find(|b| b.0 == *w) {
-                Some(b) => b.1 = c.want,
-                None => {
-                    c.by.push((*w, c.want));
-                    *self.behind.entry(*w).or_default() += 1;
-                }
+            if c.by.insert(*w, c.want).is_none() {
+                *self.behind.entry(*w).or_default() += 1;
             }
         }
         c.cv.notify_all();
     }
 
-    fn wake_keys(&mut self, keys: &[Bytes], writers: &[u64]) {
+    /// The first of each line of `keys`, and every reader; `line`: of this line only, which one has left.
+    fn wake_keys(&mut self, keys: &[Bytes], line: Option<Line>, writers: &[u64]) {
         for k in keys {
-            for id in self.queues.get(k).cloned().unwrap_or_default() {
+            let lines = self.queues.get(k).into_iter().flatten();
+            let ids: Vec<u64> = lines
+                .filter(|(l, _)| line.is_none_or(|x| x == *l))
+                .flat_map(|(l, d)| d.iter().take(if *l == Line::READERS { usize::MAX } else { 1 }))
+                .copied()
+                .collect();
+            for id in ids {
                 self.wake(id, writers);
             }
         }
     }
 
     /// The writers in `by` wait for one client less.
-    fn caught_up(&mut self, by: &[(u64, u64)]) {
-        for (w, _) in by {
+    fn caught_up<'a>(&mut self, by: impl Iterator<Item = &'a u64>) {
+        for w in by {
             if let Some(n) = self.behind.get_mut(w) {
                 *n -= 1;
                 if *n == 0 {
@@ -125,21 +151,23 @@ impl Waiters {
         self.count.load(Ordering::Relaxed) == 0
     }
 
-    /// Whether `client` may take from `key`: nobody waits for it, or `client` waited longest.
-    pub fn first(&self, key: &[u8], client: u64) -> bool {
-        match self.lock().queues.get(key) {
-            None => true,
-            Some(d) => d.is_empty() || d.front() == Some(&client),
-        }
+    /// Whether `client` may take from `key`: nobody waits for it in `line`, or `client` waited longest.
+    pub fn first(&self, key: &[u8], client: u64, line: Line) -> bool {
+        let st = self.lock();
+        let mut lines = st.queues.get(key).into_iter().flatten();
+        lines
+            .find(|(l, _)| *l == line)
+            .and_then(|(_, d)| d.front())
+            .is_none_or(|f| *f == client)
     }
 
-    /// `client` waits for `keys` now. Nothing the queues take can be refused where it is made: the error is that there is no
+    /// `client` waits for `keys` now, in `line`. Nothing the queues take can be refused where it is made: the error is that there is no
     /// room for it.
-    pub fn register(&self, keys: &[Bytes], client: u64, nokey: bool) -> Result<(), String> {
+    pub fn register(&self, keys: &[Bytes], client: u64, line: Line, nokey: bool) -> Result<(), String> {
         let long: usize = keys.iter().map(Vec::len).sum();
         let mut st = loop {
             let grows = self.lock().grows(keys.len(), nokey);
-            crate::refuse::fits((long + keys.len() * 100) * (1 + nokey as usize) + grows)?;
+            crate::refuse::fits((long + keys.len() * 200) * (1 + nokey as usize) + grows)?;
             // (others come in meanwhile, and the tables are those of all)
             let st = self.lock();
             if st.grows(keys.len(), nokey) <= grows {
@@ -152,25 +180,46 @@ impl Waiters {
             st.nokey.reserve(keys.len());
         }
         for k in keys {
-            let d = st.queues.entry(k.clone()).or_default();
-            if !d.contains(&client) {
-                d.push_back(client);
+            let lines = st.queues.entry(k.clone()).or_default();
+            let i = lines.iter().position(|(l, _)| *l == line).unwrap_or_else(|| {
+                lines.push((line, VecDeque::new()));
+                lines.len() - 1
+            });
+            // (a key named twice)
+            if lines[i].1.back() != Some(&client) {
+                lines[i].1.push_back(client);
             }
             if nokey {
                 *st.nokey.entry(k.clone()).or_default() += 1;
             }
         }
-        st.clients.insert(client, Client::default());
+        st.clients.insert(
+            client,
+            Client {
+                line,
+                ..Client::default()
+            },
+        );
         self.count.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn unregister(&self, keys: &[Bytes], client: u64, nokey: bool) {
         let mut st = self.lock();
+        let line = st.clients.get(&client).map_or(Line::READERS, |c| c.line);
         for k in keys {
-            if let Some(d) = st.queues.get_mut(k) {
-                d.retain(|&c| c != client);
-                if d.is_empty() {
+            if let Some(lines) = st.queues.get_mut(k) {
+                if let Some(i) = lines.iter().position(|(l, _)| *l == line) {
+                    let d = &mut lines[i].1;
+                    match d.front() == Some(&client) {
+                        true => drop(d.pop_front()),
+                        false => d.retain(|&c| c != client),
+                    }
+                    if d.is_empty() {
+                        lines.remove(i);
+                    }
+                }
+                if lines.is_empty() {
                     st.queues.remove(k);
                 }
             }
@@ -193,13 +242,15 @@ impl Waiters {
                 self.count.fetch_sub(1, Ordering::Relaxed);
                 c.by
             }
-            None => Vec::new(),
+            None => Default::default(),
         };
         TRYING.with(|t| t.set(0));
-        // (the next in line may take now: whoever waits for this client waits for them)
-        let writers: Vec<u64> = by.iter().map(|b| b.0).collect();
-        st.wake_keys(keys, &writers);
-        st.caught_up(&by);
+        // (the next in line may take now: whoever waits for this client waits for them. Readers wait for nobody)
+        if line != Line::READERS {
+            let writers: Vec<u64> = by.keys().copied().collect();
+            st.wake_keys(keys, Some(line), &writers);
+        }
+        st.caught_up(by.keys());
         self.settled.notify_all();
     }
 
@@ -232,7 +283,7 @@ impl Waiters {
             // (nobody waits for these keys: nobody to wait for after the write either)
             if keys.iter().any(|k| st.queues.contains_key(k)) {
                 let writers = st.writers();
-                st.wake_keys(keys, &writers);
+                st.wake_keys(keys, None, &writers);
             }
         }
     }
@@ -264,11 +315,12 @@ impl Waiters {
         TRYING.with(|t| t.set(0));
         c.tried = c.tried.max(seen);
         let tried = c.tried;
-        let (done, left) = std::mem::take(&mut c.by).into_iter().partition(|b| b.1 <= tried);
-        c.by = left;
-        let done: Vec<(u64, u64)> = done;
+        let done: Vec<u64> = c.by.iter().filter(|b| *b.1 <= tried).map(|b| *b.0).collect();
+        for w in &done {
+            c.by.remove(w);
+        }
         if !done.is_empty() {
-            st.caught_up(&done);
+            st.caught_up(done.iter());
             self.settled.notify_all();
         }
     }
@@ -287,17 +339,19 @@ impl Waiters {
             .wait_timeout_while(st, Duration::from_millis(200), |st| st.behind.contains_key(&me));
     }
 
-    /// Waits until `client` is woken or unblocked, at most `d`.
-    pub fn wait(&self, client: u64, d: Duration) {
+    /// Waits until `client` is woken or unblocked, at most `d`; whether it was woken: it is to try again.
+    pub fn wait(&self, client: u64, d: Duration) -> bool {
         let st = self.lock();
         let Some(cv) = st.clients.get(&client).map(|c| c.cv.clone()) else {
-            return;
+            return true;
         };
-        let _ = cv.wait_timeout_while(st, d, |st| {
+        let r = cv.wait_timeout_while(st, d, |st| {
             st.clients
                 .get(&client)
                 .is_some_and(|c| c.tried >= c.want && c.unblock.is_none())
         });
+        let st = r.unwrap_or_else(|p| p.into_inner()).0;
+        st.clients.get(&client).is_none_or(|c| c.tried < c.want)
     }
 }
 
@@ -311,8 +365,8 @@ mod tests {
     fn a_writer_waits_for_its_own_clients() {
         let w = Arc::new(Waiters::default());
         let key = |k: &str| vec![k.as_bytes().to_vec()];
-        w.register(&key("a"), 1, false).unwrap();
-        w.register(&key("b"), 2, false).unwrap();
+        w.register(&key("a"), 1, Line::LISTS, false).unwrap();
+        w.register(&key("b"), 2, Line::LISTS, false).unwrap();
         let other = w.clone();
         rdb_common::thread::spawn(move || other.wake(&[b"a".to_vec()]))
             .join()
@@ -344,5 +398,67 @@ mod tests {
         w.unregister(&key("a"), 1, false);
         w.unregister(&key("b"), 2, false);
         assert!(w.lock().behind.is_empty() && w.none());
+    }
+
+    /// A write wakes whoever may take, and the next one only once that one has left.
+    #[test]
+    fn a_line_moves_up_one_by_one() {
+        let w = Waiters::default();
+        let key = || vec![b"k".to_vec()];
+        let woken = |id: u64| w.wait(id, Duration::ZERO);
+        let g = Line::group(b"g");
+        for (id, line) in [
+            (1, Line::READERS),
+            (2, Line::LISTS),
+            (3, Line::LISTS),
+            (4, Line::ZSETS),
+            (5, Line::READERS),
+            (6, g),
+            (7, g),
+        ] {
+            w.register(&key(), id, line, false).unwrap();
+        }
+        assert!(w.first(b"k", 2, Line::LISTS) && !w.first(b"k", 3, Line::LISTS));
+        assert!(w.first(b"k", 4, Line::ZSETS) && w.first(b"k", 6, g) && !w.first(b"k", 9, g));
+        assert!(w.first(b"k", 9, Line::group(b"other")));
+        w.wake(&key());
+        let all: Vec<u64> = (1..=7).filter(|id| woken(*id)).collect();
+        assert_eq!(all, [1, 2, 4, 5, 6]);
+        for id in all {
+            let seen = w.asked(id);
+            w.tried(id, seen);
+        }
+        w.unregister(&key(), 1, false);
+        assert!((2..=7).all(|id| !woken(id)));
+        w.unregister(&key(), 2, false);
+        assert!(woken(3) && [4, 5, 6, 7].into_iter().all(|id| !woken(id)));
+        for id in 3..=7 {
+            w.unregister(&key(), id, false);
+        }
+        assert!(w.lock().queues.is_empty() && w.lock().behind.is_empty() && w.none());
+        w.settle();
+    }
+
+    /// Many producers and many consumers of one queue: what a wake-up costs does not grow with both.
+    #[test]
+    fn many_writers_and_clients_of_one_queue() {
+        let w = Waiters::default();
+        let key = vec![b"k".to_vec()];
+        const N: u64 = 2000;
+        for id in 1..=N {
+            w.register(&key, id, Line::LISTS, false).unwrap();
+        }
+        let t = Instant::now();
+        for _ in 0..N {
+            // (each time another writer)
+            TOKEN.with(|t| t.set(0));
+            w.wake(&key);
+        }
+        for id in 1..=N {
+            w.unregister(&key, id, false);
+        }
+        TOKEN.with(|t| t.set(0));
+        assert!(w.lock().behind.is_empty() && w.none());
+        assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     }
 }

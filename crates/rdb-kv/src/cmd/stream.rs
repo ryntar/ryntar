@@ -20,6 +20,12 @@ fn entry(id: Sid, f: Option<&[u8]>) -> Reply {
     }
 }
 
+/// The bytes [`entry`] takes in memory, without making it.
+fn entry_mem(id: Sid, f: &[u8]) -> usize {
+    const EACH: usize = std::mem::size_of::<Reply>() + 16;
+    3 * EACH - 32 + id.fmt().len() + crate::stream::items(f).map(|x| EACH + x.len()).sum::<usize>()
+}
+
 fn num(n: impl ToString) -> Bytes {
     n.to_string().into_bytes()
 }
@@ -471,6 +477,12 @@ fn nogroup(key: &[u8], g: &[u8], cmd: &str) -> Reply {
     ))
 }
 
+/// The group of an `XREADGROUP`.
+pub fn group_of(a: &[Bytes]) -> &[u8] {
+    let i = a.iter().position(|w| super::eq(w, "group"));
+    i.and_then(|i| a.get(i + 1)).map_or(b"", |g| g)
+}
+
 pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let o = match read_opts(a, true) {
         Ok(o) => o,
@@ -504,7 +516,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut room = super::Room::new();
     let mut recs: Vec<Vec<Bytes>> = Vec::new();
     let mut new_consumers: Vec<Bytes> = Vec::new();
-    let woken = c.fx.woken.len();
+
     /// What is given to the consumer from one stream.
     struct Part {
         key: usize,
@@ -529,7 +541,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             let first = recs.len();
             for key in from..to {
                 let (k, want) = (&keys[key], &wants[key]);
-                if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client)) {
+                if want.is_none() && !(c.no_block || c.kv.blk.first(k, c.client, crate::block::Line::group(&g))) {
                     continue;
                 }
                 let Some(crate::types::Value::Stream(st)) = c.peek(k).map(|e| &*e.val) else {
@@ -677,10 +689,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
     for k in &new_consumers {
         c.notify(note::STREAM, "xgroup-createconsumer", k);
     }
-    // (nothing changed: the clients that wait, this one too, need not look again)
-    if recs.is_empty() && out.is_empty() {
-        c.fx.woken.truncate(woken);
-    }
+
     c.custom_journal = true;
     c.fx.journal.extend(recs);
     let history = wants.iter().any(|w| w.is_some());
@@ -1090,8 +1099,13 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match c.stream_of(key) {
         // (before anything changes)
         Ok(Some(st)) if st.groups.contains_key(gname) => {
-            for id in ids.iter().filter(|_| !justid) {
-                let size = st.entries.get(id).map_or(0, |f| entry(*id, Some(&f[..])).mem());
+            // (of those that are claimed: another may be as large as it likes)
+            let claimed = |id: &&Sid| match st.groups[gname].pel.get(id) {
+                Some(p) => min_idle == 0 || now - p.time >= min_idle,
+                None => force,
+            };
+            for id in ids.iter().filter(|_| !justid).filter(claimed) {
+                let size = st.entries.get(id).map_or(0, |f| entry_mem(*id, &f));
                 if let Err(e) = room.take(size) {
                     return e;
                 }
@@ -1102,7 +1116,7 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     }
     crate::refuse::room(takes);
-    let Ok(Some(st)) = c.stream_mut(key, false) else {
+    let Some(crate::types::Value::Stream(st)) = c.quiet_mut(key) else {
         return nogroup(key, gname, "");
     };
     let st: &mut Stream = st;
@@ -1172,6 +1186,10 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         });
     }
     st.groups[gi] = g;
+    // (nothing claimed: when the consumer was last seen is no change of the key)
+    if !recs.is_empty() {
+        c.touch(key);
+    }
     if created {
         c.notify(note::STREAM, "xgroup-createconsumer", key);
     }
@@ -1243,31 +1261,33 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     while attempts > 0 && budget > 0 {
         let Some((&id, p)) = it.next() else { break };
         attempts -= 1;
-        let there = st.entries.get(&id);
-        // (as many as fit; the next call goes on from there)
-        let size = there.as_ref().map_or(0, |f| entry(id, Some(&f[..])).mem());
-        if !justid && room.take(size).is_err() && !out.is_empty() {
-            left = Some(id);
-            break;
-        }
-        let Some(f) = there else {
+        if !st.entries.contains_key(&id) {
             recs.push(vec![b"XACK".to_vec(), key.clone(), gname.clone(), id.fmt()]);
             deleted.push(Reply::Bulk(id.fmt()));
             found.push((id, None));
             budget -= 1;
             continue;
-        };
+        }
         if min_idle > 0 && now - p.time < min_idle {
             continue;
         }
+        let claimed = if justid {
+            Reply::Bulk(id.fmt())
+        } else {
+            // (only what is claimed is read: it may be large, and in a file)
+            let f = st.entries.get(&id);
+            // (as many as fit; the next call goes on from there)
+            let size = f.as_ref().map_or(0, |f| entry_mem(id, f));
+            if room.take(size).is_err() && !out.is_empty() {
+                left = Some(id);
+                break;
+            }
+            entry(id, f.as_deref())
+        };
         let count = if justid { p.count } else { p.count + 1 };
         pending_record(&mut recs, [key, gname, cons], id, now, count);
         found.push((id, Some(count)));
-        out.push(if justid {
-            Reply::Bulk(id.fmt())
-        } else {
-            entry(id, Some(&f[..]))
-        });
+        out.push(claimed);
         budget -= 1;
     }
     let next = left.or(it.peek().map(|(i, _)| **i)).unwrap_or(Sid::MIN);
@@ -1275,7 +1295,12 @@ pub fn xautoclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
     crate::refuse::records(&recs);
     crate::refuse::room(found.len() * PENDING);
     c.fx.journal.reserve(recs.len());
-    let Ok(Some(st)) = c.stream_mut(key, false) else {
+    // (nothing claimed: when the consumer was last seen is no change of the key)
+    let v = match recs.is_empty() {
+        true => c.quiet_mut(key),
+        false => c.get_mut(key),
+    };
+    let Some(crate::types::Value::Stream(st)) = v else {
         return nogroup(key, gname, "");
     };
     let Some(g) = st.groups.get_mut(gname) else {

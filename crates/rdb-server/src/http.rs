@@ -188,7 +188,9 @@ impl Default for Limits {
             max_inflight: 64,
             max_queue: 1000,
             queue_timeout: Duration::from_secs(30),
-            idle_timeout: Duration::from_secs(300),
+            // (Elasticsearch never closes one: a client that was busy elsewhere for some minutes finds its connection. Where
+            // connections run short the idle ones go after `CROWDED_IDLE`)
+            idle_timeout: Duration::from_secs(3600),
             max_connections: 4096,
             header_timeout: Duration::from_secs(30),
             body_timeout: Duration::from_secs(30),

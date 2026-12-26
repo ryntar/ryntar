@@ -797,6 +797,12 @@ pub fn names_many(expr: &str) -> bool {
     expr.split(',').any(|p| p == "_all" || p.contains('*'))
 }
 
+/// Whether an expression that nothing answers to is no error: it has a wildcard, or the request takes names that are not
+/// there (`ignore_unavailable`).
+pub fn may_name_nothing(expr: &str) -> bool {
+    names_many(expr) || crate::ixopts::now().ignore_unavailable
+}
+
 /// Refuses a destructive index expression that does not name its targets explicitly.
 pub fn check_destructive(expr: &str) -> crate::error::EsResult<()> {
     let wild = expr
