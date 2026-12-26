@@ -8528,8 +8528,10 @@ mod tests {
     fn a_vector_of_another_width_stays_in_the_source() {
         let made = [2, 3].map(|dims| {
             let (index, dir) = plain_index(&format!("width{dims}"));
-            let v = serde_json::json!({"properties": {"v": {"type": "dense_vector", "dims": dims}}});
-            index.put_mapping(&v).expect("mapping");
+            let v = serde_json::json!({"type": "dense_vector", "dims": dims, "similarity": "l2_norm"});
+            index
+                .put_mapping(&serde_json::json!({"properties": {"v": v}}))
+                .expect("mapping");
             (index, dir)
         });
         let docs = ["{\"v\":[1.0,2.0]}", "{\"v\":[1.0,2.0,3.0]}"];

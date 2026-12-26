@@ -495,7 +495,7 @@ pub(crate) fn break_ties(body: &mut J) {
     // (one that goes on after as many values as it had sorts has none: so a client of an older version asks)
     let after = after.unwrap_or(0) == all.iter().map(|s| s.as_object().map_or(1, |o| o.len())).sum::<usize>();
     let last = all.last().and_then(|s| match s {
-        J::Object(o) => o.keys().last().map(String::as_str),
+        J::Object(o) => o.keys().next_back().map(String::as_str),
         s => s.as_str(),
     });
     if !after && !matches!(last, None | Some("_shard_doc")) {
@@ -2012,7 +2012,7 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                 }
             };
             let v = bind.prog.eval(&sc.params, &bind.row(row, score));
-            match v.map(|v| if sc.string { v } else { v.as_double() }) {
+            match v.map(|v| if sc.string { v } else { v.into_double() }) {
                 Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
                 Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
                 Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),

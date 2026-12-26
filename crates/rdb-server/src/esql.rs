@@ -2316,10 +2316,8 @@ fn call(f: Fun, a: &[V], w: &mut Warnings) -> V {
                 false => (i32::MIN as f64..=i32::MAX as f64).contains(&d),
             };
             let number = |d: f64| {
-                Some(java_round(d))
-                    .filter(|_| within(d))
-                    .filter(|r| within(*r))
-                    .map(|r| r as i64)
+                let r = java_round(d);
+                (within(d) && within(r)).then_some(r as i64)
             };
             let v = match &a[0] {
                 V::I(i) => Some(*i),

@@ -944,7 +944,7 @@ pub(crate) fn parse_inner(v: &J) -> EsResult<Q> {
 
 /// `_name` of a query: at the top of its body, or inside the object of its single field.
 fn query_name(body: &J) -> Option<String> {
-    let text = |n: &J| Some(json_text(n)).filter(|_| !n.is_null());
+    let text = |n: &J| (!n.is_null()).then(|| json_text(n));
     let o = body.as_object()?;
     if let Some(n) = o.get("_name") {
         return text(n);

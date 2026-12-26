@@ -1364,7 +1364,7 @@ impl Val {
     }
 
     /// The same with a `long` as a double, for what is one in Elasticsearch: a score, the number a sort goes by.
-    pub fn as_double(self) -> Val {
+    pub fn into_double(self) -> Val {
         self.number().map_or(self, Val::Num)
     }
 
@@ -1398,9 +1398,9 @@ fn long_op(op: Op, x: &Val, y: &Val) -> Option<EsResult<Val>> {
     if !matches!((x, y), (Val::Int(_), _) | (_, Val::Int(_))) {
         return None;
     }
-    let as_doubles = || Some(ev_numbers(op, x.number()?, y.number()?));
+    let doubles = || Some(ev_numbers(op, x.number()?, y.number()?));
     let (Some(a), Some(b)) = (x.whole(), y.whole()) else {
-        return as_doubles();
+        return doubles();
     };
     Some(Ok(match op {
         Op::Add => Val::long(a.wrapping_add(b)),
@@ -1408,7 +1408,7 @@ fn long_op(op: Op, x: &Val, y: &Val) -> Option<EsResult<Val>> {
         Op::Mul => Val::long(a.wrapping_mul(b)),
         Op::Rem if b != 0 => Val::long(a.wrapping_rem(b)),
         // (a quotient of integers is one by the call around it, see `INTEGER`)
-        Op::Div | Op::Rem | Op::And | Op::Or => return as_doubles(),
+        Op::Div | Op::Rem | Op::And | Op::Or => return doubles(),
         Op::Eq => Val::Bool(a == b),
         Op::Ne => Val::Bool(a != b),
         Op::Lt => Val::Bool(a < b),
@@ -1861,7 +1861,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::DocOr0(f) => match doc.value(f)? {
             Val::Null => Val::Num(0.0),
             // (the language `expression` has doubles only)
-            v => v.as_double(),
+            v => v.into_double(),
         },
         E::DocList(_) => {
             return Err(EsError::new(

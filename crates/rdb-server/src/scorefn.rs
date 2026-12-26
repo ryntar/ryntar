@@ -674,7 +674,7 @@ impl Bound<'_> {
                     || binding.prog.eval(&s.params, &binding.row(row, query_score)),
                     |x| Ok(Val::Num(x)),
                 )?
-                .as_double()
+                .into_double()
             {
                 Val::Num(x) if x < 0.0 => {
                     return Err(EsError::illegal(format!(
@@ -1079,7 +1079,7 @@ pub fn eval_script_score(
                     || binding.prog.eval(&script.params, &binding.row(row, qs)),
                     |x| Ok(Val::Num(x)),
                 )?
-                .as_double()
+                .into_double()
             {
                 Val::Num(x) => x,
                 other => {
