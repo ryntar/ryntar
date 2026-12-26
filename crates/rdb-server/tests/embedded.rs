@@ -1289,3 +1289,34 @@ fn a_file_that_cannot_be_read_closes_its_index_only() {
     assert_eq!(v["status"], "red", "{v}");
     server.shutdown().unwrap();
 }
+
+/// A server that ends does not close its data under the searches nobody waits for, also those that were deleted.
+#[test]
+fn a_shutdown_waits_for_async_searches() {
+    let _one = alone();
+    let dir = Dir::new("asyncend");
+    let server = Server::builder(config(&dir.0)).start().expect("start");
+    let docs: String = (0..20_000)
+        .map(|n| format!("{{\"index\":{{}}}}\n{{\"n\":{n}}}\n"))
+        .collect();
+    let (st, r) = call(&server, None, "POST", "/d/_bulk?refresh=true", &docs);
+    assert_eq!((st, &r["errors"]), (200, &json!(false)));
+    let source = "double x = doc['n'].value; for (int i = 0; i < 500; i++) { x += i % 7; } return x;";
+    let slow = json!({"sort": {"_script": {"type": "number", "script": {"source": source}}}});
+    let begin = || {
+        let path = "/d/_async_search?wait_for_completion_timeout=1ms";
+        let (st, r) = call(&server, None, "POST", path, &slow.to_string());
+        assert_eq!((st, &r["is_running"]), (200, &json!(true)), "{r}");
+        r["id"].as_str().unwrap().to_string()
+    };
+    let deleted = begin();
+    begin();
+    assert_eq!(
+        call(&server, None, "DELETE", &format!("/_async_search/{deleted}"), "").0,
+        200
+    );
+    server.shutdown().expect("a clean end");
+    let server = Server::builder(config(&dir.0)).start().expect("start again");
+    assert_eq!(call(&server, None, "GET", "/d/_count", "").1["count"], 20_000);
+    server.shutdown().expect("a clean end");
+}

@@ -5,7 +5,7 @@
 //! it in an index). The id names the node, so any node of the cluster answers for it.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -50,6 +50,31 @@ struct Job {
 }
 
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The threads at work, also those whose search was deleted meanwhile.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// One of [`RUNNING`], while it lives.
+struct Running;
+
+impl Running {
+    fn begin() -> Option<Running> {
+        let more = |n: usize| (n < MOST_RUNNING).then_some(n + 1);
+        let had = RUNNING.try_update(Ordering::SeqCst, Ordering::SeqCst, more);
+        had.is_ok().then_some(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many are at work: a server that ends waits for them, they read its data.
+pub(crate) fn running() -> usize {
+    RUNNING.load(Ordering::SeqCst)
+}
 
 fn jobs() -> rdb_common::sync::MutexGuard<'static, HashMap<String, Arc<Job>>> {
     JOBS.lock().unwrap_or_else(|p| p.into_inner())
@@ -323,20 +348,20 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     });
     let own = format!("{}:{}", crate::util::uuid(), srv.node_name_of_ids());
     let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
-    {
-        let mut all = jobs();
-        if all.values().filter(|j| j.done().is_none()).count() >= MOST_RUNNING {
-            return Err(EsError::new(
-                429,
-                "es_rejected_execution_exception",
-                format!("rejected execution of an async search: {MOST_RUNNING} are running"),
-            ));
-        }
-        all.insert(id.clone(), job.clone());
-    }
+    let Some(running) = Running::begin() else {
+        return Err(EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!("rejected execution of an async search: {MOST_RUNNING} are running"),
+        ));
+    };
+    jobs().insert(id.clone(), job.clone());
     let caller = crate::scope::current();
     let j = job.clone();
     let run = move || {
+        // (dropped last: until then it holds the server)
+        let _running = running;
+        let srv = srv;
         let _scope = crate::scope::enter(caller);
         // (a search looks whether its client is still there: here, whether it was deleted)
         let c = j.clone();
