@@ -173,7 +173,7 @@ pub(super) fn lex(src: &str) -> EsResult<Vec<Lx>> {
                     i = end;
                 } else if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'*' | b'@') {
                     star |= c == b'*';
-                    text.push(c as char);
+                    text.push(if c == b'*' { STAR } else { c as char });
                     i += 1;
                 } else {
                     break;
@@ -385,7 +385,11 @@ pub(super) struct Order {
 }
 
 /// A name or a pattern of names, and where it stands.
+/// (what stands for any characters in it is [`STAR`]: a `*` in backquotes is one of the name)
 pub(super) type Named = (String, usize);
+
+/// The wildcard of a pattern of names.
+pub(super) const STAR: char = '\u{1}';
 
 #[derive(Clone, Debug)]
 pub(super) enum Cmd {
@@ -985,7 +989,7 @@ impl<'a> Parser<'a> {
             "keep" => Ok(Cmd::Keep(self.patterns()?)),
             "drop" => {
                 let names = self.patterns()?;
-                match names.iter().find(|n| n.0 == "*") {
+                match names.iter().find(|n| n.0 == "\u{1}") {
                     Some((_, at)) => Err(parsing(self.src, *at, "Removing all fields is not allowed [*]")),
                     None => Ok(Cmd::Drop(names)),
                 }
@@ -999,14 +1003,13 @@ impl<'a> Parser<'a> {
                         return Err(self.unexpected("{'.', 'as'}"));
                     }
                     let second = self.pattern()?;
-                    for n in [&first, &second] {
-                        if n.0.contains('*') {
-                            return Err(parsing(
-                                self.src,
-                                n.1,
-                                format!("Using wildcards [*] in RENAME is not allowed [{}]", n.0),
-                            ));
-                        }
+                    if first.0.contains(STAR) || second.0.contains(STAR) {
+                        let clause = self.src[first.1..self.toks[self.i - 1].end].to_string();
+                        return Err(parsing(
+                            self.src,
+                            first.1,
+                            format!("Using wildcards [*] in RENAME is not allowed [{clause}]"),
+                        ));
                     }
                     all.push(if as_new { (first, second) } else { (second, first) });
                     if !self.eat_sym(",") {
@@ -1017,6 +1020,9 @@ impl<'a> Parser<'a> {
             }
             "mv_expand" => {
                 let (name, at) = self.pattern()?;
+                if let Some(star) = name.find(STAR) {
+                    return Err(parsing(self.src, at + star, "token recognition error at: '*'"));
+                }
                 Ok(Cmd::MvExpand(name, at))
             }
             "dissect" => {
@@ -1179,7 +1185,8 @@ impl<'a> Parser<'a> {
                 Tok::Pattern(s, _) => name.push_str(&s),
                 Tok::Ident(s) | Tok::Quoted(s) => name.push_str(&s),
                 Tok::Param(which, two) => match self.given(&which, l.at)? {
-                    Given::Identifier(s) | Given::Pattern(s) => name.push_str(&s),
+                    Given::Pattern(s) => name.push_str(&s.replace('*', "\u{1}")),
+                    Given::Identifier(s) => name.push_str(&s),
                     Given::Value(V::S(s), _) if two => name.push_str(&s),
                     Given::Value(v, _) => {
                         return Err(parsing(
@@ -1266,7 +1273,8 @@ impl<'a> Parser<'a> {
                     }
                     name.push_str(&s);
                 }
-                Tok::Quoted(s) | Tok::Pattern(s, _) => name.push_str(&s),
+                Tok::Quoted(s) => name.push_str(&s),
+                Tok::Pattern(s, _) => name.push_str(&s.replace(STAR, "*")),
                 Tok::Param(which, two) => match self.given(&which, l.at)? {
                     Given::Identifier(s) => name.push_str(&s),
                     Given::Value(V::S(s), _) if two => name.push_str(&s),

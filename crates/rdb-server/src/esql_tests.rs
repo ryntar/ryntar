@@ -264,3 +264,83 @@ fn an_operator_with_nothing_before_it_is_a_character() {
         assert_eq!(r["hits"]["total"]["value"], 1, "{pattern}");
     }
 }
+
+/// A star in backquotes is a character of the name, outside of them it stands for any.
+#[test]
+fn a_quoted_star_is_no_wildcard() {
+    let s = crate::oracle::server();
+    let two = "ROW a = 1 | EVAL `V*` = 2, V2 = 3";
+    for (end, want) in [
+        ("KEEP `V*`", json!([[2]])),
+        ("KEEP V*", json!([[2, 3]])),
+        ("KEEP `V*`*", json!([[2]])),
+        ("DROP `V*`", json!([[1, 3]])),
+        ("STATS COUNT(*) | RENAME `COUNT(*)` AS `n*` | KEEP `n*`", json!([[1]])),
+    ] {
+        assert_eq!(esql(&s, &format!("{two} | {end}")), Ok(want), "{end}");
+    }
+    for (end, why) in [
+        ("KEEP `x*`", "Unknown column [x*]"),
+        ("KEEP x*", "No matches found for pattern [x*]"),
+        ("DROP `*`", "Unknown column [*]"),
+        (
+            "RENAME a* AS b",
+            "Using wildcards [*] in RENAME is not allowed [a* AS b]",
+        ),
+        ("MV_EXPAND a*", "token recognition error at: '*'"),
+    ] {
+        let e = esql(&s, &format!("ROW a = 1 | {end}")).unwrap_err();
+        assert!(e.ends_with(why), "{end}: {e}");
+    }
+}
+
+/// A text with a keyword under it is read from the doc values of that one, unless it leaves out a value: recorded from
+/// Elasticsearch 9.5.7.
+#[test]
+fn texts_are_read_from_the_keyword_under_them() {
+    let s = crate::oracle::server();
+    let kinds = [
+        ("t1", json!({"type": "keyword"}), json!(["A", "B", "a", "z"])),
+        ("t2", json!({"type": "keyword", "ignore_above": 256}), json!(["B", "a"])),
+        (
+            "t3",
+            json!({"type": "keyword", "doc_values": false}),
+            json!(["B", "a", "B"]),
+        ),
+        ("t4", json!({"type": "keyword", "index": false}), json!(["B", "a"])),
+        (
+            "t6",
+            json!({"type": "keyword", "null_value": "N"}),
+            json!(["B", "N", "a"]),
+        ),
+        ("t7", json!({"type": "keyword", "ignore_above": 1}), json!(["B", "a"])),
+    ];
+    let mut fields = serde_json::Map::new();
+    let mut doc = serde_json::Map::new();
+    for (name, k, _) in &kinds {
+        fields.insert(name.to_string(), json!({"type": "text", "fields": {"k": k}}));
+        doc.insert(name.to_string(), json!(["B", "a", "B"]));
+    }
+    fields.insert(
+        "t5".into(),
+        json!({"type": "text", "store": true, "fields": {"k": {"type": "keyword"}}}),
+    );
+    doc.insert("t5".into(), json!(["B", "a", "B"]));
+    doc.insert("t6".into(), json!(["B", null, "a", "B"]));
+    fields.insert("more".into(), json!({"type": "text", "copy_to": "t1"}));
+    doc.insert("more".into(), json!(["z", "A"]));
+    good(&s, "PUT /t", &json!({"mappings": {"properties": fields}}).to_string());
+    good(&s, "PUT /t/_doc/1?refresh=true", &J::Object(doc).to_string());
+    for (name, _, want) in &kinds {
+        assert_eq!(
+            esql(&s, &format!("FROM t | KEEP {name}")),
+            Ok(json!([[want]])),
+            "{name}"
+        );
+    }
+    assert_eq!(esql(&s, "FROM t | KEEP t5"), Ok(json!([[["B", "a", "B"]]])));
+    assert_eq!(esql(&s, "FROM t | STATS COUNT(t2)"), Ok(json!([[2]])));
+    let long = json!({"t7": ["Bbbbbbb", "a", "B"]}).to_string();
+    good(&s, "PUT /t/_doc/1?refresh=true", &long);
+    assert_eq!(esql(&s, "FROM t | KEEP t7"), Ok(json!([[["Bbbbbbb", "a", "B"]]])));
+}

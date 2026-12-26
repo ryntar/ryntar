@@ -24,7 +24,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::Index;
 
 use agg::{is_aggregate, kahan, Agg, AggKind, AggState};
-use parse::{Ast, Cmd, Field, Node, Params, Parser};
+use parse::{Ast, Cmd, Field, Node, Params, Parser, STAR};
 
 /// The `LIMIT` Elasticsearch adds to a query without one, and the largest it accepts.
 const DEFAULT_LIMIT: usize = 1000;
@@ -4326,7 +4326,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                 let mut place: Vec<Option<(u8, usize)>> = vec![None; s.cols.len()];
                 let by_name = Names::of(&s.cols);
                 // (the first one that is not there is told of)
-                if let Some((n, at)) = names.iter().find(|(n, _)| !n.contains('*') && !by_name.has(n)) {
+                if let Some((n, at)) = names.iter().find(|(n, _)| !n.contains(STAR) && !by_name.has(n)) {
                     return Err(verification(src, *at, unknown_column(n, &s.cols)));
                 }
                 let last: HashMap<&str, usize> = names.iter().enumerate().map(|(k, (n, _))| (n.as_str(), k)).collect();
@@ -4335,8 +4335,8 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                         continue;
                     }
                     let rank = match n.as_str() {
-                        "*" => 2,
-                        n if n.contains('*') => 1,
+                        "\u{1}" => 2,
+                        n if n.contains(STAR) => 1,
                         _ => 0,
                     };
                     let put = |i: usize| {
@@ -4344,7 +4344,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                             place[i] = Some((rank, k));
                         }
                     };
-                    if !by_name.each(n, put)? && n != "*" {
+                    if !by_name.each(n, put)? && n != "\u{1}" {
                         return Err(no_match(src, *at, n));
                     }
                 }
@@ -4361,7 +4361,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                         continue;
                     }
                     if !by_name.each(n, |i| dropped[i] = true)? {
-                        return Err(match n.contains('*') {
+                        return Err(match n.contains(STAR) {
                             true => no_match(src, *at, n),
                             false => verification(src, *at, unknown_column(n, &s.cols)),
                         });
@@ -4494,7 +4494,11 @@ fn missing_of(renamed: &Missing, missing: &Missing, name: &str) -> Option<Lacks>
 }
 
 fn no_match(src: &str, at: usize, pattern: &str) -> EsError {
-    verification(src, at, format!("No matches found for pattern [{pattern}]"))
+    verification(
+        src,
+        at,
+        format!("No matches found for pattern [{}]", pattern.replace(STAR, "*")),
+    )
 }
 
 impl Planning {
@@ -4548,7 +4552,7 @@ impl Names {
     fn each(&self, pattern: &str, mut f: impl FnMut(usize)) -> EsResult<bool> {
         /// About a second of comparing.
         const MOST: usize = 1 << 30;
-        let Some(star) = pattern.find('*') else {
+        let Some(star) = pattern.find(STAR) else {
             let found = self.by.get(pattern);
             found.into_iter().flatten().for_each(|&i| f(i));
             return Ok(found.is_some());
@@ -4574,10 +4578,10 @@ impl Names {
 }
 
 fn wildcard(pattern: &str, name: &str) -> bool {
-    if !pattern.contains('*') {
+    if !pattern.contains(STAR) {
         return pattern == name;
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
+    let parts: Vec<&str> = pattern.split(STAR).collect();
     let mut rest = name;
     for (i, part) in parts.iter().enumerate() {
         if i == 0 {
@@ -5050,6 +5054,34 @@ fn ip_of(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("'{s}' is not an IP string literal."))
 }
 
+/// The keyword of a `text` field that has all its values, which Elasticsearch reads instead, and the length from which
+/// it leaves values out.
+fn keyword_under<'a>(
+    m: &'a crate::mapping::Mapping,
+    f: &crate::mapping::FieldDef,
+) -> Option<(&'a crate::mapping::FieldDef, usize)> {
+    let is = |f: &crate::mapping::FieldDef, k: &str, default: bool| {
+        let v = f.extra.get(k).map(|v| v == &J::Bool(true) || v == "true");
+        v.unwrap_or(default)
+    };
+    if is(f, "store", false) {
+        return None;
+    }
+    let start = format!("{}.", f.path);
+    let subs = m
+        .fields
+        .range(start.clone()..)
+        .take_while(|(n, _)| n.starts_with(&start));
+    let mut subs = subs
+        .map(|(_, k)| k)
+        .filter(|k| k.source_path == f.path && k.type_name() == "keyword");
+    let k = subs.find(|k| k.normalizer.is_none() && (is(k, "doc_values", true) || is(k, "store", false)))?;
+    let crate::mapping::FType::Keyword { ignore_above } = &k.ty else {
+        return None;
+    };
+    is(k, "doc_values", true).then_some((k, ignore_above.unwrap_or(usize::MAX)))
+}
+
 /// The values of a field in a document as the index has them: with `null_value`, `copy_to` and the parent of a
 /// multi-field, after the normalizer, in the precision of its type, and several of them in the order of doc values.
 fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> EsResult<V> {
@@ -5087,8 +5119,20 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         return Ok(V::many(out));
     }
     let format = ty.instant().then_some("epoch_millis");
-    // (a text has no doc values: the words as they were written)
-    let vals = crate::present::values(r, f, src, format, ty != Ty::Text);
+    // (a text has no doc values: those of a keyword under it, unless it leaves one out, or the words as written)
+    let vals = match keyword_under(r.mapping, f).filter(|_| ty == Ty::Text) {
+        Some((k, longest)) => {
+            let long = |v: &&J| {
+                v.as_str()
+                    .is_some_and(|s| s.len() > longest && s.encode_utf16().count() > longest)
+            };
+            match longest < usize::MAX && written().iter().any(long) {
+                true => crate::present::values(r, f, src, format, false),
+                false => crate::present::values(r, k, src, format, true),
+            }
+        }
+        None => crate::present::values(r, f, src, format, ty != Ty::Text),
+    };
     let whole = |v: &J| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
     let one = |v: J| -> Option<V> {
         Some(match (ty, v) {
