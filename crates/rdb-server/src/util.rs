@@ -437,9 +437,11 @@ pub fn in_time() {
     }
     LOOKED.set(Some(now));
     if crate::memgov::may_raise() && rdb_common::holders::is_over_at(client) {
+        // (whoever keeps the error of one row and goes on to the next one gets it there at once)
+        LOOKED.set(None);
         crate::memgov::raise(EsError::new(
             400,
-            "task_cancelled_exception",
+            crate::memgov::CANCELLED,
             "task cancelled [the client is gone or has cancelled it]",
         ));
     }

@@ -3766,7 +3766,7 @@ impl<'a> Exec<'a> {
         }
         // (nobody waits for the answer any more; it is a question to the system)
         if self.pushed.is_multiple_of(4096) && rdb_common::holders::is_over() {
-            let e = EsError::new(400, "task_cancelled_exception", "the client of the query is gone");
+            let e = EsError::new(400, crate::memgov::CANCELLED, "the client of the query is gone");
             (self.done, self.refused) = (true, Some(e));
             return;
         }

@@ -1209,11 +1209,30 @@ pub fn raise(e: EsError) -> ! {
     std::panic::resume_unwind(e)
 }
 
-/// Runs a request or a part of it: what [`raise`] sent up is its error.
+/// What ends a search whose client is gone ([`crate::util::in_time`]).
+pub const CANCELLED: &str = "task_cancelled_exception";
+
+thread_local! {
+    /// The [`guarded`] parts this thread is in, one within another.
+    static GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs a request or a part of it: what [`raise`] sent up is its error. (That nobody waits for the request any more is one
+/// of the whole: a part, as the script of one row, does not keep it.)
 pub fn guarded<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            GUARDS.set(self.0);
+        }
+    }
+    let back = Back(GUARDS.replace(GUARDS.get() + 1));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    drop(back);
+    match r {
         Ok(r) => r,
         Err(p) => match raised(p) {
+            Ok(e) if GUARDS.get() > 0 && e.typ == CANCELLED && may_raise() => raise(e),
             Ok(e) => Err(e),
             Err(p) => std::panic::resume_unwind(p),
         },
@@ -1556,6 +1575,28 @@ fn charged(current: usize, stat: &str) -> usize {
 mod tests {
     use super::*;
     const MB: usize = 1 << 20;
+
+    #[test]
+    fn a_part_does_not_keep_that_the_request_is_cancelled() {
+        let rows = |typ: &'static str| {
+            let mut seen = 0;
+            let r = guarded(|| {
+                stoppable(|| {
+                    for _ in 0..3 {
+                        seen += 1;
+                        let _ = guarded(|| -> EsResult<()> { stoppable(|| raise(EsError::new(400, typ, "x"))) });
+                    }
+                    Ok(())
+                })
+            });
+            (seen, r.err().map(|e| e.typ))
+        };
+        assert_eq!(rows(CANCELLED), (1, Some(CANCELLED.into())));
+        assert_eq!(rows("script_exception"), (3, None));
+        // (with nothing around it, it is an error like another)
+        let alone = guarded(|| -> EsResult<()> { stoppable(|| raise(EsError::new(400, CANCELLED, "x"))) });
+        assert_eq!(alone.unwrap_err().typ, CANCELLED);
+    }
 
     #[test]
     fn what_a_thread_took_is_counted_when_it_ends() {
