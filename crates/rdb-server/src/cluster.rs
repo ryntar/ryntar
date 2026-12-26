@@ -1530,8 +1530,9 @@ impl Node {
         }
     }
 
-    fn post_bin(&self, addr: &str, path: &str, body: &J) -> EsResult<Vec<u8>> {
-        match self.req(addr, path).send_string(&body.to_string()) {
+    fn post_bin<T: Serialize>(&self, addr: &str, path: &str, body: &T) -> EsResult<Vec<u8>> {
+        let text = crate::api::guarded_reading(|| serde_json::to_string(body).map_err(err500))?;
+        match self.req(addr, path).send_string(&text) {
             Ok(r) => bytes_of(r),
             Err(ureq::Error::Status(code, resp)) => {
                 let v: J = crate::util::read_deep(resp.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
@@ -4148,8 +4149,8 @@ impl Node {
     }
 
     /// The next rows of a shard for ES|QL, from the snapshot of its context.
-    fn shard_rows(&self, b: &J) -> EsResult<crate::esql::Page> {
-        let id = b["ctx"].as_str().unwrap_or("");
+    fn shard_rows(&self, ask: &AskedRows) -> EsResult<crate::esql::Page> {
+        let id = ask.ctx;
         let (index, shard, snap, rows) = {
             let mut m = self.ctxs.lock().map_err(err500)?;
             let x = m.touch(id, None).filter(|x| !x.index.is_closed()).ok_or_else(|| {
@@ -4161,16 +4162,20 @@ impl Node {
             })?;
             (x.index.clone(), x.shard, x.snap.clone(), x.rows.clone())
         };
-        let after = b["after"].as_u64().unwrap_or(0);
-        let most = b["most"].as_u64().unwrap_or(1) as usize;
-        // (told by a node since 1.4)
-        let limit = b["bytes"].as_u64().map_or(crate::esql::PAGE_BYTES, |n| n as usize);
-        let make = || crate::esql::Reader::asked(index, shard, snap, &b["asked"]);
-        rows.page(make, (after, most, limit))
+        let make = || crate::esql::Reader::asked(index, shard, snap, ask.asked);
+        rows.page(make, (ask.after, ask.most, ask.bytes))
     }
 
     fn shard_rows_wire(&self, b: &J) -> EsResult<Vec<u8>> {
-        bincode::serialize(&self.shard_rows(b)?).map_err(err500)
+        let ask = AskedRows {
+            ctx: b["ctx"].as_str().unwrap_or(""),
+            asked: &b["asked"],
+            after: b["after"].as_u64().unwrap_or(0),
+            most: b["most"].as_u64().unwrap_or(1) as usize,
+            // (told by a node since 1.4)
+            bytes: b["bytes"].as_u64().map_or(crate::esql::PAGE_BYTES, |n| n as usize),
+        };
+        bincode::serialize(&self.shard_rows(&ask)?).map_err(err500)
     }
 
     /// Releases the fetch-phase pins of a finished search.
@@ -7481,6 +7486,16 @@ fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<
     failed.map_or(Ok(out), Err)
 }
 
+/// What the node of a shard is asked for with `_internal/shard/rows`.
+#[derive(Serialize)]
+struct AskedRows<'a> {
+    ctx: &'a str,
+    asked: &'a J,
+    after: u64,
+    most: usize,
+    bytes: usize,
+}
+
 /// The shards of an ES|QL query, each held as it is on the node that reads it.
 pub(crate) struct ShardPages<'a> {
     pinned: Pinned<'a>,
@@ -7517,14 +7532,21 @@ impl ShardPages<'_> {
         let rs = &self.pinned.shards[i];
         let n = self.pinned.node;
         let (node, id) = rs.ctx.as_ref().ok_or_else(|| err500("a shard without a context"))?;
-        let body = json!({"ctx": id, "asked": self.asked, "after": after, "most": most, "bytes": limit});
+        // (what is asked is the same for every page and may be long: it is not copied)
+        let ask = AskedRows {
+            ctx: id,
+            asked: &self.asked,
+            after,
+            most,
+            bytes: limit,
+        };
         let page = match *node == n.conf.id {
-            true => crate::api::guarded_reading(|| reading_part(|| n.shard_rows(&body))),
+            true => crate::api::guarded_reading(|| reading_part(|| n.shard_rows(&ask))),
             false => {
                 let addr = n
                     .node_addr(node)
                     .ok_or_else(|| EsError::new(503, "node_not_connected_exception", format!("node [{node}] left")))?;
-                n.post_bin(&addr, "/_internal/shard/rows", &body)
+                n.post_bin(&addr, "/_internal/shard/rows", &ask)
                     .and_then(|b| crate::api::guarded_reading(|| bincode::deserialize(&b).map_err(err500)))
             }
         };

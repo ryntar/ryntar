@@ -2591,8 +2591,26 @@ const ATTACKS: &[Attack] = &[
         let app = |p: Value, r: Value| json!([{"application": "kibana-.kibana", "privileges": p, "resources": r}]);
         let long = "a*".repeat(t.n(4 << 20));
         // (made one at a time: they are in the memory of the server's process)
-        let bodies: &[&dyn Fn() -> Value] =
-            &[&|| asked(json!([{"names": names(20_000, "n"), "privileges": both}]), json!([]))];
+        let bodies: &[&dyn Fn() -> Value] = &[
+            &|| asked(json!([{"names": names(20_000, "n"), "privileges": both}]), json!([])),
+            &|| {
+                asked(
+                    json!([{"names": names(1_000_000, "n"), "privileges": ["read"]}]),
+                    json!([]),
+                )
+            },
+            &|| asked(json!([{"names": [long], "privileges": both}]), json!([])),
+            &|| {
+                asked(
+                    json!([{"names": ["a"], "privileges": names(90_000, "indices:a/")}]),
+                    json!([]),
+                )
+            },
+            &|| asked(json!([]), app(json!(["all"]), json!(names(90_000, "space:")))),
+            &|| asked(json!([]), app(json!(names(90_000, "p")), json!(["*"]))),
+            &|| asked(json!([]), app(json!(names(300, "p")), json!(names(300, "r")))),
+            &|| asked(json!([]), app(json!([long]), json!([long]))),
+        ];
         for body in bodies {
             t.json("POST", "/_security/user/_has_privileges", body());
         }

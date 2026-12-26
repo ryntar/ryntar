@@ -3395,6 +3395,9 @@ impl Forced {
     }
 }
 
+/// A row of a segment with its version and its sequence number.
+type NewerRow = (Arc<Seg>, u32, u64, u64);
+
 impl Index {
     /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
     pub(crate) fn query_budget(&self) -> Arc<rdb_common::mem::MemoryBudget> {
@@ -3862,8 +3865,7 @@ impl Index {
             ));
         };
         crate::memgov::check_search("<bulk>")?;
-        // An error that is raised from below (an analyzer that makes too much) ends here: callers hold the lock of a
-        // shard, which would stay poisoned.
+        // (an error that is raised from below ends here: an analyzer that makes too much)
         crate::api::guarded_reading(|| {
             let seen = self.mapping.generation();
             match self.parse_root(root) {
@@ -9015,6 +9017,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What this copy has in segments of its own and is newer than what the primary published goes back into the buffer,
+    /// once each, also what is written meanwhile. (Its sources were taken apart under the lock of the shard, where nothing
+    /// can be refused; tests end there.)
+    #[test]
+    fn a_manifest_leaves_what_is_newer() {
+        let (index, dir) = plain_index("newer");
+        for id in ["a", "b", "c", "b"] {
+            put_k(&index, id, "x");
+            index.refresh().expect("refresh");
+        }
+        index.delete_doc_cas("c", None, None).expect("delete");
+        put_k(&index, "d", "x");
+        rdb_common::thread::scope(|s| {
+            let more = s.spawn(|| {
+                for i in 0..200 {
+                    put_k(&index, &format!("m{i}"), "x");
+                    if i % 20 == 0 {
+                        index.refresh().expect("refresh");
+                    }
+                }
+            });
+            // (the first document was published and removed since)
+            index
+                .install_shared_segments(0, Vec::new(), 0, 1)
+                .expect("a manifest of nothing");
+            more.join().expect("the writer");
+        });
+        index.refresh().expect("refresh");
+        assert_eq!(index.doc_count(), 202);
+        drop(index);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Batches written out in another order than taken: of the versions of a document one row stays, the newest there is,
     /// for as long as the last version is buffered; the older ones used to stay beside it.
     #[test]
@@ -9710,6 +9745,68 @@ impl Index {
         Ok(())
     }
 
+    /// The rows of the shard that are not in the manifest being installed (of the segments `incoming`) and are newer
+    /// than it.
+    fn newer_rows(
+        &self,
+        sh: &Shard,
+        w: &ShardWrite,
+        incoming: &std::collections::HashSet<u64>,
+        upto: u64,
+    ) -> EsResult<Vec<NewerRow>> {
+        let mut local: Vec<Arc<Seg>> = w.flushed.iter().map(|s| s.seg.clone()).collect();
+        local.extend(
+            sh.snapshot()
+                .segs
+                .iter()
+                .filter(|s| !incoming.contains(&s.seg.id))
+                .map(|s| s.seg.clone()),
+        );
+        let in_keep: std::collections::HashSet<&str> = w
+            .pending
+            .iter()
+            .filter(|p| p.seq_no > upto)
+            .map(|p| p.id.as_str())
+            .collect();
+        let mut rows = Vec::new();
+        for seg in local {
+            // (of a segment that was merged away on the primary there is none: its ids are not looked at)
+            for (r, (version, seq_no)) in seg.idt.all_vers()?.into_iter().enumerate() {
+                if seq_no <= upto {
+                    continue;
+                }
+                let r = r as u32;
+                let id = seg.idt.id(r);
+                let live = matches!(sh.lookup(w, &id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), .. }) if s == seg.id && rr == r);
+                if live && !in_keep.contains(id.as_ref()) {
+                    rows.push((seg.clone(), r, version, seq_no));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    /// A row of a segment as a document of the buffer. (A copy with no room for it says so, and is made anew.)
+    fn stored_row(&self, (seg, r, version, seq_no): NewerRow) -> EsResult<PendingDoc> {
+        let (source, mut doc) = crate::api::guarded_reading(|| {
+            let source = seg.source(r)?;
+            let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
+            Ok((source, self.parse_stored(&v)?))
+        })?;
+        doc.routing = seg.routing.get(&r).map(|x| x.to_string());
+        let id = seg.idt.id(r).to_string();
+        let bytes = PendingDoc::held(&id, &source, &doc);
+        crate::memgov::check_room(bytes, "<bulk>")?;
+        crate::memgov::granted(bytes);
+        Ok(PendingDoc {
+            id,
+            source,
+            doc,
+            seq_no,
+            version,
+        })
+    }
+
     /// Same for already open segments (reused when applying a new manifest).
     pub fn install_shared_segments(
         &self,
@@ -9719,7 +9816,6 @@ impl Index {
         next: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
-        let mut w = sh.lock_settled()?;
         let mut states = Vec::new();
         // the documents of the installed segments are found there: the map starts empty
         let ids: HashMap<Box<str>, IdEntry> = HashMap::new();
@@ -9735,45 +9831,23 @@ impl Index {
         // local snapshot segments that are not in the manifest: live rows newer than the manifest are returned to the buffer,
         // otherwise acknowledged writes would be lost on promotion of this copy (ADR-0032)
         let incoming: std::collections::HashSet<u64> = states.iter().map(|s| s.seg.id).collect();
-        let mut local: Vec<Arc<Seg>> = w.flushed.iter().map(|s| s.seg.clone()).collect();
-        local.extend(
-            sh.snapshot()
-                .segs
-                .iter()
-                .filter(|s| !incoming.contains(&s.seg.id))
-                .map(|s| s.seg.clone()),
-        );
-        let in_keep: std::collections::HashSet<String> = w
-            .pending
-            .iter()
-            .filter(|p| p.seq_no > upto)
-            .map(|p| p.id.clone())
-            .collect();
-        let mut revived: Vec<PendingDoc> = Vec::new();
-        for seg in &local {
-            // (of a segment that was merged away on the primary there is none: its ids are not looked at)
-            for (r, &(version, seq_no)) in seg.idt.all_vers()?.iter().enumerate() {
-                if seq_no <= upto {
-                    continue;
-                }
-                let id = &seg.idt.id(r as u32);
-                let live = matches!(sh.lookup(&w, id), Some(IdEntry { loc: Some(Loc::Seg(s, rr)), .. }) if s == seg.id && rr == r as u32);
-                if !live || in_keep.contains(id.as_ref()) {
-                    continue;
-                }
-                let source = seg.source(r as u32)?;
-                let v: J = crate::jsonin::from_slice(&source).map_err(|e| EsError::document_parsing(e.to_string()))?;
-                let mut doc = self.parse_stored(&v)?;
-                doc.routing = seg.routing.get(&(r as u32)).map(|x| x.to_string());
-                revived.push(PendingDoc {
-                    id: id.to_string(),
-                    source,
-                    doc,
-                    seq_no,
-                    version,
-                });
+        // (their sources are of any size and are taken apart: that may be refused, so it is not done under the lock, which
+        // is taken again until all that are to be returned have been made)
+        let mut made: HashMap<(u64, u32), PendingDoc> = HashMap::new();
+        let (mut w, mut revived) = loop {
+            let w = sh.lock_settled()?;
+            let rows = self.newer_rows(sh, &w, &incoming, upto)?;
+            if rows.iter().all(|(seg, r, ..)| made.contains_key(&(seg.id, *r))) {
+                let back = |(seg, r, ..): NewerRow| made.remove(&(seg.id, r));
+                break (w, rows.into_iter().filter_map(back).collect::<Vec<_>>());
             }
-        }
+            drop(w);
+            for row in rows {
+                if let std::collections::hash_map::Entry::Vacant(e) = made.entry((row.0.id, row.1)) {
+                    e.insert(self.stored_row(row)?);
+                }
+            }
+        };
         // deletes newer than the manifest (a document deleted after it) are kept too
         let tomb: Vec<(Box<str>, IdEntry)> = w
             .ids
