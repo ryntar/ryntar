@@ -667,6 +667,27 @@ pub(crate) fn check_copies(v: &J, n: usize) -> EsResult<()> {
     Ok(())
 }
 
+/// Whether a request is a search, which Elasticsearch, too, cancels when its client is gone. (An async search has none; it
+/// runs as the search it stands for, for the one who may delete it.)
+fn ends_with_its_client(req: &Request) -> bool {
+    let segments = req.segments();
+    let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let parts = match &parts[..] {
+        [first, rest @ ..] if !first.starts_with('_') => rest,
+        all => all,
+    };
+    match parts {
+        ["_search" | "_msearch"] | ["_search" | "_msearch", "template"] | ["_search", "scroll", ..] => {
+            // (closing one is no search)
+            req.method != "DELETE"
+        }
+        ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] | ["_eql", "search"] => true,
+        // (a part of a search of another node)
+        ["_internal", "shard", "query" | "fetch" | "dfs" | "suggest"] => true,
+        _ => false,
+    }
+}
+
 /// Runs a part of a request that changes nothing: it may end at any allocation, with an error.
 pub(crate) fn guarded_reading<T>(f: impl FnOnce() -> EsResult<T>) -> EsResult<T> {
     crate::memgov::guarded(|| crate::memgov::stoppable(f))
@@ -1347,6 +1368,10 @@ impl Server {
     }
 
     fn route_permitted(&self, req: &Request) -> EsResult<Response> {
+        util::for_client(ends_with_its_client(req), || self.route_of_client(req))
+    }
+
+    fn route_of_client(&self, req: &Request) -> EsResult<Response> {
         let _options = crate::ixopts::enter_request(req)?;
         let permitted = crate::scope::gate(self, req)?;
         let req = permitted.as_ref().unwrap_or(req);

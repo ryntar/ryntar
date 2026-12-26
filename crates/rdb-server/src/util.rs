@@ -329,17 +329,31 @@ pub fn uuid() -> String {
 
 thread_local! {
     static BY: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// The connection the work of the thread is for, if it is for nobody else ([`for_client`]).
+    static CLIENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// When the thread looked last whether that client is there.
+    static LOOKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// A request runs on this thread: what it asks of the server itself is a part of it.
+    static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// To look asks the system: not more often than this.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(50);
 
 struct Expired;
 
-/// When the work of a thread has to be over ([`finished_by`]), for the threads that do a part of it.
+/// When the work of a thread has to be over ([`finished_by`]) and whom it is for ([`for_client`]), for the threads that do
+/// a part of it.
 #[derive(Clone, Copy, Debug)]
-pub struct Clock(Option<std::time::Instant>, Option<Steps>);
+pub struct Clock(Option<std::time::Instant>, Option<Steps>, Option<u64>);
 
 impl Clock {
     pub fn current() -> Clock {
-        Clock(BY.with(std::cell::Cell::get), STEPS.get().or(STEPS_OF.get()))
+        Clock(
+            BY.with(std::cell::Cell::get),
+            STEPS.get().or(STEPS_OF.get()),
+            CLIENT.get(),
+        )
     }
 
     /// Runs `f`, which is a part of that work.
@@ -349,18 +363,46 @@ impl Clock {
             fn drop(&mut self) {
                 BY.with(|u| u.set(self.0 .0));
                 STEPS_OF.set(self.0 .1);
+                CLIENT.set(self.0 .2);
             }
         }
-        let _back = Back(Clock(BY.with(|u| u.replace(self.0)), STEPS_OF.replace(self.1)));
+        let _back = Back(Clock(
+            BY.with(|u| u.replace(self.0)),
+            STEPS_OF.replace(self.1),
+            CLIENT.replace(self.2),
+        ));
         f()
     }
+
+    /// The same work with another end.
+    fn until(self, end: Option<std::time::Instant>) -> Clock {
+        Clock(end, self.1, self.2)
+    }
+}
+
+/// Runs a request. If it `only_reads`, nobody but its client has a use for it: its long loops end ([`in_time`]) once the
+/// client is gone, or has it cancelled. What a request asks of the server itself goes on as long as the request does.
+pub fn for_client<T>(only_reads: bool, f: impl FnOnce() -> T) -> T {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WITHIN.set(false);
+        }
+    }
+    if WITHIN.replace(true) {
+        return f();
+    }
+    let _back = Back;
+    let mut clock = Clock::current();
+    clock.2 = only_reads.then(rdb_common::holders::current).flatten();
+    clock.run(f)
 }
 
 /// Runs `f`, whose long loops look at the clock ([`in_time`]); `None`: `end` came.
 pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<T> {
     // (little work is done whatever the time: it does not count what came before it)
     PACED.set(0);
-    cut_short(|| Clock(Some(end), Clock::current().1).run(f))
+    cut_short(|| Clock::current().until(Some(end)).run(f))
 }
 
 /// Runs `f`, a part of the work of [`finished_by`] that leaves what it has done so far in order wherever it stops;
@@ -373,15 +415,33 @@ pub fn cut_short<T>(f: impl FnOnce() -> T) -> Option<T> {
     }
 }
 
-/// Runs `f`, which has no end of its own, whatever the thread was doing.
+/// Runs `f`, which has no end of its own, whatever the thread was doing. (Without its client it ends all the same.)
 pub fn without_end<T>(f: impl FnOnce() -> T) -> T {
-    Clock(None, Clock::current().1).run(f)
+    Clock::current().until(None).run(f)
 }
 
-/// Ends the work of [`finished_by`] on this thread when its time is over.
+/// Ends the work of [`finished_by`] on this thread when its time is over, and that of [`for_client`] when nobody waits for
+/// it any more.
 pub fn in_time() {
-    if BY.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u) {
+    let (by, client) = (BY.with(|u| u.get()), CLIENT.get());
+    if by.is_none() && client.is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if by.is_some_and(|u| now >= u) {
         std::panic::resume_unwind(Box::new(Expired));
+    }
+    let Some(client) = client else { return };
+    if LOOKED.get().is_some_and(|t| now < t + LOOK_AGAIN) {
+        return;
+    }
+    LOOKED.set(Some(now));
+    if crate::memgov::may_raise() && rdb_common::holders::is_over_at(client) {
+        crate::memgov::raise(EsError::new(
+            400,
+            "task_cancelled_exception",
+            "task cancelled [the client is gone or has cancelled it]",
+        ));
     }
 }
 
