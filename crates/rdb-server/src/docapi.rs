@@ -389,10 +389,12 @@ pub fn validate(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<Re
         Some(i) => format!("/{}/_search", crate::util::url_encode(i)),
         None => "/_search".to_string(),
     };
+    let of_indices = |k: &str| matches!(k, "ignore_unavailable" | "allow_no_indices" | "expand_wildcards");
+    let options = req.query.iter().filter(|q| of_indices(&q.0)).cloned().collect();
     let (status, r) = srv.call(
         "POST",
         &path,
-        vec![],
+        options,
         &json!({"query": query, "size": 0, "track_total_hits": false}),
     );
     // what is wrong with the query, by index: one of several may map its field as another type
@@ -557,6 +559,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     }
     let filters: Vec<String> = req
         .param("filters")
+        .filter(|f| !f.is_empty())
         .map(|f| f.split(',').map(String::from).collect())
         .unwrap_or_default();
     for f in &filters {
@@ -570,10 +573,13 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let filter = |name: &str| filters.iter().any(|f| f == name);
     let (only_meta, no_meta) = (filter("+metadata"), filter("-metadata"));
     let (no_nested, no_multi, no_parent) = (filter("-nested"), filter("-multifield"), filter("-parent"));
-    let types: Option<Vec<&str>> = req.param("types").map(|t| t.split(',').collect());
+    let types: Option<Vec<&str>> = req
+        .param("types")
+        .filter(|t| !t.is_empty())
+        .map(|t| t.split(',').collect());
     let include_unmapped = req.flag("include_unmapped");
-    let allow_none = req.param("allow_no_indices") != Some("false");
-    let mut indices = srv.cat().resolve(index.unwrap_or("_all"), allow_none)?;
+    let with_empty = req.param("include_empty_fields") != Some("false");
+    let mut indices = srv.cat().resolve(index.unwrap_or("_all"), true)?;
     // index_filter: only indices where the query matches something
     if let Some(filter) = body.get("index_filter").filter(|f| !f.is_null()) {
         let mut kept = Vec::new();
@@ -642,8 +648,17 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     ];
     for i in &indices {
         let m = i.mapping();
+        // (looked up once a field: an object may ask for it again)
+        let full = match with_empty {
+            true => None,
+            false => Some(full_fields(srv, i, &m, &wanted)?),
+        };
+        let is_full = |name: &str| full.as_ref().is_none_or(|f| f.contains(name));
         if !only_meta {
             for f in m.fields.values() {
+                if !is_full(&f.path) {
+                    continue;
+                }
                 // internal subfields (search_as_you_type, keys of flattened objects) are not reported
                 if f.shingle != 0 || f.hidden || !wanted(&f.path) {
                     continue;
@@ -663,12 +678,15 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                             && f.path.starts_with(o)
                             && f.path[o.len()..].starts_with('.')
                             && wanted(&f.path)
+                            && is_full(&f.path)
                     })
                 };
                 let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
-                    if (wanted(o) || below(o)) && !(no_nested && in_nested) {
+                    // (without the empty ones only what holds a field that is told of)
+                    let told = below(o) || with_empty && wanted(o);
+                    if told && !(no_nested && in_nested) {
                         let ty = if m.nested.contains_key(o) { "nested" } else { "object" };
                         add(o, ty, false, false, false, &i.name);
                     }
@@ -677,7 +695,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         }
         if !no_meta {
             for (name, ty, searchable, aggregatable) in META {
-                if wanted(name) {
+                if wanted(name) && is_full(name) {
                     add(name, ty, searchable, aggregatable, true, &i.name);
                 }
             }
@@ -720,6 +738,62 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         }
     }
     ok(json!({"indices": names, "fields": out}))
+}
+
+/// The fields of `i` among the `wanted` ones that some document has a value of, the metadata fields with them.
+fn full_fields(
+    srv: &Server,
+    i: &crate::index::Index,
+    m: &crate::mapping::Mapping,
+    wanted: &dyn Fn(&str) -> bool,
+) -> EsResult<crate::btree::BTreeSet<String>> {
+    let index = crate::util::url_encode(&i.name);
+    let any = |field: &str, level: Option<&str>| -> EsResult<bool> {
+        crate::util::in_time();
+        let mut q = json!({"exists": {"field": field}});
+        if let Some(path) = level {
+            q = json!({"nested": {"path": path, "query": q}});
+        }
+        let q = json!({"query": q, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+        let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &q);
+        match status {
+            // (a type that has no such query: it is not said to be empty)
+            400 => Ok(true),
+            s if s >= 400 => Err(error_of(s, &r)),
+            _ => Ok(crate::join::whole(r)?["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0),
+        }
+    };
+    let mut full = crate::btree::BTreeSet::new();
+    for name in [
+        "_id",
+        "_index",
+        "_index_mode",
+        "_seq_no",
+        "_source",
+        "_tier",
+        "_version",
+    ] {
+        full.insert(name.to_string());
+    }
+    for name in ["_ignored", "_routing"] {
+        if wanted(name) && any(name, None)? {
+            full.insert(name.to_string());
+        }
+    }
+    let mut nested = false;
+    for f in m.fields.values() {
+        if f.shingle != 0 || f.hidden || !wanted(&f.path) {
+            continue;
+        }
+        if f.constant.is_some() || any(&f.path, f.nested.as_deref())? {
+            nested |= f.nested.is_some();
+            full.insert(f.path.clone());
+        }
+    }
+    if nested {
+        full.insert("_nested_path".to_string());
+    }
+    Ok(full)
 }
 
 /// `GET /{index}/_mapping/field/{fields}`: the definition of each field that matches, by its full path. A
@@ -771,6 +845,9 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
             }
         }
         out.insert(i.name.clone(), json!({"mappings": found}));
+    }
+    if out.is_empty() {
+        return Ok(Response::json(404, b"{}".to_vec()));
     }
     ok(J::Object(out))
 }

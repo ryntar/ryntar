@@ -258,6 +258,10 @@ pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
 }
 
 impl Time {
+    pub fn instant(ms: i64) -> Time {
+        Time::Instant(ms.div_euclid(1000), (ms.rem_euclid(1000) * 1_000_000) as u32)
+    }
+
     /// The value of a date field.
     pub fn of_millis(ms: i64) -> Time {
         Time::Zoned(
@@ -577,7 +581,7 @@ impl Time {
             let millis = || s * 1000 + *n as i64 / 1_000_000;
             match (name, a) {
                 ("toInstant", []) => return time(Time::Instant(*s, *n)),
-                ("toEpochMilli" | "getMillis", []) => return int(millis()),
+                ("toEpochMilli" | "getMillis" | "getTime", []) => return int(millis()),
                 ("toEpochSecond" | "getEpochSecond", []) => return int(*s),
                 ("getOffset", []) if matches!(**self, Time::Zoned(..)) => {
                     return time(Time::Zone(Zone::Fixed(z.offset_at(millis())), true))

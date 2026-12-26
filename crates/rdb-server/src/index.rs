@@ -7,6 +7,7 @@
 use crate::analysis::Registry;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
+use crate::ixopts::IndicesOptions;
 use crate::mapping::{FType, FieldDef, Mapping, Settings};
 use crate::text::TextField;
 use crate::util;
@@ -7699,6 +7700,8 @@ pub struct AliasMeta {
     pub index_routing: Option<Arc<str>>,
     #[serde(default)]
     pub search_routing: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_hidden: Option<bool>,
 }
 
 /// The longest term of Lucene, in bytes.
@@ -7751,7 +7754,14 @@ impl AliasMeta {
             filter: d.get("filter").cloned().map(Arc::new),
             index_routing: text("index_routing").or(both.clone()),
             search_routing: text("search_routing").or(both),
+            is_hidden: d.get("is_hidden").and_then(|x| x.as_bool()),
         }
+    }
+
+    /// Whether wildcards leave out the alias, which is called `name`: one that begins with a dot is hidden unless it
+    /// says otherwise.
+    pub fn is_hidden(&self, name: &str) -> bool {
+        self.is_hidden.unwrap_or_else(|| name.starts_with('.'))
     }
 }
 
@@ -7919,6 +7929,7 @@ impl Catalog {
             }
         };
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
+        let o = crate::ixopts::now();
         for part in expr
             .split(',')
             .map(str::trim)
@@ -7942,31 +7953,20 @@ impl Catalog {
                 }
                 continue;
             }
-            for n in self.indices.keys() {
-                if n == part || (!n.starts_with('.') && util::named(part, n)) {
-                    reach(n, None, &mut out);
-                }
+            for n in self.indices_like(part, &o) {
+                reach(n, None, &mut out);
             }
             // (a data stream reads from its backing indices)
-            for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
-                if n == part || util::named(part, n) {
-                    util::name_steps(behind(ds));
-                    for b in ds["indices"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|x| x.as_str())
-                    {
-                        reach(b, None, &mut out);
-                    }
+            for (_, ds) in self.streams_like(part, &o) {
+                util::name_steps(behind(ds));
+                for b in ds["indices"].as_array().into_iter().flatten().filter_map(J::as_str) {
+                    reach(b, None, &mut out);
                 }
             }
-            for (a, members) in &self.aliases {
-                if a == part || util::named(part, a) {
-                    util::name_steps(members.len());
-                    for (m, meta) in members {
-                        reach(m, of(meta), &mut out);
-                    }
+            for (_, members) in self.aliases_like(part, &o) {
+                util::name_steps(members.len());
+                for (m, meta) in members {
+                    reach(m, of(meta), &mut out);
                 }
             }
         }
@@ -8007,8 +8007,50 @@ impl Catalog {
         }
     }
 
-    /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices. `allow_missing` — like ignore_unavailable.
+    /// The indices that a pattern finds by their own names.
+    pub fn indices_like<'a>(&'a self, pattern: &'a str, o: &'a IndicesOptions) -> impl Iterator<Item = &'a String> {
+        let of = self.indices.iter().filter(|_| o.open);
+        of.filter(move |(n, i)| util::named(pattern, n) && !o.leaves_out(pattern, n, i.is_hidden()))
+            .map(|(n, _)| n)
+    }
+
+    /// The aliases that a pattern finds, with their indices.
+    pub fn aliases_like<'a>(
+        &'a self,
+        pattern: &'a str,
+        o: &'a IndicesOptions,
+    ) -> impl Iterator<Item = (&'a String, &'a BTreeMap<String, AliasMeta>)> {
+        let of = self.aliases.iter().filter(|_| o.open);
+        of.filter(move |(a, m)| {
+            let hidden = || m.values().any(|m| m.is_hidden(a));
+            util::named(pattern, a) && (o.hidden || !o.leaves_out(pattern, a, hidden()))
+        })
+    }
+
+    /// The data streams that a pattern finds.
+    pub fn streams_like<'a>(
+        &'a self,
+        pattern: &'a str,
+        o: &'a IndicesOptions,
+    ) -> impl Iterator<Item = (&'a String, &'a Arc<J>)> {
+        let of = self.meta.get("data_streams").into_iter().flatten().filter(|_| o.open);
+        of.filter(move |(n, ds)| {
+            util::named(pattern, n) && !o.leaves_out(pattern, n, crate::datastream::is_hidden(n, ds))
+        })
+    }
+
+    /// Resolve a name expression (`a,b`, wildcards, aliases) into a list of indices, with the options of the request.
+    /// `allow_no_indices`: an expression without a wildcard may stand for nothing.
     pub fn resolve(&self, expr: &str, allow_no_indices: bool) -> EsResult<Vec<Arc<Index>>> {
+        let out = self.resolve_with(expr, crate::ixopts::now())?;
+        if out.is_empty() && !allow_no_indices && !expr.contains('*') && !crate::ixopts::now().ignore_unavailable {
+            return Err(EsError::index_not_found(expr));
+        }
+        Ok(out)
+    }
+
+    /// The indices that `expr` stands for with the options `o`, by name.
+    pub fn resolve_with(&self, expr: &str, o: IndicesOptions) -> EsResult<Vec<Arc<Index>>> {
         let expr = if expr.is_empty() || expr == "_all" { "*" } else { expr };
         let backing = |ds: &J| -> Vec<String> {
             util::name_steps(behind(ds));
@@ -8016,22 +8058,16 @@ impl Catalog {
             of.filter_map(|x| x.as_str()).map(String::from).collect()
         };
         // the indices a pattern stands for, by their names, their aliases and their data streams
-        let matching = |pattern: &str, hidden: bool, each: &mut dyn FnMut(&str)| {
-            for n in self.indices.keys() {
-                if (hidden || !n.starts_with('.')) && util::named(pattern, n) {
-                    each(n);
-                }
+        let matching = |pattern: &str, o: &IndicesOptions, each: &mut dyn FnMut(&str)| {
+            for n in self.indices_like(pattern, o) {
+                each(n);
             }
-            for (a, members) in &self.aliases {
-                if util::named(pattern, a) {
-                    util::name_steps(4 * members.len());
-                    members.keys().for_each(|m| each(m));
-                }
+            for (_, members) in self.aliases_like(pattern, o) {
+                util::name_steps(4 * members.len());
+                members.keys().for_each(|m| each(m));
             }
-            for (n, ds) in self.meta.get("data_streams").into_iter().flatten() {
-                if util::named(pattern, n) {
-                    backing(ds).iter().for_each(|b| each(b));
-                }
+            for (_, ds) in self.streams_like(pattern, o) {
+                backing(ds).iter().for_each(|b| each(b));
             }
         };
         // One part after another, as Elasticsearch does: a part that begins with `-` takes away what those before it
@@ -8041,23 +8077,33 @@ impl Catalog {
         for part in expr.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             util::name_steps(4);
             match part.strip_prefix('-') {
-                Some(ex) if ex.contains('*') => matching(ex, true, &mut |n| {
+                Some(ex) if ex.contains('*') => matching(ex, &IndicesOptions::ALL, &mut |n| {
                     named.remove(n);
                 }),
                 Some(ex) => {
                     named.remove(ex);
                 }
-                None if part.contains('*') => matching(part, false, &mut |n| {
-                    if !named.contains(n) {
-                        named.insert(n.to_string());
+                None if part.contains('*') && o.expands() => {
+                    let mut any = false;
+                    matching(part, &o, &mut |n| {
+                        any = true;
+                        if !named.contains(n) {
+                            named.insert(n.to_string());
+                        }
+                    });
+                    if !any && !o.allow_no_indices {
+                        return Err(EsError::index_not_found(part));
                     }
-                }),
+                }
                 None => {
                     let streams = self.meta.get("data_streams");
                     if !self.indices.contains_key(part)
                         && !self.aliases.contains_key(part)
                         && !streams.is_some_and(|d| d.contains_key(part))
                     {
+                        if o.ignore_unavailable {
+                            continue;
+                        }
                         return Err(EsError::index_not_found(part));
                     }
                     named.insert(part.to_string());
@@ -8077,30 +8123,25 @@ impl Catalog {
             }
         }
         let mut out: Vec<Arc<Index>> = all.iter().filter_map(|n| self.indices.get(n).cloned()).collect();
-        if out.is_empty() && !allow_no_indices && !expr.contains('*') {
+        if out.is_empty() && !o.allow_no_indices {
             return Err(EsError::index_not_found(expr));
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
-    /// `expr` without the names of indices that are not there (`ignore_unavailable=true`): the others stay.
-    pub fn present(&self, expr: &str) -> String {
+    /// The first name of `expr` that is neither an index nor an alias nor a data stream.
+    pub fn missing_in<'a>(&self, expr: &'a str) -> Option<&'a str> {
         let streams = self.meta.get("data_streams");
-        let there = |p: &str| {
-            p.starts_with('-')
-                || p.contains('*')
-                || p == "_all"
-                || self.indices.contains_key(p)
-                || self.aliases.contains_key(p)
-                || streams.is_some_and(|d| d.contains_key(p))
-        };
-        let parts = expr.split(',').map(str::trim).filter(|p| !p.is_empty());
-        let kept: Vec<&str> = parts.filter(|p| there(p)).collect();
-        if kept.iter().all(|p| p.starts_with('-')) && !expr.is_empty() {
-            return "*,-*".into();
-        }
-        kept.join(",")
+        let mut names = expr
+            .split(',')
+            .filter(|p| !p.is_empty() && !p.contains('*') && !p.starts_with('-') && *p != "_all");
+        names.find(|p| {
+            util::name_steps(4);
+            !self.indices.contains_key(*p)
+                && !self.aliases.contains_key(*p)
+                && !streams.is_some_and(|d| d.contains_key(*p))
+        })
     }
 
     /// The indices `expr` names itself, for requests that remove them: an alias is refused by its name (as
@@ -9695,6 +9736,17 @@ impl Index {
     /// Why the index cannot be used, if so: see [`Self::load_local`].
     pub fn broken(&self) -> Option<&str> {
         self.broken.get().map(String::as_str)
+    }
+
+    /// Whether wildcards leave the index out: `index.hidden` says so, or its name begins with a dot and the setting does
+    /// not say otherwise. (Elasticsearch hides the names of its system indices, all of which begin with a dot.)
+    pub fn is_hidden(&self) -> bool {
+        let set = self.settings.read().ok().and_then(|s| match &s.raw["index.hidden"] {
+            J::Bool(b) => Some(*b),
+            J::String(s) => s.parse().ok(),
+            _ => None,
+        });
+        set.unwrap_or_else(|| self.name.starts_with('.'))
     }
 
     /// The health of the index on a single node: replicas have nowhere to go, so one that asks for them is yellow.

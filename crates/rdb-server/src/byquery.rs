@@ -109,9 +109,6 @@ impl Options {
     }
 
     fn parse(req: &Request, body: &J, batch: Option<i64>) -> EsResult<Options> {
-        if req.param("wait_for_completion") == Some("false") {
-            return Err(EsError::unsupported("wait_for_completion=false (the tasks API)"));
-        }
         let conflicts = req
             .param("conflicts")
             .or_else(|| body.get("conflicts").and_then(|x| x.as_str()))

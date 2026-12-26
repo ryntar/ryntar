@@ -1221,6 +1221,15 @@ fn err500(e: impl std::fmt::Display) -> EsError {
 }
 
 impl Node {
+    pub(crate) fn id(&self) -> &str {
+        &self.conf.id
+    }
+
+    /// The data nodes that are alive.
+    pub(crate) fn data_nodes(&self) -> u32 {
+        self.sm.get().nodes.values().filter(|x| x.alive && x.data).count() as u32
+    }
+
     /// Instantaneous cluster values for /_prometheus/metrics.
     pub fn metric_gauges(&self) -> Vec<(&'static str, Vec<(&'static str, String)>, f64)> {
         let mut g: Vec<(&'static str, Vec<(&'static str, String)>, f64)> = Vec::new();
@@ -3954,17 +3963,9 @@ impl Node {
 
     /// Shards of the expression in ES order (index name, shard number) with started copies on live nodes.
     fn rshards(&self, expr: &str, req: &Request) -> EsResult<Vec<RShard>> {
-        let allow_none = req.param("allow_no_indices") != Some("false");
         let named = crate::scope::narrow(&self.server, "POST", "_search", Some(expr))?;
         let expr = named.as_deref().unwrap_or(expr);
-        let ignore = req.param("ignore_unavailable") == Some("true");
-        let there = ignore.then(|| self.server.cat().present(expr));
-        let expr = there.as_deref().unwrap_or(expr);
-        let list = self.server.cat().resolve(expr, allow_none)?;
-        // (a wildcard that matches nothing resolves to nothing; here the client does not allow that)
-        if list.is_empty() && !allow_none && req.param("ignore_unavailable") != Some("true") {
-            return Err(EsError::index_not_found(expr));
-        }
+        let list = self.server.cat().resolve(expr, true)?;
         let only: Option<Vec<u32>> = req
             .param("preference")
             .and_then(|p| p.strip_prefix("_shards:"))
@@ -4250,6 +4251,12 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
                 }
             })
         }
+        ("POST", ["_internal", "async"]) => crate::asyncs::act_for(&body(req)),
+        ("POST", ["_internal", "task"]) => {
+            let b = body(req);
+            let wait = Duration::from_millis(b["wait"].as_u64().unwrap_or(0));
+            crate::tasks::get_here(b["id"].as_str().unwrap_or(""), wait)
+        }
         ("POST", ["_internal", "ctx", "open"]) => n.open_ctx(&body(req)).and_then(|id| ok(json!({"id": id}))),
         ("POST", ["_internal", "ctx", "close"]) => {
             let b = body(req);
@@ -4296,10 +4303,6 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("POST", [idx, "_update", id] | [idx, "_doc", id, "_update"]) => single_update(n, req, idx, id),
         ("GET" | "HEAD", [idx, "_doc", id]) => get_doc(n, req, idx, id),
         ("POST" | "GET", ["_refresh"]) => refresh(n, "_all"),
-        ("POST" | "GET", [idx, "_refresh"]) if req.flag("ignore_unavailable") => {
-            let there = n.server.cat().present(idx);
-            refresh(n, &there)
-        }
         ("POST" | "GET", [idx, "_refresh"]) => refresh(n, idx),
         ("POST", ["_forcemerge"]) => forcemerge(n, "_all", req),
         ("POST", [idx, "_forcemerge"]) => forcemerge(n, idx, req),
@@ -4512,6 +4515,8 @@ fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
     }
     // validation and parsing as on a single node
     let mut settings = Settings::parse(b.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
+    let expanded = crate::expandrep::wanted(&settings, n.data_nodes().max(1));
+    settings.replicas = expanded.unwrap_or(settings.replicas);
     // (a node of an older version, which may get a copy, would read the settings as those of version 1)
     if !n.masters_know(3) {
         settings.analysis_version = 1;
@@ -4529,6 +4534,13 @@ fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");
+        // (the nodes make the index of these)
+        if let Some(r) = expanded {
+            let mut flat = Default::default();
+            crate::mapping::flatten_settings("", &b["settings"], &mut flat);
+            flat.insert("index.number_of_replicas".into(), r.into());
+            o.insert("settings".into(), J::Object(flat.into_iter().collect()));
+        }
     }
     Ok(IndexMeta {
         uuid: settings.uuid.clone(),
@@ -4809,6 +4821,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let done = propose_settings(n, &list, &b);
     n.catch_up();
     done?;
+    crate::expandrep::adjust(&n.server, &list)?;
     ok(json!({"acknowledged": true}))
 }
 
@@ -4900,7 +4913,11 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
         return Err(EsError::unsupported("the index read block (index.blocks.read)"));
     }
     let update = json!({ format!("index.blocks.{block}"): if on { json!(true) } else { J::Null } });
+    crate::api::check_block_names(expr)?;
     let list = n.server.cat().resolve(expr, false)?;
+    if list.is_empty() {
+        return crate::api::no_blocks(on);
+    }
     let told = |i: &Arc<Index>| json!({"name": i.name, (if on { "blocked" } else { "unblocked" }): true});
     let out: Vec<J> = list.iter().map(told).collect();
     propose_settings(n, &list, &update)?;
@@ -4988,27 +5005,20 @@ pub(crate) fn change_aliases(
 
 fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
     let wait = req.param("wait_for_status");
-    let timeout = req
-        .param("timeout")
-        .and_then(util::parse_duration)
-        .unwrap_or(Duration::from_secs(30))
-        .min(Duration::from_secs(3600));
+    let timeout = crate::api::health_timeout(req)?;
     let rank = |s: &str| match s {
         "green" => 0,
         "yellow" => 1,
         _ => 2,
     };
-    let only: Option<Vec<String>> = match idx {
-        Some(i) => Some(
-            n.server
-                .cat()
-                .resolve(i, false)?
-                .iter()
-                .map(|x| x.name.clone())
-                .collect(),
-        ),
-        None => None,
+    // (the names of the indices, and whether one that was named is not there)
+    let look_up = || -> EsResult<(Option<Vec<String>>, bool)> {
+        let Some(i) = idx else { return Ok((None, false)) };
+        let cat = n.server.cat();
+        let names = cat.resolve(i, true)?.iter().map(|x| x.name.clone()).collect();
+        Ok((Some(names), cat.missing_in(i).is_some()))
     };
+    let (mut only, mut missing) = look_up()?;
     // (as in Elasticsearch; and there may be many that wait here for an hour, each with what it sent)
     if !req.body.is_empty() {
         return Err(EsError::illegal(format!(
@@ -5026,7 +5036,8 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
         let health = known.unwrap_or_else(|| s.health(only.as_deref()));
         let (status, ap, a, init, un) = health;
         last = Some((s.clone(), health));
-        let timed_out = wait.is_some_and(|w| rank(w) < rank(status));
+        let status = if missing { "red" } else { status };
+        let timed_out = missing || wait.is_some_and(|w| rank(w) < rank(status));
         if !timed_out || Instant::now() >= end || rdb_common::holders::is_over() {
             let nodes = s.nodes.values().filter(|x| x.alive).count();
             let data = s.nodes.values().filter(|x| x.alive && x.data).count();
@@ -5050,6 +5061,10 @@ fn health(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
             rdb_common::thread::shed_stack(32 << 10);
         }
         std::thread::sleep(Duration::from_millis(100));
+        if missing {
+            (only, missing) = look_up()?;
+            last = None;
+        }
     }
 }
 
@@ -5489,6 +5504,7 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
             continue;
         }
         crate::memgov::granted(takes);
+        let got = std::cell::RefCell::new(None);
         let apply = || -> EsResult<(crate::index::OpOutcome, u16)> {
             match action {
                 "index" | "create" => {
@@ -5513,7 +5529,8 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
                     let body: J = crate::api::guarded_reading(|| {
                         serde_json::from_slice(src).map_err(|e| EsError::x_content(e.to_string()))
                     })?;
-                    let out = srv.do_update(&index, id, routing, &body, o.retry, cas)?;
+                    let (out, g) = srv.do_update(&index, id, routing, &body, o.retry, cas)?;
+                    *got.borrow_mut() = g;
                     let st = if matches!(out.result, crate::index::OpResult::Created) {
                         201
                     } else {
@@ -5601,8 +5618,11 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
                         });
                     }
                 }
-                at.items
-                    .push(crate::api::Server::item_ok(&index, id, &out, st, b.refresh));
+                let mut item = crate::api::Server::item_ok(&index, id, &out, st, b.refresh);
+                if let Some(g) = got.take() {
+                    item["get"] = g;
+                }
+                at.items.push(item);
             }
             Err(e) => {
                 if crate::api::short_of_memory(&e) {
@@ -6252,7 +6272,9 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
             &mut None,
         )?;
     }
-    let index = write_index(n, &target.0, create, Some(&src))?;
+    // (a document without an id is a new one, unless it is said to be indexed)
+    let new = create || target.1.is_none() && req.param("op_type") != Some("index");
+    let index = write_index(n, &target.0, new, Some(&src))?;
     let id = target.1.unwrap_or_else(util::new_id);
     let op = ShardOp {
         action: if create { "create" } else { "index" }.into(),
@@ -6311,7 +6333,13 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),
-        src: text_of(req.body.clone(), "update")?,
+        src: match ["_source", "_source_includes", "_source_excludes"]
+            .iter()
+            .any(|k| req.param(k).is_some())
+        {
+            true => crate::api::update_body(req)?.to_string(),
+            false => text_of(req.body.clone(), "update")?,
+        },
         retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
         cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
@@ -6525,6 +6553,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
             o.insert("query".into(), json!({"match_none": {}}));
         }
     }
+    crate::runtime::rewrite(&mut b)?;
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
     let keep = match b["pit"].get("keep_alive").and_then(|k| k.as_str()) {
@@ -6812,6 +6841,10 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
                 "new index name is not supported for data stream rollover",
             ));
         }
+        if crate::datastream::lazy(req, true, &conditions)? {
+            let dry_run = req.param("dry_run") == Some("true");
+            return ok(crate::datastream::rollover_later(&n.server, target, dry_run)?);
+        }
         return ok(crate::datastream::rollover_with(
             &n.server,
             target,
@@ -6834,6 +6867,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
         ));
     }
     drop(cat);
+    crate::datastream::lazy(req, false, &conditions)?;
     let dry_run = req.param("dry_run") == Some("true");
     let (old, explicit_write) = crate::datastream::write_of(&n.server, target)?;
     let new = match new {
@@ -7111,7 +7145,7 @@ fn cat_indices(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response
     let s = n.sm.get();
     let list = match idx {
         Some(i) => n.server.cat().resolve(i, true)?,
-        None => n.server.cat().indices.values().cloned().collect(),
+        None => n.server.cat().resolve("_all", true)?,
     };
     let all = numbers_of(n, list.iter().map(|i| &**i));
     let mut rows = Vec::new();
@@ -7213,6 +7247,20 @@ fn open_pit(n: &Node, req: &Request, idx: &str) -> EsResult<Response> {
     let answer = ok(json!({"id": id, "_shards": {"total": k, "successful": k, "skipped": 0, "failed": 0}}))?;
     pinned.keep();
     Ok(answer)
+}
+
+/// Asks the node that runs an async search about it; `None`: that node is not there.
+pub(crate) fn async_search_of(n: &Node, node: &str, body: &J, most: Duration) -> EsResult<Option<J>> {
+    let Some(addr) = n.node_addr(node) else { return Ok(None) };
+    n.post_timeout(&addr, "/_internal/async", body, Some(most)).map(Some)
+}
+
+/// The same of a task.
+pub(crate) fn task_of(n: &Node, node: &str, id: &str, wait: Duration) -> EsResult<Option<J>> {
+    let Some(addr) = n.node_addr(node) else { return Ok(None) };
+    let body = json!({"id": id, "wait": wait.as_millis() as u64});
+    n.post_timeout(&addr, "/_internal/task", &body, Some(wait + Duration::from_secs(30)))
+        .map(Some)
 }
 
 fn close_ctxs(n: &Node, shards: &[RShard]) -> usize {

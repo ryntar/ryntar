@@ -154,7 +154,7 @@ fn valid_repo_name(repo: &str) -> EsResult<()> {
 // ------------------------------------------------------------------ request values
 
 /// A boolean of a URL parameter or a body, as Elasticsearch reads it.
-fn boolean(v: &str) -> EsResult<bool> {
+pub(crate) fn boolean(v: &str) -> EsResult<bool> {
     match v {
         "" | "true" => Ok(true),
         "false" => Ok(false),

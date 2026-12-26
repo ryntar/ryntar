@@ -36,6 +36,7 @@ fn lock() -> EsResult<rdb_common::sync::MutexGuard<'static, BTreeMap<u64, Task>>
 
 /// Runs `work` on a thread of its own as a task; returns the task id (`node:number`).
 pub fn spawn(
+    srv: &Server,
     action: &'static str,
     description: String,
     work: impl FnOnce() -> EsResult<J> + Send + 'static,
@@ -91,7 +92,7 @@ pub fn spawn(
             format!("cannot start a task thread: {e}"),
         ));
     }
-    Ok(format!("{}:{id}", crate::obs::node_id()))
+    Ok(format!("{}:{id}", srv.node_name_of_ids()))
 }
 
 /// Tasks still running.
@@ -106,41 +107,82 @@ pub fn clear() {
     }
 }
 
-fn describe(id: u64, t: &Task) -> J {
+fn describe(name: &str, id: u64, t: &Task) -> J {
     let nanos = match &t.state {
         State::Running => t.started.elapsed().as_nanos() as u64,
         State::Done(_, nanos) => *nanos,
     };
     json!({
-        "node": crate::obs::node_id(), "id": id, "type": "transport", "action": t.action,
+        "node": name.rsplit_once(':').map_or("", |n| n.0), "id": id, "type": "transport", "action": t.action,
         "description": t.description, "start_time_in_millis": t.start_ms, "running_time_in_nanos": nanos,
         "cancellable": false, "headers": {}
     })
 }
 
-/// `GET /_tasks/{id}`.
-pub fn get(id: &str) -> EsResult<Response> {
+/// `GET /_tasks/{id}`; `wait_for_completion=true`: once it is done, at most for `timeout`.
+pub fn get(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
     let malformed = || EsError::illegal(format!("malformed task id {id}"));
     let (node, number) = id.split_once(':').ok_or_else(malformed)?;
-    let number: u64 = number.parse().map_err(|_| malformed())?;
-    let tasks = lock()?;
-    let task = tasks
-        .get(&number)
-        .filter(|_| node == crate::obs::node_id())
-        .ok_or_else(|| {
-            EsError::new(
-                404,
-                "resource_not_found_exception",
-                format!("task [{id}] isn't running and hasn't stored its results"),
-            )
-        })?;
-    let mut out = json!({"completed": matches!(task.state, State::Done(..)), "task": describe(number, task)});
-    match &task.state {
-        State::Running => {}
-        State::Done(Ok(response), _) => out["response"] = response.clone(),
-        State::Done(Err(error), _) => out["error"] = error.clone(),
+    number.parse::<u64>().map_err(|_| malformed())?;
+    let wait = match req.flag("wait_for_completion") {
+        true => crate::api::health_timeout(req)?,
+        false => std::time::Duration::ZERO,
+    };
+    let there = match srv.node.get().filter(|n| n.id() != node) {
+        Some(n) => crate::cluster::task_of(n, node, id, wait)?.map(ok).transpose()?,
+        None if node == srv.node_name_of_ids() => Some(get_here(id, wait)?),
+        None => None,
+    };
+    there.ok_or_else(|| missing(id))
+}
+
+fn missing(id: &str) -> EsError {
+    EsError::new(
+        404,
+        "resource_not_found_exception",
+        format!("task [{id}] isn't running and hasn't stored its results"),
+    )
+}
+
+/// The task `id` of this node, after at most `wait` for its end.
+pub(crate) fn get_here(id: &str, wait: std::time::Duration) -> EsResult<Response> {
+    let end = Instant::now() + wait;
+    let number = id.rsplit_once(':').and_then(|(_, n)| n.parse().ok());
+    let number: u64 = number.ok_or_else(|| missing(id))?;
+    loop {
+        {
+            let tasks = lock()?;
+            let task = tasks.get(&number).ok_or_else(|| missing(id))?;
+            let done = matches!(task.state, State::Done(..));
+            if done || wait.is_zero() {
+                let mut out = json!({"completed": done, "task": describe(id, number, task)});
+                match &task.state {
+                    State::Running => {}
+                    State::Done(Ok(response), _) => {
+                        // (what it did, as far as Elasticsearch shows it beside the answer)
+                        if response.get("batches").is_some() {
+                            let mut s = response.clone();
+                            for k in ["took", "timed_out", "failures"] {
+                                s.as_object_mut().map(|o| o.remove(k));
+                            }
+                            out["task"]["status"] = s;
+                        }
+                        out["response"] = response.clone()
+                    }
+                    State::Done(Err(error), _) => out["error"] = error.clone(),
+                }
+                return ok(out);
+            }
+        }
+        if Instant::now() >= end || rdb_common::holders::is_over() {
+            return Err(EsError::new(
+                429,
+                "timeout_exception",
+                format!("Timed out waiting for completion of [{id}]"),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    ok(out)
 }
 
 /// Whether an action matches one of the patterns of `actions` (`*` stands for any characters).
@@ -157,7 +199,7 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
             "[group_by] must be one of [nodes], [parents] or [none], got [{group_by}]"
         )));
     }
-    let node = crate::obs::node_id().to_string();
+    let node = srv.node_name_of_ids().to_string();
     let this_node = req.param("nodes").is_none_or(|n| {
         n.split(',')
             .any(|x| ["_all", "_local", "*", node.as_str(), srv.conf.node_name.as_str()].contains(&x))
@@ -166,7 +208,9 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
     if this_node {
         for (id, t) in lock()?.iter() {
             if matches!(t.state, State::Running) && req.param("actions").is_none_or(|a| action_matches(a, t.action)) {
-                running.insert(format!("{node}:{id}"), describe(*id, t));
+                let name = format!("{node}:{id}");
+                let shown = describe(&name, *id, t);
+                running.insert(name, shown);
             }
         }
     }
@@ -187,17 +231,25 @@ mod tests {
 
     #[test]
     fn a_task_runs_and_keeps_its_result() {
+        let srv = crate::oracle::server();
+        let bare = Request {
+            method: "GET".into(),
+            path: String::new(),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
         let (release, wait) = rdb_common::sync::mpsc::channel::<()>();
-        let id = spawn("indices:admin/forcemerge", "test".into(), move || {
+        let id = spawn(&srv, "indices:admin/forcemerge", "test".into(), move || {
             let _ = wait.recv();
             Ok(json!({"done": true}))
         })
         .unwrap();
         let body = |r: Response| -> J { serde_json::from_slice(&r.body).unwrap() };
-        assert_eq!(body(get(&id).unwrap())["completed"], json!(false));
+        assert_eq!(body(get(&srv, &id, &bare).unwrap())["completed"], json!(false));
         release.send(()).unwrap();
         let finished = loop {
-            let b = body(get(&id).unwrap());
+            let b = body(get(&srv, &id, &bare).unwrap());
             if b["completed"] == json!(true) {
                 break b;
             }
@@ -206,20 +258,20 @@ mod tests {
         assert_eq!(finished["response"], json!({"done": true}));
         assert_eq!(finished["task"]["action"], json!("indices:admin/forcemerge"));
         // a failed operation is a completed task with an error
-        let failed = spawn("indices:admin/forcemerge", "test".into(), || {
+        let failed = spawn(&srv, "indices:admin/forcemerge", "test".into(), || {
             Err(EsError::illegal("no"))
         })
         .unwrap();
         let error = loop {
-            let b = body(get(&failed).unwrap());
+            let b = body(get(&srv, &failed, &bare).unwrap());
             if b["completed"] == json!(true) {
                 break b;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(error["error"]["reason"], json!("no"));
-        assert_eq!(get("abc").err().map(|e| e.status), Some(400));
-        assert_eq!(get("other:1").err().map(|e| e.status), Some(404));
+        assert_eq!(get(&srv, "abc", &bare).err().map(|e| e.status), Some(400));
+        assert_eq!(get(&srv, "other:1", &bare).err().map(|e| e.status), Some(404));
         assert!(action_matches("indices:admin/*,x", "indices:admin/forcemerge"));
         assert!(!action_matches("cluster:*", "indices:admin/forcemerge"));
     }

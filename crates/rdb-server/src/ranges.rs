@@ -979,7 +979,7 @@ pub fn fetch_value(f: &FieldDef, kind: &RangeKind, v: &J, format: Option<&str>) 
             (RangeKind::Float, Pt::N(k)) => {
                 // single precision, printed the way a float prints
                 let x = key_float(k) as f32;
-                x.to_string().parse::<f64>().map(J::from).unwrap_or(J::Null)
+                J::from(crate::util_fmt::float_digits(x))
             }
             (RangeKind::Double, Pt::N(k)) => J::from(key_float(k)),
             (_, Pt::N(x)) => J::from(x),

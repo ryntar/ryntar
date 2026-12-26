@@ -345,6 +345,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     }
     const READ_POST: &[&str] = &[
         "_search",
+        "_async_search",
         "_msearch",
         "_count",
         "_mget",
@@ -391,6 +392,8 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
         return match endpoint {
             "_search" if parts.len() <= 3 && parts[0] == "_search" && parts.get(1) == Some(&"scroll") => Role::Read,
             "_pit" if parts.len() == 1 => Role::Read,
+            "_async_search" if parts.len() == 2 => Role::Read,
+            "_query" if parts.len() == 3 && parts[1] == "async" => Role::Read,
             "_doc" => Role::Write,
             _ => Role::Admin,
         };

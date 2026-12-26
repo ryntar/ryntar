@@ -4157,7 +4157,7 @@ pub struct ScriptVec {
 /// A single-precision result as the number a script goes on with: the double that prints like the float
 /// (Elasticsearch returns a float here, and prints it as one).
 fn float_value(x: f32) -> f64 {
-    x.to_string().parse().unwrap_or(x as f64)
+    crate::util_fmt::float_digits(x)
 }
 
 /// The reason of the error a vector function gets in a script that does not compute a score.
