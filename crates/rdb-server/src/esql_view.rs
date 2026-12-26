@@ -76,22 +76,59 @@ fn keep(srv: &Server, name: &str, query: &str) -> EsResult<Option<String>> {
 }
 
 /// The query with the views its first command names put before it: the texts one after another, and the commands.
-pub(super) fn expand(srv: &Server, text: &str, mut cmds: Vec<Cmd>, mut spans: Vec<Src>) -> EsResult<Expanded> {
+pub(super) fn expand(srv: &Server, text: &str, cmds: Vec<Cmd>, spans: Vec<Src>) -> EsResult<Expanded> {
     let mut text = text.to_string();
-    let mut seen: Vec<String> = Vec::new();
-    let any = |srv: &Server| srv.with_meta(SECTION, |m| m.is_some_and(|m| !m.is_empty()));
-    while let Some(Cmd::From(names, metas)) = cmds.first().filter(|_| any(srv)) {
-        let Some(name) = the_one(srv, names)? else { break };
+    if !srv.with_meta(SECTION, |m| m.is_some_and(|m| !m.is_empty())) {
+        return Ok((text, cmds, spans));
+    }
+    let (cmds, spans) = opened(srv, &mut text, cmds, spans, &mut Vec::new(), &mut 0)?;
+    Ok((text, cmds, spans))
+}
+
+pub(super) type Expanded = (String, Vec<Cmd>, Vec<Src>);
+
+/// `seen`: the views these commands are of, from the outermost one on. `count`: the views opened so far.
+fn opened(
+    srv: &Server,
+    text: &mut String,
+    mut cmds: Vec<Cmd>,
+    mut spans: Vec<Src>,
+    seen: &mut Vec<String>,
+    count: &mut usize,
+) -> EsResult<(Vec<Cmd>, Vec<Src>)> {
+    let begun = seen.len();
+    while let Some(Cmd::From(names, metas)) = cmds.first() {
+        let Some((mut views, others)) = named(srv, names)? else {
+            break;
+        };
+        if views.len() != 1 || !others.is_empty() {
+            let metas = metas.clone();
+            let mut arms = Vec::with_capacity(views.len() + 1);
+            if !others.is_empty() {
+                arms.push((vec![Cmd::From(others, metas.clone())], vec![spans[0]]));
+            }
+            for v in views {
+                let one = vec![Cmd::From(vec![v], metas.clone())];
+                arms.push(opened(srv, text, one, vec![spans[0]], seen, count)?);
+            }
+            cmds[0] = Cmd::Union(arms);
+            break;
+        }
+        let Some(name) = views.pop() else { break };
+        let chain = || seen.join(" -> ");
         if seen.contains(&name) {
-            let chain = seen.join(" -> ");
-            return Err(refused(format!("circular view reference '{name}': {chain}")));
+            return Err(refused(format!("circular view reference '{name}': {}", chain())));
         }
         let Some(query) = query_of(srv, &name) else { break };
+        *count += 1;
+        if *count > MOST {
+            return Err(refused(format!("The query has more than {MOST} views in it")));
+        }
         seen.push(name.clone());
         if seen.len() > DEEPEST {
-            let chain = seen.join(" -> ");
             return Err(refused(format!(
-                "The maximum allowed view depth of {DEEPEST} has been exceeded: {chain}"
+                "The maximum allowed view depth of {DEEPEST} has been exceeded: {}",
+                seen.join(" -> ")
             )));
         }
         let metas = metas.clone();
@@ -100,7 +137,7 @@ pub(super) fn expand(srv: &Server, text: &str, mut cmds: Vec<Cmd>, mut spans: Ve
         text.push_str(&query);
         TEXTS.with(|t| t.borrow_mut().push((from, name)));
         let params = Params::default();
-        let mut parser = Parser::after(&text, from, &params)?;
+        let mut parser = Parser::after(text, from, &params)?;
         let mut all = parser.query()?;
         let mut places = std::mem::take(&mut parser.spans);
         // (what the view does not tell of its documents is not known after it)
@@ -112,19 +149,20 @@ pub(super) fn expand(srv: &Server, text: &str, mut cmds: Vec<Cmd>, mut spans: Ve
         places.extend(spans.drain(1..));
         (cmds, spans) = (all, places);
     }
-    Ok((text, cmds, spans))
+    seen.truncate(begun);
+    Ok((cmds, spans))
 }
-
-pub(super) type Expanded = (String, Vec<Cmd>, Vec<Src>);
 
 fn refused(why: String) -> EsError {
     EsError::new(400, "verification_exception", why)
 }
 
-/// The view that the names of a `FROM` stand for. `None`: they are of indices.
-fn the_one(srv: &Server, names: &[String]) -> EsResult<Option<String>> {
+/// The views that the names of a `FROM` stand for, and the names that are of indices. `None`: all are of indices.
+fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<String>)>> {
     let mut found: Vec<String> = Vec::new();
-    let mut others: Vec<&str> = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    // (whether any name is that of a view or of nothing at all)
+    let mut any = false;
     for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
         let pattern = name.strip_prefix('-').unwrap_or(name);
         let all: Vec<String> = srv.with_meta(SECTION, |m| match pattern.contains('*') {
@@ -140,13 +178,16 @@ fn the_one(srv: &Server, names: &[String]) -> EsResult<Option<String>> {
         });
         if name.starts_with('-') {
             found.retain(|v| !all.contains(v));
-            others.push(name);
+            if all.is_empty() || pattern.contains('*') {
+                others.push(name.into());
+            }
             continue;
         }
         // (a view the caller may not read is not there)
         let all: Vec<String> = all.into_iter().filter(|v| !crate::scope::denies(srv, v)).collect();
+        any |= !all.is_empty();
         if all.is_empty() || pattern.contains('*') {
-            others.push(name);
+            others.push(name.into());
         }
         for v in all {
             if !found.contains(&v) {
@@ -154,18 +195,22 @@ fn the_one(srv: &Server, names: &[String]) -> EsResult<Option<String>> {
             }
         }
     }
-    if found.is_empty() {
+    // (a pattern that no index matches is not in the way)
+    let there = |n: &String| !n.starts_with('-') && !n.contains('*');
+    let patterns = !others.iter().any(there);
+    if patterns && (others.iter().all(|n| n.starts_with('-')) || srv.cat().resolve(&others.join(","), true)?.is_empty())
+    {
+        // (one that matches closed indices only is told of as without views)
+        return Ok((any || !srv.cat().any_like(&others.join(","))).then_some((found, vec![])));
+    }
+    let given = names.iter().flat_map(|n| n.split(',')).count();
+    if found.is_empty() && others.len() == given {
         return Ok(None);
     }
-    // (a pattern that no index matches is not in the way)
-    let more = others.iter().any(|n| !n.starts_with(['-', '*']) && !n.contains('*'))
-        || others.iter().any(|n| !n.starts_with('-')) && !srv.cat().resolve(&others.join(","), true)?.is_empty();
-    if more || found.len() > 1 {
-        return Err(unsupported(
-            "FROM of a view together with other views or indices is not supported by this server",
-        ));
+    if !patterns && !crate::scope::is_limited() {
+        srv.cat().resolve(&others.join(","), true)?;
     }
-    Ok(found.pop())
+    Ok(Some((found, others)))
 }
 
 fn answer(body: J) -> Response {

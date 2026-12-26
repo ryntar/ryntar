@@ -1053,6 +1053,8 @@ impl Warnings {
 enum Lacks {
     /// Elasticsearch has none for its type either
     Type(String),
+    /// the queries whose rows are put together have it with these types
+    Conflict(Vec<String>),
     /// the indices map it so, as is told of, and to these types
     Ambiguous(String, Vec<String>),
     /// Elasticsearch reads it, this server does not
@@ -1272,6 +1274,13 @@ impl<'a> Ctx<'a> {
                 Some(Lacks::Here(t)) => not_read(name, t),
                 Some(Lacks::Type(t)) => self.err(n, format!("Cannot use field [{name}] with unsupported type [{t}]")),
                 Some(Lacks::Ambiguous(how, _)) => self.err(n, how),
+                Some(Lacks::Conflict(all)) => self.err(
+                    n,
+                    format!(
+                        "Column [{name}] has conflicting data types in subqueries: [{}]",
+                        all.join(", ")
+                    ),
+                ),
                 None => self.err(n, format!("Cannot use field [{name}] with unsupported type")),
             });
         }
@@ -3458,9 +3467,24 @@ struct Plan {
     notes: Vec<String>,
     /// failures of the constants of `ROW`
     failed: Warnings,
+    /// queries that give the rows instead of a source: each with the column of its own that every column here is
+    arms: Vec<(Plan, Vec<Option<usize>>)>,
+    /// of such a query: which of its columns the other one looks at
+    needed: Option<Vec<bool>>,
+    /// whether the rows are those of `arms`, be there none
+    arms_only: bool,
+    /// which of the columns of the arms have several types
+    arm_unions: Vec<bool>,
 }
 
 impl Plan {
+    /// The indices that are read, as they were named.
+    fn indices(&self) -> Option<String> {
+        let arms = self.arms.iter().filter_map(|a| a.0.indices());
+        let all: Vec<String> = self.source.iter().map(|s| s.0.clone()).chain(arms).collect();
+        (!all.is_empty()).then(|| all.join(","))
+    }
+
     /// Which columns of the source anything of the plan looks at. What nothing looks at is not worked out either.
     fn used(&mut self) -> Vec<bool> {
         fn mark(e: &E, used: &mut [bool]) {
@@ -3483,8 +3507,12 @@ impl Plan {
         // (what is null for every document is not read; a field this server can not read has to be known to have nothing)
         let unread = |c: &Col| matches!(self.missing.get(&c.name), Some(Lacks::Here(_)));
         let mut used: Vec<bool> = (self.cols.iter())
-            .map(|c| c.ty != Ty::Unsupported || unread(c))
+            // (of several types: the other query may make one of them)
+            .map(|c| c.ty != Ty::Unsupported || unread(c) || self.needed.is_some() && c.union.is_some())
             .collect();
+        if let Some(needed) = &self.needed {
+            used.iter_mut().zip(needed).for_each(|(u, n)| *u &= *n);
+        }
         used.resize(width, true);
         for (step, width) in self.steps.iter_mut().zip(widths).rev() {
             match step {
@@ -3545,7 +3573,7 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
     };
     let expr = named.map_or_else(String::new, |n| n.into_owned());
     if crate::scope::is_limited() && crate::scope::is_nothing(&expr) {
-        let none = Col::new("<no-fields>", Ty::Null);
+        let none = Col::new(NO_FIELDS, Ty::Null);
         return Ok((expr, vec![none], Missing::new()));
     }
     let indices = srv.cat().resolve(&expr, true).map_err(|e| {
@@ -3557,7 +3585,7 @@ fn field_cols(srv: &Server, names: &[String]) -> EsResult<(String, Vec<Col>, Mis
     })?;
     // (a wildcard that stands for closed indices only is no error)
     if indices.is_empty() && srv.cat().any_like(&expr) {
-        return Ok((expr, vec![Col::new("<no-fields>", Ty::Null)], Missing::new()));
+        return Ok((expr, vec![Col::new(NO_FIELDS, Ty::Null)], Missing::new()));
     }
     if indices.is_empty() {
         return Err(EsError::new(
@@ -4146,6 +4174,97 @@ fn move_by(e: &E, by: usize) -> E {
 }
 
 fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Option<J>) -> EsResult<Plan> {
+    let (mut p, limited) = planned(srv, src, cmds, spans, extra_filter)?;
+    // the limit of a query without one, or the most any query gives
+    if !limited {
+        p.notes.insert(
+            0,
+            format!("No limit defined, adding default limit of [{DEFAULT_LIMIT}]"),
+        );
+    }
+    p.steps
+        .push(Step::Limit(if limited { MAX_LIMIT } else { DEFAULT_LIMIT }));
+    Ok(p)
+}
+
+/// The columns of queries whose rows are put together, by name: null where one has it not. One that is not of one type
+/// has no values.
+fn united(all: Vec<Plan>, missing: &mut Missing) -> (Vec<Col>, Vec<(Plan, Vec<Option<usize>>)>) {
+    let mut cols: Vec<Col> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut types: Vec<Vec<(Ty, String)>> = Vec::new();
+    let mut places: Vec<Vec<Option<usize>>> = Vec::with_capacity(all.len());
+    for p in &all {
+        let mut of = vec![None; cols.len()];
+        for (i, c) in p.cols.iter().enumerate() {
+            crate::util::paced(1);
+            if c.name == NO_FIELDS {
+                continue;
+            }
+            let k = *at.entry(c.name.clone()).or_insert_with(|| {
+                cols.push(Col::new(c.name.clone(), Ty::Null));
+                types.push(Vec::new());
+                cols.len() - 1
+            });
+            of.resize(cols.len(), None);
+            of[k] = Some(i);
+            let lacks = p.missing.get(&c.name).filter(|_| c.ty == Ty::Unsupported);
+            match lacks {
+                Some(Lacks::Ambiguous(_, all) | Lacks::Conflict(all)) => {
+                    types[k].extend(all.iter().map(|t| (Ty::Unsupported, t.clone())))
+                }
+                Some(Lacks::Here(t) | Lacks::Type(t)) => types[k].push((c.ty, t.clone())),
+                None if c.ty == Ty::Null => {}
+                None => types[k].push((c.ty, c.ty.name().to_string())),
+            }
+            if let Some(l) = lacks {
+                missing.entry(c.name.clone()).or_insert_with(|| l.clone());
+            }
+        }
+        places.push(of);
+    }
+    for ((k, c), of) in cols.iter_mut().enumerate().zip(types) {
+        match &of[..] {
+            [] => {}
+            [first, rest @ ..] if rest.iter().all(|t| t == first) => c.ty = first.0,
+            _ => {
+                c.ty = Ty::Unsupported;
+                // (a conversion makes them one type, if there are values of all)
+                let mut each: Vec<Ty> = Vec::new();
+                for own in all
+                    .iter()
+                    .zip(&places)
+                    .filter_map(|(p, of)| Some(&p.cols[(*of.get(k)?)?]))
+                {
+                    let types = own.union.as_ref().map_or(std::slice::from_ref(&own.ty), |u| &u[..]);
+                    each.extend(types.iter().filter(|t| **t != Ty::Null));
+                }
+                each.sort_by_key(|t| t.name());
+                each.dedup();
+                c.union = (!each.contains(&Ty::Unsupported)).then(|| Arc::new(each));
+                let how = Lacks::Conflict(of.into_iter().map(|t| t.1).collect());
+                missing.insert(c.name.clone(), how);
+            }
+        }
+    }
+    for of in &mut places {
+        of.resize(cols.len(), None);
+    }
+    if cols.is_empty() {
+        cols.push(Col::new(NO_FIELDS, Ty::Null));
+        places.iter_mut().for_each(|of| of.push(None));
+    }
+    (cols, all.into_iter().zip(places).collect())
+}
+
+/// The column of indices without any.
+const NO_FIELDS: &str = "<no-fields>";
+
+/// The plan but for the limit every query has, and whether the query has one itself.
+fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Option<J>) -> EsResult<(Plan, bool)> {
+    // whether the query limits its rows itself
+    let mut limited = false;
+    let each_filter = extra_filter.clone();
     let mut it = cmds.into_iter();
     let mut p = Plan {
         source: None,
@@ -4159,6 +4278,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
         missing: Missing::new(),
         notes: vec![],
         failed: Warnings::default(),
+        arms: vec![],
+        needed: None,
+        arms_only: false,
+        arm_unions: vec![],
     };
     p.native.extra_filter = !p.filter.is_empty();
     let mut missing = Missing::new();
@@ -4192,6 +4315,21 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
             s.p.source = Some((expr, fc.iter().map(|c| (c.name.clone(), c.ty)).collect()));
             s.cols = fc;
             s.pushable = true;
+        }
+        Some(Cmd::Union(all)) => {
+            let mut plans = Vec::with_capacity(all.len());
+            for (cmds, spans) in all {
+                go_on()?;
+                let (mut p, limits) = planned(srv, src, cmds, &spans, each_filter.clone())?;
+                limited |= limits;
+                s.p.notes.append(&mut p.notes);
+                s.p.failed.join(std::mem::take(&mut p.failed));
+                plans.push(p);
+            }
+            (s.cols, s.p.arms) = united(plans, &mut missing);
+            s.p.row = vec![V::Null; s.cols.len()];
+            s.p.arms_only = true;
+            s.p.arm_unions = s.cols.iter().map(|c| c.union.is_some()).collect();
         }
         Some(Cmd::Row(fields)) => {
             let cx = Ctx {
@@ -4238,8 +4376,6 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
         place: Place::Row,
         from: spans[0],
     };
-    // whether the query limits its rows itself
-    let mut limited = false;
     // columns made by EVAL
     let mut evals = 0;
     // the last LIMIT so far, and what must not come after one
@@ -4517,7 +4653,9 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
                 names.sort_by(|a, b| a.0.cmp(&b.0));
                 s.dig(&cx, *span, &input, "Grok", Dug::Grok(all, names))?;
             }
-            Cmd::From(..) | Cmd::Row(_) | Cmd::ShowInfo => return Err(unsupported("a source command after the first")),
+            Cmd::From(..) | Cmd::Row(_) | Cmd::Union(_) | Cmd::ShowInfo => {
+                return Err(unsupported("a source command after the first"))
+            }
         }
     }
     if !late.is_empty() {
@@ -4532,19 +4670,10 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Op
     for i in 0..s.cols.len() {
         s.settled(&cx, i)?;
     }
-    // the limit of a query without one, or the most any query gives
-    if !limited {
-        s.p.notes.insert(
-            0,
-            format!("No limit defined, adding default limit of [{DEFAULT_LIMIT}]"),
-        );
-    }
-    s.p.steps
-        .push(Step::Limit(if limited { MAX_LIMIT } else { DEFAULT_LIMIT }));
     s.p.cols = s.cols;
     let renamed = std::mem::replace(&mut s.p.missing, missing);
     s.p.missing.extend(renamed);
-    Ok(s.p)
+    Ok((s.p, limited))
 }
 
 fn missing_of(renamed: &Missing, missing: &Missing, name: &str) -> Option<Lacks> {
@@ -4776,7 +4905,11 @@ struct Exec<'a> {
     refused: Option<EsError>,
     /// rows on their way, and the steps they go to
     work: Vec<(usize, Vec<V>)>,
+    /// what takes the rows instead of `out`; `false`: no more
+    sink: Option<Sink<'a>>,
 }
+
+type Sink<'a> = &'a mut dyn FnMut(Vec<V>) -> bool;
 
 /// The rows of a query, the warnings, and how many rows its steps gave.
 type Finished = (Vec<Vec<V>>, Warnings, u64);
@@ -4802,6 +4935,7 @@ impl<'a> Exec<'a> {
             handled: 0,
             refused: None,
             work: vec![],
+            sink: None,
         }
     }
 
@@ -4920,7 +5054,14 @@ impl<'a> Exec<'a> {
             }
         }
         self.emitted += 1;
-        self.out.push(row);
+        match &mut self.sink {
+            None => self.out.push(row),
+            Some(give) => {
+                if !give(row) {
+                    self.fill(steps.len());
+                }
+            }
+        }
     }
 
     /// The `LIMIT` at `i` takes no more rows.
@@ -5146,6 +5287,20 @@ fn keyword_under<'a>(
         return None;
     };
     is(k, "doc_values", true).then_some((k, ignore_above.unwrap_or(usize::MAX)))
+}
+
+/// Whether a value of `_source` is one of the field only if the index has seen it as such, as Elasticsearch decides it: a
+/// document older than the field, or than what the field asks of its values, has none. What leaves no trace in the index
+/// (a text without norms, a field that is neither indexed nor has doc values, a shape) is as it was written.
+fn seen_by_index(m: &crate::mapping::Mapping, name: &str, ty: Ty) -> bool {
+    let Some(f) = m.get(name) else { return false };
+    let is = |f: &crate::mapping::FieldDef, k: &str| f.extra.get(k).is_none_or(|v| v == &J::Bool(true) || v == "true");
+    // (a text that has a keyword under it is that keyword)
+    match ty {
+        _ if ty.spatial() => false,
+        Ty::Text if keyword_under(m, f).is_none() => is(f, "index") && is(f, "norms"),
+        _ => is(f, "index") || is(f, "doc_values"),
+    }
 }
 
 /// The values of a field in a document as the index has them: with `null_value`, `copy_to` and the parent of a
@@ -5466,12 +5621,39 @@ pub(crate) fn handle_within(
 
 /// The rows of a search into the steps, as a scroll over the `_source` of all documents: for clusters with nodes that
 /// have no [`rows`]. How many documents there were, and how many values.
-fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, u64)> {
+fn scrolled(srv: &Server, p: &Plan, mut search: J, ex: &mut Exec) -> EsResult<(u64, u64)> {
     let Some((index, fields)) = &p.source else {
         return Ok((0, 0));
     };
     let plain = fields.len() - p.metas;
     let whole = search["_source"] == true;
+    // (which fields the index has of a document is told with it: each is a named query that decides nothing)
+    let cat = srv.cat().resolve(index, true)?;
+    let named = |i: usize| format!("\u{0}{i}");
+    let seen: Vec<bool> = (fields[..plain].iter())
+        .map(|(n, _)| {
+            let of = |m: &crate::mapping::Mapping| {
+                let ty = m.get(n).map(|f| Ty::of_mapping(f.type_name()));
+                ty.is_some_and(|ty| ty != Ty::Unsupported && seen_by_index(m, n, ty))
+            };
+            cat.iter().any(|i| of(&i.mapping()))
+        })
+        .collect();
+    let asked: Vec<J> = (0..plain)
+        .filter(|&i| seen[i])
+        .map(|i| json!({"exists": {"field": fields[i].0, "_name": named(i)}}))
+        .collect();
+    if !asked.is_empty() {
+        let groups: Vec<J> = asked
+            .chunks(500)
+            .map(|c| json!({"bool": {"should": c, "must": {"match_all": {}}}}))
+            .collect();
+        let main = match search["query"].take() {
+            J::Null => json!({"match_all": {}}),
+            q => q,
+        };
+        search["query"] = json!({"bool": {"filter": main, "should": groups}});
+    }
     let (mut documents, mut values) = (0, 0);
     // the indices by name, and what of a document the fields are read from
     let indices: HashMap<String, (Arc<Index>, Arc<crate::mapping::Mapping>)> = srv
@@ -5508,6 +5690,12 @@ fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, 
                     analyzers: &index.analyzers,
                     index: &index.name,
                 };
+                let told: Vec<&str> = h["matched_queries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(J::as_str)
+                    .collect();
                 let mut row = Vec::with_capacity(fields.len());
                 for (i, (name, ty)) in fields.iter().enumerate() {
                     // (of several types a value has that of its index)
@@ -5522,6 +5710,10 @@ fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, 
                     }
                     if i >= plain {
                         row.push(meta_value(name, h));
+                        continue;
+                    }
+                    if seen[i] && !told.contains(&&*named(i)) && seen_by_index(mapping, name, *ty) {
+                        row.push(V::Null);
                         continue;
                     }
                     match field_value(&reader, name, *ty, &src) {
@@ -5553,6 +5745,152 @@ fn scrolled(srv: &Server, p: &Plan, search: J, ex: &mut Exec) -> EsResult<(u64, 
         Some(e) => Err(e),
         None => Ok((documents, values)),
     }
+}
+
+/// What came of a plan: how many documents and values were read for it, too.
+struct Ran {
+    finished: Finished,
+    documents: u64,
+    values: u64,
+}
+
+/// Runs a plan. `sink` gets its rows, if there is one.
+fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
+    // the fields nothing looks at are not read: neither what they have nor how many values matters
+    let used = p.used();
+    let metas = p.metas;
+    if let Some((index, fields)) = &mut p.source {
+        for (i, (name, ty)) in fields.iter_mut().enumerate() {
+            if !used.get(i).copied().unwrap_or(false) {
+                p.unions.remove(name);
+                *ty = Ty::Unsupported;
+            } else if let Some(Lacks::Here(t)) = p.missing.get(name) {
+                // (a field that no document has a value of is read all the same)
+                if has_values(srv, index, name)? {
+                    return Err(not_read(name, t));
+                }
+                *ty = Ty::Unsupported;
+            }
+        }
+    }
+    let failed = std::mem::take(&mut p.failed);
+    let mut arms = std::mem::take(&mut p.arms);
+    let p = &*p;
+    let mut ex = Exec::new(&p.steps);
+    ex.w = failed;
+    if let Some(s) = sink {
+        ex.sink = Some(s);
+    }
+    let mut documents = 0u64;
+    let mut values = 0u64;
+    let mut blocked = None;
+    let native_src = match &p.source {
+        Some((index, fields)) if native::enabled() && p.unions.is_empty() => native::prepare(srv, p, index, fields),
+        _ => None,
+    };
+    match (&p.source, native_src) {
+        (None, _) if p.arms_only => {
+            for (arm, of) in &mut arms {
+                if ex.done {
+                    break;
+                }
+                let mut needed = vec![false; arm.cols.len()];
+                for (i, u) in of.iter().zip(&used) {
+                    if let (Some(i), true) = (i, u) {
+                        needed[*i] = true;
+                    }
+                }
+                arm.needed = Some(needed);
+                // (where the types differ, a value carries its own)
+                let tag = |(i, several): (&Option<usize>, &bool)| {
+                    let own = &arm.cols[(*i).filter(|_| *several)?];
+                    own.union.is_none().then_some(own.ty)
+                };
+                let tags: Vec<Option<Ty>> = of.iter().zip(&p.arm_unions).map(tag).collect();
+                let mut give = |mut row: Vec<V>| {
+                    // (each column once: no two here are one of the other's)
+                    let one = |(i, tag): (&Option<usize>, &Option<Ty>)| match (
+                        i.map_or(V::Null, |i| std::mem::replace(&mut row[i], V::Null)),
+                        tag,
+                    ) {
+                        (V::Null, _) => V::Null,
+                        (v, Some(t)) => V::Of(*t, Box::new(v)),
+                        (v, None) => v,
+                    };
+                    ex.push(of.iter().zip(&tags).map(one).collect());
+                    !ex.done
+                };
+                let ran = run(srv, arm, Some(&mut give))?;
+                documents += ran.documents;
+                values += ran.values;
+                ex.w.join(ran.finished.1);
+            }
+        }
+        (None, _) => ex.push(p.row.iter().map(V::copy).collect()),
+        (Some(_), Some(src)) => {
+            let out = native::run(&src, p, &mut ex)?;
+            documents = out.documents;
+            values = out.values;
+            blocked = out.rows;
+        }
+        (Some((index, fields)), None) => {
+            let mut names = std::collections::HashSet::new();
+            let plain = fields.len() - metas;
+            for i in srv.cat().resolve(index, true)? {
+                let m = i.mapping();
+                let read = fields[..plain]
+                    .iter()
+                    .filter(|(n, t)| *t != Ty::Unsupported || p.unions.contains(n));
+                for f in read.filter_map(|(n, _)| m.get(n)) {
+                    names.extend(crate::present::paths(&m, f).into_iter().map(|p| p.to_string()));
+                }
+            }
+            // (what `METADATA` names comes last)
+            let plain = fields.len() - metas;
+            let wanted = |name: &str| fields[plain..].iter().any(|(n, t)| n == name && *t != Ty::Unsupported);
+            let whole = wanted("_source");
+            let source = match (whole, names.is_empty()) {
+                (true, _) => J::Bool(true),
+                (_, true) => J::Bool(false),
+                _ => json!(names),
+            };
+            let mut search = json!({"query": {"match_all": {}}, "_source": source, "size": PAGE});
+            if !p.filter.is_empty() {
+                search["query"] = json!({"bool": {"filter": p.filter}});
+            }
+            if wanted("_version") {
+                search["version"] = J::Bool(true);
+            }
+            let asked = rows::Asked {
+                fields: fields.clone(),
+                own: fields.iter().map(|(n, _)| p.unions.contains(n)).collect(),
+                metas: plain,
+                search: search.clone(),
+                scored: false,
+                questions: vec![],
+            };
+            let shards = match native::enabled() {
+                true => rows::open(srv, index, asked)?,
+                false => None,
+            };
+            (documents, values) = match shards {
+                Some(shards) => shards.stream(&mut ex)?,
+                None => scrolled(srv, p, search, &mut ex)?,
+            };
+        }
+    }
+    if let Some(e) = ex.refused.take() {
+        return Err(e);
+    }
+    let finished = match blocked {
+        Some(rows) => ex.finish_with(rows)?,
+        None => ex.finish()?,
+    };
+    Ok(Ran {
+        finished,
+        documents,
+        values,
+    })
 }
 
 fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Response> {
@@ -5676,95 +6014,10 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     p.failed.join(FOLDED.with(|w| std::mem::take(&mut *w.borrow_mut())));
     crate::obs::stage(&trace, 0, "plan", c, || J::Null);
     let c_exec = crate::obs::clock(&trace);
-    // the fields nothing looks at are not read: neither what they have nor how many values matters
-    let used = p.used();
-    let metas = p.metas;
-    if let Some((index, fields)) = &mut p.source {
-        for (i, (name, ty)) in fields.iter_mut().enumerate() {
-            if !used.get(i).copied().unwrap_or(false) {
-                p.unions.remove(name);
-                *ty = Ty::Unsupported;
-            } else if let Some(Lacks::Here(t)) = p.missing.get(name) {
-                // (a field that no document has a value of is read all the same)
-                if has_values(srv, index, name)? {
-                    return Err(not_read(name, t));
-                }
-                *ty = Ty::Unsupported;
-            }
-        }
-    }
-    let failed = std::mem::take(&mut p.failed);
-    let p = p;
-    let mut ex = Exec::new(&p.steps);
-    ex.w = failed;
-    let mut documents = 0u64;
-    let mut values = 0u64;
-    let mut blocked = None;
-    let native_src = match &p.source {
-        Some((index, fields)) if native::enabled() && p.unions.is_empty() => native::prepare(srv, &p, index, fields),
-        _ => None,
-    };
-    match (&p.source, native_src) {
-        (None, _) => ex.push(p.row.iter().map(V::copy).collect()),
-        (Some(_), Some(src)) => {
-            let out = native::run(&src, &p, &mut ex)?;
-            documents = out.documents;
-            values = out.values;
-            blocked = out.rows;
-        }
-        (Some((index, fields)), None) => {
-            let mut names = std::collections::HashSet::new();
-            let plain = fields.len() - metas;
-            for i in srv.cat().resolve(index, true)? {
-                let m = i.mapping();
-                let read = fields[..plain]
-                    .iter()
-                    .filter(|(n, t)| *t != Ty::Unsupported || p.unions.contains(n));
-                for f in read.filter_map(|(n, _)| m.get(n)) {
-                    names.extend(crate::present::paths(&m, f).into_iter().map(|p| p.to_string()));
-                }
-            }
-            // (what `METADATA` names comes last)
-            let plain = fields.len() - metas;
-            let wanted = |name: &str| fields[plain..].iter().any(|(n, t)| n == name && *t != Ty::Unsupported);
-            let whole = wanted("_source");
-            let source = match (whole, names.is_empty()) {
-                (true, _) => J::Bool(true),
-                (_, true) => J::Bool(false),
-                _ => json!(names),
-            };
-            let mut search = json!({"query": {"match_all": {}}, "_source": source, "size": PAGE});
-            if !p.filter.is_empty() {
-                search["query"] = json!({"bool": {"filter": p.filter}});
-            }
-            if wanted("_version") {
-                search["version"] = J::Bool(true);
-            }
-            let asked = rows::Asked {
-                fields: fields.clone(),
-                own: fields.iter().map(|(n, _)| p.unions.contains(n)).collect(),
-                metas: plain,
-                search: search.clone(),
-                scored: false,
-                questions: vec![],
-            };
-            let shards = match native::enabled() {
-                true => rows::open(srv, index, asked)?,
-                false => None,
-            };
-            (documents, values) = match shards {
-                Some(shards) => shards.stream(&mut ex)?,
-                None => scrolled(srv, &p, search, &mut ex)?,
-            };
-        }
-    }
-    if let Some(e) = ex.refused.take() {
-        return Err(e);
-    }
-    let (rows, warnings, emitted) = match blocked {
-        Some(rows) => ex.finish_with(rows)?,
-        None => ex.finish()?,
-    };
+    let indices = p.indices();
+    let ran = run(srv, &mut p, None)?;
+    let (rows, warnings, emitted) = ran.finished;
+    let (documents, values) = (ran.documents, ran.values);
     let took = t0.elapsed();
     let column = |c: &Col| {
         let mut out = json!({"name": c.name, "type": c.ty.column()});
@@ -5772,6 +6025,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             match p.missing.get(&c.name) {
                 Some(Lacks::Here(t)) => out["type"] = json!(t),
                 Some(Lacks::Type(t)) => out["original_types"] = json!([t]),
+                Some(Lacks::Conflict(all)) => out["original_types"] = json!(all),
                 Some(Lacks::Ambiguous(_, all)) => {
                     out["original_types"] = json!(all);
                     out["suggested_cast"] = json!("keyword");
@@ -5818,7 +6072,8 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     out.insert("columns".into(), J::Array(columns));
     out.insert("values".into(), J::Array(values_json));
     let told = |k: &str| o.get(k) == Some(&J::Bool(true));
-    if let Some((index, _)) = p.source.as_ref().filter(|_| told("include_execution_metadata")) {
+    if let Some(index) = indices.filter(|_| told("include_execution_metadata")) {
+        let index = &index;
         let shards: usize = srv.cat().resolve(index, true)?.iter().map(|i| i.shards.len()).sum();
         let here = json!({
             "status": "successful", "indices": index, "took": took_ms,

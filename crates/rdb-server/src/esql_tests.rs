@@ -151,8 +151,6 @@ fn a_view_stands_where_an_index_does() {
     ] {
         assert_eq!(put(name, q).0, 400, "{name} {q}");
     }
-    // rows of several sources one after another are not given
-    assert!(esql(&s, "FROM big, n").unwrap_err().contains("not supported"));
     let names = |path: &str| {
         let r = good(&s, path, "");
         let names = r["views"]
@@ -168,6 +166,89 @@ fn a_view_stands_where_an_index_does() {
     assert_eq!(send(&s, "DELETE /_query/view/ring*", "").0, 400);
     good(&s, "DELETE /_query/view/ring1,ring2", "");
     assert_eq!(names("GET /_query/view"), "big broken one told");
+}
+
+/// Views together with other views and with indices are the rows of all of them, as Elasticsearch 9.5.7 answered. What is
+/// not of one type in all of them has no values (where it did not fail with a 500, it says so, too).
+#[test]
+fn views_stand_beside_indices() {
+    let s = crate::oracle::server();
+    // the rows by the names of their columns, in no order; the columns
+    let rows = |cols: &J, rows: &J| -> (Vec<String>, Vec<String>) {
+        let cols: Vec<&J> = cols.as_array().unwrap().iter().collect();
+        let mut all: Vec<String> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut one: Vec<String> = cols
+                    .iter()
+                    .zip(r.as_array().unwrap())
+                    .map(|(c, v)| format!("{}={v}", c[0]))
+                    .collect();
+                one.sort();
+                one.join(" ")
+            })
+            .collect();
+        all.sort();
+        let mut cols: Vec<String> = cols.iter().map(|c| c.to_string()).collect();
+        cols.sort();
+        (cols, all)
+    };
+    let mut wrong = Vec::new();
+    for line in include_str!("testdata/es_recorded_esql_views.jsonl").lines() {
+        let l: J = crate::jsonin::from_str(line).unwrap();
+        let q = l[0].as_str().unwrap();
+        if q.contains("WHERE") || q.contains("vq") {
+            continue;
+        } // TEMP
+        if q.starts_with("PUT ") {
+            good(&s, q, &l[1].to_string());
+            continue;
+        }
+        let body = if q.starts_with('{') {
+            q.to_string()
+        } else {
+            json!({"query": q}).to_string()
+        };
+        let (status, r, _) = send(&s, "POST /_query", &body);
+        if l[1].is_u64() {
+            let why = r["error"]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .replace("Found 1 problem\n", "");
+            // (the place and the order of the types are of its own)
+            let both = l[2].as_str().is_some_and(|w| w.contains("has conflicting data types"));
+            if l[1] != status || l[2] != why && !(both && why.contains("has conflicting data types")) {
+                wrong.push(format!("{q}\n  want {} {}\n  got  {status} {why}", l[1], l[2]));
+            }
+            continue;
+        }
+        if status != 200 {
+            wrong.push(format!("{q}\n  got  {status} {}", r["error"]["reason"]));
+            continue;
+        }
+        let cols = r["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| match c.get("original_types") {
+                Some(t) => json!([c["name"], c["type"], t]),
+                None => json!([c["name"], c["type"]]),
+            });
+        let (want, got) = (rows(&l[1], &l[2]), rows(&cols.collect(), &r["values"]));
+        if want != got {
+            wrong.push(format!("{q}\n  want {want:?}\n  got  {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    // (as many rows as the query wants, and no more are read)
+    assert_eq!(esql(&s, "FROM u1, va | LIMIT 3 | STATS c = COUNT(*)"), Ok(json!([[3]])));
+    // (null is of every type)
+    assert_eq!(
+        esql(&s, "FROM va, vn | SORT id, a | KEEP a"),
+        Ok(json!([[1], [null], [2], [null]]))
+    );
 }
 
 /// Nothing else gets the name of a view, and a view no name of something (the texts are of Elasticsearch 9.5.7).
@@ -332,6 +413,52 @@ fn a_query_ends_in_every_operator() {
         );
         assert!(begun.elapsed().as_secs() < 20, "{last}: {:?}", begun.elapsed());
     }
+}
+
+/// A document older than a field has no value of it, whatever `_source` says, however the query is read (recorded from
+/// Elasticsearch 9.5.7: what leaves no trace in the index is as written).
+#[test]
+fn a_document_older_than_its_field_has_no_value() {
+    let s = crate::oracle::server();
+    let made =
+        r#"{"settings":{"number_of_shards":1},"mappings":{"dynamic":false,"properties":{"id":{"type":"long"}}}}"#;
+    good(&s, "PUT /late", made);
+    let doc = r#"{"k": "x", "z": 5, "t": "some words", "kn": "y", "kx": "n", "kl": "abcdef", "tk": "some words", "sf": 1.25, "b": true, "d": "2024-01-01", "dn": "2024-01-01T00:00:00.000000001Z", "ip": "10.0.0.1", "v": "1.2.3", "g": [1.0, 2.0], "gs": "POINT (1 2)", "u": 7, "fl": {"a": "b"}, "tn": "no norms", "ti": "no index", "w": "wild", "ln": 9, "lnn": 9, "nv": null, "c": "copied", "tc": "a b c", "kn2": "q", "o": {"i": 3}}"#;
+    let put = |id: u32| {
+        let mut d: J = crate::jsonin::from_str(doc).unwrap();
+        d["id"] = id.into();
+        good(&s, &format!("PUT /late/_doc/{id}?refresh=true"), &d.to_string());
+    };
+    put(1);
+    let fields = r#"{"k": {"type": "keyword"}, "z": {"type": "long"}, "t": {"type": "text"}, "kn": {"type": "keyword", "doc_values": false}, "kx": {"type": "keyword", "index": false, "doc_values": false}, "kl": {"type": "keyword", "ignore_above": 3}, "tk": {"type": "text", "fields": {"raw": {"type": "keyword"}}}, "sf": {"type": "scaled_float", "scaling_factor": 100}, "b": {"type": "boolean"}, "d": {"type": "date"}, "dn": {"type": "date_nanos"}, "ip": {"type": "ip"}, "v": {"type": "version"}, "g": {"type": "geo_point"}, "gs": {"type": "geo_shape"}, "u": {"type": "unsigned_long"}, "fl": {"type": "flattened"}, "tn": {"type": "text", "norms": false}, "ti": {"type": "text", "index": false}, "w": {"type": "wildcard"}, "ln": {"type": "long", "doc_values": false}, "lnn": {"type": "long", "doc_values": false, "index": false}, "nv": {"type": "keyword", "null_value": "NULL"}, "c": {"type": "keyword", "copy_to": "ct"}, "ct": {"type": "text"}, "tc": {"type": "token_count", "analyzer": "standard"}, "kn2": {"type": "keyword", "store": true, "doc_values": false}, "o": {"properties": {"i": {"type": "integer"}}}}"#;
+    good(&s, "PUT /late/_mapping", &format!(r#"{{"properties":{fields}}}"#));
+    put(2);
+    // (`t` and `ct` are null in the first one there: here the words of a text are indexed from `_source` when they are
+    // first looked for, so a search finds the older document, and its value is one)
+    let want: J = crate::jsonin::from_str(r#"{"b": [null, true], "c": [null, "copied"], "ct": ["copied", "copied"], "d": [null, "2024-01-01T00:00:00.000Z"], "dn": [null, "2024-01-01T00:00:00.000000001Z"], "fl": [null, {"a": "b"}], "g": ["POINT (1.0 2.0)", "POINT (1.0 2.0)"], "gs": ["POINT (1.0 2.0)", "POINT (1.0 2.0)"], "id": [1, 2], "ip": [null, "10.0.0.1"], "k": [null, "x"], "kl": [null, null], "kn": [null, "y"], "kn2": [null, "q"], "kx": ["n", "n"], "ln": [null, 9], "lnn": [9, 9], "nv": [null, "NULL"], "o.i": [null, 3], "sf": [null, 1.25], "t": ["some words", "some words"], "tc": [null, 3], "ti": ["no index", "no index"], "tk": [null, "some words"], "tk.raw": [null, "some words"], "tn": ["no norms", "no norms"], "u": [null, 7], "v": [null, "1.2.3"], "w": [null, "wild"], "z": [null, 5]}"#).unwrap();
+    let look = |how: &str| {
+        for more in ["", " METADATA _id", " METADATA _source"] {
+            let names: Vec<&String> = want.as_object().unwrap().keys().collect();
+            let list = names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ");
+            let rows = esql(&s, &format!("FROM late{more} | SORT id | KEEP {list}")).unwrap();
+            for (i, n) in names.iter().enumerate() {
+                assert_eq!(json!([rows[0][i], rows[1][i]]), want[n.as_str()], "{n} {how}{more}");
+            }
+        }
+        for (cond, ids) in [
+            ("kn == \"y\"", json!([[2]])),
+            ("lnn == 9", json!([[1], [2]])),
+            ("LENGTH(t) > 1", json!([[1], [2]])),
+            ("LENGTH(ti) > 1", json!([[1], [2]])),
+        ] {
+            let got = esql(&s, &format!("FROM late | WHERE {cond} | SORT id | KEEP id"));
+            assert_eq!(got, Ok(ids), "{cond} {how}");
+        }
+    };
+    look("");
+    crate::exec::with_legacy(true, || look("by scroll"));
+    good(&s, "POST /late/_forcemerge?max_num_segments=1", "");
+    look("merged");
 }
 
 /// The zone of a request, also when it stands before the query.

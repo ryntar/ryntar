@@ -396,6 +396,8 @@ pub(super) enum Cmd {
     /// the names of indices, and the columns about the documents
     From(Vec<String>, Vec<Named>),
     Row(Vec<Field>),
+    /// the rows of these queries, one after another: views together with others and with indices
+    Union(Vec<(Vec<Cmd>, Vec<Src>)>),
     ShowInfo,
     /// what a query wants to know of the documents of a view: null where the view does not tell
     Absent(Vec<Named>),

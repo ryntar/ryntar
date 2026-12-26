@@ -10,14 +10,14 @@
 //! Between nodes: opening the context of a shard (`_internal/ctx/open`) tells whether its node has such pages
 //! ([`WIRE`]). A node of 1.3 has not, and the query scrolls over `_source` as it always did.
 
-use super::{cmp_v, field_value, keyword_under, meta_value, Exec, Ty, PAGE, V};
+use super::{cmp_v, field_value, keyword_under, meta_value, seen_by_index, Exec, Ty, PAGE, V};
 use crate::api::Server;
 use crate::col::Col;
 use crate::error::{EsError, EsResult};
 use crate::exec::{self, Within};
 use crate::index::{Index, SegState, ShardSnapshot};
 use crate::mapping::Mapping;
-use crate::query::{Named, Res, ShardCtx};
+use crate::query::{Named, Res, ShardCtx, Q};
 use crate::search::{Cand, SearchReq, Target};
 use rdb_common::sync::{Arc, Mutex};
 use roaring::RoaringBitmap;
@@ -120,8 +120,8 @@ enum From {
     Nothing,
     Same(V),
     Plain(Plain),
-    /// a value of `_source`
-    Written(Ty),
+    /// a value of `_source`, if the index has one there ([`seen_by_index`])
+    Written(Ty, Option<Q>),
     /// what a hit tells of its document
     Told,
     Score,
@@ -133,7 +133,13 @@ fn plain_of(m: &Mapping, name: &str, ty: Ty, segs: &ShardSnapshot) -> From {
     let Some(mut f) = m.get(name) else {
         return From::Nothing;
     };
-    let written = From::Written(ty);
+    let written = From::Written(
+        ty,
+        seen_by_index(m, name, ty).then(|| Q::Exists {
+            field: name.to_string(),
+            boost: 1.0,
+        }),
+    );
     if ty == Ty::Text {
         // (as `field_value`: the keyword under a text, unless it left a value out)
         let Some((k, longest)) = keyword_under(m, f) else {
@@ -530,7 +536,7 @@ impl Reader {
                 ..Page::default()
             });
         }
-        let from_hits = self.cols.iter().any(|c| matches!(c, From::Written(_) | From::Told));
+        let from_hits = self.cols.iter().any(|c| matches!(c, From::Written(..) | From::Told));
         let most = most.clamp(1, if from_hits { PAGE } else { MOST_ROWS });
         let n = most.min(self.rows.len());
         let rows: Vec<u32> = self.rows.drain(..n).collect();
@@ -546,7 +552,7 @@ impl Reader {
             Some(text) => crate::jsonin::from_str(text).unwrap_or(J::Null),
             None => h["_source"].clone(),
         };
-        let sources: Vec<J> = match self.cols.iter().any(|c| matches!(c, From::Written(_))) {
+        let sources: Vec<J> = match self.cols.iter().any(|c| matches!(c, From::Written(..))) {
             true => hits.iter().map(written).collect(),
             false => vec![],
         };
@@ -562,15 +568,19 @@ impl Reader {
                     None => Cells::Same(V::Null),
                 },
                 From::Told => Cells::Any(hits.iter().map(|h| meta_value(&self.asked.fields[i].0, h)).collect()),
-                From::Written(ty) => {
+                From::Written(ty, seen) => {
+                    let has = seen.as_ref().map(|q| self.among(q, &rows)).transpose()?;
                     let reader = crate::present::Reader {
                         mapping: &self.mapping,
                         analyzers: &self.of.index.analyzers,
                         index: &self.of.index.name,
                     };
                     let name = &self.asked.fields[i].0;
-                    let of = |src: &J| field_value(&reader, name, *ty, src);
-                    Cells::Any(sources.iter().map(of).collect::<EsResult<_>>()?)
+                    let of = |(src, r): (&J, &u32)| match &has {
+                        Some(has) if !has.contains(*r) => Ok(V::Null),
+                        _ => field_value(&reader, name, *ty, src),
+                    };
+                    Cells::Any(sources.iter().zip(&rows).map(of).collect::<EsResult<_>>()?)
                 }
                 From::Score => {
                     let score = |r: &u32| self.scores.as_ref().map_or(0.0, |s| s[*r as usize]);
@@ -593,7 +603,7 @@ impl Reader {
             };
             // (what is of several types carries its own)
             let cells = match (c, self.asked.own[i]) {
-                (From::Plain(_) | From::Written(_), true) => {
+                (From::Plain(_) | From::Written(..), true) => {
                     let ty = self.mapping.get(&self.asked.fields[i].0);
                     let ty = ty.map_or(Ty::Unsupported, |f| Ty::of_mapping(f.type_name()));
                     let mut cells = cells;
@@ -619,6 +629,14 @@ impl Reader {
             bytes,
             last: last && self.seg + 1 == self.of.snap.segs.len(),
         })
+    }
+
+    /// Which of these rows of the segment match.
+    fn among(&self, q: &Q, rows: &[u32]) -> EsResult<RoaringBitmap> {
+        let st = &self.of.snap.segs[self.seg];
+        let rows = RoaringBitmap::from_sorted_iter(rows.iter().copied()).unwrap_or_default();
+        let c = exec::compile(&self.context(&self.searches[0]), q, st, false)?;
+        exec::live_matches(&*c, st, Some(&Within::Set(&rows)))
     }
 
     /// What a search tells of these rows of the segment.

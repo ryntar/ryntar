@@ -3290,6 +3290,39 @@ fn rows_of_esql_come_from_the_shards_of_all_nodes() {
         assert_eq!(r["values"], json!([["r1", 20, ["all", "k6"]], ["r2", 20, "some text"]]));
         assert_eq!(esql(node, "FROM r1 | LIMIT 3 | STATS COUNT(*)")["values"], json!([[3]]));
     }
+    // a field made after a document has nothing of it, with `_source` and without; views stand beside indices
+    let made =
+        r#"{"settings":{"number_of_shards":2},"mappings":{"dynamic":false,"properties":{"id":{"type":"long"}}}}"#;
+    c.call(0, "PUT", "/late", made);
+    c.call(
+        1,
+        "PUT",
+        "/late/_doc/1?refresh=true",
+        r#"{"id":1,"k":"x","z":5,"sc":1.25}"#,
+    );
+    let fields = r#"{"properties":{"k":{"type":"keyword"},"z":{"type":"long"},"sc":{"type":"scaled_float","scaling_factor":100}}}"#;
+    c.call(2, "PUT", "/late/_mapping", fields);
+    c.call(
+        1,
+        "PUT",
+        "/late/_doc/2?refresh=true",
+        r#"{"id":2,"k":"x","z":5,"sc":1.25}"#,
+    );
+    c.call(
+        0,
+        "PUT",
+        "/_query/view/lv",
+        r#"{"query":"FROM late | STATS n = COUNT(z)"}"#,
+    );
+    for node in 0..3 {
+        for more in ["", " METADATA _id", " METADATA _source"] {
+            let r = esql(node, &format!("FROM late{more} | SORT id | KEEP id, k, z, sc"));
+            let want = json!([[1, null, null, null], [2, "x", 5, 1.25]]);
+            assert_eq!(r["values"], want, "node {node}{more}");
+        }
+        let r = esql(node, "FROM late, lv | SORT id | KEEP id, n");
+        assert_eq!(r["values"], json!([[1, null], [2, null], [null, 1]]), "node {node}");
+    }
     let end = Instant::now() + Duration::from_secs(20);
     while (0..3).any(|n| search_contexts(&c, n) > 0) {
         assert!(Instant::now() < end, "contexts are left");
