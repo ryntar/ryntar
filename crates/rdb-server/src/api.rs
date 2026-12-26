@@ -2958,7 +2958,7 @@ impl Server {
         let mut cat = self.cat_mut();
         let mut list = cat.resolve_own(expr, true)?;
         list.retain(|i| uuid.is_none_or(|u| i.uuid == u));
-        if list.is_empty() && !util::names_many(expr) && !crate::ixopts::now().ignore_unavailable {
+        if list.is_empty() && !util::may_name_nothing(expr) {
             return Err(EsError::index_not_found(expr));
         }
         for i in &list {

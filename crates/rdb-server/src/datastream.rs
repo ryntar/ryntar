@@ -804,7 +804,7 @@ pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<Strin
     check_no_write_index(&cat, &list)?;
     let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
     if names.is_empty() {
-        if !crate::util::names_many(expr) {
+        if !crate::util::may_name_nothing(expr) {
             return Err(EsError::index_not_found(expr));
         }
         return Ok(None);

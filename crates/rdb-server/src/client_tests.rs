@@ -100,6 +100,11 @@ fn index_expressions_take_their_options() {
         (names("/a1").0, delete("/nope?ignore_unavailable=true"), delete("/nope")),
         (404, 200, 404)
     );
+    // (where there are data streams, what belongs to one is looked at first)
+    let t = json!({"index_patterns": ["st*"], "data_stream": {}});
+    ok(&s, "PUT", "/_index_template/st", t);
+    ok(&s, "PUT", "/_data_stream/st1", J::Null);
+    assert_eq!((delete("/nope?ignore_unavailable=true"), delete("/nope")), (200, 404));
 }
 
 #[test]
