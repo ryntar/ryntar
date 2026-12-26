@@ -1502,10 +1502,7 @@ impl<'a> Parser<'a> {
                     "regexp interval operator [<n-m>] (escape [<] to match the character)",
                 ))
             }
-            ')' | ']' | '}' | '?' | '*' | '+' | '{' => {
-                self.pos -= 1;
-                return Err(self.err("unexpected character"));
-            }
+            // (an operator with nothing before it is a character as any other)
             c => Node::Lit(c.to_string()),
         })
     }
