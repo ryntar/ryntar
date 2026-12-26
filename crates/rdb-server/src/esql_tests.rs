@@ -976,7 +976,7 @@ fn an_index_that_is_not_there() {
     let s = crate::oracle::server();
     let ask = |method: &str, path: &str, body: &str| {
         let r = s.handle(&crate::oracle::request(method, path, body));
-        let v: J = serde_json::from_slice(&r.body).unwrap();
+        let v: J = crate::jsonin::from_slice(&r.body).unwrap();
         (r.status, v["error"]["reason"].as_str().unwrap_or("").to_string())
     };
     assert_eq!(ask("PUT", "/pub1/_doc/1", r#"{"a":1}"#).0, 201);
