@@ -153,7 +153,9 @@ Without client authentication these paths do not exist.
   `_has_privileges` answers by the privileges as they are written in the roles, with Elasticsearch's table of which
   privilege includes which, also for names of actions (`indices:data/read/search`) and for the privileges of
   applications. These give rights in the application only, never on this server.
-* The reserved roles are `superuser` and `kibana_admin`. The users of the credentials file have the roles of that file.
+* The reserved roles are `superuser` and `kibana_admin`. A role `kibana_admin` that was made before 1.4, when the name was
+  free, keeps its rights: they are added to those of the reserved one, the log tells of it once, and `DELETE
+  _security/role/kibana_admin` takes the old one away. The users of the credentials file have the roles of that file.
 * A profile is made when an application signs a user in (`_security/profile/_activate`, for administrators); its data is
   at most 1 MB.
 * An asynchronous search and its result belong to the user who sent it; for another they do not exist (404).

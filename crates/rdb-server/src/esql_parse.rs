@@ -1425,6 +1425,9 @@ impl<'a> Parser<'a> {
     fn cmp(&mut self) -> EsResult<Node> {
         let at = self.peek().at;
         let mut l = self.add()?;
+        if self.is_sym(":") {
+            return self.sought(l, at, false);
+        }
         for op in ["==", "!=", "<=", ">=", "<", ">"] {
             if self.eat_sym(op) {
                 let r = self.add()?;
@@ -1433,7 +1436,7 @@ impl<'a> Parser<'a> {
             }
         }
         if self.is_sym(":") {
-            return Err(unsupported("the match operator [:] is not supported by this server"));
+            return self.sought(l, at, true);
         }
         if self.is_kw("is") {
             self.next();
@@ -1482,6 +1485,49 @@ impl<'a> Parser<'a> {
             true => self.node(Ast::Not(Box::new(e)), at),
             false => e,
         })
+    }
+    /// `field: value`, at the sign. `compared`: what is before it is a comparison.
+    fn sought(&mut self, field: Node, at: usize, compared: bool) -> EsResult<Node> {
+        const LITERAL: &str = "{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'null', '?', 'true', '+', '-', NAMED_OR_POSITIONAL_PARAM, '['}";
+        let named = match &field.ast {
+            Ast::Col(_) => true,
+            Ast::Cast(x, _) => matches!(x.ast, Ast::Col(_)),
+            _ => false,
+        };
+        if compared || !named || self.src[at..].starts_with('(') {
+            let dot = if compared { " '.'," } else { "" };
+            return Err(self.unexpected(&format!(
+                "{{<EOF>, '|', 'and', '::',{dot} 'or', '+', '-', '*', '/', '%'}}"
+            )));
+        }
+        self.next();
+        let from = self.peek().at;
+        let literal = match &self.peek().t {
+            Tok::Str(_) | Tok::Int(_) | Tok::Dec(_) | Tok::Param(_, false) | Tok::Sym("+" | "-" | "[") => true,
+            Tok::Ident(w) => ["true", "false", "null"].iter().any(|l| w.eq_ignore_ascii_case(l)),
+            _ => false,
+        };
+        if !literal {
+            let mut e = self.unexpected(LITERAL);
+            if self.is_sym("(") {
+                e.reason = e.reason.replacen("mismatched input", "extraneous input", 1);
+            }
+            return Err(e);
+        }
+        let value = self.primary()?;
+        if let (Ast::Col(_), true) = (&value.ast, from == value.at) {
+            self.i -= 1;
+            return Err(self.unexpected(LITERAL));
+        }
+        let ends = match &self.peek().t {
+            Tok::End | Tok::Sym("|" | ")" | "," | "]") => true,
+            Tok::Ident(w) => ["and", "or", "by", "where"].iter().any(|l| w.eq_ignore_ascii_case(l)),
+            _ => false,
+        };
+        if !ends {
+            return Err(self.unexpected("{<EOF>, '|', 'and', 'or'}"));
+        }
+        Ok(self.node(Ast::Call(":".into(), vec![field, value]), at))
     }
     /// A pattern of `LIKE` or `RLIKE`.
     fn text_or_param(&mut self, word: &str) -> EsResult<String> {
@@ -1786,10 +1832,10 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected("QUOTED_STRING"));
             };
             self.expect_sym(":")?;
-            if self.is_sym("{") {
-                return Err(unsupported("options in options are not supported by this server"));
-            }
-            let v = self.primary()?;
+            let v = match self.is_sym("{") {
+                true => self.options()?,
+                false => self.primary()?,
+            };
             if name.trim().is_empty() {
                 return Err(parsing(
                     self.src,
@@ -1810,6 +1856,9 @@ impl<'a> Parser<'a> {
             all.push((name, v));
             if !self.eat_sym(",") {
                 break;
+            }
+            if self.is_sym("}") {
+                return Err(self.unexpected("QUOTED_STRING"));
             }
         }
         self.expect_sym("}")?;

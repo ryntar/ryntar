@@ -49,6 +49,8 @@ pub(crate) mod native;
 mod parse;
 #[path = "esql_rows.rs"]
 mod rows;
+#[path = "esql_search.rs"]
+mod search;
 #[path = "esql_time.rs"]
 mod time;
 #[path = "esql_view.rs"]
@@ -88,6 +90,21 @@ fn verification(src: &str, at: usize, msg: impl std::fmt::Display) -> EsError {
         "verification_exception",
         format!("Found 1 problem\nline {l}:{c}: {msg}"),
     )
+}
+
+/// Several errors of [`verification`] as one.
+fn verifications(all: Vec<EsError>) -> EsResult<()> {
+    let n = all.len();
+    let Some(first) = all.first() else { return Ok(()) };
+    let mut e = EsError::new(400, "verification_exception", format!("Found {n} problems"));
+    if n == 1 {
+        return Err(first.clone());
+    }
+    for x in &all {
+        e.reason
+            .push_str(x.reason.strip_prefix("Found 1 problem").unwrap_or(&x.reason));
+    }
+    Err(e)
 }
 
 fn unsupported(what: impl std::fmt::Display) -> EsError {
@@ -871,18 +888,29 @@ enum E {
     /// a field that is not the same type in every index: what is made of its value for each type, which is the only
     /// column there
     ByType(Box<E>, Arc<Vec<(Ty, E)>>),
+    /// a search, and whether its score is what matters or only that it finds the document
+    Asked(Arc<J>, bool),
+    /// the answer to such a question: the column of all of them, and which one
+    Answer(usize, usize),
+    /// whether any of the values is what is looked for; never null
+    Holds(Box<E>, Arc<search::Sought>),
+    /// the sum of scores, rounded to a `float` or not
+    Total(Vec<E>, bool),
+    /// what fails here is told to nobody
+    Quiet(Box<E>),
 }
 
 impl E {
     /// The expressions it is made of.
     fn parts(&self) -> Vec<&E> {
         match self {
-            E::Lit(_) | E::Col(_) => vec![],
-            E::Fun(_, a, _) | E::Call(_, a) | E::Case(a, _) | E::Coalesce(a) => a.iter().collect(),
+            E::Lit(_) | E::Col(_) | E::Asked(..) | E::Answer(..) => vec![],
+            E::Fun(_, a, _) | E::Call(_, a) | E::Case(a, _) | E::Coalesce(a) | E::Total(a, _) => a.iter().collect(),
             E::Cmp(_, a, b, _) | E::And(a, b) | E::Or(a, b) | E::Arith(_, a, b, _, _) | E::Shift(a, b, ..) => {
                 vec![a, b]
             }
             E::Not(a, _) | E::Neg(a, ..) | E::IsNull(a, _) | E::Like(a, ..) | E::ByType(a, _) => vec![a],
+            E::Holds(a, _) | E::Quiet(a) => vec![a],
             E::In(a, all, _) => std::iter::once(&**a).chain(all).collect(),
         }
     }
@@ -911,6 +939,11 @@ impl E {
             E::Case(a, at) => E::Case(all(a, f)?, *at),
             E::Coalesce(a) => E::Coalesce(all(a, f)?),
             E::ByType(a, each) => E::ByType(one(a)?, each.clone()),
+            E::Asked(q, scored) => E::Asked(q.clone(), *scored),
+            E::Answer(i, k) => E::Answer(*i, *k),
+            E::Holds(a, what) => E::Holds(one(a)?, what.clone()),
+            E::Total(a, float) => E::Total(all(a, f)?, *float),
+            E::Quiet(a) => E::Quiet(one(a)?),
         })
     }
 }
@@ -927,6 +960,8 @@ struct Col {
     width: Option<J>,
     /// the types the indices have it as, when those are several
     union: Option<Arc<Vec<Ty>>>,
+    /// the field of the index it is, for a search in it
+    field: Option<search::Indexed>,
 }
 
 impl Col {
@@ -938,6 +973,7 @@ impl Col {
             same: next_same(),
             width: None,
             union: None,
+            field: None,
         }
     }
 }
@@ -1688,6 +1724,24 @@ impl<'a> Ctx<'a> {
 
     fn cast(&self, n: &Node, e: &Node, to: &str, cols: &[Col]) -> EsResult<(E, Ty)> {
         let lower = to.to_ascii_lowercase();
+        if let (Ast::Str(s) | Ast::Val(V::S(s), _), "date_period" | "time_duration") = (&e.ast, lower.as_str()) {
+            let (of, units) = match lower.as_str() {
+                "date_period" => (
+                    Ty::DatePeriod,
+                    "DAY, DAYS, D, WEEK, WEEKS, W, MONTH, MONTHS, MO, QUARTER, QUARTERS, Q, YEAR, YEARS, YR, Y",
+                ),
+                _ => (
+                    Ty::TimeDuration,
+                    "MILLISECOND, MILLISECONDS, MS, SECOND, SECONDS, SEC, S, MINUTE, MINUTES, MIN, M, HOUR, HOURS, H",
+                ),
+            };
+            if !matches!(time::span_text(s), Ok(Some((_, t))) if t == of) {
+                return Err(EsError::illegal(format!(
+                    "Invalid interval value in [{}], expected integer followed by one of [{units}] but got [{s}]",
+                    self.text(n)
+                )));
+            }
+        }
         let name = match lower.as_str() {
             "string" | "keyword" => "to_string",
             "geo_point" => "to_geopoint",
@@ -1770,6 +1824,9 @@ impl<'a> Ctx<'a> {
         if lower == "sparkline" {
             // (its arguments are not those of a function)
             return Err(function_error(self.src, n.at, name));
+        }
+        if search::knows(&lower) {
+            return self.sought(n, &lower, args, cols);
         }
         let mut typed = Vec::with_capacity(args.len() + 1);
         if lower == "tbucket" {
@@ -2132,6 +2189,19 @@ fn eval_in(e: &E, row: &[V], w: &mut Warnings) -> V {
             },
             v => v,
         },
+        // (none is left once the plan is made)
+        E::Asked(..) => V::Null,
+        E::Answer(i, k) => match row.get(*i) {
+            Some(V::M(all)) => all.get(*k).map_or(V::Null, V::copy),
+            _ => V::Null,
+        },
+        E::Holds(x, what) => V::B(seen(x, row, w, |v, _| what.is_in(v))),
+        E::Total(all, float) => {
+            let each = all.iter().map(|e| eval(e, row, w).f64().unwrap_or(0.0));
+            let sum: f64 = each.sum();
+            V::D(if *float { f64::from(sum as f32) } else { sum })
+        }
+        E::Quiet(x) => eval(x, row, &mut Warnings::default()),
         E::IsNull(x, neg) => V::B(seen(x, row, w, |v, _| v.is_null()) != *neg),
         E::Not(x, at) => seen(x, row, w, |v, w| match v {
             V::B(b) => V::B(!b),
@@ -2921,7 +2991,7 @@ fn related(rel: Rel, sa: &Shape, sb: &Shape) -> bool {
 /// fails is null and told of, whether there are rows or not.
 fn folded(e: E) -> E {
     match e {
-        E::Lit(_) | E::Col(_) => e,
+        E::Lit(_) | E::Col(_) | E::Asked(..) | E::Answer(..) => e,
         E::And(a, b) => match (*a, *b) {
             (E::Lit(V::B(true)), x) | (x, E::Lit(V::B(true))) => x,
             (E::Lit(V::B(false)), _) | (_, E::Lit(V::B(false))) => E::Lit(V::B(false)),
@@ -3052,6 +3122,9 @@ fn inline_in(e: &E, origins: &[Origin], field: &dyn Fn(usize) -> Option<E>, left
 /// source's fields (`src`), so that the expression evaluates on a row as the source produces it. `None` also when a
 /// column is a field the source does not read.
 fn inline_src(e: &E, origins: &Origins, src: &[(String, Ty)]) -> Option<E> {
+    if search::asked(e) {
+        return None;
+    }
     let field = |i: usize| match &origins.all[i] {
         Origin::Field(f, _) => src.iter().position(|(n, _)| n == f).map(E::Col),
         Origin::Expr(_) => None,
@@ -3276,6 +3349,8 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
             }
         }
         E::IsNull(x, true) => field(x).map(|f| json!({"exists": {"field": f}})),
+        E::Asked(q, _) => Some((**q).clone()),
+        E::Quiet(x) => push(x, origins),
         E::Lit(V::B(false)) | E::Lit(V::Null) => Some(json!({"match_none": {}})),
         _ => None,
     }
@@ -3428,9 +3503,40 @@ enum Step {
     /// a row for each value of the column
     Expand(usize),
     Dig(E, Dug, Src),
+    /// the column of `_score` becomes this
+    Score(usize, E),
 }
 
 impl Step {
+    /// What it works out from its rows.
+    fn expressions(&self) -> Vec<&E> {
+        match self {
+            Step::Eval(es) => es.iter().collect(),
+            Step::Where(e) | Step::Dig(e, ..) | Step::Score(_, e) => vec![e],
+            Step::Stats(aggs, keys) | Step::Inline(aggs, keys, _) => {
+                let args = aggs.iter().flat_map(|a| a.args.iter().chain(&a.filter));
+                args.chain(keys).collect()
+            }
+            Step::Sort(keys) => keys.iter().map(|k| &k.0).collect(),
+            Step::LimitBy(_, keys) => keys.iter().collect(),
+            Step::Project(_) | Step::Limit(_) | Step::Expand(_) => vec![],
+        }
+    }
+    /// Puts others in place of the [`Step::expressions`].
+    fn rewrite(&mut self, f: &mut dyn FnMut(&E) -> E) {
+        let mut one = |e: &mut E| *e = f(e);
+        match self {
+            Step::Eval(es) => es.iter_mut().for_each(one),
+            Step::Where(e) | Step::Dig(e, ..) | Step::Score(_, e) => one(e),
+            Step::Stats(aggs, keys) | Step::Inline(aggs, keys, _) => {
+                let args = aggs.iter_mut().flat_map(|a| a.args.iter_mut().chain(&mut a.filter));
+                args.chain(keys).for_each(one)
+            }
+            Step::Sort(keys) => keys.iter_mut().for_each(|k| one(&mut k.0)),
+            Step::LimitBy(_, keys) => keys.iter_mut().for_each(one),
+            Step::Project(_) | Step::Limit(_) | Step::Expand(_) => {}
+        }
+    }
     /// Whether it needs all of its rows before it gives one.
     fn blocks(&self) -> bool {
         matches!(self, Step::Stats(..) | Step::Inline(..) | Step::Sort(..))
@@ -3475,6 +3581,8 @@ struct Plan {
     arms_only: bool,
     /// which of the columns of the arms have several types
     arm_unions: Vec<bool>,
+    /// what its conditions ask the index
+    searches: search::Searches,
 }
 
 impl Plan {
@@ -3488,7 +3596,7 @@ impl Plan {
     /// Which columns of the source anything of the plan looks at. What nothing looks at is not worked out either.
     fn used(&mut self) -> Vec<bool> {
         fn mark(e: &E, used: &mut [bool]) {
-            if let E::Col(i) = e {
+            if let E::Col(i) | E::Answer(i, _) = e {
                 used[*i] = true;
             }
             e.parts().into_iter().for_each(|x| mark(x, used));
@@ -3539,6 +3647,10 @@ impl Plan {
                 }
                 Step::Expand(i) => used[*i] = true,
                 Step::Where(e) => mark(e, &mut used),
+                Step::Score(i, e) => match std::mem::replace(&mut used[*i], false) {
+                    true => mark(e, &mut used),
+                    false => *e = E::Lit(V::D(0.0)),
+                },
                 Step::Limit(_) => {}
                 Step::LimitBy(_, keys) => keys.iter().for_each(|k| mark(k, &mut used)),
                 Step::Sort(keys) => keys.iter().for_each(|k| mark(&k.0, &mut used)),
@@ -3819,6 +3931,7 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
         key_cols.push(Col {
             width,
             union: None,
+            field: None,
             name: column_name(src, g),
             ty: t,
             fixed: None,
@@ -4013,7 +4126,11 @@ impl Planning {
         self.closed();
         let mut keep: Vec<usize> = (0..self.cols.len()).collect();
         keep[i] = self.cols.len();
-        self.cols.push(Col::new(name, ty));
+        let field = self.cols[i].field.clone();
+        self.cols.push(Col {
+            field,
+            ..Col::new(name, ty)
+        });
         self.p.steps.push(Step::Eval(vec![e]));
         self.project(keep);
         Ok(())
@@ -4068,16 +4185,72 @@ impl Planning {
             E::Col(i) => self.cols[*i].same,
             _ => next_same(),
         };
+        let field = match &e {
+            E::Col(i) => self.cols[*i].field.clone().map(|f| search::Indexed {
+                how: match f.how {
+                    search::Known::United => f.how,
+                    _ => search::Known::Copied,
+                },
+                ..f
+            }),
+            _ => None,
+        };
         self.cols.push(Col {
             fixed,
             same,
+            field,
             ..Col::new(name, ty)
         });
         self.p.steps.push(Step::Eval(vec![e]));
         self.hide(1);
     }
 
+    /// Keeps the rows for which a condition is true. What is nothing but calls of full text is a search of its own.
     fn filter(&mut self, e: E) {
+        if !search::asked(&e) {
+            return self.filter_rows(e);
+        }
+        let mut each = Vec::new();
+        conjuncts(search::simplified(e), &mut each);
+        let mut rest: Option<E> = None;
+        for c in each {
+            if let Some(q) = search::exact(&c) {
+                self.p.searches.all.push(q);
+                self.p.native.extra_filter = true;
+                continue;
+            }
+            let mut c = c;
+            if search::asked(&c) {
+                // (as far as it is known what the columns are made of)
+                let over = self.pushable.then(|| inline(&c, &self.origins)).flatten().map(fold);
+                let place = |e: &E| match e {
+                    E::Col(i) => match &self.origins.all[*i] {
+                        Origin::Field(f, _) => self.fields().iter().position(|(n, _)| n == f).map(E::Col),
+                        Origin::Expr(_) => None,
+                    },
+                    _ => None,
+                };
+                match over.filter(|e| search::light(e, &self.origins.all)) {
+                    Some(e) => {
+                        let mut of = search::scored(&e);
+                        of.iter_mut().for_each(|e| *e = search::with(e, &mut |x| place(x)));
+                        self.p.searches.floats.append(&mut of);
+                        c = search::quiet(c);
+                    }
+                    None => self.p.searches.doubles.extend(search::given(&c)),
+                }
+            }
+            rest = Some(match rest {
+                Some(r) => E::And(Box::new(r), Box::new(c)),
+                None => c,
+            });
+        }
+        if let Some(e) = rest {
+            self.filter_rows(e);
+        }
+    }
+
+    fn filter_rows(&mut self, e: E) {
         let e = match self.pushable {
             true => self.denied(e),
             false => e,
@@ -4174,7 +4347,7 @@ fn move_by(e: &E, by: usize) -> E {
 }
 
 fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Option<J>) -> EsResult<Plan> {
-    let (mut p, limited) = planned(srv, src, cmds, spans, extra_filter)?;
+    let (mut p, limited) = planned(srv, src, cmds, spans, extra_filter, &After::default())?;
     // the limit of a query without one, or the most any query gives
     if !limited {
         p.notes.insert(
@@ -4260,8 +4433,23 @@ fn united(all: Vec<Plan>, missing: &mut Missing) -> (Vec<Col>, Vec<(Plan, Vec<Op
 /// The column of indices without any.
 const NO_FIELDS: &str = "<no-fields>";
 
+/// What a query that is a part of another one is asked by it: the columns that one has, and conditions with searches,
+/// which only the indices can answer.
+#[derive(Default)]
+struct After {
+    cols: Vec<String>,
+    conditions: Vec<(Node, Src)>,
+}
+
 /// The plan but for the limit every query has, and whether the query has one itself.
-fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter: Option<J>) -> EsResult<(Plan, bool)> {
+fn planned(
+    srv: &Server,
+    src: &str,
+    cmds: Vec<Cmd>,
+    spans: &[Src],
+    extra_filter: Option<J>,
+    after: &After,
+) -> EsResult<(Plan, bool)> {
     // whether the query limits its rows itself
     let mut limited = false;
     let each_filter = extra_filter.clone();
@@ -4282,6 +4470,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
         needed: None,
         arms_only: false,
         arm_unions: vec![],
+        searches: search::Searches::default(),
     };
     p.native.extra_filter = !p.filter.is_empty();
     let mut missing = Missing::new();
@@ -4291,10 +4480,21 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
         origins: Origins::default(),
         pushable: false,
     };
-    match it.next() {
+    search::put_off();
+    let first = it.next();
+    let mut rest: Vec<(Cmd, Src)> = it.zip(spans.iter().skip(1).copied()).collect();
+    // the commands before the one at hand, by name
+    let mut before: Vec<&'static str> = first.iter().map(search::word).collect();
+    match first {
         Some(Cmd::From(names, metas)) => {
             let (expr, mut fc, without) = field_cols(srv, &names)?;
             missing = without;
+            for c in &mut fc {
+                c.field = Some(search::Indexed {
+                    name: c.name.as_str().into(),
+                    how: search::Known::Own,
+                });
+            }
             let plain = searchable(srv, &expr, &fc)?;
             let mut origins: Vec<Origin> = fc
                 .iter()
@@ -4317,16 +4517,59 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
             s.pushable = true;
         }
         Some(Cmd::Union(all)) => {
-            let mut plans = Vec::with_capacity(all.len());
-            for (cmds, spans) in all {
-                go_on()?;
-                let (mut p, limits) = planned(srv, src, cmds, &spans, each_filter.clone())?;
+            // the searches that come before anything but conditions and an order are those of each query
+            let mut own = After::default();
+            let mut at = 0;
+            while let Some((Cmd::Where(_) | Cmd::Sort(_), _)) = rest.get(at) {
+                match &rest[at].0 {
+                    cmd if search::asks_in(cmd) => {
+                        if let (Cmd::Where(n), span) = rest.remove(at) {
+                            own.conditions.push((n, span));
+                        }
+                    }
+                    _ => at += 1,
+                }
+            }
+            let plans = |all: Vec<(Vec<Cmd>, Vec<Src>)>, own: &After| {
+                let one = |(cmds, spans): (Vec<Cmd>, Vec<Src>)| {
+                    go_on()?;
+                    planned(srv, src, cmds, &spans, each_filter.clone(), own)
+                };
+                all.into_iter().map(one).collect::<EsResult<Vec<_>>>()
+            };
+            let mut made = plans(all.clone(), &After::default())?;
+            if !own.conditions.is_empty() {
+                // (what is wrong with one in itself is told of as it stands after all of them)
+                let mut without = Missing::new();
+                let (cols, _) = united(made.into_iter().map(|p| p.0).collect(), &mut without);
+                let cx = Ctx {
+                    src,
+                    missing: &without,
+                    place: Place::Row,
+                    from: spans[0],
+                };
+                for (n, _) in &own.conditions {
+                    search::only_score(&cx, n, &cols)?;
+                    condition(&cx, n, &cols)?;
+                }
+                search::put_off();
+                own.cols = cols.into_iter().map(|c| c.name).collect();
+                made = plans(all, &own)?;
+            }
+            let mut plans = Vec::with_capacity(made.len());
+            for (mut p, limits) in made {
                 limited |= limits;
                 s.p.notes.append(&mut p.notes);
                 s.p.failed.join(std::mem::take(&mut p.failed));
                 plans.push(p);
             }
             (s.cols, s.p.arms) = united(plans, &mut missing);
+            for c in &mut s.cols {
+                c.field = Some(search::Indexed {
+                    name: c.name.as_str().into(),
+                    how: search::Known::United,
+                });
+            }
             s.p.row = vec![V::Null; s.cols.len()];
             s.p.arms_only = true;
             s.p.arm_unions = s.cols.iter().map(|c| c.union.is_some()).collect();
@@ -4339,6 +4582,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                 from: spans[0],
             };
             let mut w = Warnings::default();
+            let calls = search::calls(&Cmd::Row(fields.clone()));
             for f in fields {
                 let (e, t) = cx.compile(&f.expr, &s.cols)?;
                 if t.span() {
@@ -4361,6 +4605,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                 s.p.row.push(v);
             }
             s.p.failed = w;
+            calls.check(&cx, spans[0], &[], &s.cols, false)?;
         }
         Some(Cmd::ShowInfo) => {
             for (name, v) in crate::api::build_facts(srv) {
@@ -4381,17 +4626,43 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
     // the last LIMIT so far, and what must not come after one
     let mut last_limit: Option<Src> = None;
     let mut late: Vec<String> = Vec::new();
-    for (cmd, span) in it.zip(&spans[1..]) {
+    // (those of the query around this one stand for themselves: they may come after what they could not, else)
+    let own = rest.len();
+    if !after.conditions.is_empty() {
+        let absent = |n: &String| Field {
+            name: Some(n.clone()),
+            expr: Node {
+                ast: Ast::Val(V::Null, Ty::Null),
+                at: 0,
+                end: 0,
+            },
+            at: 0,
+            end: 0,
+            from: 0,
+            to: 0,
+            filter: None,
+        };
+        rest.push((Cmd::Eval(after.cols.iter().map(absent).collect()), spans[0]));
+        let conditions = after.conditions.iter().map(|(n, at)| (Cmd::Where(n.clone()), *at));
+        rest.extend(conditions);
+    }
+    for (k, (cmd, span)) in rest.into_iter().enumerate() {
         go_on()?;
+        let calls = search::calls(&cmd);
+        let had = match calls {
+            search::Calls::None => vec![],
+            _ => s.cols.clone(),
+        };
+        let word = search::word(&cmd);
         match (&cmd, last_limit) {
-            (Cmd::Limit(_) | Cmd::LimitBy(..), _) => last_limit = Some(*span),
+            (Cmd::Limit(_) | Cmd::LimitBy(..), _) => last_limit = Some(span),
             (Cmd::InlineStats(..), Some(limit)) => {
                 let text = |s: Src| &src[s.at as usize..s.end as usize];
                 let (l, c) = line_col(src, span.at as usize);
                 let (ll, Column(lc, _)) = line_col(src, limit.at as usize);
                 late.push(format!(
                     "line {l}:{c}: INLINE STATS cannot be used after an explicit or implicit LIMIT command, but was [{}] after [{}] [@{ll}:{lc}]",
-                    text(*span),
+                    text(span),
                     text(limit)
                 ));
             }
@@ -4399,6 +4670,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
         }
         match cmd {
             Cmd::Where(n) => {
+                search::only_score(&cx, &n, &s.cols)?;
                 let e = condition(&cx, &n, &s.cols)?;
                 s.filter(e);
             }
@@ -4409,6 +4681,14 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                     };
                     if !s.cols.iter().any(|c| c.name == *name) {
                         s.eval(E::Lit(V::Null), name.to_string(), *ty);
+                    }
+                }
+            }
+            Cmd::Eval(fields) if k == own => {
+                // (a column that only the others have)
+                for name in fields.into_iter().filter_map(|f| f.name) {
+                    if !s.cols.iter().any(|c| c.name == name) && name != NO_FIELDS {
+                        s.eval(E::Lit(V::Null), name, Ty::Null);
                     }
                 }
             }
@@ -4426,7 +4706,16 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                 }
             }
             Cmd::Stats(aggs, by) => {
-                let g = grouped(&cx, &s.cols, &aggs, &by)?;
+                let mut g = grouped(&cx, &s.cols, &aggs, &by)?;
+                // (a condition of all of them is one of the rows)
+                let common = aggs.first().and_then(|f| f.filter.as_ref());
+                if let Some(c) = common.filter(|c| by.is_empty() && search::asks(c).is_some()) {
+                    let every = |f: &Field| f.filter.as_ref().is_some_and(|x| same(x, c));
+                    if aggs.iter().all(every) {
+                        s.filter(condition(&cx, c, &s.cols)?);
+                        g.aggs.iter_mut().for_each(|a| a.filter = None);
+                    }
+                }
                 if std::mem::replace(&mut s.pushable, false) {
                     let native: Option<Vec<(AggKind, Option<E>)>> = g
                         .aggs
@@ -4589,6 +4878,9 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                     }
                     s.cols.iter_mut().filter(|c| c.name == new).for_each(|c| {
                         c.width = None;
+                        if let Some(f) = c.field.as_mut().filter(|f| f.how == search::Known::Own) {
+                            f.how = search::Known::Renamed;
+                        }
                         if c.ty == Ty::Unsupported {
                             c.union = None;
                         }
@@ -4607,6 +4899,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                 s.settled(&cx, i)?;
                 s.cols[i].fixed = None;
                 s.cols[i].same = next_same();
+                s.cols[i].field = None;
                 s.p.steps.push(Step::Expand(i));
             }
             Cmd::Dissect(input, pattern, at, between) => {
@@ -4620,7 +4913,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                 let names = crate::dissect::Dissect::parse(&pattern)
                     .map(|d| d.names())
                     .map_err(|_| invalid(format!("Invalid pattern for dissect: [{pattern}]")))?;
-                s.dig(&cx, *span, &input, "Dissect", Dug::Dissect(pattern, between, names))?;
+                s.dig(&cx, span, &input, "Dissect", Dug::Dissect(pattern, between, names))?;
             }
             Cmd::Grok(input, patterns, at) => {
                 let mut all = Vec::with_capacity(patterns.len());
@@ -4651,11 +4944,18 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
                     all.push(g);
                 }
                 names.sort_by(|a, b| a.0.cmp(&b.0));
-                s.dig(&cx, *span, &input, "Grok", Dug::Grok(all, names))?;
+                s.dig(&cx, span, &input, "Grok", Dug::Grok(all, names))?;
             }
             Cmd::From(..) | Cmd::Row(_) | Cmd::Union(_) | Cmd::ShowInfo => {
                 return Err(unsupported("a source command after the first"))
             }
+        }
+        calls.check(&cx, span, &before, &had, k >= own)?;
+        if let Some(e) = search::put_off() {
+            return Err(e);
+        }
+        if k != own {
+            before.push(word);
         }
     }
     if !late.is_empty() {
@@ -4673,6 +4973,7 @@ fn planned(srv: &Server, src: &str, cmds: Vec<Cmd>, spans: &[Src], extra_filter:
     s.p.cols = s.cols;
     let renamed = std::mem::replace(&mut s.p.missing, missing);
     s.p.missing.extend(renamed);
+    search::settle(&mut s.p)?;
     Ok((s.p, limited))
 }
 
@@ -4986,6 +5287,7 @@ impl<'a> Exec<'a> {
                         return;
                     }
                 }
+                (Step::Score(c, e), _) => row[*c] = eval(e, &row, &mut self.w),
                 (Step::Project(keep), _) => row = project(row, keep),
                 (Step::Limit(n), State::Taken(taken)) => {
                     if *taken < *n {
@@ -5756,6 +6058,19 @@ struct Ran {
 
 /// Runs a plan. `sink` gets its rows, if there is one.
 fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
+    ran(srv, p, sink).map_err(|e| match e.typ.as_str() {
+        _ if !p.searches.full => e,
+        // (what a shard cannot make a query of)
+        "number_format_exception" => crate::api::in_index(e, "", ""),
+        "parse_exception" if e.reason.starts_with("failed to parse date field") => {
+            let why = format!("failed to create query: {0}: [{0}]", e.reason);
+            EsError::new(400, "query_shard_exception", why)
+        }
+        _ => e,
+    })
+}
+
+fn ran(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
     // the fields nothing looks at are not read: neither what they have nor how many values matters
     let used = p.used();
     let metas = p.metas;
@@ -5773,6 +6088,33 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
             }
         }
     }
+    // (each as it is, so that what is wrong with one is told without what is around it)
+    let searched = p
+        .searches
+        .all
+        .iter()
+        .chain(p.searches.questions.iter().map(|q| &q.0["query"]));
+    let mut full = false;
+    for q in searched {
+        full = true;
+        crate::query::parse_inner(q)?;
+    }
+    if full {
+        p.searches.full = true;
+    }
+    // (a score that nothing looks at is not worked out, nor is an answer)
+    let looked = |name: &str, p: &Plan| {
+        let fields = p.source.as_ref().map_or(&[][..], |s| &s.1);
+        let plain = fields.len() - p.metas;
+        fields[plain..].iter().any(|(n, t)| n == name && *t != Ty::Unsupported)
+    };
+    let scored = looked("_score", p) && !p.searches.all.is_empty();
+    if !scored {
+        p.filter.append(&mut p.searches.all);
+    }
+    if !looked(rows::ANSWERS, p) {
+        p.searches.questions.clear();
+    }
     let failed = std::mem::take(&mut p.failed);
     let mut arms = std::mem::take(&mut p.arms);
     let p = &*p;
@@ -5785,7 +6127,11 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
     let mut values = 0u64;
     let mut blocked = None;
     let native_src = match &p.source {
-        Some((index, fields)) if native::enabled() && p.unions.is_empty() => native::prepare(srv, p, index, fields),
+        Some((index, fields))
+            if native::enabled() && p.unions.is_empty() && !scored && p.searches.questions.is_empty() =>
+        {
+            native::prepare(srv, p, index, fields)
+        }
         _ => None,
     };
     match (&p.source, native_src) {
@@ -5858,6 +6204,9 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
             if !p.filter.is_empty() {
                 search["query"] = json!({"bool": {"filter": p.filter}});
             }
+            if scored {
+                search["query"] = json!({"bool": {"filter": p.filter, "must": p.searches.all}});
+            }
             if wanted("_version") {
                 search["version"] = J::Bool(true);
             }
@@ -5866,8 +6215,8 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
                 own: fields.iter().map(|(n, _)| p.unions.contains(n)).collect(),
                 metas: plain,
                 search: search.clone(),
-                scored: false,
-                questions: vec![],
+                scored,
+                questions: p.searches.questions.clone(),
             };
             let shards = match native::enabled() {
                 true => rows::open(srv, index, asked)?,
@@ -5875,6 +6224,11 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
             };
             (documents, values) = match shards {
                 Some(shards) => shards.stream(&mut ex)?,
+                None if scored || !p.searches.questions.is_empty() => {
+                    return Err(unsupported(
+                        "_score, SCORE and searches within other conditions need nodes of 1.4 only, and there is an older one",
+                    ))
+                }
                 None => scrolled(srv, p, search, &mut ex)?,
             };
         }

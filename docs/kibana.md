@@ -39,7 +39,7 @@ made in Kibana (Stack Management, Security).
 | dashboards and Lens: metrics, terms with "other", date histograms, percentiles, filters, time shift, annotations, controls, maps, Vega | the three sample data sets: every search of their dashboards that is not ES\|QL gives the answer of Elasticsearch, value for value |
 | sample data (flights, logs, eCommerce): install | HTTP API |
 | Dev Tools console, with laid out answers (`?pretty`) | HTTP API |
-| **Discover in the ES\|QL mode**: table, histogram, breakdown, time range | in a browser; the queries compared with Elasticsearch |
+| **Discover in the ES\|QL mode**: table, histogram, breakdown, time range, full text (`MATCH`, `:`, `KQL`, `QSTR`) | in a browser; the queries compared with Elasticsearch |
 | the dashboard "[Logs] Web Traffic" with its ES\|QL panels | in a browser; the queries compared with Elasticsearch |
 | the new alerting (`alerting_v2`): its data streams, views and the query of its dispatcher | with events made by hand, the answers compared with Elasticsearch |
 | Index Management: indices, closing and opening them, data streams, index and component templates; index lifecycle policies, ingest pipelines | HTTP API; closing and opening in a browser |
@@ -52,7 +52,7 @@ made in Kibana (Stack Management, Security).
 
 | part | why |
 |---|---|
-| the search box of Discover in the ES\|QL mode where it writes `MATCH`, `:`, `KQL` or `QSTR`; `ENRICH`, `LOOKUP JOIN`, `CHANGE_POINT`, `CATEGORIZE` | not in the server's ES\|QL (400 with the reason, see "ES\|QL" in [compatibility.md](compatibility.md)) |
+| `ENRICH`, `LOOKUP JOIN`, `CHANGE_POINT`, `CATEGORIZE` | not in the server's ES\|QL (400 with the reason, see "ES\|QL" in [compatibility.md](compatibility.md)) |
 | with users: API keys and tokens | answered as by an Elasticsearch where they are turned off. Kibana's alerting rules, Fleet and other parts that act for a user who is not there need them |
 | with users: role mappings, SAML, OpenID Connect, Kerberos, service accounts, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
 | Streams | the `passthrough` type, failure stores, `normalize_for_stream`, `_streams/*/_enable` |

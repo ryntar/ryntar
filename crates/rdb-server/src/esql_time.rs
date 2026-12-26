@@ -68,7 +68,10 @@ pub(super) fn span_text(s: &str) -> Result<Option<(V, Ty)>, String> {
         .find(|(i, c)| !(c.is_ascii_digit() || *i == 0 && matches!(c, '-' | '+')))
         .map_or(s.len(), |(i, _)| i);
     let (n, unit) = (&s[..digits], s[digits..].trim());
-    let Ok(n) = n.parse::<i64>() else { return Ok(None) };
+    // (of a text only this much is read)
+    let Ok(n) = n.parse::<i32>().map(i64::from) else {
+        return Ok(None);
+    };
     if unit.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
         return Ok(None);
     }

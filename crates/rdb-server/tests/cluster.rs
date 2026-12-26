@@ -3330,6 +3330,95 @@ fn rows_of_esql_come_from_the_shards_of_all_nodes() {
     }
 }
 
+/// `MATCH` and its like are searches on the nodes of the shards, with the scores these give.
+#[test]
+fn full_text_of_esql_is_asked_of_all_shards() {
+    let c = Cluster::start("esqltext");
+    let made = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"id":{"type":"long"},"t":{"type":"text"},"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/ft", made);
+    let words = [
+        "quick brown fox",
+        "lazy dog",
+        "quick quick",
+        "a brown dog and a fox",
+        "nothing",
+    ];
+    let docs: String = (0..500)
+        .map(|i| {
+            let (t, k) = (words[i % 5], i % 3);
+            format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"id\":{i},\"t\":\"{t}\",\"k\":\"k{k}\"}}\n")
+        })
+        .collect();
+    assert_eq!(
+        c.call(1, "POST", "/ft/_bulk?refresh=true", &docs)["errors"],
+        json!(false)
+    );
+    let alias = r#"{"actions":[{"add":{"index":"ft","alias":"some","filter":{"term":{"k":"k1"}}}}]}"#;
+    c.call(0, "POST", "/_aliases", alias);
+    let view = r#"{"query":"FROM ft | WHERE k == \"k2\" | KEEP id, t"}"#;
+    c.call(0, "PUT", "/_query/view/fv", view);
+    for node in 0..3 {
+        let esql = |q: &str| c.call(node, "POST", "/_query", &json!({ "query": q }).to_string());
+        // the documents and the scores of a search with `query`, by `id`
+        let found = |index: &str, query: J| {
+            let body = json!({"size": 1000, "sort": ["id"], "track_scores": true, "query": query});
+            let r = c.call(node, "POST", &format!("/{index}/_search"), &body.to_string());
+            let hits = r["hits"]["hits"].as_array().unwrap().clone();
+            assert!(!hits.is_empty(), "{r}");
+            let one = |h: &J| (h["_source"]["id"].as_i64().unwrap(), h["_score"].as_f64().unwrap());
+            hits.iter().map(one).collect::<Vec<_>>()
+        };
+        let rows = |q: &str| {
+            let r = esql(q);
+            let Some(all) = r["values"].as_array() else {
+                panic!("{q}: {r}")
+            };
+            let one = |r: &J| (r[0].as_i64().unwrap(), r[1].as_f64().unwrap());
+            all.iter().map(one).collect::<Vec<_>>()
+        };
+        let same = |a: Vec<(i64, f64)>, b: Vec<(i64, f64)>, what: &str| {
+            assert_eq!(a.len(), b.len(), "node {node} {what}");
+            for (a, b) in a.iter().zip(&b) {
+                assert!(
+                    a.0 == b.0 && (a.1 - b.1).abs() < 1e-5,
+                    "node {node} {what}: {a:?} {b:?}"
+                );
+            }
+        };
+        let text = |t: &str| json!({"match": {"t": t}});
+        for index in ["ft", "some"] {
+            for (of, query) in [
+                ("t:\"quick fox\"", text("quick fox")),
+                (
+                    "MATCH_PHRASE(t, \"brown fox\")",
+                    json!({"match_phrase": {"t": "brown fox"}}),
+                ),
+                (
+                    "KQL(\"t:dog and not k:k0\")",
+                    json!({"kql": {"query": "t:dog and not k:k0"}}),
+                ),
+                ("QSTR(\"t:do* fox\")", json!({"query_string": {"query": "t:do* fox"}})),
+            ] {
+                let q = format!("FROM {index} METADATA _score | WHERE {of} | SORT id | KEEP id, _score");
+                same(rows(&q), found(index, query), &q);
+            }
+            // (one that the shards cannot decide alone, and a score beside the search)
+            let q =
+                format!("FROM {index} METADATA _score | WHERE t:\"fox\" OR LENGTH(k) > 5 | SORT id | KEEP id, _score");
+            same(rows(&q), found(index, text("fox")), &q);
+            let q = format!("FROM {index} | WHERE t:\"fox\" | EVAL s = SCORE(t:\"fox\") | SORT id | KEEP id, s");
+            same(rows(&q), found(index, text("fox")), &q);
+        }
+        let r = esql("FROM ft | STATS a = COUNT(*) WHERE t:\"quick\", b = COUNT(*) WHERE NOT t:\"dog\", c = COUNT(*)");
+        assert_eq!(r["values"], json!([[200, 300, 500]]), "node {node}: {r}");
+        let r = esql("FROM ft, fv | WHERE t:\"lazy\" | STATS c = COUNT(*)");
+        let more = (0..500).filter(|i| i % 5 == 1 && i % 3 == 2).count();
+        assert_eq!(r["values"], json!([[100 + more]]), "node {node}: {r}");
+        let bad = r#"{"query":"FROM ft | LIMIT 1 | WHERE t:\"x\""}"#;
+        assert_eq!(c.try_call(node, "POST", "/_query", bad).unwrap().0, 400);
+    }
+}
+
 /// A query that looks at no field, or at points only, is answered from the columns of the node that is asked: only
 /// where that node has all of the index.
 #[test]

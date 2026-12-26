@@ -122,8 +122,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   leave it out unless `expand_wildcards` has `closed`, scrolls and points in time on it end. Its definition can be read
   and changed, static settings such as `codec` too, but not `index.analysis.*` (400). That it is closed is a setting
   (`index.verified_before_close`), so it lasts over restarts and is known to every node of a cluster. An index cannot be
-  closed while a node older than 1.4.0 is in the cluster (400), and none should join while one is closed: it would
-  answer from it. A closed index stays in memory as an open one does: closing frees nothing. `wait_for_active_shards` is
+  closed while a node older than 1.4.0 is in the cluster (400); one that comes back later gets no copy of a closed index and
+  answers nothing from the one it had. A closed index stays in memory as an open one does: closing frees nothing. `wait_for_active_shards` is
   taken and not waited for;
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
   (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
@@ -349,8 +349,12 @@ nothing for a broken pattern.
 one is refused. Without a default field a word is searched in every field it can be a value of; a pattern of some
 fields (`price*`) is an error for a value that one of them cannot hold, unless the query is `lenient`. A word the
 analyzer drops is no clause. A syntax error is 400 `query_shard_exception`. `analyze_wildcard`, `rewrite` and
-`fuzzy_rewrite` are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
+`fuzzy_rewrite` (a name there is) are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
 normalizer (keyword), they are not analyzed.
+
+`kql`: the language of Kibana's search box (`field:value`, `field:(a or b)`, ranges, `*`, `nested:{ .. }`, names with
+patterns), with `case_insensitive`, `time_zone`, `default_field`, `boost`; `and` and `or` bind alike, as there. A syntax
+error is 400 `query_shard_exception`.
 
 `simple_query_string`: `+ | -`, `"phrase"`, `prefix*`, `( )`, `term~N`, `"phrase"~N`, read as Lucene's
 `SimpleQueryParser` reads them; `fields`, `default_operator`, `analyzer`, `flags`, `lenient`, `minimum_should_match`,
@@ -928,7 +932,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 `POST /_query`, `POST /_query/async` and views (`_query/view/{name}`). The language is that of 9.5.7: the answers, the
 warnings and the texts of the errors were compared with a real one, function by function over the types, with null and
-with several values (some 3,500 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
+with several values (some 4,700 recorded answers are tests: `testdata/es_recorded_esql*.jsonl`).
 
 * Commands: `FROM` with `METADATA` and patterns, `ROW`, `SHOW INFO`, `WHERE`, `EVAL`, `STATS ... BY` with a `WHERE` of
   every aggregate, `INLINE STATS`, `SORT`, `LIMIT` (`BY` too), `KEEP`, `DROP`, `RENAME`, `MV_EXPAND`, `DISSECT`, `GROK`;
@@ -940,6 +944,12 @@ with several values (some 3,500 recorded answers are tests: `testdata/es_recorde
   Aggregates: `COUNT`, `COUNT_DISTINCT`, `MIN`, `MAX`, `SUM`, `AVG`, `MEDIAN`, `MEDIAN_ABSOLUTE_DEVIATION`,
   `PERCENTILE`, `STD_DEV`, `VARIANCE`, `WEIGHTED_AVG`, `VALUES`, `TOP`, `FIRST`, `LAST`, `EARLIEST`, `LATEST`, `SAMPLE`,
   `PRESENT`, `ABSENT`, `ST_CENTROID_AGG`, `ST_EXTENT_AGG`. A name nobody knows gets the "did you mean" of Elasticsearch.
+* Full text: `MATCH`, `field:"text"`, `MATCH_PHRASE`, `QSTR`, `KQL` with their options, `METADATA _score` and `SCORE()`,
+  in the places Elasticsearch allows (`WHERE`, the `WHERE` of an aggregate, `EVAL` within `SCORE`) and with its scores.
+  They are searches of the index (the queries of `_search`), also within `OR` and beside other functions; `MATCH` of a
+  column that no index has compares the values. The scores are those of each shard, as in a search.
+* Views and indices together in `FROM`, with the columns of all of them; a view that does not fit the others is refused
+  with the text of Elasticsearch.
 * Several values of a field: a function gives null and a warning, `STATS ... BY` puts the row into the group of each.
 * Fields: `keyword`, `constant_keyword`, `wildcard`, `text`, numbers with `unsigned_long` and `scaled_float`, `boolean`,
   `date`, `date_nanos`, `ip`, `version`, `geo_point`, `geo_shape`, `flattened`, as they are indexed (`null_value`,
@@ -948,26 +958,29 @@ with several values (some 3,500 recorded answers are tests: `testdata/es_recorde
 
 Refused with 400, never answered in another way:
 
-* the full-text conditions `MATCH`, `MATCH_PHRASE`, `:`, `KQL`, `QSTR`, and scores;
+* full text over a view together with others, when another command than `WHERE` and `SORT` is before it; full text for
+  scores and within conditions as long as a node older than 1.4 is in the cluster;
 * `ENRICH`, `LOOKUP JOIN`, `FORK`, `FUSE`, `SAMPLE` as a command, `CHANGE_POINT`, `RERANK`, `COMPLETION`, `URI_PARTS`,
   `REGISTERED_DOMAIN`, `USER_AGENT`, `IP_LOCATION`, `TS` and the functions of time series, `CATEGORIZE`, `DECAY`,
   `CHUNK`, `SPARKLINE`;
-* subqueries in `FROM` and `IN`, and a view together with other views or indices;
+* subqueries in `FROM` and `IN`;
 * a query that reads a `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field of which
   documents have values: name the other fields with `KEEP`;
 * a `format` other than json, `profile`, `SET unmapped_fields` other than the default, `approximation`, months and days
   in another language than English.
 
-Known differences: of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
+Known differences: a `text` field that was added to the mapping after a document finds it by its words (they are
+indexed from `_source`; Elasticsearch indexes only what comes later); the score of a key of a `flattened` field counts
+the documents with that key, not those with any; what is similar to an unknown name is looked for among all fields, not
+only those the query names; of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
 `SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need
 a paid licence there (`ST_GEOHEX` of shapes, `ST_EXTENT_AGG` of shapes, ...) answer here; the statistics
 (`documents_found`, `cpu_nanos`, ...) are counts of this server.
 
-How it runs: conditions the index can answer are part of the search. On one node the rows are read from doc values when
-every field that is used has them: numbers, dates, booleans, keywords, addresses, versions, and a `text` with a keyword
-under it. A `STATS` over a million documents takes about 0.2 s then. In a cluster, through an alias with a filter or a
-routing, and for `scaled_float`, `date_nanos`, `flattened`, geo and plain `text` fields, documents are read from
-`_source` page by page, ten to twenty times slower. `COUNT(*)` alone reads nothing. Groups are kept in memory that counts
+How it runs: conditions the index can answer are part of the search. The rows
+are read from doc values on the nodes of the shards, whatever index, alias or number of nodes; only a column that has
+none (a plain `text`, `geo_shape`, a field with `doc_values: false`) is read from `_source`, and only that one. TIMES
+`COUNT(*)` alone reads nothing. Groups are kept in memory that counts
 against the limit of searches (refused beyond it, as for aggregations), and a query can be cancelled as a task. A
 query without a `LIMIT` gives 1,000 rows, one with it 10,000 at most; a `LIMIT` before other commands takes as many as
 it says. The full `geopoint` corpus of Rally (60M documents) was not run.

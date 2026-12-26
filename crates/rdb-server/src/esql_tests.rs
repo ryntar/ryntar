@@ -199,9 +199,6 @@ fn views_stand_beside_indices() {
     for line in include_str!("testdata/es_recorded_esql_views.jsonl").lines() {
         let l: J = crate::jsonin::from_str(line).unwrap();
         let q = l[0].as_str().unwrap();
-        if q.contains("WHERE") || q.contains("vq") {
-            continue;
-        } // TEMP
         if q.starts_with("PUT ") {
             good(&s, q, &l[1].to_string());
             continue;
@@ -249,6 +246,155 @@ fn views_stand_beside_indices() {
         esql(&s, "FROM va, vn | SORT id, a | KEEP a"),
         Ok(json!([[1], [null], [2], [null]]))
     );
+}
+
+/// Full text (`testdata/es_recorded_esql_fulltext.jsonl`: the mappings and the documents of three indices, then the
+/// answers of Elasticsearch 9.5.7).
+#[test]
+fn full_text_as_recorded() {
+    let s = crate::oracle::server();
+    let mut lines = include_str!("testdata/es_recorded_esql_fulltext.jsonl").lines();
+    for index in ["ft", "ft2", "ft3"] {
+        good(&s, &format!("PUT /{index}"), lines.next().unwrap());
+        let docs: J = crate::jsonin::from_str(lines.next().unwrap()).unwrap();
+        for d in docs.as_array().unwrap() {
+            good(&s, &format!("PUT /{index}/_doc/{}", d["id"]), &d.to_string());
+        }
+        good(&s, &format!("POST /{index}/_refresh"), "");
+    }
+    let empty = include_str!("testdata/es_recorded_esql_fulltext.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    good(&s, "PUT /fte", empty);
+    let alias = r#"{"actions":[{"add":{"index":"ft","alias":"fta","filter":{"term":{"k":"red"}}}}]}"#;
+    good(&s, "POST /_aliases", alias);
+    fn near(a: &J, b: &J) -> bool {
+        match (a, b) {
+            (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| near(a, b)),
+            (J::Number(a), J::Number(b)) => {
+                let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+                (a - b).abs() <= 1e-6 * a.abs().max(b.abs())
+            }
+            _ => a == b,
+        }
+    }
+    let plain = |why: &str| {
+        let why = why.replace("Found 1 problem\n", "");
+        // (the inner names of columns, what is similar of the fields that were asked for, and the token at which a
+        // grammar gives up are of its own)
+        for own in [
+            ", found [k",
+            "}#",
+            "{f}",
+            ", did you mean",
+            ": no viable alternative",
+            " expecting {",
+            "not on [",
+        ] {
+            if let Some(at) = why.find(own) {
+                return why[..at].to_string();
+            }
+        }
+        why
+    };
+    // (a function that reads its field itself says so)
+    let told = |w: &str| match w.split_once(": warnings during evaluation of [") {
+        Some((at, w)) => format!(
+            "{at}: evaluation of [{}",
+            w.replace("]. Only", "] failed, treating result as null. Only")
+        ),
+        None => w.to_string(),
+    };
+    let mut wrong = Vec::new();
+    for line in lines {
+        let l: J = crate::jsonin::from_str(line).unwrap();
+        let q = l[0].as_str().unwrap();
+        let (status, r, h) = send(&s, "POST /_query", &json!({"query": q}).to_string());
+        if let Some(want) = l[1].as_u64() {
+            let why = plain(r["error"]["reason"].as_str().unwrap_or(""));
+            let of = l[3].as_str().unwrap_or("");
+            let same = plain(of) == why || of.contains("no viable alternative") && why.starts_with("line ");
+            // (what Elasticsearch fails at itself is refused)
+            if want >= 500 && status == 400 || want == u64::from(status) && same {
+                continue;
+            }
+            wrong.push(format!(
+                "{q}\n  want {want} {}\n  got  {status} {why} {}",
+                l[3], r["values"]
+            ));
+            continue;
+        }
+        if status != 200 {
+            wrong.push(format!(
+                "{q}\n  want {}\n  got  {status} {}",
+                l[2], r["error"]["reason"]
+            ));
+            continue;
+        }
+        // (the statistics of a key of a `flattened` field are of that key, not of all of them)
+        let scored = !q.contains("fl.");
+        let mut warned: Vec<&str> = h
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !w.contains("No limit defined"))
+            .collect();
+        let mut want: Vec<String> = l[3]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| told(w.as_str().unwrap()))
+            .collect();
+        // (in no order between expressions)
+        want.sort();
+        warned.sort();
+        if l[1] != r["columns"] || !(near(&l[2], &r["values"]) || !scored) || want != warned {
+            let what = if l[1] == r["columns"] { "" } else { "columns " };
+            wrong.push(format!(
+                "{q}\n  want {what}{} {want:?}\n  got  {} {warned:?}",
+                if what.is_empty() { &l[2] } else { &l[1] },
+                if what.is_empty() { &r["values"] } else { &r["columns"] },
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Queries of `_search` about the same documents, among them `kql` (`testdata/es_recorded_kql_search.jsonl`: the query,
+/// then the ids and scores of Elasticsearch 9.5.7 or its status and the reason of the root cause).
+#[test]
+fn searches_as_recorded() {
+    let s = crate::oracle::server();
+    let mut lines = include_str!("testdata/es_recorded_esql_fulltext.jsonl").lines();
+    good(&s, "PUT /ft", lines.next().unwrap());
+    let docs: J = crate::jsonin::from_str(lines.next().unwrap()).unwrap();
+    for d in docs.as_array().unwrap() {
+        good(&s, &format!("PUT /ft/_doc/{}", d["id"]), &d.to_string());
+    }
+    good(&s, "POST /ft/_refresh", "");
+    let mut wrong = Vec::new();
+    for line in include_str!("testdata/es_recorded_kql_search.jsonl").lines() {
+        let l: J = crate::jsonin::from_str(line).unwrap();
+        let body = json!({"query": l[0], "_source": false});
+        let (status, r, _) = send(&s, "POST /ft/_search", &body.to_string());
+        let got = match status {
+            200 => {
+                let mut hits = r["hits"]["hits"].as_array().unwrap().clone();
+                hits.sort_by_key(|h| h["_id"].as_str().unwrap().to_string());
+                let one = |h: &J| json!([h["_id"], (h["_score"].as_f64().unwrap() * 1e3).round() / 1e3]);
+                J::Array(hits.iter().map(one).collect())
+            }
+            _ => json!([status, r["error"]["root_cause"][0]["reason"]]),
+        };
+        // (where in the body it is, and what the inner exceptions say, are not told)
+        let known =
+            |w: &str| w.starts_with('[') && w.contains(':') || w.starts_with("line 1") || w.contains(": [failed");
+        let loose = status == 400 && l[0].to_string().contains("kql") && l[1][1].as_str().is_some_and(known);
+        if got != l[1] && !(loose && l[1][0] == 400) {
+            wrong.push(format!("{}\n  want {}\n  got  {got}", l[0], l[1]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// Nothing else gets the name of a view, and a view no name of something (the texts are of Elasticsearch 9.5.7).
@@ -388,6 +534,7 @@ fn a_query_ends_in_every_operator() {
     for last in [
         "STATS c = COUNT(*)".to_string(),
         "WHERE c8 == 77 | LIMIT 1".into(),
+        "EVAL s = CONCAT(TO_STRING(c0), \"-\") | WHERE s:\"x\" | LIMIT 1".into(),
         "EVAL s = CONCAT(TO_STRING(c0), \"-\") | DISSECT s \"%{a}-%{b}\" | WHERE a == \"x\"".into(),
         "EVAL s = CONCAT(TO_STRING(c0), \"-\") | GROK s \"%{NUMBER:n}-\" | WHERE n == \"x\"".into(),
         format!("STATS c = COUNT(*) BY {keys}"),
