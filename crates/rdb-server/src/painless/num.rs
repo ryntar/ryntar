@@ -241,8 +241,17 @@ fn both(a: &V, b: &V, refuse: impl Fn(&V, &V) -> EsError) -> EsResult<N> {
 /// Two values as one text.
 pub fn joined(a: &V, b: &V) -> EsResult<V> {
     check_len(a.text_len() + b.text_len())?;
+    let before = super::so_far();
+    let out = joined_text(a, b)?;
+    // (the copies on the way to it are gone again)
+    super::only(before, out.text_len() + super::STR);
+    Ok(out)
+}
+
+fn joined_text(a: &V, b: &V) -> EsResult<V> {
     if let (V::Str(x), V::Str(y)) = (a, b) {
-        work_checked((x.len() + y.len()) / super::PIECE)?;
+        // (copied as it is: many times faster than what looks at each character)
+        work_checked((x.len() + y.len()) / (8 * super::PIECE))?;
         super::made(x.len() + y.len());
         super::check_made()?;
         let mut s = String::with_capacity(x.len() + y.len());

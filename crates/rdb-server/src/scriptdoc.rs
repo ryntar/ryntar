@@ -210,7 +210,7 @@ impl SegDoc {
     }
 
     fn text(how: As, s: &str) -> V {
-        V::Str(match how {
+        V::read(match how {
             As::Ip => Rc::from(crate::ip::key_text(s)),
             As::Version => Rc::from(crate::version::text(s)),
             _ => Rc::from(s),
@@ -380,7 +380,7 @@ impl Row for SegDoc {
                 let Some((lat, lon)) = all.get(i) else { return V::Null };
                 painless::point_of(*lat, *lon)
             }
-            Col::One(s) => V::Str(Rc::from(&**s)),
+            Col::One(s) => V::read(Rc::from(&**s)),
             Col::Written(seg, seq) => {
                 let (version, no) = seg.idt.ver(row);
                 V::Int(if *seq { no } else { version } as i64)

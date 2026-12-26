@@ -884,6 +884,7 @@ impl Run<'_> {
         let (of, key, var) = match place {
             Place::Local(slot) => {
                 let at = self.base + *slot as usize;
+                // (`old` is let go before it is asked whether anything else has it)
                 let (new, out) = match change {
                     None => {
                         let new = self.eval(v)?;
@@ -895,7 +896,7 @@ impl Run<'_> {
                         (new.clone(), if c.old { old } else { new })
                     }
                 };
-                self.vars[at] = new;
+                replaced(std::mem::replace(&mut self.vars[at], new));
                 return Ok(out);
             }
             Place::Def(of, name) => (self.eval(of)?, V::Str(name.clone()), matches!(of.k, Xk::Local(..))),
@@ -949,7 +950,11 @@ impl Run<'_> {
         call::put(self, &of, &key, new.clone(), named, var)?;
         Ok(match change {
             Some(c) if c.old => old,
-            _ => new,
+            Some(_) => {
+                replaced(old);
+                new
+            }
+            None => new,
         })
     }
 }

@@ -1016,11 +1016,17 @@ impl V {
     /// A new string. Whatever made it, it is counted and looked at here: a list in one statement may hold any number
     /// of them. (The error goes up to [`Program::run`].)
     pub fn str(s: impl AsRef<str>) -> V {
-        made(s.as_ref().len() + 32);
+        made(s.as_ref().len() + STR);
         if let Err(e) = check_made() {
             crate::memgov::raise(e);
         }
         V::Str(Rc::from(s.as_ref()))
+    }
+
+    /// A text of a document: counted like one the script makes, and looked at with the next of those.
+    pub fn read(s: Rc<str>) -> V {
+        made(s.len() + STR);
+        V::Str(s)
     }
 
     pub fn type_name(&self) -> String {
@@ -1642,6 +1648,31 @@ fn dropped_bytes(bytes: usize) {
     });
 }
 
+/// What a string takes besides its text.
+const STR: usize = 32;
+
+/// Bytes the script under way made so far.
+fn so_far() -> usize {
+    MADE.with(|m| m.get().0)
+}
+
+/// Of all that was made since there were `before`, no more than `bytes` are left.
+fn only(before: usize, bytes: usize) {
+    MADE.with(|m| {
+        let (large, all) = m.get();
+        m.set((large.min(before.saturating_add(bytes)), all));
+    });
+}
+
+/// A value is replaced: a text nothing else has is gone. (A script that puts a text together piece by piece holds one of
+/// them, not all it made on the way.)
+fn replaced(v: V) {
+    match v {
+        V::Str(s) if Rc::strong_count(&s) == 1 => dropped_bytes(s.len() + STR),
+        _ => {}
+    }
+}
+
 /// An error once the script made too much, or the process is short of memory.
 fn check_made() -> EsResult<()> {
     let (large, all) = MADE.with(|m| m.get());
@@ -1802,44 +1833,78 @@ pub fn run_update(
     meta: &[(&str, J)],
     op: &str,
 ) -> EsResult<(Outcome, J)> {
-    let (program, params) = parsed_for(def, context)?;
-    let mut ctx = Map::new();
-    ctx.insert("_source".into(), source);
-    // (in the order of Elasticsearch: a script may go over the keys)
-    for k in ["_routing", "op", "_index", "_type", "_id", "_now", "_version"] {
-        let v = match k {
-            "op" => J::String(op.into()),
-            "_now" => J::from(crate::util::now_ms() as i64),
-            k => match meta.iter().find(|m| m.0 == k) {
-                Some((_, v)) => v.clone(),
-                None => continue,
-            },
-        };
-        ctx.insert(k.into(), v);
+    Updates::new(def, context)?.run(source, meta, op)
+}
+
+/// A script that changes documents, for all those of a request: it is compiled once, and its parameters are made once as
+/// long as no run changes them.
+pub struct Updates {
+    program: Rc<Program>,
+    given: J,
+    params: Option<Watch>,
+    stored: bool,
+}
+
+impl Updates {
+    pub fn new(def: &J, context: &'static Context) -> EsResult<Updates> {
+        let (program, given) = parsed_for(def, context)?;
+        Ok(Updates {
+            program,
+            given,
+            params: None,
+            stored: def.get(STORED).is_some(),
+        })
     }
-    let ctx = V::from_json(&J::Object(ctx));
-    let params = match V::params(&params) {
-        // (a stored script may have used them for its own values)
-        V::Map(m) if def.get(STORED).is_none() => V::Map(m.of_kind(Kind::Fixed)),
-        v => v,
-    };
-    program.run(vec![("ctx", ctx.clone()), ("params", params)])?;
-    let mut after = ctx.checked_json()?;
-    // (what an update does not know leaves the document as it is; a new one is created or not. A stored script may
-    // have said `index` for that.)
-    let one = context.name == "update";
-    let kept = def.get(STORED).is_some();
-    let outcome = match after["op"].as_str() {
-        Some(new @ ("index" | "create")) if !one || new == op || kept => match after["_source"].take() {
-            src @ J::Object(_) => Outcome::Index(src),
-            _ => return Err(EsError::illegal("ctx._source must stay an object")),
-        },
-        Some("delete") => Outcome::Delete,
-        Some("noop" | "none") => Outcome::Noop,
-        _ if one => Outcome::Noop,
-        other => return Err(EsError::illegal(format!("Invalid op [{}]", other.unwrap_or("null")))),
-    };
-    Ok((outcome, after))
+
+    fn params(&self) -> V {
+        match V::params(&self.given) {
+            // (a stored script may have used them for its own values)
+            V::Map(m) if !self.stored => V::Map(m.of_kind(Kind::Fixed)),
+            v => v,
+        }
+    }
+
+    /// See [`run_update`].
+    pub fn run(&mut self, source: J, meta: &[(&str, J)], op: &str) -> EsResult<(Outcome, J)> {
+        let mut ctx = Map::new();
+        ctx.insert("_source".into(), source);
+        // (in the order of Elasticsearch: a script may go over the keys)
+        for k in ["_routing", "op", "_index", "_type", "_id", "_now", "_version"] {
+            let v = match k {
+                "op" => J::String(op.into()),
+                "_now" => J::from(crate::util::now_ms() as i64),
+                k => match meta.iter().find(|m| m.0 == k) {
+                    Some((_, v)) => v.clone(),
+                    None => continue,
+                },
+            };
+            ctx.insert(k.into(), v);
+        }
+        let ctx = V::from_json(&J::Object(ctx));
+        let mut params = self.params.take().unwrap_or_else(|| Watch::new(self.params()));
+        let program = &self.program;
+        let (out, same) = params.during(|p| program.run(vec![("ctx", ctx.clone()), ("params", p.clone())]));
+        out?;
+        if same {
+            self.params = Some(params);
+        }
+        let mut after = ctx.checked_json()?;
+        // (what an update does not know leaves the document as it is; a new one is created or not. A stored script may
+        // have said `index` for that.)
+        let one = program.context().name == "update";
+        let kept = self.stored;
+        let outcome = match after["op"].as_str() {
+            Some(new @ ("index" | "create")) if !one || new == op || kept => match after["_source"].take() {
+                src @ J::Object(_) => Outcome::Index(src),
+                _ => return Err(EsError::illegal("ctx._source must stay an object")),
+            },
+            Some("delete") => Outcome::Delete,
+            Some("noop" | "none") => Outcome::Noop,
+            _ if one => Outcome::Noop,
+            other => return Err(EsError::illegal(format!("Invalid op [{}]", other.unwrap_or("null")))),
+        };
+        Ok((outcome, after))
+    }
 }
 
 /// What [`crate::api::Server::script_def`] adds to a script it took from the stored ones.
@@ -1955,6 +2020,85 @@ mod tests {
         p.run(vec![("ctx", c.clone()), ("params", V::params(&params))])
             .unwrap_or_else(|e| panic!("{src}: {}", said(&e)));
         c.to_json()
+    }
+
+    /// What a run may hold is what counts, not the texts it replaced on the way.
+    #[test]
+    fn a_text_grows_piece_by_piece() {
+        let piece = "x".repeat(50);
+        for src in [
+            "String s = ''; for (int i = 0; i < 8000; i++) { s += params.p; } return s.length()",
+            "String s = ''; for (int i = 0; i < 8000; i++) { s = s + params.p; } return s.length()",
+            "def s = ''; for (int i = 0; i < 8000; i++) { s += params.p; } return s.length()",
+            "def m = ['s': '']; for (int i = 0; i < 8000; i++) { m.s += params.p; } return m.s.length()",
+        ] {
+            let p = tried(src).unwrap();
+            let n = p.run(vec![("params", V::params(&json!({"p": piece})))]);
+            assert_eq!(
+                n.unwrap_or_else(|e| panic!("{src}: {}", said(&e))).to_json(),
+                json!(400_000)
+            );
+        }
+        // (texts that stay are counted all the same)
+        let src = "def l = []; String s = params.p; while (s.length() < 1000000) { s += s; } \
+                   for (int i = 0; i < 1000; i++) { s += 'x'; l.add(s); } return l.size()";
+        let p = tried(src).unwrap();
+        let e = p.run(vec![("params", V::params(&json!({"p": piece})))]).unwrap_err();
+        assert!(said(&e).contains("makes more than"), "{}", said(&e));
+    }
+
+    /// Whole numbers go round at the size of their type, as in Java.
+    #[test]
+    fn whole_numbers_have_the_size_of_their_type() {
+        for (src, want) in [
+            ("return Integer.MAX_VALUE + 1", json!(-2147483648i64)),
+            ("return (int) 3000000000L", json!(-1294967296i64)),
+            ("return (byte) 300", json!(44)),
+            ("return (short) 70000", json!(4464)),
+            ("return (int) 3.9e9", json!(2147483647)),
+            ("return Long.MAX_VALUE + 1", json!(i64::MIN)),
+            (
+                "int h = 0; for (int c = 0; c < 9; c++) { h = 31 * h + c + 97; } return h",
+                { json!((0..9i32).fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c + 97))) },
+            ),
+        ] {
+            let got = tried(src).unwrap().run(vec![]).unwrap();
+            assert_eq!(got.to_json(), want, "{src}");
+        }
+    }
+
+    /// An order that contradicts itself, or cannot be told, is no reason to panic.
+    #[test]
+    fn lists_with_what_has_no_order_are_sorted() {
+        let src = "def l = []; for (int i = 0; i < 200; i++) { l.add(i % 3 == 0 ? Double.NaN : (double) ((i * 37) % 101)); } \
+                   l.sort(null); int n = 0; for (int i = 0; i < 199; i++) { if (l[i] > l[i + 1]) { n++; } } \
+                   int last = 0; for (int i = 133; i < 200; i++) { if (Double.isNaN(l[i])) { last++; } } return [n, last]";
+        assert_eq!(tried(src).unwrap().run(vec![]).unwrap().to_json(), json!([0, 67]));
+        let mixed =
+            "def l = []; for (int i = 0; i < 200; i++) { l.add(i % 2 == 0 ? (def) i : (def) ('' + i)); } l.sort(null)";
+        assert!(tried(mixed).unwrap().run(vec![]).is_err());
+        let any = "def l = []; for (int i = 0; i < 200; i++) { l.add(i); } l.sort((a, b) -> 1); return l.size()";
+        assert_eq!(tried(any).unwrap().run(vec![]).unwrap().to_json(), json!(200));
+    }
+
+    /// The parameters are made once for the documents of a request, and anew after a run that changed them.
+    #[test]
+    fn updates_share_their_parameters() {
+        let table: Map<String, J> = (0..1000).map(|i| (format!("k{i}"), json!([i]))).collect();
+        let def = json!({"source": "ctx._source.v = params.t[ctx._source.k]; if (ctx._source.k == 'k5') { params.t.k5.add(1); }",
+            "params": {"t": table}});
+        let mut u = Updates::new(&def, &context::UPDATE_BY_QUERY).unwrap();
+        let at = |u: &Updates| u.params.as_ref().map(|w| w.of.home());
+        let mut run = |k: &str| {
+            let (out, _) = u.run(json!({"k": k}), &[], "index").unwrap();
+            let Outcome::Index(src) = out else { panic!("{out:?}") };
+            (src["v"].clone(), at(&u))
+        };
+        let first = run("k1");
+        assert_eq!(first.0, json!([1]));
+        assert_eq!(run("k2"), (json!([2]), first.1));
+        assert_eq!(run("k5").1, None);
+        assert_eq!(run("k5").0, json!([5, 1]));
     }
 
     #[test]
