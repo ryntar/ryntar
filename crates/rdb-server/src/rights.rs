@@ -14,8 +14,10 @@ use crate::{appprivs, profiles};
 use rdb_common::sync::{Mutex, OnceLock};
 use serde_json::{json, Map, Value as J};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 const ROLES: &str = "security_roles";
 const USERS: &str = "security_users";
@@ -141,6 +143,8 @@ fn joined(bits: u128) -> u128 {
 /// inclusion of unusual patterns, never the other way round.
 pub(crate) fn covers(outer: &str, inner: &str) -> bool {
     let (o, i) = (outer.as_bytes(), inner.as_bytes());
+    // (a request may have a hundred thousand of them compared with the patterns of a role)
+    crate::util::paced(1 + i.len() / 16);
     let (mut a, mut b) = (0, 0);
     let mut back: Option<(usize, usize)> = None;
     while b < i.len() {
@@ -152,6 +156,7 @@ pub(crate) fn covers(outer: &str, inner: &str) -> bool {
             back = Some((a, b));
             a += 1;
         } else if let Some((s, t)) = back {
+            crate::util::paced(1);
             a = s + 1;
             b = t + 1;
             back = Some((s, t + 1));
@@ -468,11 +473,17 @@ pub fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<&'static Cred
     let roles = srv.with_meta(ROLES, |m| {
         let of = |r: &str| match r == SUPERUSER {
             true => Some((Role::Admin, Vec::new())),
-            false if r == KIBANA_ADMIN => None,
+            // (stored before the name was reserved: nobody loses the rights it gave)
             false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
         };
         roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
     });
+    static OLD: std::sync::Once = std::sync::Once::new();
+    if strings(&user["roles"]).any(|r| r == KIBANA_ADMIN) && srv.meta_doc(ROLES, KIBANA_ADMIN).is_some() {
+        OLD.call_once(|| {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "the role [kibana_admin] is reserved now. The role stored under that name before gives its rights as well: make one with another name of it, then delete it")
+        });
+    }
     let mut cred = Credential::new(name, "", Role::None);
     for (everywhere, on) in roles {
         cred.role = cred.role.max(everywhere);
@@ -500,18 +511,18 @@ fn descriptors(srv: &Server, user: &J) -> Vec<J> {
     srv.with_meta(ROLES, |m| {
         roles_of(user)
             .into_iter()
-            .filter_map(|r| {
-                if let Some(role) = built_in(r) {
-                    return Some(role);
-                }
-                m.and_then(|m| m.get(r)).map(|r| {
+            .flat_map(|r| {
+                let reserved = built_in(r);
+                let stored = m.and_then(|m| m.get(r)).filter(|_| r != SUPERUSER);
+                let stored = stored.map(|r| {
                     let mut role = r["role"].clone();
                     // (stored before such a name was refused)
                     if let Some(m) = role["metadata"].as_object_mut() {
                         m.remove("_reserved");
                     }
                     role
-                })
+                });
+                reserved.into_iter().chain(stored)
             })
             .collect()
     })
@@ -554,6 +565,72 @@ pub(crate) fn roles_of_name(srv: &Server, name: &str) -> Vec<J> {
     vec![json!({"cluster": cluster, "indices": indices})]
 }
 
+/// Which of many things each pattern stands for: a name is compared with every pattern once, however many have it.
+#[derive(Default)]
+pub(crate) struct Matcher<'a> {
+    by: HashMap<Cow<'a, str>, Vec<usize>>,
+    /// those with `*` or `?`
+    wild: Vec<Cow<'a, str>>,
+}
+
+impl<'a> Matcher<'a> {
+    pub(crate) fn add(&mut self, pattern: impl Into<Cow<'a, str>>, i: usize) {
+        let pattern = pattern.into();
+        if pattern.contains(['*', '?']) && !self.by.contains_key(&pattern) {
+            self.wild.push(pattern.clone());
+        }
+        let of = self.by.entry(pattern).or_default();
+        if of.last() != Some(&i) {
+            of.push(i);
+        }
+    }
+
+    /// The things of all patterns that cover `name`, in order.
+    pub(crate) fn of(&self, name: &str) -> Vec<usize> {
+        let mut out = self.by.get(name).cloned().unwrap_or_default();
+        for p in self.wild.iter().filter(|p| **p != name && covers(p, name)) {
+            out.extend(&self.by[p]);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// The groups of rights on indices of some roles.
+struct Groups<'a> {
+    names: Matcher<'a>,
+    actions: Matcher<'a>,
+    bits: Vec<u128>,
+}
+
+impl<'a> Groups<'a> {
+    fn of(roles: &'a [J]) -> Groups<'a> {
+        let k = index_kind();
+        let (mut names, mut actions, mut bits) = (Matcher::default(), Matcher::default(), Vec::new());
+        for (i, g) in roles
+            .iter()
+            .filter_map(|r| r["indices"].as_array())
+            .flatten()
+            .enumerate()
+        {
+            crate::util::paced(1);
+            strings(&g["names"]).for_each(|n| names.add(n, i));
+            for p in strings(&g["privileges"]) {
+                match is_action(p) {
+                    true => actions.add(begun(p), i),
+                    false => {
+                        let of = k.actions.get(p.to_ascii_lowercase().as_str());
+                        of.into_iter().flatten().for_each(|a| actions.add(a.to_string(), i));
+                    }
+                }
+            }
+            bits.push(k.bits(&g["privileges"]));
+        }
+        Groups { names, actions, bits }
+    }
+}
+
 /// The most pairs of a name and a privilege one `_has_privileges` answers.
 const MAX_ASKED: usize = 100_000;
 
@@ -561,11 +638,7 @@ const MAX_ASKED: usize = 100_000;
 pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J) -> EsResult<J> {
     let (ck, ik) = (cluster_kind(), index_kind());
     let cluster = roles.iter().fold(0, |acc, r| acc | ck.bits(&r["cluster"]));
-    let mut groups: Vec<(&str, u128, &J)> = Vec::new();
-    for g in roles.iter().filter_map(|r| r["indices"].as_array()).flatten() {
-        let bits = ik.bits(&g["privileges"]);
-        groups.extend(strings(&g["names"]).map(|n| (n, bits, &g["privileges"])));
-    }
+    let groups = Groups::of(roles);
     let none = J::Null;
     let asked = |k: &str| body.get(k).unwrap_or(&none);
     let count = |k: &str| asked(k).as_array().map_or(0, |a| a.len());
@@ -598,6 +671,8 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
         out_cluster.insert(p.into(), yes.into());
     }
     let mut out_index: BTreeMap<&str, Map<String, J>> = BTreeMap::new();
+    // which groups give each action asked for (they and the names are looked up once: the pairs are only put together)
+    let mut gives: HashMap<&str, Vec<usize>> = HashMap::new();
     for g in asked("index").as_array().into_iter().flatten() {
         let (names, privileges) = (&g["names"], &g["privileges"]);
         if strings(names).next().is_none() || strings(privileges).next().is_none() {
@@ -606,31 +681,50 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
             ));
         }
         check_names(ik, "index", privileges)?;
+        for p in strings(privileges).filter(|p| is_action(p)) {
+            gives.entry(p).or_insert_with(|| groups.actions.of(&begun(p)));
+        }
         for n in strings(names) {
-            let here = || groups.iter().filter(|(p, ..)| covers(p, n));
-            let bits = joined(here().fold(0, |acc, (_, b, _)| acc | b));
+            crate::memgov::check_search("<has_privileges>")?;
+            let here = groups.names.of(n);
+            let bits = joined(here.iter().fold(0, |acc, &i| acc | groups.bits[i]));
             let to = out_index.entry(n).or_default();
             for p in strings(privileges) {
-                let yes = match is_action(p) {
-                    true => ik.gives(here().flat_map(|(.., l)| strings(l)), p),
-                    false => bits & ik.bit(p) != 0,
+                crate::util::paced(1 + here.len() / 8);
+                let yes = match gives.get(p) {
+                    Some(of) => here.iter().any(|i| of.binary_search(i).is_ok()),
+                    None => bits & ik.bit(p) != 0,
                 };
                 every &= yes;
                 to.insert(p.into(), yes.into());
             }
         }
     }
-    let mut out_app = Map::new();
-    for a in asked("application").as_array().into_iter().flatten() {
-        let (app, privileges, resources) = appprivs::group(a)?;
+    let mut knowns: BTreeMap<&str, Option<Arc<J>>> = BTreeMap::new();
+    let applications = asked("application").as_array().into_iter().flatten();
+    let applications = applications.map(appprivs::group).collect::<EsResult<Vec<_>>>()?;
+    for (app, ..) in &applications {
         appprivs::check_application(app, false)?;
-        let known = appprivs::stored(srv, app);
-        let judge = appprivs::Judge::new(app, known.as_deref(), roles);
+        knowns.entry(app).or_insert_with(|| appprivs::stored(srv, app));
+    }
+    let mut judges = BTreeMap::new();
+    let mut out_app = Map::new();
+    for (app, privileges, resources) in applications {
+        let known = knowns.get(app).and_then(|k| k.as_deref());
+        let (judge, gives) = judges
+            .entry(app)
+            .or_insert_with(|| (appprivs::Judge::new(app, known, roles), HashMap::new()));
+        for p in &privileges {
+            gives.entry(*p).or_insert_with(|| judge.gives(p));
+        }
         let to = out_app.entry(app).or_insert_with(|| json!({}));
         for r in resources {
+            crate::memgov::check_search("<has_privileges>")?;
+            let here = judge.on(r);
             for p in &privileges {
-                crate::memgov::check_search("<has_privileges>")?;
-                let yes = judge.has(p, r);
+                crate::util::paced(1 + here.len() / 8);
+                let of = &gives[p];
+                let yes = here.iter().any(|&i| of[i]);
                 every &= yes;
                 to[r][*p] = yes.into();
             }
@@ -1011,6 +1105,85 @@ mod tests {
         let u = s.meta_doc(USERS, "u").unwrap();
         assert_eq!((&u["roles"], &u["hash"]), (&json!(["q"]), &json!(key.hash)));
         assert!(change(&s, "nobody", |_| ()).is_err());
+    }
+
+    /// A hundred thousand pairs are answered as each alone, and at once: the names and the actions are looked up once.
+    #[test]
+    fn many_privileges_are_checked_at_once() {
+        let s = crate::oracle::server();
+        let groups: Vec<J> = (0..300)
+            .map(|i| {
+                let p = ["read", "indices:data/write/*", "monitor", "indices:admin/get"][i % 4];
+                json!({"names": [format!("logs-{i}-*"), format!("i{i}"), "*x*y*z*"], "privileges": [p]})
+            })
+            .collect();
+        let apps: Vec<J> = (0..300)
+            .map(|i| json!({"application": "app", "privileges": [format!("data:{i}/*")], "resources": [format!("r{i}"), "s*"]}))
+            .collect();
+        let roles = [json!({"cluster": [], "indices": groups, "applications": apps})];
+        let names: Vec<String> = (0..400).map(|i| format!("logs-{i}-a")).collect();
+        let actions: Vec<String> = (0..250)
+            .map(|i| match i % 3 {
+                0 => format!("indices:data/write/{i}"),
+                1 => format!("indices:data/read/{i}"),
+                _ => ["read", "write", "monitor", "all"][i % 4].to_string(),
+            })
+            .collect();
+        let begun = std::time::Instant::now();
+        let all = json!({"index": [{"names": names, "privileges": actions}]});
+        let r = answer_privileges(&s, "u", &roles, &all).unwrap();
+        // (each a group of its own)
+        let each: Vec<J> = (0..100_000)
+            .map(|i| json!({"application": "app", "privileges": [format!("data:{}/x{i}", i % 400)], "resources": [format!("r{}", i % 300)]}))
+            .collect();
+        let app = answer_privileges(&s, "u", &roles, &json!({"application": each})).unwrap();
+        assert!(begun.elapsed().as_secs() < 60, "{:?}", begun.elapsed());
+        assert_eq!(app["application"]["app"]["r7"]["data:7/x7"], true);
+        assert_eq!(app["application"]["app"]["r0"]["data:300/x300"], false);
+        for (n, a) in (0..400)
+            .step_by(37)
+            .flat_map(|n| (0..250).step_by(11).map(move |a| (n, a)))
+        {
+            let one = json!({"index": [{"names": [names[n]], "privileges": [actions[a]]}]});
+            let one = answer_privileges(&s, "u", &roles, &one).unwrap();
+            let of = |r: &J| r["index"][&names[n]][&actions[a]].clone();
+            assert_eq!(of(&one), of(&r), "{} on {}", actions[a], names[n]);
+            let given = |g: &J| {
+                strings(&g["names"]).any(|p| covers(p, &names[n]))
+                    && match is_action(&actions[a]) {
+                        true => index_kind().gives(strings(&g["privileges"]), &actions[a]),
+                        false => index_kind().bits(&g["privileges"]) & index_kind().bit(&actions[a]) != 0,
+                    }
+            };
+            let want = groups.iter().any(given);
+            assert_eq!(of(&r), want, "{} on {}", actions[a], names[n]);
+        }
+        // (the work ends with its request)
+        let over = crate::util::finished_by(std::time::Instant::now(), || answer_privileges(&s, "u", &roles, &all));
+        assert!(over.is_none());
+    }
+
+    /// A role that 1.3.2 stored under the name `kibana_admin` keeps its rights beside those of the reserved role.
+    #[test]
+    fn an_older_role_named_kibana_admin_keeps_its_rights() {
+        let s = crate::oracle::server();
+        put_user(&s, "u", &json!({"password": "secret1", "roles": [KIBANA_ADMIN]})).unwrap();
+        let has = |s: &Server| {
+            let asked = json!({"index": [{"names": ["mine"], "privileges": ["read"]}],
+                "application": [{"application": "kibana-.kibana", "privileges": ["all"], "resources": ["*"]}]});
+            let r = answer_privileges(s, "u", &roles_of_name(s, "u"), &asked).unwrap();
+            (
+                r["index"]["mine"]["read"] == true,
+                r["application"]["kibana-.kibana"]["*"]["all"] == true,
+            )
+        };
+        assert_eq!(has(&s), (false, true));
+        let role = json!({"cluster": [], "indices": [{"names": ["mine"], "privileges": ["read"]}]});
+        s.meta_put(ROLES, KIBANA_ADMIN, json!({"role": role, "stamp": "old"}))
+            .unwrap();
+        assert_eq!(has(&s), (true, true));
+        s.meta_delete(ROLES, KIBANA_ADMIN).unwrap();
+        assert_eq!(has(&s), (false, true));
     }
 
     /// A password longer than a block of SHA-256 is one of PBKDF2 like any other, and as 1.3.0 stored it.

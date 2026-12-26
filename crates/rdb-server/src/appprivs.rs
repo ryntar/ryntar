@@ -3,7 +3,7 @@
 use crate::api::Server;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
-use crate::rights::{covers, strings, validation};
+use crate::rights::{covers, strings, validation, Matcher};
 use rdb_common::sync::Mutex;
 use serde_json::{json, Map, Value as J};
 use std::collections::HashSet;
@@ -151,6 +151,7 @@ impl<'a> Actions<'a> {
 
     /// Everything that `a` matches is here.
     fn has(&self, a: &str) -> bool {
+        crate::util::paced(1);
         self.exact.contains(a) || self.patterns.iter().any(|p| covers(p, a))
     }
 }
@@ -160,13 +161,14 @@ struct Granted<'a> {
     /// the only privilege it names, if it is of this application only
     only: Option<&'a str>,
     actions: Actions<'a>,
-    resources: Vec<&'a str>,
 }
 
 /// Answers for one application, by the roles of a user.
 pub(crate) struct Judge<'a> {
     known: Option<&'a J>,
     granted: Vec<Granted<'a>>,
+    /// which of them are about a resource
+    resources: Matcher<'a>,
 }
 
 /// What Kibana stores is megabytes of the same few words, and the cluster state is written whole: over this many bytes
@@ -223,7 +225,7 @@ fn change(srv: &Server, app: &str, mut f: impl FnMut(&mut Map<String, J>)) -> Es
 
 impl<'a> Judge<'a> {
     pub(crate) fn new(app: &str, known: Option<&'a J>, roles: &'a [J]) -> Judge<'a> {
-        let mut granted = Vec::new();
+        let (mut granted, mut resources) = (Vec::new(), Matcher::default());
         for g in roles.iter().filter_map(|r| r["applications"].as_array()).flatten() {
             let of = g["application"].as_str().unwrap_or("");
             if !covers(of, app) {
@@ -240,19 +242,29 @@ impl<'a> Judge<'a> {
                     }
                 }
             }
+            strings(&g["resources"]).for_each(|r| resources.add(r, granted.len()));
             granted.push(Granted {
                 only: match names[..] {
                     [one] if of == app => Some(one),
                     _ => None,
                 },
                 actions,
-                resources: strings(&g["resources"]).collect(),
             });
         }
-        Judge { known, granted }
+        Judge {
+            known,
+            granted,
+            resources,
+        }
     }
 
-    pub(crate) fn has(&self, privilege: &str, resource: &str) -> bool {
+    /// Which of the groups are about this resource.
+    pub(crate) fn on(&self, resource: &str) -> Vec<usize> {
+        self.resources.of(resource)
+    }
+
+    /// For each of the groups, whether it gives this privilege on what it is about.
+    pub(crate) fn gives(&self, privilege: &str) -> Vec<bool> {
         let one = [J::from(privilege)];
         let asked: &[J] = match is_action(privilege) {
             true => &one,
@@ -261,14 +273,20 @@ impl<'a> Judge<'a> {
                 .and_then(|k| k.get(privilege)?["actions"].as_array())
                 .map_or(&[], |a| a),
         };
-        self.granted.iter().any(|g| {
-            let all = || {
+        let of = |g: &Granted| {
+            crate::util::paced(1);
+            g.only == Some(privilege)
                 // (a privilege nobody described is had only by who has everything)
-                g.actions.patterns.contains(&"*")
-                    || !asked.is_empty() && asked.iter().filter_map(J::as_str).all(|a| g.actions.has(a))
-            };
-            g.resources.iter().any(|r| covers(r, resource)) && (g.only == Some(privilege) || all())
-        })
+                || g.actions.patterns.contains(&"*")
+                || !asked.is_empty() && asked.iter().filter_map(J::as_str).all(|a| g.actions.has(a))
+        };
+        self.granted.iter().map(of).collect()
+    }
+
+    #[cfg(test)]
+    fn has(&self, privilege: &str, resource: &str) -> bool {
+        let gives = self.gives(privilege);
+        self.on(resource).into_iter().any(|i| gives[i])
     }
 }
 

@@ -311,7 +311,8 @@ pub(crate) fn has_privileges(srv: &Server, req: &Request) -> EsResult<J> {
             return Err(EsError::illegal(format!("Required [{k}]")));
         }
     }
-    let uids: Vec<&str> = strings(&body["uids"]).collect();
+    let mut seen = std::collections::HashSet::new();
+    let uids: Vec<&str> = strings(&body["uids"]).filter(|u| seen.insert(*u)).collect();
     if uids.is_empty() {
         return Err(validation("profile uids list must not be empty"));
     }
