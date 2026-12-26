@@ -33,6 +33,7 @@ pub(crate) use rsampler::random_seed;
 mod sig;
 mod suborder;
 mod vwh;
+mod wide;
 mod xstats;
 pub use xstats::Compiled;
 
@@ -1160,6 +1161,23 @@ fn after_error(agg: &str, at: usize, e: EsError) -> EsError {
 }
 
 impl CompSource {
+    /// The values of the field `field`, ascending.
+    fn of_terms(field: &str) -> CompSource {
+        CompSource {
+            name: String::new(),
+            field: field.to_string(),
+            kind: CompKind::Terms,
+            desc: false,
+            missing_bucket: false,
+            ip: false,
+            version: false,
+            boolean: false,
+            missing: None,
+            missing_order: MissingOrder::Default,
+            format: None,
+        }
+    }
+
     /// Two keys of the source of which one or both may be none, in the direction of the source.
     fn directed(&self, a: bool, b: bool, values: impl FnOnce() -> std::cmp::Ordering) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
@@ -4203,6 +4221,9 @@ pub struct ShardAggs {
     /// [`ShardAggs::finish_collect`])
     #[serde(skip)]
     deferred: bool,
+    /// what is below some root aggregations is collected after the last segment (`wide`); `None`: not decided yet
+    #[serde(skip)]
+    later: Option<Vec<wide::Later>>,
 }
 
 /// Whether some `terms` aggregation of the tree reports its empty buckets.
@@ -6636,6 +6657,7 @@ impl ShardAggs {
         let mut a = ShardAggs {
             wants_zero: wants_zero(&defs),
             deferred: ext::begin_shard(&defs),
+            later: None,
             defs,
             states,
             single_shard: false,
@@ -6770,7 +6792,19 @@ impl ShardAggs {
         kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
         if ctx.mapping.computed.is_none() {
-            return self.collect_all(ctx, st, docs, scores, kr);
+            let wide = ctx.new_exec && !self.deferred && !self.wants_zero && scores.is_none();
+            if self.later.is_none() {
+                self.later = Some(match wide {
+                    true => wide::choose(&self.defs, ctx, st, docs)?,
+                    false => Vec::new(),
+                });
+            }
+            let mut later = std::mem::take(&mut self.later);
+            wide::take(later.as_deref_mut().unwrap_or_default(), &mut self.defs, ctx, st, docs);
+            self.later = later;
+            let out = self.collect_all(ctx, st, docs, scores, kr);
+            self.put_back();
+            return out;
         }
         // the column of a script is as large as that of a field and there may be a hundred of them: the root aggregations
         // are collected one after another, each with its columns
@@ -6788,6 +6822,10 @@ impl ShardAggs {
             (self.defs, self.states) = (kept, done);
             out
         })
+    }
+
+    fn put_back(&mut self) {
+        wide::put_back(self.later.as_deref_mut().unwrap_or_default(), &mut self.defs);
     }
 
     /// All root aggregations together.
@@ -6963,8 +7001,18 @@ impl ShardAggs {
     }
 
     /// After the last segment of the shard: the aggregations that choose their documents or buckets from
-    /// the whole shard collect their sub-aggregations now.
-    pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<()> {
+    /// the whole shard collect their sub-aggregations now. `false`: the time of the search was over in it.
+    pub fn finish_collect(&mut self, ctx: &ShardCtx<'_>) -> EsResult<bool> {
+        self.put_back();
+        let later = self.later.take().unwrap_or_default();
+        let mut whole = true;
+        if !later.is_empty() {
+            wide::choose_buckets(&later, &self.defs, &mut self.states);
+            match crate::util::cut_short(|| wide::collect(&later, &self.defs, &mut self.states, ctx)) {
+                Some(r) => r?,
+                None => whole = false,
+            }
+        }
         if self.deferred {
             ext::replay_all(&self.defs, &mut self.states, ctx, &mut ext::Walk::default())?;
         }
@@ -6975,7 +7023,8 @@ impl ShardAggs {
                 }
             }
         }
-        xstats::settle(&self.defs)
+        xstats::settle(&self.defs)?;
+        Ok(whole)
     }
 
     /// Trimming terms to shard_size on the shard (as in ES before sending to the coordinator).
@@ -7002,18 +7051,6 @@ impl ShardAggs {
             } else {
                 u64::MAX
             }
-        }
-        /// How many buckets a shard sends: `shard_size`, by default `size` in key order (every shard cuts at
-        /// the same place) and `size * 1.5 + 10` otherwise.
-        fn shard_keep(order: &[(OrderKey, bool)], size: usize, shard_size: Option<usize>) -> usize {
-            let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
-            shard_size
-                .unwrap_or(if key_order {
-                    size
-                } else {
-                    (size as f64 * 1.5 + 10.0) as usize
-                })
-                .max(size)
         }
         fn walk(defs: &[AggDef], states: &mut [St], single: bool, zero: &Zero, path: &str) {
             for (d, s) in defs.iter().zip(states.iter_mut()) {
@@ -7077,7 +7114,8 @@ impl ShardAggs {
                         top_buckets(&mut list, ssz, order, &d.subs);
                         *truncated_len = list.len();
                         let kept: u64 = list.iter().map(|(_, b)| b.count).sum();
-                        *other = total - kept;
+                        // (`wide` may have left some out before)
+                        *other += total - kept;
                         let min = list.iter().map(|(_, b)| b.count).min().unwrap_or(0);
                         *error = shard_error(order, list.len(), ssz, single, min);
                         if !by_sub {
@@ -7442,6 +7480,19 @@ fn sort_by_cached<T>(
             j = k;
         }
     }
+}
+
+/// How many buckets a shard sends: `shard_size`, by default `size` in key order (every shard cuts at
+/// the same place) and `size * 1.5 + 10` otherwise.
+fn shard_keep(order: &[(OrderKey, bool)], size: usize, shard_size: Option<usize>) -> usize {
+    let key_order = matches!(order.first(), Some((OrderKey::Key, _)));
+    shard_size
+        .unwrap_or(if key_order {
+            size
+        } else {
+            (size as f64 * 1.5 + 10.0) as usize
+        })
+        .max(size)
 }
 
 /// Best `n` buckets in `order` (linear selection + sorting only the selected ones).

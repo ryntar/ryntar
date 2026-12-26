@@ -14,7 +14,7 @@ use rustc_hash::FxHashMap;
 const SIGN: u64 = 1 << 63;
 
 /// A source in one segment.
-struct Src<'a> {
+pub(super) struct Src<'a> {
     s: &'a CompSource,
     /// `None`: no row has a value
     col: Option<Col>,
@@ -56,7 +56,7 @@ fn of_key(k: &TKey) -> Option<u64> {
 }
 
 impl<'a> Src<'a> {
-    fn new(s: &'a CompSource, col: Option<Col>) -> Src<'a> {
+    pub(super) fn new(s: &'a CompSource, col: Option<Col>) -> Src<'a> {
         let first = s.directed(false, true, || std::cmp::Ordering::Equal).is_lt();
         Src {
             s,
@@ -172,6 +172,15 @@ impl<'a> Src<'a> {
         self.odd |= odd;
     }
 
+    /// The number of a key; `None`: no row of the segment has it.
+    pub(super) fn number_of(&self, k: &TKey) -> EsResult<Option<u64>> {
+        let e = match (&self.col, k) {
+            (Some(col), TKey::S(s)) => col.dict().lookup(s.as_bytes())?.map(of_code),
+            _ => of_key(k),
+        };
+        Ok(e.map(|e| self.directed(e)))
+    }
+
     /// The key of a number.
     fn key(&self, e: u64) -> EsResult<Option<TKey>> {
         let Some(col) = self.col.as_ref().filter(|_| e != 0 && e != u64::MAX) else {
@@ -229,7 +238,7 @@ impl<const N: usize> Top<N> {
 
 /// Goes through the rows `docs` in order: their keys after `after`. `f` gives the greatest number of the first source
 /// that is still of use.
-fn scan<const N: usize>(
+pub(super) fn scan<const N: usize>(
     srcs: &mut [Src<'_>],
     docs: &RoaringBitmap,
     rows: u32,
