@@ -462,9 +462,9 @@ fn conversions_of_esql_that_fail_give_null_and_a_warning() {
             .filter(|(k, _)| k == "Warning")
             .map(|x| x.1.clone())
             .collect();
-        (v["values"][0].clone(), w)
+        (v["values"][0].clone(), w, v["documents_found"].clone())
     };
-    let (v, w) =
+    let (v, w, _) =
         run("ROW a = 1e30, b = -2.5, c = 2.5 | EVAL x = TO_LONG(a), y = TO_LONG(b), z = TO_INTEGER(c) | KEEP x, y, z");
     assert_eq!(v, json!([null, -2, 3]));
     assert_eq!(w.len(), 2, "{w:?}");
@@ -476,9 +476,33 @@ fn conversions_of_esql_that_fail_give_null_and_a_warning() {
         w[1].contains("InvalidArgumentException: [1.0E30] out of [long] range"),
         "{w:?}"
     );
-    let (v, w) = run("ROW a = 9223372036854775807, b = 0 | EVAL x = a + 1, y = a / b | KEEP x, y");
+    let (v, w, _) = run("ROW a = 9223372036854775807, b = 0 | EVAL x = a + 1, y = a / b | KEEP x, y");
     assert_eq!(v, json!([null, null]));
     assert!(w[1].contains("long overflow") && w[3].contains("/ by zero"), "{w:?}");
+    // (what fails with every row the same is null before a row is read)
+    let docs = [json!({"n": 1, "p": [1, 1]}), json!({"n": 2, "p": [2, 2]})];
+    index(
+        &s,
+        "e",
+        json!({"n": {"type": "integer"}, "p": {"type": "geo_point"}}),
+        &docs,
+    );
+    for (cond, at, why) in [
+        (
+            r#"ST_INTERSECTS(p, TO_GEOSHAPE("BBOX((-0.1, 15.0, 61.0, 48.0))"))"#,
+            "1:33",
+            "Failed to parse WKT",
+        ),
+        ("n > 1 / 0", "1:20", "/ by zero"),
+    ] {
+        let (v, w, found) = run(&format!("FROM e | WHERE {cond} | LIMIT 10"));
+        assert_eq!((v, found), (J::Null, json!(0)), "{cond}");
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains(&format!("Line {at}: evaluation of [")), "{w:?}");
+        assert!(w[1].contains(why), "{w:?}");
+    }
+    let (v, w, _) = run("FROM e | EVAL x = 1 / 0, y = n / 0 | KEEP x, y");
+    assert_eq!((v, w.len()), (json!([null, null]), 4), "{w:?}");
 }
 
 #[test]

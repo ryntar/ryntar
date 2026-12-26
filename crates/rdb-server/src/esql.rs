@@ -2595,48 +2595,44 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
 
 // ---------------------------------------------------------------- pushdown
 
-/// Constant folding: a function or operator whose arguments are all literals is evaluated once. (One that fails stays
-/// as it is: whoever evaluates it tells why.)
-fn fold(e: E) -> E {
+/// Constant folding: a function or operator whose arguments are all literals is evaluated once, and `w` told why it failed
+/// if it did: it is null then, and no row evaluates it again.
+fn fold(e: E, w: &mut Warnings) -> E {
     let lit = |e: &E| matches!(e, E::Lit(_));
-    let once = |e: E| {
-        let mut w = Warnings::default();
-        let v = eval(&e, &[], &mut w);
-        match w.told.is_empty() {
-            true => E::Lit(v),
-            false => e,
-        }
-    };
     match e {
         E::Fun(f, args, at) => {
-            let args: Vec<E> = args.into_iter().map(fold).collect();
-            if args.iter().all(lit) {
-                once(E::Fun(f, args, at))
+            let args: Vec<E> = args.into_iter().map(|a| fold(a, w)).collect();
+            let all = args.iter().all(lit);
+            let e = E::Fun(f, args, at);
+            if all {
+                E::Lit(eval(&e, &[], w))
             } else {
-                E::Fun(f, args, at)
+                e
             }
         }
-        E::Cmp(op, a, b) => E::Cmp(op, Box::new(fold(*a)), Box::new(fold(*b))),
-        E::And(a, b) => E::And(Box::new(fold(*a)), Box::new(fold(*b))),
-        E::Or(a, b) => E::Or(Box::new(fold(*a)), Box::new(fold(*b))),
-        E::Not(a) => E::Not(Box::new(fold(*a))),
+        E::Cmp(op, a, b) => match (fold(*a, w), fold(*b, w)) {
+            // (whatever the other side is)
+            (E::Lit(V::Null), _) | (_, E::Lit(V::Null)) => E::Lit(V::Null),
+            (a, b) => E::Cmp(op, Box::new(a), Box::new(b)),
+        },
+        E::And(a, b) => E::And(Box::new(fold(*a, w)), Box::new(fold(*b, w))),
+        E::Or(a, b) => E::Or(Box::new(fold(*a, w)), Box::new(fold(*b, w))),
+        E::Not(a) => E::Not(Box::new(fold(*a, w))),
         E::Neg(a, at) => {
-            let a = fold(*a);
-            if lit(&a) {
-                once(E::Neg(Box::new(a), at))
-            } else {
-                E::Neg(Box::new(a), at)
+            let e = E::Neg(Box::new(fold(*a, w)), at);
+            match &e {
+                E::Neg(a, _) if lit(a) => E::Lit(eval(&e, &[], w)),
+                _ => e,
             }
         }
         E::Arith(op, a, b, t, at) => {
-            let (a, b) = (fold(*a), fold(*b));
-            if lit(&a) && lit(&b) {
-                once(E::Arith(op, Box::new(a), Box::new(b), t, at))
-            } else {
-                E::Arith(op, Box::new(a), Box::new(b), t, at)
+            let e = E::Arith(op, Box::new(fold(*a, w)), Box::new(fold(*b, w)), t, at);
+            match &e {
+                E::Arith(_, a, b, ..) if lit(a) && lit(b) => E::Lit(eval(&e, &[], w)),
+                _ => e,
             }
         }
-        E::IsNull(a, n) => E::IsNull(Box::new(fold(*a)), n),
+        E::IsNull(a, n) => E::IsNull(Box::new(fold(*a, w)), n),
         other => other,
     }
 }
@@ -3291,6 +3287,9 @@ fn not_read(name: &str, declared: &str) -> EsError {
 }
 
 fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsResult<Plan> {
+    // what failed in the constants of the query
+    let failed = std::cell::RefCell::new(Warnings::default());
+    let fold = |e: E| fold(e, &mut failed.borrow_mut());
     let mut missing = Missing::new();
     let mut it = cmds.into_iter();
     let mut cols: Vec<Col>;
@@ -3626,6 +3625,7 @@ fn plan(srv: &Server, src: &str, cmds: Vec<Cmd>, extra_filter: Option<J>) -> EsR
         .push(Step::Limit(if limited { MAX_LIMIT } else { DEFAULT_LIMIT }));
     p.cols = cols;
     p.missing = missing;
+    p.warned.take(failed.into_inner());
     Ok(p)
 }
 
