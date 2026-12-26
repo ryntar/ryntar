@@ -410,3 +410,35 @@ pub fn setrange(c: &mut Ctx, a: &[Bytes]) -> Reply {
     c.notify(note::STRING, "setrange", &a[1]);
     Reply::Int(n as i64)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::types::Value;
+    use crate::{Config, Kv};
+
+    /// What a snapshot holds is copied for the command with the room it asked for: there is none to be had after the commit.
+    #[test]
+    fn a_string_that_a_snapshot_gets_as_it_changes_keeps_its_room() {
+        let kv = Kv::open(Config::default()).unwrap();
+        let ask = |a: &[&str]| kv.call(a.iter().map(|x| x.as_bytes().to_vec()).collect());
+        let room = || {
+            let h = kv.db.hash(b"s");
+            let g = kv.db.shard(crate::db::Db::shard_of(h));
+            match g.get(h, b"s").map(|e| &*e.val) {
+                Some(Value::Str(s)) => s.capacity() - s.len(),
+                _ => 0,
+            }
+        };
+        let long = "x".repeat(2 << 20);
+        for change in [&["APPEND", "s", "yy"][..], &["SETRANGE", "s", "2097152", "yy"]] {
+            ask(&["SET", "s", &long]);
+            ask(&["APPEND", "s", "y"]);
+            assert!(room() > 1 << 16);
+            let snapshot = kv.db.capture(&mut kv.db.lock_all());
+            ask(change);
+            // (a copy that grew by itself, after the commit, would be twice as long)
+            assert!((1 << 16..1 << 20).contains(&room()), "{change:?}: {}", room());
+            drop(snapshot);
+        }
+    }
+}
