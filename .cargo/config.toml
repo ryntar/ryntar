@@ -2,3 +2,9 @@
 # refused allocation into the end of one request instead of the end of the process. No other crate may.
 [env]
 RUSTC_BOOTSTRAP = "rdb_alloc"
+
+# Functions begin at a cache line, and so do blocks that are only jumped to at half of one: otherwise the place of a hot
+# loop in the program changes with any other code, and its speed by up to 10% (docs/experiments.md of the main
+# repository, 2026-12-26). `RUSTFLAGS` in the environment takes the place of this: give both flags there too.
+[build]
+rustflags = ["-Cllvm-args=-align-all-functions=6 -align-all-nofallthru-blocks=5"]
