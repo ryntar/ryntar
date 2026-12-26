@@ -17,6 +17,8 @@ const MAX_STRING_LEN: usize = 10 << 20;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Num(f64),
+    /// a `long` no `f64` holds (see [`Val::long`]): every other number is a `Num`
+    Int(i64),
     Bool(bool),
     Str(String),
     Null,
@@ -858,6 +860,7 @@ impl Doubles {
                 x if x.is_nan() => J::from("NaN"),
                 x => J::from(if *x > 0.0 { "Infinity" } else { "-Infinity" }),
             },
+            Val::Int(x) if self.always || self.is(&self.e, field) => J::from(*x as f64),
             other => other.to_json(),
         }
     }
@@ -883,6 +886,7 @@ impl Doubles {
 fn num(v: &Val) -> EsResult<f64> {
     match v {
         Val::Num(x) => Ok(*x),
+        Val::Int(x) => Ok(*x as f64),
         Val::Bool(_) | Val::Str(_) => Err(EsError::new(
             400,
             "script_exception",
@@ -1214,6 +1218,7 @@ impl Trace {
         let eval = |e: &E| ev(e, p, &NoDoc).map_err(|_| None);
         let known = |v: Val| match v {
             Val::Num(x) => Ok(E::Num(x, false)),
+            Val::Int(x) => Ok(E::Num(x as f64, true)),
             Val::Str(s) => Ok(E::Str(s)),
             Val::Bool(b) => Ok(E::Bool(b)),
             Val::Null => Ok(E::Null),
@@ -1319,7 +1324,9 @@ fn parse_source(v: &J) -> EsResult<Source> {
         params.insert(
             k.clone(),
             match x {
-                J::Number(n) => Val::Num(n.as_f64().unwrap_or(f64::NAN)),
+                J::Number(n) => n
+                    .as_i64()
+                    .map_or_else(|| Val::Num(n.as_f64().unwrap_or(f64::NAN)), Val::long),
                 J::Bool(b) => Val::Bool(*b),
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
@@ -1339,10 +1346,42 @@ fn parse_source(v: &J) -> EsResult<Source> {
 }
 
 impl Val {
+    /// A `long`: what an `f64` holds exactly is a [`Val::Num`], the digits of the others are kept.
+    pub fn long(x: i64) -> Val {
+        match (x as f64) as i128 == x as i128 {
+            true => Val::Num(x as f64),
+            false => Val::Int(x),
+        }
+    }
+
+    /// The number it is, as a double.
+    pub fn number(&self) -> Option<f64> {
+        match self {
+            Val::Num(x) => Some(*x),
+            Val::Int(x) => Some(*x as f64),
+            _ => None,
+        }
+    }
+
+    /// The same with a `long` as a double, for what is one in Elasticsearch: a score, the number a sort goes by.
+    pub fn as_double(self) -> Val {
+        self.number().map_or(self, Val::Num)
+    }
+
+    /// The `long` it is, if a number without a fraction.
+    fn whole(&self) -> Option<i64> {
+        match self {
+            Val::Int(x) => Some(*x),
+            Val::Num(x) if x.fract() == 0.0 && x.abs() < i64::MAX as f64 => Some(*x as i64),
+            _ => None,
+        }
+    }
+
     pub fn to_json(&self) -> J {
         match self {
             Val::Num(x) if x.fract() == 0.0 && x.abs() < 9.0e15 => J::from(*x as i64),
             Val::Num(x) => serde_json::Number::from_f64(*x).map(J::Number).unwrap_or(J::Null),
+            Val::Int(x) => J::from(*x),
             Val::Bool(b) => J::Bool(*b),
             Val::Str(s) => J::String(s.clone()),
             Val::Null => J::Null,
@@ -1351,11 +1390,61 @@ impl Val {
     }
 }
 
+/// A binary operator where a side is a `long` no double holds: exact if both are whole numbers, as `long` in Java (which
+/// goes round when it overflows), and as doubles otherwise. `None`: a side is no number.
+#[cold]
+#[inline(never)]
+fn long_op(op: Op, x: &Val, y: &Val) -> Option<EsResult<Val>> {
+    if !matches!((x, y), (Val::Int(_), _) | (_, Val::Int(_))) {
+        return None;
+    }
+    let as_doubles = || Some(ev_numbers(op, x.number()?, y.number()?));
+    let (Some(a), Some(b)) = (x.whole(), y.whole()) else {
+        return as_doubles();
+    };
+    Some(Ok(match op {
+        Op::Add => Val::long(a.wrapping_add(b)),
+        Op::Sub => Val::long(a.wrapping_sub(b)),
+        Op::Mul => Val::long(a.wrapping_mul(b)),
+        Op::Rem if b != 0 => Val::long(a.wrapping_rem(b)),
+        // (a quotient of integers is one by the call around it, see `INTEGER`)
+        Op::Div | Op::Rem | Op::And | Op::Or => return as_doubles(),
+        Op::Eq => Val::Bool(a == b),
+        Op::Ne => Val::Bool(a != b),
+        Op::Lt => Val::Bool(a < b),
+        Op::Le => Val::Bool(a <= b),
+        Op::Gt => Val::Bool(a > b),
+        Op::Ge => Val::Bool(a >= b),
+    }))
+}
+
+/// A binary operator on two doubles.
+#[inline]
+fn ev_numbers(op: Op, x: f64, y: f64) -> EsResult<Val> {
+    Ok(match op {
+        Op::Add => Val::Num(x + y),
+        Op::Sub => Val::Num(x - y),
+        Op::Mul => Val::Num(x * y),
+        Op::Div => Val::Num(x / y),
+        Op::Rem => Val::Num(x % y),
+        Op::Eq => Val::Bool(x == y),
+        Op::Ne => Val::Bool(x != y),
+        Op::Lt => Val::Bool(x < y),
+        Op::Le => Val::Bool(x <= y),
+        Op::Gt => Val::Bool(x > y),
+        Op::Ge => Val::Bool(x >= y),
+        Op::And | Op::Or => return Err(unsupported("logical operator on numbers")),
+    })
+}
+
 /// A binary operator where a side is not a number: equality of any values, string concatenation and
 /// comparison. Arithmetic on anything else is an error.
 #[cold]
 #[inline(never)]
 fn mixed_op(op: Op, x: Val, y: Val) -> EsResult<Val> {
+    if let Some(v) = long_op(op, &x, &y) {
+        return v;
+    }
     Ok(match (op, &x, &y) {
         (Op::Eq, _, _) => Val::Bool(x == y),
         (Op::Ne, _, _) => Val::Bool(x != y),
@@ -1402,6 +1491,7 @@ fn geo_decay_consts(args: &[E; 4], p: &HashMap<String, Val>, doc: &dyn DocView) 
     let meters = |v: Val, what: &str| -> EsResult<f64> {
         match v {
             Val::Num(x) => Ok(x),
+            Val::Int(x) => Ok(x as f64),
             Val::Str(s) => crate::geo::parse_distance(&J::String(s)).ok_or_else(|| bad(what)),
             _ => Err(bad(what)),
         }
@@ -1745,6 +1835,18 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
     })
 }
 
+fn divided_by_zero() -> EsError {
+    EsError::new(400, "script_exception", "runtime error: / by zero")
+}
+
+/// The integer a double is cut to; `call`: a cast, or the quotient of two integers.
+fn truncated(call: &str, x: f64) -> EsResult<Val> {
+    match call == INTEGER && !x.is_finite() {
+        true => Err(divided_by_zero()),
+        false => Ok(Val::Num(x.trunc())),
+    }
+}
+
 fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
     Ok(match e {
         E::Num(n, _) => Val::Num(*n),
@@ -1758,7 +1860,8 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         },
         E::DocOr0(f) => match doc.value(f)? {
             Val::Null => Val::Num(0.0),
-            v => v,
+            // (the language `expression` has doubles only)
+            v => v.as_double(),
         },
         E::DocList(_) => {
             return Err(EsError::new(
@@ -1776,7 +1879,10 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::DocSize(f) => Val::Num(doc.count(f)? as f64),
         E::DocHas(f) => Val::Bool(doc.has(f)),
         E::Score => Val::Num(doc.score()),
-        E::Un('-', x) => Val::Num(-num(&ev(x, p, doc)?)?),
+        E::Un('-', x) => match ev(x, p, doc)? {
+            Val::Int(x) => Val::long(x.wrapping_neg()),
+            x => Val::Num(-num(&x)?),
+        },
         E::Un(_, x) => Val::Bool(!truthy(&ev(x, p, doc)?)?),
         E::Tern(c, a, b) => {
             if truthy(&ev(c, p, doc)?)? {
@@ -1789,20 +1895,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::Bin(Op::Or, a, b) => Val::Bool(truthy(&ev(a, p, doc)?)? || truthy(&ev(b, p, doc)?)?),
         E::Bin(op, a, b) => match (ev(a, p, doc)?, ev(b, p, doc)?) {
             // numbers on both sides: the whole of arithmetic scripts
-            (Val::Num(x), Val::Num(y)) => match op {
-                Op::Add => Val::Num(x + y),
-                Op::Sub => Val::Num(x - y),
-                Op::Mul => Val::Num(x * y),
-                Op::Div => Val::Num(x / y),
-                Op::Rem => Val::Num(x % y),
-                Op::Eq => Val::Bool(x == y),
-                Op::Ne => Val::Bool(x != y),
-                Op::Lt => Val::Bool(x < y),
-                Op::Le => Val::Bool(x <= y),
-                Op::Gt => Val::Bool(x > y),
-                Op::Ge => Val::Bool(x >= y),
-                Op::And | Op::Or => return Err(unsupported("logical operator on numbers")),
-            },
+            (Val::Num(x), Val::Num(y)) => ev_numbers(*op, x, y)?,
             (x, y) => mixed_op(*op, x, y)?,
         },
         E::VecFn(func, query, field) => {
@@ -1821,6 +1914,21 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
             let a: Vec<Val> = args.iter().map(|x| ev(x, p, doc)).collect::<EsResult<_>>()?;
             crate::painless::sql_value(&f[QL.len()..], &a)?
         }
+        E::Call(f, args) if f == INTEGER || f == "__trunc" => match (&args[..], f == INTEGER) {
+            ([E::Bin(Op::Div, a, b)], true) => {
+                let (a, b) = (ev(a, p, doc)?, ev(b, p, doc)?);
+                match (a.whole(), b.whole()) {
+                    (_, Some(0)) => return Err(divided_by_zero()),
+                    (Some(x), Some(y)) => Val::long(x.wrapping_div(y)),
+                    _ => truncated(f, num(&a)? / num(&b)?)?,
+                }
+            }
+            ([x], _) => match ev(x, p, doc)? {
+                Val::Int(x) => Val::Int(x),
+                x => truncated(f, num(&x)?)?,
+            },
+            _ => return Err(unsupported(f)),
+        },
         E::Call(f, args) => {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);
@@ -1836,12 +1944,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
                 "round" => (g(0) + 0.5).floor(),
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
-                "__trunc" => g(0).trunc(),
                 "__double" => g(0),
-                INTEGER if !g(0).is_finite() => {
-                    return Err(EsError::new(400, "script_exception", "runtime error: / by zero"))
-                }
-                INTEGER => g(0).trunc(),
                 other => unary_math(other).ok_or_else(|| unsupported(&format!("Math.{other}")))?(g(0)),
             })
         }

@@ -9407,6 +9407,7 @@ fn apply_pipeline(d: &AggDef, buckets: &mut Vec<Map<String, J>>) -> EsResult<()>
                     })?;
                     let x = match v {
                         script::Val::Num(x) => x,
+                        script::Val::Int(x) => x as f64,
                         script::Val::Null => continue,
                         script::Val::Bool(_) | script::Val::Str(_) | script::Val::List(_) => {
                             return Err(EsError::reduce_failure(EsError::new(400, "aggregation_execution_exception", "buckets_path must reference either a number value or a single value numeric metric aggregation, got: [Boolean]")));

@@ -1949,7 +1949,8 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
                     SK::F(f64::NAN)
                 }
             };
-            match bind.prog.eval(&sc.params, &bind.row(row, score)) {
+            let v = bind.prog.eval(&sc.params, &bind.row(row, score));
+            match v.map(|v| if sc.string { v } else { v.as_double() }) {
                 Ok(crate::script::Val::Num(x)) if !sc.string => SK::F(x),
                 Ok(crate::script::Val::Bool(b)) if !sc.string => SK::F(b as i64 as f64),
                 Ok(crate::script::Val::Str(x)) if sc.string => SK::S(Some(Arc::from(x.as_str()))),

@@ -670,7 +670,9 @@ impl Bound<'_> {
                 .map_or_else(
                     || binding.prog.eval(&s.params, &binding.row(row, query_score)),
                     |x| Ok(Val::Num(x)),
-                )? {
+                )?
+                .as_double()
+            {
                 Val::Num(x) if x < 0.0 => {
                     return Err(EsError::illegal(format!(
                         "script score function must not produce negative scores, but got: [{}]",
@@ -1069,10 +1071,13 @@ pub fn eval_script_score(
         for (j, &row) in chunk.iter().enumerate() {
             let qs = base.scores.as_ref().map_or(0.0, |s| s[row as usize]);
             let quick = pre.get(j).copied().flatten();
-            let v = match quick.map_or_else(
-                || binding.prog.eval(&script.params, &binding.row(row, qs)),
-                |x| Ok(Val::Num(x)),
-            )? {
+            let v = match quick
+                .map_or_else(
+                    || binding.prog.eval(&script.params, &binding.row(row, qs)),
+                    |x| Ok(Val::Num(x)),
+                )?
+                .as_double()
+            {
                 Val::Num(x) => x,
                 other => {
                     return Err(EsError::new(
