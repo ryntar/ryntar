@@ -49,3 +49,22 @@ are recomputed.
 **Measurement** (opbench on the Mac mini, not the final Rally run): geonames `phrase` 1.08 → 0.40 ms (ES 1.51);
 pmc `term`, `phrase`, `default` not worse than ES; store after the write-path stage: pmc 15.36 GB (ES 19.6),
 geonames 2.32 GB (ES 2.77); pmc `index-append` 340.9 → 136.7 s (ES 178) on a quiet machine.
+
+## Addition, 1.4.0: exact bounds of blocks
+
+The maximum frequency and the minimum norm of a block come from different documents. For a common word, whose scores
+all lie within a few percent of each other, the bound made of them is above every threshold, and nothing was skipped.
+
+After the last block of a term now come the mean document length the writer reckoned with, and per block the frequency
+and the norm of the one document that scores best with that mean, then the same for every 32 blocks. In BM25 frequency
+and norm act through one number, `freq / (1 - b + b * length / mean)`. With another mean that number grows by at most
+the ratio of the means, so the stored document bounds its block for every mean (`Bm25::bound`), and exactly for the
+mean it was chosen with. A flag in the unused bytes of the skip entries says that the bounds are there: files without
+them are read as before, and older versions, which do not look behind the last block, read the new ones.
+
+What uses them (`exec/wand.rs`): one term passes over blocks and groups; a conjunction over ranges in which the bounds
+of its parts together do not beat the threshold; a disjunction does the same, takes the ranges from the words without
+which no row can be good enough, and scores these words for a window of 2048 rows at a stretch; an exact phrase is
+bounded by its word that allows least, and its positions are read, those of the rarest word first, only where every word
+is frequent enough. The answers are those of scoring every match
+(`exec::wand::tests::rows_are_passed_over_only_below_the_best`).

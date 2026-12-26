@@ -150,7 +150,7 @@ pub struct Ctl {
 }
 
 /// The most keys, and bytes of them, that are remembered for clients that track (`tracking-table-max-keys`).
-const MAX_TRACKED: usize = 1_000_000;
+const MAX_TRACKED: usize = if cfg!(test) { 1000 } else { 1_000_000 };
 const MAX_TRACKED_BYTES: usize = 128 << 20;
 
 /// About what a key with a list for `n` clients takes.
@@ -436,7 +436,10 @@ impl Ctl {
                     }
                     break;
                 }
-                let Some((old, ids)) = g.keys.swap_remove_index(0) else {
+                // (any of them, as Redis does. The last key takes its place: at a fixed one that would be the key read
+                // before this, again and again, while the old ones stay)
+                let any = crate::rand_below(g.keys.len().max(1));
+                let Some((old, ids)) = g.keys.swap_remove_index(any) else {
                     self.deliver(&mut g, id, &note(Some(&[k])));
                     break;
                 };
@@ -635,6 +638,20 @@ mod tests {
         assert_eq!(c.stats().2, 1);
         c.untrack(2);
         assert_eq!(c.stats().2, 0);
+    }
+
+    #[test]
+    fn a_full_table_forgets_old_keys_too() {
+        let c = Ctl::default();
+        c.track(1, Track::default(), &[]).unwrap();
+        for i in 0..2 * MAX_TRACKED {
+            c.read(1, [format!("k{i}").into_bytes()].iter(), false);
+        }
+        assert_eq!(c.stats().0, MAX_TRACKED);
+        // (of the last thousand read about six in ten are left; with one that only makes way for the next, one)
+        let g = c.t.lock().unwrap();
+        let new = (MAX_TRACKED..2 * MAX_TRACKED).filter(|i| g.keys.contains_key(format!("k{i}").as_bytes()));
+        assert!(new.count() > MAX_TRACKED / 3);
     }
 
     #[test]

@@ -1,0 +1,577 @@
+//! `composite` over the columns of a segment. The key of a row is one number per source, whose order is that of the
+//! source (its direction, and the place of the rows without a value, included), so a row that cannot be on the page is
+//! told by one comparison, before anything is hashed and without its strings: a page of a thousand users out of
+//! millions costs little more than reading the column. The sub-aggregations are collected in a second pass, of the
+//! rows on the page alone.
+//!
+//! What it does not cover (`false` from [`run`]) is left to the row-by-row collector: several values in a row, more
+//! than four sources, scripts and fields without a column of their own.
+use super::*;
+use crate::col::Col;
+use rdb_format::ColType;
+use rustc_hash::FxHashMap;
+
+const SIGN: u64 = 1 << 63;
+
+/// A source in one segment.
+pub(super) struct Src<'a> {
+    s: &'a CompSource,
+    /// `None`: no row has a value
+    col: Option<Col>,
+    /// the number of the rows without a value; `None`: they are in no bucket
+    null: Option<u64>,
+    ints: Vec<i64>,
+    floats: Vec<f64>,
+    codes: Vec<u32>,
+    valid: Vec<u64>,
+    /// a value came whose place cannot be told by a number
+    odd: bool,
+}
+
+/// The number of an integer key, before the direction. (Neither the least nor the greatest number: those stand for the
+/// rows without a value.)
+fn of_int(k: i64) -> Option<u64> {
+    let e = k as u64 ^ SIGN;
+    (e != 0 && e != u64::MAX).then_some(e)
+}
+
+fn of_float(v: f64) -> Option<u64> {
+    match v.is_nan() {
+        true => None,
+        false => of_int(crate::vix::f64_key(v)),
+    }
+}
+
+/// The number of a code; between those of two codes there is one more, for a text the segment does not have.
+fn of_code(c: u32) -> u64 {
+    c as u64 * 2 + 2
+}
+
+fn of_key(k: &TKey) -> Option<u64> {
+    match k {
+        TKey::I(i) => of_int(*i),
+        TKey::F(bits) => of_float(f64::from_bits(*bits)),
+        _ => None,
+    }
+}
+
+impl<'a> Src<'a> {
+    pub(super) fn new(s: &'a CompSource, col: Option<Col>) -> Src<'a> {
+        let first = s.directed(false, true, || std::cmp::Ordering::Equal).is_lt();
+        Src {
+            s,
+            col,
+            null: s.missing_bucket.then_some(if first { 0 } else { u64::MAX }),
+            ints: Vec::new(),
+            floats: Vec::new(),
+            codes: Vec::new(),
+            valid: Vec::new(),
+            odd: false,
+        }
+    }
+
+    fn directed(&self, e: u64) -> u64 {
+        match self.s.desc {
+            true => !e,
+            false => e,
+        }
+    }
+
+    /// The number of the value of `after`; `None`: it cannot be told.
+    fn after(&self, a: &J) -> EsResult<Option<u64>> {
+        if a.is_null() {
+            // (also where such rows are in no bucket: the values are before or after it all the same)
+            let first = self.s.directed(false, true, || std::cmp::Ordering::Equal).is_lt();
+            return Ok(Some(if first { 0 } else { u64::MAX }));
+        }
+        let Some(col) = &self.col else {
+            // (rows without a value only: any value is on the same side of them)
+            return Ok(Some(1));
+        };
+        let e = match (col.ty(), &self.s.kind) {
+            (ColType::Keyword, _) => {
+                let own;
+                let text = match a.as_str() {
+                    Some(t) => t,
+                    None => {
+                        own = a.to_string();
+                        &own
+                    }
+                };
+                let before = col.dict().rank(text.as_bytes(), false)?;
+                Some(match col.dict().lookup(text.as_bytes())? {
+                    Some(c) => of_code(c),
+                    None => before as u64 * 2 + 1,
+                })
+            }
+            (ColType::F64, CompKind::Terms) | (_, CompKind::Histogram { .. }) => {
+                of_float(a.as_f64().unwrap_or(f64::NEG_INFINITY))
+            }
+            _ => of_int(self.s.after_int(a)),
+        };
+        Ok(e.map(|e| self.directed(e)))
+    }
+
+    /// Reads the values of the rows `rows` (ascending offsets) of block `b`.
+    fn load(&mut self, b: usize, rows: &[u32]) -> EsResult<()> {
+        let Some(col) = &self.col else { return Ok(()) };
+        let few = rows.len() * 16 < col.rows_in_block(b);
+        match (col.ty(), few) {
+            (ColType::I64, true) => col.gather_i64(b, rows, &mut self.ints, &mut self.valid),
+            (ColType::I64, false) => col.decode_i64(b, &mut self.ints, &mut self.valid),
+            (ColType::F64, true) => col.gather_f64(b, rows, &mut self.floats, &mut self.valid),
+            (ColType::F64, false) => col.decode_f64(b, &mut self.floats, &mut self.valid),
+            (ColType::Keyword, true) => col.gather_codes(b, rows, &mut self.codes, &mut self.valid),
+            (ColType::Keyword, false) => col.decode_codes(b, &mut self.codes, &mut self.valid),
+        }
+    }
+
+    /// The numbers of the loaded rows `rows`; those in no bucket, and those `keep` does not want, leave `rows`.
+    fn numbers(&mut self, rows: &mut Vec<u32>, out: &mut Vec<u64>, keep: impl Fn(u64) -> bool) {
+        out.clear();
+        let turn = if self.s.desc { u64::MAX } else { 0 };
+        let (null, s) = (self.null, self.s);
+        let Some(col) = &self.col else {
+            match null.filter(|n| keep(*n)) {
+                Some(n) => out.resize(rows.len(), n),
+                None => rows.clear(),
+            }
+            return;
+        };
+        let valid = &self.valid;
+        let mut odd = false;
+        let mut each = |value: &dyn Fn(usize) -> Option<u64>| {
+            rows.retain(|&r| {
+                let i = r as usize;
+                let e = match valid[i / 64] >> (i % 64) & 1 {
+                    0 => null,
+                    _ => match value(i) {
+                        Some(e) => Some(e ^ turn),
+                        None => {
+                            odd = true;
+                            None
+                        }
+                    },
+                };
+                match e {
+                    Some(e) if keep(e) => {
+                        out.push(e);
+                        true
+                    }
+                    _ => false,
+                }
+            });
+        };
+        match (col.ty(), &s.kind) {
+            (ColType::Keyword, _) => each(&|i| Some(of_code(self.codes[i]))),
+            (ColType::I64, CompKind::Terms) => each(&|i| of_int(self.ints[i])),
+            (ColType::F64, CompKind::Terms) => each(&|i| of_float(self.floats[i])),
+            (ColType::I64, _) => each(&|i| of_key(&s.key_of(self.ints[i] as f64)?)),
+            (ColType::F64, _) => each(&|i| of_key(&s.key_of(self.floats[i])?)),
+        }
+        self.odd |= odd;
+    }
+
+    /// The number of a key; `None`: no row of the segment has it.
+    pub(super) fn number_of(&self, k: &TKey) -> EsResult<Option<u64>> {
+        let e = match (&self.col, k) {
+            (Some(col), TKey::S(s)) => col.dict().lookup(s.as_bytes())?.map(of_code),
+            _ => of_key(k),
+        };
+        Ok(e.map(|e| self.directed(e)))
+    }
+
+    /// The key of a number.
+    fn key(&self, e: u64) -> EsResult<Option<TKey>> {
+        let Some(col) = self.col.as_ref().filter(|_| e != 0 && e != u64::MAX) else {
+            return Ok(None);
+        };
+        let e = self.directed(e);
+        let int = (e ^ SIGN) as i64;
+        Ok(Some(match (col.ty(), &self.s.kind) {
+            (ColType::Keyword, _) => TKey::S(Arc::from(col.dict().get_str((e / 2 - 1) as u32)?)),
+            (ColType::F64, CompKind::Terms) | (_, CompKind::Histogram { .. }) => {
+                TKey::F(crate::vix::key_f64(int).to_bits())
+            }
+            _ => TKey::I(int),
+        }))
+    }
+}
+
+/// The first keys of a page and their documents.
+struct Top<const N: usize> {
+    map: FxHashMap<[u64; N], u64>,
+    size: usize,
+    /// no key after it is on the page
+    last: Option<[u64; N]>,
+}
+
+impl<const N: usize> Top<N> {
+    fn add(&mut self, k: [u64; N]) {
+        if self.last.is_some_and(|l| k > l) {
+            return;
+        }
+        let mut new = false;
+        *self.map.entry(k).or_insert_with(|| {
+            new = true;
+            0
+        }) += 1;
+        if new {
+            crate::memgov::made(N * 8 + 16, "<agg>");
+            if self.map.len() >= self.size.saturating_mul(2).saturating_add(64) {
+                self.cut();
+            }
+        }
+    }
+
+    fn cut(&mut self) {
+        if self.map.len() <= self.size {
+            return;
+        }
+        let mut keys: Vec<[u64; N]> = self.map.keys().copied().collect();
+        let (_, last, _) = keys.select_nth_unstable(self.size - 1);
+        let last = *last;
+        self.map.retain(|k, _| *k <= last);
+        self.last = Some(last);
+    }
+}
+
+/// Goes through the rows `docs` in order: their keys after `after`. `f` gives the greatest number of the first source
+/// that is still of use.
+pub(super) fn scan<const N: usize>(
+    srcs: &mut [Src<'_>],
+    docs: &RoaringBitmap,
+    rows: u32,
+    block: u32,
+    after: Option<[u64; N]>,
+    mut last: u64,
+    mut f: impl FnMut(u32, [u64; N]) -> EsResult<u64>,
+) -> EsResult<()> {
+    let mut at: Vec<u32> = Vec::new();
+    let mut lead: Vec<u32> = Vec::new();
+    let mut nums: Vec<Vec<u64>> = vec![Vec::new(); N];
+    let from = after.map_or(0, |a| a[0]);
+    let mut left = docs.iter().peekable();
+    while let Some(&row) = left.peek() {
+        let b = row / block;
+        let (first, end) = (b * block, (b + 1).saturating_mul(block).min(rows));
+        crate::memgov::check_search("<agg>")?;
+        at.clear();
+        while let Some(r) = left.next_if(|r| *r < end) {
+            at.push(r - first);
+        }
+        crate::util::paced(at.len());
+        // (most rows end at the first source: the others are read for what is left)
+        srcs[0].load(b as usize, &at)?;
+        srcs[0].numbers(&mut at, &mut nums[0], |e| from <= e && e <= last);
+        for i in 1..N {
+            if at.is_empty() {
+                break;
+            }
+            srcs[i].load(b as usize, &at)?;
+            lead.clone_from(&at);
+            srcs[i].numbers(&mut at, &mut nums[i], |_| true);
+            if at.len() < lead.len() {
+                // (rows without a value of this source left: their numbers of the sources before go with them)
+                for n in &mut nums[..i] {
+                    let mut k = 0;
+                    let mut old = lead.iter();
+                    n.retain(|_| {
+                        let stays = old.next() == at.get(k);
+                        k += stays as usize;
+                        stays
+                    });
+                }
+            }
+        }
+        for (i, r) in at.iter().enumerate() {
+            let k: [u64; N] = std::array::from_fn(|s| nums[s][i]);
+            if after.is_none_or(|a| k > a) {
+                last = f(first + r, k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collects the rows `docs` of the segment into `s`. `false`: this aggregation, or this segment, is not for it, and
+/// nothing was collected.
+pub(super) fn run(
+    d: &AggDef,
+    s: &mut St,
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    docs: &RoaringBitmap,
+    scores: Option<&[f32]>,
+) -> EsResult<bool> {
+    let (Kind::Composite { sources, size, after }, St::Comp(map, cut)) = (&d.kind, s) else {
+        return Ok(false);
+    };
+    let mut srcs = Vec::with_capacity(sources.len());
+    for s in sources {
+        if ctx.runtime_field(&s.field).is_some() {
+            return Ok(false);
+        }
+        let Some(f) = ctx.mapping.get(&s.field) else {
+            return Ok(false);
+        };
+        let other = f.ty.is_text()
+            || matches!(f.ty, FType::DenseVector(_) | FType::Range(_))
+            || crate::fielddata::enabled(f)
+            || scripts::is_computed(f)
+            || st.seg.multi.contains_key(&f.col);
+        if other {
+            return Ok(false);
+        }
+        let col = Col::open(&st.seg, f.col)?;
+        if !matches!(s.kind, CompKind::Terms) && col.as_ref().is_some_and(|c| c.ty() == ColType::Keyword) {
+            return Ok(false);
+        }
+        srcs.push(Src::new(s, col));
+    }
+    let page = Page {
+        d,
+        size: *size,
+        after: after.as_ref(),
+        ctx,
+        st,
+        docs,
+        scores,
+    };
+    match srcs.len() {
+        1 => page.collect::<1>(srcs, sources, map, cut),
+        2 => page.collect::<2>(srcs, sources, map, cut),
+        3 => page.collect::<3>(srcs, sources, map, cut),
+        4 => page.collect::<4>(srcs, sources, map, cut),
+        _ => Ok(false),
+    }
+}
+
+struct Page<'a, 'c> {
+    d: &'a AggDef,
+    size: usize,
+    after: Option<&'a Map<String, J>>,
+    ctx: &'a ShardCtx<'c>,
+    st: &'a SegState,
+    docs: &'a RoaringBitmap,
+    scores: Option<&'a [f32]>,
+}
+
+impl Page<'_, '_> {
+    fn collect<const N: usize>(
+        &self,
+        mut srcs: Vec<Src<'_>>,
+        sources: &[CompSource],
+        map: &mut CompMap,
+        cut: &mut Option<Box<CompCut>>,
+    ) -> EsResult<bool> {
+        let Some(block) = srcs.iter().find_map(|s| s.col.as_ref()).map(|c| c.block_rows() as u32) else {
+            return Ok(false);
+        };
+        let after = match self.after {
+            None => None,
+            Some(a) => {
+                let mut k = [0u64; N];
+                for (k, s) in k.iter_mut().zip(&srcs) {
+                    match s.after(a.get(&s.s.name).unwrap_or(&J::Null))? {
+                        Some(e) => *k = e,
+                        None => return Ok(false),
+                    }
+                }
+                Some(k)
+            }
+        };
+        let rows = self.st.seg.rows;
+        let mut top = Top::<N> {
+            map: FxHashMap::default(),
+            size: self.size,
+            last: None,
+        };
+        scan(&mut srcs, self.docs, rows, block, after, u64::MAX, |_, k| {
+            top.add(k);
+            Ok(top.last.map_or(u64::MAX, |l| l[0]))
+        })?;
+        if srcs.iter().any(|s| s.odd) {
+            return Ok(false);
+        }
+        top.cut();
+        let mut subs = self
+            .d
+            .subs
+            .iter()
+            .map(|s| prep(s, self.ctx, self.st))
+            .collect::<EsResult<Vec<_>>>()?;
+        // the buckets of the page, those the segments before began with what is in them
+        let mut keys: Vec<([u64; N], u64)> = top.map.into_iter().collect();
+        keys.sort_unstable();
+        let last = keys.last().map_or(0, |(k, _)| k[0]);
+        let mut page: FxHashMap<[u64; N], (Vec<Option<TKey>>, Bucket)> = FxHashMap::default();
+        for (e, n) in keys {
+            let key = e
+                .iter()
+                .zip(&srcs)
+                .map(|(e, s)| s.key(*e))
+                .collect::<EsResult<Vec<_>>>()?;
+            let mut b = match map.remove(&key) {
+                Some(b) => b,
+                None if !comp_admits(sources, cut, self.after, &key) => continue,
+                None => {
+                    crate::memgov::made(N * std::mem::size_of::<Option<TKey>>() + 128, "<agg>");
+                    Bucket {
+                        count: 0,
+                        subs: self.d.subs.iter().map(new_state).collect(),
+                    }
+                }
+            };
+            b.count += n;
+            page.insert(e, (key, b));
+        }
+        if !subs.is_empty() && !page.is_empty() {
+            scan(&mut srcs, self.docs, rows, block, after, last, |row, k| {
+                if let Some((_, b)) = page.get_mut(&k) {
+                    let score = self.scores.map_or(0.0, |s| s[row as usize]);
+                    for (i, sd) in self.d.subs.iter().enumerate() {
+                        collect_one(sd, &mut subs[i], &mut b.subs[i], row, score, self.ctx, self.st)?;
+                    }
+                }
+                Ok(last)
+            })?;
+        }
+        map.extend(page.into_values());
+        if map.len() >= comp_prune_at(self.size) {
+            comp_prune(sources, map, cut, self.after, self.size);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::exec::with_legacy;
+    use crate::oracle::{http, server};
+    use serde_json::{json, Value as J};
+
+    /// Pages over every kind of source, direction and place of the rows without a value, one after another by `after`
+    /// and from values no document has, are those of the row-by-row collector.
+    #[test]
+    fn pages_are_those_of_the_row_by_row_collector() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let s = server();
+        let body = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {
+            "k": {"type": "keyword"}, "n": {"type": "long"}, "d": {"type": "double"}, "f": {"type": "float"},
+            "b": {"type": "boolean"}, "t": {"type": "date"}, "ip": {"type": "ip"}, "v": {"type": "version"},
+            "u": {"type": "long"}, "none": {"type": "keyword"}, "many": {"type": "keyword"}, "m": {"type": "long"}}}});
+        let (st, r) = http(&s, "PUT", "/c", body.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..3u64 {
+            let mut bulk = String::new();
+            for i in part * 6000..(part + 1) * 6000 {
+                let mut doc = json!({"u": i * 7919 % 100_003, "m": i % 13});
+                let mut put = |f: &str, there: bool, v: J| {
+                    if there {
+                        doc[f] = v;
+                    }
+                };
+                put("k", rnd(9) > 0, json!(format!("k{}", rnd(700))));
+                put("n", rnd(9) > 0, json!(rnd(400) as i64 - 200));
+                put("d", rnd(9) > 0, json!((rnd(300) as f64 - 150.0) / 8.0));
+                put("f", rnd(9) > 0, json!((rnd(90) as f64 - 40.0) / 10.0));
+                put("b", rnd(9) > 0, json!(rnd(2) == 0));
+                put("t", rnd(9) > 0, json!(1_600_000_000_000u64 + rnd(200) * 7_200_000));
+                put("ip", rnd(9) > 0, json!(format!("10.0.{}.{}", rnd(3), rnd(60))));
+                put("v", rnd(9) > 0, json!(format!("1.{}.{}", rnd(12), rnd(12))));
+                put(
+                    "many",
+                    rnd(9) > 0,
+                    json!([format!("m{}", rnd(9)), format!("m{}", rnd(9))]),
+                );
+                bulk.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{doc}\n"));
+            }
+            let (st, r) = http(&s, "POST", "/c/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!((st, &r["errors"]), (200, &json!(false)), "{r}");
+        }
+        let gone = json!({"query": {"range": {"u": {"gte": 40_000, "lt": 45_000}}}}).to_string();
+        let (st, r) = http(&s, "POST", "/c/_delete_by_query?refresh=true", gone.as_bytes());
+        assert_eq!(st, 200, "{r}");
+
+        let mut pages = 0;
+        for round in 0..150 {
+            let mut sources = Vec::new();
+            let mut far = serde_json::Map::new();
+            for i in 0..1 + rnd(5).min(4) {
+                let name = format!("s{i}");
+                let (mut src, other) = match rnd(14) {
+                    0 | 1 => (json!({"terms": {"field": "k"}}), json!("k35x")),
+                    2 => (json!({"terms": {"field": "n"}}), json!(-7)),
+                    3 => (json!({"terms": {"field": "d"}}), json!(1.3)),
+                    4 => (json!({"terms": {"field": "f"}}), json!(0.7)),
+                    5 => (json!({"terms": {"field": "b"}}), json!(false)),
+                    6 => (json!({"terms": {"field": "ip"}}), json!("10.0.1.200")),
+                    7 => (json!({"terms": {"field": "v"}}), json!("1.5.99")),
+                    8 => (json!({"terms": {"field": "u"}}), json!(50_001)),
+                    9 => (json!({"terms": {"field": "none"}}), json!("a")),
+                    10 => (json!({"terms": {"field": "many"}}), json!("m44")),
+                    11 => (json!({"histogram": {"field": "d", "interval": 2.5}}), json!(1.0)),
+                    12 => (
+                        json!({"date_histogram": {"field": "t", "calendar_interval": "day",
+                            "time_zone": "Europe/Berlin"}}),
+                        json!(1_600_500_000_000u64),
+                    ),
+                    _ => (
+                        json!({"date_histogram": {"field": "t", "fixed_interval": "5h", "offset": "1h",
+                            "format": "yyyy-MM-dd HH"}}),
+                        json!("2020-09-15 04"),
+                    ),
+                };
+                let kind = src.as_object().unwrap().keys().next().unwrap().clone();
+                let o = &mut src[&kind];
+                if rnd(3) == 0 {
+                    o["order"] = json!("desc");
+                }
+                if rnd(2) == 0 {
+                    o["missing_bucket"] = json!(true);
+                    if rnd(2) == 0 {
+                        o["missing_order"] = json!(["first", "last", "default"][rnd(3) as usize]);
+                    }
+                }
+                far.insert(name.clone(), other);
+                sources.push(json!({ name: src }));
+            }
+            let size = [1, 3, 40, 1000][rnd(4) as usize];
+            let mut body = json!({"size": 0, "aggs": {"c": {"composite": {
+                "size": size, "sources": sources}}}});
+            if rnd(2) == 0 {
+                body["aggs"]["c"]["aggs"] = json!({"a": {"sum": {"field": "m"}},
+                    "h": {"top_hits": {"size": 1, "_source": false}}, "g": {"terms": {"field": "b"}}});
+            }
+            match rnd(3) {
+                0 => body["query"] = json!({"range": {"n": {"gte": 20}}}),
+                1 => body["query"] = json!({"range": {"u": {"lt": 900}}}),
+                _ => {}
+            }
+            if rnd(3) == 0 {
+                body["aggs"]["c"]["composite"]["after"] = J::Object(far);
+            }
+            for _ in 0..3 {
+                let b = body.to_string();
+                let path = "/c/_search?request_cache=false";
+                let (st, new) = http(&s, "POST", path, b.as_bytes());
+                let (_, old) = with_legacy(true, || http(&s, "POST", path, b.as_bytes()));
+                assert_eq!(st, 200, "{new}");
+                assert_eq!(new["aggregations"], old["aggregations"], "round {round}: {body}");
+                pages += 1;
+                match new["aggregations"]["c"].get("after_key") {
+                    Some(k) => body["aggs"]["c"]["composite"]["after"] = k.clone(),
+                    None => break,
+                }
+            }
+        }
+        assert!(pages > 250, "{pages}");
+    }
+}

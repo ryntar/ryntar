@@ -1079,6 +1079,7 @@ impl Program {
         run.emitted = emitted;
         let out = self.body_of(&mut run);
         crate::util::paced(run.pace);
+        done(run.steps + (run.worked + WORK.get()) / WORK_PER_STEP);
         *room = run.vars;
         out
     }
@@ -1106,11 +1107,8 @@ impl Program {
         let mut run = self.begin(slots, doc);
         run.emitted = emitted;
         let last = self.body_of(&mut run);
-        DONE.with(|d| {
-            crate::util::paced(run.pace);
-            let work = (run.worked + WORK.get()) / WORK_PER_STEP;
-            d.set(d.get().saturating_add(run.steps + work))
-        });
+        crate::util::paced(run.pace);
+        done(run.steps + (run.worked + WORK.get()) / WORK_PER_STEP);
         let last = last?;
         if !look {
             return Ok(last);

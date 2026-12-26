@@ -155,6 +155,20 @@ pub fn is_ended() -> bool {
     mine(|h| h.ended.load(Relaxed)).unwrap_or(false)
 }
 
+/// Which connection this thread serves, for [`is_over_at`] on another thread.
+pub fn current() -> Option<u64> {
+    mine(|h| h.id)
+}
+
+/// [`is_over`] of the connection `id`; one that is no more waits for nothing either.
+pub fn is_over_at(id: u64) -> bool {
+    let all = ALL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = all.as_ref().and_then(|a| a.get(&id)).and_then(Weak::upgrade);
+    // (its end takes the lock, and so might `gone`)
+    drop(all);
+    h.is_none_or(|h| h.ended.load(Relaxed) || (h.gone)())
+}
+
 /// [`is_ended`], or its client is gone: asks the system, so it is for waits of some length. Without it a client that
 /// comes, asks for what takes a minute and leaves, again and again, has all the connections there may be.
 pub fn is_over() -> bool {

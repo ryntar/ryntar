@@ -39,7 +39,8 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
 | `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
-| `error_trace`, `pretty`, `human` | ignored (same response, no formatting) |
+| `pretty` | yes: JSON answers are laid out as Elasticsearch does |
+| `error_trace`, `human` | ignored (same response) |
 | JSON key order | as in ES (inserted in ES order), except `_source` — it is returned byte-for-byte as loaded |
 | `/_prometheus/metrics` (not in ES) | process metrics |
 
@@ -83,7 +84,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
 | `search_type` | `query_then_fetch`, `dfs_query_then_fetch` (term statistics of all shards; in cluster mode a DFS phase between nodes, also for a search with a `knn` section and a query) |
 | `_cat/indices`, `_cat/aliases`, `_cat/health`, `_cat/count`, `_cat/shards`, `_cat/segments`, `_cat/nodes`, `_cat/master`, `_cat/allocation`, `_cat/templates`, `_cat/component_templates`, `_cat/recovery`, `_cat/thread_pool`, `_cat/repositories`, `_cat/snapshots[/{repo}]` and the empty tables (`plugins`, `tasks`, `pending_tasks`, `nodeattrs`, `fielddata`); `format=json`, `h=` (names, short names, patterns), `v`, `s=`, `bytes=`, `help` | yes; every column of ES that this server does not know is left out of the answer, and refused in `s=` |
-| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `index_filter`, `include_unmapped`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
+| `_mget` (`docs` / `ids`, per-document `_source`, `routing`, `stored_fields`, `version`), `/{index}/_explain/{id}`, `_validate/query` (`explain`, `?q=`), `_field_caps` (`fields`, `types`, `filters`, `index_filter`, `include_unmapped`, `include_empty_fields`; `runtime_mappings` are refused), `/{index}/_terms_enum`, `/{index}/_termvectors[/{id}]` (stored or artificial document, `positions`, `offsets`, `term_statistics`, `field_statistics`) | yes |
 | `_stats` and `/{index}/_stats[/{metric}]` (`level=cluster\|indices\|shards`; a shard entry has `routing` and the statistics, without `commit`, `seq_no`, `retention_leases`, `shard_path`), `_segments`, `_recovery`, `_search_shards`, `_flush`, `_cache/clear`, `_resolve/index` | yes; `docs`, `store` and `segments` are measured, the operation counters this server does not keep are zero; `_flush` and `_cache/clear` are acknowledgements (segments are durable when published) |
 | `_cluster/settings` (persistent / transient, `flat_settings`, `include_defaults`, `null` resets), `_cluster/state[/{metrics}[/{index}]]`, `_cluster/stats`, `_cluster/pending_tasks`, `_cluster/allocation/explain`, `_nodes`, `_nodes/stats`, `_license`, `_xpack` | yes; cluster settings are stored and returned but do not change limits yet |
 | `_cluster/health` (`wait_for_status`, per index) | yes; in cluster mode `_cluster/state` prints the cluster's own routing state. `_cat/*`, `_nodes` (by names, roles, `_local`, `_master`; with the metrics asked for), `_recovery`, `_search_shards` and `_cluster/allocation/explain` describe every node and copy, whichever node is asked |
@@ -94,11 +95,17 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_analyze` (analyzer, field, tokenizer + filter) | yes, up to `index.analyze.max_token_count` tokens (10,000) |
 | `preference=_shards:N` | yes |
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
-| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` and remote sources — no |
+| `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` gives a task; remote sources — no |
 | index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `data_retention` and other options of `lifecycle` and `data_stream_options`, `runtime` fields of a mapping. `_source` and `_routing` of a mapping are accepted without effect: the source is kept whole, a routing is never required |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` | yes, for the one operation that can run in the background: `_forcemerge?wait_for_completion=false`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` and `wait_for_completion=false` of `_reindex` / `_update_by_query` / `_delete_by_query` — no |
+| indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
+| a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. `_tasks/_cancel` is not there |
+| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends, and are lost on restart; a search shows its result when it is done, not in parts |
+| data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
+| `index.auto_expand_replicas` | yes |
+| parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`POST /_query`) | a subset, see "ES\|QL" |
@@ -137,7 +144,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   parameters at their defaults are not printed. Not supported: the `script` / `on_script_error` parameters
   (rejected), a custom `missing` address in a sort (rejected, as ES does). Differences: `prefix` / fuzzy /
   regular-expression terms of a query string on an `ip` field match nothing where ES fails the request, the
-  `format` and `numeric_type` options of a sort and `format` of `terms` are ignored where ES fails the request,
+  `numeric_type` option of a sort and `format` of `terms` are ignored where ES fails the request,
   `_explanation` describes a term as `field:address`;
 * range types: a value is an object of `gt` / `gte` / `lt` / `lte` (any subset, read in order, `null` bounds,
   open ends), for `ip_range` also a CIDR block; arrays of ranges; numbers given as strings and fractions of
@@ -266,7 +273,11 @@ wildcards), `combined_fields`, `geo_bounding_box` (corners as two opposite point
 (`intersects`, `disjoint`, `within`, `contains`; envelope / polygon / point; `indexed_shape`; a `circle` with a
 `radius` on point fields only), `geo_polygon`, `geo_grid` (`geohash`, `geotile` and `geohex` cells; H3 through the `h3o` crate). A `geo_shape` `shape` may be
 given as a WKT string.
-A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON.
+A point is accepted as `{lat, lon}`, `[lon, lat]`, `"lat,lon"`, a geohash, WKT `POINT` or GeoJSON. A point beyond the
+globe is refused by `geo_distance` and `geo_bounding_box`, as `validation_method` says (`STRICT`, `COERCE`,
+`IGNORE_MALFORMED`), and an `envelope` beyond it by `geo_shape`; what lies on an edge of a box is inside.
+
+An option a query does not know is refused, and one of the wrong kind too; numbers and booleans may be written as text.
 
 Compound and scoring queries: `boosting`, `function_score` (`weight`, `field_value_factor` with every modifier,
 `script_score`, `random_score`, decay `gauss` / `exp` / `linear` over numbers, dates and points (`multi_value_mode` `min` / `max` / `avg` /
@@ -284,7 +295,8 @@ Positional queries: `span_term`, `span_near`, `span_or`, `span_not` (`pre`, `pos
 `contained_by`, `not_containing`, `not_contained_by`, `overlapping`, `not_overlapping`, `before`, `after`).
 
 Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / sum / avg / median, `_doc`,
-`_shard_doc`, `_score`, `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
+`_shard_doc` (added to every sort of a search in a point in time), `_score` (alone and descending it is no sort: the
+hits have scores and no sort values), `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
 type number or string, multiple keys),
 `_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
@@ -601,8 +613,7 @@ on a field type that takes none, fails as in the reference; `cardinality`, `mult
 matched).
 
 Known deviations in what is supported: `extended_stats` over a date field has no `*_as_string` members; a `composite` under a `terms`
-aggregation is computed where ES refuses it; metrics over a keyword field give null where ES refuses the field;
-`bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
+aggregation is computed where ES refuses it; `bucket_script` and other pipelines add their values under `ip_prefix` too, where ES drops them; a `terms` over
 an index with a number and another with a string in the field is always refused, where ES in some
 orders of the indices answers with a part of the documents; the page of a `composite` with `missing_order: last` and
 `after` ends with the bucket without a value, which ES leaves out of it; the `_doc` sort values
@@ -682,11 +693,11 @@ pipelines included.
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here. `_async_search`; `_transform`; `_security/api_key` and the other parts
-of `_security` not named in `security.md`; `_ml/*` and `_inference/*` (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
-ordinary index names, `_remote/info` is refused); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
-highlighters, the Cartesian `point` type. Kibana was not tried: `GET /` answers as
-Elasticsearch 9.5.7, but it relies on several of the APIs above.
+Basic licence, have no endpoint here. making a `_transform`; `_security/api_key` and the other parts
+of `_security` not named in `security.md`; `_ml/*` and making an `_inference` endpoint (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
+highlighters, the Cartesian `point` type, the `semantic_text` and `passthrough` types, failure stores of data streams.
+Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
 
 ## Query rules, search applications, templates
 
@@ -908,7 +919,8 @@ Functions: `TO_GEOPOINT`, `TO_GEOSHAPE`, `TO_STRING`, `TO_GEOHASH`, `TO_GEOTILE`
 `TO_INTEGER`, `TO_BOOLEAN`, `TO_DATETIME`, `TO_IP`, `TO_VERSION`, `ST_DISTANCE` (Lucene `SloppyMath.haversinMeters`, bit for bit), `ST_INTERSECTS`,
 `ST_DISJOINT`, `ST_WITHIN`, `ST_CONTAINS`, `ST_GEOHASH`, `ST_GEOTILE`, `ST_X`, `ST_Y`; aggregates `COUNT`, `MIN`,
 `MAX`, `SUM`, `AVG`, `ST_CENTROID_AGG`. A function ES knows but ryntar lacks is refused as unsupported; an unknown
-name gets ES's "did you mean" suggestions. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
+name gets ES's "did you mean" suggestions. A conversion or an operation that fails for a value gives null and a `Warning`
+header, each text once. `ST_GEOHEX` is served (precision 0–15, optional bounds shape); the basic-licence reference refuses it.
 Parse errors, unknown columns and indices, and unsortable types give the reference's messages.
 
 `WHERE` conditions on geo functions are pushed into the search as a filter (`geo_shape`, `geo_distance`,
@@ -917,11 +929,12 @@ Parse errors, unknown columns and indices, and unsortable types give the referen
 with it 10,000 at most; a `LIMIT` before other commands takes as many as it says. Fields are read as they are indexed
 (`null_value`, `ignore_above`, normalizer, `copy_to`, precision of the type), multi-fields too: `keyword`, `text`,
 numbers with `unsigned_long`, `boolean`, `date`, `date_nanos` (milliseconds), `ip`, `version`, `geo_point`, `geo_shape`.
-A query that uses a `flattened`, `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field, or
-a field with several values in a document, is refused; name the others with `KEEP`. Types Elasticsearch does not read
+A query that uses a `flattened`, `dense_vector`, `histogram`, `date_range`, `aggregate_metric_double` or `shape` field
+of which documents have values, or a field with several values in a document, is refused; name the others with `KEEP`. Types Elasticsearch does not read
 either have the type `unsupported` and null. The response carries the same keys as ES 9.5.7; the statistics (`documents_found`, `cpu_nanos`, ...) are
-this server's own counts. Not supported: a `format` other than json, `params`, `profile`,
-async queries. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
+this server's own counts. `time_zone` (dates are printed in it; a query that would read one from a text is refused),
+`drop_null_columns`, `include_execution_metadata` and `POST /_query/async` are taken. Not supported: a `format` other
+than json, `params`, `profile`. Aggregations are not pushed into the index, so a `STATS` over tens of millions of documents is
 slow: the full `geopoint` corpus (60M documents) was not run.
 
 ## Rally

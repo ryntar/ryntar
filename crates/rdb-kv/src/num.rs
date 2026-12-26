@@ -25,37 +25,43 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
     Some(v)
 }
 
+thread_local! {
+    static RECORDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the command that runs on this thread now is a record of a journal or of a primary: a number that an earlier
+/// version accepted is read as that version read it, or the record would be lost.
+pub fn reads_records(yes: bool) {
+    RECORDS.with(|r| r.set(yes));
+}
+
 /// A double as Redis accepts it: what `strtod` reads, whole, without spaces; NaN is refused.
 pub fn parse_f64(b: &[u8]) -> Option<f64> {
     let s = std::str::from_utf8(b).ok()?;
     if s.is_empty() || s.starts_with(|c: char| c.is_whitespace()) || s.ends_with(|c: char| c.is_whitespace()) {
         return None;
     }
-    let l = s.to_ascii_lowercase();
-    let t = l.trim_start_matches(['+', '-']);
-    if t.starts_with("nan") {
-        return None;
-    }
-    let v: f64 = match t {
-        "inf" | "infinity" => {
-            if l.starts_with('-') {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            }
-        }
-        _ => {
-            if t.starts_with("0x") {
-                return None;
-            }
-            s.parse().ok()?
-        }
+    let t = match RECORDS.with(|r| r.get()) {
+        true => s.trim_start_matches(['+', '-']),
+        false => s.strip_prefix(['+', '-']).unwrap_or(s),
     };
-    if v.is_nan() {
-        None
-    } else {
-        Some(v)
+    if t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity") {
+        return Some(match s.starts_with('-') {
+            true => f64::NEG_INFINITY,
+            false => f64::INFINITY,
+        });
     }
+    let v: f64 = s.parse().ok()?;
+    // (ERANGE of `strtod`: digits too large for a double, or so small that nothing is left of them)
+    let zero = || {
+        t.bytes()
+            .take_while(|c| !matches!(c, b'e' | b'E'))
+            .all(|c| matches!(c, b'0' | b'.'))
+    };
+    if !v.is_finite() || v == 0.0 && !zero() {
+        return RECORDS.with(|r| r.get()).then_some(v).filter(|v| !v.is_nan());
+    }
+    Some(v)
 }
 
 /// The shortest digits of `x` (> 0, finite) and the power of ten of the last one: `x = digits * 10^k`.
@@ -170,6 +176,44 @@ pub fn fmt_human(x: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubles_are_read_as_strtod_reads_them() {
+        for (x, want) in [
+            ("inf", f64::INFINITY),
+            ("+Infinity", f64::INFINITY),
+            ("-INF", f64::NEG_INFINITY),
+            ("-0", 0.0),
+            ("0e5", 0.0),
+            ("+1.5e2", 150.0),
+            ("5e-324", 5e-324),
+        ] {
+            assert_eq!(parse_f64(x.as_bytes()), Some(want), "{x}");
+        }
+        let bad = [
+            "--inf",
+            "+-inf",
+            "-+infinity",
+            "nan",
+            "-nan",
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "0x10",
+            "",
+            " 1",
+        ];
+        for x in bad {
+            assert_eq!(parse_f64(x.as_bytes()), None, "{x}");
+        }
+        // (the journal of an earlier version has them as they were sent)
+        reads_records(true);
+        assert_eq!(parse_f64(b"--inf"), Some(f64::NEG_INFINITY));
+        assert_eq!(parse_f64(b"1e400"), Some(f64::INFINITY));
+        assert_eq!(parse_f64(b"1e-400"), Some(0.0));
+        assert_eq!(parse_f64(b"nan"), None);
+        reads_records(false);
+    }
 
     #[test]
     fn integers_are_read_strictly() {

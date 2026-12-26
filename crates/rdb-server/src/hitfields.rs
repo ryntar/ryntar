@@ -118,7 +118,10 @@ impl DocView for RowDoc<'_> {
     fn value(&self, field: &str) -> EsResult<Val> {
         let r = self.row as usize;
         Ok(match self.b.col(field)? {
-            Col::Num(dv, _) | Col::Date(dv, _) => dv.f64(r).map_or(Val::Null, Val::Num),
+            Col::Num(dv, _) | Col::Date(dv, _) => match &**dv {
+                crate::index::Dv::I { .. } => dv.i64(r).map_or(Val::Null, Val::long),
+                _ => dv.f64(r).map_or(Val::Null, Val::Num),
+            },
             Col::Bool(dv, _) => dv.i64(r).map_or(Val::Null, |x| Val::Bool(x != 0)),
             Col::Str(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(s.to_string())),
             Col::Ip(dv, _) => dv.str(r).map_or(Val::Null, |s| Val::Str(crate::ip::key_text(s))),
@@ -860,7 +863,7 @@ pub fn describe(q: &Q) -> String {
         Q::ScriptScore { query, .. } => format!("ScriptScoreQuery ({})", describe(query)),
         Q::Script { .. } | Q::Eql(_) => "ScriptQuery".into(),
         Q::DistanceFeature { field, .. } => format!("DistanceFeatureQuery(field={field})"),
-        Q::Pinned { ids, organic } => format!(
+        Q::Pinned { ids, organic, .. } => format!(
             "pinned(ids=[{}], organic={})",
             ids.iter().map(|i| i.0.as_str()).collect::<Vec<_>>().join(", "),
             describe(organic)

@@ -5,24 +5,20 @@
 //! `fields`. The queries are found in the request body before it is parsed and replaced by a `__runtime`
 //! query that computes the field for every document of a segment; every other use of a runtime field
 //! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
-//! Aggregations and sorting read a column computed from `_source` for every segment (`RuntimeField::column`).
+//! Aggregations and sorting read a column computed for every segment (`RuntimeField::column`).
 
 use rdb_common::sync::Arc;
-use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
 
 use serde_json::{json, Map, Value as J};
 
 use crate::error::{EsError, EsResult};
-use crate::index::SegState;
-use crate::mapping::Mapping;
 use crate::painless::context::emits;
-use crate::painless::{Program, V};
+use crate::painless::V;
 use crate::query::ShardCtx;
-use crate::scriptdoc::{Bound, Names, Record};
+use crate::scriptdoc::{Bound, Names};
 
-const TYPES: &[&str] = &["keyword", "long", "double", "boolean"];
+const TYPES: &[&str] = &["keyword", "long", "double", "boolean", "date"];
 const LEAVES: &[&str] = &["term", "terms", "range", "exists", "prefix", "wildcard", "match"];
 
 /// The most values a runtime field may have in a document, as in Elasticsearch.
@@ -34,37 +30,21 @@ pub struct RuntimeField {
     pub typ: String,
     /// the script definition (compiled where it runs: a compiled script stays on its thread)
     script: Option<J>,
+    /// of a `date`: how its values are printed and read
+    format: Option<String>,
 }
 
-/// A compiled runtime field script, its `params` and the fields it reads.
-pub struct Compiled(Option<(Rc<Program>, J, Names)>);
+/// The field over the rows of a segment.
+pub struct Rows<'f> {
+    field: &'f RuntimeField,
+    seg: Arc<crate::index::Seg>,
+    /// the script there
+    run: Option<Bound>,
+}
 
 thread_local! {
-    /// The runtime fields whose scripts are being bound: one may read another.
-    static UNDER_WAY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A runtime field over the rows of a segment.
-pub struct Rows<'a> {
-    of: &'a RuntimeField,
-    st: &'a SegState,
-    bound: Option<Bound>,
-}
-
-impl Rows<'_> {
-    /// The values of the field in a row, converted to its type.
-    pub fn values(&mut self, row: u32) -> EsResult<Vec<J>> {
-        let Some(bound) = &mut self.bound else {
-            let src: J = serde_json::from_slice(&self.st.seg.source(row)?).unwrap_or(J::Null);
-            return self.of.read_from(&src);
-        };
-        crate::painless::of_field(&self.of.name, None);
-        let raw = crate::api::guarded_reading(|| {
-            bound.go(row, 0.0)?;
-            bound.emitted()
-        })?;
-        self.of.converted(raw)
-    }
+    /// The runtime fields being read, each for the script of the one before it.
+    static READING: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl RuntimeField {
@@ -76,7 +56,12 @@ impl RuntimeField {
             .get("type")
             .and_then(|x| x.as_str())
             .ok_or_else(|| EsError::parsing(format!("No type specified for runtime field [{name}]")))?;
-        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "type" | "script")) {
+        let format = o.get("format").and_then(|f| f.as_str()).map(str::to_string);
+        if let (Some(f), "date") = (&format, typ) {
+            crate::datemath::check_format(f).map_err(EsError::illegal)?;
+        }
+        let known = |k: &str| matches!(k, "type" | "script") || (k == "format" && typ == "date");
+        if let Some(k) = o.keys().find(|k| !known(k)) {
             if matches!(
                 k.as_str(),
                 "format" | "on_script_error" | "fields" | "meta" | "null_value"
@@ -100,99 +85,57 @@ impl RuntimeField {
             name: name.to_string(),
             typ: typ.to_string(),
             script,
+            format,
         })
     }
 
-    pub fn compile(&self) -> EsResult<Compiled> {
-        let Some(def) = &self.script else {
-            return Ok(Compiled(None));
-        };
-        let (prog, params) = crate::painless::parsed_for(def, emits(&self.typ))?;
-        let names = Names::of(prog.doc_reads(), &[&params]);
-        Ok(Compiled(Some((prog, params, names))))
-    }
-
-    /// The field over the rows of a segment.
-    pub fn bind<'a>(&'a self, ctx: &ShardCtx<'_>, st: &'a SegState) -> EsResult<Rows<'a>> {
+    /// The field in a segment.
+    pub fn rows(&self, ctx: &ShardCtx<'_>, st: &crate::index::SegState) -> EsResult<Rows<'_>> {
         struct Out;
         impl Drop for Out {
             fn drop(&mut self) {
-                UNDER_WAY.with_borrow_mut(Vec::pop);
+                READING.with_borrow_mut(Vec::pop);
             }
         }
-        let path = UNDER_WAY.with_borrow_mut(|l| {
-            l.push(self.name.clone());
-            l[..l.len() - 1].contains(&self.name).then(|| l.join(" -> "))
-        });
-        let _out = Out;
-        if let Some(path) = path {
-            return Err(EsError::illegal(format!(
-                "Cyclic dependency detected while resolving runtime fields: {path}"
-            )));
-        }
-        let bound = match self.compile()?.0 {
+        let run = match &self.script {
             None => None,
-            Some((prog, params, names)) => {
-                let params = V::params(&params);
-                Some(Bound::new(prog, params, &names, ctx, st, false)?)
+            Some(def) => {
+                let around = READING.with_borrow_mut(|r| {
+                    r.push(self.name.clone());
+                    r[..r.len() - 1].contains(&self.name).then(|| r.join(" -> "))
+                });
+                let _out = Out;
+                if let Some(names) = around {
+                    return Err(EsError::illegal(format!(
+                        "Cyclic dependency detected while resolving runtime fields: {names}"
+                    )));
+                }
+                let (prog, params) = crate::painless::parsed_for(def, emits(&self.typ))?;
+                let names = Names::of(prog.doc_reads(), &[&params]);
+                Some(Bound::new(prog, V::params(&params), &names, ctx, st, false)?)
             }
         };
-        Ok(Rows { of: self, st, bound })
+        Ok(Rows {
+            field: self,
+            seg: st.seg.clone(),
+            run,
+        })
     }
 
-    /// The values of the field in a document of an index, converted to its type.
-    pub fn values(&self, compiled: &Compiled, source: &J, mapping: &Mapping, index: &str) -> EsResult<Vec<J>> {
-        let Some((prog, params, names)) = &compiled.0 else {
-            return self.read_from(source);
+    /// The values as the hits show them.
+    fn shown(&self, vals: Vec<J>, format: Option<&str>) -> Vec<J> {
+        if self.typ != "date" {
+            return vals;
+        }
+        let format = format.or(self.format.as_deref());
+        let one = |v: J| {
+            J::String(crate::datemath::format_date(
+                format,
+                v.as_i64().unwrap_or(0),
+                &crate::tz::Zone::UTC,
+            ))
         };
-        let emitted = V::list(vec![]);
-        let params = V::params(params);
-        if let (V::Map(p), true) = (&params, prog.source().contains("_source")) {
-            p.borrow_mut().insert("_source", V::from_json(source));
-        }
-        crate::painless::of_field(&self.name, None);
-        prog.run(vec![
-            ("doc", V::doc(Record::read(names, source, mapping, index))),
-            ("params", params),
-            (crate::painless::EMITTED, emitted.clone()),
-        ])?;
-        match emitted {
-            V::List(l) => self.converted(l.take()),
-            _ => Ok(Vec::new()),
-        }
-    }
-
-    fn converted(&self, raw: Vec<V>) -> EsResult<Vec<J>> {
-        let raw = raw.iter().map(V::json).filter(|v| !v.is_null());
-        Ok(self.sorted(raw.map(|v| self.convert(&v)).collect::<EsResult<_>>()?))
-    }
-
-    /// The values of a field without a script: those of the document. (What it has there need not be of the type: such a
-    /// value is passed over.)
-    fn read_from(&self, source: &J) -> EsResult<Vec<J>> {
-        let mut raw = Vec::new();
-        collect(source, &self.name, &mut raw);
-        if raw.len() > MAX_VALUES {
-            return Err(EsError::illegal(format!(
-                "Runtime field [{}] is emitting [{}] values while the maximum number of values allowed is [{MAX_VALUES}]",
-                self.name,
-                raw.len()
-            )));
-        }
-        let given = raw.iter().filter(|v| !v.is_null());
-        Ok(self.sorted(given.filter_map(|v| self.read(v)).collect()))
-    }
-
-    fn sorted(&self, mut out: Vec<J>) -> Vec<J> {
-        out.sort_by(|a, b| match (a, b) {
-            (J::String(a), J::String(b)) => a.cmp(b),
-            (J::Bool(a), J::Bool(b)) => a.cmp(b),
-            _ => match (a.as_i64(), b.as_i64()) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
-            },
-        });
-        out
+        vals.into_iter().map(one).collect()
     }
 
     /// A value of a document as a mapped field of the type takes it.
@@ -200,6 +143,7 @@ impl RuntimeField {
         // (a fraction is cut off)
         let whole = |x: f64| (x > -9.3e18 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
         match (self.typ.as_str(), v) {
+            ("date", v) => self.instant(v, false, None, None).ok(),
             ("keyword", J::Number(n)) if n.is_f64() => {
                 let text = crate::util_fmt::java_double_string(n.as_f64()?);
                 Some(J::String(text))
@@ -228,25 +172,24 @@ impl RuntimeField {
     }
 
     /// The field over the rows of a segment as a column, for aggregations and sorting: per row the smallest
-    /// value, the further ones (ascending) in the multi-value structure.
+    /// value, the further ones (ascending) in the multi-value structure. A boolean is 0 or 1, a date its milliseconds.
     pub fn column(
         &self,
+        st: &crate::index::SegState,
         ctx: &ShardCtx<'_>,
-        st: &SegState,
     ) -> EsResult<(Arc<crate::index::Dv>, Arc<crate::index::MultiCol>)> {
         use crate::index::{Dv, MultiCol, MvData};
-        let mut of = self.bind(ctx, st)?;
         let rows = st.seg.rows as usize;
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
-        for row in 0..st.seg.rows {
-            if row % 64 == 0 {
+        // (only of the rows the search found: a script may be meant for no others)
+        let live = (0..st.seg.rows).filter(|r| st.live(*r)).collect();
+        let mut run = self.rows(ctx, st)?;
+        for (n, row) in crate::scorefn::only_among(st, live).iter().enumerate() {
+            if n % 64 == 0 {
                 crate::memgov::check_search("runtime field")?;
                 crate::util::in_time();
             }
-            if !st.live(row) {
-                continue;
-            }
-            per[row as usize] = of.values(row)?;
+            per[row as usize] = run.of(row)?;
         }
         let has: Vec<bool> = per.iter().map(|v| !v.is_empty()).collect();
         let valid = Some(rdb_codec::Bitmap::from_fn(rows, |i| has[i]));
@@ -280,11 +223,12 @@ impl RuntimeField {
                     dict: Arc::new(dict),
                 }
             }
-            "long" => {
+            "long" | "date" | "boolean" => {
+                let whole = |x: &J| x.as_i64().or_else(|| x.as_bool().map(i64::from));
                 let mut out = vec![0i64; rows];
                 let mut vals = Vec::new();
                 for (row, v) in per.iter().enumerate() {
-                    let mut xs: Vec<i64> = v.iter().filter_map(|x| x.as_i64()).collect();
+                    let mut xs: Vec<i64> = v.iter().filter_map(whole).collect();
                     xs.sort_unstable();
                     if let Some((first, rest)) = xs.split_first() {
                         out[row] = *first;
@@ -298,7 +242,7 @@ impl RuntimeField {
                 data = MvData::I(vals);
                 Dv::I { vals: out, valid }
             }
-            "double" => {
+            _ => {
                 let mut out = vec![0f64; rows];
                 let mut vals = Vec::new();
                 for (row, v) in per.iter().enumerate() {
@@ -316,12 +260,6 @@ impl RuntimeField {
                 data = MvData::F(vals);
                 Dv::F { vals: out, valid }
             }
-            t => {
-                return Err(EsError::unsupported(format!(
-                    "aggregations and sorting on the runtime field [{}] of type [{t}]",
-                    self.name
-                )))
-            }
         };
         offs.push(data.len() as u32);
         Ok((Arc::new(dv), Arc::new(MultiCol::from_parts(&mrows, &offs, &data))))
@@ -335,6 +273,10 @@ impl RuntimeField {
             ))
         };
         Ok(match self.typ.as_str() {
+            "date" => match v {
+                J::Number(n) => json!(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64)),
+                _ => return Err(bad()),
+            },
             "keyword" => match v {
                 J::String(s) => J::String(s.clone()),
                 J::Number(_) | J::Bool(_) => J::String(v.to_string()),
@@ -358,6 +300,14 @@ impl RuntimeField {
         })
     }
 
+    /// A date of a query on the field, in milliseconds.
+    fn instant(&self, v: &J, up: bool, format: Option<&str>, zone: Option<&str>) -> EsResult<J> {
+        crate::datemath::DateOpts::new(format.or(self.format.as_deref()), zone)
+            .and_then(|o| crate::datemath::resolve(v, up, &o))
+            .map(J::from)
+            .map_err(|e| EsError::new(400, "parse_exception", e))
+    }
+
     /// Orders two values of the field's type; `None` when `b` cannot be read as that type.
     fn compare(&self, a: &J, b: &J) -> Option<Ordering> {
         // a long compares with the bound as written: `lt 1.5` keeps 1 and `term 1.5` matches nothing
@@ -376,6 +326,7 @@ impl RuntimeField {
         }
         let b = self.convert(b).ok()?;
         match self.typ.as_str() {
+            "date" => Some(a.as_i64()?.cmp(&b.as_i64()?)),
             "long" | "double" => a.as_f64()?.partial_cmp(&b.as_f64()?),
             "boolean" => Some(a.as_bool()?.cmp(&b.as_bool()?)),
             _ => Some(a.as_str()?.cmp(b.as_str()?)),
@@ -405,6 +356,56 @@ pub fn collect(v: &J, path: &str, out: &mut Vec<J>) {
     }
 }
 
+impl Rows<'_> {
+    /// The values of a row, of the field's type and in order.
+    pub fn of(&mut self, row: u32) -> EsResult<Vec<J>> {
+        let field = self.field;
+        let mut out: Vec<J> = match &mut self.run {
+            None => {
+                let src: J = serde_json::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
+                let mut raw = Vec::new();
+                collect(&src, &field.name, &mut raw);
+                // (what a document has there need not be of the type: such a value is passed over)
+                raw.iter()
+                    .filter(|v| !v.is_null())
+                    .filter_map(|v| field.read(v))
+                    .collect()
+            }
+            Some(bound) => {
+                crate::painless::of_field(&field.name, field.format.as_deref());
+                let raw = crate::api::guarded_reading(|| {
+                    bound.go(row, 0.0)?;
+                    bound.emitted()
+                })?;
+                let given = raw.iter().map(V::json).filter(|v| !v.is_null());
+                given.map(|v| field.convert(&v)).collect::<EsResult<_>>()?
+            }
+        };
+        if out.len() > MAX_VALUES {
+            return Err(EsError::illegal(format!(
+                "Runtime field [{}] is emitting [{}] values while the maximum number of values allowed is [{MAX_VALUES}]",
+                field.name,
+                out.len()
+            )));
+        }
+        out.sort_by(|a, b| match (a, b) {
+            (J::String(a), J::String(b)) => a.cmp(b),
+            (J::Bool(a), J::Bool(b)) => a.cmp(b),
+            _ => match (a.as_i64(), b.as_i64()) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                _ => a.as_f64().partial_cmp(&b.as_f64()).unwrap_or(Ordering::Equal),
+            },
+        });
+        Ok(out)
+    }
+
+    /// The values of a row as `fields` of a hit shows them.
+    pub fn shown(&mut self, row: u32, format: Option<&str>) -> EsResult<Vec<J>> {
+        let vals = self.of(row)?;
+        Ok(self.field.shown(vals, format))
+    }
+}
+
 /// What a query asks of the values of a runtime field.
 #[derive(Debug)]
 pub enum Pred {
@@ -417,12 +418,17 @@ pub enum Pred {
 
 impl Pred {
     /// Reads a leaf query (`{"term": {"f": ...}}`) on the field.
-    pub fn parse(kind: &str, body: &J, field: &str) -> EsResult<(Pred, f32)> {
+    pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
+        let field = rf.name.as_str();
         let p = body.get(field).cloned().unwrap_or(J::Null);
-        let boost = crate::query::boost_of;
+        let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),
             v => v.clone(),
+        };
+        let one = |v: J| match rf.typ == "date" && !v.is_null() {
+            true => rf.instant(&v, false, None, None),
+            false => Ok(v),
         };
         let check = |allowed: &[&str]| -> EsResult<()> {
             if let J::Object(o) = &p {
@@ -435,19 +441,35 @@ impl Pred {
         Ok(match kind {
             "term" => {
                 check(&["value", "boost", "_name"])?;
-                (Pred::Any(vec![value("value")]), boost(&p)?)
+                (Pred::Any(vec![one(value("value"))?]), boost(&p)?)
             }
             "match" => {
                 check(&["query", "boost", "_name"])?;
-                (Pred::Any(vec![value("query")]), boost(&p)?)
+                (Pred::Any(vec![one(value("query"))?]), boost(&p)?)
             }
-            "terms" => (Pred::Any(p.as_array().cloned().unwrap_or_default()), boost(body)?),
+            "terms" => {
+                let all = p.as_array().cloned().unwrap_or_default();
+                (
+                    Pred::Any(all.into_iter().map(one).collect::<EsResult<_>>()?),
+                    boost(body)?,
+                )
+            }
             "exists" => (Pred::Exists, boost(body)?),
             "range" => {
-                check(&["gt", "gte", "lt", "lte", "boost", "_name"])?;
-                let get = |k: &str| p.get(k).filter(|v| !v.is_null()).cloned();
+                let date = rf.typ == "date";
+                match date {
+                    true => check(&["gt", "gte", "lt", "lte", "boost", "_name", "format", "time_zone"])?,
+                    false => check(&["gt", "gte", "lt", "lte", "boost", "_name"])?,
+                }
+                let text = |k: &str| p.get(k).and_then(|v| v.as_str());
+                let get = |k: &str| match p.get(k).filter(|v| !v.is_null()) {
+                    Some(v) if date => rf
+                        .instant(v, matches!(k, "gt" | "lte"), text("format"), text("time_zone"))
+                        .map(Some),
+                    v => Ok(v.cloned()),
+                };
                 (
-                    Pred::Range(Box::new([get("gt"), get("gte"), get("lt"), get("lte")])),
+                    Pred::Range(Box::new([get("gt")?, get("gte")?, get("lt")?, get("lte")?])),
                     boost(&p)?,
                 )
             }
@@ -497,43 +519,14 @@ impl Pred {
     }
 }
 
-/// The runtime fields of a request and the `fields` patterns that ask for them.
-#[derive(Default)]
-pub struct Requested {
-    pub fields: Vec<Arc<RuntimeField>>,
-}
-
-impl Requested {
-    /// Runtime fields are computed from `_source`: the search reads it, and it is dropped again if it is not wanted
-    /// (`false`).
-    pub fn keep_source(&self, body: &mut J) -> EsResult<bool> {
-        let keep = match body.get("_source") {
-            None | Some(J::Bool(true)) => true,
-            Some(J::Bool(false)) => false,
-            Some(_) if self.fields.is_empty() => true,
-            Some(_) => {
-                return Err(EsError::unsupported(
-                    "a [_source] filter together with runtime [fields]",
-                ))
-            }
-        };
-        if !self.fields.is_empty() {
-            if let Some(o) = body.as_object_mut() {
-                o.remove("_source");
-            }
-        }
-        Ok(keep)
-    }
-}
-
-/// Takes `runtime_mappings` out of a search body and rewrites the queries on its fields. Returns the
-/// fields `fields` asks for, to be filled in the hits from `_source`.
-pub fn rewrite(body: &mut J) -> EsResult<Requested> {
+/// Takes `runtime_mappings` out of a search body and rewrites the queries on its fields; the fields that the rest of
+/// the request reads go to `__runtime_cols`, those `fields` asks for to `__runtime_fields`. Tells whether there were any.
+pub fn rewrite(body: &mut J) -> EsResult<bool> {
     let Some(o) = body.as_object_mut() else {
-        return Ok(Requested::default());
+        return Ok(false);
     };
     let Some(defs) = o.remove("runtime_mappings") else {
-        return Ok(Requested::default());
+        return Ok(false);
     };
     let defs = match defs {
         J::Object(m) => m,
@@ -584,9 +577,8 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
         }
     }
-    // `fields`: the runtime ones are computed after the search
-    let mut wanted = Vec::new();
-    let mut taken = std::collections::HashSet::new();
+    // `fields`: the runtime ones are computed where the hits are read
+    let mut wanted = Map::new();
     if let Some(J::Array(list)) = o.get_mut("fields") {
         list.retain(|f| {
             let pat = f
@@ -595,19 +587,63 @@ pub fn rewrite(body: &mut J) -> EsResult<Requested> {
                 .unwrap_or("");
             let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::wildcard(pat, n)).collect();
             for n in &hits {
-                if taken.insert((*n).clone()) {
-                    wanted.push((*n).clone());
-                }
+                let format = f.get("format").cloned().unwrap_or(J::Null);
+                wanted
+                    .entry((*n).clone())
+                    .or_insert_with(|| json!({"def": defs[*n], "format": format}));
             }
             // a pattern may also name mapped fields; an exact runtime name names only that field
             !(hits.len() == 1 && hits[0] == pat)
         });
     }
-    let fields = wanted
-        .iter()
-        .map(|n| RuntimeField::parse(n, &defs[n]).map(Arc::new))
-        .collect::<EsResult<_>>()?;
-    Ok(Requested { fields })
+    if !wanted.is_empty() {
+        o.insert("__runtime_fields".into(), J::Object(wanted));
+    }
+    Ok(!defs.is_empty())
+}
+
+/// The runtime fields that every hit shows, and their formats.
+pub type Shown = Vec<(Arc<RuntimeField>, Option<String>)>;
+
+/// Reads what [`rewrite`] put in `__runtime_fields`.
+pub fn shown_fields(v: Option<&J>) -> EsResult<Shown> {
+    let all = v.and_then(|v| v.as_object()).into_iter().flatten();
+    all.map(|(n, d)| {
+        let format = d["format"].as_str().map(str::to_string);
+        Ok((Arc::new(RuntimeField::parse(n, &d["def"])?), format))
+    })
+    .collect()
+}
+
+/// Statements the runtime fields of the hits that are read together may take: some seconds of them.
+const MAX_STATEMENTS: u64 = 100_000_000;
+
+/// Gives `out` the runtime fields of a hit; `spent`: the statements their scripts took so far.
+pub fn show(
+    fields: &Shown,
+    ctx: &ShardCtx<'_>,
+    st: &crate::index::SegState,
+    row: u32,
+    out: &mut crate::hitfields::HitFields,
+    spent: &std::sync::atomic::AtomicU64,
+) -> EsResult<()> {
+    crate::util::in_time();
+    for (rf, format) in fields {
+        let before = crate::painless::statements();
+        // (another runtime field that the script reads is computed for this row alone)
+        let one = [row].into_iter().collect();
+        let vals = crate::scorefn::among(st, &one, || rf.rows(ctx, st)?.shown(row, format.as_deref()))?;
+        let took = crate::painless::statements() - before;
+        if spent.fetch_add(took, std::sync::atomic::Ordering::Relaxed) + took > MAX_STATEMENTS {
+            return Err(EsError::illegal(format!(
+                "the scripts of the runtime fields of the hits take more than [{MAX_STATEMENTS}] statements: ask for fewer hits or fields"
+            )));
+        }
+        if !vals.is_empty() {
+            out.direct(&rf.name, J::Array(vals));
+        }
+    }
+    Ok(())
 }
 
 /// Gives `f` every query inside these aggregations.
@@ -691,87 +727,21 @@ fn mentioned<'n>(v: &J, names: &std::collections::HashSet<&'n str>, out: &mut st
     }
 }
 
-/// A runtime field named anywhere in `v` outside the `__runtime` queries (as a key or a string value).
+/// A runtime field named anywhere in `v` outside the `__runtime` queries: as a key, or as a text that names a field.
 fn mentions(v: &J, names: &std::collections::HashSet<&str>) -> Option<String> {
-    match v {
-        J::Object(o) => {
-            if o.contains_key("__runtime") {
-                return None;
-            }
-            o.iter().find_map(|(k, x)| {
+    fn within(v: &J, names: &std::collections::HashSet<&str>, field: bool) -> Option<String> {
+        match v {
+            J::Object(o) if o.contains_key("__runtime") => None,
+            J::Object(o) => o.iter().find_map(|(k, x)| {
                 let base = k.split(':').next().unwrap_or(k);
-                names.get(base).map(|n| n.to_string()).or_else(|| mentions(x, names))
-            })
-        }
-        J::Array(a) => a.iter().find_map(|x| mentions(x, names)),
-        J::String(s) => names.get(s.as_str()).map(|n| n.to_string()),
-        _ => None,
-    }
-}
-
-/// Statements the runtime fields of the hits of one request may take together: some seconds of them.
-const MAX_STATEMENTS: u64 = 100_000_000;
-
-/// Adds the requested runtime fields to the `fields` of every hit, computed from its `_source`; drops
-/// `_source` again when the request did not want it. Looks at the clock ([`crate::util::in_time`]).
-pub fn fill_hits(
-    out: &mut J,
-    req: &Requested,
-    mapping_of: &dyn Fn(&str) -> Option<Arc<Mapping>>,
-    keep_source: bool,
-) -> EsResult<()> {
-    if req.fields.is_empty() {
-        return Ok(());
-    }
-    let Some(hits) = out.pointer_mut("/hits/hits").and_then(|h| h.as_array_mut()) else {
-        return Ok(());
-    };
-    let compiled: Vec<Compiled> = req.fields.iter().map(|f| f.compile()).collect::<EsResult<_>>()?;
-    let before = crate::painless::statements();
-    for h in hits {
-        crate::util::in_time();
-        let src = match h.get("_source") {
-            // (a source passed through unparsed: see `util::raw_mark`)
-            Some(J::String(t)) if t.starts_with(crate::util::raw_mark()) => {
-                serde_json::from_str(&t[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-            }
-            Some(v) => v.clone(),
-            None => J::Null,
-        };
-        let index = h["_index"].as_str().unwrap_or_default().to_string();
-        let mapping = mapping_of(&index);
-        let empty = Mapping::default();
-        let mapping = mapping.as_deref().unwrap_or(&empty);
-        for (rf, c) in req.fields.iter().zip(&compiled) {
-            let vals = rf.values(c, &src, mapping, &index)?;
-            if crate::painless::statements() - before > MAX_STATEMENTS {
-                return Err(EsError::illegal(format!(
-                    "the scripts of the runtime fields of the hits take more than [{MAX_STATEMENTS}] statements: ask for fewer hits or fields"
-                )));
-            }
-            if vals.is_empty() {
-                continue;
-            }
-            if let Some(o) = h.as_object_mut() {
-                let f = o.entry("fields").or_insert_with(|| J::Object(Map::new()));
-                if let Some(f) = f.as_object_mut() {
-                    f.insert(rf.name.clone(), J::Array(vals));
-                }
-            }
-        }
-        if !keep_source {
-            if let Some(o) = h.as_object_mut() {
-                o.remove("_source");
-            }
+                let field = matches!(k.as_str(), "field" | "fields" | "default_field" | "path");
+                let named = names.get(base).map(|n| n.to_string());
+                named.or_else(|| within(x, names, field))
+            }),
+            J::Array(a) => a.iter().find_map(|x| within(x, names, field)),
+            J::String(s) if field => names.get(s.as_str()).map(|n| n.to_string()),
+            _ => None,
         }
     }
-    Ok(())
-}
-
-/// Takes the `_source` out of all hits.
-pub fn drop_sources(out: &mut J) {
-    let hits = out.pointer_mut("/hits/hits").and_then(|h| h.as_array_mut());
-    for o in hits.into_iter().flatten().filter_map(|h| h.as_object_mut()) {
-        o.remove("_source");
-    }
+    within(v, names, true)
 }

@@ -117,11 +117,12 @@ fn mark_due(name: &str) {
 }
 
 /// The settings `index.lifecycle.*` this server knows.
-pub const SETTINGS: [&str; 6] = [
+pub const SETTINGS: [&str; 7] = [
     "index.lifecycle.name",
     "index.lifecycle.rollover_alias",
     "index.lifecycle.indexing_complete",
     "index.lifecycle.origination_date",
+    "index.lifecycle.prefer_ilm",
     "index.lifecycle.skip",
     "index.lifecycle.step.wait_time_threshold",
 ];
@@ -736,6 +737,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
     let mut checked: HashMap<String, Instant> = HashMap::new();
     // (definitions that no index was in a minute ago)
     let mut idle: HashMap<String, Instant> = HashMap::new();
+    let mut streams_run: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         // (one second, in pieces: a server being shut down does not wait for it)
         for _ in 0..10 {
@@ -744,11 +746,25 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 return;
             }
         }
+        crate::asyncs::expire();
         // (in a cluster the leader runs the policies, for every index)
         let Some(_led) = srv.lead() else {
             idle.clear();
             continue;
         };
+        // (the number of data nodes may be another one; most often no index has anything to change)
+        let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
+        if let Err(e) = crate::embed::unpanicked(|| crate::expandrep::adjust(&srv, &list)) {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "replicas not expanded"; error = e.reason.as_str());
+        }
+        drop(list);
+        if streams_run.is_none_or(|t| t.elapsed() >= crate::dslife::every(&srv)) {
+            streams_run = Some(Instant::now());
+            let _ = crate::embed::unpanicked(|| {
+                crate::dslife::run(&srv);
+                Ok(())
+            });
+        }
         let m = mode(&srv);
         if m != "RUNNING" {
             if m == "STOPPING" {

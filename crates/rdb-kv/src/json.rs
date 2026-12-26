@@ -89,40 +89,64 @@ impl J {
         (slots * 7).div_ceil(8) * (std::mem::size_of::<J>() + 32) + slots * 9 + 32
     }
 
-    /// `mem` from a few elements of each large array and object: what a write recomputes, so a write into
-    /// a large document does not walk all of it.
+    /// About the memory the value takes beside its own place: what a write recomputes, so a write into a large document
+    /// does not walk all of it. One of a few thousand values is counted whole, a larger one from a part of them.
     pub fn mem_estimate(&self) -> usize {
-        self.est(&std::cell::Cell::new(4096))
+        const MOST: usize = 4096;
+        let mut left = MOST;
+        self.counted(&mut left).unwrap_or_else(|| self.sampled(MOST))
     }
 
-    /// `left`: how many more values are looked into.
-    fn est(&self, left: &std::cell::Cell<usize>) -> usize {
-        const FEW: usize = 8;
-        // (every value takes its place in the array or the object, whatever it is)
-        const PLACE: usize = std::mem::size_of::<J>();
-        if left.get() == 0 {
-            return match self {
-                J::Arr(a) => 24 + a.len() * PLACE,
-                J::Obj(o) => 48 + o.len() * (PLACE + 48),
-                J::Str(s) => s.len(),
-                _ => 0,
-            };
-        }
-        left.set(left.get() - 1);
-        // (FEW of n, evenly spread, scaled to n)
-        let spread = |n: usize, at: &dyn Fn(usize) -> usize| -> usize {
-            if n <= 2 * FEW {
-                return (0..n).map(at).sum();
+    /// What an item of an array or an object takes there, whatever it is, and the name of one of an object.
+    const PLACE: usize = std::mem::size_of::<J>();
+    const NAME: usize = 40;
+
+    /// The memory of every value; None when they are more than `left`.
+    fn counted(&self, left: &mut usize) -> Option<usize> {
+        *left = left.checked_sub(1)?;
+        Some(match self {
+            J::Arr(a) if a.len() > *left => return None,
+            J::Obj(o) if o.len() > *left => return None,
+            J::Arr(a) => {
+                let mut n = 24;
+                for v in a {
+                    n += Self::PLACE + v.counted(left)?;
+                }
+                n
             }
-            let step = n / FEW;
-            let s: usize = (0..FEW).map(|i| at(i * step)).sum();
-            s * n / FEW
+            J::Obj(o) => {
+                let mut n = 48;
+                for (k, v) in o {
+                    n += Self::PLACE + Self::NAME + k.len() + v.counted(left)?;
+                }
+                n
+            }
+            J::Str(s) => s.len(),
+            _ => 0,
+        })
+    }
+
+    /// The memory of the value from about `looks` values in it. The looks are shared among the items of an array or an
+    /// object, and where they do not suffice for all of them a few stand for the rest, down to one: however wide
+    /// a document is at the top, what is at the bottom of it is counted.
+    fn sampled(&self, looks: usize) -> usize {
+        // (with fewer than this for each, fewer are looked into)
+        const EACH: usize = 32;
+        const FEW: usize = 16;
+        let spread = |n: usize, at: &dyn Fn(usize, usize) -> usize| -> usize {
+            if n == 0 {
+                return 0;
+            }
+            let of = n.min(FEW).min((looks / EACH).max(1));
+            let s: usize = (0..of).map(|i| at(i * n / of, looks / of)).sum();
+            (s as u128 * n as u128 / of as u128) as usize
         };
         match self {
-            J::Arr(a) => 24 + spread(a.len(), &|i| PLACE + a[i].est(left)),
+            J::Arr(a) => 24 + spread(a.len(), &|i, looks| Self::PLACE + a[i].sampled(looks)),
             J::Obj(o) => {
-                48 + spread(o.len(), &|i| {
-                    o.get_index(i).map_or(0, |(k, v)| PLACE + 40 + k.len() + v.est(left))
+                48 + spread(o.len(), &|i, looks| {
+                    o.get_index(i)
+                        .map_or(0, |(k, v)| Self::PLACE + Self::NAME + k.len() + v.sampled(looks))
                 })
             }
             J::Str(s) => s.len(),
@@ -1314,6 +1338,29 @@ pub fn merge(target: &mut J, patch: &J) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two parts of a document, the first one with many small arrays: what is deep in the second is counted all the same.
+    #[test]
+    fn the_memory_of_a_deep_part_is_counted_behind_a_wide_one() {
+        let nums = |n: usize| J::Arr((0..n as i64).map(J::Int).collect());
+        let cube = J::Arr((0..16).map(|_| J::Arr((0..16).map(|_| nums(16)).collect())).collect());
+        let mut o = IndexMap::default();
+        o.insert("a".into(), cube);
+        o.insert("b".into(), J::Arr(vec![J::Arr(vec![nums(200_000)])]));
+        let doc = J::Obj(o);
+        let real = 200_000 * std::mem::size_of::<J>();
+        let told = doc.mem_estimate();
+        assert!(told > real && told < real * 2, "{told} of {real}");
+        // (a small document is counted exactly)
+        assert_eq!(nums(100).mem_estimate(), 24 + 100 * std::mem::size_of::<J>());
+        assert_eq!(J::Str("abc".into()).mem_estimate(), 3);
+        // (as deep as they come, and wide on every level)
+        let mut v = nums(3);
+        for _ in 0..100 {
+            v = J::Arr(vec![v]);
+        }
+        assert!(J::Arr((0..5000).map(|_| v.clone()).collect()).mem_estimate() > 5000 * 100 * std::mem::size_of::<J>());
+    }
 
     fn p(s: &str) -> J {
         parse(s.as_bytes()).unwrap()

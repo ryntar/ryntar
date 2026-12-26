@@ -1245,8 +1245,12 @@ fn run_cluster(
         meta: &'a IndexMeta,
         /// (an index is there with its aliases: whatever ends the restore after it)
         aliases: J,
+        /// (the names may have been taken since they were looked at)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        unique: Option<bool>,
     }
     let whole = n.masters_know(1);
+    let unique = n.masters_know(3).then_some(true);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = crate::memgov::guarded(|| {
@@ -1282,6 +1286,7 @@ fn run_cluster(
                     true => json!({"set": p.aliases.iter().map(|(a, m)| json!([a, p.target, m])).collect::<Vec<_>>()}),
                     false => J::Null,
                 },
+                unique,
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {

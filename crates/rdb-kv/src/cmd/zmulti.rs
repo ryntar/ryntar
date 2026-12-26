@@ -1,6 +1,7 @@
 //! Sorted sets over several keys (union, intersection, difference, stores, multi-key pops), list multi-key pops
 //! and LCS.
 use super::{eq, float, int, syntax};
+use crate::block::Line;
 use crate::ctx::{note, wrongtype, Ctx};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value, ZSet};
@@ -146,6 +147,29 @@ fn parse(a: &[Bytes], at: usize, op: Op, store: bool, name: &str) -> Result<Pars
     Ok(p)
 }
 
+impl Parsed {
+    /// Leaves out the keys named again that cannot change the result: a million names of one large set are a million
+    /// times the work. (With SUM each of them counts, as in Redis.)
+    fn once(&mut self, op: Op) {
+        // (of a difference the first is another thing than the rest)
+        let from = usize::from(op == Op::Diff);
+        if op != Op::Diff && matches!(self.agg, Agg::Sum) || self.keys.len() < from + 2 {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let pairs = std::mem::take(&mut self.keys)
+            .into_iter()
+            .zip(std::mem::take(&mut self.weights))
+            .enumerate();
+        for (i, (k, w)) in pairs {
+            if i < from || seen.insert((k.clone(), w.to_bits())) {
+                self.keys.push(k);
+                self.weights.push(w);
+            }
+        }
+    }
+}
+
 /// `limit`: an intersection stops at that many members (0: none).
 fn compute(c: &mut Ctx, p: &Parsed, op: Op, limit: usize) -> Result<Vec<(Bytes, f64)>, Reply> {
     let mut inputs = Vec::with_capacity(p.keys.len());
@@ -246,7 +270,10 @@ fn pairs(items: Vec<(Bytes, f64)>, withscores: bool, v3: bool) -> Reply {
 
 fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
     let p = match parse(a, 1, op, false, name) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.once(op);
+            p
+        }
         Err(e) => return e,
     };
     let v3 = c.v3;
@@ -258,7 +285,10 @@ fn read_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str) -> Reply {
 
 fn store_op(c: &mut Ctx, a: &[Bytes], op: Op, name: &str, event: &'static str) -> Reply {
     let p = match parse(a, 2, op, true, name) {
-        Ok(p) => p,
+        Ok(mut p) => {
+            p.once(op);
+            p
+        }
         Err(e) => return e,
     };
     match compute(c, &p, op, 0) {
@@ -308,12 +338,14 @@ pub fn zintercard(c: &mut Ctx, a: &[Bytes]) -> Reply {
             return syntax();
         }
     }
-    let p = Parsed {
+    let mut p = Parsed {
         keys: a[2..2 + n].to_vec(),
         weights: vec![1.0; n],
-        agg: Agg::Sum,
+        // (no score is asked for)
+        agg: Agg::Max,
         withscores: false,
     };
+    p.once(Op::Inter);
     match compute(c, &p, Op::Inter, limit) {
         Ok(v) => Reply::Int(v.len() as i64),
         Err(e) => e,
@@ -491,8 +523,12 @@ fn no_turn(_: &Ctx, _: &[u8]) -> bool {
     true
 }
 
-fn turn(c: &Ctx, k: &[u8]) -> bool {
-    c.no_block || c.kv.blk.first(k, c.client)
+fn turn_zset(c: &Ctx, k: &[u8]) -> bool {
+    c.no_block || c.kv.blk.first(k, c.client, Line::ZSETS)
+}
+
+fn turn_list(c: &Ctx, k: &[u8]) -> bool {
+    c.no_block || c.kv.blk.first(k, c.client, Line::LISTS)
 }
 
 /// `numkeys key... MIN|MAX|LEFT|RIGHT [COUNT n]` from `a[at]`: the keys, the side word, the count.
@@ -575,7 +611,7 @@ pub fn bzmpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     c.custom_journal = true;
-    match zpop_first(c, &keys, !min, n, &turn) {
+    match zpop_first(c, &keys, !min, n, &turn_zset) {
         Ok(Some(r)) => zmpop_reply(Some(r)),
         Ok(None) => would_block(c),
         Err(e) => e,
@@ -587,7 +623,7 @@ fn bzpop(c: &mut Ctx, a: &[Bytes], max: bool) -> Reply {
         return e;
     }
     c.custom_journal = true;
-    match zpop_first(c, &a[1..a.len() - 1], max, 1, &turn) {
+    match zpop_first(c, &a[1..a.len() - 1], max, 1, &turn_zset) {
         Ok(Some((k, mut items))) => {
             let (m, s) = items.remove(0);
             Reply::Array(vec![Reply::Bulk(k), Reply::Bulk(m), Reply::Double(s)])
@@ -632,7 +668,7 @@ pub fn blmpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         Err(e) => return e,
     };
     c.custom_journal = true;
-    match lpop_first(c, &keys, left, n, &turn) {
+    match lpop_first(c, &keys, left, n, &turn_list) {
         Ok(Some(r)) => lmpop_reply(Some(r)),
         Ok(None) => would_block(c),
         Err(e) => e,

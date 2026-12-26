@@ -549,7 +549,7 @@ impl<'s> Run<'s> {
         let value = bound.name("_value");
         bound.set(value, V::Null);
         let scores = SCORES.with_borrow(Clone::clone);
-        if bound.wants_score() && scores.is_none() && ctx.agg_filters.lock().is_ok_and(|f| f.is_some()) {
+        if bound.wants_score() && scores.is_none() && ctx.agg_kept.filters.lock().is_ok_and(|f| f.is_some()) {
             return Err(EsError::unsupported(
                 "[_score] in the script of an aggregation that collects its documents after the others",
             ));

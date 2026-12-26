@@ -122,6 +122,8 @@ pub struct Ctx<'a> {
     pub now: i64,
     /// Replaying the journal: nothing expires, nothing is journaled.
     pub loading: bool,
+    /// The keys it removes are in another shard now, see [`crate::Opts::leaves`].
+    pub leaves: bool,
     /// A record of the primary is applied, see `fed`.
     pub fed: bool,
     /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
@@ -142,6 +144,8 @@ pub struct Ctx<'a> {
     pub alone: bool,
     /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
     pub db: u32,
+    /// What came out of the checksum of a RESTORE, when it was made before the locks were taken.
+    pub payload_whole: Option<bool>,
     pub fx: Effects,
     touched: Vec<Bytes>,
     touched_set: rustc_hash::FxHashSet<Bytes>,
@@ -151,6 +155,8 @@ pub struct Ctx<'a> {
     items: usize,
     /// bytes of the records of the script or transaction so far, which are journaled and sent to the replicas at its end
     owed: usize,
+    /// Where the slots are for the scripts of a transaction, which has had its locks since; None: no transaction.
+    pub(crate) places: Option<crate::migrate::Places>,
     /// What is left of the time to build search indexes with all keys locked.
     pub(crate) ft_left: std::time::Duration,
 }
@@ -177,7 +183,10 @@ impl<'a> Ctx<'a> {
             custom_journal: false,
             script: false,
             alone: false,
+            leaves: false,
             db: 0,
+            payload_whole: None,
+            places: None,
             fx: Effects::default(),
             touched: Vec::new(),
             touched_set: Default::default(),
@@ -283,6 +292,10 @@ impl<'a> Ctx<'a> {
             self.fx.modified.push(key.to_vec());
         }
         self.fx.journal.push(vec![b"DEL".to_vec(), key.to_vec()]);
+        // (XREADGROUP waits for the stream to go, too)
+        if self.kv.blk.count.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.fx.woken.push(key.to_vec());
+        }
         if self.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
             // (search indexes drop it at their next query)
             self.kv
@@ -296,6 +309,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn hash_gone(&mut self, key: &[u8]) {
+        if self.leaves {
+            return;
+        }
         if let Some(ix) = self.kv.index_of(key) {
             self.fx.hashes.push(HashChange {
                 index: ix,
@@ -459,7 +475,7 @@ impl Ctx<'_> {
         }
         let clock = self.clock();
         let lfu = self.kv.lfu();
-        let e = self.lk.shard(h).get_mut(h, key)?;
+        let e = self.lk.shard(h).accessed(h, key)?;
         touch_access(e, clock, lfu);
         Some(e)
     }

@@ -231,6 +231,48 @@ impl DecFmt {
         out.ok_or_else(malformed)
     }
 
+    /// The number a text begins with, as `DecimalFormat.parse` reads it: with the prefix and the suffix of the pattern,
+    /// the separators of thousands left out if it has them; what follows does not matter.
+    pub fn read(&self, text: &str) -> Option<f64> {
+        let one = |prefix: &str, suffix: &str| -> Option<f64> {
+            let text = text.strip_prefix(prefix)?;
+            if text.starts_with("NaN") {
+                return Some(f64::NAN);
+            }
+            let (mut digits, mut point, mut any, mut end) = (String::new(), false, false, 0);
+            for (i, c) in text.char_indices() {
+                match c {
+                    '0'..='9' => {
+                        digits.push(c);
+                        any = true;
+                    }
+                    '.' if !point => {
+                        digits.push(c);
+                        point = true;
+                    }
+                    ',' if self.grouping > 0 && !point => {}
+                    'E' if any => {
+                        let rest = &text[i + 1..];
+                        let sign = rest.starts_with('-') as usize;
+                        let n = rest[sign..].bytes().take_while(u8::is_ascii_digit).count();
+                        if n > 0 {
+                            digits.push('E');
+                            digits.push_str(&rest[..sign + n]);
+                            end = i + 1 + sign + n;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+                end = i + 1;
+            }
+            (any && text[end..].starts_with(suffix)).then_some(())?;
+            Some(digits.parse::<f64>().ok()? / self.multiplier as f64)
+        };
+        let below = || one(&self.neg_prefix, &self.neg_suffix).map(|x| -x);
+        one(&self.pos_prefix, &self.pos_suffix).or_else(below)
+    }
+
     pub fn f64(&self, x: f64) -> String {
         if x.is_nan() {
             return "NaN".into();
@@ -549,6 +591,28 @@ mod tests {
 
     fn f(p: &str, x: f64) -> String {
         DecFmt::parse(p).unwrap().f64(x)
+    }
+
+    /// Recorded from the bounds of a `range` aggregation of Elasticsearch 9.5.7.
+    #[test]
+    fn reads_what_it_writes() {
+        for (pattern, text, want) in [
+            ("#,#", "1,5", Some(15.0)),
+            ("#,#", "15x", Some(15.0)),
+            ("#,#", "x", None),
+            ("#,#", "-1,5", Some(-15.0)),
+            ("#,#", "1 5", Some(1.0)),
+            ("$#,##0.00", "$1,500.5", Some(1500.5)),
+            ("$#,##0.00", "1500", None),
+            ("$#,##0.00", "-$3", Some(-3.0)),
+            ("0.0%", "50%x", Some(0.5)),
+            ("0.0%", "50", None),
+            ("#", "1e3", Some(1.0)),
+            ("#.##'kg'", "5kg", Some(5.0)),
+            ("yyyy", "2026", None),
+        ] {
+            assert_eq!(DecFmt::parse(pattern).unwrap().read(text), want, "{pattern} {text}");
+        }
     }
 
     #[test]

@@ -1555,6 +1555,11 @@ pub fn statements() -> u64 {
     DONE.with(|d| d.get())
 }
 
+/// A run has ended.
+fn done(steps: u64) {
+    DONE.with(|d| d.set(d.get().saturating_add(steps)));
+}
+
 /// What one run may do and make.
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -1757,6 +1762,7 @@ pub fn sql_value(name: &str, a: &[crate::script::Val]) -> EsResult<crate::script
     use crate::script::Val;
     let of = |v: &Val| match v {
         Val::Num(x) => V::Num(*x),
+        Val::Int(x) => V::Int(*x),
         Val::Bool(b) => V::Bool(*b),
         Val::Str(s) => V::Str(Rc::from(s.as_str())),
         Val::Null => V::Null,
@@ -1766,6 +1772,7 @@ pub fn sql_value(name: &str, a: &[crate::script::Val]) -> EsResult<crate::script
     Ok(match sql::call(name, &a)? {
         V::Null => Val::Null,
         V::Bool(b) => Val::Bool(b),
+        V::Int(x) => Val::Int(x),
         v => match as_f64(&v) {
             Some(x) => Val::Num(x),
             None => Val::Str(v.text()?),

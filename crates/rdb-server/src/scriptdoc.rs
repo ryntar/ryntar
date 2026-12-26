@@ -146,7 +146,7 @@ impl SegCols {
         }
         if let Some(rf) = ctx.runtime_field(name) {
             let ty = runtime_type(&rf.typ);
-            let (dv, multi) = rf.column(ctx, st)?;
+            let (dv, multi) = rf.column(st, ctx)?;
             return Ok((Col::Values(SegDoc::kind(&ty), dv, Some(multi)), classes(&ty)));
         }
         let Some(f) = ctx.mapping.get(name).filter(|f| !crate::aggs::scripts::is_computed(f)) else {
@@ -595,13 +595,7 @@ impl Bound {
             at,
             seg,
         };
-        if let (true, V::Map(m)) = (in_params(&out.prog), &params) {
-            m.borrow_mut().insert("doc", out.doc.clone());
-            m.borrow_mut().insert("_doc", out.doc.clone());
-            // (of the fields the mapping stores: there are none)
-            m.borrow_mut()
-                .insert("_fields", V::from_json(&J::Object(Default::default())));
-        }
+        out.also_in(&params);
         out.set(out.prog.name("params"), params);
         out.set(out.prog.name("doc"), out.doc.clone());
         out.set(out.score, V::Num(0.0));
@@ -629,6 +623,33 @@ impl Bound {
                 self.vars.push((name, v));
                 self.plan = None;
             }
+        }
+    }
+
+    /// The parameters for the runs that follow.
+    pub fn set_params(&mut self, params: V) {
+        let name = self.prog.name("params");
+        let same = |v: &V| matches!((v, &params), (V::Map(a), V::Map(b)) if a.ptr() == b.ptr());
+        if self.vars.iter().any(|v| Some(v.0) == name && same(&v.1)) {
+            return;
+        }
+        if let Some(source) = &mut self.source {
+            *source = params.clone();
+        }
+        self.also_in(&params);
+        self.set(name, params);
+        // (the values in them are part of it)
+        self.plan = None;
+    }
+
+    /// Gives the parameters of a script that reads the documents through them what it reads there.
+    fn also_in(&self, params: &V) {
+        if let (true, V::Map(m)) = (in_params(&self.prog), params) {
+            let mut m = m.borrow_mut();
+            m.insert("doc", self.doc.clone());
+            m.insert("_doc", self.doc.clone());
+            // (of the fields the mapping stores: there are none)
+            m.insert("_fields", V::from_json(&J::Object(Default::default())));
         }
     }
 

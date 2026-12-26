@@ -318,6 +318,30 @@ fn add(s: &mut Bytes, ele: &[u8]) -> i32 {
     }
 }
 
+/// A register of a HLL; None when it is broken before that.
+fn register(s: &[u8], index: usize) -> Option<u8> {
+    if s[4] == DENSE {
+        return Some(dense_get(&s[HDR..], index));
+    }
+    let (mut first, mut p) = (0usize, HDR);
+    while p < s.len() {
+        let b = s[p];
+        let (span, v, oplen) = if is_zero(b) {
+            (zero_len(b), 0, 1)
+        } else if is_xzero(b) {
+            (xzero_len(s, p), 0, 2)
+        } else {
+            (val_len(b), val_value(b), 1)
+        };
+        first += span;
+        if index < first {
+            return Some(v);
+        }
+        p += oplen;
+    }
+    None
+}
+
 /// max[i] = max(max[i], the registers of `s`); Err when broken.
 fn merge(max: &mut [u8], s: &[u8]) -> Result<(), ()> {
     if s[4] == DENSE {
@@ -452,6 +476,27 @@ fn hll_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<(&'c mut Bytes, bool), Repl
 }
 
 pub fn pfadd(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    // (look first: elements that raise no register are no write)
+    if let Some(Value::Str(s)) = c.peek(&a[1]).map(|e| &*e.val) {
+        if let Err(e) = check(s) {
+            return e;
+        }
+        let mut raises = false;
+        for e in &a[2..] {
+            let (i, n) = pat_len(e);
+            match register(s, i) {
+                None => return invalid(),
+                Some(had) if n > had => {
+                    raises = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        if !raises {
+            return Reply::Int(0);
+        }
+    }
     let (s, created) = match hll_mut(c, &a[1]) {
         Ok(x) => x,
         Err(e) => return e,

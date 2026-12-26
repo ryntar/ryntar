@@ -110,10 +110,10 @@ pub fn unmap(name: &str, r: Reply) -> Reply {
 }
 
 /// Keys and keys with an expiry of every database that has keys (`INFO keyspace`).
-pub fn counts(kv: &crate::Kv) -> Vec<(u32, usize, usize)> {
+/// `held`: every shard is locked already.
+pub fn counts(kv: &crate::Kv, held: Option<&mut crate::db::Locked>) -> Vec<(u32, usize, usize)> {
     let mut c = [(0usize, 0usize); COUNT as usize];
-    for i in 0..crate::db::SHARDS {
-        let g = kv.db.shard(i);
+    kv.db.each(held, |g| {
         for (db, n) in c.iter_mut().enumerate() {
             let x = g.keys_of(db as u32);
             (n.0, n.1) = (n.0 + x.0, n.1 + x.1);
@@ -121,7 +121,7 @@ pub fn counts(kv: &crate::Kv) -> Vec<(u32, usize, usize)> {
                 break;
             }
         }
-    }
+    });
     (0..COUNT)
         .filter(|&i| c[i as usize].0 > 0)
         .map(|i| (i, c[i as usize].0, c[i as usize].1))

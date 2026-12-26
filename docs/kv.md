@@ -37,9 +37,15 @@ builds it again.
 
 Data lives in `<data dir>/kv`: a journal of write commands (`journal.<n>.resp`) and a snapshot
 (`snapshot.resp`), both in the Redis protocol. The journal is rewritten into a snapshot in the background
-once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAOF`. A kill -9 under load
+once it passes 64 MB and twice the size of the last snapshot, or on `BGREWRITEAOF`. Commands go on meanwhile: the
+names of the keys are copied in 1024 parts, each when it is written or before a key of it changes. A kill -9 under load
 loses nothing that was acknowledged in `always` mode, and at most about a second in `everysec`
 (`scripts/kv-kill.py` checks both).
+
+A replica that has to take all keys of its primary keeps the files of its last whole copy until the new keys are on disk:
+the journal that goes with these is called `journal.<n>.new` until then, and a start without their snapshot removes
+it. Meanwhile `SAVE`, `BGSAVE` and `BGREWRITEAOF` are errors there. In memory it has the keys already, and `INFO
+replication` says so: it can become the primary, and takes writes once they are on disk.
 
 Streams longer than 64 MB of entries keep the older entries in segment files under `<data dir>/kv/streams`
 and only their ids in memory (28 bytes an entry), so a stream may be larger than memory; reads of old
@@ -105,7 +111,7 @@ More shards on a running cluster: `PUT /_kv/_shards {"count": N}` (admin; N larg
 nodes that join, or a replica of the shard with the most nodes (it drops its keys first); then the leader moves
 slots to them a range of at most 256 at a time until the slots are split evenly. While a range is copied
 (`DUMP`/`RESTORE` with time to live, from primary to primary) writes to it answer `TRYAGAIN`, which Redis
-Cluster clients retry and the proxy retries itself; reads go on. Once the range is copied its new owner is
+Cluster clients retry and the proxy and the HTTP API retry themselves, for some seconds; reads go on. Once the range is copied its new owner is
 written to the cluster state, and the old shard deletes the keys when it knows. `GET /_kv/_shards` shows the
 shards, their nodes and slots, `target` and `balanced`.
 
@@ -120,7 +126,8 @@ client of their own, so blocking pops, `WATCH` and `MULTI` keep their meaning (a
 slot of its first key, and what it watches has to be in that slot too: `CROSSSLOT` otherwise. When the slot moved
 since `WATCH`, `EXEC` answers nil); `MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS` and `TOUCH` with keys of several shards
 are split and their replies put together (not atomic, as in other Redis proxies); `FLUSHALL`, `FLUSHDB`,
-`SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `SCAN`,
+`SCRIPT LOAD` and `FUNCTION LOAD` go to every primary, `DBSIZE` and `KEYS` add up the shards. `WAIT` asks the shards
+the client wrote to through this connection and answers with the fewest replicas any of them has. `SCAN`,
 `RANDOMKEY` and `FT.*` are refused there: use a cluster client or a node of a shard.
 `SORT` with `BY` or `GET` patterns that may lead to other slots is refused, as in Redis Cluster.
 
@@ -166,7 +173,9 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   notifications (`notify-keyspace-events`, expiry and eviction events included).
 - **Bitmaps, HyperLogLog, geo:** `SETBIT GETBIT BITCOUNT BITPOS BITOP BITFIELD BITFIELD_RO`, `PFADD PFCOUNT
   PFMERGE`, `GEOADD GEOHASH GEOPOS GEODIST GEORADIUS GEORADIUSBYMEMBER (and _RO) GEOSEARCH GEOSEARCHSTORE`
-- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua); the name of a library has at most 64 KB
+- **Scripts:** `EVAL EVALSHA SCRIPT FUNCTION FCALL` and their `_RO` forms (Lua); the name of a library has at most 64 KB. A
+  node of 1.3.2 or older reads the code of a library as text: bytes that are not UTF-8 are replaced there, as long as a
+  cluster is updated node by node, and after a return to such a version
 - **Databases and copies of values:** `SELECT 0..15 MOVE SWAPDB COPY ... DB`, `DUMP RESTORE`, `SORT SORT_RO`
 - **JSON:** the `JSON.*` commands of RedisJSON, with JSONPath and the legacy paths
 - **Search:** `FT.CREATE SEARCH AGGREGATE INFO DROPINDEX ALTER TAGVALS _LIST` of RediSearch 2.10 (dialect 1, TFIDF
@@ -183,8 +192,10 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A value, the result of a script and the matches of a JSON path take at most 512 MB each, and so does a reply: a
   quarter of the memory of the server when that is less. The replies of one `EXEC` share this limit. `XREAD`,
   `XREADGROUP` and `XAUTOCLAIM` return the entries that fit, one at least, as with a smaller `COUNT`.
-- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`.
-- An index of `FT.CREATE` has at most 1024 fields, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
+- A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
+  transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
+  itself, after the shard ran the rest.
+- An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
   the like) has at most 200 of `? * + - ( )`.
@@ -195,11 +206,10 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - `HSCAN` and `SSCAN` return about `COUNT` members of a large value per call, with a cursor; `ZSCAN` returns a
   whole sorted set at once, whatever `COUNT` says.
 - A subscriber that does not read loses its connection once 32 MB wait for it. Publishers never wait for subscribers.
-- A transaction runs in one piece, except around `INFO`, `CONFIG`, `SCRIPT`, `FUNCTION`, `MEMORY` and `DBSIZE`: the
-  commands before and after one of these are two pieces.
 - When the journal cannot be written (a full disk), writes are answered with `MISCONF Errors writing to the AOF file`
   until it can be written again; reads go on.
-- `EXEC` runs its commands in one piece: no other client sees a part of them.
+- `EXEC` runs its commands in one piece, whatever they are: no other client sees a part of them, and the journal has all
+  of them or none. `BGSAVE` and `BGREWRITEAOF` in a transaction begin after it (`... scheduled`), as in Redis.
 
 ### The test suite of Redis
 
@@ -241,12 +251,16 @@ A key is the `_id` of its document, which may have 512 bytes: hashes with longer
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks
 through the hashes and the documents once the queue is empty. Deleted hashes that nothing would find that way have to stay in
 the queue; while it is full of them, commands that take memory get `OOM command not allowed: too many deleted hashes still
-have to leave their indexes, try again later.`
+have to leave their indexes, try again later.` Once a minute the store notes up to when all changes are in the index, and
+the replicas get that: a new primary begins there, however long the index took nothing. When slots move to another shard,
+that shard is told of the changes that still waited here.
 
 **A stream into an index.** A sink reads a stream with a consumer group and bulk-indexes its entries; an
 entry is acknowledged once its document is in, so a crash between the two sends it again under the same id.
-An entry the index will never take goes to the stream `<stream>:failed:<sink>` (the last 10,000 or so) with `sink`,
-`id`, `error` and its fields, and the sink goes on; while the index is busy, away, closed or blocked for writes the entries wait.
+An entry the index will never take goes to the stream `{<stream>}:failed:<sink>` (the last 10,000 or so) with `sink`,
+`id`, `error` and its fields, and the sink goes on (a name with a hash tag `{...}` gets no braces, and one with braces
+that are no tag gets a tag of the same slot before it). An entry of more than 100 MB, or about a sixth of the memory, is
+not tried: it goes there without its fields, which stay in the stream; while the index is busy, away, closed or blocked for writes the entries wait.
 An entry with a single field `doc` holding a JSON object becomes that object; otherwise the fields are the
 document.
 

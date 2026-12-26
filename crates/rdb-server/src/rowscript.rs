@@ -470,6 +470,7 @@ impl BucketRun<'_> {
 fn of_old(v: Val) -> V {
     match v {
         Val::Num(x) => V::Num(x),
+        Val::Int(x) => V::Int(x),
         Val::Bool(b) => V::Bool(b),
         Val::Str(s) => V::str(s),
         Val::Null => V::Null,

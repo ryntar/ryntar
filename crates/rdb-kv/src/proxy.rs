@@ -105,15 +105,25 @@ impl Up {
     fn read_values(&mut self, n: usize, gone: &dyn Fn() -> bool) -> io::Result<Vec<Vec<u8>>> {
         let mut out = Vec::with_capacity(n);
         let mut tmp = [0u8; 16 << 10];
+        // (what was taken goes at once: there may be very many of them in the buffer)
+        let mut taken = 0;
         while out.len() < n {
-            if let Some(l) = self.scan.end(&self.buf) {
+            if let Some(l) = self.scan.end(&self.buf[taken..]) {
                 // (a long one is not there twice)
-                out.push(match l == self.buf.len() {
+                let v: Vec<u8> = match taken == 0 && l == self.buf.len() {
                     true => std::mem::take(&mut self.buf),
-                    false => self.buf.drain(..l).collect(),
-                });
+                    false => {
+                        taken += l;
+                        self.buf[taken - l..taken].to_vec()
+                    }
+                };
+                // (a message that nobody asked for is the reply to no command)
+                if v.first() != Some(&b'>') {
+                    out.push(v);
+                }
                 continue;
             }
+            self.buf.drain(..std::mem::take(&mut taken));
             let r = match self.s.read(&mut tmp) {
                 Ok(r) => r,
                 Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
@@ -130,7 +140,62 @@ impl Up {
             }
             self.buf.extend_from_slice(&tmp[..r]);
         }
+        self.buf.drain(..taken);
         Ok(out)
+    }
+}
+
+/// Writes to a node and takes what it answers meanwhile: one that cannot get rid of its replies reads no more commands.
+struct Talk<'a> {
+    up: &'a mut Up,
+    gone: &'a dyn Fn() -> bool,
+}
+
+impl<'a> Talk<'a> {
+    fn new(up: &'a mut Up, gone: &'a dyn Fn() -> bool) -> io::Result<Talk<'a>> {
+        up.s.set_nonblocking(true)?;
+        Ok(Talk { up, gone })
+    }
+}
+
+impl Drop for Talk<'_> {
+    fn drop(&mut self) {
+        let _ = self.up.s.set_nonblocking(false);
+    }
+}
+
+impl Write for Talk<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let mut tmp = [0u8; 16 << 10];
+        loop {
+            match self.up.s.write(b) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                r => return r,
+            }
+            loop {
+                match self.up.s.read(&mut tmp) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => self.up.buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if (self.gone)() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let mut p = libc::pollfd {
+                fd: self.up.s.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one descriptor, open as long as the stream.
+            unsafe { libc::poll(&mut p, 1, 250) };
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -251,19 +316,18 @@ impl Upstreams {
             }
             false
         };
+        let gone = || gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away();
         let r = (|| {
             let up = self.conn(kv, addr, v3)?;
             // (long ones are not in memory once more)
             let bytes: u64 = cmds.iter().map(|c| crate::repl::encoded_len(c)).sum();
-            let mut w = io::BufWriter::with_capacity(bytes.min(64 << 10) as usize, &mut up.s);
+            let mut w = io::BufWriter::with_capacity(bytes.min(64 << 10) as usize, Talk::new(up, &gone)?);
             for c in cmds {
                 crate::resp::write_cmd(&mut w, c)?;
             }
             w.flush()?;
             drop(w);
-            up.read_values(cmds.len(), &|| {
-                gone() || kv.stop.load(std::sync::atomic::Ordering::Relaxed) || away()
-            })
+            up.read_values(cmds.len(), &gone)
         })();
         if r.is_err() {
             // (a broken connection is made again by the next command)
@@ -272,13 +336,38 @@ impl Upstreams {
         r
     }
 
+    /// The nodes there are connections to.
+    pub fn addrs(&self) -> Vec<String> {
+        self.conns.keys().cloned().collect()
+    }
+
     /// `UNWATCH` on every connection there is, unless the client is `gone`.
     pub fn unwatch(&mut self, kv: &crate::Kv, gone: &dyn Fn() -> bool) {
-        let addrs: Vec<String> = self.conns.keys().cloned().collect();
-        for a in addrs {
+        for a in self.addrs() {
             let _ = self.call_for(kv, &a, self.v3, &[vec![b"UNWATCH".to_vec()]], gone);
         }
     }
+}
+
+/// The reply `raw` of an `EXEC` with more elements among its own: `own` has the place of each in the transaction. None: it
+/// is no array, the transaction did not run.
+pub fn with_own(raw: &[u8], own: impl ExactSizeIterator<Item = (usize, Vec<u8>)>) -> Option<Vec<u8>> {
+    let head = raw.iter().position(|&c| c == b'\n')? + 1;
+    let n = std::str::from_utf8(raw.strip_prefix(b"*")?.get(..head - 1)?);
+    let n: usize = n.ok()?.trim().parse().ok()?;
+    let mut out = format!("*{}\r\n", n + own.len()).into_bytes();
+    let (mut at, mut place) = (head, 0);
+    for (to, v) in own {
+        while place < to && at < raw.len() {
+            let l = value_len(&raw[at..])?;
+            out.extend_from_slice(&raw[at..at + l]);
+            (at, place) = (at + l, place + 1);
+        }
+        out.extend_from_slice(&v);
+        place += 1;
+    }
+    out.extend_from_slice(&raw[at..]);
+    Some(out)
 }
 
 /// The primaries of all shards.
@@ -296,7 +385,7 @@ pub fn err(e: impl std::fmt::Display) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reply, value_len, Reply};
+    use super::{reply, value_len, with_own, Reply};
 
     #[test]
     fn replies_are_read_back() {
@@ -312,6 +401,23 @@ mod tests {
         crate::resp::write(&mut b, &r, false);
         assert_eq!(format!("{:?}", reply(&b)), format!("{:?}", Some(r)));
         assert!(reply(b"$5\r\nab\r\n").is_none());
+    }
+
+    #[test]
+    fn own_replies_take_their_places() {
+        let of = |raw: &[u8], own: &[usize]| {
+            let own: Vec<_> = own.iter().map(|i| (*i, format!("+{i}\r\n").into_bytes())).collect();
+            with_own(raw, own.into_iter()).map(|v| String::from_utf8(v).unwrap())
+        };
+        assert_eq!(
+            of(b"*2\r\n:1\r\n$1\r\nx\r\n", &[0, 2]).unwrap(),
+            "*4\r\n+0\r\n:1\r\n+2\r\n$1\r\nx\r\n"
+        );
+        assert_eq!(of(b"*1\r\n:1\r\n", &[1, 2]).unwrap(), "*3\r\n:1\r\n+1\r\n+2\r\n");
+        assert_eq!(of(b"*0\r\n", &[0]).unwrap(), "*1\r\n+0\r\n");
+        for no in [&b"*-1\r\n"[..], b"-ERR no\r\n", b"_\r\n"] {
+            assert!(of(no, &[0]).is_none());
+        }
     }
 
     #[test]

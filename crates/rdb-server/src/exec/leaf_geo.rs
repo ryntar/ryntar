@@ -779,6 +779,7 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             left,
             bottom,
             right,
+            boost,
             ..
         } => match ctx.mapping.get(field) {
             // (an error, if the query does not say otherwise)
@@ -793,7 +794,7 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
                         right: *right,
                     },
                     Mode::Any,
-                    1.0,
+                    *boost,
                 ),
                 None => Ok(None),
             },
@@ -830,27 +831,32 @@ pub(crate) fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
             lon,
             meters,
             relation,
+            boost,
             ..
         } => match ctx.mapping.get(field) {
             None => Ok(None),
             Some(_) => match point_field(field) {
-                Some(_) if relation == "contains" => none(1.0),
-                Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), mode_of(relation), 1.0),
+                Some(_) if relation == "contains" => none(*boost),
+                Some(f) => leaf(f.col, Pred::circle(*lat, *lon, *meters), mode_of(relation), *boost),
                 None => Ok(None),
             },
         },
         Q::GeoShape {
-            field, rings, relation, ..
+            field,
+            rings,
+            relation,
+            boost,
+            ..
         } => match ctx.mapping.get(field) {
             None => Ok(None),
             Some(_) => match point_field(field) {
-                Some(_) if rings.is_unsupported(relation) => Ok(None),
+                Some(_) if rings.refused(relation).is_some() => Ok(None),
                 // only a query that is one point can be contained by points
                 Some(_) if relation == "contains" => match rings.point() {
                     Some(_) => Ok(None),
-                    None => none(1.0),
+                    None => none(*boost),
                 },
-                Some(f) => leaf(f.col, Pred::shape(rings), mode_of(relation), 1.0),
+                Some(f) => leaf(f.col, Pred::shape(rings), mode_of(relation), *boost),
                 None => Ok(None),
             },
         },

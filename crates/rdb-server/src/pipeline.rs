@@ -497,7 +497,9 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             format!("Validation Failed: 1: No aggregation found for path [{path}];"),
         )
     };
-    let (first, rest) = path.split_once('>').ok_or_else(|| {
+    // (`agg._count`: the metric is what stands after the last point)
+    let short = || path.rsplit_once('.').filter(|(a, m)| !a.is_empty() && !m.is_empty());
+    let (first, rest) = path.split_once('>').or_else(short).ok_or_else(|| {
         EsError::illegal(format!(
             "buckets_path must reference a multi-bucket aggregation and a metric in it (agg>metric), got [{path}]"
         ))
