@@ -1625,6 +1625,12 @@ fn sequence(
     if stages.len() < 2 {
         return Err(p.fail("mismatched input"));
     }
+    // (Elasticsearch fails there: "Expected timestamp as a Timestamp but got class java.lang.Long")
+    if p.fields.get(ts).is_some_and(|f| !f.date) {
+        return Err(EsError::illegal(format!(
+            "a sequence of events needs a timestamp that is a date, [{ts}] is not"
+        )));
+    }
     let width = stages[0].1.len();
     if stages.iter().chain(until.iter()).any(|s| s.1.len() != width) {
         return Err(EsError::unsupported(

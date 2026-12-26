@@ -3115,10 +3115,11 @@ fn constant(e: E) -> E {
 
 /// [`folded`] for all of an expression.
 fn fold(e: E) -> E {
-    match e.over(&mut |x| Some(fold(x.clone()))) {
-        Some(x) => folded(x),
-        None => e,
+    // (each part is made once: a copy of all below at every step takes the square of the length)
+    fn of(e: &E) -> Option<E> {
+        e.over(&mut of).map(folded)
     }
+    of(&e).unwrap_or(e)
 }
 
 /// How an index has the values of a field that it can search: conditions Elasticsearch gives to the index compare what is

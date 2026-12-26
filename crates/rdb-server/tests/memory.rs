@@ -2735,6 +2735,8 @@ const ATTACKS: &[Attack] = &[
     // --- EQL
     ("long sequences", |t| {
         let i = t.ix();
+        let date = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}}}});
+        t.ok("PUT", &format!("/{i}"), date);
         t.docs(
             &i,
             (0..2500).map(|i| json!({"@timestamp": 1_700_000_000_000u64 + i, "l": vec![1; 200]})),

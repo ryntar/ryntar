@@ -770,6 +770,38 @@ fn field_capabilities_without_empty_fields() {
     assert_eq!(f["o.y"]["long"]["indices"], json!(["ie2"]), "{f}");
 }
 
+/// Events are found in the order of a timestamp that is a number, but a sequence needs a date (Elasticsearch 9.5.7 fails
+/// there, too).
+#[test]
+fn events_by_a_timestamp_that_is_a_number() {
+    let s = crate::oracle::server();
+    for i in 1..=3 {
+        let doc = json!({"@timestamp": 4 - i, "s": i}).to_string();
+        let r = s.handle(&crate::oracle::request("PUT", &format!("/e/_doc/{i}"), &doc));
+        assert_eq!(r.status, 201);
+    }
+    s.handle(&crate::oracle::request("POST", "/e/_refresh", ""));
+    let ask = |q: &str| {
+        let r = s.handle(&crate::oracle::request(
+            "POST",
+            "/e/_eql/search",
+            &json!({"query": q}).to_string(),
+        ));
+        (r.status, serde_json::from_slice::<J>(&r.body).unwrap())
+    };
+    let (status, r) = ask("any where true");
+    let ids: Vec<&str> = (r["hits"]["events"].as_array().unwrap().iter())
+        .filter_map(|e| e["_id"].as_str())
+        .collect();
+    assert_eq!((status, ids), (200, vec!["3", "2", "1"]));
+    let (status, r) = ask("sequence [any where s == 3] [any where s == 1]");
+    let why = r["error"]["reason"].as_str().unwrap_or("");
+    assert!(
+        status == 400 && why.contains("a timestamp that is a date"),
+        "{status} {r}"
+    );
+}
+
 #[test]
 fn a_sort_has_its_format() {
     let s = with_docs();

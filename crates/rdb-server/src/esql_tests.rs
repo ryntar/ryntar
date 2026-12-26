@@ -979,7 +979,7 @@ fn an_index_that_is_not_there() {
         let v: J = serde_json::from_slice(&r.body).unwrap();
         (r.status, v["error"]["reason"].as_str().unwrap_or("").to_string())
     };
-    assert_eq!(ask("PUT", "/pub1/_doc/1?refresh=true", r#"{"a":1}"#).0, 201);
+    assert_eq!(ask("PUT", "/pub1/_doc/1", r#"{"a":1}"#).0, 201);
     for (from, status, why) in [
         ("nothere", 400, "Unknown index [nothere]"),
         ("nothere,gone", 400, "Unknown index [nothere,gone]"),
@@ -991,6 +991,23 @@ fn an_index_that_is_not_there() {
         let (st, reason) = ask("POST", "/_query", &json!({"query": format!("FROM {from}")}).to_string());
         assert_eq!((st, &*reason), (status, why), "{from}");
     }
+}
+
+/// Columns made of a long expression are planned in the time of its length, not of its square.
+#[test]
+fn columns_of_a_long_expression() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /few/_doc/1?refresh=true", r#"{"n":1}"#);
+    let sum = vec!["n"; 950].join("+");
+    let evals: Vec<String> = (0..300).map(|i| format!("a{i}=x+x")).collect();
+    let started = std::time::Instant::now();
+    let r = esql(
+        &s,
+        &format!("FROM few | EVAL x={sum} | EVAL {} | KEEP a299", evals.join(",")),
+    );
+    assert_eq!(r, Ok(json!([[1900]])));
+    // (it took 15 s)
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
 }
 
 /// The rows of a condition where Elasticsearch gives it to its index, and where it is worked out for every row.
