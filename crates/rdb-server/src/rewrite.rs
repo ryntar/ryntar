@@ -191,6 +191,7 @@ fn is_leaf(query: &str) -> bool {
             | "combined_fields"
             | "query_string"
             | "simple_query_string"
+            | "kql"
             | "intervals"
             | "span_term"
             | "geo_distance"

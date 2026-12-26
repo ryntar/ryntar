@@ -64,6 +64,8 @@ pub enum Node {
         hi: Option<(String, bool)>,
     },
     Exists(Arc<str>),
+    /// a query of its own language
+    Kql(crate::kql::Shared),
     MatchAll,
     MatchNone,
     /// several words in a row with no operator between them: one text for the analyzer, a clause for each word
@@ -127,6 +129,7 @@ impl Node {
                 })
                 .sum(),
             Node::Boost(x, _) => x.bytes(),
+            Node::Kql(k) => k.bytes(),
             Node::Exists(_) | Node::MatchAll | Node::MatchNone => 0,
         }
     }
@@ -382,6 +385,8 @@ impl Opts {
             Ok(if n < 0 { or } else { n })
         };
         flag("analyze_wildcard")?;
+        crate::query::rewrite_method(p.get("rewrite"))?;
+        crate::query::rewrite_method(p.get("fuzzy_rewrite"))?;
         flag("allow_leading_wildcard")?;
         flag("enable_position_increments")?;
         flag("escape")?;
@@ -428,7 +433,7 @@ fn query_text<'a>(name: &str, p: &'a J) -> EsResult<&'a str> {
 }
 
 /// Lucene's `QueryParser.escape`: the text stands for itself, without operators.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
         if "\\+-!():^[]\"{}~*?|&/".contains(c) {
@@ -500,6 +505,17 @@ pub fn parse_query_string(p: &J) -> EsResult<Q> {
     Ok(Q::QueryString {
         ast: Arc::new(node),
         opts,
+    })
+}
+
+/// A `kql` query: it goes the way of these until it is expanded.
+pub(crate) fn of_kql(q: crate::kql::Kql, boost: f32) -> EsResult<Q> {
+    let mut opts = Opts::parse("query_string", &json!({"query": ""}))?;
+    opts.boost = boost;
+    opts.lenient = false;
+    Ok(Q::QueryString {
+        ast: Arc::new(Node::Kql(Arc::new(q))),
+        opts: Arc::new(opts),
     })
 }
 
@@ -922,7 +938,11 @@ impl Classic {
             let node = if text == "*" {
                 match &f {
                     Some(name) if &**name != "*" => Node::Exists(name.clone()),
-                    _ => Node::MatchAll,
+                    Some(_) => Node::MatchAll,
+                    None => Node::Wildcard {
+                        field: None,
+                        pattern: text,
+                    },
                 }
             } else if text.ends_with('*') && !text.ends_with("\\*") && !text[..text.len() - 1].contains(['*', '?']) {
                 Node::Prefix {
@@ -1229,8 +1249,9 @@ impl Simple {
 const EXISTS: &str = "_exists_";
 
 /// Whether a field takes part in a pattern of fields: values that queries can address by term.
-fn searchable(f: &FieldDef) -> bool {
+pub(crate) fn searchable(f: &FieldDef) -> bool {
     f.shingle == 0
+        && !(f.ty.is_text() && crate::ip::disabled(f, "index"))
         && (f.ty.is_text()
             || f.ty.is_keyword_column()
             || f.ty.is_numeric()
@@ -1314,7 +1335,8 @@ impl<'a> Expander<'a> {
         let mut add = |pattern: &str, boost: f32| {
             crate::util::in_time();
             for f in mapping.matching(pattern) {
-                if !searchable(f) && pattern.contains('*') {
+                let hidden = f.ty.is_text() && crate::ip::disabled(f, "index");
+                if !searchable(f) && pattern.contains('*') || hidden {
                     continue;
                 }
                 // (named by several patterns: once, with the boosts multiplied)
@@ -1745,8 +1767,31 @@ impl<'a> Expander<'a> {
         }
         let o = self.opts;
         Ok(match n {
+            // (`*` in named fields: the documents that have one of them)
+            Node::Wildcard { field: None, pattern } if pattern == "*" => {
+                if o.simple || o.fields.iter().any(|(f, _)| f.contains('*')) {
+                    return Ok(Some(Out::of(Q::MatchAll(1.0))));
+                }
+                let fields = self.fields(&None)?;
+                self.count(fields.len())?;
+                let one = |(f, b): &(&FieldDef, f32)| Q::Exists {
+                    field: f.path.clone(),
+                    boost: *b,
+                };
+                let mut queries: Vec<Q> = fields.iter().map(one).collect();
+                Some(Out::of(match queries.len() {
+                    0 => Q::MatchNone,
+                    1 => queries.swap_remove(0),
+                    _ => Q::DisMax {
+                        queries,
+                        tie: o.tie_breaker.unwrap_or(0.0),
+                        boost: 1.0,
+                    },
+                }))
+            }
             Node::MatchAll => Some(Out::of(Q::MatchAll(1.0))),
             Node::MatchNone => Some(Out::of(Q::MatchNone)),
+            Node::Kql(k) => Some(Out::of(k.expand(self.mapping)?)),
             Node::Exists(field) => {
                 let fields = self.mapping.matching(field);
                 let n = fields.len();
@@ -2258,7 +2303,12 @@ mod tests {
                 pattern: r"a\*b*".into()
             }
         );
-        assert_eq!(qs("*").unwrap(), Node::MatchAll);
+        // (which documents have any of the fields: those are known later)
+        let any = Node::Wildcard {
+            field: None,
+            pattern: "*".into(),
+        };
+        assert_eq!(qs("*").unwrap(), any);
         assert_eq!(qs("*:*").unwrap(), Node::MatchAll);
         assert_eq!(qs("title:*").unwrap(), Node::Exists("title".into()));
         assert_eq!(classic("_exists_:\"title\"", false), classic("title:*", false));

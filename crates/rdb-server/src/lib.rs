@@ -135,6 +135,7 @@ mod journal;
 mod journal_tests;
 mod jsheap;
 mod jsonin;
+mod kql;
 mod kstem;
 mod kuromoji;
 mod kvglue;

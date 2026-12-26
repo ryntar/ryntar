@@ -2471,6 +2471,8 @@ fn search_shard(
     ctx.next_segment();
     if t.snap.segs.is_empty() {
         ctx.build_check(&req.query)?;
+    } else {
+        ctx.own_check(&req.query, false)?;
     }
     check_sorts(&ctx, specs)?;
     if let Some(c) = &req.collapse {

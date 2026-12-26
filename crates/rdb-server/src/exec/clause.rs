@@ -28,7 +28,7 @@ use super::leaf_text::TextTermLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
-use crate::query::{parse_msm, range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
+use crate::query::{range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use rdb_common::sync::Arc;
 use rdb_engine::scan::Pred;
@@ -402,12 +402,6 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             let [alt] = alts.as_slice() else { return several() };
             let [term] = alt.as_slice() else { return several() };
             let tf = st.seg.text_field(f, &ctx.index.analyzers)?;
-            if !*and {
-                // (an invalid value fails as in the legacy evaluation)
-                if let Some(m) = msm {
-                    parse_msm(m, 1)?;
-                }
-            }
             Box::new(TextTermLeaf::new(tf, term, rows)?)
         }
         // `match_phrase` and `match_phrase_prefix` over a text field, nothing scored: the phrase scorer's rows

@@ -759,7 +759,11 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
             let x: f64 = s
                 .trim()
                 .parse()
-                .map_err(|_| EsError::illegal(format!("failed to parse fuzziness [{s}]")))?;
+                .map_err(|_| EsError::illegal(format!("fuzziness cannot be [{s}].")))?;
+            if x.fract() != 0.0 {
+                let why = format!("fuzziness needs to be one of 0.0, 1.0 or 2.0 but was {x}");
+                return Err(EsError::illegal(why));
+            }
             edits(x, s)
         }
         Some(J::Number(n)) => edits(n.as_f64().unwrap_or(f64::NAN), n),
@@ -773,7 +777,7 @@ fn analyzer_name(f: &FieldDef) -> &str {
 }
 
 /// The kind of a value as the parser of Elasticsearch names it.
-fn token_name(v: &J) -> &'static str {
+pub(crate) fn token_name(v: &J) -> &'static str {
     match v {
         J::Number(_) => "VALUE_NUMBER",
         J::String(_) => "VALUE_STRING",
@@ -814,6 +818,36 @@ pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i
             Err(EsError::parsing(why).at_value(key))
         }
     }
+}
+
+/// Refuses a way of making queries of many terms that there is not. (The ones there are find the same documents.)
+pub(crate) fn rewrite_method(v: Option<&J>) -> EsResult<()> {
+    let Some(name) = v.filter(|v| !v.is_null()).map(json_text) else {
+        return Ok(());
+    };
+    let top = ["top_terms_", "top_terms_boost_", "top_terms_blended_freqs_"];
+    let known = matches!(
+        name.as_str(),
+        "constant_score" | "constant_score_blended" | "constant_score_boolean" | "scoring_boolean"
+    ) || (top.iter().filter_map(|t| name.strip_prefix(t))).any(|n| n.parse::<i32>().is_ok());
+    if known {
+        return Ok(());
+    }
+    Err(unmade(format!("Failed to parse rewrite_method [{name}]")))
+}
+
+/// What a shard cannot make a query of.
+fn unmade(why: String) -> EsError {
+    let mut e = EsError::new(400, "query_shard_exception", format!("failed to create query: {why}"));
+    e.extra
+        .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
+    e
+}
+
+pub(crate) fn no_ranges(field: &str, typ: &str) -> EsError {
+    unmade(format!(
+        "Field [{field}] of type [{typ}] does not support range queries"
+    ))
 }
 
 /// `max_expansions` and `prefix_length` of a query that may be fuzzy. (Lucene keeps as many terms of a fuzzy one as a
@@ -1026,6 +1060,7 @@ const QUERY_NAMES: &[&str] = &[
     "ids",
     "intervals",
     "knn",
+    "kql",
     "match",
     "match_all",
     "match_bool_prefix",
@@ -1163,6 +1198,7 @@ fn transpositions(name: &str, opts: &J) -> EsResult<bool> {
 }
 
 fn tolerant(name: &str, q: Q, lenient: bool, opts: &J) -> EsResult<Q> {
+    let q = index_name_query(q);
     let zero_terms_all = match opts.get("zero_terms_query").map(json_text) {
         Some(z) if z.eq_ignore_ascii_case("all") => true,
         Some(z) if !z.eq_ignore_ascii_case("none") => {
@@ -1318,6 +1354,13 @@ fn index_name_query(q: Q) -> Q {
     match q {
         Q::Term { field, value, boost } if field == "_index" => Q::IndexName {
             names: IndexNames::new(std::iter::once(value_text(&value))),
+            pattern: None,
+            boost,
+        },
+        Q::Match {
+            field, query, boost, ..
+        } if field == "_index" => Q::IndexName {
+            names: IndexNames::new(std::iter::once(query)),
             pattern: None,
             boost,
         },
@@ -1861,6 +1904,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (field, p) = single_field(name, body)?;
             if let J::Object(m) = p {
                 only(name, m, &["value", "boost", "case_insensitive", "rewrite", "_name"])?;
+                rewrite_method(m.get("rewrite"))?;
             }
             let value = match p {
                 J::Object(m) => match m.get("value") {
@@ -1889,6 +1933,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "wildcard" | "regexp" => {
             let (field, p) = single_field(name, body)?;
+            rewrite_method(p.get("rewrite"))?;
             if let J::Object(m) = p {
                 if name == "wildcard" {
                     only(
@@ -1973,6 +2018,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .ok_or_else(|| EsError::illegal("query value cannot be null"))?,
                 v => json_text(v),
             };
+            rewrite_method(p.get("rewrite"))?;
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
             let fuzz = match p.get("fuzziness") {
                 None => Fuzz::AUTO,
@@ -2069,6 +2115,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
             }
             let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
+            rewrite_method(p.get("fuzzy_rewrite"))?;
             match p {
                 J::Object(m) => tolerant(
                     name,
@@ -2650,6 +2697,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         // ES queries that the server knows but does not execute
         "query_string" => crate::querystring::parse_query_string(body)?,
         "simple_query_string" => crate::querystring::parse_simple_query_string(body)?,
+        "kql" => crate::kql::parse(body)?,
         "boosting" => {
             let o = body
                 .as_object()
@@ -3345,7 +3393,8 @@ pub(crate) fn term_pred(f: &FieldDef, value: &J) -> EsResult<Option<Pred>> {
 /// Whether a `term` over the field scores by how rare the value is (BM25 without norms).
 pub(crate) fn scores_as_term(f: &FieldDef) -> bool {
     match f.ty {
-        FType::Keyword { .. } | FType::Version => true,
+        // (what is found by its doc value has no statistics)
+        FType::Keyword { .. } | FType::Version => !crate::ip::disabled(f, "index"),
         FType::Boolean => f.index,
         _ => false,
     }
@@ -3645,6 +3694,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
+            self.searchable(f, q)?;
             if let Some(e) = crate::sparse::refused(f, q) {
                 return Err(e);
             }
@@ -5595,6 +5645,10 @@ impl<'a> ShardCtx<'a> {
                     FType::Range(_) if d.shingle == 0 => self.range_in_fields(d, f, query?),
                     _ => false,
                 };
+                let hidden = d.ty.is_text() && crate::ip::disabled(d, "index");
+                if hidden && f.contains('*') {
+                    continue;
+                }
                 if d.shingle == 0
                     && (d.ty.is_text()
                         || d.ty.is_keyword_column()
@@ -5708,7 +5762,8 @@ impl<'a> ShardCtx<'a> {
         let parts: Vec<Q> = resolved
             .iter()
             .map(|(f, b)| {
-                let values = more.lenient && self.field(f).is_some_and(|f| !f.ty.is_text());
+                let fails = |f: &FieldDef| !f.ty.is_text() || crate::ip::disabled(f, "index");
+                let values = more.lenient && self.field(f).is_some_and(fails);
                 (f.clone(), *b, values)
             })
             .map(|(f, b, values)| {
@@ -5813,9 +5868,86 @@ impl<'a> ShardCtx<'a> {
             .keyword_term_stats(f, value, &|f, v| self.local_keyword_term_stats(f, v))?
             .0)
     }
+    /// Refuses a query that no index of the field can answer.
+    fn searchable(&self, f: &FieldDef, q: &Q) -> EsResult<()> {
+        match q {
+            Q::Range { .. } if matches!(f.ty, FType::GeoPoint | FType::GeoShape) => {
+                Err(no_ranges(&f.path, f.type_name()))
+            }
+            q if f.ty.is_text() && crate::ip::disabled(f, "index") => {
+                let more = match q {
+                    Q::Fuzzy { .. } | Q::Range { .. } => "",
+                    _ => " nor has doc values",
+                };
+                Err(unmade(format!(
+                    "Cannot search on field [{}] since it is not indexed{more}.",
+                    f.path
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses what is wrong with the queries themselves in this index, whatever its documents are. `forgiven`: they are
+    /// within a lenient one, which forgives what a field cannot do, but nothing else.
+    pub(crate) fn own_check(&self, q: &Q, forgiven: bool) -> EsResult<()> {
+        crate::util::paced(1);
+        let forgiven = forgiven || matches!(q, Q::Tolerant { lenient: true, .. });
+        if !forgiven {
+            if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
+                self.searchable(f, q)?;
+            }
+            if let Q::Range { field, .. } = q {
+                if matches!(field.as_str(), "_id" | "_index") {
+                    return Err(no_ranges(field, field));
+                }
+            }
+        }
+        if let Q::Match {
+            msm: Some(least),
+            query,
+            ..
+        } = q
+        {
+            if query.split_whitespace().nth(1).is_some() {
+                parse_msm(least, 2)?;
+            }
+        }
+        let analyzer = match q {
+            Q::Match { analyzer, .. } => Some(("match", analyzer)),
+            Q::MatchPhrase { analyzer, .. } => Some(("match_phrase", analyzer)),
+            Q::MatchPhrasePrefix { analyzer, .. } => Some(("match_phrase_prefix", analyzer)),
+            Q::BoolPrefix { more, .. } => Some(("match_bool_prefix", &more.analyzer)),
+            Q::MultiMatch { more, .. } => Some(("multi_match", &more.analyzer)),
+            _ => None,
+        };
+        if let Some((name, Some(a))) = analyzer {
+            if self.index.analyzers.get(a).is_err() {
+                let why = format!("[{name}] analyzer [{a}] not found");
+                return Err(EsError::new(400, "query_shard_exception", why));
+            }
+        }
+        if let (Q::MultiMatch { fields, more, .. }, false) = (q, forgiven) {
+            let named = fields.iter().filter_map(|(f, _)| self.field(f));
+            for f in named.filter(|_| !more.lenient) {
+                self.searchable(f, q)?;
+            }
+        }
+        if let Q::QueryString { ast, opts } = q {
+            let made = self.query_string(ast, opts)?;
+            return self.own_check(&made, forgiven || opts.lenient);
+        }
+        let inner = match q {
+            Q::Tolerant { query, .. } => vec![&**query],
+            q => q.children(),
+        };
+        inner.into_iter().try_for_each(|c| self.own_check(c, forgiven))
+    }
+
     /// Builds what a shard builds before it reads any row: the expansion of `query_string` queries, whose
     /// errors (a value a field cannot hold) fail a shard even when it has no documents, as in Elasticsearch.
     pub fn build_check(&self, q: &Q) -> EsResult<()> {
+        self.own_check(q, false)?;
         match q {
             Q::QueryString { ast, opts } => {
                 self.query_string(ast, opts)?;
@@ -6991,20 +7123,22 @@ pub(crate) fn parse_msm(v: &J, n: i64) -> EsResult<i64> {
 }
 
 fn msm_count(s: &str, n: i64) -> EsResult<i64> {
+    let whole = |s: &str| {
+        s.parse::<i32>().map(i64::from).map_err(|_| {
+            let why = format!("For input string: \"{s}\"");
+            EsError::new(400, "number_format_exception", why)
+        })
+    };
     let r = if let Some(p) = s.strip_suffix('%') {
-        let p: f64 = p
-            .parse()
-            .map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
-        let x = (n as f64 * p / 100.0) as i64;
-        if p < 0.0 {
+        let p = whole(p)?;
+        let x = n * p / 100;
+        if p < 0 {
             n + x
         } else {
             x
         }
     } else {
-        let x: i64 = s
-            .parse()
-            .map_err(|_| EsError::parsing(format!("invalid minimum_should_match [{s}]")))?;
+        let x = whole(s)?;
         if x < 0 {
             n + x
         } else {
@@ -7020,7 +7154,8 @@ pub(crate) fn words_least(msm: Option<&J>, and: bool, n: usize) -> EsResult<i64>
     let given = |of: i64| Ok::<_, EsError>(msm.map(|v| parse_msm(v, of)).transpose()?.unwrap_or(0));
     let n = n as i64;
     Ok(match and {
-        _ if n <= 1 => given(n).map(|_| n)?,
+        // (nothing to choose from: what is given is not even read)
+        _ if n <= 1 => n,
         true if given(0)? > 0 => n + 1,
         true => n,
         false => given(n)?.max(1),
