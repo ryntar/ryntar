@@ -624,7 +624,7 @@ impl Kv {
             }
         };
         if let Some(r) = replay {
-            r.each(&mut apply)?;
+            refuse::stored(|| r.each(&mut apply))?;
         }
         kv.repl.load(&rid.clone().unwrap_or_else(|| kv.repl.id()), roff);
         kv.repl.load_prev(&prev.0, prev.1);

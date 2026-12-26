@@ -46,6 +46,8 @@ pub struct Refuser {
     pub inner: fn(&mut dyn FnMut()),
     /// Runs work of which nothing is refused: what it brings was accepted before.
     pub accepted: fn(&mut dyn FnMut()),
+    /// Runs the load of what this server has on its disk: nothing of it is refused, or it would not start again.
+    pub stored: fn(&mut dyn FnMut()),
     /// Runs work that is not ended where it is, but for the parts of it that [`run`] on their own.
     pub whole: fn(&mut dyn FnMut()),
 }
@@ -221,6 +223,12 @@ pub(crate) fn may_hold(n: usize) -> bool {
 pub(crate) fn clogged(more: usize) -> bool {
     let short = short(more);
     short && WAITING.load(std::sync::atomic::Ordering::Relaxed) + more > FREE
+}
+
+/// Runs the load of what this server has on its disk. It fitted when it was written, but the limit for what clients send
+/// is below what there is, and a server that has reached it has to start again.
+pub(crate) fn stored<T>(f: impl FnOnce() -> T) -> T {
+    within(|r| r.stored, f)
 }
 
 /// Runs work of which nothing is refused, however short memory is.

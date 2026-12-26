@@ -2631,6 +2631,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
             crate::memgov::left() < n.saturating_add(1 << 20)
         },
         accepted: |f| crate::memgov::accepted(f),
+        stored: |f| crate::memgov::acknowledged(f),
         whole: |f| crate::memgov::unstoppable(f),
     });
     rdb_kv::cmd::limit_replies(match SHARED.load(Ordering::Relaxed) {

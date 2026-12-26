@@ -1,4 +1,4 @@
-//! A start while the memory was measured a moment ago. A test binary of its own: how memory is refused is told to the
+//! A start of a server that has as much as clients may send it. A test binary of its own: how memory is refused is told to the
 //! process once.
 use rdb_kv::aof::Fsync;
 use rdb_kv::refuse::{self, Refuser};
@@ -7,15 +7,28 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Whether the last measurement tells of no room, while a new one would.
-static STALE: AtomicBool = AtomicBool::new(false);
+/// Whether there is no room for what clients send.
+static FULL: AtomicBool = AtomicBool::new(false);
+
+/// Whether what is on the disk is being loaded.
+static LOADS: AtomicBool = AtomicBool::new(false);
 
 fn run(work: &mut dyn FnMut()) {
     work();
 }
 
+fn load(work: &mut dyn FnMut()) {
+    LOADS.store(true, Ordering::Relaxed);
+    work();
+    LOADS.store(false, Ordering::Relaxed);
+}
+
+fn is_full() -> bool {
+    FULL.load(Ordering::Relaxed) && !LOADS.load(Ordering::Relaxed)
+}
+
 #[test]
-fn a_journal_waits_for_room_for_its_values() {
+fn a_server_that_is_full_starts_again() {
     refuse::set(Refuser {
         begin: || {},
         run: |work| {
@@ -25,8 +38,8 @@ fn a_journal_waits_for_room_for_its_values() {
         commit: || {},
         room: |_| {},
         taken: |_| {},
-        asks: |_| None,
-        left: || match STALE.load(Ordering::Relaxed) {
+        asks: |_| is_full().then(|| "there is no room".to_string()),
+        left: || match is_full() {
             true => 0,
             false => usize::MAX,
         },
@@ -35,6 +48,7 @@ fn a_journal_waits_for_room_for_its_values() {
         found: |_| {},
         inner: run,
         accepted: run,
+        stored: load,
         whole: run,
     });
     let dir = std::env::temp_dir().join(format!("rdb-kv-room-{}", std::process::id()));
@@ -61,7 +75,7 @@ fn a_journal_waits_for_room_for_its_values() {
     let add = format!("*3\r\n{}{}{}", bulk("SADD"), bulk("s"), bulk(&long));
     assert_eq!(ask(&s, &(set + &add)), "+OK\r\n:1\r\n+OK\r\n");
     s.stop();
-    STALE.store(true, Ordering::Relaxed);
+    FULL.store(true, Ordering::Relaxed);
     let s = start().expect("a start with the values it had");
     assert_eq!(ask(&s, "STRLEN k\r\nSCARD s\r\n"), ":1048576\r\n:1\r\n+OK\r\n");
     s.stop();
