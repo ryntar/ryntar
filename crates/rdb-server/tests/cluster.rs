@@ -799,6 +799,41 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
     }
 }
 
+/// A step that somebody asks for runs at once, whichever node was asked, and not when the policies are next looked at
+/// (after ten minutes by default).
+#[test]
+fn a_lifecycle_step_that_is_asked_for_runs_at_once_in_a_cluster() {
+    let c = Cluster::start("ilmask");
+    let policy = r#"{"policy":{"phases":{"hot":{"actions":{}},"warm":{"min_age":"1d","actions":{"readonly":{}}}}}}"#;
+    c.call(0, "PUT", "/_ilm/policy/p", policy);
+    let until = |what: &str, index: &str, done: &dyn Fn(&J) -> bool| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let r = c.call(0, "GET", &format!("/{index}/_ilm/explain"), "");
+            if done(&r["indices"][index]) {
+                break;
+            }
+            assert!(Instant::now() < end, "{what}: {r}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // (one of the nodes runs the policies: at least two of these are asked on another)
+    for n in 0..3 {
+        let index = format!("i{n}");
+        let body = r#"{"settings":{"number_of_replicas":0,"index.lifecycle.name":"p"}}"#;
+        c.call(n, "PUT", &format!("/{index}"), body);
+        until("the first look", &index, &|e| {
+            e["phase"] == json!("hot") && e["action"] == json!("complete")
+        });
+        let to =
+            r#"{"current_step":{"phase":"hot","action":"complete","name":"complete"},"next_step":{"phase":"warm"}}"#;
+        c.call(n, "POST", &format!("/_ilm/move/{index}"), to);
+        until("the step asked for", &index, &|e| {
+            e["phase"] == json!("warm") && e["action"] == json!("complete")
+        });
+    }
+}
+
 /// `DELETE /_all` takes the indices from the cluster, not from the node that was asked.
 #[test]
 fn deleting_all_indices_deletes_them_on_every_node() {

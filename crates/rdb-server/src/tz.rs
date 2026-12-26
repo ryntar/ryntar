@@ -25,7 +25,35 @@ impl PartialEq for Zone {
     }
 }
 
-/// `+03`, `+03:00`, `-0530` → milliseconds east of UTC.
+/// `+3`, `+03`, `+03:00`, `-0530`, `+03:00:15` → milliseconds east of UTC, as `ZoneOffset.of` of Java reads one.
+fn java_offset(z: &str) -> Option<i64> {
+    let b = z.as_bytes();
+    let sign = match b.first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    // where the two digits of the minutes and of the seconds are
+    let (hours, minutes, seconds) = match b.len() {
+        2 => (1..2, None, None),
+        3 => (1..3, None, None),
+        5 => (1..3, Some(3), None),
+        6 if b[3] == b':' => (1..3, Some(4), None),
+        7 => (1..3, Some(3), Some(5)),
+        9 if b[3] == b':' && b[6] == b':' => (1..3, Some(4), Some(7)),
+        _ => return None,
+    };
+    let number = |r: std::ops::Range<usize>| {
+        let d = z.get(r)?;
+        d.bytes().all(|c| c.is_ascii_digit()).then(|| d.parse::<i64>().ok())?
+    };
+    let pair = |at: Option<usize>| at.map_or(Some(0), |a| number(a..a + 2));
+    let (h, m, s) = (number(hours)?, pair(minutes)?, pair(seconds)?);
+    let ms = h * HOUR + m * MINUTE + s * 1000;
+    (m < 60 && s < 60 && ms <= 18 * HOUR).then_some(sign * ms)
+}
+
+/// The offsets versions before 1.4.0 read inside of dates.
 fn parse_offset(z: &str) -> Option<i64> {
     let sign = match z.as_bytes().first()? {
         b'+' => 1,
@@ -44,17 +72,31 @@ fn parse_offset(z: &str) -> Option<i64> {
     (h <= 18 && m < 60).then_some(sign * (h * HOUR + m * MINUTE))
 }
 
+/// A region of the IANA database by its exact name. (Java does not have the three that are nothing but an offset.)
+fn region(z: &str) -> Option<Zone> {
+    if matches!(z, "EST" | "MST" | "HST") {
+        return None;
+    }
+    let tz = jiff::tz::TimeZone::get(z).ok()?;
+    (tz.iana_name() == Some(z)).then(|| Zone::Named(Arc::from(z), tz))
+}
+
 impl Zone {
     pub const UTC: Zone = Zone::Fixed(0);
 
+    /// The zone of an id, as `ZoneId.of` of Java reads it: an offset, one after `UTC`, `GMT` or `UT`, or a region.
     pub fn parse(z: &str) -> Option<Zone> {
-        if matches!(z, "Z" | "z" | "UTC" | "utc" | "GMT" | "Etc/UTC") {
+        if matches!(z, "Z" | "UTC" | "GMT" | "UT" | "Etc/UTC") {
             return Some(Zone::UTC);
         }
-        if let Some(ms) = parse_offset(z) {
-            return Some(Zone::Fixed(ms));
+        let after = ["UTC", "GMT", "UT"].iter().find_map(|p| z.strip_prefix(p));
+        if let Some(offset) = after.filter(|r| r.starts_with(['+', '-'])) {
+            return java_offset(offset).map(Zone::Fixed);
         }
-        jiff::tz::TimeZone::get(z).ok().map(|tz| Zone::Named(Arc::from(z), tz))
+        if z.starts_with(['+', '-']) {
+            return java_offset(z).map(Zone::Fixed);
+        }
+        region(z)
     }
 
     /// A zone at the end of a date in ISO 8601, as Java reads one: `Z`, `+03`, `+03:00`, `-053015`, `GMT+2`,
@@ -103,7 +145,7 @@ impl Zone {
         if !z.contains('/') {
             return None;
         }
-        jiff::tz::TimeZone::get(z).ok().map(|tz| Zone::Named(Arc::from(z), tz))
+        region(z)
     }
 
     /// A zone written inside a date (`Z`, `+03:00`): never a name.
@@ -169,6 +211,15 @@ impl Zone {
         }
     }
 
+    /// As [`Self::to_utc`], but a repeated time is that of `offset`, if it is one of the two: a time that was computed from
+    /// another one stays on its side of the transition, as in java.time.
+    pub fn to_utc_near(&self, local: i64, offset: i64) -> i64 {
+        match local.checked_sub(offset) {
+            Some(t) if self.offset_at(t) == offset => t,
+            _ => self.to_utc(local),
+        }
+    }
+
     /// The abbreviation in effect at an instant (`EST`); `None` for an offset, or where a zone has only numbers.
     pub fn letters(&self, utc: i64) -> Option<String> {
         let Zone::Named(_, tz) = self else { return None };
@@ -214,6 +265,56 @@ mod tests {
         assert_eq!(z.offset_text(0), "+03:00");
         assert_eq!(Zone::UTC.offset_text(0), "Z");
         assert_eq!(Zone::Fixed(-(5 * HOUR + 30 * MINUTE)).offset_text(0), "-05:30");
+    }
+
+    /// Recorded from Elasticsearch 9.5.7.
+    #[test]
+    fn ids_of_java() {
+        for (z, minutes) in [
+            ("UTC+3", 180),
+            ("GMT+03:00", 180),
+            ("UT-0330", -210),
+            ("+3", 180),
+            ("+18:00", 1080),
+            ("-18", -1080),
+            ("UT", 0),
+        ] {
+            assert_eq!(Zone::parse(z), Some(Zone::Fixed(minutes * MINUTE)), "{z}");
+        }
+        assert_eq!(Zone::parse("+03:00:15"), Some(Zone::Fixed(3 * HOUR + 15_000)));
+        assert_eq!(Zone::parse("+030015"), Some(Zone::Fixed(3 * HOUR + 15_000)));
+        for z in [
+            "+3:00",
+            "+18:30",
+            "GMT+18:01",
+            "GMT+3:30",
+            "UTC+",
+            "+",
+            "",
+            "z",
+            "utc",
+            "EST",
+            "MST",
+            "HST",
+            "PST",
+            "JST",
+            "europe/berlin",
+            "+0é",
+        ] {
+            assert_eq!(Zone::parse(z), None, "{z}");
+        }
+        for z in [
+            "GMT0",
+            "CET",
+            "EST5EDT",
+            "Etc/GMT+3",
+            "Asia/Calcutta",
+            "US/Pacific",
+            "Zulu",
+            "PRC",
+        ] {
+            assert!(Zone::parse(z).is_some(), "{z}");
+        }
     }
 
     #[test]

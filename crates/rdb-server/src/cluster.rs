@@ -4359,7 +4359,7 @@ fn new_index_meta(n: &Node, name: &str, b: &J) -> EsResult<IndexMeta> {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
-    mapping.check_index_sort(&settings.sort)?;
+    mapping.check_index_sort(&settings)?;
     crate::nested::check_fields_limit(&mapping, &settings)?;
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
@@ -4618,6 +4618,7 @@ fn merge_mappings(n: &Node, list: &[Arc<Index>], b: &J) -> EsResult<bool> {
 
 fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     let b = crate::api::body_json(req)?;
+    let b = crate::mapping::with_default_replicas(&b);
     let list = n.server.cat().resolve(expr, false)?;
     let s = crate::api::settings_to_update(&b)?;
     crate::ixsettings::change(s, req.flag("reopen"), &list)?;
@@ -4649,6 +4650,7 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
     if list.is_empty() {
         return Ok(());
     }
+    let update = &*crate::mapping::with_default_replicas(update);
     for i in list {
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(update)?;

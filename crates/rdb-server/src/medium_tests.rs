@@ -298,11 +298,172 @@ fn dates_of_documents_are_read_as_elasticsearch_reads_them() {
             "of type [date]",
         );
     }
-    // (a text with a space is no date for the mapping, but a field that is one takes it)
+    // (a text with a space is a date neither for the mapping nor for a field that is one)
     good(&s, "PUT /n/_doc/1", r#"{"d":"2024-05-06 10:00:00"}"#);
     let m = good(&s, "GET /n/_mapping", "");
     assert_eq!(m["n"]["mappings"]["properties"]["d"]["type"], "text");
-    good(&s, "PUT /i/_doc/sp", r#"{"d":"2024-05-06 10:00:00"}"#);
+    let blank = r#"{"d":"2024-05-06 10:00:00"}"#;
+    refused(&s, "PUT /i/_doc/sp", blank, 400, "of type [date]");
+}
+
+/// The order of the rows of a segment, and what is refused, recorded from Elasticsearch 9.5.7.
+#[test]
+fn rows_follow_the_settings_of_the_index_sort() {
+    let s = crate::oracle::server();
+    let index = |settings: J| {
+        let types = json!({"n": {"type": "long"}, "k": {"type": "keyword"}, "t": {"type": "text"},
+            "nd": {"type": "long", "doc_values": false}});
+        json!({"settings": settings, "mappings": {"properties": types}}).to_string()
+    };
+    let docs = [
+        json!({"n": [1, 9], "k": ["a", "z"]}),
+        json!({"n": 5, "k": "m"}),
+        json!({}),
+        json!({"n": [4, 6], "k": ["b", "c"]}),
+        json!({"n": [0, 3], "k": ["d", "y"]}),
+        json!({"n": 7}),
+    ];
+    let rows = |index: &str, sort: J| {
+        let r = good(
+            &s,
+            &format!("POST /{index}/_search"),
+            &json!({ "sort": [sort] }).to_string(),
+        );
+        let hits = r["hits"]["hits"].as_array().unwrap().iter();
+        hits.map(|h| h["_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (n, (settings, order)) in [
+        (json!({"index.sort.field": "n", "index.sort.missing": "_first"}), "2 4 0 3 1 5"),
+        (json!({"index.sort.field": ["n", "k"], "index.sort.order": ["desc", "asc"], "index.sort.mode": ["min", "max"]}), "5 1 3 0 4 2"),
+        (json!({"index.sort.field": "n", "index.sort.order": "desc"}), "0 5 3 1 4 2"),
+        (json!({"index.sort.field": "n"}), "4 0 3 1 5 2"),
+        (json!({"index.sort.field": "k", "index.sort.order": "desc", "index.sort.missing": "_first"}), "2 5 0 4 1 3"),
+        (json!({"index.sort.field": "n", "index.sort.mode": "max"}), "4 1 3 5 0 2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // (as one segment is built, and as segments are merged)
+        for merged in [false, true] {
+            let i = format!("s{n}{merged}");
+            good(&s, &format!("PUT /{i}"), &index(settings.clone()));
+            for (id, d) in docs.iter().enumerate() {
+                good(&s, &format!("PUT /{i}/_doc/{id}?refresh={merged}"), &d.to_string());
+            }
+            good(&s, &format!("POST /{i}/_forcemerge?max_num_segments=1"), "");
+            good(&s, &format!("POST /{i}/_refresh"), "");
+            assert_eq!(rows(&i, json!("_doc")), order, "{settings} {merged}");
+            // a search by the field is as ever, whatever the rows follow
+            for (sort, want) in [
+                (json!({"n": "asc"}), "4 0 3 1 5 2"),
+                (json!({"n": "desc"}), "0 5 3 1 4 2"),
+                (json!({"n": {"order": "asc", "missing": "_first"}}), "2 4 0 3 1 5"),
+            ] {
+                assert_eq!(rows(&i, sort.clone()), want, "{settings} {sort}");
+            }
+        }
+    }
+    for (settings, why) in [
+        (json!({"index.sort.field": "zz"}), "unknown index sort field:[zz]"),
+        (json!({"index.sort.field": "_doc"}), "unknown index sort field:[_doc]"),
+        (
+            json!({"index.sort.field": "t"}),
+            "docvalues not found for index sort field:[t]",
+        ),
+        (
+            json!({"index.sort.field": "nd"}),
+            "docvalues not found for index sort field:[nd]",
+        ),
+        (
+            json!({"index.sort.field": "_id"}),
+            "docvalues not found for index sort field:[_id]",
+        ),
+        (
+            json!({"index.sort.missing": "_last"}),
+            "setting [index.sort.missing] requires [index.sort.field] to be configured",
+        ),
+        (
+            json!({"index.sort.field": ["n", "k"], "index.sort.mode": ["min"]}),
+            "size mismatch",
+        ),
+        (
+            json!({"index.sort.field": ["n", "k"], "index.sort.missing": ["_last"]}),
+            "index.sort.field:[n, k] index.sort.missing:[_last], size mismatch",
+        ),
+    ] {
+        refused(&s, "PUT /bad", &index(settings), 400, why);
+    }
+    good(&s, "PUT /seq", &index(json!({"index.sort.field": "_seq_no"})));
+}
+
+/// What Elasticsearch 9.5.7 takes and refuses, recorded from it.
+#[test]
+fn a_shape_must_be_one() {
+    let s = crate::oracle::server();
+    let types = r#"{"mappings":{"properties":{"g":{"type":"geo_shape"},"c":{"type":"geo_shape","coerce":true}}}}"#;
+    good(&s, "PUT /g", types);
+    let open = json!([[[0, 0], [1, 0], [1, 1], [0, 1]]]);
+    for (kind, c, taken) in [
+        ("point", json!([1, 2, 3]), true),
+        ("point", json!(["NaN", "NaN"]), false),
+        ("point", json!(["1", "2"]), false),
+        ("point", json!([]), false),
+        ("point", json!([1]), false),
+        ("point", json!([1, 2, 3, 4]), false),
+        ("polygon", json!([[[0, 0], [1, 0], [1, 1], [0, 0]]]), true),
+        ("polygon", json!([]), false),
+        ("polygon", json!([[]]), false),
+        ("polygon", json!([[[0, 0]]]), false),
+        ("polygon", json!([[[0, 0], [1, 0], [0, 0]]]), false),
+        ("polygon", open.clone(), false),
+        ("multipolygon", json!([]), false),
+        ("multipolygon", json!([[]]), false),
+        ("linestring", json!([[0, 0], [1, 0]]), true),
+        ("linestring", json!([]), false),
+        ("linestring", json!([[0, 0]]), false),
+        ("multipoint", json!([]), false),
+        ("multipoint", json!([[1, 2], ["NaN", 3]]), false),
+        ("multilinestring", json!([]), false),
+        ("envelope", json!([[0, 1], [1, 0]]), true),
+        ("envelope", json!([[0, 0], [1, 1]]), false),
+        ("envelope", json!([[0, 1]]), false),
+        ("envelope", json!([]), false),
+    ] {
+        let doc = json!({"g": {"type": kind, "coordinates": c}}).to_string();
+        if taken {
+            good(&s, "PUT /g/_doc/1", &doc);
+        } else {
+            refused(
+                &s,
+                "PUT /g/_doc/1",
+                &doc,
+                400,
+                "failed to parse field [g] of type [geo_shape]",
+            );
+        }
+    }
+    for text in [
+        "POINT (NaN 1)",
+        "LINESTRING (0 0)",
+        "POLYGON ((0 0, 1 0, 1 1, 0 1))",
+        "BBOX (0, 1, 0, 1)",
+    ] {
+        let doc = json!({ "g": text }).to_string();
+        refused(
+            &s,
+            "PUT /g/_doc/1",
+            &doc,
+            400,
+            "failed to parse field [g] of type [geo_shape]",
+        );
+    }
+    // `coerce` closes a ring, and the shape of a query is read so
+    let shape = json!({"type": "polygon", "coordinates": open});
+    good(&s, "PUT /g/_doc/c?refresh=true", &json!({ "c": shape }).to_string());
+    let q = json!({"query": {"geo_shape": {"c": {"shape": shape}}}});
+    assert_eq!(ids(&s, "g", q), ["c"]);
 }
 
 #[test]

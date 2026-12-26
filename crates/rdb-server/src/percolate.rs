@@ -47,6 +47,29 @@ pub fn is_live(name: &str) -> bool {
     name.starts_with(TEMP_PREFIX) && live().contains(name)
 }
 
+/// At the start: deletes the temporary indices of queries that a crash ended. (They are in the catalog as any other, so
+/// that their files are known.)
+pub fn sweep(srv: &Server) {
+    // (nothing but the name that `percolate` makes: somebody may have an index of their own that begins so)
+    let ours = |name: &str| {
+        let parts = name.strip_prefix(TEMP_PREFIX).map(|n| n.split('-').collect::<Vec<_>>());
+        parts.is_some_and(|p| p.len() == 3 && p.iter().all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())))
+    };
+    let hidden = |i: &Index| i.settings.read().is_ok_and(|s| s.raw["index.hidden"] == true);
+    let left: Vec<_> = srv
+        .cat()
+        .indices
+        .values()
+        .filter(|i| ours(&i.name) && hidden(i))
+        .cloned()
+        .collect();
+    for i in left {
+        if let Err(e) = srv.delete_this_index(&i) {
+            crate::snapshot::warn("the index of a broken-off percolate query cannot be deleted", &e);
+        }
+    }
+}
+
 /// The name prefix of the temporary indices documents are percolated in.
 pub const TEMP_PREFIX: &str = ".percolate-";
 

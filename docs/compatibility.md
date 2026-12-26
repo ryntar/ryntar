@@ -306,7 +306,8 @@ A request that some shards refuse (a field their index does not map, or maps as 
 `_shards.failures`; it is an error when all shards fail, or with `allow_partial_search_results=false`.
 
 Dates in `range`: date math (`now-1d/d`, `2026-01-01||+1M/M`; units `y M w d h H m s`), `format` (named formats
-and Java-style patterns, `||`-separated), `time_zone` (UTC offsets and IANA names such as `Europe/Berlin`, with daylight saving). Incomplete dates and `/unit` round down
+and Java-style patterns, `||`-separated), `time_zone` (what Java's `ZoneId.of` takes: offsets such as `+3`, `+03:00` and `UTC+3`, and IANA names such as `Europe/Berlin` in
+their exact case, with daylight saving). Incomplete dates and each `/unit` round down
 for `gte` / `lt` and up to the last millisecond for `gt` / `lte`, as in Elasticsearch: a month or a day that is not
 given is the first one, so `lte: 2020` ends with the first of January and `lte: 2020||/y` with the year. `term`,
 `terms` and `match` on a date find all of what is named (`2020-05-05` is the whole day). A `date_nanos` field reads them

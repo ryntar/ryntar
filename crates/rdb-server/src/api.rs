@@ -2555,7 +2555,7 @@ impl Server {
                 Some(m) => Mapping::from_json(m)?,
                 None => Mapping::new(),
             };
-            mapping.check_index_sort(&settings.sort)?;
+            mapping.check_index_sort(&settings)?;
             crate::nested::check_fields_limit(&mapping, &settings)?;
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
@@ -6056,6 +6056,62 @@ mod server_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// How a text is searched may change: of multi-fields and of `search_as_you_type` too, and through an alias.
+    #[test]
+    fn a_changed_search_analyzer_is_shown_and_used() {
+        let (s, _dir) = server();
+        let mapping = |of: &str| {
+            json!({"properties": {
+                "t": {"type": "text", "fields": {"en": {"type": "text", "analyzer": "simple", "search_analyzer": of},
+                    }},
+                "o": {"type": "keyword", "fields": {"d": {"type": "date", "format": "yyyy"}}},
+                "s": {"type": "search_as_you_type", "search_analyzer": of}
+            }})
+        };
+        let (st, r) = call(&s, "PUT", "/w", &json!({"mappings": mapping("simple")}).to_string());
+        assert_eq!(st, 200, "{r}");
+        let alias = r#"{"properties":{"a":{"type":"alias","path":"t.en"}}}"#;
+        assert_eq!(call(&s, "PUT", "/w/_mapping", alias).0, 200);
+        assert_eq!(
+            call(
+                &s,
+                "PUT",
+                "/w/_doc/1?refresh=true",
+                r#"{"t":"Quick Fox","s":"Quick Fox"}"#
+            )
+            .0,
+            201
+        );
+        let found = |field: &str| {
+            let q = json!({"query": {"match": {field: "Quick"}}}).to_string();
+            call(&s, "POST", "/w/_search", &q).1["hits"]["total"]["value"].as_u64()
+        };
+        for (of, n) in [("simple", 1), ("whitespace", 0)] {
+            let (st, r) = call(&s, "PUT", "/w/_mapping", &mapping(of).to_string());
+            assert_eq!(st, 200, "{r}");
+            let shown = &call(&s, "GET", "/w/_mapping", "").1["w"]["mappings"]["properties"];
+            assert_eq!(shown["t"]["fields"]["en"]["search_analyzer"], json!(of));
+            assert_eq!(shown["o"]["fields"]["d"]["format"], json!("yyyy"));
+            assert_eq!(shown["s"]["search_analyzer"], json!(of));
+            for field in ["t.en", "a", "s"] {
+                assert_eq!(found(field), Some(n), "{field} by {of}");
+            }
+        }
+        let bad = r#"{"mappings":{"properties":{"s":{"type":"search_as_you_type","search_analyzer":"nope"}}}}"#;
+        assert_eq!(call(&s, "PUT", "/x", bad).0, 400);
+        // what the values were read by stays
+        let range = |f: &str| json!({"properties": {"r": {"type": "date_range", "format": f}}}).to_string();
+        assert_eq!(call(&s, "PUT", "/w/_mapping", &range("yyyy")).0, 200);
+        assert_eq!(call(&s, "PUT", "/w/_mapping", &range("yyyy-MM")).0, 400);
+        // a setting of null is back at its default
+        let replicas = || call(&s, "GET", "/w/_settings", "").1["w"]["settings"]["index"]["number_of_replicas"].clone();
+        for (body, n) in [("0", "0"), ("null", "1")] {
+            let body = format!(r#"{{"index":{{"number_of_replicas":{body}}}}}"#);
+            assert_eq!(call(&s, "PUT", "/w/_settings", &body).0, 200);
+            assert_eq!(replicas(), json!(n));
+        }
+    }
+
     /// Words of files are taken when an index is made; afterwards only `_reload_search_analyzers` reads them.
     #[test]
     fn analysis_files_are_kept_with_the_index() {
@@ -8677,7 +8733,7 @@ mod server_tests {
         );
         // simulate, conflicts, removal
         let (_, sim) = call(&s, "POST", "/_index_template/_simulate_index/logs-x", "");
-        assert_eq!(sim["template"]["settings"]["index.number_of_shards"], json!(2));
+        assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("2"));
         assert_eq!(
             put(
                 "/_index_template/clash",

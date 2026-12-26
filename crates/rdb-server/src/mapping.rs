@@ -224,6 +224,57 @@ impl FieldDef {
         matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
     }
 
+    /// The analyzer a text searched in the field goes through; `None`: the field has none.
+    pub fn search_analyzer(&self) -> Option<&str> {
+        match &self.ty {
+            FType::Text {
+                analyzer,
+                search_analyzer,
+            } => Some(search_analyzer.as_deref().unwrap_or(analyzer)),
+            // (kept as an option as it was given: the type is written down in a form that versions before can read)
+            FType::SearchAsYouType { analyzer } => {
+                let own = self.extra.get("search_analyzer").and_then(|a| a.as_str());
+                Some(own.unwrap_or(analyzer))
+            }
+            _ => None,
+        }
+    }
+
+    /// The definition as `_mapping` prints it, without its multi-fields.
+    fn shown(&self) -> Map<String, J> {
+        let mut def = Map::new();
+        def.insert("type".into(), J::String(self.type_name().into()));
+        for (k, x) in &self.extra {
+            def.insert(k.clone(), x.clone());
+        }
+        match &self.ty {
+            FType::Keyword { ignore_above: Some(n) } => {
+                def.insert("ignore_above".into(), json!(n));
+            }
+            FType::Text {
+                analyzer,
+                search_analyzer,
+            } => {
+                if analyzer != "standard" {
+                    def.insert("analyzer".into(), json!(analyzer));
+                }
+                if let Some(s) = search_analyzer {
+                    def.insert("search_analyzer".into(), json!(s));
+                }
+            }
+            FType::SearchAsYouType { analyzer } if analyzer != "standard" => {
+                def.insert("analyzer".into(), json!(analyzer));
+            }
+            FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
+                if format != "strict_date_optional_time||epoch_millis" =>
+            {
+                def.insert("format".into(), json!(format));
+            }
+            _ => {}
+        }
+        def
+    }
+
     /// Type name as `_mapping` prints it.
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
@@ -1273,6 +1324,7 @@ impl Mapping {
                         FType::SearchAsYouType { analyzer } => analyzer.clone(),
                         _ => String::new(),
                     };
+                    let search_analyzer = v.get("search_analyzer").and_then(|a| a.as_str());
                     if let Some(old) = self.fields.get(&path) {
                         unchanged(&path, old, declared_type, &ty, v)?;
                         self.forget_options(&path, v);
@@ -1312,7 +1364,7 @@ impl Mapping {
                                 &format!("{path}{suffix}"),
                                 FType::Text {
                                     analyzer: analyzer.clone(),
-                                    search_analyzer: None,
+                                    search_analyzer: search_analyzer.map(String::from),
                                 },
                                 &path,
                                 sh,
@@ -1368,6 +1420,7 @@ impl Mapping {
             "eager_global_ordinals",
             "split_queries_on_whitespace",
             "fielddata",
+            "search_analyzer",
             "search_quote_analyzer",
         ] {
             if v.get(name).is_none() {
@@ -1405,6 +1458,9 @@ impl Mapping {
             for (k, x) in o {
                 match k.as_str() {
                     // printed from the typed definition, or handled by the caller
+                    "search_analyzer" if matches!(def.ty, FType::SearchAsYouType { .. }) => {
+                        def.extra.insert(k.clone(), x.clone());
+                    }
                     "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format" => {}
                     "null_value" if declared == "ip" => {
                         if !x.is_null() {
@@ -2011,9 +2067,29 @@ impl Mapping {
         self.fields.get(path)
     }
 
-    /// Checks the fields of `index.sort.field` against the mapping: range and vector fields have no order.
-    pub fn check_index_sort(&self, sort: &[(String, bool)]) -> EsResult<()> {
-        for (field, _) in sort {
+    /// Checks the settings `index.sort.*` of a new index against the mapping: range and vector fields have no order,
+    /// and a field without doc values gives none.
+    pub fn check_index_sort(&self, settings: &Settings) -> EsResult<()> {
+        let fields: Vec<&str> = settings.sort.iter().map(|(f, _)| f.as_str()).collect();
+        for part in ["order", "mode", "missing"] {
+            let values = as_list(settings.raw.get(format!("index.sort.{part}")));
+            if values.is_empty() {
+                continue;
+            }
+            if fields.is_empty() {
+                return Err(EsError::illegal(format!(
+                    "setting [index.sort.{part}] requires [index.sort.field] to be configured"
+                )));
+            }
+            if values.len() != fields.len() {
+                return Err(EsError::illegal(format!(
+                    "index.sort.field:[{}] index.sort.{part}:[{}], size mismatch",
+                    fields.join(", "),
+                    values.join(", ")
+                )));
+            }
+        }
+        for field in fields {
             if let Some(nested) = self.get(field).and_then(|f| f.nested.as_deref()) {
                 return Err(EsError::illegal(format!(
                     "cannot apply index sort to field [{field}] under nested object [{nested}]"
@@ -2022,8 +2098,17 @@ impl Mapping {
             match self.get(field).map(|f| &f.ty) {
                 Some(FType::Range(_)) => return Err(crate::ranges::no_sort(field)),
                 Some(FType::DenseVector(_)) => return Err(crate::vectors::no_sort(field)),
-                None if !field.starts_with('_') => {
-                    return Err(EsError::illegal(format!("unknown index sort field:[{field}]")))
+                // (the numbers of the documents are their order as it is)
+                None if field == "_seq_no" => {}
+                None if field != "_id" => return Err(EsError::illegal(format!("unknown index sort field:[{field}]"))),
+                None => return Err(no_doc_values(field)),
+                Some(t) if t.is_text() => return Err(no_doc_values(field)),
+                _ if self
+                    .get(field)
+                    .and_then(|f| f.extra.get("doc_values"))
+                    .is_some_and(|d| json_word(d) == "false") =>
+                {
+                    return Err(no_doc_values(field))
                 }
                 _ => {}
             }
@@ -2055,36 +2140,7 @@ impl Mapping {
                 insert_path(&mut root, &f.path, json!({"type": "alias", "path": target}));
                 continue;
             }
-            let mut def = Map::new();
-            def.insert("type".into(), J::String(f.type_name().into()));
-            for (k, x) in &f.extra {
-                def.insert(k.clone(), x.clone());
-            }
-            match &f.ty {
-                FType::Keyword { ignore_above: Some(n) } => {
-                    def.insert("ignore_above".into(), json!(n));
-                }
-                FType::Text {
-                    analyzer,
-                    search_analyzer,
-                } => {
-                    if analyzer != "standard" {
-                        def.insert("analyzer".into(), json!(analyzer));
-                    }
-                    if let Some(s) = search_analyzer {
-                        def.insert("search_analyzer".into(), json!(s));
-                    }
-                }
-                FType::SearchAsYouType { analyzer } if analyzer != "standard" => {
-                    def.insert("analyzer".into(), json!(analyzer));
-                }
-                FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
-                    if format != "strict_date_optional_time||epoch_millis" =>
-                {
-                    def.insert("format".into(), json!(format));
-                }
-                _ => {}
-            }
+            let mut def = f.shown();
             let subs: Vec<&FieldDef> = self
                 .fields
                 .values()
@@ -2095,21 +2151,7 @@ impl Mapping {
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
-                    let mut sd = Map::new();
-                    sd.insert("type".into(), J::String(s.type_name().into()));
-                    for (k, x) in &s.extra {
-                        sd.insert(k.clone(), x.clone());
-                    }
-                    match &s.ty {
-                        FType::Keyword { ignore_above: Some(n) } => {
-                            sd.insert("ignore_above".into(), json!(n));
-                        }
-                        FType::Text { analyzer, .. } if analyzer != "standard" => {
-                            sd.insert("analyzer".into(), json!(analyzer));
-                        }
-                        _ => {}
-                    }
-                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(sd));
+                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(s.shown()));
                 }
                 def.insert("fields".into(), J::Object(fs));
             }
@@ -2228,7 +2270,7 @@ pub struct Settings {
     pub refresh_interval: Option<String>,
     pub max_result_window: usize,
     pub total_fields_limit: usize,
-    /// index.sort.field / order
+    /// index.sort.field / order (`missing` and `mode`: see [`Settings::sort_keys`])
     pub sort: Vec<(String, bool)>,
     pub analysis: J,
     pub creation: String,
@@ -2371,7 +2413,10 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
         let word = |v: Option<&J>| v.map_or_else(|| default.to_string(), json_word);
         differs(name, &word(old.extra.get(name)), &word(v.get(name)));
     }
-    if let (FType::Date { format: was }, FType::Date { format: now }) = (&old.ty, ty) {
+    use crate::ranges::RangeKind::Date as Dates;
+    if let (FType::Date { format: was }, FType::Date { format: now })
+    | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)
+    {
         differs("format", was, now);
     }
     if why.is_empty() {
@@ -2417,6 +2462,22 @@ fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> E
         }
     }
     Ok(())
+}
+
+/// The replicas of an index that names no number.
+const DEFAULT_REPLICAS: u32 = 1;
+
+/// A change of settings with the default in the place of a `number_of_replicas` of null. (A cluster state gets the
+/// number: masters of 1.3.2 take null for no change.)
+pub(crate) fn with_default_replicas(update: &J) -> std::borrow::Cow<'_, J> {
+    const KEY: &str = "index.number_of_replicas";
+    let mut flat = BTreeMap::new();
+    flatten_settings("", update.get("settings").unwrap_or(update), &mut flat);
+    if flat.get(KEY).is_none_or(|n| !n.is_null()) {
+        return std::borrow::Cow::Borrowed(update);
+    }
+    flat.insert(KEY.into(), json!(DEFAULT_REPLICAS));
+    std::borrow::Cow::Owned(J::Object(flat.into_iter().collect()))
 }
 
 /// A number of the settings that must fit an `int`, as Elasticsearch reads it; absent or null: `None`.
@@ -2471,7 +2532,54 @@ pub(crate) fn as_read_before(v: &J) -> J {
     J::Object(flat.into_iter().collect())
 }
 
+fn no_doc_values(field: &str) -> EsError {
+    EsError::illegal(format!("docvalues not found for index sort field:[{field}]"))
+}
+
+/// A field of `index.sort.field` and how the rows of a segment follow its values.
+#[derive(Clone, Debug)]
+pub struct IndexSort {
+    pub field: String,
+    pub desc: bool,
+    /// rows without a value lead
+    pub missing_first: bool,
+    /// of several values the largest one counts, not the smallest
+    pub largest: bool,
+}
+
+impl IndexSort {
+    /// How a row without a value stands to one with a value.
+    pub fn of_missing(&self) -> std::cmp::Ordering {
+        match self.missing_first {
+            true => std::cmp::Ordering::Less,
+            false => std::cmp::Ordering::Greater,
+        }
+    }
+
+    /// Whether that is how a search sorts by the field that names nothing but the order: the rows of a segment of an
+    /// index made before 1.4.0 follow that whatever the settings say.
+    pub fn is_usual(&self) -> bool {
+        !self.missing_first && self.largest == self.desc
+    }
+}
+
 impl Settings {
+    /// The order of the rows of a segment (`index.sort.*`).
+    pub fn sort_keys(&self) -> Vec<IndexSort> {
+        if self.sort.is_empty() {
+            return Vec::new();
+        }
+        let missing = as_list(self.raw.get("index.sort.missing"));
+        let modes = as_list(self.raw.get("index.sort.mode"));
+        let keys = self.sort.iter().enumerate().map(|(i, (field, desc))| IndexSort {
+            field: field.clone(),
+            desc: *desc,
+            missing_first: missing.get(i).is_some_and(|m| m == "_first"),
+            largest: modes.get(i).map_or(*desc, |m| m.eq_ignore_ascii_case("max")),
+        });
+        keys.collect()
+    }
+
     pub fn parse(v: &J, uuid: String, now_ms: u128) -> EsResult<Settings> {
         let mut flat = BTreeMap::new();
         flatten_settings("", v, &mut flat);
@@ -2545,7 +2653,7 @@ impl Settings {
                 "index.requests.cache.enable" => {
                     self.request_cache = !(x == &J::Bool(false) || x.as_str() == Some("false"))
                 }
-                "index.number_of_replicas" => self.replicas = replicas.unwrap_or(self.replicas),
+                "index.number_of_replicas" => self.replicas = replicas.unwrap_or(DEFAULT_REPLICAS),
                 "index.max_result_window" => self.max_result_window = window.unwrap_or(10_000) as usize,
                 "index.mapping.total_fields.limit" => self.total_fields_limit = fields.unwrap_or(1000) as usize,
                 _ => {}
@@ -2673,6 +2781,21 @@ fn lifecycle_check(flat: &BTreeMap<String, J>) -> EsResult<()> {
 #[cfg(test)]
 mod dynamic_tests {
     use super::*;
+
+    #[test]
+    fn replicas_of_null_are_sent_as_the_default() {
+        let sent = |u: J| with_default_replicas(&u).into_owned();
+        let one = json!({"index.number_of_replicas": 1});
+        for u in [
+            json!({"index.number_of_replicas": null}),
+            json!({"index": {"number_of_replicas": null}}),
+            json!({"settings": {"number_of_replicas": null}}),
+        ] {
+            assert_eq!(sent(u), one);
+        }
+        let same = json!({"settings": {"index": {"number_of_replicas": 2, "refresh_interval": null}}});
+        assert_eq!(sent(same.clone()), same);
+    }
 
     #[test]
     fn date_detection_and_template_merge() {

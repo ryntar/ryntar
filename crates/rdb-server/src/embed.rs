@@ -787,6 +787,7 @@ impl Server {
             if let Err(e) = snaprestore::sweep_local(&core.api) {
                 snapshot::warn("cleaning up broken-off restores failed", &e);
             }
+            crate::percolate::sweep(&core.api);
             let (core, quit) = (core.clone(), self.quit.clone());
             self.threads.push(spawn("catalog-saver", move || {
                 while !nap(Duration::from_millis(500), &quit) {

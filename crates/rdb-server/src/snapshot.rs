@@ -1189,7 +1189,11 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             .aliases
             .iter()
             .map(|(a, m)| (a.clone(), m.keys().cloned().collect::<Vec<_>>()));
-        (cat.indices.clone(), names.collect::<BTreeMap<_, _>>())
+        let names = names.collect::<BTreeMap<_, _>>();
+        let mut indices = cat.indices.clone();
+        // (the index of a query that runs is gone in a moment, and a snapshot that has it holds it back)
+        indices.retain(|n, _| !crate::percolate::is_live(n));
+        (indices, names)
     };
     let is_hidden = |i: &Index| {
         i.name.starts_with(".ds-")

@@ -622,15 +622,8 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
 }
 
 /// The analyzer a text searched in a field goes through.
-fn analyzer_name(t: &FType) -> String {
-    match t {
-        FType::Text {
-            analyzer,
-            search_analyzer,
-        } => search_analyzer.as_ref().unwrap_or(analyzer).clone(),
-        FType::SearchAsYouType { analyzer } => analyzer.clone(),
-        _ => "keyword".into(),
-    }
+fn analyzer_name(f: &FieldDef) -> &str {
+    f.search_analyzer().unwrap_or("keyword")
 }
 
 /// The kind of a value as the parser of Elasticsearch names it.
@@ -1315,7 +1308,7 @@ impl crate::querystring::Words for ShardCtx<'_> {
     }
 
     fn analyzer<'x>(&self, f: &'x FieldDef) -> std::borrow::Cow<'x, str> {
-        analyzer_name(&f.ty).into()
+        analyzer_name(f).into()
     }
 
     fn knows(&self, analyzer: &str) -> bool {
@@ -2202,8 +2195,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     ignore_unmapped: ignores_unmapped(body)?,
                 });
             }
-            let rings =
-                crate::index::parse_shape(shape).ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+            let rings = crate::index::parse_shape(shape, true)
+                .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             Q::GeoShape {
                 field,
                 rings: crate::geo::QueryShape::new(rings),
@@ -4426,14 +4419,7 @@ impl<'a> ShardCtx<'a> {
         if let Some(a) = explicit {
             return self.index.analyzers.get(a);
         }
-        match &f.ty {
-            FType::Text {
-                analyzer,
-                search_analyzer,
-            } => self.index.analyzers.get(search_analyzer.as_deref().unwrap_or(analyzer)),
-            FType::SearchAsYouType { analyzer } => self.index.analyzers.get(analyzer),
-            _ => self.index.analyzers.get("keyword"),
-        }
+        self.index.analyzers.get(analyzer_name(f))
     }
 
     /// Field statistics per shard: (doc_count, sum_ttf).
@@ -5106,7 +5092,7 @@ impl<'a> ShardCtx<'a> {
                     continue;
                 }
                 (Some(a), _) => a.clone(),
-                (_, t) => analyzer_name(t),
+                _ => analyzer_name(f).to_string(),
             };
             match texts.iter_mut().find(|t| t.0 == analyzer) {
                 Some(t) => t.1.push((path.clone(), *b)),
@@ -5361,7 +5347,7 @@ impl<'a> ShardCtx<'a> {
                     crate::util::in_time();
                     let name = match &more.analyzer {
                         Some(a) => a.clone(),
-                        None => self.field(f).map(|f| analyzer_name(&f.ty)).unwrap_or_default(),
+                        None => self.field(f).map(|f| analyzer_name(f).to_string()).unwrap_or_default(),
                     };
                     if asked.insert(name) && !empty(f, query, more.analyzer.as_deref())? {
                         is = false;

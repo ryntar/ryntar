@@ -7,7 +7,7 @@
 use crate::analysis::Registry;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
-use crate::mapping::{FType, FieldDef, Mapping, Settings};
+use crate::mapping::{FType, FieldDef, IndexSort, Mapping, Settings};
 use crate::text::TextField;
 use crate::util;
 use crate::vectors::{VecCol, VecDir};
@@ -2862,17 +2862,9 @@ pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> 
     };
     for f in mapping.fields.values() {
         match &f.ty {
-            FType::Text {
-                analyzer,
-                search_analyzer,
-            } => {
+            FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
                 for_index(analyzer)?;
-                if let Some(s) = search_analyzer {
-                    analyzers.get(s)?;
-                }
-            }
-            FType::SearchAsYouType { analyzer } => {
-                for_index(analyzer)?;
+                analyzers.get(f.search_analyzer().unwrap_or(analyzer))?;
             }
             _ => {}
         }
@@ -3087,12 +3079,12 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
         "MULTIPOINT" => of
             .map(|p| {
                 let p = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')).unwrap_or(p);
-                parse_shape(&J::String(format!("POINT ({p})")))
+                parse_shape(&J::String(format!("POINT ({p})")), false)
             })
             .collect::<Option<_>>()?,
         "GEOMETRYCOLLECTION" if level < 20 => of
             .map(|p| match crate::esql::wkt_geojson(p) {
-                Some(g) => parse_shape(&g),
+                Some(g) => parse_shape(&g, false),
                 None => wkt_parts(p, level + 1),
             })
             .collect::<Option<_>>()?,
@@ -3102,16 +3094,18 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
 }
 
 /// The parts of a shape: polygons, lines ([`crate::geo::line_part`]) and points. An array of shapes is one of all
-/// their parts.
-pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
+/// their parts. `close`: a ring of a polygon that is not closed is closed (`coerce`), and not refused.
+pub fn parse_shape(v: &J, close: bool) -> Option<Vec<Rings>> {
+    // (a document that was accepted is read as it was then)
+    let as_before = crate::memgov::is_acknowledged();
     if let J::String(s) = v {
         return match crate::esql::wkt_geojson(s) {
-            Some(g) => parse_shape(&g),
+            Some(g) => parse_shape(&g, close),
             None => wkt_parts(s, 0),
         };
     }
     let all = |of: &J| -> Option<Vec<Rings>> {
-        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(parse_shape).collect();
+        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(|s| parse_shape(s, close)).collect();
         each.map(|e| e.concat())
     };
     if v.is_array() {
@@ -3120,6 +3114,10 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
     let t = v.get("type")?.as_str()?.to_ascii_lowercase();
     let pt = |p: &J| -> Option<(f64, f64)> {
         let a = p.as_array()?;
+        // (numbers only, with an altitude at most: a text might also be `NaN`)
+        if !as_before && !(a.len() <= 3 && a.iter().all(J::is_number)) {
+            return None;
+        }
         Some((json_f64(a.first()?)?, json_f64(a.get(1)?)?))
     };
     let ring = |r: &J| -> Option<Vec<(f64, f64)>> { r.as_array()?.iter().map(pt).collect() };
@@ -3128,13 +3126,31 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
         None => false,
     };
     let poly = |p: &J| -> Option<Vec<Rings>> {
-        let rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
+        let mut rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
         if rings.is_empty() || rings.iter().any(Vec::is_empty) {
             return None;
+        }
+        for r in rings.iter_mut().filter(|_| !as_before) {
+            if close && r.first() != r.last() {
+                r.push(r[0]);
+            }
+            if r.len() < 4 || r.first() != r.last() {
+                return None;
+            }
         }
         Some(crate::geo::polygon(rings, left))
     };
     let c = v.get("coordinates");
+    let line = |l: &J| ring(l).filter(|l| as_before || l.len() >= 2).map(crate::geo::line_part);
+    // (nothing is a shape only as text)
+    let of = if t == "geometrycollection" {
+        v.get("geometries")
+    } else {
+        c
+    };
+    if !as_before && of?.as_array()?.is_empty() {
+        return None;
+    }
     Some(match t.as_str() {
         "polygon" => poly(c?)?,
         "multipolygon" => c?.as_array()?.iter().map(poly).collect::<Option<Vec<_>>>()?.concat(),
@@ -3142,23 +3158,40 @@ pub fn parse_shape(v: &J) -> Option<Vec<Rings>> {
         "envelope" => {
             let a = c?.as_array()?;
             let (p1, p2) = (pt(a.first()?)?, pt(a.get(1)?)?);
+            // (the top left corner, then the bottom right one)
+            if !as_before && (a.len() != 2 || p1.1 < p2.1) {
+                return None;
+            }
             crate::geo::envelope(p1.0, p1.1, p2.0, p2.1)
         }
         "geometrycollection" => all(v.get("geometries")?)?,
-        "linestring" => vec![crate::geo::line_part(ring(c?).filter(|l| !l.is_empty())?)],
+        "linestring" => vec![line(c?).filter(|l| !l.iter().all(Vec::is_empty))?],
         "multipoint" => c?
             .as_array()?
             .iter()
             .map(|q| pt(q).map(|q| vec![vec![q]]))
             .collect::<Option<Vec<_>>>()?,
         // every line a part of its own
-        "multilinestring" => c?
-            .as_array()?
-            .iter()
-            .map(|l| ring(l).map(crate::geo::line_part))
-            .collect::<Option<Vec<_>>>()?,
+        "multilinestring" => c?.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?,
         _ => return None,
     })
+}
+
+/// The mapping for the time of one value: under its lock, or without.
+enum MappingRead<B> {
+    Brief(B),
+    Own(Arc<Mapping>),
+}
+
+impl<B: std::ops::Deref<Target = Arc<Mapping>>> std::ops::Deref for MappingRead<B> {
+    type Target = Mapping;
+
+    fn deref(&self) -> &Mapping {
+        match self {
+            MappingRead::Brief(m) => m,
+            MappingRead::Own(m) => m,
+        }
+    }
 }
 
 /// Index blocks (`index.blocks.*`): (setting, id, description), in the order Elasticsearch reports them.
@@ -3652,7 +3685,8 @@ impl Index {
     }
 
     /// The mapping under its read lock, for the parse of one document: no reference count is touched per key.
-    /// Never hold it over work given to a thread pool.
+    /// Never hold it over work given to a thread pool, nor over an analysis that may take long: a writer that waits
+    /// for it lets no search in.
     fn mapping_brief(&self) -> impl std::ops::Deref<Target = Arc<Mapping>> + '_ {
         self.mapping.0.read().unwrap_or_else(|p| p.into_inner())
     }
@@ -3736,7 +3770,8 @@ impl Index {
     pub(crate) fn parse_known(&self, root: &serde_json::Map<String, J>) -> EsResult<Option<ParsedDoc>> {
         let mut out = ParsedDoc::default();
         {
-            let m = self.mapping_brief();
+            // (the texts are analyzed meanwhile, see `check_analysis`: not under the lock)
+            let m = self.mapping();
             if !m.flattened.is_empty() {
                 return Ok(None);
             }
@@ -3750,7 +3785,7 @@ impl Index {
             if !self.known_into(&m, "".into(), root, &mut out, &mut count, limit, &mut names)? {
                 return Ok(None);
             }
-            // (under the same read of the mapping)
+            // (by the same mapping)
             self.finish_with(&m, &mut out, None)?;
         }
         Ok(Some(out))
@@ -4587,7 +4622,13 @@ impl Index {
     /// Indexes a value into a field. `follow` — whether the field's own `copy_to` applies (a value that
     /// arrived by `copy_to` is not copied further).
     fn index_value_from(&self, path: &str, v: &J, out: &mut ParsedDoc, follow: bool) -> EsResult<()> {
-        let mapping = self.mapping_brief();
+        let long = |v: &J| v.as_str().is_some_and(|t| t.len() > crate::analysis::unchecked());
+        let analyzed = self.analyzers.grows() || long(v) || v.as_array().is_some_and(|a| a.iter().any(long));
+        let mapping = if analyzed {
+            MappingRead::Own(self.mapping())
+        } else {
+            MappingRead::Brief(self.mapping_brief())
+        };
         let Some(f) = mapping.get(path) else { return Ok(()) };
         if follow && f.alias_of.is_some() {
             return Err(EsError::document_parsing(format!(
@@ -5110,7 +5151,11 @@ impl Index {
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
-                            let mut polys = parse_shape(x).ok_or_else(|| bad("geo_shape"))?;
+                            let close = def
+                                .extra
+                                .get("coerce")
+                                .is_some_and(|c| crate::mapping::json_word(c) == "true");
+                            let mut polys = parse_shape(x, close).ok_or_else(|| bad("geo_shape"))?;
                             // (an empty collection is no value)
                             if polys.is_empty() {
                                 return Ok(None);
@@ -6297,26 +6342,30 @@ impl Index {
     /// Segment row order: index sort (index.sort.*) or indexing order.
     fn sort_order(&self, docs: &[&PendingDoc]) -> Vec<usize> {
         let mut order: Vec<usize> = (0..docs.len()).collect();
-        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        let sort = self.settings.read().map(|s| s.sort_keys()).unwrap_or_default();
         if sort.is_empty() {
             return order;
         }
         let mapping = self.mapping();
-        let keys: Vec<(u32, bool)> = sort
-            .iter()
-            .filter_map(|(f, desc)| mapping.get(f).map(|d| (d.col, *desc)))
+        let keys: Vec<(u32, IndexSort)> = sort
+            .into_iter()
+            .filter_map(|k| Some((mapping.get(&k.field)?.col, k)))
             .collect();
         drop(mapping);
-        fn get(d: &PendingDoc, col: u32) -> Option<&Val> {
-            d.doc.vals.iter().find(|(c, _)| *c == col).map(|(_, v)| v)
+        fn get(d: &PendingDoc, col: u32, largest: bool) -> Option<&Val> {
+            // (the further values are ascending)
+            let further = || d.doc.extra.iter().rfind(|(c, _)| *c == col);
+            let last = if largest { further() } else { None };
+            last.or_else(|| d.doc.vals.iter().find(|(c, _)| *c == col))
+                .map(|(_, v)| v)
         }
         order.sort_by(|&a, &b| {
-            for (col, desc) in &keys {
-                let (x, y) = (get(docs[a], *col), get(docs[b], *col));
+            for (col, key) in &keys {
+                let (x, y) = (get(docs[a], *col, key.largest), get(docs[b], *col, key.largest));
                 let o = match (x, y) {
                     (None, None) => std::cmp::Ordering::Equal,
-                    (None, Some(_)) => std::cmp::Ordering::Greater, // missing ones — at the end
-                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => key.of_missing(),
+                    (Some(_), None) => key.of_missing().reverse(),
                     (Some(x), Some(y)) => {
                         let o = match (x, y) {
                             (Val::S(a), Val::S(b)) => a.as_bytes().cmp(b.as_bytes()),
@@ -6324,7 +6373,7 @@ impl Index {
                             (Val::F(a), Val::F(b)) => a.total_cmp(b),
                             _ => std::cmp::Ordering::Equal,
                         };
-                        if *desc {
+                        if key.desc {
                             o.reverse()
                         } else {
                             o
@@ -6355,36 +6404,71 @@ impl Index {
             return Ok(None);
         }
         let mapping = self.mapping().clone();
-        let sort = self.settings.read().map(|s| s.sort.clone()).unwrap_or_default();
+        let sort = self.settings.read().map(|s| s.sort_keys()).unwrap_or_default();
         if !sort.is_empty() {
-            let keys: Vec<(FieldDef, bool)> = sort
-                .iter()
-                .filter_map(|(f, desc)| mapping.get(f).map(|d| (d.clone(), *desc)))
+            let keys: Vec<(FieldDef, IndexSort)> = sort
+                .into_iter()
+                .filter_map(|k| Some((mapping.get(&k.field)?.clone(), k)))
                 .collect();
-            let mut dvs: Vec<Vec<Arc<Dv>>> = Vec::new();
-            for (d, _) in &keys {
-                dvs.push(segs.iter().map(|st| st.seg.dv(d.col)).collect::<EsResult<_>>()?);
+            // (with the further values of the rows, where the largest one counts)
+            type Column = (Arc<Dv>, Option<Arc<MultiCol>>);
+            let mut dvs: Vec<Vec<Column>> = Vec::new();
+            for (d, key) in &keys {
+                let of = |st: &SegState| {
+                    let further = key.largest.then(|| st.seg.multi.get(&d.col).cloned()).flatten();
+                    Ok((st.seg.dv(d.col)?, further))
+                };
+                dvs.push(segs.iter().map(of).collect::<EsResult<_>>()?);
             }
+            fn last(mv: &Option<Arc<MultiCol>>, row: usize) -> Option<(MvVals<'_>, usize)> {
+                let mv = mv.as_ref()?;
+                Some((mv.vals(), mv.range(row as u32).last()?))
+            }
+            let text = |(dv, mv): &Column, row: usize| -> Option<Arc<str>> {
+                match (last(mv, row), &**dv) {
+                    (Some((MvVals::K(c), i)), Dv::K { dict, .. }) => dict.get(c.get(i) as usize).cloned(),
+                    _ => dv.str_arc(row),
+                }
+            };
+            let float = |(dv, mv): &Column, row: usize| match last(mv, row) {
+                Some((MvVals::F(v), i)) => v.get(i),
+                Some((MvVals::I(v), i)) => v.get(i) as f64,
+                _ => dv.f64(row).unwrap_or(0.0),
+            };
+            let int = |(dv, mv): &Column, row: usize| match last(mv, row) {
+                Some((MvVals::I(v), i)) => v.get(i),
+                _ => dv.i64(row).unwrap_or(0),
+            };
             rows.sort_by(|a, b| {
-                for (k, (d, desc)) in keys.iter().enumerate() {
-                    let (da, db) = (&dvs[k][a.0 as usize], &dvs[k][b.0 as usize]);
+                for (k, (d, key)) in keys.iter().enumerate() {
+                    let (ca, cb) = (&dvs[k][a.0 as usize], &dvs[k][b.0 as usize]);
+                    let (da, db) = (&ca.0, &cb.0);
                     let (ra, rb) = (a.1 as usize, b.1 as usize);
                     let (ha, hb) = (da.has(ra), db.has(rb));
                     let o = match (ha, hb) {
                         (false, false) => std::cmp::Ordering::Equal,
-                        (false, true) => std::cmp::Ordering::Greater,
-                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => key.of_missing(),
+                        (true, false) => key.of_missing().reverse(),
                         (true, true) => {
                             let o = match &d.ty {
+                                FType::Keyword { .. } | FType::Ip | FType::Version
+                                    if ca.1.is_some() || cb.1.is_some() =>
+                                {
+                                    let (x, y) = (text(ca, ra), text(cb, rb));
+                                    x.as_deref()
+                                        .unwrap_or("")
+                                        .as_bytes()
+                                        .cmp(y.as_deref().unwrap_or("").as_bytes())
+                                }
                                 FType::Keyword { .. } | FType::Ip | FType::Version => da
                                     .str(ra)
                                     .unwrap_or("")
                                     .as_bytes()
                                     .cmp(db.str(rb).unwrap_or("").as_bytes()),
-                                t if t.is_float() => da.f64(ra).unwrap_or(0.0).total_cmp(&db.f64(rb).unwrap_or(0.0)),
-                                _ => da.i64(ra).unwrap_or(0).cmp(&db.i64(rb).unwrap_or(0)),
+                                t if t.is_float() => float(ca, ra).total_cmp(&float(cb, rb)),
+                                _ => int(ca, ra).cmp(&int(cb, rb)),
                             };
-                            if *desc {
+                            if key.desc {
                                 o.reverse()
                             } else {
                                 o

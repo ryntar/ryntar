@@ -2441,7 +2441,11 @@ fn search_shard(
     // sort keys, rows equal on the first are not in the order of the others)
     let presorted = match (
         specs.first().filter(|_| specs.len() == 1),
-        t.index.settings.read().ok().and_then(|s| s.sort.first().cloned()),
+        t.index
+            .settings
+            .read()
+            .ok()
+            .and_then(|s| s.sort_keys().into_iter().next()),
     ) {
         (
             Some(SortSpec {
@@ -2452,9 +2456,11 @@ fn search_shard(
                 mode: None,
                 ..
             }),
-            Some((sf, sdesc)),
+            Some(key),
             // (a runtime field of the name has values of its own)
-        ) => *f == sf && *desc == sdesc && !*missing_first && ctx.runtime_field(f).is_none(),
+        ) => {
+            *f == key.field && *desc == key.desc && !*missing_first && key.is_usual() && ctx.runtime_field(f).is_none()
+        }
         _ => false,
     };
     // the score of every matching row, when it is the same for all and the sort is by score alone (a
