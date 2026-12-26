@@ -136,14 +136,27 @@ fn included_terms_keep_their_counts_and_what_is_below() {
 #[test]
 fn a_change_of_params_stays_for_the_shard() {
     let s = crate::oracle::server();
-    let docs: Vec<J> = (0..5000).map(|i| json!({"n": i, "k": i % 2})).collect();
-    index(&s, "a", json!({"n": {"type": "long"}, "k": {"type": "long"}}), &docs);
+    // (two segments: a script has the map of its parameters anew for each, with the same values in it)
+    let doc = |n: u64| json!({"n": n, "k": n % 2});
+    let map = json!({"n": {"type": "long"}, "k": {"type": "long"}});
+    index(&s, "a", map, &(0..500).map(doc).collect::<Vec<_>>());
+    let more: String = (500..800)
+        .map(|n| format!("{{\"index\":{{}}}}\n{}\n", doc(n)))
+        .collect();
+    good(&s, "POST /a/_bulk?refresh=true", &more);
     let m = json!({"scripted_metric": {
-        "params": {"seen": 0}, "init_script": "state.n = 0",
-        "map_script": "params.seen += 1; state.n = params.seen", "combine_script": "return state.n",
-        "reduce_script": "long x = 0; for (s in states) { x += s } return x"
+        "params": {"seen": 0, "o": {"seen": 0}},
+        "init_script": "state.a = 0; state.b = 0; params.o.seen += 100",
+        "map_script": "params.seen += 1; params.o.seen += 1; \
+            if (params.seen > state.a) state.a = params.seen; state.b = params.o.seen",
+        "combine_script": "return [state.a, state.b]", "reduce_script": "return states[0]"
     }});
-    assert_eq!(agg(&s, "a", m)["value"], 5000);
+    assert_eq!(agg(&s, "a", m.clone())["value"], json!([500, 900]));
+    // (and every bucket has its own)
+    let r = agg(&s, "a", json!({"terms": {"field": "k"}, "aggs": {"m": m}}));
+    for b in r["buckets"].as_array().unwrap() {
+        assert_eq!(b["m"]["value"], json!([250, 500]), "{r}");
+    }
 }
 
 #[test]
@@ -411,23 +424,24 @@ fn a_reindex_does_not_read_what_it_writes() {
 fn a_text_like_the_mark_of_a_vector_stays() {
     let s = crate::oracle::server();
     let vec = json!({"type": "dense_vector", "dims": 2, "similarity": "l2_norm"});
-    let map =
-        json!({"k": {"type": "keyword"}, "o": {"type": "nested", "properties": {"v": vec, "t": {"type": "keyword"}}}});
-    let doc = json!({"k": "\u{0}v:1", "o": [{"v": [1, 2], "t": "\u{0}v:3"}]});
-    index(&s, "a", map, std::slice::from_ref(&doc));
-    // (a field of vectors that comes later: the segments are merged)
-    good(&s, "PUT /a/_mapping", &json!({"properties": {"v": vec}}).to_string());
-    good(&s, "PUT /a/_doc/1?refresh=true", r#"{"v": [3, 4], "k": "b"}"#);
-    good(&s, "POST /a/_forcemerge?max_num_segments=1", "");
+    let like = "\u{0}v:1";
+    let text = |s: &J| s["t"].clone();
+    // an object beside its vector
+    let nested = json!({"o": {"type": "nested", "properties": {"v": vec, "t": {"type": "keyword"}}}});
+    index(&s, "a", nested, &[json!({"o": [{"v": [1, 2], "t": like}]})]);
     let q = json!({"nested": {"path": "o", "query": {"match_all": {}}, "inner_hits": {}}});
-    let r = search(&s, "a", json!({ "query": q, "_source": {"exclude_vectors": false} }));
-    let hit = &r["hits"]["hits"][0];
-    assert_eq!(hit["_source"]["k"], doc["k"], "{r}");
-    assert_eq!(hit["_source"]["o"][0]["t"], doc["o"][0]["t"], "{r}");
+    let r = search(&s, "a", json!({ "query": q }));
     assert_eq!(
-        hit["inner_hits"]["o"]["hits"]["hits"][0]["_source"]["t"], doc["o"][0]["t"],
+        text(&r["hits"]["hits"][0]["inner_hits"]["o"]["hits"]["hits"][0]["_source"]),
+        like,
         "{r}"
     );
+    // a segment from before there were vectors, merged with one that has some
+    index(&s, "b", json!({"t": {"type": "keyword"}}), &[json!({"t": like})]);
+    good(&s, "PUT /b/_mapping", &json!({"properties": {"v": vec}}).to_string());
+    good(&s, "PUT /b/_doc/9?refresh=true", r#"{"v": [3, 4]}"#);
+    good(&s, "POST /b/_forcemerge?max_num_segments=1", "");
+    assert_eq!(text(&good(&s, "GET /b/_doc/0", "")["_source"]), like);
 }
 
 #[test]
@@ -501,11 +515,21 @@ fn a_random_sample_is_the_same_in_a_point_in_time() {
         .collect();
     good(&s, "POST /a/_bulk?refresh=true", &docs);
     let pit = good(&s, "POST /a/_pit?keep_alive=1m", "")["id"].clone();
-    for seed in 1..5 {
+    let sampled = |seed: u64| {
         let sample =
             json!({"random_sampler": {"probability": 0.1, "seed": seed}, "aggs": {"m": {"sum": {"field": "n"}}}});
-        let mut body = json!({"size": 0, "aggs": {"z": sample}});
-        let plain = search(&s, "a", body.clone())["aggregations"].clone();
+        json!({"size": 0, "aggs": {"z": sample}})
+    };
+    let plain: Vec<J> = (1..5)
+        .map(|x| search(&s, "a", sampled(x))["aggregations"].clone())
+        .collect();
+    // (the point in time stays behind)
+    let after: String = (0..30)
+        .map(|n| format!("{{\"index\":{{}}}}\n{{\"n\":{n}}}\n"))
+        .collect();
+    good(&s, "POST /a/_bulk?refresh=true", &after);
+    for (seed, plain) in (1..5).zip(plain) {
+        let mut body = sampled(seed);
         body["pit"] = json!({ "id": pit });
         assert_eq!(
             good(&s, "POST /_search", &body.to_string())["aggregations"],

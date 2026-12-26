@@ -838,6 +838,23 @@ mod tests {
     }
 
     /// With every wrapped part present (ids, vectors, multi-valued columns, text indexes, nested tables), the
+    /// A directory that cannot be read is an error: a copy without the files of it would look whole.
+    #[test]
+    fn an_unreadable_directory_has_no_suffixes() {
+        let dir = std::env::temp_dir().join(format!("ryntar-unread-{}", std::process::id()));
+        let s = server(Arc::new(rdb_format::storage::LocalFs::new(&dir).unwrap()));
+        ok(&s, "PUT", "/fs/_doc/1?refresh=true", &json!({"k": "a"}));
+        let index = index_of(&s, "fs");
+        let (seg, _) = index.shard_segments(0).remove(0);
+        assert!(seg.file_suffixes().is_ok());
+        let shard = dir.join(&index.uuid).join("0");
+        std::fs::rename(&shard, dir.join("away")).unwrap();
+        std::fs::write(&shard, "").unwrap();
+        assert!(seg.file_suffixes().is_err());
+        drop((seg, index, s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// files in storage are exactly the files `file_suffixes` lists, after flush, after the text indexes are
     /// built, and after a merge; the merged-away segments leave nothing behind (not even text build leftovers).
     #[test]

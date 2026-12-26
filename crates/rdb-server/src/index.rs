@@ -8523,6 +8523,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A vector of another width than the first of its segment has its place in the source, for the vector file has none.
+    #[test]
+    fn a_vector_of_another_width_stays_in_the_source() {
+        let made = [2, 3].map(|dims| {
+            let (index, dir) = plain_index(&format!("width{dims}"));
+            let v = serde_json::json!({"properties": {"v": {"type": "dense_vector", "dims": dims}}});
+            index.put_mapping(&v).expect("mapping");
+            (index, dir)
+        });
+        let docs = ["{\"v\":[1.0,2.0]}", "{\"v\":[1.0,2.0,3.0]}"];
+        let index = &made[0].0;
+        for (i, d) in docs.iter().enumerate() {
+            // (read by a mapping that has other dimensions, as one did that was asked before they were known)
+            let parsed = made[i].0.parse_doc(&serde_json::from_str(d).unwrap()).expect("parse");
+            let source = Arc::from(d.as_bytes());
+            index
+                .index_doc(i.to_string(), source, parsed, false, None)
+                .expect("index");
+        }
+        index.refresh().expect("refresh");
+        for (i, d) in docs.iter().enumerate() {
+            let (source, _, _) = index.get_doc(&i.to_string(), None, false).expect("get").expect("found");
+            assert_eq!(std::str::from_utf8(&source).unwrap(), *d);
+        }
+        for (index, dir) in made {
+            drop(index);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     fn plain_index(name: &str) -> (Arc<Index>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("ryntar-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
