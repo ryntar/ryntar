@@ -1179,6 +1179,9 @@ pub struct Node {
     ahead: Mutex<HashMap<(String, u32), HashMap<String, Vec<String>>>>,
     /// one at a time sends the segments of a shard ahead ([`Node::send_ahead`])
     ahead_locks: Mutex<HashMap<(String, u32), Arc<rdb_common::sync::Turn>>>,
+    /// One request of this node at a time changes the templates: all of them are written, over those the change was made
+    /// from, so many at once would only spoil each other's work ([`Server::templates_update`]).
+    pub(crate) templates_turn: rdb_common::sync::Turn,
     /// objects that nothing referred to when the garbage collection last looked
     unreferenced: Mutex<HashMap<(String, u32), HashSet<String>>>,
     /// pinned shard snapshots: PIT/scroll and the fetch phase
@@ -1382,6 +1385,7 @@ impl Node {
             install_locks: Mutex::default(),
             ahead: Mutex::default(),
             ahead_locks: Mutex::default(),
+            templates_turn: rdb_common::sync::Turn::new(),
             unreferenced: Mutex::default(),
             gc_at: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(CtxTable::new()),

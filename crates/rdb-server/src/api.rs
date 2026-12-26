@@ -2438,7 +2438,10 @@ impl Server {
             Some(n) => {
                 // (all of them are written: only over those the change was made from, or that of another would be lost)
                 let known = n.masters_know(2);
+                // (those of this node one after another; what is left are changes through other nodes)
+                let _turn = n.templates_turn.wait();
                 for left in (0..50).rev() {
+                    crate::util::in_time();
                     let state = n.sm.get();
                     let before = &state.templates;
                     let t = guarded_reading(|| {

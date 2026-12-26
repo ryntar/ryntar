@@ -714,6 +714,23 @@ fn templates_and_settings_changed_at_once_are_all_kept() {
     }
 }
 
+/// More at once than one of them would try again: Kibana puts all its templates together when it starts.
+#[test]
+fn many_templates_at_once_through_one_node() {
+    let c = Cluster::start("manytemplates");
+    rdb_common::thread::scope(|s| {
+        for k in 0..100 {
+            let c = &c;
+            s.spawn(move || {
+                let body = format!(r#"{{"template":{{"mappings":{{"properties":{{"f{k}":{{"type":"keyword"}}}}}}}}}}"#);
+                c.call(0, "PUT", &format!("/_component_template/c{k}"), &body);
+            });
+        }
+    });
+    let r = c.call(1, "GET", "/_component_template/c*", "");
+    assert_eq!(r["component_templates"].as_array().map(|a| a.len()), Some(100), "{r}");
+}
+
 /// A snapshot holds the kv keys of every shard, and a restore puts each where its slot is.
 #[test]
 fn a_snapshot_has_the_keys_of_every_kv_shard() {
