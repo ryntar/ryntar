@@ -68,7 +68,8 @@ impl Job {
 
     /// Waits until it is done, or `most` is over.
     fn wait(&self, most: Duration) -> Option<Arc<Done>> {
-        let end = Instant::now() + most;
+        // (`-1` is without end: a clock cannot add that)
+        let end = Instant::now() + most.min(Duration::from_secs(365 * 86_400));
         let mut d = self.done.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -85,7 +86,32 @@ impl Job {
     }
 
     fn finish(&self, done: Done) {
+        self.finish_within(done, most_kept());
+    }
+
+    /// An answer that would make those kept here longer than `most` together is given up: nobody may ever come for it.
+    fn finish_within(&self, mut done: Done, most: usize) {
+        // (one at a time: each counts those before it)
+        let all = jobs();
+        let kept: usize = all.values().filter_map(|j| j.done()).map(|d| d.text.len()).sum();
+        if done.error.is_none() && kept.saturating_add(done.text.len()) > most {
+            let e = EsError::new(
+                429,
+                "circuit_breaking_exception",
+                format!(
+                    "[async_search] the answers kept on this node would take [{}] bytes, more than the limit of [{most}]: \
+                     delete those that are not needed, or keep them for a shorter time",
+                    kept.saturating_add(done.text.len())
+                ),
+            );
+            let mut v = e.to_json();
+            v["status"] = json!(e.status);
+            done.status = e.status;
+            done.text = v.to_string();
+            done.error = Some(J::Object(e.cause()));
+        }
         *self.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(done));
+        drop(all);
         self.told.notify_all();
     }
 
@@ -336,19 +362,14 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         jobs().remove(&id);
         return Ok(Response::json(d.status, d.text.clone().into_bytes()));
     }
-    let kept = asked.keep_done && kept_bytes() <= most_kept();
+    let kept = asked.keep_done;
     if !kept {
         jobs().remove(&id);
     }
     job.answer(kept.then_some(sealed.as_str()), Some(&d))
 }
 
-/// What the answers kept on this node take together.
-fn kept_bytes() -> usize {
-    jobs().values().filter_map(|j| j.done()).map(|d| d.text.len()).sum()
-}
-
-/// (as the results cache)
+/// What the answers kept on this node may take together (as the results cache).
 fn most_kept() -> usize {
     crate::memgov::sizes().pending.clamp(16 << 20, 1 << 30)
 }
@@ -510,4 +531,63 @@ fn shards_of(text: &str) -> Option<J> {
         shards: J,
     }
     serde_json::from_str::<Only>(text).ok().map(|o| o.shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str) -> Arc<Job> {
+        let j = Arc::new(Job {
+            kind: Kind::Search,
+            start: now(),
+            expires: AtomicU64::new(u64::MAX),
+            done: Mutex::new(None),
+            told: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+        });
+        jobs().insert(id.into(), j.clone());
+        j
+    }
+
+    fn done(n: usize) -> Done {
+        Done {
+            status: 200,
+            text: "x".repeat(n),
+            error: None,
+            at: 1,
+        }
+    }
+
+    /// Searches that end after their client was told to come again count as those it waited for.
+    #[test]
+    fn answers_nobody_comes_for_do_not_pile_up() {
+        // (more than all that other tests of the process keep meanwhile)
+        const BIG: usize = 50 << 20;
+        let most = 2 * BIG + BIG / 2;
+        let ended: Vec<u16> = (0..4)
+            .map(|i| {
+                let j = job(&format!("pile-{i}"));
+                j.finish_within(done(BIG), most);
+                j.done().unwrap().status
+            })
+            .collect();
+        assert_eq!(ended, [200, 200, 429, 429]);
+        jobs().remove("pile-0");
+        let j = job("pile-4");
+        j.finish_within(done(BIG), most);
+        assert_eq!(j.done().unwrap().status, 200);
+        jobs().retain(|id, _| !id.starts_with("pile-"));
+    }
+
+    #[test]
+    fn a_wait_without_end_is_one() {
+        let j = job("wait-1");
+        let k = j.clone();
+        let t = rdb_common::thread::spawn(move || k.wait(Duration::MAX).is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        j.finish_within(done(1), usize::MAX);
+        assert!(t.join().unwrap());
+        jobs().remove("wait-1");
+    }
 }
