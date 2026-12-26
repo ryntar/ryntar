@@ -229,6 +229,13 @@ pub struct Run<'p> {
     vars: Vec<V>,
     base: usize,
     steps: u64,
+    /// [`super::work`] of its own expressions
+    worked: u64,
+    /// steps the clock was not told of
+    pace: usize,
+    limits: super::Limits,
+    /// the lowest place on the stack where there is no need to ask
+    floor: usize,
     /// where what went wrong went wrong first
     fail: u32,
     /// what the null-safe access under way is of
@@ -244,12 +251,24 @@ pub struct Run<'p> {
 type Args<'a> = &'a [V];
 
 impl Run<'_> {
+    /// Whether there is stack for one more level: see [`stack`].
+    #[inline]
+    fn stack(&self) -> EsResult<()> {
+        if crate::painless::stack_at() < self.floor {
+            return super::stack();
+        }
+        Ok(())
+    }
+
     pub fn tick(&mut self) -> EsResult<()> {
         self.steps += 1;
-        crate::util::paced(4);
+        self.pace += 4;
+        if self.pace >= 1 << 10 {
+            crate::util::paced(std::mem::take(&mut self.pace));
+        }
         // (one step can go over a large list or string: that counts too)
-        let limits = limits();
-        if self.steps + WORK.with(|w| w.get()) / WORK_PER_STEP > limits.steps {
+        let limits = &self.limits;
+        if self.steps + (self.worked + WORK.get()) / WORK_PER_STEP > limits.steps {
             return Err(thrown(
                 "painless_error",
                 "The maximum number of statements that can be executed in a loop has been reached.",
@@ -290,7 +309,7 @@ impl Run<'_> {
     }
 
     fn stmt(&mut self, s: &St) -> EsResult<Flow> {
-        stack()?;
+        self.stack()?;
         self.tick()?;
         Ok(match &s.k {
             Stk::Expr(e) => {
@@ -498,9 +517,27 @@ impl Run<'_> {
         }
     }
 
+    /// `doc['f'].value` where it is a value: what most scripts do most, without what is between.
+    #[inline]
+    fn first_value(&mut self, of: &X, name: &str) -> Option<V> {
+        let (Xk::At(d, f, _) | Xk::MapAt(d, f)) = &of.k else {
+            return None;
+        };
+        let (Xk::Local(slot, _), Xk::Lit(V::Str(f)), "value") = (&d.k, &f.k, name) else {
+            return None;
+        };
+        let V::Doc(d) = &self.vars[self.base + *slot as usize] else {
+            return None;
+        };
+        let v = d.0.usual(f)?;
+        // (what it would have counted)
+        self.worked += 1;
+        Some(v)
+    }
+
     fn value(&mut self, x: &X) -> EsResult<V> {
-        stack()?;
-        work(1);
+        self.stack()?;
+        self.worked += 1;
         Ok(match &x.k {
             Xk::Lit(v) => v.clone(),
             Xk::Local(slot, _) => self.vars[self.base + *slot as usize].clone(),
@@ -600,9 +637,12 @@ impl Run<'_> {
                 let var = matches!(of.k, Xk::Local(..));
                 self.with(args, |run, a| call::by_name(run, &v, name, a, types, site, var))?
             }
-            Xk::Get(of, name) => {
+            Xk::Get(of, name, site) => {
+                if let Some(v) = self.first_value(of, name) {
+                    return Ok(v);
+                }
                 let v = self.eval(of)?;
-                call::get(self, &v, name)?
+                call::get(self, &v, name, Some(site))?
             }
             Xk::At(of, i, ty) => {
                 let (v, k) = (self.eval(of)?, self.eval(i)?);
@@ -719,7 +759,7 @@ impl Run<'_> {
         fill: impl FnOnce(&mut [V], usize),
         body: &[St],
     ) -> EsResult<V> {
-        stack()?;
+        self.stack()?;
         self.tick()?;
         let (base, top) = (self.base, self.vars.len());
         self.vars.resize(top + slots as usize, V::Null);
@@ -897,7 +937,7 @@ impl Run<'_> {
         }
         let old = match change {
             None => V::Null,
-            Some(_) if named => call::get(self, &of, &key_name(&key))?,
+            Some(_) if named => call::get(self, &of, &key_name(&key), None)?,
             Some(_) => call::at(self, &of, &key)?,
         };
         let new = match change {
@@ -973,6 +1013,10 @@ impl Program {
         crate::api::guarded_reading(|| self.run_with(vars, false)).map(drop)
     }
 
+    pub fn body(&self) -> &[St] {
+        &self.body
+    }
+
     pub fn doc_reads(&self) -> DocReads {
         self.reads.clone()
     }
@@ -998,6 +1042,10 @@ impl Program {
             vars,
             base: 0,
             steps: 0,
+            worked: 0,
+            pace: 0,
+            limits: limits(),
+            floor: super::stack_floor(),
             fail: NOWHERE,
             it: V::Null,
             mask: self.context.mask(),
@@ -1028,6 +1076,7 @@ impl Program {
         let mut run = self.begin(vars, doc.clone());
         run.emitted = emitted;
         let out = self.body_of(&mut run);
+        crate::util::paced(run.pace);
         *room = run.vars;
         out
     }
@@ -1056,7 +1105,8 @@ impl Program {
         run.emitted = emitted;
         let last = self.body_of(&mut run);
         DONE.with(|d| {
-            let work = WORK.with(|w| w.get()) / WORK_PER_STEP;
+            crate::util::paced(run.pace);
+            let work = (run.worked + WORK.get()) / WORK_PER_STEP;
             d.set(d.get().saturating_add(run.steps + work))
         });
         let last = last?;

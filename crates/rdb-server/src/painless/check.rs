@@ -1550,7 +1550,7 @@ impl Checker<'_> {
         let t = self.t;
         let int = t.of_prim(Prim::Int);
         if ty.is_def() {
-            return Ok((Xk::Get(boxed(of), name.clone()), Ty::DEF));
+            return Ok((Xk::Get(boxed(of), name.clone(), Site::default()), Ty::DEF));
         }
         if ty.1 > 0 {
             return match &**name {
@@ -1573,7 +1573,7 @@ impl Checker<'_> {
             return Ok((Xk::ListAt(boxed(of), boxed(i)), Ty::DEF));
         }
         if let Some(m) = ty.class().and_then(|c| c.fields.iter().find(|m| m.name == &**name)) {
-            return Ok((Xk::Get(boxed(of), name.clone()), m.ret));
+            return Ok((Xk::Get(boxed(of), name.clone(), Site::default()), m.ret));
         }
         if t.setter(ty, name, self.mask).is_some() {
             return Err(Fault::illegal(

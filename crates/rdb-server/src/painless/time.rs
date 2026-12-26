@@ -245,7 +245,7 @@ impl Wall {
             "NANO_OF_DAY" => s * NANOS + self.1 as i64,
             "MICRO_OF_SECOND" => self.1 as i64 / 1000,
             "MICRO_OF_DAY" => s * 1_000_000 + self.1 as i64 / 1000,
-            "MILLI_OF_DAY" => s * 1000 + self.1 as i64 / 1_000_000,
+            "MILLI_OF_DAY" => s.saturating_mul(1000).saturating_add(self.1 as i64 / 1_000_000),
             "CLOCK_HOUR_OF_AMPM" => (s / 3600 + 11) % 12 + 1,
             "ALIGNED_DAY_OF_WEEK_IN_MONTH" => (d - 1) % 7 + 1,
             "ALIGNED_WEEK_OF_MONTH" => (d - 1) / 7 + 1,
@@ -670,7 +670,7 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
         let (z, offset) = self::zone(r)?;
         return Ok(Time::Zoned(0, 0, z, offset).moved(w));
     }
-    of(w.0 * 1000, zone, Some(nanos))
+    of(w.0.saturating_mul(1000), zone, Some(nanos))
 }
 
 /// A zone by its name, and whether that is an offset (`ZoneOffset`).
@@ -876,7 +876,7 @@ impl Time {
                 match class {
                     "ZonedDateTime" => zoned,
                     "LocalDateTime" => zoned.wall().map_or(Time::Local(0, 0), |w| Time::Local(w.0, w.1)),
-                    _ => Time::Offset(w.0, w.1, z.offset_at(w.0 * 1000)),
+                    _ => Time::Offset(w.0, w.1, z.offset_at(w.0.saturating_mul(1000))),
                 }
             }
             ("OffsetDateTime", "of", [.., V::Time(z)]) => {
@@ -1085,13 +1085,15 @@ impl Time {
             ("Year", Time::YearMonth(m), _) => Some(Time::Year(m.div_euclid(12))),
             ("ZoneId" | "ZoneOffset", Time::Zoned(s, _, z, o), _) => Some(match class {
                 "ZoneId" => Time::Zone(z.clone(), *o),
-                _ => Time::Zone(Zone::Fixed(z.offset_at(s * 1000)), true),
+                _ => Time::Zone(Zone::Fixed(z.offset_at(s.saturating_mul(1000))), true),
             }),
             ("ZoneId" | "ZoneOffset", Time::Offset(_, _, o), _) => Some(Time::Zone(Zone::Fixed(*o), true)),
             ("ZoneId", Time::Zone(z, o), _) => Some(Time::Zone(z.clone(), *o)),
             ("Instant", Time::Zoned(s, n, ..) | Time::Offset(s, n, _), _) => Some(Time::Instant(*s, *n)),
             ("ZonedDateTime", Time::Offset(s, n, o), _) => Some(Time::Zoned(*s, *n, Zone::Fixed(*o), true)),
-            ("OffsetDateTime", Time::Zoned(s, n, z, _), _) => Some(Time::Offset(*s, *n, z.offset_at(s * 1000))),
+            ("OffsetDateTime", Time::Zoned(s, n, z, _), _) => {
+                Some(Time::Offset(*s, *n, z.offset_at(s.saturating_mul(1000))))
+            }
             ("LocalDate", _, Some(w)) if day => Some(Time::Date(w.day())),
             ("LocalTime", _, Some(w)) if clock => Some(Time::Clock(w.in_day() * NANOS + w.1 as i64)),
             ("LocalDateTime", _, Some(w)) if day && clock => Some(Time::Local(w.0, w.1)),
@@ -1127,7 +1129,7 @@ impl Time {
 
     fn wall(&self) -> Option<Wall> {
         Some(match self {
-            Time::Zoned(s, n, z, _) => Wall(s + z.offset_at(s * 1000) / 1000, *n),
+            Time::Zoned(s, n, z, _) => Wall(s + z.offset_at(s.saturating_mul(1000)) / 1000, *n),
             Time::Local(s, n) => Wall(*s, *n),
             Time::Date(d) => Wall(d * DAY, 0),
             Time::Clock(n) => Wall(n / NANOS, (n % NANOS) as u32),
@@ -1139,7 +1141,9 @@ impl Time {
     /// The same kind of value with another wall clock.
     fn moved(&self, w: Wall) -> Time {
         match self {
-            Time::Zoned(_, _, z, o) => Time::Zoned(z.to_utc(w.0 * 1000).div_euclid(1000), w.1, z.clone(), *o),
+            Time::Zoned(_, _, z, o) => {
+                Time::Zoned(z.to_utc(w.0.saturating_mul(1000)).div_euclid(1000), w.1, z.clone(), *o)
+            }
             Time::Offset(_, _, o) => Time::Offset(w.0 - o / 1000, w.1, *o),
             Time::Date(_) => Time::Date(w.day()),
             Time::Clock(_) => Time::Clock(w.in_day() * NANOS + w.1 as i64),
@@ -1151,7 +1155,7 @@ impl Time {
     pub fn millis(&self) -> Option<i64> {
         match self {
             Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Offset(s, n, _) => {
-                Some(s * 1000 + *n as i64 / 1_000_000)
+                Some(s.saturating_mul(1000).saturating_add(*n as i64 / 1_000_000))
             }
             _ => None,
         }
@@ -1163,7 +1167,10 @@ impl Time {
             (Time::Zoned(_, _, z, _), Some(ms), _) => Some((ms, z.clone())),
             (Time::Offset(_, _, o), Some(ms), _) => Some((ms, Zone::Fixed(*o))),
             (_, Some(ms), _) => Some((ms, Zone::UTC)),
-            (_, _, Some(w)) => Some((w.0 * 1000 + w.1 as i64 / 1_000_000, Zone::UTC)),
+            (_, _, Some(w)) => Some((
+                w.0.saturating_mul(1000).saturating_add(w.1 as i64 / 1_000_000),
+                Zone::UTC,
+            )),
             _ => None,
         }
     }
@@ -1173,7 +1180,12 @@ impl Time {
         match self {
             Time::Zoned(s, _, z, offset) => {
                 let w = self.wall().unwrap_or(Wall(*s, 0));
-                let at = format!("{}T{}{}", w.date_text(), w.clock_text(), z.offset_text(s * 1000));
+                let at = format!(
+                    "{}T{}{}",
+                    w.date_text(),
+                    w.clock_text(),
+                    z.offset_text(s.saturating_mul(1000))
+                );
                 match (z, offset) {
                     (_, true) => at,
                     (Zone::Named(id, _), _) => format!("{at}[{id}]"),
@@ -1228,10 +1240,14 @@ impl Time {
     /// As an answer has it: what is a point in time in the format of dates.
     pub fn printed(&self) -> String {
         match self {
-            Time::Zoned(s, _, z, _) => crate::datemath::format_date(None, self.millis().unwrap_or(s * 1000), z),
-            Time::Instant(s, _) => {
-                crate::datemath::format_date(None, self.millis().unwrap_or(s * 1000), &crate::tz::Zone::UTC)
+            Time::Zoned(s, _, z, _) => {
+                crate::datemath::format_date(None, self.millis().unwrap_or(s.saturating_mul(1000)), z)
             }
+            Time::Instant(s, _) => crate::datemath::format_date(
+                None,
+                self.millis().unwrap_or(s.saturating_mul(1000)),
+                &crate::tz::Zone::UTC,
+            ),
             t => t.text(),
         }
     }
@@ -1245,7 +1261,7 @@ impl Time {
         let local = |w: Wall| date(w.day()) ^ long(w.in_day() * NANOS + w.1 as i64);
         match self {
             Time::Zoned(s, _, z, offset) => {
-                let off = (z.offset_at(s * 1000) / 1000) as i32;
+                let off = (z.offset_at(s.saturating_mul(1000)) / 1000) as i32;
                 let id = match (z, offset) {
                     (Zone::Named(id, _), _) => super::table::text_hash(id),
                     (_, true) => off,
@@ -1304,9 +1320,15 @@ impl Time {
         }
         let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
         let (ms, zone) = match (self, self.wall()) {
-            (Time::Offset(s, n, o), _) => (s * 1000 + *n as i64 / 1_000_000, Zone::Fixed(*o)),
-            (Time::Zoned(s, n, z, _), _) => (s * 1000 + *n as i64 / 1_000_000, z.clone()),
-            (_, Some(w)) => (w.0 * 1000 + w.1 as i64 / 1_000_000, Zone::UTC),
+            (Time::Offset(s, n, o), _) => (
+                s.saturating_mul(1000).saturating_add(*n as i64 / 1_000_000),
+                Zone::Fixed(*o),
+            ),
+            (Time::Zoned(s, n, z, _), _) => (s.saturating_mul(1000).saturating_add(*n as i64 / 1_000_000), z.clone()),
+            (_, Some(w)) => (
+                w.0.saturating_mul(1000).saturating_add(w.1 as i64 / 1_000_000),
+                Zone::UTC,
+            ),
             _ => return Err(err(format!("cannot format a [{}] by a pattern", self.type_name()))),
         };
         Ok(V::str(crate::datefmt::print(&items, ms, &zone)))
@@ -1355,7 +1377,7 @@ impl Time {
                     ("offset_date_time", Time::Local(..)) => return Err(without("OffsetSeconds")),
                     (_, Time::Local(..)) => at,
                     (_, Time::Zoned(s, _, z, offset)) => {
-                        let at = at + &z.offset_text(s * 1000);
+                        let at = at + &z.offset_text(s.saturating_mul(1000));
                         match (name, z, offset) {
                             ("offset_date_time", ..) | (_, _, true) => at,
                             (_, Zone::Named(id, _), _) => format!("{at}[{id}]"),
@@ -1437,7 +1459,7 @@ impl Time {
             _ => {}
         }
         if let (Time::Zoned(s, n, z, _), _) | (Time::Instant(s, n), z) = (&**self, &Zone::UTC) {
-            let millis = || s * 1000 + *n as i64 / 1_000_000;
+            let millis = || s.saturating_mul(1000).saturating_add(*n as i64 / 1_000_000);
             match (name, a) {
                 ("toInstant", []) => return time(Time::Instant(*s, *n)),
                 ("toEpochMilli" | "getMillis", []) => return int(millis()),
@@ -1664,7 +1686,7 @@ impl Time {
         let clock = CLOCK.contains(&f) || f == "CLOCK_HOUR_OF_AMPM";
         match (self, f) {
             (Time::Offset(_, _, o), "OFFSET_SECONDS") => Some(o / 1000),
-            (Time::Zoned(s, _, z, _), "OFFSET_SECONDS") => Some(z.offset_at(s * 1000) / 1000),
+            (Time::Zoned(s, _, z, _), "OFFSET_SECONDS") => Some(z.offset_at(s.saturating_mul(1000)) / 1000),
             (Time::Offset(s, ..), "INSTANT_SECONDS") => Some(*s),
             (Time::Date(_), _) if clock => None,
             (Time::Clock(_), _) if !clock => None,
@@ -2060,14 +2082,19 @@ impl Time {
                     _ => Ok(None),
                 }
             }
-            (Time::Zoned(s, n, z, _), "toOffsetDateTime", []) => time(Time::Offset(*s, *n, z.offset_at(s * 1000))),
+            (Time::Zoned(s, n, z, _), "toOffsetDateTime", []) => {
+                time(Time::Offset(*s, *n, z.offset_at(s.saturating_mul(1000))))
+            }
             (Time::Zoned(..), "withZoneSameLocal", [V::Time(to)]) => match (&**to, self.wall()) {
                 (Time::Zone(z, o), Some(w)) => time(Time::Zoned(0, 0, z.clone(), *o).moved(w)),
                 _ => Ok(None),
             },
-            (Time::Zoned(s, n, z, _), "withFixedOffsetZone", []) => {
-                time(Time::Zoned(*s, *n, Zone::Fixed(z.offset_at(s * 1000)), true))
-            }
+            (Time::Zoned(s, n, z, _), "withFixedOffsetZone", []) => time(Time::Zoned(
+                *s,
+                *n,
+                Zone::Fixed(z.offset_at(s.saturating_mul(1000))),
+                true,
+            )),
             (Time::Zoned(..), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
                 Ok(Some(V::Time(self.clone())))
             }
@@ -2182,7 +2209,7 @@ impl Time {
             Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Local(s, n) => (*s, *n),
             t => (t.wall().map_or(0, |w| w.0), 0),
         };
-        (Wall(s + z.offset_at(s * 1000) / 1000, n), s)
+        (Wall(s + z.offset_at(s.saturating_mul(1000)) / 1000, n), s)
     }
 
     /// `InternalSqlScriptUtils.dateTrunc`; `None`: there is no such unit.

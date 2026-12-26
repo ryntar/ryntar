@@ -5420,6 +5420,15 @@ fn collect_combos(
     ctx: &ShardCtx<'_>,
     st: &SegState,
 ) -> EsResult<()> {
+    // (most rows are past the page by their first key alone; that is told before anything is made for them)
+    if let Some(last) = cut.as_ref().and_then(|c| c.key.as_ref()).filter(|_| size != usize::MAX) {
+        let one = p.mcomp.iter().all(|m| m.is_none());
+        if let (true, Some(k @ Some(_))) = (one, p.comp.first().map(|dv| sources[0].key(dv, row as usize))) {
+            if cmp_comp(&sources[..1], &[k], &last[..1]).is_gt() {
+                return Ok(());
+            }
+        }
+    }
     // (the list of a source with its keys, then a key of all of them for each combination)
     let of_key = sources.len() * std::mem::size_of::<Option<TKey>>() + 128;
     crate::memgov::made(sources.len() * 80, "<agg>");
@@ -6980,17 +6989,33 @@ impl ShardAggs {
                 generic.push(i);
             }
         }
+        if let Some(i) = generic
+            .iter()
+            .position(|i| xstats::only_script(&self.defs[*i]))
+            .filter(|_| generic.len() == 1)
+        {
+            let i = generic.remove(i);
+            xstats::collect_rows(&self.defs[i], &mut preps[i], &mut self.states[i], docs, scores)?;
+        }
         if !generic.is_empty() {
-            for (k, row) in docs.iter().enumerate() {
-                // (buckets take memory as rows come: looked at now and then)
-                if k % 4096 == 0 {
-                    crate::memgov::check_search("<agg>")?;
+            let scripts = generic.iter().any(|i| xstats::has_script(&self.defs[*i]));
+            let mut rows = || {
+                for (k, row) in docs.iter().enumerate() {
+                    // (buckets take memory as rows come: looked at now and then)
+                    if k % 4096 == 0 {
+                        crate::memgov::check_search("<agg>")?;
+                    }
+                    let score = scores.map_or(0.0, |s| s[row as usize]);
+                    crate::util::paced(generic.len());
+                    for &i in &generic {
+                        collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
+                    }
                 }
-                let score = scores.map_or(0.0, |s| s[row as usize]);
-                crate::util::paced(generic.len());
-                for &i in &generic {
-                    collect_one(&self.defs[i], &mut preps[i], &mut self.states[i], row, score, ctx, st)?;
-                }
+                Ok(())
+            };
+            match scripts {
+                true => crate::api::guarded_reading(rows)?,
+                false => rows()?,
             }
         }
         // codes seen by root cardinalities → values

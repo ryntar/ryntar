@@ -7,7 +7,7 @@
 use crate::error::{EsError, EsResult};
 use crate::hitfields::SegBinding;
 use crate::index::SegState;
-use crate::painless::{self, context::Context, V};
+use crate::painless::{self, context::Context, plan::Plain, V};
 use crate::query::ShardCtx;
 use crate::script::{Doubles, Fast, Script, Val};
 use crate::scriptdoc::{Bound, Names, SegCols};
@@ -281,6 +281,15 @@ impl SegScript {
     /// The same as a number.
     #[inline]
     pub fn number(&self, bound: &mut Option<Bound>, row: u32, score: f32) -> EsResult<f64> {
+        if let Some(b) = bound {
+            b.go(row, score)?;
+            match b.plain() {
+                Some(Plain::Num(x)) => return Ok(x),
+                Some(Plain::Long(n)) => return Ok(n as f64),
+                Some(Plain::Int(n)) => return Ok(n as f64),
+                _ => {}
+            }
+        }
         match self.value(bound, row, score)? {
             V::Num(x) => Ok(x),
             v => painless::as_f64(&v).ok_or_else(|| {
@@ -294,6 +303,12 @@ impl SegScript {
     }
 
     pub fn truth(&self, bound: &mut Option<Bound>, row: u32) -> EsResult<bool> {
+        if let Some(b) = bound {
+            b.go(row, 0.0)?;
+            if let Some(Plain::Bool(b)) = b.plain() {
+                return Ok(b);
+            }
+        }
         match self.value(bound, row, 0.0)? {
             V::Bool(b) => Ok(b),
             // (an expression has only numbers)

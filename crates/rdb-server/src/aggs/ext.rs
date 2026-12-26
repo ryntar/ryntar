@@ -762,7 +762,7 @@ pub struct XPrep {
     cols: Vec<Option<(Arc<Dv>, Option<Arc<crate::index::MultiCol>>)>>,
     /// per field of `cols`: mapped as a boolean
     /// the map script of a `scripted_metric`
-    map: Option<Box<crate::scriptdoc::Bound>>,
+    pub(super) map: Option<Box<crate::scriptdoc::Bound>>,
     /// `variable_width_histogram`: the value of the documents without one
     missing_f64: Option<f64>,
     /// `random_sampler`: the rows of the sample (`None`: every row) and whether the sub-aggregations collect

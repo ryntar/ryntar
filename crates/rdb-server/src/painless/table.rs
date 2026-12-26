@@ -209,7 +209,7 @@ pub enum Order {
 #[derive(Clone, Debug)]
 pub struct Table<T> {
     order: Order,
-    m: indexmap::IndexMap<Key, T>,
+    m: indexmap::IndexMap<Key, T, foldhash::fast::RandomState>,
 }
 
 impl<T> Default for Table<T> {
@@ -228,7 +228,7 @@ impl<T> Table<T> {
     pub fn new(order: Order) -> Self {
         Table {
             order,
-            m: indexmap::IndexMap::new(),
+            m: indexmap::IndexMap::default(),
         }
     }
 

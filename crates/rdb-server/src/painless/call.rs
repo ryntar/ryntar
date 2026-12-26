@@ -588,6 +588,12 @@ pub fn by_name(run: &mut Run, v: &V, name: &Rc<str>, a: &[V], types: &[Ty], site
     if matches!(v, V::Null) {
         return Err(null_def(name));
     }
+    // (what is done for every row of a segment)
+    if let (V::Set(s), "add", [x]) = (v, &**name, a) {
+        if s.kind() == Kind::Usual && !matches!(x, V::Fn(_)) {
+            return coll::add(run, v, x.clone()).map(V::Bool);
+        }
+    }
     let ty = class(v);
     let m = match site.0.get() {
         Some((t, m)) if t == ty => m,
@@ -708,7 +714,8 @@ fn wrong_type(m: &Member, types: &[Ty]) -> EsError {
 }
 
 /// `v.name`
-pub fn get(run: &mut Run, v: &V, name: &Rc<str>) -> EsResult<V> {
+/// `x.name`; `site`: where the getter of the class that came last is.
+pub fn get(run: &mut Run, v: &V, name: &Rc<str>, site: Option<&Site>) -> EsResult<V> {
     match v {
         V::Null => return Err(null_def(name)),
         // (no map has such a getter but `isEmpty`)
@@ -721,7 +728,17 @@ pub fn get(run: &mut Run, v: &V, name: &Rc<str>) -> EsResult<V> {
         _ => {}
     }
     let ty = class(v);
-    if let Some(m) = table().getter(ty, name, run.mask) {
+    let m = match site.and_then(|s| s.0.get()) {
+        Some((t, m)) if t == ty => m,
+        _ => {
+            let m = table().getter(ty, name, run.mask);
+            if let Some(s) = site {
+                s.0.set(Some((ty, m)));
+            }
+            m
+        }
+    };
+    if let Some(m) = m {
         return lib::method(run, v, m, &[], false);
     }
     match v {

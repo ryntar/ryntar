@@ -7,6 +7,7 @@
 use super::ext::Column;
 use super::*;
 use crate::mapping::Mapping;
+use crate::painless::plan::Plain;
 use crate::painless::{Name, Program, V};
 use crate::scriptdoc::{Bound, Names, SegDoc};
 use std::cell::RefCell;
@@ -527,6 +528,7 @@ struct Run<'s> {
     scores: Option<Rc<[f32]>>,
     /// `_value` is given and taken as a number
     number: bool,
+    ip: bool,
 }
 
 impl<'s> Run<'s> {
@@ -553,6 +555,7 @@ impl<'s> Run<'s> {
             ));
         }
         Ok(Run {
+            ip: matches!(f.ty, FType::Ip),
             number: s.field.is_some() && !matches!(f.ty, FType::Keyword { .. } | FType::Ip),
             s,
             bound,
@@ -731,6 +734,9 @@ pub(super) fn column(
                 crate::memgov::check_search("<agg>")?;
             }
             crate::util::paced(16);
+            if to.plain(&mut run, row, first, &mut has)? {
+                continue;
+            }
             list.clear();
             let done = run.row(row, |v| spread(v, text, &mut list));
             match done.and_then(|()| to.add(row, first, &list, s.each, ip, &mut has)) {
@@ -774,6 +780,19 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
     Ok(())
 }
 
+/// The code of a text, which may be a new one.
+fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut rustc_hash::FxHashMap<Arc<str>, u32>) -> EsResult<u32> {
+    if let Some(c) = known.get(text) {
+        return Ok(*c);
+    }
+    crate::memgov::try_made(text.len() + 80, "<agg>")?;
+    let s: Arc<str> = Arc::from(text);
+    let c = dict.len() as u32;
+    dict.push(s.clone());
+    known.insert(s, c);
+    Ok(c)
+}
+
 impl Values {
     fn new(f: &FieldDef, s: &Script, rows: usize) -> Values {
         match &f.ty {
@@ -789,6 +808,33 @@ impl Values {
             }
             _ => Values::F(vec![0.0; rows], Vec::new()),
         }
+    }
+
+    /// The value of a row where a script gives it in the shortest way; else it is not done.
+    #[inline]
+    fn plain(&mut self, run: &mut Run, row: u32, from: u32, has: &mut rdb_codec::Bitmap) -> EsResult<bool> {
+        if run.of.is_some() {
+            return Ok(false);
+        }
+        let score = run.scores.as_ref().and_then(|s| s.get(row as usize).copied());
+        if run.bound.go(row, score.unwrap_or(0.0)).is_err() {
+            return Ok(false);
+        }
+        let r = (row - from) as usize;
+        match (self, run.bound.plain()) {
+            (_, Some(Plain::Null)) => return Ok(true),
+            (Values::I(l, _), Some(Plain::Long(n) | Plain::Date(n))) => l[r] = n,
+            (Values::I(l, _), Some(Plain::Int(n))) => l[r] = n as i64,
+            (Values::F(l, _), Some(Plain::Num(x))) => l[r] = x,
+            (Values::F(l, _), Some(Plain::Long(n))) => l[r] = n as f64,
+            (Values::F(l, _), Some(Plain::Int(n))) => l[r] = n as f64,
+            (Values::K { codes, dict, known, .. }, Some(Plain::Text(s))) if !run.ip => {
+                codes[r] = coded(s, dict, known)?;
+            }
+            _ => return Ok(false),
+        }
+        has.set(r);
+        Ok(true)
     }
 
     /// The values of a row, from the smallest. The column begins at the row `from`.
@@ -855,17 +901,7 @@ impl Values {
                         }
                         false => text,
                     };
-                    l.push(match known.get(text) {
-                        Some(c) => *c,
-                        None => {
-                            crate::memgov::try_made(text.len() + 80, "<agg>")?;
-                            let s: Arc<str> = Arc::from(text);
-                            let c = dict.len() as u32;
-                            dict.push(s.clone());
-                            known.insert(s, c);
-                            c
-                        }
-                    });
+                    l.push(coded(text, dict, known)?);
                 }
                 if !each && l.len() > 1 {
                     l.sort_unstable();

@@ -1,5 +1,5 @@
 //! Patterns of dates as `java.time.format.DateTimeFormatter` reads and prints them, in English.
-use crate::datemath::{civil_ms, Unit};
+use crate::datemath::{days_from_civil, Unit};
 use crate::tz::Zone;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -173,7 +173,7 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
         in_day / 1000 % 60,
         in_day % 1000,
     );
-    let first = civil_ms(y, 1, 1) / DAY;
+    let first = days_from_civil(y, 1, 1);
     // (1970-01-01 was a Thursday; Monday is 0)
     let of_week = |day: i64| (day + 3).rem_euclid(7);
     // days since the Sunday a week begins with, in the calendar of the United States
@@ -215,7 +215,7 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
             'u' => year(y),
             'y' => year(if y > 0 { y } else { 1 - y }),
             'Y' => {
-                let next = civil_ms(y + 1, 1, 1) / DAY;
+                let next = days_from_civil(y + 1, 1, 1);
                 year(if next - since_sunday(next) <= day { y + 1 } else { y })
             }
             'G' => match (y > 0, n) {
@@ -234,7 +234,7 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
                 _ => (quarter + 1).to_string(),
             },
             'w' => {
-                let next = civil_ms(y + 1, 1, 1) / DAY;
+                let next = days_from_civil(y + 1, 1, 1);
                 num(match next - since_sunday(next) <= day {
                     true => 1,
                     false => (day - first + since_sunday(first)) / 7 + 1,
@@ -272,10 +272,10 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
             ISO_YEAR..=ISO_DAY => {
                 // (the year of a week is that of its Thursday)
                 let thursday = day - of_week(day) + 3;
-                let (year, ..) = crate::datemath::civil_of(thursday * DAY);
+                let (year, ..) = crate::datemath::civil_from_days(thursday);
                 match c {
                     ISO_YEAR => wide(year, 4),
-                    ISO_WEEK => format!("{:02}", (thursday - civil_ms(year, 1, 1) / DAY) / 7 + 1),
+                    ISO_WEEK => format!("{:02}", (thursday - days_from_civil(year, 1, 1)) / 7 + 1),
                     _ => (of_week(day) + 1).to_string(),
                 }
             }
@@ -683,14 +683,14 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
     let mut unit = Unit::Year;
     // the day
     let years = |y: i64| (y.abs() < 290_000_000).then_some(y);
-    let first = |y: i64| civil_ms(y, 1, 1) / DAY;
+    let first = |y: i64| days_from_civil(y, 1, 1);
     let of_era = r.of('y').map(|y| if r.of('G') == Some(0) { 1 - y } else { y });
     let year = match (r.of('u'), of_era) {
         (Some(a), Some(b)) if a != b => return None,
         (a, b) => a.or(b),
     };
     let date = |y: i64, m: i64, d: i64| {
-        let day = civil_ms(y, m, d) / DAY;
+        let day = days_from_civil(y, m, d);
         let (_, month, _, _) = crate::datemath::civil_of(day * DAY);
         (month == m).then_some(day)
     };
@@ -841,7 +841,11 @@ mod tests {
             there("X XX XXX XXXX XXXXX x Z ZZZZ ZZZZZ O OOOO z VV"),
             "-04 -0400 -04:00 -0400 -04:00 -04 -0400 GMT-04:00 -04:00 GMT-4 GMT-04:00 EDT America/New_York"
         );
-        let old = print(&items("yyyy uuuu y u G").unwrap(), civil_ms(-1, 5, 5), &Zone::UTC);
+        let old = print(
+            &items("yyyy uuuu y u G").unwrap(),
+            days_from_civil(-1, 5, 5) * DAY,
+            &Zone::UTC,
+        );
         assert_eq!(old, "0002 -0001 2 -1 BC");
         for (bad, why) in [
             ("ddd", "Too many pattern letters: d"),

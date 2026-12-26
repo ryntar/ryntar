@@ -32,6 +32,7 @@ mimalloc = { workspace = true }
 libc.workspace = true
 rustc-hash = "2"
 indexmap = { version = "2", features = ["serde"] }
+foldhash = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 # TLS of the client port; the version and the provider `ureq` brings in anyway (no OpenSSL, no aws-lc)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

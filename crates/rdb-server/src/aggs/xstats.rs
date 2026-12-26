@@ -72,7 +72,7 @@ thread_local! {
     static SCRIPTS: std::cell::RefCell<HashMap<(u64, Which), std::rc::Rc<Ready>>> =
         std::cell::RefCell::new(HashMap::new());
     /// The states of the buckets of this thread, by the definition: a script works on them where they are.
-    static LIVE: std::cell::RefCell<HashMap<u64, Vec<Live>>> = std::cell::RefCell::new(HashMap::new());
+    static LIVE: std::cell::RefCell<rustc_hash::FxHashMap<u64, Vec<Live>>> = std::cell::RefCell::new(Default::default());
     /// How many of those there are.
     static KEEPERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -952,6 +952,58 @@ fn numbers(dv: &Dv, multi: Option<&crate::index::MultiCol>, row: u32) -> Vec<f64
 
 type Col = (Arc<Dv>, Option<Arc<crate::index::MultiCol>>);
 
+/// Whether the map script of the aggregation is all there is to do for a row; then [`collect_rows`] does it.
+pub(super) fn only_script(d: &AggDef) -> bool {
+    matches!(&d.kind, Kind::X(x) if matches!(&**x, ext::XDef::Stats(SDef::Scripted(_)))) && d.subs.is_empty()
+}
+
+/// Whether a map script runs somewhere in the aggregation.
+pub(super) fn has_script(d: &AggDef) -> bool {
+    matches!(&d.kind, Kind::X(x) if matches!(&**x, ext::XDef::Stats(SDef::Scripted(_))))
+        || d.subs.iter().any(has_script)
+}
+
+/// The rows of a segment for a root aggregation that is a script.
+pub(super) fn collect_rows(
+    d: &AggDef,
+    p: &mut Prep,
+    s: &mut St,
+    docs: &RoaringBitmap,
+    scores: Option<&[f32]>,
+) -> EsResult<()> {
+    let (Kind::X(x), St::X(s)) = (&d.kind, s) else {
+        return Ok(());
+    };
+    let (ext::XDef::Stats(SDef::Scripted(def)), ext::XSt::Stats(SSt::Scripted { state, init, .. })) = (&**x, &mut **s)
+    else {
+        return Ok(());
+    };
+    if p.skip {
+        return Ok(());
+    }
+    let Some(map) = p.x.as_deref_mut().and_then(|p| p.map.as_mut()) else {
+        return Ok(());
+    };
+    if docs.is_empty() {
+        return Ok(());
+    }
+    let v = state.begin(def)?;
+    *init = true;
+    map.set(map.name("state"), v);
+    let _wide = crate::painless::widened(crate::painless::WIDE);
+    crate::api::guarded_reading(|| {
+        for (n, row) in docs.iter().enumerate() {
+            if n % 4096 == 0 {
+                crate::memgov::check_search("scripted_metric")?;
+            }
+            crate::util::paced(16);
+            map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
+            map.step()?;
+        }
+        Ok(())
+    })
+}
+
 /// One row.
 pub(super) fn collect(
     x: &SDef,
@@ -966,13 +1018,17 @@ pub(super) fn collect(
         *init = true;
         crate::util::paced(16);
         let _wide = crate::painless::widened(crate::painless::WIDE);
-        let out = crate::api::guarded_reading(|| {
+        let run = || {
             map.set(map.name("state"), v);
             map.go(row, score)?;
             map.step()
-        });
-        out?;
-        return Ok(());
+        };
+        // (the rows of a segment are guarded together)
+        return match crate::memgov::is_stoppable() {
+            true => run(),
+            false => crate::api::guarded_reading(run),
+        }
+        .map(drop);
     }
     collect_plain(x, s, cols, row);
     Ok(())

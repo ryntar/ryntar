@@ -94,10 +94,15 @@ pub fn script_error(what: &str, src: &str, cause: J, frames: &[&str], place: Opt
         stack.push(String::from_utf16_lossy(&text[start..end]));
         stack.push(" ".repeat((p.at.saturating_sub(p.start)) as usize) + "^---- HERE");
     }
+    // (one that runs is named by its first line)
+    let name = match src.split_once('\n') {
+        Some((first, _)) if what == "runtime error" => format!("{first} ..."),
+        _ => src.to_string(),
+    };
     let mut e = EsError::new(400, "script_exception", what);
     e.extra = vec![
         ("script_stack".into(), json!(stack)),
-        ("script".into(), json!(src)),
+        ("script".into(), json!(name)),
         ("lang".into(), json!("painless")),
     ];
     if let Some(p) = place {

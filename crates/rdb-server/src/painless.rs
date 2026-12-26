@@ -25,6 +25,7 @@ mod misc;
 mod num;
 mod parse;
 mod place;
+pub mod plan;
 mod regex;
 mod run;
 mod sql;
@@ -160,6 +161,10 @@ pub trait Row {
         }
     }
     fn name(&self, _field: u32) -> Option<String> {
+        None
+    }
+    /// The first value of a field whose values are numbers, truths, dates or texts; `None`: ask in the usual way.
+    fn usual(&self, _name: &str) -> Option<V> {
         None
     }
     /// An error where the values cannot be given to a script, but for how many there are.
@@ -1326,8 +1331,9 @@ fn err(reason: impl Into<String>) -> EsError {
 const OVERFLOW: &str = "stack_overflow_error";
 
 /// Whether the stack of the thread is nearly used up.
+const SPARE: usize = 512 << 10;
+
 fn stack_low() -> bool {
-    const SPARE: usize = 512 << 10;
     rdb_common::thread::stack_left() < SPARE
 }
 
@@ -1338,6 +1344,18 @@ fn stack() -> EsResult<()> {
         return Err(fault::thrown(OVERFLOW, fault::NO_REASON));
     }
     Ok(())
+}
+
+/// About where on the stack this is called.
+#[inline(always)]
+fn stack_at() -> usize {
+    let here = 0u8;
+    std::ptr::from_ref(std::hint::black_box(&here)) as usize
+}
+
+/// Above this place of the stack of this thread [`stack`] says yes.
+fn stack_floor() -> usize {
+    (stack_at() + SPARE + (4 << 10)).saturating_sub(rdb_common::thread::stack_left())
 }
 
 /// Counts from nothing again: a script begins.
@@ -1661,7 +1679,9 @@ fn grown(len: usize, what: &str) -> EsResult<()> {
 }
 
 fn work(n: usize) {
-    crate::util::paced(n / WORK_PER_STEP as usize);
+    if n >= WORK_PER_STEP as usize {
+        crate::util::paced(n / WORK_PER_STEP as usize);
+    }
     WORK.with(|w| w.set(w.get().saturating_add(n as u64)));
 }
 

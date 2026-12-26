@@ -1581,6 +1581,7 @@ dependencies = [
  "bincode",
  "crc32fast",
  "flate2",
+ "foldhash",
  "h3o",
  "icu_collections",
  "icu_properties",

@@ -9,7 +9,7 @@ use super::run::Run;
 use super::types::{table, Member, Prim};
 use super::*;
 
-fn class_of(m: &Member) -> &'static str {
+pub fn class_of(m: &Member) -> &'static str {
     table().classes[m.of as usize].name
 }
 
@@ -355,7 +355,7 @@ pub fn constant(m: &Member) -> EsResult<V> {
     v.ok_or_else(|| missing(m))
 }
 
-fn math(name: &str, a: &[V]) -> Option<V> {
+pub fn math(name: &str, a: &[V]) -> Option<V> {
     let x = as_f64(a.first().unwrap_or(&V::Null)).unwrap_or(f64::NAN);
     let y = as_f64(a.get(1).unwrap_or(&V::Null)).unwrap_or(f64::NAN);
     let next = |x: f64, up: bool| if up { x.next_up() } else { x.next_down() };

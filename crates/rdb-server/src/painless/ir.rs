@@ -203,7 +203,7 @@ pub enum Xk {
     Call(Box<X>, &'static Member, Vec<X>),
     /// a call by name, with the types the arguments are known to have
     CallDef(Box<X>, Rc<str>, Vec<X>, Vec<Ty>, Site),
-    Get(Box<X>, Rc<str>),
+    Get(Box<X>, Rc<str>, Site),
     At(Box<X>, Box<X>, Ty),
     /// of an array of the type
     ArrayAt(Box<X>, Box<X>, Ty),

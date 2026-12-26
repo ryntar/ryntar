@@ -3,6 +3,7 @@
 use crate::error::{EsError, EsResult};
 use crate::index::{Dv, GeoPts, MultiCol, MvVals, SegState};
 use crate::mapping::FType;
+use crate::painless::plan::{self, Plain, Plan};
 use crate::painless::{self, DocReads, Name, Program, Row, Time, V};
 use crate::query::ShardCtx;
 use serde_json::Value as J;
@@ -226,6 +227,51 @@ impl SegDoc {
     }
 }
 
+impl plan::Known for SegDoc {
+    fn field(&self, name: &str) -> Option<u32> {
+        let i = self.cols.fields.iter().position(|f| *f.0 == *name)?;
+        match &self.cols.fields[i].1 {
+            Col::Values(As::Text, dv, _) if matches!(dv.whole(), Dv::K { .. } | Dv::Missing) => Some(i as u32),
+            Col::Values(As::Number | As::Bool | As::Date, dv, _) if !matches!(dv.whole(), Dv::K { .. }) => {
+                Some(i as u32)
+            }
+            _ => None,
+        }
+    }
+
+    fn mapped(&self, name: &str) -> Option<bool> {
+        self.has(name).ok()
+    }
+}
+
+impl plan::Row for SegDoc {
+    #[inline]
+    fn first(&self, field: u32) -> Option<Plain<'_>> {
+        let r = self.at.get() as usize;
+        let Col::Values(how, dv, _) = &self.cols.fields[field as usize].1 else {
+            return None;
+        };
+        let none = if self.plain { Plain::Num(0.0) } else { Plain::Null };
+        Some(match &**dv {
+            Dv::I { .. } => match (dv.i64(r), how) {
+                (None, _) => none,
+                (Some(n), _) if self.plain => Plain::Num(n as f64),
+                (Some(n), As::Bool) => Plain::Bool(n != 0),
+                (Some(n), As::Date) => Plain::Date(n),
+                (Some(n), _) => Plain::Long(n),
+            },
+            Dv::F { .. } => dv.f64(r).map_or(none, Plain::Num),
+            Dv::K { .. } => dv.str(r).map_or(none, Plain::Text),
+            Dv::Missing => none,
+            Dv::Part { .. } => return None,
+        })
+    }
+
+    fn count(&self, field: u32) -> usize {
+        self.len(field)
+    }
+}
+
 impl Row for SegDoc {
     fn salt(&self) -> u32 {
         self.cols.salt
@@ -262,6 +308,14 @@ impl Row for SegDoc {
 
     fn name(&self, field: u32) -> Option<String> {
         Some(self.cols.fields[field as usize].0.to_string())
+    }
+
+    fn usual(&self, name: &str) -> Option<V> {
+        let f = plan::Known::field(self, name).filter(|_| !self.plain)?;
+        match plan::Row::first(self, f)? {
+            Plain::Null => None,
+            v => Some(v.value()),
+        }
     }
 
     fn check(&self, field: u32) -> EsResult<()> {
@@ -485,12 +539,21 @@ pub struct Bound {
     doc: V,
     vars: Vec<(Name, V)>,
     room: painless::Room,
+    /// the shorter way, once it was looked for
+    plan: Option<Option<Plan>>,
+    row: SegDoc,
     at: Cursor,
     score: Option<Name>,
     /// the parameters, when the script reads the document through them (`params._source`)
     source: Option<V>,
     seg: Arc<crate::index::Seg>,
 }
+
+/// (tests: every script by the interpreter alone; how many rows had an answer of a plan)
+#[cfg(test)]
+pub static NO_PLANS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub static PLANNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Bound {
     /// `plain`: see [`SegDoc`].
@@ -511,6 +574,11 @@ impl Bound {
         let at = Rc::new(Cell::new(0));
         let doc = SegDoc {
             at: at.clone(),
+            cols: cols.clone(),
+            plain,
+        };
+        let row = SegDoc {
+            at: at.clone(),
             cols,
             plain,
         };
@@ -522,6 +590,8 @@ impl Bound {
             doc: V::doc(doc),
             vars: Vec::new(),
             room: Vec::new(),
+            plan: None,
+            row,
             at,
             seg,
         };
@@ -555,8 +625,39 @@ impl Bound {
         let Some(name) = name else { return };
         match self.vars.iter_mut().find(|x| x.0 == name) {
             Some(slot) => slot.1 = v,
-            None => self.vars.push((name, v)),
+            None => {
+                self.vars.push((name, v));
+                self.plan = None;
+            }
         }
+    }
+
+    /// What the script gives at the row it is at, where that needs no more than a [`Plan`].
+    #[inline]
+    pub fn plain(&mut self) -> Option<Plain<'_>> {
+        #[cfg(test)]
+        if NO_PLANS.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let plan = match &mut self.plan {
+            Some(p) => p,
+            p => p.insert(match self.source.is_none() && !in_params(&self.prog) {
+                true => {
+                    let params = self.prog.name("params");
+                    let params = self
+                        .vars
+                        .iter()
+                        .find(|v| Some(v.0) == params)
+                        .map_or(&V::Null, |v| &v.1);
+                    Plan::of(&self.prog, params, &self.vars, &self.row)
+                }
+                false => None,
+            }),
+        };
+        let v = plan.as_ref()?.run(&self.row, &self.vars);
+        #[cfg(test)]
+        PLANNED.fetch_add(v.is_some() as usize, std::sync::atomic::Ordering::Relaxed);
+        v
     }
 
     /// Goes to a row.
@@ -572,6 +673,9 @@ impl Bound {
 
     /// Runs the script there. (The caller guards it: [`Program::step`].)
     pub fn step(&mut self) -> EsResult<V> {
+        if let Some(v) = self.plain() {
+            return Ok(v.value());
+        }
         self.prog.step(&self.vars, &self.doc, &mut self.room, None)
     }
 

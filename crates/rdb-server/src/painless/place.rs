@@ -93,13 +93,13 @@ impl Places {
                 self.cur = at;
                 self.expr(a);
             }
-            Xk::Math(_, _, a, b) | Xk::Cat(a, b) | Xk::Cmp(_, _, a, b) | Xk::Same(_, a, b) => {
+            Xk::Math(_, _, a, b) | Xk::Cat(a, b) | Xk::Cmp(_, _, a, b) | Xk::Same(_, a, b) | Xk::Find(_, a, b) => {
                 self.cur = at;
                 self.expr(a);
                 self.expr(b);
             }
             Xk::Not(a) | Xk::Is(_, a) => self.expr(a),
-            Xk::And(a, b) | Xk::Or(a, b) | Xk::Elvis(a, b) | Xk::Safe(a, b) | Xk::Find(_, a, b) => {
+            Xk::And(a, b) | Xk::Or(a, b) | Xk::Elvis(a, b) | Xk::Safe(a, b) => {
                 self.expr(a);
                 self.expr(b);
             }
@@ -130,7 +130,7 @@ impl Places {
                 self.cur = at;
                 self.all(l);
             }
-            Xk::Get(of, _) | Xk::Length(of) => {
+            Xk::Get(of, ..) | Xk::Length(of) => {
                 self.expr(of);
                 self.cur = at;
             }
