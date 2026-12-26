@@ -145,6 +145,10 @@ impl SegCols {
             return refused(crate::search::id_fielddata());
         }
         if let Some(rf) = ctx.runtime_field(name) {
+            // (an error of the script that reads it)
+            if let Some(e) = crate::runtime::refused(name) {
+                return refused(e);
+            }
             let ty = runtime_type(&rf.typ);
             let (dv, multi) = rf.column(st, ctx)?;
             return Ok((Col::Values(SegDoc::kind(&ty), dv, Some(multi)), classes(&ty)));
@@ -566,11 +570,17 @@ impl Bound {
         plain: bool,
     ) -> EsResult<Bound> {
         let cols = Arc::new(SegCols::bind(names, ctx, st)?);
-        Ok(Bound::over(prog, params, cols, st.seg.clone(), plain))
+        Bound::over(prog, params, cols, st.seg.clone(), plain)
     }
 
     /// The same with the fields of a segment that are there already.
-    pub fn over(prog: Rc<Program>, params: V, cols: Arc<SegCols>, seg: Arc<crate::index::Seg>, plain: bool) -> Bound {
+    pub fn over(
+        prog: Rc<Program>,
+        params: V,
+        cols: Arc<SegCols>,
+        seg: Arc<crate::index::Seg>,
+        plain: bool,
+    ) -> EsResult<Bound> {
         let at = Rc::new(Cell::new(0));
         let doc = SegDoc {
             at: at.clone(),
@@ -595,11 +605,11 @@ impl Bound {
             at,
             seg,
         };
-        out.also_in(&params);
+        out.also_in(&params)?;
         out.set(out.prog.name("params"), params);
         out.set(out.prog.name("doc"), out.doc.clone());
         out.set(out.score, V::Num(0.0));
-        out
+        Ok(out)
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -627,30 +637,32 @@ impl Bound {
     }
 
     /// The parameters for the runs that follow.
-    pub fn set_params(&mut self, params: V) {
+    pub fn set_params(&mut self, params: V) -> EsResult<()> {
         let name = self.prog.name("params");
         let same = |v: &V| matches!((v, &params), (V::Map(a), V::Map(b)) if a.ptr() == b.ptr());
         if self.vars.iter().any(|v| Some(v.0) == name && same(&v.1)) {
-            return;
+            return Ok(());
         }
         if let Some(source) = &mut self.source {
             *source = params.clone();
         }
-        self.also_in(&params);
+        self.also_in(&params)?;
         self.set(name, params);
         // (the values in them are part of it)
         self.plan = None;
+        Ok(())
     }
 
     /// Gives the parameters of a script that reads the documents through them what it reads there.
-    fn also_in(&self, params: &V) {
+    fn also_in(&self, params: &V) -> EsResult<()> {
         if let (true, V::Map(m)) = (in_params(&self.prog), params) {
-            let mut m = m.borrow_mut();
+            let mut m = m.inside()?;
             m.insert("doc", self.doc.clone());
             m.insert("_doc", self.doc.clone());
             // (of the fields the mapping stores: there are none)
             m.insert("_fields", V::from_json(&J::Object(Default::default())));
         }
+        Ok(())
     }
 
     /// What the script gives at the row it is at, where that needs no more than a [`Plan`].
@@ -686,8 +698,8 @@ impl Bound {
         self.at.set(row);
         self.set(self.score, V::Num(score as f64));
         if let Some(V::Map(params)) = &self.source {
-            let src: J = serde_json::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
-            params.borrow_mut().insert("_source", V::from_json(&src));
+            let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+            params.inside()?.insert("_source", V::from_json(&src));
         }
         Ok(())
     }
@@ -706,7 +718,7 @@ impl Bound {
             return Ok(Vec::new());
         };
         self.prog.step(&self.vars, &self.doc, &mut self.room, Some(l.clone()))?;
-        Ok(l.take())
+        l.taken()
     }
 }
 

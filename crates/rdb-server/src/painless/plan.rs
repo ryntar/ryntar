@@ -186,7 +186,7 @@ impl Plan {
                 let v = n.eval(row, vars)?;
                 match m.get(name)? {
                     V::Set(s) if s.kind() == Kind::Usual => {
-                        let mut s = s.borrow_mut();
+                        let mut s = s.changing().ok()?;
                         let key = match v {
                             P::Text(t) if s.get(t).is_some() => return Some(P::Null),
                             P::Long(n) if s.has_long(n) => return Some(P::Null),
@@ -196,9 +196,9 @@ impl Plan {
                         s.insert(key, ());
                     }
                     V::List(l) if l.kind() == Kind::Usual => {
-                        let mut l = l.borrow_mut();
-                        grown(l.len(), "list").ok()?;
-                        l.push(v.value());
+                        grown(l.borrow().len(), "list").ok()?;
+                        let v = v.value();
+                        l.putting(false, [&v]).ok()?.push(v);
                     }
                     _ => return None,
                 }

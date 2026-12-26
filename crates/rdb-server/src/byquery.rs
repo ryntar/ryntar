@@ -260,7 +260,13 @@ pub(crate) fn scan(
         crate::search::check_time("the documents from here on were not looked at")?;
         let mut hits = match page["hits"]["hits"].take() {
             J::Array(hits) => hits,
-            _ => Vec::new(),
+            _ => {
+                return Err(EsError::new(
+                    500,
+                    "illegal_state_exception",
+                    "the answer of the search has no hits",
+                ))
+            }
         };
         let whole = hits.len();
         hits.retain(&takes);

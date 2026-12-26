@@ -796,7 +796,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
         }
         Place::Path(list) | Place::Rollover(list) => {
             if matches!(place, Place::Rollover(_)) {
-                let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+                let body: J = crate::util::read_deep(&req.body).unwrap_or(J::Null);
                 let aliases = body.get("aliases").and_then(|a| a.as_object());
                 for n in aliases.into_iter().flat_map(|a| a.keys()) {
                     let act = action("PUT", &["_alias"]);
@@ -846,7 +846,7 @@ fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Re
             Ok(Some(rebuilt(&s)))
         }
         Place::Create => {
-            let body: J = serde_json::from_slice(&req.body).unwrap_or(J::Null);
+            let body: J = crate::util::read_deep(&req.body).unwrap_or(J::Null);
             let aliases = body.get("aliases").and_then(|a| a.as_object());
             let cat = srv.cat();
             expand(&cat, cred, need, act, parts[0], Names::One, false)?;

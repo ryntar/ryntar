@@ -215,15 +215,6 @@ fn shard_error(reason: String) -> EsError {
     EsError::new(400, "query_shard_exception", reason)
 }
 
-fn source_of(h: &J) -> J {
-    match &h["_source"] {
-        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-        }
-        v => v.clone(),
-    }
-}
-
 fn too_many() -> EsError {
     EsError::unsupported(format!("percolating over more than {MAX_QUERIES} stored queries"))
 }
@@ -315,7 +306,7 @@ impl Alike {
             let mut found = Vec::new();
             for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
                 crate::util::in_time();
-                let src = source_of(h);
+                let src = crate::util::source_of(h);
                 let Some(q) = value_at(&src, field) else { continue };
                 // (a search of its own: each was accepted by itself, and how many there may be has its own limit)
                 let one = json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false});

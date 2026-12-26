@@ -249,7 +249,11 @@ impl Exact {
     pub fn order(&self, o: &Exact) -> Ordering {
         match self.level(o) {
             Ok((a, b, _)) => a.order(&b),
-            Err(_) => self.double().total_cmp(&o.double()),
+            Err(_) => {
+                // (or it was the last a script may do)
+                super::must(super::work_checked(1));
+                self.double().total_cmp(&o.double())
+            }
         }
     }
 
@@ -258,6 +262,7 @@ impl Exact {
     }
 
     pub fn plain(&self) -> String {
+        super::wrote(self.scale.unsigned_abs() as usize);
         let digits = self.n.clone().abs().text(10);
         let sign = if self.n.sign() < 0 { "-" } else { "" };
         let s = self.scale;

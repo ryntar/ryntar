@@ -1390,12 +1390,7 @@ fn hits(srv: &Server, target: &str, req: &J) -> EsResult<J> {
 
 /// A hit as an event is given.
 fn event_of(h: &J) -> J {
-    let src = match &h["_source"] {
-        J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-            serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-        }
-        v => v.clone(),
-    };
+    let src = crate::util::source_of(h);
     json!({"_index": h["_index"], "_id": h["_id"], "_source": src})
 }
 

@@ -7,7 +7,7 @@
 //! (other queries, highlighting, ...) is refused rather than answered as if the field were unmapped.
 //! Aggregations and sorting read a column computed for every segment (`RuntimeField::column`).
 
-use rdb_common::sync::Arc;
+use rdb_common::sync::{Arc, Mutex};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -33,6 +33,42 @@ pub struct RuntimeField {
     script: Option<J>,
     /// of a `date`: how its values are printed and read
     format: Option<String>,
+    /// (a field is of one request)
+    made: Mutex<Vec<Made>>,
+}
+
+type Column = (Arc<crate::index::Dv>, Arc<crate::index::MultiCol>);
+
+/// The column of a field in a segment: many scripts of a request may read it, each of them more than once.
+struct Made {
+    seg: Arc<crate::index::Seg>,
+    /// how many fields were read through one another down to this one: what was no error there is none any higher
+    deep: usize,
+    /// the rows it has values of
+    rows: roaring::RoaringBitmap,
+    col: Column,
+}
+
+impl std::fmt::Debug for Made {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} rows of {}", self.rows.len(), self.seg.base)
+    }
+}
+
+/// The most runtime fields that may be read through one another (`SearchLookup.MAX_FIELD_CHAIN_DEPTH`).
+const MAX_CHAIN: usize = 5;
+
+/// What is wrong with a script of the field being read that reads the field `name`.
+pub fn refused(name: &str) -> Option<EsError> {
+    READING.with_borrow(|r| {
+        let around = r.iter().any(|f| f == name);
+        let why = match around {
+            true => "Cyclic dependency detected while resolving runtime fields",
+            false if r.len() >= MAX_CHAIN => "Field requires resolving too many dependent fields",
+            false => return None,
+        };
+        Some(EsError::illegal(format!("{why}: {} -> {name}", r.join(" -> "))))
+    })
 }
 
 /// The field over the rows of a segment.
@@ -87,6 +123,7 @@ impl RuntimeField {
             typ: typ.to_string(),
             script,
             format,
+            made: Mutex::default(),
         })
     }
 
@@ -101,16 +138,8 @@ impl RuntimeField {
         let run = match &self.script {
             None => None,
             Some(def) => {
-                let around = READING.with_borrow_mut(|r| {
-                    r.push(self.name.clone());
-                    r[..r.len() - 1].contains(&self.name).then(|| r.join(" -> "))
-                });
+                READING.with_borrow_mut(|r| r.push(self.name.clone()));
                 let _out = Out;
-                if let Some(names) = around {
-                    return Err(EsError::illegal(format!(
-                        "Cyclic dependency detected while resolving runtime fields: {names}"
-                    )));
-                }
                 let (prog, params) = crate::painless::parsed_for(def, emits(&self.typ))?;
                 let names = Names::of(prog.doc_reads(), &[&params]);
                 Some(Bound::new(prog, V::params(&params), &names, ctx, st, false)?)
@@ -174,18 +203,41 @@ impl RuntimeField {
 
     /// The field over the rows of a segment as a column, for aggregations and sorting: per row the smallest
     /// value, the further ones (ascending) in the multi-value structure. A boolean is 0 or 1, a date its milliseconds.
-    pub fn column(
+    pub fn column(&self, st: &crate::index::SegState, ctx: &ShardCtx<'_>) -> EsResult<Column> {
+        // (only of the rows the search found: a script may be meant for no others)
+        let mut rows = roaring::RoaringBitmap::new();
+        rows.insert_range(0..st.seg.rows);
+        rows = crate::scorefn::only_among(st, rows);
+        if st.deletes.is_some() {
+            rows = rows.iter().filter(|r| st.live(*r)).collect();
+        }
+        let deep = READING.with_borrow(Vec::len);
+        let there = |m: &&Made| Arc::ptr_eq(&m.seg, &st.seg) && m.deep >= deep && rows.is_subset(&m.rows);
+        if let Some(m) = self.made.lock().unwrap().iter().find(there) {
+            return Ok(m.col.clone());
+        }
+        let col = self.make(st, ctx, &rows)?;
+        let made = Made {
+            seg: st.seg.clone(),
+            deep,
+            rows,
+            col: col.clone(),
+        };
+        self.made.lock().unwrap().push(made);
+        Ok(col)
+    }
+
+    fn make(
         &self,
         st: &crate::index::SegState,
         ctx: &ShardCtx<'_>,
-    ) -> EsResult<(Arc<crate::index::Dv>, Arc<crate::index::MultiCol>)> {
+        asked: &roaring::RoaringBitmap,
+    ) -> EsResult<Column> {
         use crate::index::{Dv, MultiCol, MvData};
         let rows = st.seg.rows as usize;
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
-        // (only of the rows the search found: a script may be meant for no others)
-        let live = (0..st.seg.rows).filter(|r| st.live(*r)).collect();
         let mut run = self.rows(ctx, st)?;
-        for (n, row) in crate::scorefn::only_among(st, live).iter().enumerate() {
+        for (n, row) in asked.iter().enumerate() {
             if n % 64 == 0 {
                 crate::memgov::check_search("runtime field")?;
                 crate::util::in_time();
@@ -363,7 +415,7 @@ impl Rows<'_> {
         let field = self.field;
         let mut out: Vec<J> = match &mut self.run {
             None => {
-                let src: J = serde_json::from_slice(&self.seg.source(row)?).unwrap_or(J::Null);
+                let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
                 let mut raw = Vec::new();
                 collect(&src, &field.name, &mut raw);
                 // (what a document has there need not be of the type: such a value is passed over)
@@ -664,9 +716,6 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
             }
         }
     }
-    if !cols.is_empty() {
-        o.insert("__runtime_cols".into(), J::Object(cols));
-    }
     for key in ["docvalue_fields", "highlight", "collapse", "script_fields", "rescore"] {
         if let Some(n) = o.get(key).and_then(|v| unsupported_in(v, key, &known)) {
             return Err(EsError::unsupported(format!("[{key}] on the runtime field [{n}]")));
@@ -694,7 +743,33 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
     if !wanted.is_empty() {
         o.insert("__runtime_fields".into(), J::Object(wanted));
     }
+    // those that scripts read, of the request and of the fields it needs
+    let mut texts = Vec::new();
+    o.values().for_each(|v| strings(v, &mut texts));
+    cols.keys().for_each(|n| strings(&defs[n], &mut texts));
+    while let Some(text) = texts.pop() {
+        for (name, def) in &defs {
+            crate::util::paced(1 + text.len() / 64);
+            if text.contains(name.as_str()) && !cols.contains_key(name) {
+                cols.insert(name.clone(), def.clone());
+                strings(def, &mut texts);
+            }
+        }
+    }
+    if !cols.is_empty() {
+        o.insert("__runtime_cols".into(), J::Object(cols));
+    }
     Ok(!defs.is_empty())
+}
+
+/// The texts in a part of a request: a script may name a field in any of them.
+fn strings<'v>(v: &'v J, out: &mut Vec<&'v str>) {
+    match v {
+        J::String(s) => out.push(s),
+        J::Array(l) => l.iter().for_each(|v| strings(v, out)),
+        J::Object(o) => o.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
 }
 
 /// The runtime fields that every hit shows, and their formats.

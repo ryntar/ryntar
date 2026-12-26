@@ -5100,6 +5100,7 @@ fn fetch_part(
                 Some(level) => at(level.ctx)?,
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
                     .with_names(&found[c.shard_idx])
+                    .with_runtime(&req.runtime)
                     .with_expanded(&likes[c.shard_idx]))?,
             }
         }
@@ -5187,7 +5188,9 @@ fn fetch_part(
                 match nest {
                     None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
                     Some(level) => {
-                        let whole = level.wrap(serde_json::from_slice(raw).unwrap_or(J::Null)).to_string();
+                        let whole = level
+                            .wrap(crate::util::read_back(raw, "the source of a document")?)
+                            .to_string();
                         crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
                             .map(|v| level.unwrap(Some(v)))
                     }
@@ -5278,15 +5281,28 @@ fn fetch_part(
                 h.insert("_explanation".into(), e.take());
             }
             if !req.script_fields.is_empty() {
+                // (a runtime field a script reads is computed for the hits only, and for all of them at once)
+                let hits = match req.runtime.is_empty() {
+                    true => std::iter::once(c.row).collect(),
+                    false => page
+                        .iter()
+                        .filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg))
+                        .map(|o| o.row)
+                        .collect(),
+                };
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
-                    for (name, sc) in &req.script_fields {
-                        out.scripted(name, &sc.0, sc.1, |s| s.field(ctx, st, c.row, c.score))?;
-                    }
-                    Ok(())
+                    crate::scorefn::among(st, &hits, || {
+                        for (name, sc) in &req.script_fields {
+                            out.scripted(name, &sc.0, sc.1, |s| s.field(ctx, st, c.row, c.score))?;
+                        }
+                        Ok(())
+                    })
                 };
                 match nest {
                     Some(level) => at(level.ctx)?,
-                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]))?,
+                    None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
+                        .with_names(&found[c.shard_idx])
+                        .with_runtime(&req.runtime))?,
                 }
             }
         }
@@ -5322,6 +5338,7 @@ fn fetch_part(
                 Some(level) => at(level.ctx)?,
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
+                    .with_runtime(&req.runtime)
                     .with_expanded(&likes[c.shard_idx]))?,
             }
             if !matched.is_empty() {
@@ -5347,6 +5364,7 @@ fn fetch_part(
                 Some(level) => at(level.ctx),
                 None => at(&ShardCtx::new(t.index, t.snap, &mapping, false)
                     .with_names(&found[c.shard_idx])
+                    .with_runtime(&req.runtime)
                     .with_expanded(&likes[c.shard_idx])),
             };
             // (the shards may have used all of the time: the page has its fragments, which take a moment as a rule)
@@ -5386,7 +5404,9 @@ fn fetch_part(
                 Some(level) => crate::nested::inner_hits(level.ctx, t.shard, st, c.row, &req.inner, inner_cache)?,
                 None => {
                     let mapping = t.index.mapping();
-                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true)
+                        .with_names(&found[c.shard_idx])
+                        .with_runtime(&req.runtime);
                     if let Some(dfs) = &req.dfs {
                         ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
                     }

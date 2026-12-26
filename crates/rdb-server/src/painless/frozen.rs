@@ -42,6 +42,7 @@ pub enum Small {
 
 impl Key {
     fn freeze(&self) -> EsResult<Frozen> {
+        super::stack()?;
         Ok(match self {
             Key::Null => Frozen::Null,
             Key::Bool(b) => Frozen::Bool(*b),
@@ -76,6 +77,7 @@ impl V {
     }
 
     fn frozen(&self) -> EsResult<Frozen> {
+        super::stack()?;
         crate::memgov::try_made(std::mem::size_of::<Frozen>() * 2 + self.text_len(), "script")?;
         Ok(match self {
             V::Null => Frozen::Null,
@@ -148,8 +150,8 @@ impl Frozen {
     fn key(self) -> Key {
         match self {
             Frozen::Null => Key::Null,
-            Frozen::Map(_, l) => Key::Map(Rc::new(l.into_iter().map(|(k, v)| (k.key(), v.key())).collect())),
-            Frozen::Set(_, l) => Key::Set(Rc::new(l.into_iter().map(Frozen::key).collect())),
+            Frozen::Map(_, l) => Key::map(l.into_iter().map(|(k, v)| (k.key(), v.key())).collect()),
+            Frozen::Set(_, l) => Key::set(l.into_iter().map(Frozen::key).collect()),
             Frozen::Bool(b) => Key::Bool(b),
             Frozen::Int(i) => Key::Int(i),
             Frozen::I32(i) => Key::I32(i),
@@ -161,7 +163,7 @@ impl Frozen {
             Frozen::Num(x) => Key::Num(x.to_bits()),
             Frozen::Str(s) => Key::Str(Rc::from(s)),
             Frozen::Date(s, n, z, offset) => Key::Time(Rc::new(Time::Zoned(s, n, z, offset))),
-            Frozen::List(l) => Key::List(l.into_iter().map(Frozen::key).collect()),
+            Frozen::List(l) => Key::list(l.into_iter().map(Frozen::key).collect()),
         }
     }
 

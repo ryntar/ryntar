@@ -147,6 +147,8 @@ impl RowScript {
         let fast = old
             .as_ref()
             .and_then(|(b, params)| b.prog.fast(params, &|f| b.fast_col(f), exact));
+        #[cfg(test)]
+        let fast = fast.filter(|_| !crate::scriptdoc::NO_PLANS.load(std::sync::atomic::Ordering::Relaxed));
         let cols = match exact {
             true => Some((Arc::new(SegCols::bind(&self.names, ctx, st)?), st.seg.clone())),
             false => None,
@@ -229,10 +231,10 @@ impl SegScript {
         let params = V::params(&self.of.params);
         if let V::Map(m) = &params {
             for (name, v) in &self.more {
-                m.borrow_mut().insert(*name, V::I32(*v as i32));
+                m.inside()?.insert(*name, V::I32(*v as i32));
             }
         }
-        Ok(Some(Bound::over(prog, params, cols.clone(), seg.clone(), false)))
+        Bound::over(prog, params, cols.clone(), seg.clone(), false).map(Some)
     }
 
     /// Runs `f` with the script as this thread has it open. Many rows are best asked for in one `f`.
@@ -449,7 +451,7 @@ impl BucketRun<'_> {
             return self.old.as_ref().map_or(Ok(V::Null), |p| old(p));
         };
         if let V::Map(m) = &self.params {
-            let mut m = m.borrow_mut();
+            let mut m = m.inside()?;
             for (name, v) in given {
                 m.insert(name.as_str(), v.map_or(V::Null, V::Num));
             }

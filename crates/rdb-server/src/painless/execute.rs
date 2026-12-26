@@ -78,7 +78,7 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let names = Names::of(program.doc_reads(), &[&params]);
     let params = V::params(&params);
     if let V::Map(m) = &params {
-        m.borrow_mut().insert("_source", V::from_json(document));
+        m.inside()?.insert("_source", V::from_json(document));
     }
     let emitted = V::list(Vec::new());
     let score = match setup.get("query").filter(|q| !q.is_null()) {

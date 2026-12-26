@@ -4345,12 +4345,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
                 |_| true,
                 |hits| {
                     for h in hits {
-                        let src = match &h["_source"] {
-                            J::String(s) if s.starts_with(crate::util::raw_mark()) => {
-                                serde_json::from_str(&s[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-                            }
-                            v => v.clone(),
-                        };
+                        let src = crate::util::source_of(h);
                         // (an index made since then has nothing the plan knows of)
                         let Some((index, mapping)) = h["_index"].as_str().and_then(|n| indices.get(n)) else {
                             continue;

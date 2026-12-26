@@ -77,6 +77,16 @@ pub struct Response {
     pub on_sent: Option<OnSent>,
 }
 
+impl Response {
+    /// The body of an answer the server gave itself, as a tree; `null`: there is none, or it is no JSON.
+    pub fn tree(&self) -> crate::error::EsResult<serde_json::Value> {
+        match self.body.is_empty() || !self.content_type.contains("json") {
+            true => Ok(serde_json::Value::Null),
+            false => crate::util::read_back(&self.body, "the answer of a request of the server to itself"),
+        }
+    }
+}
+
 /// See [`Response::on_sent`].
 pub type OnSent = Box<dyn FnOnce(Sent) + Send>;
 

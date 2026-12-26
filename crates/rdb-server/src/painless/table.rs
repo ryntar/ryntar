@@ -1,7 +1,9 @@
 //! The maps and sets of a script: their keys, and the order Java goes over them in.
 use super::time::Time;
-use std::hash::{Hash, Hasher};
+use crate::error::EsResult;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 /// A key of a map or an element of a set.
 #[derive(Clone, Debug)]
@@ -22,11 +24,70 @@ pub enum Key {
     Str(Rc<str>),
     Time(Rc<Time>),
     /// a list as it was when it came in
-    List(Rc<[Key]>),
-    Map(Rc<indexmap::IndexMap<Key, Key>>),
-    Set(Rc<indexmap::IndexSet<Key>>),
-    /// what else is compared by what it is
+    List(Rc<Nest<Vec<Key>>>),
+    Map(Rc<Nest<Pairs>>),
+    Set(Rc<Nest<Keys>>),
+    /// what else is compared by what it is (and holds no other value)
     Obj(super::Shared<super::misc::Obj>),
+}
+
+type Hashed = foldhash::fast::RandomState;
+pub type Pairs = indexmap::IndexMap<Key, Key, Hashed>;
+pub type Keys = indexmap::IndexSet<Key, Hashed>;
+
+/// A key with others in it. It cannot be changed, so what a walk through all of it would find is told once, when it is
+/// made of them: a set that has another twice, which has a third one twice, is as much work as the three of them.
+#[derive(Debug)]
+pub struct Nest<T> {
+    of: T,
+    told: Told,
+}
+
+/// See [`Nest`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Told {
+    /// how many are in each other, this one too
+    pub deep: usize,
+    /// the bytes of its text, or a few more
+    pub text: usize,
+    /// those of its keys if none was there twice
+    size: usize,
+    java: i32,
+    hash: u64,
+}
+
+impl<T> std::ops::Deref for Nest<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.of
+    }
+}
+
+impl Told {
+    fn new(java: i32) -> Told {
+        Told {
+            deep: 1,
+            text: 2,
+            size: 0,
+            java,
+            hash: 0,
+        }
+    }
+
+    fn with(&mut self, k: &Key) {
+        self.deep = self.deep.max(1 + k.deep());
+        self.text = self.text.saturating_add(2 + super::printed_key(k));
+        self.size = self
+            .size
+            .saturating_add(std::mem::size_of::<Key>())
+            .saturating_add(k.text_len());
+    }
+}
+
+/// Values of a hash that nobody outside can tell, the same in the whole process.
+fn hidden() -> &'static Hashed {
+    static ALL: OnceLock<Hashed> = OnceLock::new();
+    ALL.get_or_init(Hashed::default)
 }
 
 impl PartialEq for Key {
@@ -74,10 +135,10 @@ impl Hash for Key {
             Key::I8(i) => h.write_i8(*i),
             Key::Char(c) => h.write_u16(*c),
             Key::F32(b) => h.write_u32(*b),
-            Key::Map(_) | Key::Set(_) | Key::Obj(_) => h.write_i32(self.java_hash()),
+            Key::Obj(o) => o.borrow().hash_into(h),
             Key::Big(u) | Key::Num(u) => h.write_u64(*u),
             Key::Time(t) => t.java_hash().hash(h),
-            Key::List(l) => l.iter().for_each(|k| k.hash(h)),
+            Key::List(_) | Key::Map(_) | Key::Set(_) => h.write_u64(self.nested().map_or(0, |t| t.hash)),
         }
     }
 }
@@ -109,8 +170,78 @@ pub fn text_hash(s: &str) -> i32 {
 }
 
 impl Key {
+    pub fn list(l: Vec<Key>) -> Key {
+        let mut t = Told::new(1);
+        let mut h = hidden().build_hasher();
+        for k in &l {
+            t.with(k);
+            t.java = t.java.wrapping_mul(31).wrapping_add(k.java_hash());
+            k.hash(&mut h);
+        }
+        t.hash = h.finish();
+        Key::List(Rc::new(Nest { of: l, told: t }))
+    }
+
+    pub fn map(m: Pairs) -> Key {
+        let mut t = Told::new(0);
+        for (k, v) in &m {
+            t.with(k);
+            t.with(v);
+            t.java = t.java.wrapping_add(k.java_hash() ^ v.java_hash());
+            t.hash = t.hash.wrapping_add(hidden().hash_one((k, v)));
+        }
+        Key::Map(Rc::new(Nest { of: m, told: t }))
+    }
+
+    pub fn set(s: Keys) -> Key {
+        let mut t = Told::new(0);
+        for k in &s {
+            t.with(k);
+            t.java = t.java.wrapping_add(k.java_hash());
+            t.hash = t.hash.wrapping_add(hidden().hash_one(k));
+        }
+        Key::Set(Rc::new(Nest { of: s, told: t }))
+    }
+
+    pub fn nested(&self) -> Option<&Told> {
+        match self {
+            Key::List(l) => Some(&l.told),
+            Key::Map(m) => Some(&m.told),
+            Key::Set(s) => Some(&s.told),
+            Key::Null | Key::Bool(_) | Key::Int(_) | Key::I32(_) | Key::I16(_) | Key::I8(_) | Key::Char(_) => None,
+            Key::F32(_) | Key::Big(_) | Key::Num(_) | Key::Str(_) | Key::Time(_) | Key::Obj(_) => None,
+        }
+    }
+
+    /// How many keys are in each other.
+    pub fn deep(&self) -> usize {
+        self.nested().map_or(0, |t| t.deep)
+    }
+
+    /// The key, or an error if it is too deep: to compare it and to free it is a call in a call for each level.
+    pub fn fits(self) -> EsResult<Key> {
+        match self.deep() > super::MAX_VALUE_DEPTH {
+            true => Err(super::thrown(super::OVERFLOW, super::fault::NO_REASON)),
+            false => Ok(self),
+        }
+    }
+
+    /// Before what is made of the `n` keys in it: values are not shared as these are.
+    pub fn opened(&self, n: usize) {
+        super::must(super::stack());
+        super::must(super::copied(n));
+    }
+
     #[inline(never)]
     fn same(&self, other: &Key) -> bool {
+        // (many may have one hash)
+        super::must(super::work_checked(1));
+        if let (Some(a), Some(b)) = (self.nested(), other.nested()) {
+            if a != b {
+                return false;
+            }
+            super::must(super::stack());
+        }
         match (self, other) {
             (Key::Null, Key::Null) => true,
             (Key::Bool(a), Key::Bool(b)) => a == b,
@@ -123,9 +254,9 @@ impl Key {
             (Key::Big(a), Key::Big(b)) | (Key::Num(a), Key::Num(b)) => a == b,
             (Key::Str(a), Key::Str(b)) => a == b,
             (Key::Time(a), Key::Time(b)) => a == b,
-            (Key::List(a), Key::List(b)) => a == b,
-            (Key::Map(a), Key::Map(b)) => a == b,
-            (Key::Set(a), Key::Set(b)) => a == b,
+            (Key::List(a), Key::List(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
+            (Key::Map(a), Key::Map(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
+            (Key::Set(a), Key::Set(b)) => Rc::ptr_eq(a, b) || a.of == b.of,
             (Key::Obj(a), Key::Obj(b)) => a == b,
             _ => false,
         }
@@ -148,19 +279,13 @@ impl Key {
             Key::I8(i) => *i as i32,
             Key::Char(c) => *c as i32,
             Key::F32(b) => *b as i32,
-            Key::Map(m) => m
-                .iter()
-                .fold(0i32, |h, (k, v)| h.wrapping_add(k.java_hash() ^ v.java_hash())),
-            Key::Set(s) => s.iter().fold(0i32, |h, k| h.wrapping_add(k.java_hash())),
             Key::Obj(o) => o.borrow().java_hash(),
             // (a BigInteger of two words)
             Key::Big(u) => (((u >> 32) as i32).wrapping_mul(31)).wrapping_add(*u as i32),
             Key::Num(bits) => long_hash(*bits),
             Key::Str(s) => text_hash(s),
             Key::Time(t) => t.java_hash(),
-            Key::List(l) => l
-                .iter()
-                .fold(1i32, |h, k| h.wrapping_mul(31).wrapping_add(k.java_hash())),
+            Key::List(_) | Key::Map(_) | Key::Set(_) => self.nested().map_or(0, |t| t.java),
         }
     }
 
@@ -176,14 +301,13 @@ impl Key {
             Key::I8(i) => drop(write!(out, "{i}")),
             Key::Char(c) => out.push_str(&String::from_utf16_lossy(&[*c])),
             Key::F32(b) => out.push_str(&super::num::float_text(f32::from_bits(*b))),
-            Key::Map(_) | Key::Set(_) | Key::Obj(_) => {
-                out.push_str(&super::V::from_key(self).text().unwrap_or_default())
-            }
+            Key::Map(_) | Key::Set(_) | Key::Obj(_) => super::V::from_key(self).say(out),
             Key::Big(u) => drop(write!(out, "{u}")),
             Key::Num(bits) => out.push_str(&crate::util_fmt::java_double_string(f64::from_bits(*bits))),
             Key::Str(s) => out.push_str(s),
             Key::Time(t) => out.push_str(&t.text()),
             Key::List(l) => {
+                super::must(super::stack());
                 out.push('[');
                 for (i, k) in l.iter().enumerate() {
                     if i > 0 {
@@ -200,12 +324,7 @@ impl Key {
     pub fn text_len(&self) -> usize {
         match self {
             Key::Str(s) => s.len(),
-            Key::List(l) => l.iter().map(|k| std::mem::size_of::<Key>() + k.text_len()).sum(),
-            Key::Set(l) => l.iter().map(|k| std::mem::size_of::<Key>() + k.text_len()).sum(),
-            Key::Map(l) => l
-                .iter()
-                .map(|(k, v)| 2 * std::mem::size_of::<Key>() + k.text_len() + v.text_len())
-                .sum(),
+            Key::List(_) | Key::Map(_) | Key::Set(_) => self.nested().map_or(0, |t| t.size),
             _ => 0,
         }
     }

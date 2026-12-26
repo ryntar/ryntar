@@ -420,7 +420,7 @@ fn redis_op(core: &Arc<Core>, role: Role, call: &Call, args: String, max: usize)
         return told_raw(|| result.map_or("null", RawValue::get).to_string());
     }
     told(|| {
-        let v: J = serde_json::from_slice(&r.body).unwrap_or(J::Null);
+        let v: J = crate::util::read_deep(&r.body).unwrap_or(J::Null);
         let e = J::String(v["error"]["reason"].as_str().unwrap_or("command failed").to_string());
         object([
             ("ok", J::Bool(false)),

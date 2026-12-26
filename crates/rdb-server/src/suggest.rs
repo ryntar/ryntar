@@ -251,12 +251,7 @@ fn completion(
     // one option per document: its best input
     let mut options: Vec<(i64, String, J)> = Vec::new();
     for h in found["hits"]["hits"].as_array().into_iter().flatten() {
-        let src = match &h["_source"] {
-            J::String(t) if t.starts_with(crate::util::raw_mark()) => {
-                serde_json::from_str(&t[crate::util::raw_mark().len()..]).unwrap_or(J::Null)
-            }
-            v => v.clone(),
-        };
+        let src = crate::util::source_of(h);
         let Some(f) = h["_index"].as_str().and_then(|i| fields.get(i)) else {
             continue;
         };

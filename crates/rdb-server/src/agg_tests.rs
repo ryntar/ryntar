@@ -1003,3 +1003,176 @@ fn said(e: &J) -> J {
         None => slim(e),
     }
 }
+
+/// Scripts that are only arithmetic are computed for many rows at once in `f64`: what they give is what they give a row
+/// at a time, also around the numbers an `f64`, an `int` and a `long` end at.
+#[test]
+fn columns_give_what_rows_give() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"n":{"type":"long"},"l":{"type":"long"},"m":{"type":"long"},"i":{"type":"integer"},"d":{"type":"double"},"t":{"type":"date"}}}}"#;
+    good(&s, "PUT /cr", map);
+    let edges: Vec<i64> = [0, 31, 32, 52, 53, 54, 62, 63]
+        .iter()
+        .flat_map(|b| (-2i128..=2).flat_map(move |x| [(1i128 << b) + x, -(1i128 << b) + x]))
+        .filter_map(|x| i64::try_from(x).ok())
+        .collect();
+    // (a generator of its own: the same scripts each time)
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut any = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as usize % n
+    };
+    const DOCS: usize = 150;
+    for id in 0..DOCS {
+        let (l, m) = (edges[id % edges.len()], edges[any(edges.len())]);
+        let i = edges[any(edges.len())] as i32;
+        let d = [0.5, -1.5, 9007199254740993.0, 1e300, 3.0, -0.0][any(6)];
+        let doc = json!({"n": id, "l": l, "m": m, "i": i, "d": d, "t": any(1 << 40)});
+        good(&s, &format!("PUT /cr/_doc/{id}"), &doc.to_string());
+    }
+    good(&s, "POST /cr/_refresh", "");
+    good(&s, "POST /cr/_forcemerge?max_num_segments=1", "");
+    let mut one = |depth: usize| {
+        let mut out: Vec<String> = Vec::new();
+        for _ in 0..1 + depth {
+            out.push(match any(12) {
+                0..=2 => "doc['l'].value".into(),
+                3 | 4 => "doc['m'].value".into(),
+                5 => "doc['i'].value".into(),
+                6 => "doc['d'].value".into(),
+                7 => "doc['t'].value.toInstant().toEpochMilli()".into(),
+                8 => ["params.p", "params.q", "params.r"][any(3)].into(),
+                9 => format!("{}L", edges[any(edges.len())].max(i64::MIN + 1)),
+                10 => ["1", "2", "10", "-3", "2147483647", "7L"][any(6)].into(),
+                _ => ["0.5", "3.0", "1e18", "-2.25"][any(4)].into(),
+            });
+        }
+        while out.len() > 1 {
+            let (a, b) = (out.remove(any(out.len())), out.remove(any(out.len())));
+            out.push(match any(14) {
+                0..=8 => format!("({a} {} {b})", ["+", "-", "*", "/", "%"][any(5)]),
+                9 => format!("Math.pow({a}, {b})"),
+                10 => format!("Math.max({a}, {b})"),
+                11 => format!("(Math.round({a}) - {b})"),
+                12 => format!("(-{a} % ({b}))"),
+                _ => format!("((long) ({a}) / {b})"),
+            });
+        }
+        out.remove(0)
+    };
+    let scripts: Vec<String> = [
+        "doc['l'].value % 10",
+        "1000000000000000003L % doc['l'].value",
+        "9007199254740993L - doc['l'].value",
+        "doc['l'].value / 2",
+        "Math.pow(doc['l'].value, 2)",
+        "Math.pow(doc['l'].value, 0.5)",
+        "params.p % 10",
+    ]
+    .map(String::from)
+    .into_iter()
+    .chain((0..600).map(|k| one(1 + k % 3)))
+    .collect();
+    let ask = |script: &str| {
+        let by = json!({"type": "number", "script": {"source": script, "params": {"p": 9007199254740993i64, "q": 3, "r": 1.5}}});
+        // (rows of which the script has an answer: the first that has none hides the others)
+        let mut out = Vec::new();
+        for from in (0..DOCS).step_by(10) {
+            let body = json!({"size": 10, "_source": false, "sort": [{"_script": by}, "n"],
+                "query": {"range": {"n": {"gte": from, "lt": from + 10}}}});
+            let (status, r) = call(&s, "POST /cr/_search", &body.to_string());
+            out.push(match status {
+                200 => r["hits"]["hits"].to_string(),
+                _ => r["error"]["root_cause"].to_string(),
+            });
+        }
+        out
+    };
+    let mut wrong = Vec::new();
+    for script in &scripts {
+        let is = ask(script);
+        crate::scriptdoc::NO_PLANS.store(true, Relaxed);
+        let want = ask(script);
+        crate::scriptdoc::NO_PLANS.store(false, Relaxed);
+        if let Some(k) = (0..is.len()).find(|k| is[*k] != want[*k]) {
+            wrong.push(format!("{script}\n  columns {}\n  rows    {}", is[k], want[k]));
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Runtime fields that read each other: each is computed once, and the sixth of a chain is refused (as Elasticsearch
+/// 9.5.7 does, whose words these are).
+#[test]
+fn runtime_fields_of_runtime_fields() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /rc", r#"{"mappings":{"properties":{"v":{"type":"long"}}}}"#);
+    for id in 0..300 {
+        good(&s, &format!("PUT /rc/_doc/{id}"), &json!({ "v": id }).to_string());
+    }
+    good(&s, "POST /rc/_refresh", "");
+    let chain = |n: usize, script: &dyn Fn(usize) -> String| {
+        let all = (0..n).map(|i| {
+            let src = if i == 0 {
+                "emit(doc['v'].value)".into()
+            } else {
+                script(i)
+            };
+            (format!("r{i}"), json!({"type": "long", "script": src}))
+        });
+        J::Object(all.collect())
+    };
+    let last = |i: usize| format!("emit(doc['r{}'].value + 1)", i - 1);
+    let sorted = |fields: J, by: &str| {
+        let body = json!({"runtime_mappings": fields, "size": 1, "sort": [{by: "desc"}]});
+        call(&s, "POST /rc/_search", &body.to_string())
+    };
+    let (status, r) = sorted(chain(5, &last), "r4");
+    assert_eq!((status, &r["hits"]["hits"][0]["sort"]), (200, &json!([303])), "{r}");
+    let why = "Field requires resolving too many dependent fields: r5 -> r4 -> r3 -> r2 -> r1 -> r0";
+    let failed = |body: J| {
+        let (status, r) = call(&s, "POST /rc/_search", &body.to_string());
+        assert_eq!(status, 400, "{r}");
+        let e = &r["error"]["root_cause"][0];
+        assert_eq!(
+            (&e["type"], &e["reason"]),
+            (&json!("script_exception"), &json!("runtime error")),
+            "{r}"
+        );
+        assert_eq!(e["script"], json!("emit(doc['r0'].value + 1)"), "{r}");
+        r["error"].to_string()
+    };
+    let six = chain(6, &last);
+    for body in [
+        json!({"runtime_mappings": six, "sort": ["r5"]}),
+        json!({"runtime_mappings": six, "query": {"term": {"r5": 5}}}),
+        json!({"runtime_mappings": six, "fields": ["r5"]}),
+        json!({"runtime_mappings": six, "aggs": {"s": {"sum": {"field": "r5"}}}}),
+        json!({"runtime_mappings": six, "script_fields": {"s": {"script": "doc['r5'].value"}}}),
+        // (the one before it is there already)
+        json!({"runtime_mappings": six, "aggs": {"a": {"sum": {"field": "r4"}}, "s": {"sum": {"field": "r5"}}}}),
+    ] {
+        assert!(failed(body.clone()).contains(why), "{body}");
+    }
+    // many mentions of many fields, which were `30^4` columns of 300 rows
+    let mut all = serde_json::Map::new();
+    for level in 0..5 {
+        for k in 0..30 {
+            let src = match level {
+                0 => format!("emit(doc['v'].value + {k})"),
+                _ => {
+                    let each: Vec<String> = (0..30).map(|j| format!("doc['f{}_{j}'].value", level - 1)).collect();
+                    format!("emit(({}) % 1000003)", each.join(" + "))
+                }
+            };
+            all.insert(format!("f{level}_{k}"), json!({"type": "long", "script": src}));
+        }
+    }
+    let t = std::time::Instant::now();
+    let (status, r) = sorted(J::Object(all), "f4_0");
+    assert_eq!(status, 200, "{r}");
+    assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
+}

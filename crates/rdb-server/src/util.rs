@@ -1335,6 +1335,40 @@ pub fn json_heap(v: &serde_json::Value) -> usize {
     }
 }
 
+/// What the server wrote itself (the source of a document, an answer of its own), read again. That it cannot be read is
+/// an error of the request: nothing in its place would look like a document without fields, or an answer without hits.
+pub fn read_back<T: serde::de::DeserializeOwned>(b: &[u8], what: &str) -> crate::error::EsResult<T> {
+    read_deep(b)
+        .map_err(|e| crate::error::EsError::new(500, "parsing_exception", format!("{what} cannot be read: {e}")))
+}
+
+/// The source of a hit of a search of the server's own, which it may still have as text ([`raw_mark`]).
+pub fn source_of(hit: &serde_json::Value) -> serde_json::Value {
+    match &hit["_source"] {
+        serde_json::Value::String(s) if s.starts_with(raw_mark()) => {
+            match read_back(&s.as_bytes()[raw_mark().len()..], "the source of a document") {
+                Ok(v) => v,
+                Err(e) => crate::memgov::raise(e),
+            }
+        }
+        v => v.clone(),
+    }
+}
+
+/// The most levels of a document: what a client may send, as `serde_json` reads it.
+pub const MAX_SOURCE_DEPTH: usize = 127;
+
+/// Refuses a document a script made that a client could not have sent: it would be there and could not be read.
+pub fn check_source(source: &serde_json::Value) -> crate::error::EsResult<()> {
+    let n = depth(source);
+    match n > MAX_SOURCE_DEPTH {
+        true => Err(crate::error::EsError::document_parsing(format!(
+            "failed to parse: Document nesting depth ({n}) exceeds the maximum allowed ({MAX_SOURCE_DEPTH})"
+        ))),
+        false => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

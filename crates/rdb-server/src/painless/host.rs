@@ -210,7 +210,7 @@ fn emit(run: &mut Run, a: &[V]) -> EsResult<V> {
         }
     }
     copied(1)?;
-    out.borrow_mut().push(v);
+    out.putting(false, [&v])?.push(v);
     Ok(V::Null)
 }
 
@@ -471,9 +471,8 @@ fn made_for(doc: &V, path: &str) -> EsResult<(Shared<Table<V>>, String)> {
             Some(V::Map(m)) => m,
             None | Some(V::Null) => {
                 let new = Shared::new(Table::hashed());
-                at.open()?;
                 grown(at.borrow().len(), "map")?;
-                at.borrow_mut().insert(Key::from(*p), V::Map(new.clone()));
+                at.changing()?.insert(Key::from(*p), V::Map(new.clone()));
                 new
             }
             Some(v) => {
@@ -532,17 +531,13 @@ pub fn on_path(
 ) -> EsResult<Option<V>> {
     let store = |path: &str, v: V| -> EsResult<()> {
         let (m, name) = made_for(doc, path)?;
-        m.open()?;
-        v.not_in(m.ptr(), false)?;
         grown(m.borrow().len(), "map")?;
-        m.borrow_mut().insert(Key::from(name.as_str()), v);
+        m.putting(false, [&v])?.insert(Key::from(name.as_str()), v);
         Ok(())
     };
     let drop_it = || -> EsResult<()> {
         if let Some((m, name)) = found(doc, path) {
-            m.open()?;
-            let k = Key::from(name.as_str());
-            m.borrow_mut().remove(&k);
+            m.changing()?.remove(&Key::from(name.as_str()));
         }
         Ok(())
     };
@@ -550,8 +545,8 @@ pub fn on_path(
     let put_back = |l: Vec<V>| -> EsResult<()> {
         match value_at(doc, path) {
             Some(V::List(old)) => {
-                old.open()?;
-                *old.borrow_mut() = l;
+                let mut old = old.putting(false, &l)?;
+                *old = l;
             }
             _ => match l.into_iter().next() {
                 Some(v) => store(path, v)?,
@@ -586,10 +581,8 @@ pub fn on_path(
         ("append", [v]) => {
             match value_at(doc, path) {
                 Some(V::List(l)) => {
-                    l.open()?;
-                    v.not_in(l.ptr(), false)?;
                     grown(l.borrow().len(), "list")?;
-                    l.borrow_mut().push(v.clone());
+                    l.putting(false, a)?.push(v.clone());
                 }
                 None | Some(V::Null) => store(path, V::list(vec![v.clone()]))?,
                 Some(old) => store(path, V::list(vec![old, v.clone()]))?,
@@ -618,25 +611,21 @@ pub fn on_path(
                 }
                 None if name == "overwrite" => {
                     if let Some((m, name)) = found(doc, &to) {
-                        m.open()?;
-                        let k = Key::from(name.as_str());
-                        m.borrow_mut().remove(&k);
+                        m.changing()?.remove(&Key::from(name.as_str()));
                     }
                 }
                 None => {}
             }
-            *of.borrow_mut() = Obj::Path(doc.clone(), to, true);
+            *of.putting(false, [doc])? = Obj::Path(doc.clone(), to, true);
             this.clone()
         }
         ("transform", [f]) => {
             match value_at(doc, path) {
-                Some(V::List(l)) => {
+                Some(V::List(_)) => {
                     let mut out = Vec::new();
                     for v in values_at(doc, path)? {
                         run.tick()?;
-                        let v = run.call(f, &[v])?;
-                        v.not_in(l.ptr(), false)?;
-                        out.push(v);
+                        out.push(run.call(f, &[v])?);
                     }
                     put_back(out)?;
                 }
@@ -724,7 +713,7 @@ pub fn on_metadata(run: &mut Run, ctx: &V, name: &str, a: &[V]) -> EsResult<Opti
         },
         ("isVersionInternal", []) => V::Bool(num::int(&get("_version")) == Some(-3)),
         ("setVersionToInternal", []) => {
-            m.borrow_mut().insert("_version", V::Int(-3));
+            m.changing()?.insert("_version", V::Int(-3));
             V::Null
         }
         (n, []) if n.starts_with("get") => get(property(&n[3..])),
@@ -742,7 +731,7 @@ pub fn on_metadata(run: &mut Run, ctx: &V, name: &str, a: &[V]) -> EsResult<Opti
                 }
                 _ => ctx_put(run, m, &k, v)?,
             }
-            m.borrow_mut().insert(k, v.clone());
+            m.putting(false, a)?.insert(k, v.clone());
             V::Null
         }
         _ => return Ok(None),
@@ -947,9 +936,8 @@ pub fn processor(name: &str, a: &[V]) -> EsResult<Option<V>> {
                     else {
                         return Err(wrong("cannot add non-map fields to root of document"));
                     };
-                    m.open()?;
                     grown(m.borrow().len() + new.borrow().len(), "map")?;
-                    new.borrow().pour(&mut m.borrow_mut());
+                    new.borrow().pour(&mut *m.changing()?);
                     V::Null
                 }
                 _ => return Err(thrown("null_pointer_exception", NO_REASON)),

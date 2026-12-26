@@ -3580,6 +3580,12 @@ impl<'a> ShardCtx<'a> {
         self
     }
 
+    /// The runtime fields of the request, which its scripts may read wherever they run.
+    pub(crate) fn with_runtime(mut self, fields: &[Arc<crate::runtime::RuntimeField>]) -> Self {
+        self.runtime = fields.to_vec();
+        self
+    }
+
     /// With what queries were found to stand for by another context of this shard.
     pub(crate) fn with_expanded(mut self, e: &Expanded) -> Self {
         self.expanded = e.clone();

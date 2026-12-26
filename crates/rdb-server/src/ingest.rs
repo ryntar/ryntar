@@ -3091,6 +3091,7 @@ fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, sou
         J::Null => None,
         other => Some(other.to_string()),
     };
+    crate::util::check_source(&doc["_source"])?;
     let source = serde_json::to_vec(&doc["_source"]).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
     Ok(Ingested::Doc { index, id, source })
 }

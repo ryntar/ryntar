@@ -1573,7 +1573,7 @@ pub struct Fast(F);
 enum F {
     C(f64),
     Score,
-    /// a whole number, which is left to the interpreter where it is larger than this
+    /// a whole number, which is left to the interpreter where it is larger than this, or none
     Within(f64, Box<F>),
     /// a column; `true`: 0 for a document without a value (the `expression` language)
     Col(rdb_common::sync::Arc<crate::index::Dv>, bool),
@@ -1640,12 +1640,15 @@ enum Whole {
     No,
 }
 
+/// The largest whole number that nothing else is rounded to: `2^53` is what the one after it is as an `f64`.
+const EXACT: f64 = ((1u64 << 53) - 1) as f64;
+
 impl Whole {
     /// A result of this type: what a wrap or a rounding would change is not `ok`.
     fn held(self, f: F) -> F {
         match self {
             Whole::Int => F::Within(i32::MAX as f64, Box::new(f)),
-            Whole::Long => F::Within((1u64 << 53) as f64, Box::new(f)),
+            Whole::Long => F::Within(EXACT, Box::new(f)),
             Whole::No => f,
         }
     }
@@ -1674,22 +1677,21 @@ impl Quick<'_> {
             return None;
         }
         let sub = |x: &E| self.node(x, depth + 1);
-        let sized = |x: f64| {
-            if x.abs() <= i32::MAX as f64 {
-                Whole::Int
-            } else {
-                Whole::Long
-            }
+        // (of one that is larger the digits are lost already)
+        let constant = |x: f64| match x.abs() {
+            n if n <= i32::MAX as f64 => Some((F::C(x), Whole::Int)),
+            n if n <= EXACT || !self.exact => Some((F::C(x), Whole::Long)),
+            _ => None,
         };
         let col = |dv: rdb_common::sync::Arc<Dv>, zero: bool| match (&*dv, self.exact) {
             (Dv::I { .. }, true) => self.held(Whole::Long, F::Col(dv, zero)),
             _ => (F::Col(dv, zero), Whole::No),
         };
         Some(match e {
-            E::Num(n, true) => (F::C(*n), sized(*n)),
+            E::Num(n, true) => constant(*n)?,
             E::Num(n, false) => (F::C(*n), Whole::No),
             E::Param(n) => match self.params.get(n) {
-                Some(Val::Num(x)) if (self.whole)(n) => (F::C(*x), sized(*x)),
+                Some(Val::Num(x)) if (self.whole)(n) => constant(*x)?,
                 Some(Val::Num(x)) => (F::C(*x), Whole::No),
                 _ => return None,
             },
@@ -1722,15 +1724,16 @@ impl Quick<'_> {
             E::Score => (F::Score, Whole::No),
             E::Un('-', x) => {
                 let (f, w) = sub(x)?;
-                (F::Neg(Box::new(f)), w)
+                self.held(w, F::Neg(Box::new(f)))
             }
             E::Bin(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem), a, b) => {
                 let ((a, x), (b, y)) = (sub(a)?, sub(b)?);
                 let w = if x > y { x } else { y };
                 let f = F::Bin(*op, Box::new(a), Box::new(b));
+                // (every result of whole numbers is looked at: none is one of a division by zero)
                 match op {
-                    Op::Add | Op::Sub | Op::Mul => self.held(w, f),
-                    _ => (f, w),
+                    Op::Div if self.exact && w != Whole::No => self.held(w, F::Call(Math::Integer, vec![f])),
+                    _ => self.held(w, f),
                 }
             }
             E::Call(f, args) => {
@@ -1804,10 +1807,10 @@ fn vec_col(dv: &crate::index::Dv, rows: &[u32], or_zero: bool, ok: &mut [bool]) 
     out
 }
 
-/// `Math.max`: no number is none here either.
+/// `Math.max`: no number is none here either, and 0 is above -0.
 #[inline]
 fn larger(a: f64, b: f64) -> f64 {
-    if a > b || a.is_nan() {
+    if a > b || a.is_nan() || a == b && a.is_sign_positive() {
         a
     } else {
         b
@@ -1839,9 +1842,12 @@ fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
             })
             .collect(),
         F::Within(most, x) => {
-            let v = vec_ev(x, rows, score, ok);
-            // (no number is not within either)
-            v.iter().zip(ok).for_each(|(x, ok)| *ok &= x.abs() <= *most);
+            let mut v = vec_ev(x, rows, score, ok);
+            for (x, ok) in v.iter_mut().zip(ok) {
+                // (no number is not within either; and a whole number has no zero below zero)
+                *ok &= x.abs() <= *most;
+                *x += 0.0;
+            }
             v
         }
         F::Neg(x) => {
@@ -1916,7 +1922,7 @@ fn fast_ev(f: &F, r: usize, score: f64) -> Option<f64> {
             _ if *or_zero => 0.0,
             _ => return None,
         },
-        F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)?,
+        F::Within(most, x) => fast_ev(x, r, score).filter(|x| x.abs() <= *most)? + 0.0,
         F::Neg(x) => -fast_ev(x, r, score)?,
         F::Bin(op, a, b) => {
             let (x, y) = (fast_ev(a, r, score)?, fast_ev(b, r, score)?);

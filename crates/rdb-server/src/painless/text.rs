@@ -120,27 +120,54 @@ fn find(s: &str, t: &str, from: i64) -> i64 {
 }
 
 fn find_units(s: &[u16], t: &[u16], from: usize) -> i64 {
+    let from = from.min(s.len());
     if t.is_empty() {
-        return from.min(s.len()) as i64;
+        return from as i64;
     }
-    if from >= s.len() || t.len() > s.len() {
-        return -1;
-    }
-    work(s.len() / PIECE);
-    let hit = |i: &usize| s[*i] == t[0] && s[*i..].starts_with(t);
-    (from..=s.len() - t.len()).find(hit).map_or(-1, |i| i as i64)
+    first(s.len() - from, t.len(), |i| s[from + i], |i| t[i]).map_or(-1, |i| (from + i) as i64)
 }
 
 fn find_last(s: &[u16], t: &[u16], from: i64) -> i64 {
     if from < 0 || t.len() > s.len() {
         return -1;
     }
-    work(s.len() / PIECE);
     let last = (s.len() - t.len()).min(from as usize);
-    (0..=last)
-        .rev()
-        .find(|i| s[*i..].starts_with(t))
-        .map_or(-1, |i| i as i64)
+    if t.is_empty() {
+        return last as i64;
+    }
+    // (the first one from the end, of both read backwards)
+    let end = last + t.len();
+    first(end, t.len(), |i| s[end - 1 - i], |i| t[t.len() - 1 - i]).map_or(-1, |i| (last - i) as i64)
+}
+
+/// The first place where the `m` units of `t` are among the `n` of `s`, each of which is looked at once (Knuth, Morris
+/// and Pratt): one unit after the other at every place would be `n * m` of them.
+fn first(n: usize, m: usize, s: impl Fn(usize) -> u16, t: impl Fn(usize) -> u16) -> Option<usize> {
+    if m > n {
+        return None;
+    }
+    must(work_checked(1 + (n + m) / PIECE));
+    // how much of the beginning of `t` is also the end of its first units
+    let mut again = vec![0u32; m];
+    let mut k = 0;
+    for i in 1..m {
+        while k > 0 && t(i) != t(k) {
+            k = again[k - 1] as usize;
+        }
+        k += (t(i) == t(k)) as usize;
+        again[i] = k as u32;
+    }
+    k = 0;
+    for i in 0..n {
+        while k > 0 && s(i) != t(k) {
+            k = again[k - 1] as usize;
+        }
+        k += (s(i) == t(k)) as usize;
+        if k == m {
+            return Some(i + 1 - m);
+        }
+    }
+    None
 }
 
 /// One of the `CharSequence`: the methods a text and a `StringBuilder` have both, on units.
@@ -200,7 +227,7 @@ fn point(s: &[u16], name: &str, a: &[V]) -> EsResult<Option<V>> {
                 return Err(null(NO_REASON));
             };
             let start = int(a, 3);
-            let mut l = l.borrow_mut();
+            let mut l = l.changing()?;
             if start < 0 || start as usize + to - from > l.len() {
                 let n = l.len();
                 return Err(thrown(
@@ -423,7 +450,7 @@ fn replaced(run: &mut Run, s: &str, a: &[V], first: bool) -> EsResult<V> {
     loop {
         run.tick()?;
         let (there, (from, to), before) = {
-            let mut o = m.borrow_mut();
+            let mut o = m.changing()?;
             let Obj::Matcher(m) = &mut *o else { break };
             match m.find()? {
                 true => {
@@ -524,7 +551,7 @@ pub fn build(of: &Shared<Obj>, name: &str, a: &[V], this: &V) -> EsResult<Option
         "indexOf" | "lastIndexOf" => Some(units(&seq(a, 0)?)),
         _ => None,
     };
-    let mut o = of.borrow_mut();
+    let mut o = of.changing()?;
     let Obj::Text(u, _) = &mut *o else { return Ok(None) };
     if let Some(g) = &given {
         check_len(u.len() + g.len())?;
@@ -1071,5 +1098,65 @@ mod tests {
         assert_eq!(hex_text(1.0, false), "0x1.0p0");
         assert_eq!(hex_text(-0.1, false), "-0x1.999999999999ap-4");
         assert_eq!(order("\u{FF61}", "\u{10000}"), Ordering::Greater);
+    }
+
+    #[test]
+    fn a_text_is_found_where_each_place_would_tell() {
+        let mut seed = 7u32;
+        let mut any = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for _ in 0..20_000 {
+            let (n, m, of) = (any(12), any(5), 1 + any(3));
+            let s: Vec<u16> = (0..n).map(|_| 97 + any(of) as u16).collect();
+            let t: Vec<u16> = (0..m).map(|_| 97 + any(of) as u16).collect();
+            let from = any(14) as usize;
+            let at = |i: &usize| s[*i..].starts_with(&t);
+            let first = (from.min(s.len())..=s.len()).find(at).map_or(-1, |i| i as i64);
+            let last = (0..=from.min(s.len())).rev().find(at).map_or(-1, |i| i as i64);
+            assert_eq!(find_units(&s, &t, from), first, "{t:?} in {s:?} from {from}");
+            assert_eq!(find_last(&s, &t, from as i64), last, "{t:?} in {s:?} before {from}");
+        }
+        assert_eq!(find_last(&[97], &[97], -1), -1);
+    }
+
+    #[test]
+    fn no_step_of_a_script_goes_on_for_long() {
+        let long = "String s = 'é'; for (int i = 0; i < 20; i++) { s += s } String t = s + 'b'; s += s; ";
+        let big = "BigInteger b = BigInteger.ONE.shiftLeft(1000000).subtract(BigInteger.ONE); ";
+        for (set, one, want) in [
+            (long, "s.indexOf(t)", Some("-1")),
+            (long, "s.lastIndexOf(t)", Some("-1")),
+            (long, "s.lastIndexOf('b' + s.substring(1))", Some("-1")),
+            (long, "new StringBuilder(s).indexOf(t)", Some("-1")),
+            (long, "new StringBuilder(s).lastIndexOf(t)", Some("-1")),
+            (long, "s.contains(t)", Some("false")),
+            (long, "s.replace(t, '').length()", Some("2097152")),
+            (long, "s.splitOnToken(t).length", Some("1")),
+            (long, "new StringTokenizer(s, t).countTokens()", Some("0")),
+            (big, "b.modPow(b, BigInteger.ONE)", Some("0")),
+            (big, "BigInteger.TEN.modPow(b, BigInteger.valueOf(7))", None),
+            (big, "BigInteger.ONE.modPow(b, b)", None),
+            (big, "BigInteger.ZERO.modPow(b, BigInteger.TEN)", None),
+            (big, "b.modPow(b, b.add(BigInteger.TEN))", None),
+            (big, "b.gcd(b.shiftRight(7))", None),
+            (big, "b.toString().length()", None),
+            (big, "new BigDecimal(b.toString()).precision()", None),
+            ("def l = []; for (int i = 0; i < 100000; i++) { l.add(0) } def m = new ArrayList(l); m.set(99999, 1); l.addAll(l); ",
+                "Collections.indexOfSubList(l, m)", None),
+        ] {
+            let t = std::time::Instant::now();
+            let out = tried(&format!("{set}return {one}")).and_then(|p| p.run_any(vec![]));
+            match (&out, want) {
+                (Ok(v), Some(w)) => assert_eq!(v.text().unwrap_or_default(), w, "{one}"),
+                (Err(e), None) => assert!(super::super::said(e).contains("maximum number"), "{one}: {}", super::super::said(e)),
+                (Ok(_), None) => {}
+                (Err(e), _) => panic!("{one}: {}", super::super::said(e)),
+            }
+            // (a debug build, with others beside it)
+            assert!(t.elapsed().as_secs() < 60, "{one}: {:?}", t.elapsed());
+            println!("{one}: {:?}", t.elapsed());
+        }
     }
 }

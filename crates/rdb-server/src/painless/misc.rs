@@ -308,7 +308,9 @@ impl Obj {
         )
     }
 
+    /// (of those that hold no others)
     pub fn equals(&self, o: &Obj) -> bool {
+        must(work_checked(1 + self.size().min(o.size()) / PIECE));
         match (self, o) {
             (Obj::Whole(a), Obj::Whole(b)) => a == b,
             (Obj::Exact(a), Obj::Exact(b)) => a == b,
@@ -319,19 +321,14 @@ impl Obj {
             (Obj::Bits(a), Obj::Bits(b)) => a == b,
             (Obj::Address(a), Obj::Address(b)) => a == b,
             (Obj::Version(a), Obj::Version(b)) => a == b,
-            (Obj::Optional(a, x), Obj::Optional(b, y)) => {
-                a == b
-                    && match (x, y) {
-                        (Some(x), Some(y)) => same(x, y).unwrap_or(false),
-                        (None, None) => true,
-                        _ => false,
-                    }
-            }
+            // (what is in one is compared by [`same`])
+            (Obj::Optional(a, None), Obj::Optional(b, None)) => a == b,
             _ => false,
         }
     }
 
     pub fn order(&self, o: &Obj) -> Option<Ordering> {
+        must(work_checked(1 + (self.size() + o.size()) / PIECE));
         Some(match (self, o) {
             (Obj::Whole(a), Obj::Whole(b)) => a.order(b),
             (Obj::Exact(a), Obj::Exact(b)) => a.order(b),
@@ -346,6 +343,7 @@ impl Obj {
 
     pub fn java_hash(&self) -> i32 {
         let long = |x: u64| (x ^ (x >> 32)) as i32;
+        must(work_checked(1 + self.size() / PIECE));
         match self {
             Obj::Whole(w) => w.java_hash(),
             Obj::Exact(e) => e.java_hash(),
@@ -359,10 +357,73 @@ impl Obj {
                 ((h >> 32) ^ h) as i32
             }
             Obj::Optional(_, None) => 0,
-            Obj::Optional(_, Some(v)) => v.key().map_or(0, |k| k.java_hash()),
             Obj::Enum(_, n, _) => table::text_hash(n),
             Obj::Version(s) => table::text_hash(s),
             o => (o as *const Obj as usize >> 4) as i32,
+        }
+    }
+
+    /// For the table of a map: `hashCode` lets anyone make many of one hash.
+    pub fn hash_into<H: std::hash::Hasher>(&self, h: &mut H) {
+        use std::hash::Hash;
+        match self {
+            Obj::Whole(w) => w.hash(h),
+            Obj::Exact(e) => (&e.n, e.scale).hash(h),
+            Obj::Uuid(a, b) => (a, b).hash(h),
+            Obj::Date(d) => d.hash(h),
+            Obj::Bits(b) => b.hash(h),
+            Obj::Version(s) => s.hash(h),
+            Obj::Address(a) => a.hash(h),
+            o => h.write_i32(o.java_hash()),
+        }
+    }
+
+    /// The bytes it takes beside its own place, and beside the values in it.
+    pub fn size(&self) -> usize {
+        match self {
+            Obj::Text(u, _) => 2 * u.len(),
+            Obj::Matcher(m) => 2 * m.text.len(),
+            Obj::Whole(w) => w.size(),
+            Obj::Exact(e) => e.n.size(),
+            Obj::Tokens(s, _, by, _) => 2 * (s.len() + by.len()),
+            Obj::Bits(b) => 8 * b.len(),
+            Obj::Vector(v, _) => 4 * v.len(),
+            Obj::Version(s) => s.len(),
+            Obj::Joiner { sep, ends, empty, text } => {
+                let of = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+                sep.len() + ends.0.len() + ends.1.len() + of(empty) + of(text)
+            }
+            Obj::Fail(e, _) => e.reason.len(),
+            Obj::Pattern(_) | Obj::Iter(_) | Obj::Stream(_) | Obj::Builder(..) | Obj::Optional(..) => 0,
+            Obj::Collector(_) | Obj::Digits(..) | Obj::Enum(..) | Obj::Uuid(..) | Obj::Date(_) | Obj::Number(..) => 0,
+            Obj::Dates(_) | Obj::Encoder(..) | Obj::Decoder(..) | Obj::Object | Obj::Interval(..) => 0,
+            Obj::Cidr(_) | Obj::Extractor(_) | Obj::Path(..) | Obj::Metadata(_) | Obj::Terms(..) => 0,
+            Obj::Stats(_) | Obj::Address(_) => 0,
+        }
+    }
+
+    /// The bytes of its text, or more, without what is in it. (One may be in a list a thousand times.)
+    pub fn long(&self) -> usize {
+        match self {
+            Obj::Text(u, _) => 6 * u.len() + 2,
+            Obj::Pattern(p) => p.pattern.len(),
+            Obj::Matcher(m) => 256 + m.re.pattern.len() + 3 * m.text.len(),
+            Obj::Fail(e, _) => 128 + e.reason.len(),
+            Obj::Whole(w) => 2 + w.bits() / 3,
+            Obj::Exact(e) => 32 + e.n.bits() / 3 + e.scale.unsigned_abs() as usize,
+            Obj::Joiner { ends, empty, text, .. } => {
+                let of = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+                ends.0.len() + ends.1.len() + of(empty) + of(text)
+            }
+            Obj::Bits(b) => 2 + b.len() * 64 * 12,
+            Obj::Vector(v, _) => 2 + v.len() * 24,
+            Obj::Version(s) => 2 + 6 * s.len(),
+            Obj::Stats(_) => 2048,
+            Obj::Iter(_) | Obj::Stream(_) | Obj::Builder(..) | Obj::Optional(..) | Obj::Collector(_) => 128,
+            Obj::Digits(..) | Obj::Enum(..) | Obj::Uuid(..) | Obj::Date(_) | Obj::Tokens(..) | Obj::Number(..) => 128,
+            Obj::Dates(_) | Obj::Encoder(..) | Obj::Decoder(..) | Obj::Object | Obj::Interval(..) => 128,
+            Obj::Cidr(_) | Obj::Extractor(_) | Obj::Path(..) | Obj::Metadata(_) | Obj::Terms(..) => 128,
+            Obj::Address(_) => 128,
         }
     }
 
@@ -384,13 +445,8 @@ impl Obj {
                     m.re.pattern
                 )
             }
-            Obj::Optional(of, v) => {
-                let name = self.class_name().rsplit('.').next().unwrap_or_default();
-                match (v, of) {
-                    (None, _) => format!("{name}.empty"),
-                    (Some(v), _) => format!("{name}[{}]", v.text()?),
-                }
-            }
+            // (with what is in it: see [`V::say`])
+            Obj::Optional(..) => format!("{}.empty", self.class_name().rsplit('.').next().unwrap_or_default()),
             Obj::Fail(e, _) => match e.reason == NO_REASON {
                 true => self.class_name().into(),
                 false => format!("{}: {}", self.class_name(), e.reason),
@@ -473,17 +529,18 @@ impl Obj {
         }
     }
 
+    /// Whether it may hold other values. (Every kind is named here: one more has to say it, and [`Obj::inner`] to show
+    /// them.)
     pub fn holds(&self) -> bool {
-        matches!(
-            self,
-            Obj::Iter(_)
-                | Obj::Stream(_)
-                | Obj::Builder(..)
-                | Obj::Optional(..)
-                | Obj::Collector(_)
-                | Obj::Path(..)
-                | Obj::Metadata(_)
-        )
+        match self {
+            Obj::Iter(_) | Obj::Stream(_) | Obj::Builder(..) | Obj::Optional(..) | Obj::Collector(_) => true,
+            Obj::Path(..) | Obj::Metadata(_) => true,
+            Obj::Text(..) | Obj::Pattern(_) | Obj::Matcher(_) | Obj::Fail(..) | Obj::Whole(_) | Obj::Exact(_) => false,
+            Obj::Digits(..) | Obj::Enum(..) | Obj::Uuid(..) | Obj::Date(_) | Obj::Joiner { .. } => false,
+            Obj::Tokens(..) | Obj::Number(..) | Obj::Dates(_) | Obj::Encoder(..) | Obj::Decoder(..) => false,
+            Obj::Stats(_) | Obj::Object | Obj::Bits(_) | Obj::Vector(..) | Obj::Interval(..) => false,
+            Obj::Cidr(_) | Obj::Extractor(_) | Obj::Terms(..) | Obj::Address(_) | Obj::Version(_) => false,
+        }
     }
 
     pub fn inner(&self, f: &mut dyn FnMut(&V)) {
@@ -494,7 +551,7 @@ impl Obj {
             Obj::Optional(_, v) => v.iter().for_each(f),
             Obj::Collector(c) => c.inner(f),
             Obj::Path(v, ..) | Obj::Metadata(v) => f(v),
-            _ => {}
+            o => debug_assert!(!o.holds()),
         }
     }
 }
@@ -648,6 +705,9 @@ pub fn on_whole(w: &Whole, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "modPow" => {
             let (mut e, m) = (other()?, whole_of(&a[1])?);
             positive(&m)?;
+            if m == one {
+                return Ok(Some(big(Whole::default())));
+            }
             let mut base = modulo(w, &m)?;
             if e.sign() < 0 {
                 base = inverse(&base, &m)?;
@@ -656,7 +716,7 @@ pub fn on_whole(w: &Whole, name: &str, a: &[V]) -> EsResult<Option<V>> {
             let mut out = modulo(&one, &m)?;
             for i in (0..e.bits()).rev() {
                 out = modulo(&out.mul(&out)?, &m)?;
-                if e.shift(-(i as i64))?.low() & 1 == 1 {
+                if e.bit(i) {
                     out = modulo(&out.mul(&base)?, &m)?;
                 }
             }
@@ -837,7 +897,7 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
 }
 
 fn on_matcher(run: &mut Run, of: &Shared<Obj>, name: &str, a: &[V], this: &V) -> EsResult<Option<V>> {
-    let mut o = of.borrow_mut();
+    let mut o = of.changing()?;
     let Obj::Matcher(m) = &mut *o else { return Ok(None) };
     let int = |i: usize| a.get(i).and_then(num::int).unwrap_or(0);
     let _ = run;
@@ -1019,20 +1079,22 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
         return on_optional(run, this, k, v, name, a);
     }
     // (those that are changed)
-    match &mut *of.borrow_mut() {
-        Obj::Builder(_, l) if name == "add" || name == "accept" => {
+    if matches!(name, "add" | "accept") && matches!(&*of.borrow(), Obj::Builder(..)) {
+        if let Obj::Builder(_, l) = &mut *of.putting(false, a)? {
             grown(l.len(), "list")?;
             l.push(a[0].clone());
-            return Ok(Some(if name == "add" { this.clone() } else { V::Null }));
         }
+        return Ok(Some(if name == "add" { this.clone() } else { V::Null }));
+    }
+    match &mut *of.changing()? {
         Obj::Builder(n, l) if name == "build" => return Ok(Some(stream::of(*n, std::mem::take(l)))),
         Obj::Joiner { sep, text, empty, .. } => match name {
             "add" | "merge" => {
                 let more = match (&a[0], name) {
                     (V::Obj(o), "merge") => match o.try_borrow().as_deref() {
-                        Ok(Obj::Joiner { text: Some(t), .. }) => t.clone(),
-                        Ok(_) => return Ok(Some(this.clone())),
-                        Err(_) => text.clone().unwrap_or_default(),
+                        Some(Obj::Joiner { text: Some(t), .. }) => t.clone(),
+                        Some(_) => return Ok(Some(this.clone())),
+                        None => text.clone().unwrap_or_default(),
                     },
                     (V::Null, _) => "null".into(),
                     _ => text::seq(a, 0)?.to_string(),
@@ -1058,18 +1120,18 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             return Ok(Some(V::Null));
         }
         Obj::Tokens(s, at, between, too) => {
-            if a.len() == 1 {
-                *between = text::units(&text::seq(a, 0)?);
+            if name == "nextToken" && a.len() == 1 {
+                *between = marks(&text::seq(a, 0)?);
             }
             let skip = |mut at: usize| {
-                while !*too && at < s.len() && between.contains(&s[at]) {
+                while !*too && at < s.len() && between.binary_search(&s[at]).is_ok() {
                     at += 1;
                 }
                 at
             };
             let end = |from: usize| {
                 let mut to = from;
-                while to < s.len() && !between.contains(&s[to]) {
+                while to < s.len() && between.binary_search(&s[to]).is_err() {
                     to += 1;
                 }
                 match to == from && *too {
@@ -1108,7 +1170,7 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             "combine" => {
                 if let V::Obj(o) = &a[0] {
                     let o = match o.try_borrow().as_deref() {
-                        Ok(Obj::Stats(o)) => o.clone(),
+                        Some(Obj::Stats(o)) => o.clone(),
                         _ => s.clone(),
                     };
                     s.join(&o);
@@ -1333,12 +1395,20 @@ fn on_optional(run: &mut Run, this: &V, k: Of, v: Option<V>, name: &str, a: &[V]
     }))
 }
 
+/// The characters between tokens, in order.
+fn marks(s: &str) -> Vec<u16> {
+    let mut u = text::units(s);
+    u.sort_unstable();
+    u.dedup();
+    u
+}
+
 fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V>> {
     let int = |i: usize| a.get(i).and_then(num::int).unwrap_or(0);
     let other = || -> Vec<u64> {
         let V::Obj(o) = &a[0] else { return Vec::new() };
         match o.try_borrow().as_deref() {
-            Ok(Obj::Bits(o)) => o.clone(),
+            Some(Obj::Bits(o)) => o.clone(),
             _ => Vec::new(),
         }
     };
@@ -1350,7 +1420,12 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
     }
     let get = |b: &Vec<u64>, i: usize| b.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 == 1);
     let own = matches!(a.first(), Some(o) if o.home().is_some() && o.home() == this.home());
-    work_checked(b.len())?;
+    // (some look at each bit)
+    let each = matches!(
+        name,
+        "nextSetBit" | "nextClearBit" | "previousSetBit" | "previousClearBit"
+    );
+    work_checked(b.len() * if each { 4 } else { 1 })?;
     let out = match name {
         "set" | "clear" | "flip"
             if !a.is_empty() && a.iter().take(2).all(|v| num::int(v).is_some()) || name == "set" =>
@@ -1396,6 +1471,8 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
         }
         "and" | "or" | "xor" | "andNot" => {
             let o = other();
+            made(o.len().saturating_sub(b.len()) * 8);
+            check_made()?;
             b.resize(b.len().max(o.len()), 0);
             for (i, w) in b.iter_mut().enumerate() {
                 let x = o.get(i).copied().unwrap_or(0);
@@ -1511,7 +1588,7 @@ pub fn made_of(class: &str, a: &[V], at: u32) -> EsResult<Option<V>> {
             Obj::Tokens(
                 text::units(&text::seq(a, 0)?),
                 0,
-                text::units(&between),
+                marks(&between),
                 matches!(a.get(2), Some(V::Bool(true))),
             )
         }

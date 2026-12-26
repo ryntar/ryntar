@@ -489,7 +489,7 @@ fn hash_lines(kv: &rdb_kv::Kv, changes: &[HashChange]) -> EsResult<(Vec<u8>, usi
 
 /// The body of a request as a tree; `null`: it is none.
 fn body_tree(req: &Request) -> EsResult<J> {
-    crate::api::guarded_reading(|| Ok(serde_json::from_slice(&req.body).unwrap_or(J::Null)))
+    crate::api::guarded_reading(|| Ok(crate::util::read_deep(&req.body).unwrap_or(J::Null)))
 }
 
 /// The type of the error of a request that takes more memory than there is, unlike one that found the server short of it.

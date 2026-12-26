@@ -322,7 +322,7 @@ impl<'a> ShardCtx<'a> {
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
         ctx.agg_kept = self.agg_kept.clone();
-        ctx = ctx.with_names(self.names());
+        ctx = ctx.with_names(self.names()).with_runtime(&self.runtime);
         (ctx.dfs_stats, ctx.dfs_collect) = (self.dfs_stats.clone(), self.dfs_collect.clone());
         ctx.stat_segs = root_stats.as_ref().map(|all| {
             let tables = all.iter().flat_map(|st| {
@@ -772,7 +772,9 @@ impl<'a> ShardCtx<'a> {
         let Some(ti) = root.seg.nested.iter().position(|t| Arc::ptr_eq(&t.seg, &st.seg)) else {
             return Ok(docs);
         };
-        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false).with_names(self.names());
+        let root_ctx = ShardCtx::new(self.index, self.root_snap(), self.mapping, false)
+            .with_names(self.names())
+            .with_runtime(&self.runtime);
         let matched = root_ctx.eval(q, root, false)?.docs;
         for (row, r) in root.seg.nested[ti].dir.root.iter().enumerate() {
             if matched.contains(*r) {
@@ -1589,7 +1591,9 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
     let root_ctx = match kept {
         Some(c) => c,
         None => {
-            let mut c = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores).with_names(ctx.names());
+            let mut c = ShardCtx::new(ctx.index, ctx.root_snap(), ctx.mapping, ctx.scores)
+                .with_names(ctx.names())
+                .with_runtime(&ctx.runtime);
             c.new_exec = ctx.new_exec;
             c.agg_kept = ctx.agg_kept.clone();
             (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
@@ -1627,7 +1631,7 @@ pub(crate) fn top_hit(
     source: &crate::search::SourceFilter,
 ) -> EsResult<(String, J, J)> {
     let (id, nested) = identity(ctx, st, row)?;
-    let object: J = serde_json::from_slice(raw).unwrap_or(J::Null);
+    let object: J = crate::util::read_back(raw, "the source of a document")?;
     let level = HitLevel {
         path: ctx.scope_path().unwrap_or_default(),
         ctx,

@@ -248,6 +248,10 @@ pub struct Run<'p> {
     pub doc: V,
     /// the values of a runtime field so far
     pub emitted: Option<Shared<Vec<V>>>,
+    /// what a stream has taken from a function and keeps, while an iterator over one is asked for more: see
+    /// [`coll::on_iter`]
+    pub keeps: Option<Vec<V>>,
+    _counted: Counted,
 }
 
 type Args<'a> = &'a [V];
@@ -787,6 +791,8 @@ impl Run<'_> {
 
     /// Calls a function that is a value.
     pub fn call(&mut self, f: &V, args: Args) -> EsResult<V> {
+        // (one may be made of others, each a call in a call)
+        self.stack()?;
         let V::Fn(of) = f else {
             return Err(match f {
                 V::Null => thrown("null_pointer_exception", NO_REASON),
@@ -1042,7 +1048,6 @@ impl Program {
     }
 
     fn begin(&self, vars: Vec<V>, doc: V) -> Run<'_> {
-        coll::forget();
         Run {
             p: self,
             funcs: self.funcs.clone(),
@@ -1059,6 +1064,8 @@ impl Program {
             kept: self.kept,
             doc,
             emitted: None,
+            keeps: None,
+            _counted: Counted::new(),
         }
     }
 
@@ -1072,8 +1079,6 @@ impl Program {
         room: &mut Vec<V>,
         emitted: Option<Shared<Vec<V>>>,
     ) -> EsResult<V> {
-        WORK.with(|w| w.set(0));
-        MADE.with(|m| m.set((0, m.get().1)));
         let mut vars = std::mem::take(room);
         vars.clear();
         vars.resize(self.slots as usize, V::Null);
@@ -1090,7 +1095,6 @@ impl Program {
     }
 
     fn run_with(&self, vars: Vec<(&str, V)>, look: bool) -> EsResult<V> {
-        fresh();
         // (a script may put something else in the variable: what the caller holds is looked at all the same)
         let given: Vec<V> = vars
             .iter()

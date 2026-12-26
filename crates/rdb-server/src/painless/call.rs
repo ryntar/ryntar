@@ -58,6 +58,7 @@ impl std::fmt::Debug for Fun {
 }
 
 impl Fun {
+    /// Shows `f` what it is made of. (Every kind is named here: one more has to say what it holds.)
     pub fn inner(&self, f: &mut dyn FnMut(&V)) {
         match self {
             Fun::Closure { taken, .. } => taken.iter().for_each(|t| f(&t.1)),
@@ -96,22 +97,14 @@ impl Fun {
 
 impl Holds for Fun {
     fn take_inner(&mut self) -> Vec<V> {
-        let of = std::mem::replace(self, Fun::Identity);
         let mut out = Vec::new();
-        match of {
-            Fun::Closure { taken, .. } => out.extend(taken.into_iter().map(|t| t.1)),
-            Fun::Bound(a, ..) | Fun::Reversed(a) | Fun::Not(a) | Fun::Equal(a) | Fun::Best(_, a) => out.push(a),
-            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b) | Fun::And(a, b) | Fun::Or(a, b) => {
-                out.extend([a, b]);
+        self.inner(&mut |v| {
+            if v.is_container() {
+                out.push(v.clone())
             }
-            Fun::Keyed(a, b) => {
-                out.push(a);
-                out.extend(b);
-            }
-            Fun::Nulls(_, b) | Fun::Entry(_, b) => out.extend(b),
-            _ => {}
-        }
-        out.retain(V::is_container);
+        });
+        // (what held them goes first, so that these are the last)
+        *self = Fun::Identity;
         out
     }
 }
@@ -927,11 +920,11 @@ pub fn put(run: &mut Run, v: &V, key: &V, x: V, named: bool, var: bool) -> EsRes
     match v {
         V::Map(m) => {
             m.open()?;
-            x.not_in(m.ptr(), var && v.holders() == 2)?;
             grown(m.borrow().len(), "map")?;
             let key = key.key()?;
             host::ctx_put(run, m, &key, &x)?;
-            m.borrow_mut().insert(key, x);
+            let mut m = m.putting(v.alone(var), [&x])?;
+            m.insert(key, x);
             Ok(())
         }
         V::List(_) | V::Arr(..) => {
@@ -951,17 +944,18 @@ pub fn put(run: &mut Run, v: &V, key: &V, x: V, named: bool, var: bool) -> EsRes
                     }
                 }
             };
-            x.not_in(v.home().unwrap_or(std::ptr::null()), var && v.holders() == 2)?;
             match v {
                 V::List(l) => {
                     l.open()?;
                     let i = index(i, l.borrow().len(), false)?;
-                    l.borrow_mut()[i] = x;
+                    let mut l = l.putting(v.alone(var), [&x])?;
+                    l[i] = x;
                 }
                 V::Arr(l, ty) => {
                     let x = fitted(x, ty.item())?;
                     let i = index(i, l.borrow().len(), true)?;
-                    l.borrow_mut()[i] = x;
+                    let mut l = l.putting(v.alone(var), [&x])?;
+                    l[i] = x;
                 }
                 _ => {}
             }

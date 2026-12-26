@@ -1100,6 +1100,8 @@ pub struct Run<'r> {
     /// the part of the text it is in
     pub range: (usize, usize),
     read: usize,
+    /// the steps of this start that are counted already
+    told: usize,
 }
 
 impl Regex {
@@ -1165,6 +1167,7 @@ impl Regex {
             from: 0,
             range: (0, s.len()),
             read: 0,
+            told: 0,
         }
     }
 }
@@ -1255,14 +1258,23 @@ impl Run<'_> {
     pub fn here(&mut self, from: usize, whole: bool) -> EsResult<Option<Found>> {
         self.groups.fill(usize::MAX);
         self.back.clear();
-        let mut steps = 0usize;
+        let mut steps = self.listed();
+        self.told = 0;
         let end = self.go(0, from, whole, &mut steps)?;
-        work_checked(steps + 1)?;
+        work_checked(steps - self.told + 1)?;
+        if end.is_some() {
+            made(self.groups.len() * 8);
+        }
         Ok(end.map(|e| {
             self.groups[0] = from;
             self.groups[1] = e;
             self.groups.clone()
         }))
+    }
+
+    /// The steps it is to go over the places of all groups: a pattern may have thousands.
+    fn listed(&self) -> usize {
+        self.groups.len() / 8
     }
 
     fn word(&self, i: usize) -> bool {
@@ -1278,8 +1290,9 @@ impl Run<'_> {
         let re = self.re;
         loop {
             *steps += 1;
-            if steps.is_multiple_of(4096) {
-                work_checked(4096)?;
+            if *steps >= self.told + 4096 {
+                work_checked(*steps - self.told)?;
+                self.told = *steps;
                 if self.back.len() > MAX_BACK {
                     return Err(super::err("the regular expression goes back too far"));
                 }
@@ -1429,6 +1442,7 @@ impl Run<'_> {
                 I::Look(is, behind, next) => {
                     super::stack()?;
                     let mut there = false;
+                    work_checked(self.listed())?;
                     let (before, back) = (self.groups.clone(), self.back.len());
                     match behind {
                         None => there = self.go(pc + 1, i, false, steps)?.is_some(),
@@ -1604,6 +1618,7 @@ impl Matcher {
     }
 
     pub fn named(&self, name: &str) -> EsResult<i64> {
+        work_checked(self.re.names.len())?;
         let n = self.re.names.iter().find(|n| *n.0 == *name);
         n.map(|n| n.1 as i64)
             .ok_or_else(|| thrown("illegal_argument_exception", format!("No group with name <{name}>")))
@@ -1701,7 +1716,29 @@ mod tests {
         assert!(e.reason.contains("considered too many characters"), "{}", e.reason);
         // (and one that no limit of characters holds, by the steps of the script)
         let re = Regex::new("(a+)+b", "", false).unwrap();
-        super::super::fresh();
+        let _counted = super::super::Counted::new();
         assert!(re.run(&text).find(0).is_err());
+    }
+
+    #[test]
+    fn all_a_search_does_is_counted() {
+        let cost = |p: &str, s: &str| {
+            let text: Vec<u16> = s.encode_utf16().collect();
+            let re = Regex::new(p, "", false).unwrap();
+            let _counted = super::super::Counted::new();
+            let _ = re.run(&text).find(0);
+            super::super::WORK.get()
+        };
+        // each place it may begin at sets all groups back
+        let text = "b".repeat(1000);
+        let groups = |n: usize| cost(&format!("a{}", "()".repeat(n)), &text);
+        assert!(
+            groups(8000) > 10 * groups(100) && groups(8000) > 500_000,
+            "{}",
+            groups(8000)
+        );
+        // a step that compares a long group is as many steps as the group is long
+        let back = |n: usize| cost("^(a+)(?:\\1)*?c", &format!("{}b", "a".repeat(n)));
+        assert!(back(4000) > 8 * back(1000), "{} {}", back(4000), back(1000));
     }
 }

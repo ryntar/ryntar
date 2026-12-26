@@ -16,6 +16,9 @@ pub mod execute;
 mod fault;
 mod format;
 mod frozen;
+mod held;
+#[cfg(test)]
+mod hold;
 mod host;
 mod ir;
 mod lex;
@@ -44,6 +47,7 @@ pub use call::unseen;
 pub use context::Context;
 pub use fault::thrown;
 pub use frozen::{written, Frozen};
+pub use held::{Holds, Kind, Known, Shared, Watch};
 pub use host::{of_field, point_of, vector_value};
 pub use num::float_text;
 pub use run::Room;
@@ -119,7 +123,7 @@ pub enum Part {
 pub struct Pair {
     pub key: V,
     pub value: V,
-    of: Option<std::rc::Weak<Held<Table<V>>>>,
+    of: Option<Known<Table<V>>>,
 }
 
 impl Pair {
@@ -131,7 +135,7 @@ impl Pair {
         V::Entry(Shared::new(Pair {
             key,
             value,
-            of: Some(Rc::downgrade(&map.0)),
+            of: Some(map.known()),
         }))
     }
 }
@@ -241,12 +245,6 @@ fn no_value() -> EsError {
     thrown("illegal_state_exception", "A document doesn't have a value for a field! Use doc[<field>].size()==0 to check if a document is missing a field!")
 }
 
-/// What a list or map holds.
-pub trait Holds {
-    /// The lists and maps directly in it, taken out.
-    fn take_inner(&mut self) -> Vec<V>;
-}
-
 impl Holds for Vec<V> {
     fn take_inner(&mut self) -> Vec<V> {
         self.drain(..).filter(V::is_container).collect()
@@ -270,177 +268,6 @@ impl Holds for Pair {
     fn take_inner(&mut self) -> Vec<V> {
         let all = [&mut self.key, &mut self.value].map(|v| std::mem::replace(v, V::Null));
         all.into_iter().filter(V::is_container).collect()
-    }
-}
-
-/// What kind of list or map one is, where it is not the usual one of Java.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Kind {
-    #[default]
-    Usual,
-    /// it cannot be changed
-    Fixed,
-    /// nor can this: it is in the document a condition of a pipeline looks at
-    Ingest,
-    LinkedList,
-    ArrayDeque,
-    Vector,
-    Stack,
-    /// `PriorityQueue`: the least first
-    Heap,
-    Hashtable,
-    IdentityMap,
-}
-
-#[derive(Debug, Default)]
-pub struct Held<T> {
-    cell: RefCell<T>,
-    kind: Cell<Kind>,
-}
-
-/// A list, map or set, which more than one variable or value may hold. Its last holder frees what is in it level by level:
-/// a script can nest hundreds of thousands of them, more than there is stack for one call in another.
-#[derive(Debug, Default)]
-pub struct Shared<T: Holds>(Rc<Held<T>>);
-
-impl<T: Holds> Clone for Shared<T> {
-    fn clone(&self) -> Self {
-        Shared(self.0.clone())
-    }
-}
-
-impl<T: Holds> std::ops::Deref for Shared<T> {
-    type Target = RefCell<T>;
-    fn deref(&self) -> &RefCell<T> {
-        &self.0.cell
-    }
-}
-
-impl<T: Holds> Shared<T> {
-    pub fn new(of: T) -> Self {
-        Shared(Rc::new(Held {
-            cell: RefCell::new(of),
-            kind: Cell::default(),
-        }))
-    }
-
-    pub fn ptr(&self) -> *const () {
-        Rc::as_ptr(&self.0) as *const ()
-    }
-
-    fn holders(&self) -> usize {
-        Rc::strong_count(&self.0)
-    }
-
-    pub fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-
-    pub fn kind(&self) -> Kind {
-        self.0.kind.get()
-    }
-
-    /// Makes it one of another kind.
-    pub fn of_kind(self, kind: Kind) -> Self {
-        self.0.kind.set(kind);
-        self
-    }
-
-    /// An error if it cannot be changed.
-    fn open(&self) -> EsResult<()> {
-        match self.kind() {
-            Kind::Fixed => Err(thrown("unsupported_operation_exception", fault::NO_REASON)),
-            Kind::Ingest => Err(thrown(
-                "unsupported_operation_exception",
-                "Mutating ingest documents in conditionals is not supported",
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// To change it (in place of the method of the cell): see [`Watch`].
-    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
-        WATCHED.with_borrow_mut(|w| {
-            if let Some((all, changed)) = w {
-                *changed = *changed || all.contains(&(self.ptr() as usize));
-            }
-        });
-        self.0.cell.borrow_mut()
-    }
-}
-
-thread_local! {
-    /// The containers of a value that is watched, and whether one was changed.
-    static WATCHED: RefCell<Option<(rustc_hash::FxHashSet<usize>, bool)>> = const { RefCell::new(None) };
-}
-
-/// A value several runs of a script are given, with the lists and maps in it: they may share it as long as none changes
-/// it.
-pub struct Watch {
-    of: V,
-    all: rustc_hash::FxHashSet<usize>,
-}
-
-impl Watch {
-    pub fn new(of: V) -> Watch {
-        let mut all = rustc_hash::FxHashSet::default();
-        let mut next = vec![of.clone()];
-        while let Some(v) = next.pop() {
-            all.extend(v.home().map(|p| p as usize));
-            v.inner(|x| next.push(x.clone()));
-        }
-        Watch { of, all }
-    }
-
-    /// What `f` makes of the value, and whether the value is still as it was.
-    pub fn during<R>(&mut self, f: impl FnOnce(&V) -> R) -> (R, bool) {
-        /// (also when `f` ends by a panic)
-        struct End;
-        impl Drop for End {
-            fn drop(&mut self) {
-                WATCHED.with_borrow_mut(|w| *w = None);
-            }
-        }
-        let all = std::mem::take(&mut self.all);
-        WATCHED.with_borrow_mut(|w| *w = Some((all, false)));
-        let end = End;
-        let out = f(&self.of);
-        let (all, changed) = WATCHED.with_borrow_mut(Option::take).unwrap_or_default();
-        drop(end);
-        self.all = all;
-        (out, !changed)
-    }
-}
-
-thread_local! {
-    /// The lists and maps that wait to be freed, while some are.
-    static GRAVE: RefCell<Option<Vec<V>>> = const { RefCell::new(None) };
-}
-
-impl<T: Holds> Drop for Shared<T> {
-    fn drop(&mut self) {
-        let _firm = rdb_common::sync::Firm::new();
-        let Some(inner) = Rc::get_mut(&mut self.0) else { return };
-        let mut inner = inner.cell.get_mut().take_inner();
-        if inner.is_empty() {
-            return;
-        }
-        let first = GRAVE.try_with(|g| match &mut *g.borrow_mut() {
-            Some(waiting) => {
-                waiting.append(&mut inner);
-                false
-            }
-            none => {
-                *none = Some(std::mem::take(&mut inner));
-                true
-            }
-        });
-        if first == Ok(true) {
-            while let Some(v) = GRAVE.with(|g| g.borrow_mut().as_mut().and_then(Vec::pop)) {
-                drop(v);
-            }
-            GRAVE.with(|g| g.borrow_mut().take());
-        }
     }
 }
 
@@ -588,12 +415,18 @@ impl V {
 
     /// The error [`V::checked_json`] gives, without the JSON. Text may be `bytes` long.
     fn check(&self, bytes: usize) -> EsResult<()> {
+        self.check_for(bytes, true)
+    }
+
+    /// The same for JSON, or for the text of `toString`, which everything has.
+    fn check_for(&self, bytes: usize, json: bool) -> EsResult<()> {
         let mut left = Left {
             limit: bytes,
             bytes,
             tree: tree_of(bytes),
+            json,
         };
-        self.check_in(&mut Vec::new(), &mut left)?;
+        self.check_in(0, &mut left)?;
         // (what is about to be made is not in the memory of the process yet)
         if tree_of(bytes) - left.tree > LOOK {
             crate::memgov::check_search("script")?;
@@ -601,98 +434,69 @@ impl V {
         Ok(())
     }
 
-    /// (the work is counted, not limited: callers look at values after a run too)
-    fn check_in(&self, path: &mut Vec<*const ()>, left: &mut Left) -> EsResult<()> {
+    /// `deep`: how many values it is in. (The work is counted, not limited: callers look at values after a run too.)
+    fn check_in(&self, deep: usize, left: &mut Left) -> EsResult<()> {
         const NODE: usize = std::mem::size_of::<J>();
-        let enter = |ptr: *const (), path: &mut Vec<*const ()>| -> EsResult<()> {
-            if path.contains(&ptr) {
-                return Err(thrown(
-                    "illegal_argument_exception",
-                    "Iterable object is self-referencing itself",
-                ));
-            }
-            if path.len() >= MAX_VALUE_DEPTH {
-                return Err(err(format!("value is nested deeper than [{MAX_VALUE_DEPTH}] levels")));
-            }
-            path.push(ptr);
-            Ok(())
-        };
+        if self.is_container() {
+            stack()?;
+            left.fits(deep)?;
+        }
+        let within = deep + 1;
+        work(1);
         match self {
-            V::Null | V::Bool(_) | V::Int(_) | V::Big(_) | V::Num(_) | V::Time(_) => {
-                work(1);
-                Ok(())
-            }
-            V::I32(_) | V::I16(_) | V::I8(_) | V::F32(_) | V::Char(_) => {
-                work(1);
-                Ok(())
-            }
+            V::Null | V::Bool(_) | V::Int(_) | V::Big(_) | V::Num(_) | V::Time(_) => Ok(()),
+            V::I32(_) | V::I16(_) | V::I8(_) | V::F32(_) | V::Char(_) => Ok(()),
             V::Str(s) => {
-                work(1 + s.len() / PIECE);
+                work(s.len() / PIECE);
                 left.spend(printed(s), s.len())
             }
+            // (its text is that of its class)
+            V::Arr(..) if !left.json => left.spend(64, NODE),
             V::List(l) | V::Arr(l, _) => {
-                enter(l.ptr(), path)?;
                 let l = l.borrow();
-                work(1);
                 left.spend(l.len() + 2, l.len() * NODE)?;
-                for x in l.iter() {
-                    x.check_in(path, left)?;
-                }
-                path.pop();
-                Ok(())
+                l.iter().try_for_each(|x| x.check_in(within, left))
             }
-            V::Map(m) => {
-                enter(m.ptr(), path)?;
-                let m = m.borrow();
-                work(1);
-                for (k, v) in m.all() {
-                    left.spend(printed_key(k) + 2, 2 * NODE + k.text_len())?;
-                    v.check_in(path, left)?;
-                }
-                path.pop();
-                Ok(())
-            }
+            V::Map(m) => m.borrow().all().try_for_each(|(k, v)| {
+                left.key(k, within, 2 * NODE)?;
+                v.check_in(within, left)
+            }),
             V::Set(s) => {
                 let s = s.borrow();
-                work(1 + s.len() / PIECE);
-                left.spend(s.len() + 2, s.len() * NODE)?;
-                for (k, ()) in s.all() {
-                    left.spend(printed_key(k), k.text_len())?;
-                }
-                Ok(())
+                work(s.len() / PIECE);
+                left.spend(s.len() + 2, 0)?;
+                let all = s.all().try_for_each(|(k, ())| left.key(k, within, NODE));
+                all
             }
-            V::View(m, part) => {
-                enter(m.ptr(), path)?;
-                let m = m.borrow();
-                work(1);
-                for (k, v) in m.all() {
-                    left.spend(printed_key(k) + 2, 2 * NODE + k.text_len())?;
-                    if *part != Part::Keys {
-                        v.check_in(path, left)?;
-                    }
+            V::View(m, part) => m.borrow().all().try_for_each(|(k, v)| {
+                left.key(k, within, 2 * NODE)?;
+                match part {
+                    Part::Keys => Ok(()),
+                    _ => v.check_in(within, left),
                 }
-                path.pop();
-                Ok(())
-            }
+            }),
             V::Entry(e) => {
-                enter(e.ptr(), path)?;
-                work(1);
                 left.spend(20, 4 * NODE)?;
-                e.borrow().key.check_in(path, left)?;
-                e.borrow().value.check_in(path, left)?;
-                path.pop();
-                Ok(())
+                let e = e.borrow();
+                e.key.check_in(within, left)?;
+                e.value.check_in(within, left)
             }
-            V::Obj(o) if o.borrow().printable() => {
-                work(1);
-                left.spend(32, NODE)
-            }
-            V::Vals(d) => {
-                work(1 + d.len());
+            V::Vals(d) if left.json || d.2 == Read::Doc => {
                 left.spend(d.len() + 2, d.len() * NODE)?;
-                (0..d.len()).try_for_each(|i| d.at(i).check_in(path, left))
+                (0..d.len()).try_for_each(|i| d.at(i).check_in(within, left))
             }
-            V::Rng(_) | V::Doc(_) | V::Fn(_) | V::Obj(_) => Err(thrown(
+            V::Obj(o) if !left.json || o.borrow().printable() => {
+                let o = o.borrow();
+                let n = o.long();
+                work(n / PIECE);
+                left.spend(n, NODE + n)?;
+                match &*o {
+                    misc::Obj::Optional(_, Some(v)) => v.check_in(within, left),
+                    _ => Ok(()),
+                }
+            }
+            V::Rng(_) | V::Doc(_) | V::Fn(_) | V::Vals(_) if !left.json => left.spend(128, NODE),
+            V::Rng(_) | V::Doc(_) | V::Fn(_) | V::Obj(_) | V::Vals(_) => Err(thrown(
                 "illegal_argument_exception",
                 format!(
                     "cannot write xcontent for unknown value of type class {}",
@@ -704,6 +508,7 @@ impl V {
 
     /// A value that was looked at.
     pub fn json(&self) -> J {
+        self.descend();
         match self {
             V::Null | V::Rng(_) | V::Doc(_) | V::Fn(_) => J::Null,
             V::I32(i) => J::from(*i),
@@ -733,6 +538,15 @@ impl V {
         }
     }
 
+    /// Before a function that gives no error goes from a value to those in it, however deep they are: where there is no
+    /// stack for that, the script ends (see [`crate::memgov::raise`]). Those that give one ask [`stack`].
+    #[inline]
+    fn descend(&self) {
+        if self.is_container() {
+            must(stack());
+        }
+    }
+
     pub fn from_key(k: &Key) -> V {
         match k {
             Key::Null => V::Null,
@@ -744,6 +558,7 @@ impl V {
             Key::Char(c) => V::Char(*c),
             Key::F32(b) => V::F32(f32::from_bits(*b)),
             Key::Map(m) => {
+                k.opened(m.len());
                 let mut t = Table::hashed();
                 for (k, v) in m.iter() {
                     t.insert(k.clone(), V::from_key(v));
@@ -751,6 +566,7 @@ impl V {
                 V::map(t)
             }
             Key::Set(s) => {
+                k.opened(s.len());
                 let mut t = Table::hashed();
                 for k in s.iter() {
                     t.insert(k.clone(), ());
@@ -762,12 +578,20 @@ impl V {
             Key::Num(x) => V::Num(f64::from_bits(*x)),
             Key::Str(s) => V::Str(s.clone()),
             Key::Time(t) => V::Time(t.clone()),
-            Key::List(l) => V::list(l.iter().map(V::from_key).collect()),
+            Key::List(l) => {
+                k.opened(l.len());
+                V::list(l.iter().map(V::from_key).collect())
+            }
         }
     }
 
     /// The value as a key of a map or an element of a set.
     fn key(&self) -> EsResult<Key> {
+        let all = |l: &[V]| -> EsResult<Key> {
+            stack()?;
+            copied(l.len())?;
+            Key::list(l.iter().map(V::key).collect::<EsResult<_>>()?).fits()
+        };
         Ok(match self {
             V::Null => Key::Null,
             V::Bool(b) => Key::Bool(*b),
@@ -781,25 +605,24 @@ impl V {
             V::Num(x) => Key::Num(if x.is_nan() { f64::NAN } else { *x }.to_bits()),
             V::Str(s) => Key::Str(s.clone()),
             V::Time(t) => Key::Time(t.clone()),
-            V::List(l) => {
-                stack()?;
-                copied(l.borrow().len())?;
-                Key::List(l.borrow().iter().map(V::key).collect::<EsResult<_>>()?)
-            }
-            V::Vals(d) => Key::List(d.list().iter().map(V::key).collect::<EsResult<_>>()?),
+            V::List(l) => all(&l.borrow())?,
+            V::Vals(d) => all(&d.list())?,
             V::Map(m) => {
                 stack()?;
                 copied_map(&m.borrow())?;
                 let m = m.borrow();
                 let all = m.all().map(|(k, v)| Ok((k.clone(), v.key()?)));
-                Key::Map(Rc::new(all.collect::<EsResult<_>>()?))
+                Key::map(all.collect::<EsResult<_>>()?).fits()?
             }
             V::Set(s) => {
                 copied_map(&s.borrow())?;
-                Key::Set(Rc::new(s.borrow().all().map(|(k, _)| k.clone()).collect()))
+                Key::set(s.borrow().all().map(|(k, _)| k.clone()).collect()).fits()?
             }
             V::Obj(o) if o.borrow().is_value() => Key::Obj(o.clone()),
-            V::Entry(e) => Key::List([e.borrow().key.key()?, e.borrow().value.key()?].into()),
+            V::Entry(e) => {
+                let e = e.borrow();
+                all(&[e.key.clone(), e.value.clone()])?
+            }
             _ => {
                 return Err(EsError::unsupported(format!(
                     "a [{}] as the key of a map or in a set",
@@ -892,6 +715,7 @@ impl V {
     }
 
     fn obj(o: misc::Obj) -> V {
+        made(o.size());
         V::Obj(Shared::new(o))
     }
 
@@ -899,26 +723,27 @@ impl V {
         V::Fn(Shared::new(f))
     }
 
+    /// Whether it may hold others, and so be as deep as a script makes it.
     fn is_container(&self) -> bool {
         match self {
             V::List(_) | V::Map(_) | V::Entry(_) | V::View(..) | V::Arr(..) | V::Fn(_) => true,
-            V::Obj(o) => o.try_borrow().map_or(true, |o| o.holds()),
-            _ => false,
+            V::Obj(o) => o.try_borrow().is_none_or(|o| o.holds()),
+            // (what is in a set is a copy: see [`Key`])
+            V::Set(_) | V::Vals(_) | V::Doc(_) | V::Rng(_) | V::Time(_) | V::Str(_) | V::Null | V::Bool(_) => false,
+            V::Int(_) | V::Big(_) | V::Num(_) | V::I32(_) | V::I16(_) | V::I8(_) | V::F32(_) | V::Char(_) => false,
         }
     }
 
     /// The document of a condition: neither it nor anything in it can be changed.
     pub fn sealed(self) -> V {
-        match &self {
-            V::List(l) => {
-                l.borrow().iter().for_each(|v| drop(v.clone().sealed()));
-                l.0.kind.set(Kind::Ingest);
+        let mut todo = vec![self.clone()];
+        while let Some(v) = todo.pop() {
+            match &v {
+                V::List(l) => drop(l.clone().of_kind(Kind::Ingest)),
+                V::Map(m) => drop(m.clone().of_kind(Kind::Ingest)),
+                _ => {}
             }
-            V::Map(m) => {
-                m.borrow().all().for_each(|(_, v)| drop(v.clone().sealed()));
-                m.0.kind.set(Kind::Ingest);
-            }
-            _ => {}
+            v.inner(|x| todo.push(x.clone()));
         }
         self
     }
@@ -931,49 +756,49 @@ impl V {
             V::Set(s) => s.ptr(),
             V::Entry(e) => e.ptr(),
             V::Obj(o) => o.ptr(),
+            V::Fn(f) => f.ptr(),
             _ => return None,
         })
     }
 
-    /// Shows `f` the lists and maps directly in it.
+    /// Shows `f` the lists and maps directly in it, and sets (which hold nothing).
     fn inner(&self, mut f: impl FnMut(&V)) {
+        let mut f = |v: &V| {
+            if matches!(v, V::Set(_)) || v.is_container() {
+                f(v)
+            }
+        };
         match self {
-            V::List(l) | V::Arr(l, _) => l.borrow().iter().filter(|v| v.is_container()).for_each(f),
-            V::Map(m) | V::View(m, _) => m
-                .borrow()
-                .all()
-                .map(|(_, v)| v)
-                .filter(|v| v.is_container())
-                .for_each(f),
+            V::List(l) => {
+                l.borrow().iter().for_each(&mut f);
+                l.by().iter().for_each(f);
+            }
+            V::Arr(l, _) => l.borrow().iter().for_each(f),
+            V::Map(m) | V::View(m, _) => m.borrow().all().for_each(|(_, v)| f(v)),
             V::Entry(e) => {
                 let e = e.borrow();
-                [&e.key, &e.value].into_iter().filter(|v| v.is_container()).for_each(f)
+                [&e.key, &e.value].into_iter().for_each(f)
             }
-            V::Fn(x) => x.borrow().inner(&mut |v| {
-                if v.is_container() {
-                    f(v)
-                }
-            }),
-            // (one that is at work is not changed)
-            V::Obj(o) => {
-                if let Ok(o) = o.try_borrow() {
-                    o.inner(&mut |v| {
-                        if v.is_container() {
-                            f(v)
-                        }
-                    })
-                }
-            }
-            _ => {}
+            V::Fn(x) => x.borrow().inner(&mut f),
+            // (one that is being changed: see [`V::at_work`])
+            V::Obj(o) => o.try_borrow().iter().for_each(|o| o.inner(&mut f)),
+            _ => debug_assert!(!self.is_container()),
         }
     }
 
-    fn as_home(&self, var: bool) -> Home {
-        Home {
-            at: self.home().unwrap_or(std::ptr::null()),
-            // (the variable and the value itself)
-            alone: var && self.holders() == 2,
+    /// An object that is being changed, or an iterator that is asked for the next one just now.
+    fn at_work(&self) -> bool {
+        match self {
+            V::Obj(o) => o
+                .try_borrow()
+                .is_none_or(|o| matches!(&*o, misc::Obj::Iter(coll::Iter::AtWork))),
+            _ => false,
         }
+    }
+
+    /// Whether one variable has it and the call under way (`var`: it is of a variable), and nothing else.
+    fn alone(&self, var: bool) -> bool {
+        var && self.holders() == 2
     }
 
     /// How many hold it, if it is a list, map or set.
@@ -984,34 +809,6 @@ impl V {
             V::Set(s) => s.holders(),
             _ => 0,
         }
-    }
-
-    /// Refuses to put `self` into the list or map at `home` when that one is in it: nothing would ever free them.
-    /// `alone`: `home` is held by one variable and by the call under way only.
-    fn not_in(&self, home: *const (), alone: bool) -> EsResult<()> {
-        // (nothing holds it but a variable, so no other value has it in it)
-        if alone && !matches!(self, V::Entry(_) | V::Fn(_) | V::Obj(_)) && self.home() != Some(home) {
-            return Ok(());
-        }
-        let mut todo: Vec<V> = Vec::new();
-        if self.is_container() {
-            todo.push(self.clone());
-        }
-        while let Some(v) = todo.pop() {
-            if v.home() == Some(home) {
-                return Err(thrown(
-                    "illegal_argument_exception",
-                    "Iterable object is self-referencing itself",
-                ));
-            }
-            work_checked(match &v {
-                V::List(l) | V::Arr(l, _) => 1 + l.borrow().len(),
-                V::Map(m) | V::View(m, _) => 1 + m.borrow().len(),
-                _ => 1,
-            })?;
-            v.inner(|x| todo.push(x.clone()));
-        }
-        Ok(())
     }
 
     /// A new string. Whatever made it, it is counted and looked at here: a list in one statement may hold any number
@@ -1124,11 +921,11 @@ impl V {
             V::I8(i) => i.to_string(),
             V::F32(x) => num::float_text(*x),
             V::Char(c) => String::from_utf16_lossy(&[*c]),
-            V::Obj(o) => o.borrow().text()?,
+            V::Obj(o) if !o.borrow().holds() => o.borrow().text()?,
             V::Arr(..) | V::Fn(_) => format!("{}@{:x}", self.array_name(), self.identity()),
             V::Vals(d) if d.2 != Read::Doc => format!("{}@{:x}", self.class_name(), self.identity()),
-            V::List(_) | V::Map(_) | V::Set(_) | V::Entry(_) | V::Vals(_) | V::View(..) => {
-                self.check(MAX_STRING_LEN)?;
+            V::List(_) | V::Map(_) | V::Set(_) | V::Entry(_) | V::Vals(_) | V::View(..) | V::Obj(_) => {
+                self.check_for(MAX_STRING_LEN, false)?;
                 work_checked(0)?;
                 let mut s = String::new();
                 self.say(&mut s);
@@ -1146,6 +943,7 @@ impl V {
 
     /// `toString` of a value that was looked at.
     fn say(&self, out: &mut String) {
+        self.descend();
         let list = |l: &[V], out: &mut String| {
             out.push('[');
             for (i, v) in l.iter().enumerate() {
@@ -1159,7 +957,16 @@ impl V {
         match self {
             V::List(l) => list(&l.borrow(), out),
             V::View(..) => list(&self.viewed(), out),
-            V::Vals(d) => list(&d.list(), out),
+            V::Vals(d) if d.2 == Read::Doc => list(&d.list(), out),
+            V::Obj(o) => match &*o.borrow() {
+                misc::Obj::Optional(_, Some(v)) => {
+                    out.push_str(self.class_name().rsplit('.').next().unwrap_or_default());
+                    out.push('[');
+                    v.say(out);
+                    out.push(']');
+                }
+                o => out.push_str(&must(o.text())),
+            },
             V::Set(s) => {
                 out.push('[');
                 for (i, k) in s.borrow().keys().enumerate() {
@@ -1193,8 +1000,7 @@ impl V {
                 e.borrow().value.say(out);
             }
             V::Str(s) => out.push_str(s),
-            // (of what is no text or collection it cannot fail)
-            v => out.push_str(&v.text().unwrap_or_default()),
+            v => out.push_str(&must(v.text())),
         }
     }
 
@@ -1264,9 +1070,9 @@ fn key_text(k: &Key) -> String {
 fn printed_key(k: &Key) -> usize {
     match k {
         Key::Str(s) => printed(s),
-        Key::List(l) => 2 + l.iter().map(|k| 1 + printed_key(k)).sum::<usize>(),
-        Key::Time(_) => 26,
-        _ => 8,
+        Key::Time(_) => 48,
+        Key::Obj(o) => o.borrow().long(),
+        k => k.nested().map_or(24, |n| n.text),
     }
 }
 
@@ -1296,9 +1102,24 @@ struct Left {
     limit: usize,
     bytes: usize,
     tree: usize,
+    /// it is for JSON; else for a text
+    json: bool,
 }
 
 impl Left {
+    /// Whether a value may be in `deep` others. (Jackson writes no more; for a text there is the stack only.)
+    fn fits(&self, deep: usize) -> EsResult<()> {
+        match self.json && deep >= MAX_VALUE_DEPTH {
+            true => Err(err(format!("value is nested deeper than [{MAX_VALUE_DEPTH}] levels"))),
+            false => Ok(()),
+        }
+    }
+
+    fn key(&mut self, k: &Key, deep: usize, node: usize) -> EsResult<()> {
+        self.fits(deep + k.deep())?;
+        self.spend(printed_key(k) + 2, node + k.text_len())
+    }
+
     fn spend(&mut self, bytes: usize, tree: usize) -> EsResult<()> {
         self.bytes = self
             .bytes
@@ -1353,6 +1174,11 @@ fn stack() -> EsResult<()> {
     Ok(())
 }
 
+/// The value, or the end of the script in a function that gives no error: see [`crate::memgov::raise`].
+fn must<T>(r: EsResult<T>) -> T {
+    r.unwrap_or_else(|e| crate::memgov::raise(e))
+}
+
 /// About where on the stack this is called.
 #[inline(always)]
 fn stack_at() -> usize {
@@ -1365,10 +1191,21 @@ fn stack_floor() -> usize {
     (stack_at() + SPARE + (4 << 10)).saturating_sub(rdb_common::thread::stack_left())
 }
 
-/// Counts from nothing again: a script begins.
-fn fresh() {
-    WORK.with(|w| w.set(0));
-    MADE.with(|m| m.set((0, m.get().1)));
+/// What the scripts of this thread count, from nothing for one that begins. One that is run for another (a runtime field
+/// it reads) leaves that what it had, and nobody finds what one counted that is over.
+struct Counted(u64, usize);
+
+impl Counted {
+    fn new() -> Counted {
+        Counted(WORK.replace(0), MADE.replace((0, MADE.get().1)).0)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        WORK.set(self.0);
+        MADE.set((self.1, MADE.get().1));
+    }
 }
 
 pub fn as_f64(v: &V) -> Option<f64> {
@@ -1406,29 +1243,47 @@ fn equal(a: &V, b: &V) -> EsResult<bool> {
     same(a, b)
 }
 
-/// `a.equals(b)`: an `Integer` is no `Long`.
+/// `a.equals(b)`: an `Integer` is no `Long`. (The one place where values are compared with all that is in them.)
 fn same(a: &V, b: &V) -> EsResult<bool> {
-    // a bounded walk: self-referencing or huge structures compare unequal instead of recursing forever
-    let mut budget = MAX_COLLECTION_LEN;
-    let same = same_in(a, b, 0, &mut budget);
-    // (one statement may hold many comparisons)
-    work_checked(0)?;
-    Ok(same)
-}
-
-fn same_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
-    if depth > MAX_VALUE_DEPTH || *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    work(match (a, b) {
+    work_checked(match (a, b) {
         (V::Str(x), V::Str(y)) if x.len() == y.len() => 1 + x.len() / PIECE,
         _ => 1,
-    });
+    })?;
+    if a.is_container() {
+        stack()?;
+    }
     let bits = |x: f64| if x.is_nan() { f64::NAN } else { x }.to_bits();
-    let mut lists =
-        |x: &[V], y: &[V]| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_in(p, q, depth + 1, budget));
-    match (a, b) {
+    let lists = |x: &[V], y: &[V]| -> EsResult<bool> {
+        if x.len() != y.len() {
+            return Ok(false);
+        }
+        for (x, y) in x.iter().zip(y) {
+            if !same(x, y)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // every key of the one, and the value there
+    let maps = |x: &Table<V>, y: &Table<V>, values: bool| -> EsResult<bool> {
+        if x.len() != y.len() {
+            return Ok(false);
+        }
+        for (k, v) in x.all() {
+            // (a name is read to find it, and compared with the one found)
+            work_checked(1 + k.text_len() / PIECE)?;
+            match y.at(k) {
+                Some(w) if !values || same(v, w)? => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    };
+    let keys = |x: &Table<V>, y: &Table<()>| {
+        work(x.len());
+        x.len() == y.len() && x.all().all(|(k, _)| y.at(k).is_some())
+    };
+    Ok(match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::Int(x), V::Int(y)) => x == y,
@@ -1443,10 +1298,11 @@ fn same_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
         (V::List(x), V::List(y)) if x.same(y) => true,
         (V::Map(x), V::Map(y)) if x.same(y) => true,
         (V::Set(x), V::Set(y)) if x.same(y) => true,
+        (V::Entry(x), V::Entry(y)) if x.same(y) => true,
         (V::Time(x), V::Time(y)) => x == y,
         (V::Entry(x), V::Entry(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
-            same_in(&x.key, &y.key, depth + 1, budget) && same_in(&x.value, &y.value, depth + 1, budget)
+            same(&x.key, &y.key)? && same(&x.value, &y.value)?
         }
         (V::Set(x), V::Set(y)) => {
             let (x, y) = (x.borrow(), y.borrow());
@@ -1454,43 +1310,37 @@ fn same_in(a: &V, b: &V, depth: usize, budget: &mut usize) -> bool {
             x.len() == y.len() && x.all().all(|(k, _)| y.at(k).is_some())
         }
         // (the keys of a map are a set)
-        (V::View(x, Part::Keys), V::Set(y)) | (V::Set(y), V::View(x, Part::Keys)) => {
-            let (x, y) = (x.borrow(), y.borrow());
-            work(x.len());
-            x.len() == y.len() && x.all().all(|(k, _)| y.at(k).is_some())
-        }
+        (V::View(x, Part::Keys), V::Set(y)) | (V::Set(y), V::View(x, Part::Keys)) => keys(&x.borrow(), &y.borrow()),
         (V::View(x, p), V::View(y, q)) if p == q => {
-            let (x, y) = (x.borrow(), y.borrow());
-            work(x.len());
-            let one = |k: &Key, v: &V, budget: &mut usize| {
-                y.at(k)
-                    .is_some_and(|w| *p == Part::Keys || same_in(v, w, depth + 1, budget))
-            };
-            *p != Part::Values && x.len() == y.len() && x.all().all(|(k, v)| one(k, v, budget))
+            *p != Part::Values && maps(&x.borrow(), &y.borrow(), *p == Part::Entries)?
         }
-        (V::Vals(x), V::Vals(y)) => lists(&x.list(), &y.list()),
-        (V::Vals(x), V::List(y)) => lists(&x.list(), &y.borrow()),
-        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list()),
+        (V::Vals(x), V::Vals(y)) => lists(&x.list(), &y.list())?,
+        (V::Vals(x), V::List(y)) => lists(&x.list(), &y.borrow())?,
+        (V::List(x), V::Vals(y)) => lists(&x.borrow(), &y.list())?,
         (V::List(x), V::List(y)) => {
             let queues = |l: &Shared<Vec<V>>| matches!(l.kind(), Kind::ArrayDeque | Kind::Heap);
-            !queues(x) && !queues(y) && lists(&x.borrow(), &y.borrow())
+            !queues(x) && !queues(y) && lists(&x.borrow(), &y.borrow())?
         }
-        (V::Map(x), V::Map(y)) => {
-            let (x, y) = (x.borrow(), y.borrow());
-            x.len() == y.len()
-                && x.all()
-                    // (a name is read to find it, and compared with the one found)
-                    .inspect(|(k, _)| work(k.text_len() / PIECE))
-                    .all(|(k, v)| y.at(k).is_some_and(|w| same_in(v, w, depth + 1, budget)))
-        }
-        (V::Obj(x), V::Obj(y)) => x.same(y) || x.borrow().equals(&y.borrow()),
+        (V::Map(x), V::Map(y)) => maps(&x.borrow(), &y.borrow(), true)?,
+        (V::Obj(x), V::Obj(y)) if x.same(y) => true,
+        (V::Obj(x), V::Obj(y)) => match (&*x.borrow(), &*y.borrow()) {
+            (misc::Obj::Optional(a, x), misc::Obj::Optional(b, y)) => {
+                a == b
+                    && match (x, y) {
+                        (Some(x), Some(y)) => same(x, y)?,
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            (x, y) => x.equals(y),
+        },
         (V::Big(x), V::Obj(y)) | (V::Obj(y), V::Big(x)) => y.borrow().equals(&misc::Obj::Whole(num::Whole::from(*x))),
         (V::Arr(x, _), V::Arr(y, _)) => x.same(y),
         (V::Fn(x), V::Fn(y)) => x.same(y),
         (V::Rng(x), V::Rng(y)) => Rc::ptr_eq(x, y),
         (V::Doc(x), V::Doc(y)) => Rc::ptr_eq(x, y),
         _ => false,
-    }
+    })
 }
 
 /// Refuses a string longer than [`MAX_STRING_LEN`] bytes.
@@ -1715,6 +1565,13 @@ fn grown(len: usize, what: &str) -> EsResult<()> {
     Ok(())
 }
 
+/// A text of `n` bytes about to be written by what cannot fail.
+fn wrote(n: usize) {
+    must(work_checked(1 + n / PIECE));
+    made(n);
+    must(check_made());
+}
+
 fn work(n: usize) {
     if n >= WORK_PER_STEP as usize {
         crate::util::paced(n / WORK_PER_STEP as usize);
@@ -1769,19 +1626,6 @@ fn place<'v>(items: impl Iterator<Item = &'v V>, x: &V) -> EsResult<Option<usize
         }
     }
     Ok(None)
-}
-
-/// What a call of a method is about to change, looked at beforehand.
-struct Home {
-    at: *const (),
-    /// held by one variable and by the call only
-    alone: bool,
-}
-
-impl Home {
-    fn takes(&self, v: &V) -> EsResult<()> {
-        v.not_in(self.at, self.alone)
-    }
 }
 
 /// Whether `InternalSqlScriptUtils` or `InternalQlScriptUtils` has a function of so many arguments.
@@ -1890,7 +1734,10 @@ impl Updates {
         let kept = self.stored;
         let outcome = match after["op"].as_str() {
             Some(new @ ("index" | "create")) if !one || new == op || kept => match after["_source"].take() {
-                src @ J::Object(_) => Outcome::Index(src),
+                src @ J::Object(_) => {
+                    crate::util::check_source(&src)?;
+                    Outcome::Index(src)
+                }
                 _ => return Err(EsError::illegal("ctx._source must stay an object")),
             },
             Some("delete") => Outcome::Delete,

@@ -458,3 +458,116 @@ fn an_alias_has_the_name_of_no_index() {
     bad("PUT /a/_alias/logs-x", json!({}));
     assert_eq!(ask(&s, "PUT /a/_alias/other", &json!({})).0, 200);
 }
+
+/// A script makes a document that no client could send: it is refused where it would be written, whatever writes it, and
+/// what is there can be read by all that read it.
+#[test]
+fn a_script_nests_a_document_no_deeper_than_a_client() {
+    let s = server();
+    for i in ["d", "to"] {
+        assert_eq!(
+            ask(&s, &format!("PUT /{i}"), &json!({"mappings": {"dynamic": false}})).0,
+            200
+        );
+    }
+    let put = |id: &str, n: usize| {
+        let deep = format!("{}1{}", "[".repeat(n - 1), "]".repeat(n - 1));
+        let req = format!("PUT /d/_doc/{id}?refresh=true");
+        crate::medium_tests::call(&s, &req, &format!("{{\"a\":{deep}}}"))
+    };
+    assert_eq!(put("most", 127).0, 201);
+    assert_eq!(put("more", 128).0, 400);
+    assert_eq!(put("1", 1).0, 201);
+    // (`n` levels, the document itself is one)
+    let make = |n: usize, to: &str| json!({"source": format!("def x = 1; for (int i = 1; i < {n}; i++) {{ x = [x] }} {to} = x")});
+    let of = json!({"ids": {"values": ["1"]}});
+    let writes = |n: usize| {
+        let script = make(n, "ctx._source.a");
+        let bulk = format!(
+            "{}\n{}\n",
+            json!({"update": {"_index": "d", "_id": "1"}}),
+            json!({"script": script})
+        );
+        assert_eq!(
+            ask(
+                &s,
+                &format!("PUT /_ingest/pipeline/p{n}"),
+                &json!({"processors": [{"script": make(n, "ctx.a")}]})
+            )
+            .0,
+            200
+        );
+        [
+            ask(&s, "POST /d/_update/1?refresh=true", &json!({"script": script})),
+            ask(
+                &s,
+                "POST /d/_update/new?refresh=true",
+                &json!({"script": script, "scripted_upsert": true, "upsert": {}}),
+            ),
+            crate::medium_tests::call(&s, "POST /_bulk?refresh=true", &bulk),
+            ask(
+                &s,
+                "POST /d/_update_by_query?refresh=true",
+                &json!({"query": of, "script": script}),
+            ),
+            ask(
+                &s,
+                "POST /_reindex?refresh=true",
+                &json!({"source": {"index": "d", "query": of}, "dest": {"index": "to"}, "script": script}),
+            ),
+            ask(
+                &s,
+                &format!("PUT /d/_doc/1?refresh=true&pipeline=p{n}"),
+                &json!({"v": 1}),
+            ),
+        ]
+    };
+    for (k, (status, r)) in writes(127).into_iter().enumerate() {
+        assert!(
+            status < 300 && !r.to_string().contains("\"error\""),
+            "{k}: {status} {r}"
+        );
+        assert!(r["failures"].as_array().is_none_or(|f| f.is_empty()), "{k}: {r}");
+    }
+    for n in [128, 129, 400, 990] {
+        for (k, (_, r)) in writes(n).into_iter().enumerate() {
+            let r = r.to_string();
+            let why = format!("Document nesting depth ({n}) exceeds the maximum allowed (127)");
+            assert!(
+                r.contains("document_parsing_exception") && r.contains(&why),
+                "{k} {n}: {r:.600}"
+            );
+        }
+    }
+    // all of them are there and are read again
+    let all = |i: &str| {
+        ask(&s, &format!("POST /{i}/_count"), &json!({})).1["count"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!((all("d"), all("to")), (3, 1));
+    let (status, r) = ask(&s, "POST /d/_search", &json!({"_source": ["a"]}));
+    assert_eq!(
+        (status, r["hits"]["hits"].as_array().map(Vec::len)),
+        (200, Some(3)),
+        "{r:.300}"
+    );
+    let (status, r) = ask(&s, "POST /d/_search?filter_path=hits.hits._source", &json!({}));
+    assert_eq!(
+        (status, r["hits"]["hits"].as_array().map(Vec::len)),
+        (200, Some(3)),
+        "{r:.300}"
+    );
+    let (status, r) = ask(
+        &s,
+        "POST /d/_update_by_query",
+        &json!({"script": {"source": "ctx._source.b = 1"}}),
+    );
+    assert_eq!((status, &r["updated"]), (200, &json!(3)), "{r}");
+    let (status, r) = ask(
+        &s,
+        "POST /_reindex",
+        &json!({"source": {"index": "d"}, "dest": {"index": "to"}}),
+    );
+    assert_eq!((status, &r["total"]), (200, &json!(3)), "{r}");
+}

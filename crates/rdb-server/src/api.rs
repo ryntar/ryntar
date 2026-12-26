@@ -419,7 +419,7 @@ pub(crate) fn found_source(
     if matches!(filter, search::SourceFilter::All) {
         return Ok(Response::json(200, src.to_vec()));
     }
-    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    let source: J = util::read_back(src, "the source of a document")?;
     ok(search::filter_source(&source, filter).unwrap_or_else(|| json!({})))
 }
 
@@ -452,7 +452,7 @@ pub(crate) fn found_doc(
             return Err(EsError::new(409, "version_conflict_engine_exception", why));
         }
     }
-    let source: J = serde_json::from_slice(src).unwrap_or(J::Null);
+    let source: J = util::read_back(src, "the source of a document")?;
     let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
     // the fields the mapping stores (`store: true`); `_source` then goes out only when it is asked for
     let stored = req.param("stored_fields").map(|names| {
@@ -1235,7 +1235,7 @@ impl Server {
             let filtered = guarded_reading(|| {
                 // (the answer as a tree, with the text it is read from beside it)
                 crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
-                Ok(match serde_json::from_slice::<J>(&resp.body) {
+                Ok(match util::read_deep::<J>(&resp.body) {
                     Ok(v) => Some(util::to_json_bytes(&filter_path(v, fp))),
                     Err(_) => None,
                 })
@@ -1390,7 +1390,7 @@ impl Server {
 
     /// The answer to a request of the server to itself.
     pub(crate) fn answer_of(&self, resp: Response) -> EsResult<J> {
-        let v: J = guarded_reading(|| Ok(serde_json::from_slice(&resp.body).unwrap_or(J::Null)))?;
+        let v = guarded_reading(|| resp.tree())?;
         if resp.status >= 400 {
             let e = &v["error"];
             return Err(EsError::new(
@@ -2386,7 +2386,7 @@ impl Server {
             },
         };
         match self.route_own(&req) {
-            Ok(r) => match guarded_reading(|| Ok(serde_json::from_slice(&r.body).unwrap_or(J::Null))) {
+            Ok(r) => match guarded_reading(|| r.tree()) {
                 Ok(v) => (r.status, r.body, v),
                 Err(e) => (e.status, Vec::new(), e.to_json()),
             },
@@ -3930,10 +3930,10 @@ impl Server {
             let shown = match &filter {
                 None => None,
                 Some(filter) => guarded_reading(|| {
-                    let read = |b: &[u8]| serde_json::from_slice::<J>(b).unwrap_or_default();
+                    let read = |b: &[u8]| util::read_back::<J>(b, "the source of a document");
                     let new = match &planned {
-                        Update::Write { source, .. } => Some(read(source)),
-                        Update::Done(_) => index.get_doc(id, routing, true)?.map(|d| read(&d.0)),
+                        Update::Write { source, .. } => Some(read(source)?),
+                        Update::Done(_) => index.get_doc(id, routing, true)?.map(|d| read(&d.0)).transpose()?,
                         Update::Delete(_) => None,
                     };
                     Ok(new.map(|new| search::filter_source(&new, filter)))

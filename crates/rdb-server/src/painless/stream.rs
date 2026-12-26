@@ -62,6 +62,13 @@ pub fn of(n: N, l: Vec<V>) -> V {
     V::obj(Obj::Stream(Stream::new(n, Iter::Items(l.into_iter(), ""))))
 }
 
+/// Tells the iterator over a stream what that has now and had not: see [`Run::keeps`].
+fn keep<'v>(run: &mut Run, l: impl IntoIterator<Item = &'v V>) {
+    if let Some(k) = &mut run.keeps {
+        k.extend(l.into_iter().filter(|v| v.is_container()).cloned());
+    }
+}
+
 impl Stream {
     pub fn new(of: N, it: Iter) -> Stream {
         Stream::from(of, From::Iter(it), 0)
@@ -114,9 +121,11 @@ impl Stream {
         }
     }
 
+    /// Whether there is one more, which it keeps.
     pub fn peeked(&mut self, run: &mut Run) -> EsResult<bool> {
         if self.ahead.is_none() {
             self.ahead = self.next(run)?;
+            keep(run, &self.ahead);
         }
         Ok(self.ahead.is_some())
     }
@@ -167,9 +176,10 @@ impl Stream {
                 let Some(v) = s.next(run)? else { return Ok(None) };
                 match run.call(f, &[v])? {
                     V::Null => {}
-                    V::Obj(o) => match &mut *o.borrow_mut() {
+                    V::Obj(o) => match &mut *o.changing()? {
                         Obj::Stream(s) => {
                             let of = s.of;
+                            s.inner(&mut |v| keep(run, [v]));
                             *now = Some(Box::new(std::mem::replace(s, Stream::from(of, From::Used, 0))));
                         }
                         o => return Err(call::class_cast_name(o.class_name(), "java.util.stream.Stream")),
@@ -207,6 +217,7 @@ impl Stream {
                     let n = l.len();
                     work_checked(n.saturating_mul(n.max(2).ilog2() as usize))?;
                     let l = sorted(l, |x, y| compared(run, by.as_ref(), x, y))?;
+                    keep(run, &l);
                     *now = Some(l.into_iter());
                 }
                 now.as_mut().and_then(|l| l.next())
@@ -231,7 +242,7 @@ impl Stream {
 /// Takes a stream out of its value: one is used once.
 fn taken(v: &V) -> EsResult<Stream> {
     let V::Obj(o) = v else { return Err(coll::null()) };
-    let mut o = o.borrow_mut();
+    let mut o = o.changing()?;
     let Obj::Stream(s) = &mut *o else {
         return Err(call::class_cast_name(o.class_name(), "java.util.stream.Stream"));
     };
@@ -440,15 +451,17 @@ pub fn method(run: &mut Run, o: &Shared<Obj>, name: &str, a: &[V]) -> EsResult<O
                     let V::Arr(t, ty) = &to else {
                         return Err(call::class_cast(&to, "[Ljava.lang.Object;"));
                     };
-                    if t.borrow().len() < l.len() {
-                        return Err(call::outside(t.borrow().len() as i64, t.borrow().len(), true));
+                    let room = t.borrow().len();
+                    if room < l.len() {
+                        return Err(call::outside(room as i64, room, true));
                     }
-                    for (i, v) in l.into_iter().enumerate() {
-                        if !call::is(&v, ty.item()) && !matches!(v, V::Null) {
+                    for v in &l {
+                        if !call::is(v, ty.item()) && !matches!(v, V::Null) {
                             return Err(thrown("array_store_exception", v.java_name()));
                         }
-                        t.borrow_mut()[i] = v;
                     }
+                    let mut t = t.putting(false, &l)?;
+                    l.into_iter().enumerate().for_each(|(i, v)| t[i] = v);
                     to.clone()
                 }
             }
@@ -683,7 +696,8 @@ impl Collector {
                         Some(c) => under(run, c, l)?,
                         None => V::list(l),
                     };
-                    m.borrow_mut().insert(k, v);
+                    grown(m.borrow().len(), "map")?;
+                    m.putting(false, [&v])?.insert(k, v);
                 }
                 to.clone()
             }
@@ -737,9 +751,8 @@ impl Collector {
                             ))
                         }
                     };
-                    v.not_in(m.ptr(), false)?;
                     grown(m.borrow().len(), "map")?;
-                    m.borrow_mut().insert(k, v);
+                    m.putting(false, [&v])?.insert(k, v);
                 }
                 to.clone()
             }

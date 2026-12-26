@@ -279,7 +279,10 @@ impl ScriptDef {
         let all = ready.all.borrow_mut().take();
         let all = all.unwrap_or_else(|| V::from_json(&self.params));
         let kept = ready.params.borrow_mut().take();
-        let mut params = kept.unwrap_or_else(|| Watch::new(self.with_own(Which::Init, &all)));
+        let mut params = match kept {
+            Some(p) => p,
+            None => Watch::new(self.with_own(Which::Init, &all)?),
+        };
         let (out, same) = params.during(|p| ready.prog.run(vec![("state", state.clone()), ("params", p.clone())]));
         out?;
         if !same {
@@ -296,7 +299,7 @@ impl ScriptDef {
             None => self.run(Which::Combine, "state", state)?,
             Some(all) => {
                 let _wide = crate::painless::widened(crate::painless::WIDE);
-                let params = self.with_own(Which::Combine, &all);
+                let params = self.with_own(Which::Combine, &all)?;
                 let ready = self.ready(Which::Combine)?;
                 ready.prog.run(vec![("state", state), ("params", params)])?
             }
@@ -305,16 +308,16 @@ impl ScriptDef {
     }
 
     /// The parameters `all` of the aggregation with a script's own over them, in a map of its own.
-    fn with_own(&self, which: Which, all: &V) -> V {
+    fn with_own(&self, which: Which, all: &V) -> EsResult<V> {
         let out = shallow(all);
         let own = self.script(which).get("params").and_then(|p| p.as_object());
         if let (V::Map(m), Some(own)) = (&out, own) {
-            let mut m = m.borrow_mut();
+            let mut m = m.inside()?;
             own.iter().for_each(|(k, v)| {
                 m.insert(k.as_str(), V::from_json(v));
             });
         }
-        out
+        Ok(out)
     }
 
     /// The map script over a segment.
@@ -1066,7 +1069,7 @@ impl MapRun {
         let own = state.own(|o| {
             if o.map.is_none() {
                 // (the values the init script changed; the map script has a copy of them)
-                let all = def.with_own(Which::Map, o.all.as_ref()?);
+                let all = def.with_own(Which::Map, o.all.as_ref()?).ok()?;
                 o.map = Some(all.freeze(WIDE_BYTES).map(Frozen::thaw).unwrap_or(all));
             }
             if o.leaf.as_ref().is_none_or(|l| l.0 != seg) {
@@ -1075,19 +1078,19 @@ impl MapRun {
             o.leaf.as_ref().map(|l| l.1.clone())
         });
         if let Some(params) = own.flatten() {
-            bound.set_params(params);
+            bound.set_params(params)?;
             self.own = true;
             return step(bound);
         }
         if std::mem::take(&mut self.own) {
-            bound.set_params(self.leaf.clone());
+            bound.set_params(self.leaf.clone())?;
         }
         let (out, same) = self.watch.during(|_| step(bound));
         if !same {
             // the bucket keeps them, and there are new ones for the others
             let all = std::mem::replace(&mut self.all, V::from_json(&def.params_of(Which::Map)));
             let leaf = shallow(&self.all);
-            bound.set_params(leaf.clone());
+            bound.set_params(leaf.clone())?;
             self.watch = Watch::new(leaf.clone());
             let old = std::mem::replace(&mut self.leaf, leaf);
             state.own(|o| (o.map, o.leaf) = (Some(all), Some((seg, old))));

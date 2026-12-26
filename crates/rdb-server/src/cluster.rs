@@ -1485,7 +1485,7 @@ impl Node {
         match self.req(addr, path).send_string(&body.to_string()) {
             Ok(r) => bytes_of(r),
             Err(ureq::Error::Status(code, resp)) => {
-                let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                let v: J = crate::util::read_deep(resp.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
                 let mut e = EsError::new(
                     code,
                     v["error"]["type"].as_str().unwrap_or("node_exception"),
@@ -3595,7 +3595,7 @@ fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> 
     match r {
         Ok(resp) => crate::util::read_deep(&bytes_of(resp)?).map_err(err500),
         Err(ureq::Error::Status(code, resp)) => {
-            let v: J = serde_json::from_str(&resp.into_string().unwrap_or_default()).unwrap_or(J::Null);
+            let v: J = crate::util::read_deep(resp.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
             let mut e = EsError::new(
                 code,
                 v["error"]["type"].as_str().unwrap_or("node_exception"),

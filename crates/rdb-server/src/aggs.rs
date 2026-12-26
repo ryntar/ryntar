@@ -5936,7 +5936,7 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         };
         let src = match vectors {
             Some(src) => src,
-            None => top_source(&raw, source),
+            None => top_source(&raw, source)?,
         };
         (st.seg.idt.id(row).to_string(), J::Null, src)
     };
@@ -6020,12 +6020,12 @@ fn top_last(nested: J, extra: Map<String, J>) -> J {
 type TopRow = (Vec<crate::search::SK>, J, f32, String, String, J);
 
 /// The `_source` of a hit: the stored text as it is, or what its filter leaves.
-fn top_source(raw: &[u8], source: &crate::search::SourceFilter) -> J {
+fn top_source(raw: &[u8], source: &crate::search::SourceFilter) -> EsResult<J> {
     if matches!(source, crate::search::SourceFilter::All) {
-        return std::str::from_utf8(raw).map_or(J::Null, |t| crate::util::raw_json(t.trim()));
+        return Ok(std::str::from_utf8(raw).map_or(J::Null, |t| crate::util::raw_json(t.trim())));
     }
-    let src: J = serde_json::from_slice(raw).unwrap_or(J::Null);
-    crate::search::filter_source(&src, source).unwrap_or(J::Null)
+    let src: J = crate::util::read_back(raw, "the source of a document")?;
+    Ok(crate::search::filter_source(&src, source).unwrap_or(J::Null))
 }
 
 /// Leaves the hits that can be in the answer, in their order.

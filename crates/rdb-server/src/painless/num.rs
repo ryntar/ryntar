@@ -414,7 +414,7 @@ pub fn widens(a: Prim, b: Prim) -> bool {
 // BigInteger
 
 /// A whole number of any size: whether it is below zero, and its digits of 32 bits, the least first.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Hash)]
 pub struct Whole {
     minus: bool,
     d: Vec<u32>,
@@ -526,7 +526,7 @@ impl Whole {
     }
 
     pub fn mul(&self, o: &Whole) -> EsResult<Whole> {
-        work_checked(self.d.len().saturating_mul(o.d.len()))?;
+        work_checked(1 + self.d.len().saturating_mul(o.d.len()))?;
         if self.d.len() + o.d.len() > MOST + 1 {
             return Err(thrown(
                 "arithmetic_exception",
@@ -562,6 +562,7 @@ impl Whole {
         if o.is_zero() {
             return Err(thrown("arithmetic_exception", "BigInteger divide by zero"));
         }
+        work_checked(1 + self.d.len() / super::PIECE)?;
         if Whole::sizes(&self.d, &o.d).is_lt() {
             return Ok((Whole::default(), self.clone()));
         }
@@ -639,6 +640,7 @@ impl Whole {
                     "BigInteger would overflow supported range",
                 ));
             }
+            work_checked(1 + self.d.len() + whole / super::PIECE)?;
             let mut d = vec![0; whole];
             d.extend(Whole::shifted(&self.d, (by % 32) as u32));
             return Ok(Whole::of(self.minus, d));
@@ -648,6 +650,7 @@ impl Whole {
         if whole >= self.d.len() {
             return Ok(Whole::from(if self.minus { -1i64 } else { 0 }));
         }
+        work_checked(1 + self.d.len())?;
         let d = &self.d[whole..];
         let out = (0..d.len())
             .map(|i| ((d[i] as u64 | (*d.get(i + 1).unwrap_or(&0) as u64) << 32) >> bits) as u32)
@@ -677,6 +680,16 @@ impl Whole {
 
     pub fn ten(n: u32) -> EsResult<Whole> {
         Whole::from(10u64).pow(n)
+    }
+
+    /// The bit `i` of its size.
+    pub fn bit(&self, i: usize) -> bool {
+        self.d.get(i / 32).is_some_and(|x| x >> (i % 32) & 1 == 1)
+    }
+
+    /// The bytes of its digits.
+    pub fn size(&self) -> usize {
+        4 * self.d.len()
     }
 
     pub fn bits(&self) -> usize {
@@ -738,6 +751,7 @@ impl Whole {
         if digits.is_empty() || digits.len() > MOST * 8 {
             return None;
         }
+        super::must(work_checked(digits.len()));
         let mut d: Vec<u32> = Vec::new();
         for c in digits.chars() {
             let mut carry = c.to_digit(radix)? as u64;
@@ -749,7 +763,7 @@ impl Whole {
             if carry > 0 {
                 d.push(carry as u32);
             }
-            super::work(1 + d.len());
+            super::must(work_checked(d.len()));
         }
         Some(Whole::of(minus, d))
     }
@@ -764,10 +778,11 @@ impl Whole {
             chunk *= radix;
             n += 1;
         }
+        super::wrote(self.d.len() * 10);
         let mut d = self.d.clone();
         let mut out: Vec<u8> = Vec::new();
         while !d.is_empty() {
-            super::work(d.len());
+            super::must(work_checked(d.len()));
             let mut r = Whole::small(&mut d, chunk);
             while d.last() == Some(&0) {
                 d.pop();
@@ -799,6 +814,7 @@ impl Whole {
     /// `a & b` and the like, on two's complement.
     pub fn bitwise(&self, o: &Whole, f: impl Fn(u32, u32) -> u32) -> Whole {
         let n = self.d.len().max(o.d.len()) + 1;
+        super::must(work_checked(n));
         let two = |w: &Whole| {
             let mut d: Vec<u32> = w.d.clone();
             d.resize(n, 0);
@@ -853,6 +869,7 @@ impl Whole {
 
     /// The bytes of `toByteArray`.
     pub fn bytes(&self) -> Vec<u8> {
+        super::must(work_checked(1 + self.d.len()));
         let mut d = self.d.clone();
         d.push(0);
         if self.minus {
@@ -860,6 +877,7 @@ impl Whole {
         }
         let mut out: Vec<u8> = d.iter().rev().flat_map(|x| x.to_be_bytes()).collect();
         let more = |l: &[u8]| l.len() > 1 && (l[0] == 0 && l[1] < 128 || l[0] == 255 && l[1] > 127);
+        // (at most four of the sign before the digits and the zeros of the highest)
         while more(&out) {
             out.remove(0);
         }
@@ -867,6 +885,7 @@ impl Whole {
     }
 
     pub fn of_bytes(b: &[u8]) -> Whole {
+        super::must(work_checked(1 + b.len()));
         let minus = b.first().is_some_and(|x| *x > 127);
         let mut l: Vec<u8> = b.iter().rev().copied().collect();
         let fill = if minus { 255 } else { 0 };

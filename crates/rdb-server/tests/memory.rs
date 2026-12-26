@@ -2208,6 +2208,187 @@ const ATTACKS: &[Attack] = &[
         }
         t.ok("DELETE", "/few", json!({}));
     }),
+    ("values of a script in each other", |t| {
+        t.few();
+        let n = t.n(200_000);
+        let made = [
+            "o = Optional.of(o)",
+            "o = [Optional.of(o)]",
+            "o = new AbstractMap.SimpleEntry(o, 1)",
+            "o = new AbstractMap.SimpleEntry(o, o)",
+            "o = [o, o]",
+            "def s = new HashSet(); s.add([o, 1]); s.add([o, 2]); o = s",
+            "o = ['a': o].entrySet().iterator().next()",
+            "o = Stream.of(o).iterator()",
+            "def a = new def[1]; a[0] = o; o = a",
+        ];
+        let done = [
+            "return o",
+            "return [o]",
+            "return o.toString().length()",
+            "return o.hashCode()",
+            "return o == q",
+            "return [o] == [q]",
+            "def s = new HashSet(); return s.add(o) && s.add(q)",
+        ];
+        for m in made {
+            for d in done {
+                let two = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} def q = o; o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} {d}");
+                script(t, two.clone());
+                t.json(
+                    "POST",
+                    "/few/_search",
+                    json!({"script_fields": {"f": {"script": {"source": two}}}}),
+                );
+            }
+            let test = format!("def o = 1; for (int i = 0; i < {n}; i++) {{ {m} }} return o.equals(ctx.a)");
+            simulate(
+                t,
+                vec![json!({"set": {"if": test, "field": "q", "value": 1}})],
+                json!({"a": 1}),
+            );
+        }
+        for (f, m, call) in [
+            (
+                "Comparator p = Comparator.naturalOrder()",
+                "p = p.reversed()",
+                "p.compare(1, 2)",
+            ),
+            (
+                "Comparator p = Comparator.naturalOrder()",
+                "p = p.thenComparing(p)",
+                "p.compare(1, 1)",
+            ),
+            (
+                "Comparator p = Comparator.naturalOrder()",
+                "p = Comparator.nullsLast(p)",
+                "p.compare(1, 2)",
+            ),
+            ("Predicate p = Predicate.isEqual(1)", "p = p.negate()", "p.test(1)"),
+            ("Predicate p = Predicate.isEqual(1)", "p = p.and(p)", "p.test(1)"),
+            ("Predicate p = Predicate.isEqual(2)", "p = p.or(p)", "p.test(1)"),
+            ("Function p = Function.identity()", "p = p.andThen(p)", "p.apply(1)"),
+            ("Function p = Function.identity()", "p = p.compose(p)", "p.apply(1)"),
+            (
+                "Collector p = Collectors.toList()",
+                "p = Collectors.groupingBy(Function.identity(), p)",
+                "[1].stream().collect(p)",
+            ),
+        ] {
+            script(
+                t,
+                format!("{f}; for (int i = 0; i < {n}; i++) {{ {m} }} def r = {call}; return 1"),
+            );
+        }
+    }),
+    ("values of a script that hold themselves", |t| {
+        t.few();
+        let n = t.n(10_000);
+        // (each leaves its long text if nothing sees that it holds itself)
+        for x in [
+            "def b = Stream.builder(); b.add(s); b.add(b)",
+            "def h = [s]; def b = new PriorityQueue((x, y) -> h.size()); h.add(b)",
+            "def v = new Vector(); def b = new def[2]; v.add(s); v.add(b); v.copyInto(b)",
+            "def m = new HashMap(); m.put('s', s); def l = [m]; l.stream().collect(Collectors.groupingBy(x -> 1, () -> m, Collectors.toList()))",
+            "def b = new def[1]; [[s, b]].stream().toArray(k -> b)",
+            "def b = new HashSet(); b.add(s); b.add(b); b.remove([b])",
+            "def b = [s]; b.add(Optional.of(b))",
+            "def b = ['s': s]; b.entrySet().iterator().next().setValue([s, b])",
+        ] {
+            let source = format!("String s = 'x'; for (int i = 0; i < 16; i++) {{ s += s }} def k = 0; for (int i = 0; i < {n}; i++) {{ try {{ {x} }} catch (Exception e) {{ k++ }} }} return k");
+            for _ in 0..20 {
+                script(t, source.clone());
+            }
+        }
+    }),
+    ("much work in one step of a script", |t| {
+        t.few();
+        let n = t.n(1_000_000).ilog2();
+        let long = format!("String s = 'a'; for (int i = 0; i < {n}; i++) {{ s += s }} String half = s + 'b'; s += s;");
+        let far =
+            format!("String s = '\u{e9}'; for (int i = 0; i < {n}; i++) {{ s += s }} String half = s + 'b'; s += s;");
+        let big = format!(
+            "BigInteger b = BigInteger.ONE.shiftLeft({}).subtract(BigInteger.ONE);",
+            t.n(1_000_000)
+        );
+        for text in [&long, &far] {
+            for x in [
+                "s.indexOf(half)",
+                "s.lastIndexOf(half)",
+                "s.lastIndexOf('b' + half)",
+                "s.contains(half)",
+                "s.replace(half, '')",
+                "s.splitOnToken(half).length",
+                "new StringBuilder(s).indexOf(half)",
+                "new StringBuilder(s).lastIndexOf('b' + half)",
+                "new StringTokenizer(s, half).countTokens()",
+                "s.compareTo(half)",
+            ] {
+                script(
+                    t,
+                    format!("{text} for (int i = 0; i < 1000; i++) {{ def x = {x} }} return 1"),
+                );
+            }
+        }
+        for x in [
+            "b.modPow(b, BigInteger.ONE)",
+            "BigInteger.ONE.modPow(b, b)",
+            "BigInteger.valueOf(3).modPow(b, BigInteger.TEN)",
+            "b.multiply(b)",
+            "b.gcd(b.shiftRight(3))",
+            "b.toString()",
+            "b.getLowestSetBit()",
+            "b.not().bitCount()",
+            "b.hashCode()",
+            "b.equals(b.add(BigInteger.ONE))",
+            "new BigDecimal(b.toString()).precision()",
+            "new BigDecimal(b.toString()).stripTrailingZeros()",
+            "BigDecimal.ONE.movePointLeft(100000).toPlainString()",
+            "BigDecimal.ONE.setScale(100000).compareTo(new BigDecimal(b.toString()))",
+        ] {
+            script(
+                t,
+                format!("{big} def l = []; for (int i = 0; i < 1000000; i++) {{ l.add({x}) }} return 1"),
+            );
+        }
+    }),
+    ("documents a script nests", |t| {
+        let i = t.ix();
+        t.ok("PUT", &format!("/{i}"), json!({"mappings": {"dynamic": false}}));
+        t.ok("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"v": 1}));
+        for (n, x) in [
+            (100, "[x]"),
+            (t.n(900), "[x]"),
+            (t.n(900), "['a': x]"),
+            (t.n(100_000), "[x]"),
+        ] {
+            let make = format!("def x = 1; for (int i = 0; i < {n}; i++) {{ x = {x} }}");
+            let update = json!({"source": format!("{make} ctx._source.a = x")});
+            t.json(
+                "POST",
+                &format!("/{i}/_update/1?refresh=true"),
+                json!({"script": update}),
+            );
+            t.json(
+                "POST",
+                &format!("/{i}/_update_by_query?refresh=true"),
+                json!({"script": update}),
+            );
+            t.json(
+                "POST",
+                "/_reindex?refresh=true",
+                json!({"source": {"index": i}, "dest": {"index": format!("{i}-to")}, "script": update}),
+            );
+            simulate(
+                t,
+                vec![json!({"script": {"source": format!("{make} ctx.a = x")}})],
+                json!({"v": 1}),
+            );
+            // (whatever became of it, the document is there and can be read)
+            t.ok("POST", &format!("/{i}/_search"), json!({"_source": ["v"]}));
+        }
+        t.wipe(&i);
+    }),
     ("what a script makes with the classes of Java", |t| {
         let n = t.n(20_000_000);
         let long = format!("def b = new StringBuilder(); for (int i = 0; i < {}; i++) {{ b.append('ab cd,') }} String s = b.toString();", t.n(4_000_000));
@@ -5675,6 +5856,8 @@ const MEANT: &[&str] = &[
     "ERR Function not found",
     "ERR Library not found",
     "unfinished string near",
+    "stack_overflow_error",
+    "self-referencing",
     "ERR unknown subcommand '\u{e9}",
     "wrong number of arguments for 'nnnnnnnn",
     "ERR unknown command 'nnnnnnnn",

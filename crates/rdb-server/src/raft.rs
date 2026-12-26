@@ -1393,7 +1393,8 @@ impl Raft {
                     .send_string(cmd.get())
                 {
                     Ok(r) => {
-                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        let v: J =
+                            crate::util::read_deep(r.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
                         return Ok(v["result"].clone());
                     }
                     // the request never reached the leader: nothing was appended, retrying is safe
@@ -1402,7 +1403,8 @@ impl Raft {
                     // the leader answered with an error: report it, the command may already be in its log,
                     // so re-proposing could apply it twice
                     Err(ureq::Error::Status(code, r)) => {
-                        let v: J = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or(J::Null);
+                        let v: J =
+                            crate::util::read_deep(r.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
                         let e = &v["error"];
                         return Err(EsError::new(
                             code,

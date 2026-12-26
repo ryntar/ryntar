@@ -1649,7 +1649,7 @@ pub(crate) fn restored_elsewhere(n: &Node, repo: &str, snap: &str) -> EsResult<b
     for k in n.store.list(&format!("{NOTES}/"))? {
         // (none: that restore ended meanwhile)
         let Some(note) = n.store.get(&k)? else { continue };
-        let v = serde_json::from_slice::<J>(&note).unwrap_or_default();
+        let v: J = crate::util::read_back(&note, "the note of a restore")?;
         if v["repository"] == repo && v["snapshot"] == snap && !repo::is_stale(&v) {
             return Ok(true);
         }

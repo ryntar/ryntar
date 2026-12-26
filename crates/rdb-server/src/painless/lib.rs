@@ -31,29 +31,47 @@ fn returned(v: V, m: &Member) -> V {
     }
 }
 
-/// `hashCode`
+/// `hashCode`, of a value and all that is in it.
 pub fn hash(v: &V) -> EsResult<i32> {
+    stack()?;
+    let list = |l: &[V]| -> EsResult<i32> {
+        l.iter()
+            .try_fold(1i32, |h, x| Ok(h.wrapping_mul(31).wrapping_add(hash(x)?)))
+    };
+    work_checked(1 + v.text_len() / PIECE)?;
     Ok(match v {
-        V::Null => 0,
+        V::List(l) if matches!(l.kind(), Kind::ArrayDeque | Kind::Heap) => v.identity() as i32,
+        V::List(l) => list(&l.borrow())?,
+        V::Vals(d) if d.2 == Read::Doc => list(&d.list())?,
+        V::Map(m) | V::View(m, Part::Entries) => {
+            let m = m.borrow();
+            let mut h = 0i32;
+            for (k, x) in m.all() {
+                h = h.wrapping_add(k.java_hash() ^ hash(x)?);
+            }
+            h
+        }
+        V::Set(s) => {
+            let s = s.borrow();
+            work_checked(s.len())?;
+            s.all().fold(0i32, |h, (k, _)| h.wrapping_add(k.java_hash()))
+        }
+        V::View(m, Part::Keys) => {
+            let m = m.borrow();
+            work_checked(m.len())?;
+            m.all().fold(0i32, |h, (k, _)| h.wrapping_add(k.java_hash()))
+        }
         V::Entry(e) => {
             let e = e.borrow();
             hash(&e.key)? ^ hash(&e.value)?
         }
-        V::Obj(o) if !o.borrow().is_value() => v.identity() as i32,
-        V::Arr(..) | V::Fn(_) | V::Doc(_) | V::Rng(_) => v.identity() as i32,
-        V::View(_, Part::Values) => v.identity() as i32,
-        V::View(..) => {
-            let mut h = 0i32;
-            for x in v.items()?.unwrap_or_default() {
-                h = h.wrapping_add(hash(&x)?);
-            }
-            h
-        }
-        v => {
-            let k = v.key()?;
-            work_checked(v.text_len() / PIECE)?;
-            k.java_hash()
-        }
+        V::Obj(o) => match &*o.borrow() {
+            Obj::Optional(_, Some(x)) => hash(x)?,
+            o if o.is_value() => o.java_hash(),
+            _ => v.identity() as i32,
+        },
+        V::Arr(..) | V::Fn(_) | V::Doc(_) | V::Rng(_) | V::Vals(_) | V::View(_, Part::Values) => v.identity() as i32,
+        v => v.key()?.java_hash(),
     })
 }
 
@@ -81,7 +99,10 @@ fn found(run: &mut Run, v: &V, m: &Member, a: &[V], var: bool) -> EsResult<Optio
     if matches!(v, V::Null) {
         return Err(call::null_call(m, ""));
     }
+    // (every object has these, and none of its own: a stream is not used up by them)
+    let of_all = matches!((name, a), ("equals", [_]) | ("hashCode" | "toString", []));
     let out = match v {
+        V::Obj(_) if of_all => None,
         V::List(_) | V::Map(_) | V::Set(_) | V::Vals(_) | V::View(..) | V::Entry(_) => {
             coll::method(run, v, name, a, var)?
         }
@@ -203,7 +224,7 @@ fn on_random(r: &Rc<JavaRandom>, name: &str, a: &[V]) -> EsResult<Option<V>> {
         }
         "nextBytes" => {
             let V::Arr(l, _) = &a[0] else { return Err(coll::null()) };
-            for x in l.borrow_mut().iter_mut() {
+            for x in l.changing()?.iter_mut() {
                 *x = V::I8(r.long() as i8);
             }
             Ok(Some(V::Null))
@@ -629,8 +650,7 @@ fn system(name: &str, a: &[V]) -> EsResult<Option<V>> {
             }
             copied(n as usize)?;
             let part = from.borrow()[i as usize..(i + n) as usize].to_vec();
-            part.iter().try_for_each(|v| v.not_in(to.ptr(), false))?;
-            to.borrow_mut()[j as usize..(j + n) as usize].clone_from_slice(&part);
+            to.putting(false, &part)?[j as usize..(j + n) as usize].clone_from_slice(&part);
             V::Null
         }
         _ => return Ok(None),
