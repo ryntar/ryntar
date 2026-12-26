@@ -31,6 +31,8 @@ pub(super) struct Planned {
 
 /// Matches per row of the segment from which the points are read from the decoded columns.
 const DENSE: u64 = 32;
+/// Points whose distances are told at a time.
+const MANY: usize = 512;
 
 impl Planned {
     /// Reads the points from the decoded columns when the matches `docs` are many.
@@ -416,6 +418,30 @@ pub(super) fn run(mut p: Planned, d: &AggDef, s: &mut St, docs: &RoaringBitmap) 
                 |blocks| {
                     let mut counts = vec![0u64; def.ranges.len()];
                     let mut by_stretch = vec![0u64; at.len() + 1];
+                    if p.more.is_none() {
+                        // (rows of one point: many at a time)
+                        let (mut la, mut lo) = (Vec::with_capacity(MANY), Vec::with_capacity(MANY));
+                        let mut count = |la: &mut Vec<f64>, lo: &mut Vec<f64>| {
+                            crate::geo::quantize_all(la, true);
+                            crate::geo::quantize_all(lo, false);
+                            for (a, b) in la.drain(..).zip(lo.drain(..)) {
+                                if near.may(a, b) {
+                                    let d = dist.distance(a, b);
+                                    by_stretch[at.partition_point(|b| *b <= d)] += 1;
+                                }
+                            }
+                        };
+                        rows_in(&p, docs, blocks, |_, first| {
+                            let Some((a, b)) = first else { return };
+                            la.push(a);
+                            lo.push(b);
+                            if la.len() == MANY {
+                                count(&mut la, &mut lo);
+                            }
+                        })?;
+                        count(&mut la, &mut lo);
+                        return Ok((counts, by_stretch));
+                    }
                     let mut ds: Vec<f64> = Vec::new();
                     rows_in(&p, docs, blocks, |row, first| {
                         ds.clear();
