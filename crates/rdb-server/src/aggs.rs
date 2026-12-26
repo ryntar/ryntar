@@ -4505,7 +4505,8 @@ fn values_of(
     if !scripts::is_computed(f) {
         return Ok((st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()));
     }
-    let (column, failed) = scripts::column(ctx, st, f, all)?;
+    let left = scripts::left(ctx, st, f).filter(|_| !all);
+    let (column, failed) = left.map_or_else(|| scripts::column(ctx, st, f, all), Ok)?;
     if let Some(rows) = failed {
         bad.get_or_insert_default().add(rows, f);
     }
@@ -7056,6 +7057,7 @@ impl ShardAggs {
             });
         }
         let mut paged = vec![false; self.defs.len()];
+        let _leaving = scripts::leaving();
         if ctx.new_exec && !self.wants_zero && !self.deferred {
             for ((d, s), p) in self.defs.iter().zip(self.states.iter_mut()).zip(&mut paged) {
                 *p = comp::run(d, s, ctx, st, docs, scores)?;

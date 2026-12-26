@@ -759,6 +759,45 @@ pub(super) fn column(
     Ok(((Arc::new(dv), multi), (!failed.is_empty()).then_some(failed)))
 }
 
+type Made = (Column, Option<RoaringBitmap>);
+
+thread_local! {
+    /// Columns made by a collector that then left the segment to another one, which takes them from here.
+    static LEFT: RefCell<Vec<((usize, u64, u32), Made)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// (the mapping, which is of the request alone where it has fields of scripts: a thread that waits for its parts may be
+/// given some of another request)
+fn place(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> (usize, u64, u32) {
+    (std::ptr::from_ref(ctx.mapping) as usize, st.seg.id, f.col)
+}
+
+/// Leaves the columns of the fields `made` for [`left`].
+pub(super) fn leave(ctx: &ShardCtx<'_>, st: &SegState, made: Vec<(&FieldDef, Made)>) {
+    LEFT.with_borrow_mut(|l| l.extend(made.into_iter().map(|(f, c)| (place(ctx, st, f), c))));
+}
+
+/// What was left of the field `f`, once.
+pub(super) fn left(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> Option<Made> {
+    LEFT.with_borrow_mut(|l| {
+        let at = l.iter().position(|(of, _)| *of == place(ctx, st, f))?;
+        Some(l.swap_remove(at).1)
+    })
+}
+
+/// While it is held columns may be left; then they are gone.
+pub(super) struct Leaving(());
+
+pub(super) fn leaving() -> Leaving {
+    Leaving(())
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        LEFT.with_borrow_mut(Vec::clear);
+    }
+}
+
 /// The values in what a script returned: those of a list or a set, or itself.
 fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
     match &v {
