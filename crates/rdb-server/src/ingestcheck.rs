@@ -94,6 +94,16 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "ignore_missing",
             "ecs_compatibility",
         ],
+        "redact" => &[
+            "field",
+            "patterns",
+            "pattern_definitions",
+            "prefix",
+            "suffix",
+            "ignore_missing",
+            "skip_if_unlicensed",
+            "trace_redact",
+        ],
         "uri_parts" => &[
             "field",
             "target_field",
@@ -134,11 +144,40 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "ignore_missing",
         ],
         "reroute" => &["destination", "type", "dataset", "namespace"],
+        "enrich" => &[
+            "policy_name",
+            "field",
+            "target_field",
+            "ignore_missing",
+            "override",
+            "max_matches",
+            "shape_relation",
+            "orientation",
+        ],
+        "geoip" | "ip_location" => &[
+            "field",
+            "target_field",
+            "database_file",
+            "properties",
+            "ignore_missing",
+            "first_only",
+            "download_database_on_pipeline_creation",
+        ],
+        "user_agent" => &[
+            "field",
+            "target_field",
+            "regex_file",
+            "properties",
+            "extract_device_type",
+            "ignore_missing",
+        ],
         _ => return None,
     })
 }
 
-const FLAGS: [&str; 16] = [
+const FLAGS: [&str; 21] = [
+    "skip_if_unlicensed",
+    "trace_redact",
     "ignore_missing",
     "ignore_failure",
     "override",
@@ -155,19 +194,24 @@ const FLAGS: [&str; 16] = [
     "trace_match",
     "keep_original",
     "remove_if_successful",
+    "extract_device_type",
+    "first_only",
+    "download_database_on_pipeline_creation",
 ];
 
-const LISTS: [&str; 6] = [
+const LISTS: [&str; 7] = [
     "formats",
     "include_keys",
     "exclude_keys",
     "target_fields",
     "patterns",
     "date_formats",
+    "properties",
 ];
 
 /// Values that are texts wherever they stand (a number is taken for none of them).
-const TEXTS: [&str; 34] = [
+const TEXTS: [&str; 37] = [
+    "suffix",
     "field",
     "target_field",
     "copy_from",
@@ -202,6 +246,8 @@ const TEXTS: [&str; 34] = [
     "source_ip",
     "destination_ip",
     "transport",
+    "regex_file",
+    "database_file",
 ];
 
 /// The media types of a template, and how each puts a value into the text.
@@ -235,10 +281,34 @@ pub fn english(locale: &str) -> bool {
     matches!(l, "" | "en" | "eng" | "english" | "root")
 }
 
+/// Whether an error is about a property that is read before those of the processor.
+pub fn is_common(e: &EsError) -> bool {
+    let first = ["tag", "description", "ignore_failure"];
+    let of = |(k, v): &(String, J)| k == "property_name" && v.as_str().is_some_and(|p| first.contains(&p));
+    e.extra.iter().any(of)
+}
+
 fn wrong(property: &str, why: impl std::fmt::Display) -> EsError {
     let mut e = EsError::new(400, "parse_exception", format!("[{property}] {why}"));
     e.extra.push(("property_name".into(), J::String(property.into())));
     e
+}
+
+fn not_known(kind: &str, words: &[&str]) -> EsError {
+    let why = format!(
+        "processor [{kind}] doesn't support one or more provided configuration parameters [{}]",
+        words.join(", ")
+    );
+    EsError::new(400, "parse_exception", why)
+}
+
+/// The error about the words a processor does not know; `also`: those it does not know in this case.
+pub fn unknown(kind: &str, cfg: &J, also: impl Fn(&str) -> bool) -> Option<EsError> {
+    let known = options(kind).unwrap_or_default();
+    let words = cfg.as_object()?.keys().map(String::as_str);
+    let not = |k: &&str| !COMMON.contains(k) && (!known.contains(k) || also(k));
+    let list: Vec<&str> = words.filter(not).collect();
+    (!list.is_empty()).then(|| not_known(kind, &list))
 }
 
 /// Checks the words and the values of one processor. What it needs at least is checked elsewhere, before.
@@ -265,7 +335,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             let is = crate::ingest::type_name(v);
             return Err(wrong(k, format!("property isn't {expected}, but of type [{is}]")));
         }
-        if LISTS.contains(&k) && v.as_array().is_some_and(|a| a.iter().any(|x| !x.is_string())) {
+        if LISTS.contains(&k) && k != "patterns" && v.as_array().is_some_and(|a| a.iter().any(|x| !x.is_string())) {
             return Err(wrong(k, "property is a list of strings"));
         }
         if k == "on_failure" && v.as_array().is_some_and(|a| a.is_empty()) {
@@ -398,6 +468,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             if let Some(m) = text("ecs_compatibility").filter(|m| !matches!(*m, "disabled" | "v1")) {
                 return Err(wrong("ecs_compatibility", format!("unsupported mode '{m}'")));
             }
+            crate::grok::Grok::list(cfg)?;
         }
         "date" | "date_index_name" => {
             let zone = text("timezone").filter(|z| !(kind == "date" && z.contains("{{")));
@@ -416,6 +487,19 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
                 }
             }
         }
+        "geoip" | "ip_location" => {
+            crate::iploc::lookup(kind, cfg)?;
+        }
+        "redact" => {
+            crate::grok::Grok::list(cfg)?;
+        }
+        "user_agent" => {
+            crate::uagent::parser(text("regex_file")).map_err(|mut e| {
+                e.extra.push(("property_name".into(), "regex_file".into()));
+                e
+            })?;
+            crate::uagent::properties(cfg).map_err(|e| wrong("properties", e))?;
+        }
         _ => {}
     }
     // the texts that are templates
@@ -423,7 +507,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
     let of: &[&str] = match kind {
         "set" | "append" => &["field", "value"],
         "remove" => &["field"],
-        "rename" => &["field", "target_field"],
+        "rename" | "enrich" => &["field", "target_field"],
         "fail" => &["message"],
         "pipeline" => &["name"],
         "date" => &["timezone", "locale"],
@@ -465,14 +549,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         return Err(e);
     }
     if !unknown.is_empty() {
-        return Err(EsError::new(
-            400,
-            "parse_exception",
-            format!(
-                "processor [{kind}] doesn't support one or more provided configuration parameters [{}]",
-                unknown.join(", ")
-            ),
-        ));
+        return Err(not_known(kind, &unknown));
     }
     Ok(())
 }

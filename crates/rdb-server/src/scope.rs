@@ -181,7 +181,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", ..] => monitor,
         ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
         ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
-        ["_enrich", "policy"] | ["_inference", ..] | ["_transform", ..] | ["_monitoring", "bulk"] => cluster,
+        ["_enrich", ..] | ["_inference", ..] | ["_transform", ..] | ["_monitoring", "bulk"] => cluster,
         [_, "_ccr", "info"] | [_, "_rollup", "data"] => FIRST,
         ["_alias" | "_aliases"] if method == "GET" => AliasList,
         ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
@@ -306,6 +306,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
     const MAINTAIN: &str = "maintenance,manage,all";
     const WRITE: (&str, &str) = ("indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all");
     const PIPELINES: &str = "manage_ingest_pipelines,manage_pipeline,manage,all";
+    const ENRICH: &str = "manage_enrich,manage,all";
     let endpoint = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all");
     let get = matches!(method, "GET" | "HEAD");
     match endpoint {
@@ -392,6 +393,13 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             ),
             "_ingest" if method == "DELETE" => ("cluster:admin/ingest/pipeline/delete", PIPELINES),
             "_ingest" => ("cluster:admin/ingest/pipeline/put", PIPELINES),
+            "_enrich" => match parts {
+                [_, "_stats"] => ("cluster:monitor/xpack/enrich/stats", ENRICH),
+                [.., "_execute"] => ("cluster:admin/xpack/enrich/execute", ENRICH),
+                _ if get => ("cluster:admin/xpack/enrich/get", ENRICH),
+                _ if method == "DELETE" => ("cluster:admin/xpack/enrich/delete", ENRICH),
+                _ => ("cluster:admin/xpack/enrich/put", ENRICH),
+            },
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),
@@ -1098,6 +1106,34 @@ mod tests {
             .collect();
         n.sort();
         n
+    }
+
+    /// A policy of enrichment is for administrators; what it holds goes to who may write through a pipeline, and to
+    /// nobody by a search.
+    #[test]
+    fn a_policy_is_made_by_administrators_and_used_by_writers() {
+        let s = seeded();
+        let of =
+            |index: &str| json!({"match": {"indices": index, "match_field": "k", "enrich_fields": ["n"]}}).to_string();
+        let r = reader();
+        for line in [
+            "PUT /_enrich/policy/p",
+            "DELETE /_enrich/policy/p",
+            "POST /_enrich/policy/p/_execute",
+        ] {
+            refused(&s, r, line, &of("open1"));
+        }
+        good(&s, None, "PUT /_enrich/policy/p", &of("open1"));
+        good(&s, None, "POST /_enrich/policy/p/_execute", "");
+        // (the index of the policy is not among what the writer may read, the lookup is)
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        let p = r#"{"processors":[{"enrich":{"policy_name":"p","field":"k","target_field":"u"}}]}"#;
+        good(&s, None, "PUT /_ingest/pipeline/e", p);
+        refused(&s, w, "GET /.enrich-p/_search", "");
+        let key = good(&s, None, "GET /open1/_doc/1", "")["_source"]["k"].clone();
+        good(&s, w, "PUT /open2/_doc/e?pipeline=e", &json!({ "k": key }).to_string());
+        let doc = good(&s, None, "GET /open2/_doc/e", "");
+        assert_eq!(doc["_source"]["u"]["k"], key, "{doc}");
     }
 
     /// Who may manage an index by the name of an alias closes and opens it by that name, too (as Elasticsearch 9.5.7).
@@ -1860,6 +1896,7 @@ mod tests {
             (&[], include_str!("snapshot.rs")),
             (&[], include_str!("kvglue.rs")),
             (&["_ingest", "pipeline"], include_str!("ingest.rs")),
+            (&["_enrich"], include_str!("enrich.rs")),
             (&["_query_rules"], include_str!("qrules.rs")),
             (&["_application", "search_application"], include_str!("searchapp.rs")),
             (&["_security"], include_str!("rights.rs")),

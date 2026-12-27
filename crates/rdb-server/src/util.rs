@@ -574,15 +574,18 @@ impl Pace {
     }
 }
 
-/// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
-pub struct Compiled<T> {
+/// (counted as if each expression had been searched with until its tables were full, which few are)
+const COMPILED: usize = 96 << 20;
+
+/// Compiled patterns by their text, up to `MOST` bytes of them.
+pub struct Compiled<T, const MOST: usize = COMPILED> {
     map: std::collections::HashMap<std::sync::Arc<str>, (T, usize)>,
     /// the oldest first
     order: std::collections::VecDeque<std::sync::Arc<str>>,
     bytes: usize,
 }
 
-impl<T> Default for Compiled<T> {
+impl<T, const MOST: usize> Default for Compiled<T, MOST> {
     fn default() -> Self {
         Compiled {
             map: Default::default(),
@@ -592,7 +595,26 @@ impl<T> Default for Compiled<T> {
     }
 }
 
-impl<T> Compiled<T> {
+impl<T, const MOST: usize> Compiled<T, MOST> {
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// What they keep.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Forgets those whose text begins so.
+    pub fn forget(&mut self, front: &str) {
+        self.map.retain(|k, v| {
+            let stays = !k.starts_with(front);
+            self.bytes -= if stays { 0 } else { v.1 };
+            stays
+        });
+        self.order.retain(|k| !k.starts_with(front));
+    }
+
     /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
     pub fn shrink(&mut self, bytes: usize) -> usize {
         let mut free = 0;
@@ -606,10 +628,7 @@ impl<T> Compiled<T> {
     }
 }
 
-impl<T: Clone> Compiled<T> {
-    /// (counted as if each expression had been searched with until its tables were full, which few are)
-    const MOST: usize = 96 << 20;
-
+impl<T: Clone, const MOST: usize> Compiled<T, MOST> {
     pub fn get(&self, key: &str) -> Option<T> {
         self.map.get(key).map(|v| v.0.clone())
     }
@@ -618,7 +637,7 @@ impl<T: Clone> Compiled<T> {
     pub fn insert(&mut self, key: String, v: T, bytes: usize) {
         let key: std::sync::Arc<str> = key.into();
         let bytes = bytes + key.len();
-        while self.bytes + bytes > Self::MOST {
+        while self.bytes + bytes > MOST {
             let Some(old) = self.order.pop_front() else { break };
             self.bytes -= self.map.remove(&old).map_or(0, |v| v.1);
         }
@@ -777,6 +796,11 @@ impl Borrowed<'_> {
         search(|| self.re().captures_at(text, from))
     }
 
+    /// The first match that begins at byte `from` or later.
+    pub fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Match<'t>> {
+        search(|| self.re().find_at(text, from))
+    }
+
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
         Searches::new(move || self.re().find_iter(text))
     }
@@ -859,6 +883,11 @@ impl Groups {
             })
         });
         Borrowed { of: self, re }
+    }
+
+    /// The name of the first group that has one.
+    pub fn first_name(&self) -> Option<&str> {
+        self.re.capture_names().flatten().next()
     }
 
     /// Whether the replacement may name the group.

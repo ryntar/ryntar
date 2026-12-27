@@ -229,6 +229,19 @@ regular files are refused; a file is at most 5 MiB, the files of an index 10 MiB
 `_analyze` can learn words of these files, so the directory must hold word lists only, never credentials. See
 "Files with words" in [compatibility.md](compatibility.md).
 
+The same directory holds regex files of the `user_agent` processor (`ingest-user-agent/*.yml`) and databases of the
+`geoip` and `ip_location` processors (`ingest-geoip/*.mmdb`, or those of `--geoip-dir` / `RYNTAR_GEOIP_DIR`). A pipeline names a
+file by its name only, never by a path. Databases are read as data that may be damaged or hostile: each place is checked,
+and a record has limits in values, bytes and depth. Whoever may write through a pipeline, or simulate one, can read what they say.
+
+## Policies of enrichment
+
+Making, running and deleting a policy (`_enrich/policy`) needs `admin`. A run copies the match field and the fields the policy names,
+of the documents its `query` finds, into the index `.enrich-<policy>-...`, as far as who runs it may read them; an alias with a filter
+gives what the filter shows. From then on these fields are readable by whoever may write through a pipeline that uses the policy,
+or simulate one, without a right on the source or on the index of the policy: name only fields that may be seen. The index
+itself needs a right as every other.
+
 ## Destructive operations
 
 `DELETE /<expression>` refuses wildcards and `_all` (Elasticsearch `action.destructive_requires_name`, default

@@ -189,6 +189,7 @@ impl RangeKind {
 fn scalar_text(v: &J) -> Option<String> {
     match v {
         J::String(s) => Some(s.clone()),
+        J::Number(n) if n.is_f64() => n.as_f64().map(crate::util_fmt::java_double_string),
         J::Number(n) => Some(n.to_string()),
         J::Bool(b) => Some(b.to_string()),
         _ => None,
@@ -251,7 +252,15 @@ fn finite_float(v: &J, strings: bool, single: bool) -> Result<f64, String> {
             if t.is_empty() {
                 return Err("empty String".into());
             }
-            t.parse::<f64>().map_err(|_| format!("For input string: \"{t}\""))?
+            t.parse::<f64>().map_err(|_| {
+                let number = t
+                    .trim_start_matches(['+', '-'])
+                    .split(|c: char| !c.is_ascii_digit() && c != '.');
+                match number.take(1).any(|n| n.matches('.').count() > 1) {
+                    true => "multiple points".into(),
+                    false => format!("For input string: \"{t}\""),
+                }
+            })?
         }
         J::Bool(b) if strings => return Err(format!("For input string: \"{b}\"")),
         _ => return Err("Current token not numeric, can not use numeric value accessors".into()),

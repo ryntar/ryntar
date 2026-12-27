@@ -145,6 +145,7 @@ fn part_of(v: &J) -> String {
             let l: Vec<String> = o.iter().map(|(k, v)| format!("{k}={}", part_of(v))).collect();
             format!("{{{}}}", l.join(", "))
         }
+        J::Number(n) if n.is_f64() => crate::util_fmt::java_double_string(n.as_f64().unwrap_or(0.0)),
         other => other.to_string(),
     }
 }

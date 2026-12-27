@@ -10,7 +10,6 @@ pub fn answer(srv: &Server, method: &str, parts: &[&str]) -> Option<EsResult<Res
     let v = match (method, parts) {
         // (the monitoring data of another product, when its collection is off)
         ("POST" | "PUT", ["_monitoring", "bulk"]) => json!({"took": 0, "ignored": true, "errors": false}),
-        ("GET", ["_enrich", "policy"]) => json!({"policies": []}),
         ("GET", ["_remote", "info"]) => json!({}),
         ("GET", ["_inference"] | ["_inference", "_all"]) => json!({"endpoints": []}),
         ("GET", ["_streams", "status"]) => {
@@ -75,7 +74,7 @@ pub fn features() -> J {
         }
     };
     add(
-        &["data_streams", "eql", "esql", "ilm", "slm", "spatial", "sql"],
+        &["data_streams", "enrich", "eql", "esql", "ilm", "slm", "spatial", "sql"],
         true,
         true,
     );
@@ -85,7 +84,6 @@ pub fn features() -> J {
         "archive",
         "ccr",
         "data_tiers",
-        "enrich",
         "enterprise_search",
         "gpu_vector_indexing",
         "graph",

@@ -4070,3 +4070,59 @@ fn esql_counts_the_rows_of_all_nodes() {
         );
     }
 }
+
+/// A policy that one node made is there for the pipelines of all, and so is what it holds after the next run.
+#[test]
+fn a_policy_enriches_documents_through_every_node() {
+    let c = Cluster::start("enrich");
+    let made = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/users", made);
+    let users = |of: std::ops::Range<u32>, name: &str| -> String {
+        of.map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"k\":\"u{i}\",\"name\":\"{name} {i}\"}}\n"))
+            .collect()
+    };
+    assert_eq!(
+        c.call(1, "POST", "/users/_bulk?refresh=true", &users(0..200, "first"))["errors"],
+        false
+    );
+    let policy = r#"{"match":{"indices":"users","match_field":"k","enrich_fields":["name"]}}"#;
+    c.call(1, "PUT", "/_enrich/policy/p", policy);
+    assert_eq!(c.try_call(2, "PUT", "/_enrich/policy/p", policy).unwrap().0, 400);
+    let run = |node: usize| {
+        let r = c.call(node, "POST", "/_enrich/policy/p/_execute", "");
+        assert_eq!(r["status"]["phase"], "COMPLETE", "{r}");
+    };
+    run(2);
+    let line = r#"{"processors":[{"enrich":{"policy_name":"p","field":"u","target_field":"user"}}]}"#;
+    c.call(0, "PUT", "/_ingest/pipeline/e", line);
+    let check = |round: &str, name: &str| {
+        for node in 0..3 {
+            let docs: String = (0..200)
+                .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"u\":\"u{i}\"}}\n"))
+                .collect();
+            let to = format!("/out-{round}-{node}");
+            let r = c.call(node, "POST", &format!("{to}/_bulk?refresh=true&pipeline=e"), &docs);
+            assert_eq!(r["errors"], false, "{r}");
+            for i in [0, 99, 199] {
+                let d = c.call(node, "GET", &format!("{to}/_doc/{i}"), "");
+                assert_eq!(d["_source"]["user"]["name"], format!("{name} {i}"), "node {node}: {d}");
+            }
+            let q = r#"{"query":{"exists":{"field":"user.name"}}}"#;
+            assert_eq!(c.call(node, "POST", &format!("{to}/_count"), q)["count"], 200);
+        }
+    };
+    check("a", "first");
+    c.call(0, "POST", "/users/_bulk?refresh=true", &users(0..200, "second"));
+    run(1);
+    check("b", "second");
+    // (the index before is gone, and the policy stays while the pipeline is there)
+    let left = c.call(0, "GET", "/.enrich-p*?expand_wildcards=all", "");
+    assert_eq!(left.as_object().map(|o| o.len()), Some(1), "{left}");
+    assert_eq!(c.try_call(2, "DELETE", "/_enrich/policy/p", "").unwrap().0, 409);
+    c.call(1, "DELETE", "/_ingest/pipeline/e", "");
+    c.call(2, "DELETE", "/_enrich/policy/p", "");
+    for node in 0..3 {
+        let r = c.call(node, "GET", "/_enrich/policy", "");
+        assert_eq!(r["policies"], json!([]), "node {node}");
+    }
+}

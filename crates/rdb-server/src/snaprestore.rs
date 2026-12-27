@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 /// Sections of the cluster-wide documents that `include_global_state` covers, besides the index templates and
 /// the persistent cluster settings.
-pub(crate) const GLOBAL_SECTIONS: [&str; 3] = ["pipelines", "ilm_policies", "scripts"];
+pub(crate) const GLOBAL_SECTIONS: [&str; 4] = ["pipelines", "ilm_policies", "scripts", crate::enrich::SECTION];
 /// Directory of the notes about restores under way.
 const NOTES: &str = "restoring";
 /// Bounds for metadata read from a repository (it is external data and may be corrupt or forged).
