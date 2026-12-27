@@ -719,7 +719,8 @@ pipelines included.
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
 Basic licence, have no endpoint here. making a `_transform`; the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` and making an `_inference` endpoint (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
-ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
+ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Bodies in YAML, CBOR and SMILE are
+refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `semantic_text` and `passthrough` types, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
 

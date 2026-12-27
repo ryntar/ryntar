@@ -45,6 +45,8 @@ made in Kibana (Stack Management, Security).
 | Index Management: indices, closing and opening them, data streams, index and component templates; index lifecycle policies, ingest pipelines | HTTP API; closing and opening in a browser |
 | saved objects: find, export, import, tags, spaces | HTTP API |
 | signing in, users, roles with privileges of Kibana and of indices, user profiles; what a role does not allow is not shown (403) | in a browser and by HTTP, as an administrator and as a user who may read one index; on three nodes too |
+| alerting rules with users: a rule runs with an API key of who made it, its action writes into an index; turning it off and on, a new key, deleting it | HTTP API, on 2026-12-27, as an administrator and as a user with `kibana_admin` and a role for two indices |
+| Stack Management, API keys: create, change, list with its filters, search, invalidate | the requests of the page, by HTTP |
 | the results of a background search belong to the user who sent it | another user gets 404 for them, on every node |
 | the task manager, the list of rules | tasks are claimed and run; at rest Kibana costs the server 1 to 2% of a core |
 
@@ -53,7 +55,7 @@ made in Kibana (Stack Management, Security).
 | part | why |
 |---|---|
 | `ENRICH`, `LOOKUP JOIN`, `CHANGE_POINT`, `CATEGORIZE` | not in the server's ES\|QL (400 with the reason, see "ES\|QL" in [compatibility.md](compatibility.md)) |
-| with users: API keys and tokens | answered as by an Elasticsearch where they are turned off. Kibana's alerting rules, Fleet and other parts that act for a user who is not there need them |
+| with users: tokens (`_security/oauth2/token`) | answered as by an Elasticsearch where they are turned off; signing in by SAML and the like needs them, signing in with a password does not |
 | with users: role mappings, SAML, OpenID Connect, Kerberos, service accounts, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
 | Streams | the `passthrough` type, failure stores, `normalize_for_stream`, `_streams/*/_enable` |
 | AI assistants, knowledge bases, migration of SIEM rules | the `semantic_text` type and `_inference` endpoints |
