@@ -38,6 +38,8 @@ curl -X POST 'localhost:9200/products/_doc?refresh=true' \
 curl 'localhost:9200/products/_search?q=title:shoes'
 ```
 
+Open `http://localhost:9200/_dashboard` in a browser to see how the server is doing: its load, nodes, indices and shards.
+
 Already have an application? Change the address in its Elasticsearch client (Go, Python, Java, JavaScript, PHP):
 
 ```python

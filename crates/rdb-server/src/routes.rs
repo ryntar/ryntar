@@ -25,6 +25,7 @@ const API_ROOTS: &[&str] = &[
     "_cluster",
     "_component_template",
     "_count",
+    "_dashboard",
     "_data_stream",
     "_enrich",
     "_field_caps",

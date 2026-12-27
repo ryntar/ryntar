@@ -2489,6 +2489,15 @@ impl Shard {
     }
 
     /// Whether a merge of the shard runs now (index stats: `merges.current`).
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    fn count_write(&self) {
+        self.written.fetch_add(1, Ordering::Relaxed);
+        rdb_common::metrics::METRICS.documents_written_total.inc();
+    }
+
     pub fn merging_now(&self) -> bool {
         self.merging.is_taken()
     }
@@ -2740,6 +2749,8 @@ pub struct Shard {
     merge_pause: Mutex<Option<std::time::Instant>>,
     /// After a merge there was no memory for: the most rows of the next ones, and until when.
     fewer: Mutex<Option<(u64, std::time::Instant)>>,
+    /// operations of clients on this primary since the index was opened
+    written: AtomicU64,
     snap: RwLock<Arc<ShardSnapshot>>,
 }
 
@@ -3663,6 +3674,7 @@ impl Index {
                 merging: rdb_common::sync::Turn::new(),
                 merge_pause: Mutex::new(None),
                 fewer: Mutex::new(None),
+                written: AtomicU64::new(0),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -5706,6 +5718,7 @@ impl Index {
         let version = version_of(prev.as_ref(), if_seq);
         let seq_no = w.next_seq;
         w.next_seq += 1;
+        self.shards[sh as usize].count_write();
         if let Some(IdEntry {
             loc: Some(Loc::Seg(s, r)),
             ..
@@ -5772,6 +5785,7 @@ impl Index {
         journal.map_or(Ok(()), |j| j.check())?;
         let seq_no = w.next_seq;
         w.next_seq += 1;
+        shard.count_write();
         match prev {
             Some(IdEntry { loc: Some(loc), .. }) => {
                 if let Loc::Seg(s, r) = loc {

@@ -162,12 +162,9 @@ impl Core {
             return self.sound(|| self.answer(req));
         }
         // (what this is and how it does is told at any time)
-        if let Some(n) = self
-            .api
-            .node
-            .get()
-            .filter(|_| !matches!(req.path.as_str(), "/" | "/_prometheus/metrics"))
-        {
+        if let Some(n) = self.api.node.get().filter(|_| {
+            !matches!(req.path.as_str(), "/" | "/_prometheus/metrics") && !crate::dashboard::is_early(&req.path)
+        }) {
             if let Err(e) = n.wait_joined() {
                 return http::refusal(&e);
             }
@@ -856,6 +853,9 @@ impl Server {
         if single {
             self.background()?;
         }
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("dashboard", move || crate::dashboard::watch(&server, &stop))?);
         // index lifecycle policies (in a cluster, the leader runs them)
         let (server, stop) = (self.core.api.clone(), self.stop.clone());
         self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);

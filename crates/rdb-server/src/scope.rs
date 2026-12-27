@@ -166,7 +166,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cluster", "health", ..] => Cluster(Role::Monitor),
         ["_cluster", "state", ..] => cluster,
         ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
-        ["_nodes", ..] | ["_license"] | ["_xpack"] => monitor,
+        ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
         ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
         ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
         ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,

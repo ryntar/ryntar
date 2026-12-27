@@ -53,6 +53,28 @@ pub fn observe(name: &'static str, labels: &[(&'static str, &str)], d: Duration)
     }
 }
 
+/// The sum of the counters `name` whose labels `which` picks.
+pub fn total(name: &str, which: impl Fn(&[(&'static str, String)]) -> bool) -> u64 {
+    let Ok(m) = reg().counters.read() else { return 0 };
+    let of = m.iter().filter(|((n, l), _)| *n == name && which(l));
+    of.map(|(_, c)| c.load(Ordering::Relaxed)).sum()
+}
+
+/// How often this node has searched each shard, wherever it is, and for how many seconds: (index, shard, times, seconds).
+pub fn shard_searches() -> Vec<(String, String, u64, f64)> {
+    let Ok(m) = reg().hists.read() else { return Vec::new() };
+    let mut out = Vec::new();
+    for ((name, l), h) in m.iter() {
+        if let ("search_shard_seconds", [(_, "query"), (_, index), (_, shard)]) =
+            (*name, &l.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()[..])
+        {
+            let (_, seconds, times) = h.snapshot();
+            out.push((index.to_string(), shard.to_string(), times, seconds));
+        }
+    }
+    out
+}
+
 /// Drops the series of an index that is gone.
 pub fn forget_index(index: &str) {
     let of = |k: &Key| k.1.iter().any(|(l, v)| *l == "index" && v == index);
@@ -170,6 +192,7 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
         ["_aliases"] | [.., "_alias"] | [.., "_alias", _] | [.., "_aliases"] => "aliases",
         [.., "_mapping"] | [.., "_settings"] | [.., "_mapping", _] => "mapping_settings",
         ["_prometheus", ..] => "metrics",
+        ["_dashboard", ..] => "dashboard",
         [i] if !i.starts_with('_') => "index_admin",
         _ => "other",
     }
@@ -228,7 +251,47 @@ pub fn disk_used() -> Option<u64> {
     Some(v)
 }
 
+/// The size of the disk with the data directory and what is free on it.
+pub fn disk_space() -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = DATA_DIR.lock().ok()?.clone()?;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a structure of plain numbers, for which zeros are a value.
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a path that ends with a zero and a structure of this function, both alive during the call.
+    if unsafe { libc::statvfs(dir.as_ptr(), &mut s) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)] // (32 bits on macOS)
+    let (all, free, unit) = (s.f_blocks as u64, s.f_bavail as u64, s.f_frsize as u64);
+    Some((all.saturating_mul(unit), free.saturating_mul(unit)))
+}
+
+/// Processor time the process has used.
+pub fn cpu_time() -> Duration {
+    // SAFETY: as above.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: a structure of this function, alive during the call.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let of =
+        |t: libc::timeval| Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64);
+    of(u.ru_utime) + of(u.ru_stime)
+}
+
+/// Resident memory of the process.
+#[cfg(target_os = "macos")]
+pub fn process_rss() -> Option<u64> {
+    // SAFETY: a structure of plain numbers, for which zeros are a value.
+    let mut t: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&t) as libc::c_int;
+    let to = std::ptr::from_mut(&mut t).cast();
+    // SAFETY: the system writes at most `size` bytes to the structure, which is alive during the call.
+    let got = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, to, size) };
+    (got == size).then_some(t.pti_resident_size)
+}
+
 /// Resident memory of the process (Linux: /proc/self/statm).
+#[cfg(not(target_os = "macos"))]
 pub fn process_rss() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = s.split_whitespace().nth(1)?.parse().ok()?;

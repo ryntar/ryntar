@@ -180,6 +180,7 @@ pub struct Server {
     unread: rdb_common::sync::Mutex<Vec<(Vec<String>, RawJson)>>,
     /// the indices have journals: set before the first one is there, on a single node
     pub journaled: std::sync::atomic::AtomicBool,
+    pub(crate) dashboard: crate::dashboard::State,
     /// this server, for work that goes on when the request is answered
     pub(crate) me: rdb_common::sync::OnceLock<rdb_common::sync::Weak<Server>>,
 }
@@ -1192,6 +1193,7 @@ impl Server {
             saved_changes: Default::default(),
             rollovers: Default::default(),
             unread: Default::default(),
+            dashboard: Default::default(),
             me: Default::default(),
             journaled: Default::default(),
         }
@@ -1983,6 +1985,7 @@ impl Server {
             (_, ["_template"]) => self.template_api(req, crate::templates::Kind::Legacy, None),
             (_, ["_template", name]) => self.template_api(req, crate::templates::Kind::Legacy, Some(name)),
             ("GET", ["_nodes", rest @ ..]) => crate::layout::nodes(self, req, rest),
+            ("GET", ["_dashboard", rest @ ..]) => crate::dashboard::route(self, req, rest),
             ("GET", [idx, "_ryntar", "termstats"]) => self.term_stats(req, idx),
             ("PUT", [idx]) => self.create_index(req, idx),
             ("DELETE", [idx]) => match crate::datastream::deletable(self, idx)? {

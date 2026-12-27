@@ -27,7 +27,7 @@ impl Member {
         self.addr.rsplit_once(':').map_or(self.addr.as_str(), |x| x.0)
     }
 
-    fn roles(&self) -> Vec<&'static str> {
+    pub(crate) fn roles(&self) -> Vec<&'static str> {
         let all = [("data", self.data), ("ingest", true), ("master", self.master)];
         all.into_iter().filter(|r| r.1).map(|r| r.0).collect()
     }
@@ -78,7 +78,7 @@ pub(crate) struct Layout {
 }
 
 /// The nodes of the cluster; a single node is one of its own.
-fn members(srv: &Server) -> Vec<Member> {
+pub(crate) fn members(srv: &Server) -> Vec<Member> {
     if let Some(n) = srv.node.get() {
         return crate::cluster::members(n);
     }
@@ -94,7 +94,7 @@ fn members(srv: &Server) -> Vec<Member> {
 }
 
 /// The elected master.
-fn elected(srv: &Server) -> Option<String> {
+pub(crate) fn elected(srv: &Server) -> Option<String> {
     match srv.node.get() {
         Some(n) => crate::cluster::leader_of(n),
         None => Some(crate::obs::node_id().into()),

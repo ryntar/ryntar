@@ -1682,15 +1682,23 @@ impl Node {
         self.applied.load(Ordering::SeqCst) >= self.sm.version()
     }
 
+    /// Whether [`Node::wait_joined`] would return at once.
+    pub(crate) fn has_joined(&self) -> bool {
+        self.joined.load(Ordering::Acquire) || self.wait_joined_for(Duration::ZERO).is_ok()
+    }
+
     /// Returns once this node has, for the first time since its start, all that the cluster had decided: the state on its
     /// disk is that of before, and until its catalog is made an index that exists is none it knows. (Elasticsearch opens
     /// its port only then.) From there on it answers with what it knows, also when it loses the others.
     pub(crate) fn wait_joined(&self) -> EsResult<()> {
-        const AT_MOST: Duration = Duration::from_secs(30);
+        self.wait_joined_for(Duration::from_secs(30))
+    }
+
+    fn wait_joined_for(&self, time: Duration) -> EsResult<()> {
         if self.joined.load(Ordering::Acquire) {
             return Ok(());
         }
-        let end = Instant::now() + AT_MOST;
+        let end = Instant::now() + time;
         // the version of the state that has it all, once it is here
         let mut all = None;
         loop {
@@ -4377,6 +4385,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
         ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
         ("GET", ["_internal", "node", "info"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Info)),
+        ("GET", ["_internal", "node", "dashboard"]) => ok(crate::dashboard::tell(&n.server, req)),
         ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
@@ -5424,11 +5433,21 @@ pub(crate) fn members(n: &Node) -> Vec<crate::layout::Member> {
         .collect()
 }
 
+/// The nodes the cluster knows and that do not answer it.
+pub(crate) fn away(n: &Node) -> Vec<String> {
+    let s = n.sm.get();
+    s.nodes
+        .iter()
+        .filter(|(_, x)| !x.alive)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// The elected master, which a node that is none asks the masters for.
 pub(crate) fn leader_of(n: &Node) -> Option<String> {
     n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            let v = ask_node(n, a, "/_internal/raft/status").ok()?;
+            let v = ask_node_for(n, a, "/_internal/raft/status", Duration::from_secs(3)).ok()?;
             v["leader"].as_str().map(String::from)
         })
     })
@@ -5436,8 +5455,13 @@ pub(crate) fn leader_of(n: &Node) -> Option<String> {
 
 /// A GET of the internal protocol; a node that does not answer soon is one that failed.
 pub(crate) fn ask_node(n: &Node, addr: &str, path: &str) -> EsResult<J> {
+    ask_node_for(n, addr, path, Duration::from_secs(10))
+}
+
+/// [`ask_node`], for so long.
+pub(crate) fn ask_node_for(n: &Node, addr: &str, path: &str, time: Duration) -> EsResult<J> {
     let r = n.internal_get(&crate::tls::peer_url(addr, path));
-    answer_of(addr, r.timeout(Duration::from_secs(10)).call())
+    answer_of(addr, r.timeout(time).call())
 }
 
 /// Where the copies of these indices are, with the numbers of their shards when they are asked for.

@@ -181,6 +181,9 @@ A Prometheus that finds the pods by their annotations sends no credentials: give
 
 or, with the Prometheus Operator, `metrics.serviceMonitor=true` and `metrics.existingSecret` of the Helm chart.
 
+`/_dashboard` requires the `monitor` role as well. The browser asks for the name and the password by itself. The page shows
+the names of the indices and nodes, numbers and what is running, no documents and no queries, and it changes nothing.
+
 ### Calls from web pages
 
 A browser sends requests to `localhost` for any page that asks it to. `/_mcp`, `/_kv` and `/_queue` therefore refuse

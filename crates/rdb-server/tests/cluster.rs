@@ -321,6 +321,61 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
 
 /// Requests that are answered from documents see those of every node.
 #[test]
+fn the_dashboard_shows_the_cluster_on_every_node() {
+    let mut c = Cluster::start("dashboard");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":1}}"#;
+    c.call(0, "PUT", "/d", m);
+    let docs: String = (0..60)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{}}\n"))
+        .collect();
+    let r = c.call(1, "POST", "/d/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let len = |v: &J| v.as_array().map_or(0, |l| l.len());
+    for n in 0..3 {
+        let v = c.call(n, "GET", "/_dashboard/nodes", "");
+        let nodes = v["nodes"].as_array().expect("nodes");
+        assert_eq!(
+            (nodes.len(), &v["joined"], len(&v["away"])),
+            (3, &json!(true), 0),
+            "{v}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .all(|n| n["error"].is_null() && n["cores"].as_u64() > Some(0)),
+            "{v}"
+        );
+        assert_eq!(nodes.iter().filter(|n| n["elected"] == json!(true)).count(), 1, "{v}");
+        let v = c.call(n, "GET", "/_dashboard/indices", "");
+        let shards = v["indices"][0]["shards"].as_array().expect("shards");
+        let sum = |k: &str| shards.iter().filter_map(|s| s[k].as_u64()).sum::<u64>();
+        assert_eq!((shards.len(), sum("docs"), sum("written")), (6, 60, 60), "{v}");
+        assert!(shards.iter().all(|s| len(&s["copies"]) == 2), "{v}");
+    }
+    c.nodes[2].kill().expect("kill");
+    let _ = c.nodes[2].wait();
+    // it is told at every moment, whether the cluster has noticed or not
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let asked = Instant::now();
+        let v = c.call(0, "GET", "/_dashboard/nodes", "");
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+        let silent = v["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["id"] == json!("n2") && !n["error"].is_null());
+        let away = v["away"] == json!(["n2"]);
+        assert!(silent || away, "{v}");
+        if away {
+            break;
+        }
+        assert!(Instant::now() < end, "{v}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
 fn every_node_sees_the_documents_of_all() {
     let c = Cluster::start("reads");
     let a = c.filtered("r");

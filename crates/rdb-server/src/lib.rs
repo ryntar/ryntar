@@ -80,6 +80,7 @@ mod cjkfilters;
 mod client_tests;
 mod cluster;
 mod col;
+mod dashboard;
 mod datastream;
 mod datefmt;
 mod datemath;

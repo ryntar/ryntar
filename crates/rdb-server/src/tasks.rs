@@ -119,6 +119,14 @@ fn describe(name: &str, id: u64, t: &Task) -> J {
     })
 }
 
+/// What runs now and for how many seconds (without the descriptions, which may name what a query looks for).
+pub(crate) fn running_now() -> Vec<J> {
+    let Ok(tasks) = lock() else { return Vec::new() };
+    let of = tasks.values().filter(|t| matches!(t.state, State::Running));
+    of.map(|t| json!({"action": t.action, "seconds": t.started.elapsed().as_secs()}))
+        .collect()
+}
+
 /// `GET /_tasks/{id}`; `wait_for_completion=true`: once it is done, at most for `timeout`.
 pub fn get(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
     let malformed = || EsError::illegal(format!("malformed task id {id}"));

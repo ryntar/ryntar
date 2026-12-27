@@ -445,6 +445,10 @@ pub(crate) fn check_cluster_secret(secret: Option<&str>, cluster: bool) -> Resul
             "the cluster secret must be at least {} characters",
             auth::MIN_CLUSTER_SECRET
         ))),
+        // (it goes into a header; with a line break in it no node would hear another, and none would say why)
+        Some(s) if s.contains(|c: char| c.is_control() && c != '\t') => {
+            Err(Error::Config("the cluster secret must be a single line".into()))
+        }
         None if cluster => Err(Error::Config(
             "cluster mode requires a cluster secret shared by all nodes: set RYNTAR_CLUSTER_SECRET_FILE \
              (or --cluster-secret-file, or RYNTAR_CLUSTER_SECRET); node-to-node endpoints are \
@@ -775,6 +779,13 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_cluster_secret_is_one_line() {
+        let check = |s| check_cluster_secret(Some(s), true).is_ok();
+        assert!(check("0123456789abcdef") && check("a pass phrase of words") && check("пароль кластера"));
+        assert!(!check("0123456789abcdef\n0123456789abcdef") && !check("short"));
     }
 
     #[test]
