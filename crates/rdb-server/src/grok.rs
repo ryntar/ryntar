@@ -7,6 +7,7 @@
 use rdb_common::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::collections::HashMap;
 
+use crate::error::{EsError, EsResult};
 use regex::Regex;
 use serde_json::{json, Value as J};
 
@@ -158,12 +159,17 @@ fn expand(
         out.push_str(&rest[..i]);
         let after = &rest[i + 2..];
         let Some(end) = after.find('}') else {
-            out.push_str(&rest[i..]);
+            out.push_str("%\\{");
+            out.push_str(after);
             rest = "";
             break;
         };
         let spec = &after[..end];
         rest = &after[end + 1..];
+        if !is_name(spec.split(':').next().unwrap_or_default()) {
+            out.push_str(&format!("%\\{{{}\\}}", regex::escape(spec)));
+            continue;
+        }
         let mut parts = spec.splitn(3, ':');
         let name = parts.next().unwrap_or_default();
         let field = parts.next();
@@ -174,12 +180,10 @@ fn expand(
             .or_else(|| library().get(name).copied())
             .ok_or_else(|| format!("Unable to find pattern [{name}] in Grok's pattern dictionary"))?;
         if stack.iter().any(|s| s == name) {
-            return Err(format!("circular reference in pattern [{name}][{}]", stack.join("=>")));
+            return Err(format!("circular reference detected: {}->{name}", stack.join("->")));
         }
         if stack.len() >= MAX_DEPTH {
-            return Err(format!(
-                "grok patterns are nested deeper than the limit of [{MAX_DEPTH}]"
-            ));
+            return Err(too_deep());
         }
         stack.push(name.to_string());
         let inner = expand(body, custom, captures, stack)?;
@@ -205,6 +209,67 @@ fn expand(
     out.push_str(rest);
     // regular named groups `(?<name>...)` capture too
     Ok(out)
+}
+
+/// Whether this may be the name of a pattern: other text between `%{` and `}` stands for itself.
+fn is_name(s: &str) -> bool {
+    // (the class `[A-z0-9]` of Elasticsearch, with what lies between the two alphabets)
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'z').contains(&b))
+}
+
+/// The names of the patterns a pattern refers to.
+fn names(pattern: &str) -> impl Iterator<Item = &str> {
+    let specs = pattern.split("%{").skip(1).filter_map(|p| Some(p.split_once('}')?.0));
+    specs.map(|s| s.split(':').next().unwrap_or(s)).filter(|n| is_name(n))
+}
+
+/// Whether the definitions are texts, and none leads back to itself, whether it is used or not.
+fn check_definitions(defs: &serde_json::Map<String, J>) -> Result<(), String> {
+    if let Some(v) = defs.values().find(|v| !v.is_string()) {
+        return Err(no_text(
+            v,
+            "Cannot invoke \"String.indexOf(String)\" because \"pattern\" is null",
+        ));
+    }
+    let of = |n: &str| defs.get(n).and_then(|v| v.as_str());
+    let mut done = std::collections::HashSet::new();
+    for first in defs.keys() {
+        // the way down: each name with those it refers to that were not looked at
+        let mut way = vec![(first.as_str(), names(of(first).unwrap_or_default()))];
+        while let Some((name, left)) = way.last_mut() {
+            let name = *name;
+            let Some(next) = left.find(|n| !done.contains(*n)) else {
+                done.insert(name);
+                way.pop();
+                continue;
+            };
+            if way.iter().any(|w| w.0 == next) {
+                let mut all: Vec<&str> = way.iter().map(|w| w.0).take(MAX_DEPTH).collect();
+                all.push(next);
+                return Err(format!("circular reference detected: {}", all.join("->")));
+            }
+            if way.len() > MAX_DEPTH {
+                return Err(too_deep());
+            }
+            if let Some(body) = of(next) {
+                way.push((next, names(body)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn too_deep() -> String {
+    format!("grok patterns are nested deeper than the limit of [{MAX_DEPTH}]")
+}
+
+/// What Java says of a value where a text has to be.
+fn no_text(v: &J, null: &str) -> String {
+    if v.is_null() {
+        return null.into();
+    }
+    let is = crate::ingest::type_name(v);
+    format!("class {is} cannot be cast to class java.lang.String ({is} and java.lang.String are in module java.base of loader 'bootstrap')")
 }
 
 static COMPILED: LazyLock<Mutex<crate::util::Compiled<Arc<Grok>>>> = LazyLock::new(Default::default);
@@ -263,9 +328,73 @@ impl Grok {
         Ok(g)
     }
 
+    /// The `patterns` of a processor with its `pattern_definitions`, in their order; the error is what is wrong with them.
+    pub fn list(cfg: &J) -> EsResult<Vec<Arc<Grok>>> {
+        let wrong = |of: &str, why: &str| {
+            let mut e = EsError::new(400, "parse_exception", format!("[{of}] {why}"));
+            e.extra.push(("property_name".into(), of.into()));
+            e
+        };
+        let list = cfg.get("patterns").and_then(|p| p.as_array()).filter(|l| !l.is_empty());
+        let list = list.ok_or_else(|| wrong("patterns", "List of patterns must not be empty"))?;
+        let none = serde_json::Map::new();
+        let defs = match cfg.get("pattern_definitions") {
+            None | Some(J::Null) => &none,
+            Some(J::Object(o)) => o,
+            Some(v) => {
+                let is = crate::ingest::type_name(v);
+                let why = format!("property isn't a map, but of type [{is}]");
+                return Err(wrong("pattern_definitions", &why));
+            }
+        };
+        let all = || {
+            check_definitions(defs)?;
+            let custom = crate::ingest::grok_definitions(cfg);
+            let of = |p: &J| match p.as_str() {
+                Some(p) => Grok::compile(p, &custom),
+                None => Err(no_text(
+                    p,
+                    "Cannot invoke \"String.getBytes(java.nio.charset.Charset)\" because \"grokPattern\" is null",
+                )),
+            };
+            list.iter().map(of).collect::<Result<_, _>>()
+        };
+        all().map_err(|why: String| {
+            let shown = crate::mustache::text_of(cfg.get("patterns").unwrap_or(&J::Null));
+            wrong("patterns", &format!("Invalid regex pattern found in: {shown}. {why}"))
+        })
+    }
+
     /// The fields the pattern gives, with the types it names.
     pub fn fields(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
         self.captures.iter().map(|c| (c.field.as_str(), c.typ.as_deref()))
+    }
+
+    /// The field of the first group with a name.
+    pub fn first_name(&self) -> Option<&str> {
+        let group = self.re.first_name()?;
+        self.captures
+            .iter()
+            .find(|c| c.group == group)
+            .map(|c| c.field.as_str())
+    }
+
+    /// Calls `f` with the beginning and the end of every match, one after another as Elasticsearch looks for them: after
+    /// an empty one from the next character on, and not from the end of the text.
+    pub fn each(&self, text: &str, mut f: impl FnMut(usize, usize) -> EsResult<()>) -> EsResult<()> {
+        let re = self.re.get();
+        let mut from = 0;
+        while let Some(m) = re.find_at(text, from) {
+            f(m.start(), m.end())?;
+            from = match m.end() > from {
+                true => m.end(),
+                false => from + text[from..].chars().next().map_or(1, char::len_utf8),
+            };
+            if from >= text.len() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The texts a match of `text` sets, each with its field and type, in capture order; `None` when it does not match.
@@ -357,5 +486,49 @@ mod tests {
         for (name, _) in super::LIBRARY {
             assert!(Grok::compile(&format!("%{{{name}}}"), &none).is_ok(), "{name}");
         }
+    }
+
+    /// (as Elasticsearch 9.5.7 says it)
+    #[test]
+    fn patterns_and_definitions_are_checked() {
+        use serde_json::json;
+        let why = |patterns: super::J, defs: super::J| {
+            Grok::list(&json!({"patterns": patterns, "pattern_definitions": defs}))
+                .err()
+                .map(|e| e.reason)
+        };
+        let ok = json!(["%{IP:a}"]);
+        for defs in [json!(null), json!({}), json!({"A": "%{B:b} %{IP:c}", "B": "b"})] {
+            assert_eq!(why(ok.clone(), defs), None);
+        }
+        for (defs, want) in [
+            (
+                json!([]),
+                "[pattern_definitions] property isn't a map, but of type [java.util.ArrayList]",
+            ),
+            // (one that is not used counts too)
+            (
+                json!({"A": "%{B}", "B": "x%{A:f}"}),
+                "[patterns] Invalid regex pattern found in: [%{IP:a}]. circular reference detected: A->B->A",
+            ),
+        ] {
+            assert_eq!(why(ok.clone(), defs).as_deref(), Some(want));
+        }
+        assert!(why(ok, json!({"A": 1}))
+            .unwrap()
+            .contains("class java.lang.Integer cannot be cast"));
+        assert_eq!(
+            why(json!([]), json!(null)).unwrap(),
+            "[patterns] List of patterns must not be empty"
+        );
+        // what is not a name is text
+        let none = Default::default();
+        for text in ["%{}", "%{:b}", "%{A B:b}"] {
+            let g = Grok::compile(&format!("^{text} %{{INT:n}}$"), &none);
+            let g = g.unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(g.captures(&format!("{text} 5")).unwrap()[0].1, "5", "{text}");
+        }
+        let g = Grok::compile("^%{INT:n} %{IP:a$", &none).unwrap();
+        assert!(g.captures("5 %{IP:a").is_some());
     }
 }

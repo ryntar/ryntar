@@ -693,7 +693,7 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `enrich`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
@@ -751,7 +751,15 @@ errors, and in this:
 * A null in a list to match is an error 500 in both; which of its two texts Elasticsearch gives changes from call to call.
 * A policy whose `indices` is an empty text is 404, not 403.
 
-Not implemented (a pipeline that uses one is refused): `redact`, `inference`, `attachment`, `circle`, `geo_grid`, `cef`,
+### redact
+
+All options; the patterns are those of `grok`. Elasticsearch needs a paid licence for it, so it follows the public
+documentation and **was not compared** with a running one; the errors of its configuration were (585 cases; the words
+about a bad regular expression differ). `skip_if_unlicensed` is accepted and changes nothing: there is no licence to miss
+here. Where matches overlap or touch they become one, with the name of the longest. A pattern without a name
+(`%{IP}` instead of `%{IP:CLIENT}`) is an error for a document in which it finds something.
+
+Not implemented (a pipeline that uses one is refused): `inference`, `attachment`, `circle`, `geo_grid`, `cef`,
 `set_security_user`. Processors may be nested 100 deep, called pipelines included.
 
 ## Not served

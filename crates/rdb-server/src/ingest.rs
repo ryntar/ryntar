@@ -1788,6 +1788,32 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 set(doc, "_ingest._grok_match_index", J::String(i.to_string()))?;
             }
         }
+        "redact" => {
+            let field = need_str(kind, cfg, "field")?;
+            let v = match get(doc, field) {
+                None | Some(J::Null) if flag(cfg, "ignore_missing", true) => return Ok(Step::Next),
+                None | Some(J::Null) => return Err(failed(format!("field [{field}] is null or missing"))),
+                Some(v) => v,
+            };
+            let J::String(value) = v else {
+                return Err(failed(format!(
+                    "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+                    type_name(v)
+                )));
+            };
+            let patterns = crate::grok::Grok::list(cfg)?;
+            let around = (
+                opt_str(cfg, "prefix").unwrap_or("<"),
+                opt_str(cfg, "suffix").unwrap_or(">"),
+            );
+            let new = crate::redact::redact(value, &patterns, around, || on_time(cx.run.until))?;
+            if let Some(new) = new.filter(|n| n != value) {
+                set(doc, field, J::String(new))?;
+                if flag(cfg, "trace_redact", false) {
+                    set(doc, "_ingest._redact", json!({"_is_redacted": true}))?;
+                }
+            }
+        }
         "uri_parts" => {
             let field = need_str(kind, cfg, "field")?;
             let Some(v) = read(doc, field, ignore_missing)? else {
@@ -2531,7 +2557,7 @@ fn fp_digest(method: &str, data: &[u8]) -> EsResult<Vec<u8>> {
     })
 }
 
-fn grok_definitions(cfg: &J) -> std::collections::HashMap<String, String> {
+pub fn grok_definitions(cfg: &J) -> std::collections::HashMap<String, String> {
     cfg.get("pattern_definitions")
         .and_then(|d| d.as_object())
         .map(|o| o.iter().map(|(k, v)| (k.clone(), text(v))).collect())
@@ -2757,7 +2783,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 "fail" => &["message"],
                 "pipeline" => &["name"],
                 "foreach" => &["field", "processor"],
-                "grok" => &["field", "patterns"],
+                "grok" | "redact" => &["field", "patterns"],
                 "uri_parts" => &["field"],
                 "fingerprint" => &["fields"],
                 "registered_domain" | "user_agent" | "geoip" | "ip_location" => &["field"],
@@ -2768,6 +2794,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 if matches!(
                     kind.as_str(),
                     "grok"
+                        | "redact"
                         | "fingerprint"
                         | "registered_domain"
                         | "date_index_name"
@@ -2825,27 +2852,6 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                     if !n.is_some_and(|n| (0..=65535).contains(&n)) {
                         let mut e = bad("[seed] must be a value between 0 and 65535");
                         e.extra.push(("property_name".into(), J::String("seed".into())));
-                        return Err(e.with_processor(kind));
-                    }
-                }
-            }
-            if kind == "grok" {
-                let custom = grok_definitions(cfg);
-                let patterns = cfg
-                    .get("patterns")
-                    .and_then(|p| p.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if patterns.is_empty() {
-                    let mut e = bad("[patterns] List of patterns must not be empty");
-                    e.extra.push(("property_name".into(), J::String("patterns".into())));
-                    return Err(e.with_processor(kind));
-                }
-                for p in &patterns {
-                    let p = p.as_str().unwrap_or_default();
-                    if let Err(why) = crate::grok::Grok::compile(p, &custom) {
-                        let mut e = bad(format!("[patterns] Invalid regex pattern found in: [{p}]. {why}"));
-                        e.extra.push(("property_name".into(), J::String("patterns".into())));
                         return Err(e.with_processor(kind));
                     }
                 }

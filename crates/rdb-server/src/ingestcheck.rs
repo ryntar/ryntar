@@ -94,6 +94,16 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "ignore_missing",
             "ecs_compatibility",
         ],
+        "redact" => &[
+            "field",
+            "patterns",
+            "pattern_definitions",
+            "prefix",
+            "suffix",
+            "ignore_missing",
+            "skip_if_unlicensed",
+            "trace_redact",
+        ],
         "uri_parts" => &[
             "field",
             "target_field",
@@ -165,7 +175,9 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
     })
 }
 
-const FLAGS: [&str; 19] = [
+const FLAGS: [&str; 21] = [
+    "skip_if_unlicensed",
+    "trace_redact",
     "ignore_missing",
     "ignore_failure",
     "override",
@@ -198,7 +210,8 @@ const LISTS: [&str; 7] = [
 ];
 
 /// Values that are texts wherever they stand (a number is taken for none of them).
-const TEXTS: [&str; 36] = [
+const TEXTS: [&str; 37] = [
+    "suffix",
     "field",
     "target_field",
     "copy_from",
@@ -322,7 +335,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             let is = crate::ingest::type_name(v);
             return Err(wrong(k, format!("property isn't {expected}, but of type [{is}]")));
         }
-        if LISTS.contains(&k) && v.as_array().is_some_and(|a| a.iter().any(|x| !x.is_string())) {
+        if LISTS.contains(&k) && k != "patterns" && v.as_array().is_some_and(|a| a.iter().any(|x| !x.is_string())) {
             return Err(wrong(k, "property is a list of strings"));
         }
         if k == "on_failure" && v.as_array().is_some_and(|a| a.is_empty()) {
@@ -455,6 +468,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
             if let Some(m) = text("ecs_compatibility").filter(|m| !matches!(*m, "disabled" | "v1")) {
                 return Err(wrong("ecs_compatibility", format!("unsupported mode '{m}'")));
             }
+            crate::grok::Grok::list(cfg)?;
         }
         "date" | "date_index_name" => {
             let zone = text("timezone").filter(|z| !(kind == "date" && z.contains("{{")));
@@ -475,6 +489,9 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         }
         "geoip" | "ip_location" => {
             crate::iploc::lookup(kind, cfg)?;
+        }
+        "redact" => {
+            crate::grok::Grok::list(cfg)?;
         }
         "user_agent" => {
             crate::uagent::parser(text("regex_file")).map_err(|mut e| {

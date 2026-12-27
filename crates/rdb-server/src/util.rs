@@ -796,6 +796,11 @@ impl Borrowed<'_> {
         search(|| self.re().captures_at(text, from))
     }
 
+    /// The first match that begins at byte `from` or later.
+    pub fn find_at<'t>(&self, text: &'t str, from: usize) -> Option<regex::Match<'t>> {
+        search(|| self.re().find_at(text, from))
+    }
+
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
         Searches::new(move || self.re().find_iter(text))
     }
@@ -878,6 +883,11 @@ impl Groups {
             })
         });
         Borrowed { of: self, re }
+    }
+
+    /// The name of the first group that has one.
+    pub fn first_name(&self) -> Option<&str> {
+        self.re.capture_names().flatten().next()
     }
 
     /// Whether the replacement may name the group.

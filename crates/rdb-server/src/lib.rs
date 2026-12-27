@@ -188,6 +188,7 @@ mod query;
 mod querystring;
 mod raft;
 mod ranges;
+mod redact;
 #[cfg(test)]
 mod regress;
 mod retrievers;
