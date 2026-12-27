@@ -94,8 +94,7 @@ pub(crate) fn activate(srv: &Server, req: &Request) -> EsResult<J> {
     }
     let need = |k: &str| text(k).ok_or_else(|| validation(&format!("[{k}] is required for grant_type [password]")));
     let (name, password) = (need("username")?, need("password")?);
-    let users = |n: &[u8], s: &[u8]| rights::sign_in(srv, n, s);
-    if auth::signed_in(name.as_bytes(), password.as_bytes(), users).is_none() {
+    if auth::signed_in(name.as_bytes(), password.as_bytes(), srv).is_none() {
         let why =
             format!("unable to authenticate user [{name}] for action [cluster:admin/xpack/security/profile/activate]");
         return Err(auth::unauthenticated(&why));

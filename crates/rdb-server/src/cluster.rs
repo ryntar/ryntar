@@ -7474,7 +7474,7 @@ impl Drop for Pinned<'_> {
 fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<'_>> {
     let scroll = scroll.then(|| Scroll {
         id: util::new_id(),
-        owner: crate::scope::caller().map(String::from),
+        owner: crate::scope::owner().map(|o| o.to_string()),
     });
     let mut out = Pinned {
         node: n,
@@ -7833,7 +7833,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
 
 /// Closes the scrolls of the caller on every node. (On one of 1.3.2 they stay until they expire.)
 fn close_all_scrolls(n: &Node) -> usize {
-    let what = json!({"scrolls": true, "owner": crate::scope::caller()});
+    let what = json!({"scrolls": true, "owner": crate::scope::owner().as_deref()});
     let state = n.sm.get();
     let nodes = state.nodes.values().filter(|x| x.alive && x.data).map(|x| &x.addr);
     let close = |addr: &String| n.post(addr, "/_internal/ctx/close", &what);

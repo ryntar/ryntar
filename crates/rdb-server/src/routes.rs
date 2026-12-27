@@ -3,7 +3,7 @@
 //! What a route may be is decided when it is registered, from its pattern alone: the paths the API serves are told
 //! apart by their first two segments ([`API_ROOTS`], `/{index}`, `/{index}/_endpoint`), so a pattern outside them
 //! never takes a request away from the API, whatever indices exist.
-use crate::auth::{self, Credential, Role};
+use crate::auth::{self, Caller, Role};
 use crate::embed::Core;
 use crate::http;
 use crate::settings::Error;
@@ -316,7 +316,7 @@ impl Request<'_> {
     }
     /// The name of the client's credential; `None` when the server runs without authentication.
     pub fn user(&self) -> Option<&str> {
-        self.db.caller.map(|c| c.name.as_str())
+        self.db.caller.as_ref().map(|c| c.name.as_str())
     }
     /// The database with the permissions of the client that sent this request.
     pub fn database(&self) -> &Database {
@@ -435,12 +435,12 @@ pub fn encode_segment(s: &str) -> String {
 pub struct Database {
     core: Arc<Core>,
     /// `None`: authentication is off, or the program's own handle
-    caller: Option<&'static Credential>,
+    caller: Option<Arc<Caller>>,
     role: Role,
 }
 
 impl Database {
-    pub(crate) fn new(core: Arc<Core>, caller: Option<&'static Credential>, role: Role) -> Database {
+    pub(crate) fn new(core: Arc<Core>, caller: Option<Arc<Caller>>, role: Role) -> Database {
         Database { core, caller, role }
     }
 
@@ -468,13 +468,13 @@ impl Database {
             Ok(req) => req,
             Err(e) => return Response::from_http(http::refusal(&e)),
         };
-        let name = self.caller.map_or("embedding program", |c| c.name.as_str());
-        let by_index = self.caller.is_some_and(Credential::limited);
+        let name = self.caller.as_ref().map_or("embedding program", |c| c.name.as_str());
+        let by_index = self.caller.as_ref().is_some_and(|c| c.limited());
         if let Some(denied) = auth::check_internal(&req, name, self.role, by_index) {
             return Response::from_http(denied);
         }
         // (the thread may be one the program made, or be in a request of another client)
-        let _scope = crate::scope::enter(self.caller);
+        let _scope = crate::scope::enter(self.caller.clone());
         Response::from_http(self.core.execute(&req))
     }
 }

@@ -1,5 +1,5 @@
 //! A server inside a process: start, the handling of a request from authentication to the slow log, shutdown.
-use crate::auth::{self, Credential, Role};
+use crate::auth::{self, Caller, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
@@ -177,12 +177,7 @@ impl Core {
     }
 
     /// Who asks, where that has to be known; the refusal of who may not.
-    fn caller(
-        &self,
-        req: &http::Request,
-        own: &Found<'_>,
-        mcp: bool,
-    ) -> Result<Option<&'static Credential>, http::Response> {
+    fn caller(&self, req: &http::Request, own: &Found<'_>, mcp: bool) -> Result<Option<Arc<Caller>>, http::Response> {
         let need = match own {
             Found::Route(r, _) => Some(r.role),
             // (the kv module checks the role of each operation itself)
@@ -191,7 +186,7 @@ impl Core {
             Found::Nothing if mcp => Some(Role::None),
             _ => None,
         };
-        auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)).inspect_err(|denied| {
+        auth::check(req, need, &*self.api).inspect_err(|denied| {
             obs::count(
                 "http_requests_total",
                 &[("endpoint", "denied"), ("status", &denied.status.to_string())],
@@ -255,7 +250,7 @@ impl Core {
             Err(denied) => return denied,
         };
         if matches!(own, Found::Nothing) {
-            if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
+            if let Some(r) = crate::kvglue::http(self, req, caller.as_ref().map_or(Role::Admin, |c| c.role)) {
                 return r;
             }
         }
@@ -294,12 +289,12 @@ impl Core {
         }
         obs::set_current(trace.clone());
         let traced = Untraced;
-        let _scope = crate::scope::enter(caller);
+        let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
             Found::Nothing => self.api.handle(req),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
-                let role = caller.map_or(Role::Admin, |c: &'static Credential| c.role);
+                let role = caller.as_ref().map_or(Role::Admin, |c| c.role);
                 // (code of the program: nothing is thrown through it. Its requests to the server may end)
                 crate::memgov::unstoppable(|| route.call(req, &path, Database::new(self.clone(), caller, role)))
             }
@@ -477,10 +472,7 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
         }
     }
     let open = credentials.is_empty();
-    auth::init(auth::Auth {
-        cluster_secret: cfg.cluster_secret.take(),
-        credentials,
-    });
+    auth::init(auth::Auth::new(cfg.cluster_secret.take(), credentials));
     let addr = cfg.http_addr.as_str();
     let loopback = addr
         .rsplit_once(':')
@@ -731,10 +723,10 @@ impl Server {
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
         // below `read` the endpoints decide, as for a client with such a role
-        static LOW: rdb_common::sync::LazyLock<[Credential; 2]> = rdb_common::sync::LazyLock::new(|| {
-            [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
+        static LOW: rdb_common::sync::LazyLock<[Arc<Caller>; 2]> = rdb_common::sync::LazyLock::new(|| {
+            [Role::None, Role::Monitor].map(|r| Arc::new(Caller::user(Credential::new("embedding program", "", r))))
         });
-        let caller = LOW.iter().find(|c| c.role == role);
+        let caller = LOW.iter().find(|c| c.role == role).cloned();
         Database::new(self.core.clone(), caller, role)
     }
 

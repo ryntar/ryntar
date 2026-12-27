@@ -43,7 +43,7 @@ fn only_reading_the_own_privileges_is_open() {
 #[test]
 fn an_encoded_slash_in_a_name_stays_in_the_name() {
     let s = crate::oracle::server();
-    let reader: &'static Credential = Box::leak(Box::new(Credential::new("r", "x", Role::Read)));
+    let reader = std::sync::Arc::new(crate::auth::Caller::user(Credential::new("r", "x", Role::Read)));
     let entered = crate::scope::enter(Some(reader));
     for (line, body) in [
         ("POST /x%2F_doc%2F1%3F/_terms_enum", r#"{"field":"k","string":"T"}"#),

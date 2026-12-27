@@ -67,6 +67,7 @@ mod analysis_files;
 #[cfg(test)]
 mod anatests;
 mod api;
+mod apikeys;
 mod appprivs;
 mod asyncs;
 mod auth;

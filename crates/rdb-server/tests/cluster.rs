@@ -1827,6 +1827,49 @@ fn users_sign_in_to_an_application_on_every_node() {
     let _ = std::fs::remove_file(file);
 }
 
+/// An API key made on one node is good on every other, and of no use on any once it is invalidated.
+#[test]
+fn api_keys_are_those_of_the_cluster() {
+    let file = std::env::temp_dir().join(format!("ryntar-keys-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_as("keys", true, &args, Some(ROOT));
+    c.call(0, "PUT", "/a/_doc/1?refresh=true", r#"{"x":1}"#);
+    c.call(0, "PUT", "/b/_doc/1?refresh=true", r#"{"x":1}"#);
+    let body = r#"{"name":"k","role_descriptors":{"r":{"indices":[{"names":["a"],"privileges":["read"]}]}}}"#;
+    let made = c.call(0, "POST", "/_security/api_key", body);
+    let key: &'static str = format!("ApiKey {}", made["encoded"].as_str().unwrap()).leak();
+    let until = |c: &Cluster, node: usize, path: &str, want: u16| {
+        let t0 = Instant::now();
+        loop {
+            // (a node may be behind the others for a moment)
+            let (status, r) = c.try_call(node, "GET", path, "").unwrap();
+            if status == want {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{node} {path}: {status} {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    c.auth = Some(key);
+    for n in 0..3 {
+        until(&c, n, "/a/_search", 200);
+        assert_eq!(c.try_call(n, "GET", "/b/_search", "").unwrap().0, 403);
+        assert_eq!(c.try_call(n, "PUT", "/a/_doc/2", "{}").unwrap().0, 403);
+    }
+    c.auth = Some(ROOT);
+    let r = c.call(2, "DELETE", "/_security/api_key", r#"{"name":"k"}"#);
+    assert_eq!(r["invalidated_api_keys"], json!([made["id"]]));
+    let state = c.call(1, "GET", "/_cluster/state", "").to_string();
+    assert!(!state.contains("security_"));
+    c.auth = Some(key);
+    for n in 0..3 {
+        until(&c, n, "/a/_search", 401);
+    }
+    let _ = std::fs::remove_file(file);
+}
+
 /// The nodes of a cluster whose clients have credentials follow each other all the same.
 #[test]
 fn kv_replicas_follow_where_clients_sign_in() {

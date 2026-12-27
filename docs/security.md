@@ -160,8 +160,35 @@ Without client authentication these paths do not exist.
   at most 1 MB.
 * An asynchronous search and its result belong to the user who sent it; for another they do not exist (404).
 * Refused: field and document level security, index names given as regular expressions, realms other than these users.
-  API keys and tokens are answered as by an Elasticsearch where they are turned off. `run_as` is kept with a role and
-  has no effect.
+  Tokens (`_security/oauth2/token`) are answered as by an Elasticsearch where they are turned off. `run_as` is kept with
+  a role and has no effect.
+
+### API keys
+
+A program can have a credential of its own instead of the password of a user: `POST /_security/api_key` makes a key, and
+the program sends `Authorization: ApiKey <encoded>`. The requests are those of Elasticsearch: `_security/api_key`
+(`POST`, `PUT`, `GET`, `DELETE`), `_security/api_key/{id}` (`PUT`), `_bulk_update`, `grant`, `clone`, `{ids}/_clear_cache`
+and `_security/_query/api_key`.
+
+```json
+POST /_security/api_key
+{"name": "shop", "expiration": "90d",
+ "role_descriptors": {"shop": {"indices": [{"names": ["products*"], "privileges": ["read"]}]}}}
+```
+
+* A key may do what both its `role_descriptors` and its owner may, as the owner was when the key was made or changed last;
+  without `role_descriptors`, what the owner may. It works on when the owner is disabled or deleted, as in Elasticsearch:
+  invalidate the keys of who leaves (`DELETE /_security/api_key` with `username` and `realm_name`).
+* The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own.
+* An invalidated or expired key is refused from the next request on; in a cluster, on a node that is behind the others, a
+  moment later. A week after its end it is removed when another key is made.
+* Every user of the credentials file and of the API can own keys. Who may manage which is decided by the cluster
+  privileges `manage_own_api_key`, `manage_api_key`, `read_security`, `grant_api_key` and `clone_api_key`, as in
+  Elasticsearch. An administrator of the credentials file has them all; the other roles of that file have none.
+* All keys together take at most 64 MiB, or a tenth of the memory limit if that is less; one takes at most 1 MiB.
+* Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
+  other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
+* The kv module and the Redis protocol do not take API keys.
 
 ### Open endpoints
 

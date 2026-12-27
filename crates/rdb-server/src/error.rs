@@ -145,6 +145,14 @@ impl EsError {
     }
     /// `[line:col] what` caused by a parsing error `e`, at the same place (a field of an object that failed
     /// to parse). Errors that are not about the request's text stay as they are.
+    /// `e` as the reason why something larger failed.
+    pub(crate) fn because(status: u16, typ: &str, why: String, e: EsError) -> EsError {
+        let mut out = EsError::new(status, typ, why);
+        out.extra.push(("caused_by".into(), J::Object(e.cause())));
+        out.inner = Some(Box::new(e));
+        out
+    }
+
     pub fn wrapped(e: EsError, what: &str) -> Self {
         if !(e.wrap || e.at.is_some() || matches!(e.typ.as_str(), "parsing_exception" | "x_content_parse_exception")) {
             return e;

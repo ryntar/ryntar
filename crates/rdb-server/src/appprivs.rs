@@ -416,7 +416,7 @@ pub(crate) fn delete(srv: &Server, app: &str, names: &str) -> EsResult<(u16, J)>
 pub(crate) fn turned_off(what: &str) -> EsError {
     let (name, shown) = match what {
         "oauth2" => ("security tokens", "security_tokens"),
-        _ => ("api keys", "api_keys"),
+        _ => (what, what),
     };
     let mut e = EsError::new(400, "feature_not_enabled_exception", format!("{name} are not enabled"));
     e.extra = vec![("disabled.feature".into(), shown.into())];

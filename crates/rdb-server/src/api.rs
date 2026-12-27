@@ -24,7 +24,7 @@ pub struct ServerConf {
 struct Pit {
     targets: Vec<Target>,
     /// the credential that opened it; another one does not find it
-    owner: Option<&'static str>,
+    owner: Option<Arc<str>>,
     /// the alias filters of the opening expression, applied to every search through this PIT
     alias_filter: Option<J>,
     expires: Instant,
@@ -96,7 +96,7 @@ impl BulkItems {
 
 struct Scroll {
     targets: Vec<Target>,
-    owner: Option<&'static str>,
+    owner: Option<Arc<str>>,
     req: Arc<SearchReq>,
     /// the last hit returned so far; `None` until a page has returned a hit
     cursor: Option<search::Cursor>,
@@ -5050,7 +5050,7 @@ impl Server {
                     .lock()
                     .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
                 self.expire(&mut pits);
-                let own = |p: &&mut Pit| p.owner == crate::scope::caller() && all_open(&p.targets);
+                let own = |p: &&mut Pit| p.owner == crate::scope::owner() && all_open(&p.targets);
                 let entry = pits.get_mut(id).filter(own).ok_or_else(|| {
                     EsError::new(
                         404,
@@ -5248,7 +5248,7 @@ impl Server {
                 id,
                 Scroll {
                     targets: targets.clone(),
-                    owner: crate::scope::caller(),
+                    owner: crate::scope::owner(),
                     // (what was found of names is not kept with it)
                     req: Arc::new(SearchReq {
                         names: Default::default(),
@@ -5320,7 +5320,7 @@ impl Server {
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "scroll lock"))?;
             self.expire(&mut sc);
-            let own = |s: &&mut Scroll| s.owner == crate::scope::caller() && all_open(&s.targets);
+            let own = |s: &&mut Scroll| s.owner == crate::scope::owner() && all_open(&s.targets);
             let s = sc.get_mut(&id).filter(own).ok_or_else(|| {
                 EsError::new(
                     404,
@@ -5367,12 +5367,12 @@ impl Server {
         let mut n = 0;
         if ids.iter().any(|i| i == "_all") {
             n = sc.len();
-            sc.retain(|_, s| s.owner != crate::scope::caller());
+            sc.retain(|_, s| s.owner != crate::scope::owner());
             n -= sc.len();
         } else {
             for i in &ids {
                 let id = scroll_id_decode(i);
-                if sc.get(&id).is_some_and(|s| s.owner == crate::scope::caller()) {
+                if sc.get(&id).is_some_and(|s| s.owner == crate::scope::owner()) {
                     n += sc.remove(&id).is_some() as usize;
                 }
             }
@@ -5411,7 +5411,7 @@ impl Server {
             pit_id.clone(),
             Pit {
                 targets,
-                owner: crate::scope::caller(),
+                owner: crate::scope::owner(),
                 alias_filter,
                 expires: Instant::now() + keep_alive,
             },
@@ -5431,7 +5431,7 @@ impl Server {
             .pits
             .lock()
             .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
-        let own = pits.get(id).filter(|p| p.owner == crate::scope::caller());
+        let own = pits.get(id).filter(|p| p.owner == crate::scope::owner());
         let mut all: Vec<Arc<Index>> = own
             .into_iter()
             .flat_map(|p| p.targets.iter().map(|t| t.index.clone()))
@@ -5454,7 +5454,7 @@ impl Server {
                 .pits
                 .lock()
                 .map_err(|_| EsError::new(500, "exception", "pit lock"))?;
-            let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::caller());
+            let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::owner());
             own.then(|| pits.remove(id)).flatten()
         };
         // (one over no index holds nothing)
