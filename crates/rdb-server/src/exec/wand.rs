@@ -2699,54 +2699,10 @@ impl Clause for TextClause {
     /// Any of several terms: the postings set the bits of one part of the rows after another (so few that they stay in
     /// the nearest cache), and the set ones are counted.
     fn count(&self, deletes: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
-        const ROWS: u32 = 1 << 17;
         let Some(terms) = self.any_term().filter(|_| self.all.get().is_none()) else {
             return Ok(None);
         };
-        let mut cs = terms.iter().map(|t| t.cursor()).collect::<EsResult<Vec<_>>>()?;
-        let mut words = vec![0u64; (ROWS / 64) as usize];
-        let mut n = 0;
-        // a term far more frequent than the others: how many rows it has is known, and it is looked at only where the
-        // others are
-        let mut common = None;
-        if let Some((i, t)) = terms.iter().enumerate().max_by_key(|(_, t)| t.df()) {
-            let others = terms.iter().map(|t| t.df()).sum::<u64>() - t.df();
-            if others.saturating_mul(16) < t.df() {
-                n = live_df(t, deletes)?;
-                common = Some(cs.swap_remove(i));
-            }
-        }
-        if common.is_none() && terms.iter().map(|t| t.df()).sum::<u64>() > u64::from(self.rows) / 16 {
-            return count_any(cs, deletes, self.rows).map(Some);
-        }
-        // (the parts without a row of any term are passed over)
-        while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < self.rows) {
-            crate::util::paced(1024);
-            let lo = at & !(ROWS - 1);
-            let hi = lo.saturating_add(ROWS).min(self.rows);
-            for c in &mut cs {
-                c.set_bits(lo, hi, &mut words);
-            }
-            for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
-                words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
-            }
-            if let Some(c) = &mut common {
-                for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
-                    let mut left = *w;
-                    while left != 0 {
-                        let row = lo + i as u32 * 64 + left.trailing_zeros();
-                        if c.advance(row) == row {
-                            *w &= !left.isolate_lowest_one();
-                        }
-                        left &= left - 1;
-                    }
-                }
-            }
-            n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
-            words.fill(0);
-        }
-        cs.iter().chain(&common).try_for_each(|c| c.status())?;
-        Ok(Some(n))
+        count_terms(&terms, deletes, self.rows).map(Some)
     }
 
     fn verifier(&self) -> Option<Box<dyn Verifier + '_>> {
@@ -2813,6 +2769,55 @@ impl Ord for Entry {
     }
 }
 
+/// How many rows that are not in `deletes` have any of the terms.
+fn count_terms(terms: &[&TermDocs], deletes: Option<&RoaringBitmap>, rows: u32) -> EsResult<u64> {
+    const ROWS: u32 = 1 << 17;
+    let mut cs = terms.iter().map(|t| t.cursor()).collect::<EsResult<Vec<_>>>()?;
+    let mut words = vec![0u64; (ROWS / 64) as usize];
+    let mut n = 0;
+    // a term far more frequent than the others: how many rows it has is known, and it is looked at only where the
+    // others are
+    let mut common = None;
+    if let Some((i, t)) = terms.iter().enumerate().max_by_key(|(_, t)| t.df()) {
+        let others = terms.iter().map(|t| t.df()).sum::<u64>() - t.df();
+        if others.saturating_mul(32) < t.df() {
+            n = live_df(t, deletes)?;
+            common = Some(cs.swap_remove(i));
+        }
+    }
+    if common.is_none() && terms.iter().map(|t| t.df()).sum::<u64>() > u64::from(rows) / 64 {
+        return count_any(cs, deletes, rows);
+    }
+    // (the parts without a row of any term are passed over)
+    while let Some(at) = cs.iter().map(|c| c.doc()).min().filter(|d| *d < rows) {
+        crate::util::paced(1024);
+        let lo = at & !(ROWS - 1);
+        let hi = lo.saturating_add(ROWS).min(rows);
+        for c in &mut cs {
+            c.set_bits(lo, hi, &mut words);
+        }
+        for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
+            words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
+        }
+        if let Some(c) = &mut common {
+            for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
+                let mut left = *w;
+                while left != 0 {
+                    let row = lo + i as u32 * 64 + left.trailing_zeros();
+                    if c.advance_docs(row) == row {
+                        *w &= !left.isolate_lowest_one();
+                    }
+                    left &= left - 1;
+                }
+            }
+        }
+        n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+        words.fill(0);
+    }
+    cs.iter().chain(&common).try_for_each(|c| c.status())?;
+    Ok(n)
+}
+
 /// How many rows that are not in `deletes` one of the cursors has, where they have many: with a byte per row.
 fn count_any(
     mut cs: Vec<crate::textfmt::PostingsCursor<'_>>,
@@ -2833,8 +2838,10 @@ fn count_any(
             has[(d - lo) as usize] = 0;
         }
         // (at most 128 ones fit a byte)
-        n += has.chunks(128).map(|c| u64::from(c.iter().sum::<u8>())).sum::<u64>();
-        has.fill(0);
+        for c in has.as_chunks_mut::<128>().0 {
+            n += u64::from(c.iter().sum::<u8>());
+            c.fill(0);
+        }
     }
     cs.iter().try_for_each(|c| c.status())?;
     Ok(n)
@@ -3321,6 +3328,63 @@ mod tests {
 
     /// `match_phrase_prefix` (one word and several, a repeated word, `slop`, few expansions, words no segment or
     /// not every segment has) ranks on the scorers, filters and sorts by a field as the legacy evaluation does.
+    /// Terms of every frequency, over more rows than are counted at a time.
+    #[test]
+    fn rows_with_all_or_any_terms_are_counted_as_they_are() {
+        use super::{count_terms, TermDocs};
+        use crate::textfmt::{encode_positions, TextWriter};
+        use rdb_common::sync::Arc;
+        use roaring::RoaringBitmap;
+        let rows = 200_003u32;
+        let mut x = 7u64;
+        let mut rnd = move |n: u64| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) % n
+        };
+        let st = Arc::new(rdb_format::storage::MemStorage::new());
+        let present: RoaringBitmap = (0..rows).collect();
+        let norms = vec![1; rows as usize];
+        let mut w = TextWriter::create(&*st, "x", &norms, &present, false).unwrap();
+        let mut one = Vec::new();
+        encode_positions(&[0], &mut one);
+        let mut sets: Vec<RoaringBitmap> = Vec::new();
+        for (t, every) in [1, 2, 5, 30, 70, 100, 900, 3000, 40_000, 0].into_iter().enumerate() {
+            w.start_term(format!("t{t}").as_bytes());
+            // (the last is in one part of the rows only, and there in all)
+            let docs = (0..rows).filter(|d| match every {
+                0 => (70_000..70_500).contains(d),
+                n => rnd(n) == 0,
+            });
+            let docs: RoaringBitmap = docs.collect();
+            docs.iter().for_each(|d| w.add_doc(d, 1, &one).unwrap());
+            w.finish_term().unwrap();
+            sets.push(docs);
+        }
+        let ttf = w.sum_ttf();
+        w.finish(rows as u64, ttf).unwrap();
+        let tf = Arc::new(crate::text::TextField::open(st, "x").unwrap());
+        let open = |t: usize| TermDocs::open(tf.clone(), &format!("t{t}")).unwrap().unwrap();
+        let terms: Vec<TermDocs> = (0..sets.len()).map(open).collect();
+        let gone: RoaringBitmap = (0..rows)
+            .filter(|d| d % 7 == 3 || (131_000..131_100).contains(d))
+            .collect();
+        for of in 1u32..1 << terms.len() {
+            if of.count_ones() > 4 {
+                continue;
+            }
+            let of: Vec<usize> = (0..terms.len()).filter(|t| of >> t & 1 == 1).collect();
+            let asked: Vec<&TermDocs> = of.iter().map(|&t| &terms[t]).collect();
+            let and = of.iter().map(|&t| sets[t].clone()).reduce(|a, b| a & b).unwrap();
+            let or = of.iter().map(|&t| sets[t].clone()).reduce(|a, b| a | b).unwrap();
+            for dels in [None, Some(&gone)] {
+                let live = |m: &RoaringBitmap| m.len() - dels.map_or(0, |d| m.intersection_len(d));
+                let got = crate::exec::leaf_text::count_all(asked.clone(), dels, rows).unwrap();
+                assert_eq!(got, live(&and), "all of {of:?}");
+                assert_eq!(count_terms(&asked, dels, rows).unwrap(), live(&or), "any of {of:?}");
+            }
+        }
+    }
+
     #[test]
     fn phrase_prefixes_rank_on_the_scorers_as_legacy() {
         let s = places();
