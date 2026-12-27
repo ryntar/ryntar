@@ -6901,7 +6901,7 @@ impl Index {
         }
         // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
         let defs = column_defs(&mapping);
-        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
+        let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;
         let out = crate::segparts::merge_all(&crate::segparts::MergeCx::new(
             self,
             &self.storage,
@@ -7189,7 +7189,7 @@ impl Index {
             }
             ignored.add(row as u32, docs[i].doc.ignored.iter().map(String::as_str));
         }
-        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
+        let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;
         // the files of the segment parts (ids, vectors, multi-values, ...), before the meta file
         let build_parts = || {
             crate::segparts::build_all(&crate::segparts::BuildCx {
@@ -9657,7 +9657,10 @@ impl Index {
             let seg = Arc::new(self.open_rows(id, base, Some(of))?);
             nested.push(NestedTable { dir, seg });
         }
-        let reader = SegmentReader::open(self.storage.clone(), &file("seg"), self.cache.clone())?;
+        let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;
+        let multi = (multi.into_iter())
+            .map(|(c, m)| (c, if reader.one_zero(c) { m.with_one_zero() } else { m }))
+            .collect();
         // segments written before the id file keep the ids in the meta file
         let idt = if child.is_some() {
             crate::idtable::IdTable::empty()

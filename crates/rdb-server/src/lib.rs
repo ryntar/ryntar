@@ -252,3 +252,5 @@ pub(crate) const ES_VERSION: &str = "9.5.7";
 pub(crate) const VERSION_ID: &str = "9111002";
 /// What the description of a snapshot calls that version (nothing reads it back).
 pub(crate) const SNAPSHOT_VERSION: &str = "9.5.6-9.5.7";
+#[cfg(test)]
+mod zero_tests;

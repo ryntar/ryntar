@@ -425,6 +425,25 @@ impl EncodedBlock {
         })
     }
 
+    /// The block with every `-0.0` of it as `0.0`: encoded anew, so that every way to read it gives them.
+    pub fn with_one_zero(self) -> Result<Self> {
+        let negative = (-0.0f64).to_bits();
+        let mut values = Vec::new();
+        if self.kind != Kind::F64 {
+            return Ok(self);
+        }
+        self.decode_f64(&mut values)?;
+        if !values.iter().any(|v| v.to_bits() == negative) {
+            return Ok(self);
+        }
+        for v in &mut values {
+            *v = if v.to_bits() == negative { 0.0 } else { *v };
+        }
+        let mut stored = Vec::new();
+        encode_block_f64(&values, self.validity().as_ref(), Compression::None, &mut stored);
+        Self::parse(Kind::F64, self.rows, &stored)
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }

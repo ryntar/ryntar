@@ -26,6 +26,10 @@ use std::time::Instant;
 pub const MAGIC_HEAD: &[u8; 8] = b"CDBSEG\x00\x01";
 pub const MAGIC_FOOT: &[u8; 8] = b"CDBSEGFT";
 pub const FORMAT_VERSION: u32 = 2;
+/// The mark of a double column (in its directory entry, after the type) whose `-0.0` is a value apart from `0.0`.
+/// Before 1.4.0 it was not written: there `-0` was read as `-0.0`, and the two zeros were one value to every query.
+/// Older versions read a file with the mark as before: they do not look at the byte.
+const ZEROS_KEPT: u8 = 1;
 const FOOTER_LEN: usize = 48;
 const DIR_ENTRY: usize = 24;
 const BLOCK_ENTRY: usize = 53;
@@ -588,7 +592,7 @@ impl SegmentWriter {
             dir.extend_from_slice(&off.to_le_bytes());
             dir.extend_from_slice(&crc.to_le_bytes());
             dir.push(c.ty as u8);
-            dir.extend_from_slice(&[0, 0, 0]);
+            dir.extend_from_slice(&[ZEROS_KEPT * (c.ty == ColType::F64) as u8, 0, 0]);
         }
         let (dir_off, _, dir_crc) = self.emit(&dir)?;
         let mut f = Vec::with_capacity(FOOTER_LEN);
@@ -918,6 +922,8 @@ struct DirEnt {
     meta_off: u64,
     meta_crc: u32,
     ty: ColType,
+    /// `-0.0` of the column is read as `0.0` (see [`SegmentReader::open_one_zero`])
+    one_zero: bool,
 }
 
 const K_BLOCK: u8 = 0;
@@ -993,6 +999,16 @@ impl std::fmt::Debug for SegmentReader {
 impl SegmentReader {
     /// Open a segment: one read of the file tail (footer + column catalog).
     pub fn open(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>) -> Result<Arc<Self>> {
+        Self::open_as(storage, path, cache, false)
+    }
+
+    /// [`Self::open`] for those to whom `-0.0` and `0.0` are two values: the double columns written when they were
+    /// one ([`ZEROS_KEPT`]) have only `0.0`, in their blocks and in the bounds of these.
+    pub fn open_one_zero(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>) -> Result<Arc<Self>> {
+        Self::open_as(storage, path, cache, true)
+    }
+
+    fn open_as(storage: Arc<dyn Storage>, path: &str, cache: Arc<BlockCache>, one_zero: bool) -> Result<Arc<Self>> {
         let file = storage.open_read(path)?;
         let size = storage.size(path)?;
         if size < (8 + FOOTER_LEN) as u64 {
@@ -1061,13 +1077,15 @@ impl SegmentReader {
         let mut prev: Option<u32> = None;
         for e in dir_bytes.as_chunks::<DIR_ENTRY>().0 {
             let mut r = Rd::new(e);
-            let ent = DirEnt {
+            let mut ent = DirEnt {
                 id: r.u32()?,
                 meta_len: r.u32()?,
                 meta_off: r.u64()?,
                 meta_crc: r.u32()?,
                 ty: ColType::from_u8(r.u8()?)?,
+                one_zero: false,
             };
+            ent.one_zero = one_zero && ent.ty == ColType::F64 && r.u8()? != ZEROS_KEPT;
             if prev.is_some_and(|p| p >= ent.id)
                 || ent.meta_off < 8
                 || ent
@@ -1241,6 +1259,14 @@ impl SegmentReader {
                 sum: [r.u64()?, r.u64()?],
             });
         }
+        if ent.one_zero {
+            let negative = (-0.0f64).to_bits();
+            for b in &mut blocks {
+                for v in [&mut b.min, &mut b.max, &mut b.sum[0]] {
+                    *v = if *v == negative { 0 } else { *v };
+                }
+            }
+        }
         let m = Arc::new(ColumnMeta {
             id,
             ty: ent.ty,
@@ -1252,6 +1278,11 @@ impl SegmentReader {
             self.pin(96 + nblocks * std::mem::size_of::<BlockMeta>());
         }
         Ok(self.metas[di].get().cloned())
+    }
+
+    /// Whether `-0.0` of the column is read as `0.0` (see [`Self::open_one_zero`]).
+    pub fn one_zero(&self, id: u32) -> bool {
+        self.dir_index(id).is_some_and(|di| self.dir[di].one_zero)
     }
 
     /// Column block (encoded, without common compression) — from the cache or from disk with a CRC check.
@@ -1267,7 +1298,13 @@ impl SegmentReader {
         let stored = self.read_checked(bm.off, bm.len as usize, bm.crc, "block")?;
         METRICS.blocks_read_total.inc();
         let t = Instant::now();
-        let blk = Arc::new(EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?);
+        let mut blk = EncodedBlock::parse(meta.ty.kind(), self.rows_in_block(b), &stored)?;
+        // (only a block that reaches zero may hold one)
+        let zero = !bm.has_minmax || (f64::from_bits(bm.min) <= 0.0 && f64::from_bits(bm.max) >= 0.0);
+        if zero && self.one_zero(meta.id) {
+            blk = blk.with_one_zero()?;
+        }
+        let blk = Arc::new(blk);
         rdb_common::stage::add(rdb_common::stage::Stage::Decode, t.elapsed().as_nanos() as u64);
         self.cache.insert(key, blk.clone(), blk.heap_bytes());
         Ok(blk)

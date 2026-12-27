@@ -452,6 +452,24 @@ impl MultiCol {
         }
     }
 
+    /// The structure with every `-0.0` of it as `0.0` (the values of a row stay ascending).
+    pub fn with_one_zero(self: Arc<Self>) -> Arc<MultiCol> {
+        let negative = |v: &f64| v.to_bits() == (-0.0f64).to_bits();
+        let MvVals::F(vals) = self.vals() else { return self };
+        if !vals.iter().any(|v| negative(&v)) {
+            return self;
+        }
+        let vals = vals.iter().map(|v| if negative(&v) { 0.0 } else { v }).collect();
+        let rows: Vec<u32> = self.iter().map(|(row, _)| row).collect();
+        let offs: Vec<u32> = std::iter::once(0)
+            .chain(self.iter().map(|(_, r)| r.end as u32))
+            .collect();
+        let mut out = Self::from_parts(&rows, &offs, &MvData::F(vals));
+        // (its file is still one of the files of the segment)
+        out.file = self.file;
+        Arc::new(out)
+    }
+
     /// A structure without rows.
     pub fn empty(kind: MvKind) -> MultiCol {
         Self::from_parts(&[], &[0], &MvData::empty(kind))

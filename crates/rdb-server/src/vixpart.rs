@@ -99,6 +99,13 @@ pub fn path_of(seg: &Seg, col: u32) -> String {
     format!("{}.{}", seg.base, seg.suffix(&ext(col)))
 }
 
+/// Whether `-0.0` is a key of the index. Where it is read as `0.0` (`SegmentReader::open_one_zero`), such an index is
+/// not used: its rows of the one key would come in two runs. The column answers until a merge writes the index anew.
+fn two_zeros(v: &ValueIndex) -> bool {
+    let negative = Some(f64_key(-0.0));
+    v.kind() == VxKind::F64 && v.count(negative, negative) > 0
+}
+
 /// The value index of a column of a segment (opened once, then cached in the segment).
 pub(crate) fn open_vix(seg: &Seg, col: u32) -> EsResult<Option<Arc<ValueIndex>>> {
     if let Some(v) = seg.vix_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&col) {
@@ -106,7 +113,7 @@ pub(crate) fn open_vix(seg: &Seg, col: u32) -> EsResult<Option<Arc<ValueIndex>>>
     }
     let path = path_of(seg, col);
     let v = if seg.storage().exists(&path)? {
-        Some(Arc::new(ValueIndex::open(seg.storage(), &path)?))
+        Some(Arc::new(ValueIndex::open(seg.storage(), &path)?)).filter(|v| !(seg.reader.one_zero(col) && two_zeros(v)))
     } else {
         None
     };
