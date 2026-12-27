@@ -184,6 +184,29 @@ fn unpack_block<const W: usize>(b: &[u8], at: usize, out: &mut [u32]) {
     }
 }
 
+/// The documents of gaps (how many are left out before each), `base` the first there may be; gives the last. Eight at a
+/// time by three rounds of additions, so that only one addition of eight waits for the one before it.
+fn add_up(base: u32, docs: &mut [u32]) -> u32 {
+    let mut d = base.wrapping_sub(1);
+    let (eights, rest) = docs.as_chunks_mut::<8>();
+    for e in eights {
+        let mut s = e.map(|x| x.wrapping_add(1));
+        for by in [1, 2, 4] {
+            let was = s;
+            for k in by..8 {
+                s[k] = s[k].wrapping_add(was[k - by]);
+            }
+        }
+        *e = s.map(|x| x.wrapping_add(d));
+        d = d.wrapping_add(s[7]);
+    }
+    for x in rest {
+        d = d.wrapping_add(1).wrapping_add(*x);
+        *x = d;
+    }
+    d
+}
+
 #[inline]
 fn rd_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or([0; 4]))
@@ -1152,12 +1175,7 @@ impl<'a> PostingsCursor<'a> {
                 *x += 1;
             }
         }
-        let mut d = base.wrapping_add(self.docs[0]);
-        self.docs[0] = d;
-        for j in 1..n {
-            d = d.wrapping_add(1).wrapping_add(self.docs[j]);
-            self.docs[j] = d;
-        }
+        let d = add_up(base, &mut self.docs[..n]);
         if d != rd_u32(b, e) || d >= self.f.rows {
             self.fail();
             return;
@@ -1222,6 +1240,17 @@ impl<'a> PostingsCursor<'a> {
     /// The first document `>= target` (the current one when it is).
     #[inline]
     pub fn advance(&mut self, target: u32) -> u32 {
+        self.go::<true>(target)
+    }
+
+    /// [`PostingsCursor::advance`] for who asks only about documents: the frequencies are not read.
+    #[inline]
+    pub fn advance_docs(&mut self, target: u32) -> u32 {
+        self.go::<false>(target)
+    }
+
+    #[inline]
+    fn go<const FREQS: bool>(&mut self, target: u32) -> u32 {
         if self.doc >= target {
             return self.doc;
         }
@@ -1253,7 +1282,7 @@ impl<'a> PostingsCursor<'a> {
                 self.doc = NO_MORE;
                 return NO_MORE;
             }
-            self.load_block(lo);
+            self.load::<FREQS>(lo);
             if self.doc == NO_MORE {
                 return NO_MORE;
             }
@@ -1451,6 +1480,14 @@ impl<'a> PostingsCursor<'a> {
     /// (It is good for nothing else after that: the frequencies are not read.)
     pub fn set_bits(&mut self, base: u32, hi: u32, words: &mut [u64]) {
         self.runs_before(hi, |docs| {
+            // (documents far apart have a word each)
+            if (docs[docs.len() - 1] - docs[0]) as usize / 32 >= docs.len() {
+                for &d in docs {
+                    let d = d - base;
+                    words[(d / 64) as usize] |= 1 << (d % 64);
+                }
+                return;
+            }
             // (a word is written once for all its neighbours: of a frequent term several are in one)
             let (mut at, mut bits) = (0, 0u64);
             for &d in docs {
@@ -1470,6 +1507,16 @@ impl<'a> PostingsCursor<'a> {
     /// bits, of which each waits for the one before it.
     pub fn set_bytes<const ROWS: usize>(&mut self, hi: u32, bytes: &mut [u8; ROWS]) {
         self.runs_before(hi, |docs| docs.iter().for_each(|&d| bytes[d as usize % ROWS] = 1));
+    }
+
+    /// Puts the documents before `hi` from the current one on into `out`, which has room for them, and tells how many.
+    pub fn docs_before(&mut self, hi: u32, out: &mut [u32]) -> usize {
+        let mut n = 0;
+        self.runs_before(hi, |docs| {
+            out[n..n + docs.len()].copy_from_slice(docs);
+            n += docs.len();
+        });
+        n
     }
 
     /// Gives `f` the documents before `hi` from the current one on, a block at a time, without their frequencies.
