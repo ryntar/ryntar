@@ -229,6 +229,7 @@ mod thai;
 mod tls;
 mod tokengraph;
 mod tseries;
+mod typedkeys;
 mod tz;
 mod uax29;
 mod uax29_tables;

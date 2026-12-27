@@ -6890,6 +6890,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let mut b = n.server.search_body(req)?;
     // (where the searches inside this one look)
     let within = crate::join::target_of(idx.copied(), &b);
+    let typed = crate::typedkeys::Typed::of(&req.query, &b);
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
@@ -6976,8 +6977,12 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         false => e,
     })?;
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
+    let mut searched: Vec<Arc<Index>> = Vec::new();
     {
         let cat = n.server.cat();
+        if typed.is_some() {
+            searched.extend(shards.iter().filter_map(|s| cat.indices.get(&s.index)).cloned());
+        }
         let window = shards
             .iter()
             .filter_map(|s| cat.indices.get(&s.index))
@@ -7035,6 +7040,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
     crate::joinagg::fill(&n.server, &within, &mut out, &joins)?;
     crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
+    if let Some(t) = &typed {
+        t.put(searched.iter(), &mut out);
+    }
     let answer = ok(crate::api::with_took_first(out, t0))?;
     if let Some(p) = opened {
         p.keep();

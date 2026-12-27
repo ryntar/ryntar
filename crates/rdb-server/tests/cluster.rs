@@ -1859,6 +1859,15 @@ fn api_keys_are_those_of_the_cluster() {
         assert_eq!(c.try_call(n, "PUT", "/a/_doc/2", "{}").unwrap().0, 403);
     }
     c.auth = Some(ROOT);
+    // (what a client that types its answers asks for is answered by every node too)
+    let aggs = r#"{"size":0,"aggs":{"x":{"terms":{"field":"x"},"aggs":{"m":{"max":{"field":"x"}}}}}}"#;
+    for (n, path) in [(0, "/a/_search"), (1, "/a,b/_search"), (2, "/b/_search")] {
+        let r = c.call(n, "POST", &format!("{path}?typed_keys=true"), aggs);
+        assert_eq!(
+            r["aggregations"]["lterms#x"]["buckets"][0]["max#m"]["value"], 1.0,
+            "{r}"
+        );
+    }
     let r = c.call(2, "DELETE", "/_security/api_key", r#"{"name":"k"}"#);
     assert_eq!(r["invalidated_api_keys"], json!([made["id"]]));
     let state = c.call(1, "GET", "/_cluster/state", "").to_string();

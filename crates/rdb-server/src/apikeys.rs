@@ -1255,8 +1255,7 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
     };
     let keys = which.keys(srv, &me);
     let targets = searched(srv, &keys)?;
-    let typed: Vec<_> = req.query.iter().filter(|(k, _)| k == "typed_keys").cloned().collect();
-    let sreq = crate::search::SearchReq::parse(&body, &typed)?;
+    let sreq = crate::search::SearchReq::parse(&body, &[])?;
     if sreq.from + sreq.size > 10_000 {
         let e = EsError::illegal(format!(
             "Result window is too large, from + size must be less than or equal to: [10000] but was [{}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.",
@@ -1281,6 +1280,14 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
     }
     let mut out = json!({"total": found["hits"]["total"]["value"], "count": list.len(), "api_keys": list});
     if let Some(a) = found.get_mut("aggregations") {
+        if crate::typedkeys::wanted(&req.query) {
+            let whole = |f: &str| matches!(f, "creation" | "expiration" | "invalidation" | "invalidated");
+            crate::typedkeys::put_as(
+                body.get("aggs").or(body.get("aggregations")).unwrap_or(&J::Null),
+                &whole,
+                a,
+            );
+        }
         out["aggregations"] = a.take();
     }
     Ok(out)

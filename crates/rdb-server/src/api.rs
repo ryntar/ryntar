@@ -4,6 +4,7 @@ use crate::http::{Request, Response};
 use crate::index::{AliasMeta, Catalog, Forced, Index, OpResult};
 use crate::mapping::{Mapping, Settings};
 use crate::search::{self, SearchReq, Target};
+use crate::typedkeys::Typed;
 use crate::util;
 use rdb_common::sync::{Arc, Mutex, RwLock};
 use rdb_format::storage::Storage;
@@ -1032,6 +1033,7 @@ fn msearch_params(req: &Request, header: &J) -> EsResult<Vec<(String, String)>> 
         "allow_no_indices",
         "expand_wildcards",
         "routing",
+        "typed_keys",
     ] {
         if let (Some(v), false) = (req.param(k), out.iter().any(|(n, _)| n == k)) {
             out.push((k.to_string(), v.to_string()));
@@ -4972,6 +4974,7 @@ impl Server {
         let c = crate::obs::clock(&trace);
         // (where the searches inside this one look)
         let within = crate::join::target_of(idx.copied(), &body);
+        let typed = Typed::of(&req.query, &body);
         let (rewritten, inner) =
             crate::join::with_inner(|| crate::rewrite::rewrite(self, &mut body, Some(within.as_str())));
         // (a query the rewrite refuses fails on the shards, as in Elasticsearch: reported once they are known)
@@ -5143,7 +5146,7 @@ impl Server {
         let whole = inner.is_empty() && rewritten.slots.is_empty();
         let resp_key = cache_key.as_ref().filter(|_| whole).map(|k| {
             let mut s = String::with_capacity(k.len() + targets.len() * 40 + 2);
-            s.push_str("R/");
+            s.push_str(if typed.is_some() { "T/" } else { "R/" });
             for t in &targets {
                 s.push_str(&format!("{}:{}:{}/", t.index.uuid, t.shard, t.snap.version));
             }
@@ -5206,6 +5209,9 @@ impl Server {
             .and_then(|x| x.as_u64())
             == Some(0)
             && out["timed_out"] != json!(true);
+        if let Some(t) = &typed {
+            t.put(targets.iter().map(|t| &t.index), &mut out);
+        }
         crate::obs::stage(&trace, 0, "post", c, || J::Null);
         let answer = ok(with_took_first(out, t0))?;
         if let Some(rk) = resp_key.filter(|_| whole) {
