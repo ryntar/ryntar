@@ -6391,6 +6391,8 @@ fn parse_bulk(
     let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
     // (once an operation was refused for want of memory all after it are: see `Server::bulk`)
     let mut full: Option<EsError> = None;
+    // (documents whose values were looked up at once, still to come)
+    let mut looked_at = 0;
     while let Some(line) = lines.next() {
         let meta: J = crate::api::guarded_reading(|| {
             crate::jsonin::from_slice(line)
@@ -6456,6 +6458,14 @@ fn parse_bulk(
         // ingest pipelines run on the coordinator, before the document is routed to its shard
         if matches!(action.as_str(), "index" | "create") && (ingest_any || m.get("pipeline").is_some()) {
             let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
+            if looked_at == 0 {
+                // (the documents after this one are taken as its like: where they are not it is only of no use)
+                looked_at = crate::enrich::AHEAD;
+                let next: Vec<&[u8]> = lines.clone().skip(1).step_by(2).take(looked_at - 1).collect();
+                let all = std::iter::once(&src[..]).chain(next);
+                crate::enrich::ahead(&n.server, all.map(|s| (requested, &*idx, s)));
+            }
+            looked_at -= 1;
             let done = crate::ingest::apply(&n.server, requested, &idx, id.as_deref(), &src);
             let done = done.and_then(|d| {
                 if let crate::ingest::Ingested::Doc { source, .. } = &d {

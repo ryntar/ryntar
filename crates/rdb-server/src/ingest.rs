@@ -60,7 +60,7 @@ fn check_path(path: &str) -> EsResult<()> {
     Ok(())
 }
 
-fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
+pub fn get<'a>(doc: &'a J, path: &str) -> Option<&'a J> {
     let (meta, parts) = locate(path);
     let mut cur = if meta { doc } else { &doc["_source"] };
     for p in parts {
@@ -2026,6 +2026,23 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 J::String(base64::engine::general_purpose::STANDARD.encode(digest)),
             )?;
         }
+        "enrich" => {
+            let field = render(need_str(kind, cfg, "field")?, doc)?;
+            check_path(&field)?;
+            let value = match get(doc, &field) {
+                None if !ignore_missing => return Err(missing_field(doc, &field)),
+                None | Some(J::Null) => return Ok(Step::Next),
+                Some(v) => v,
+            };
+            let Some(found) = crate::enrich::lookup(cx.srv, cfg, value)? else {
+                return Ok(Step::Next);
+            };
+            let target = render(need_str(kind, cfg, "target_field")?, doc)?;
+            check_path(&target)?;
+            if flag(cfg, "override", true) || get(doc, &target).is_none() {
+                set(doc, &target, found)?;
+            }
+        }
         "geoip" | "ip_location" => {
             let field = need_str(kind, cfg, "field")?;
             let Some(lookup) = crate::iploc::lookup(kind, cfg)? else {
@@ -2675,7 +2692,7 @@ fn version_of(pipeline: &J) -> Option<i64> {
 }
 
 /// Checks a pipeline definition: its shape, and each processor.
-fn validate(def: &J) -> EsResult<()> {
+fn validate(srv: &Server, def: &J) -> EsResult<()> {
     let o = def.as_object().ok_or_else(|| bad("a pipeline must be an object"))?;
     for k in o.keys() {
         if !matches!(
@@ -2687,7 +2704,7 @@ fn validate(def: &J) -> EsResult<()> {
             )));
         }
     }
-    fn check(list: Option<&J>, what: &str) -> EsResult<()> {
+    fn check(srv: &Server, list: Option<&J>, what: &str) -> EsResult<()> {
         let Some(list) = list.filter(|l| !l.is_null()) else {
             return Ok(());
         };
@@ -2712,6 +2729,16 @@ fn validate(def: &J) -> EsResult<()> {
                     other => format!("property isn't a map, but of type [{}]", type_name(other)),
                 };
                 return Err(bad(why).with_processor(kind));
+            }
+            let tagged = |e: EsError| {
+                let mut e = e.with_processor(kind);
+                if let Some(tag) = opt_str(cfg, "tag") {
+                    e.extra.push(("processor_tag".into(), J::String(tag.into())));
+                }
+                e
+            };
+            if kind == "enrich" {
+                crate::enrich::check(srv, cfg).map_err(tagged)?;
             }
             // a processor is checked when the pipeline is stored, not when a document reaches it
             let required: &[&str] = match kind.as_str() {
@@ -2752,15 +2779,10 @@ fn validate(def: &J) -> EsResult<()> {
                 }
                 return Err(e.with_processor(kind));
             }
-            crate::ingestcheck::check(kind, cfg).map_err(|e| match opt_str(cfg, "tag") {
-                // (what every processor has is read before the processor is known)
-                _ if crate::ingestcheck::is_common(&e) => e,
-                Some(tag) => {
-                    let mut e = e.with_processor(kind);
-                    e.extra.push(("processor_tag".into(), J::String(tag.into())));
-                    e
-                }
-                None => e.with_processor(kind),
+            // (what every processor has is read before the processor is known)
+            crate::ingestcheck::check(kind, cfg).map_err(|e| match crate::ingestcheck::is_common(&e) {
+                true => e,
+                false => tagged(e),
             })?;
             if kind == "fingerprint" {
                 let property = |name: &'static str| {
@@ -2856,9 +2878,9 @@ fn validate(def: &J) -> EsResult<()> {
                 crate::painless::parse(cfg, &crate::painless::context::INGEST)?;
             }
             if kind == "foreach" {
-                check(cfg.get("processor").map(|p| json!([p])).as_ref(), "processor")?;
+                check(srv, cfg.get("processor").map(|p| json!([p])).as_ref(), "processor")?;
             }
-            check(cfg.get("on_failure"), "on_failure")?;
+            check(srv, cfg.get("on_failure"), "on_failure")?;
         }
         Ok(())
     }
@@ -2877,8 +2899,8 @@ fn validate(def: &J) -> EsResult<()> {
             text(&o["version"])
         )));
     }
-    check(o.get("processors"), "processors")?;
-    check(o.get("on_failure"), "on_failure")
+    check(srv, o.get("processors"), "processors")?;
+    check(srv, o.get("on_failure"), "on_failure")
 }
 
 /// The settings of a `reroute` processor, checked: `destination`, or `type` / `dataset` / `namespace` as lists of
@@ -3128,6 +3150,22 @@ pub fn any_index_pipeline(srv: &Server) -> bool {
     in_indices || srv.with_templates(|t| t.mentions_pipeline())
 }
 
+/// The configurations of the processors of a kind that stand by themselves in the pipelines of a write to `index`.
+pub fn processors(srv: &Server, requested: Option<&str>, index: &str, kind: &str) -> Vec<J> {
+    let mut out = Vec::new();
+    for (name, _) in pipelines_for(srv, requested, index) {
+        let Some(p) = srv.meta_doc("pipelines", &name) else {
+            continue;
+        };
+        let list = p["processors"].as_array().into_iter().flatten();
+        for cfg in list.filter_map(|p| p.get(kind)) {
+            crate::memgov::made(crate::util::json_heap(cfg), "<ingest>");
+            out.push(cfg.clone());
+        }
+    }
+    out
+}
+
 /// Runs the pipelines that apply to one document.
 pub fn apply(
     srv: &Server,
@@ -3223,7 +3261,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
         ("GET" | "POST", [id, "_simulate"]) => simulate(srv, req, Some(id)),
         ("PUT", [id]) => {
             let body = body_json(req)?;
-            validate(&body)?;
+            validate(srv, &body)?;
             let expected = match req.param("if_version") {
                 None => None,
                 Some(v) => Some(v.parse::<i32>().map(i64::from).map_err(|_| {
@@ -3356,7 +3394,7 @@ fn simulate(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<Response>
             )
         })?,
         (None, Some(p)) => {
-            validate(p)?;
+            validate(srv, p)?;
             rdb_common::sync::Arc::new(p.clone())
         }
         (None, None) => return Err(bad("required property [pipeline] is missing")),

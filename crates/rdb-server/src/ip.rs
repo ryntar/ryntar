@@ -226,6 +226,7 @@ pub fn key_text(k: &str) -> String {
 pub fn value_text(v: &J) -> String {
     match v {
         J::String(s) => s.clone(),
+        J::Number(n) if n.is_f64() => crate::util_fmt::java_double_string(n.as_f64().unwrap_or(0.0)),
         other => other.to_string(),
     }
 }

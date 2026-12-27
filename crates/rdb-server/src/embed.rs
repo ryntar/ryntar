@@ -1126,11 +1126,12 @@ impl memgov::Relief for Relief {
         // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when
         // writes have to wait anyway)
         let last = |n: usize, f: fn(usize) -> usize| if memgov::GOV.writes_wait() { f(n) } else { 0 };
-        let caches: [&dyn Fn(usize) -> usize; 6] = [
+        let caches: [&dyn Fn(usize) -> usize; 7] = [
             &|n| core.api.cache.shrink(n),
             &|n| index::STRUCTS.shrink(n),
             &crate::uagent::shrink,
             &crate::iploc::shrink,
+            &crate::enrich::shrink,
             &|n| last(n, crate::ingest::shrink_regexes),
             &|n| last(n, crate::grok::shrink),
         ];

@@ -1811,6 +1811,7 @@ impl Server {
             ("GET", ["_license"]) => crate::admin::license(self),
             ("GET", ["_xpack"]) => crate::admin::xpack(self),
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr, req),
+            (_, ["_enrich", rest @ ..]) => crate::enrich::route(self, req, rest),
             ("GET", ["_stats"]) => crate::admin::stats(self, req, None, None),
             ("GET", ["_stats", metric]) => crate::admin::stats(self, req, None, Some(metric)),
             ("GET", ["_data_stream", "_stats"]) => ok(crate::datastream::stats(self, None, req)?),
@@ -3080,7 +3081,7 @@ impl Server {
     }
 
     /// Answers `req` as a task that nobody waits for (`wait_for_completion=false`).
-    fn as_task(&self, req: &Request, action: &'static str, description: String) -> EsResult<Response> {
+    pub(crate) fn as_task(&self, req: &Request, action: &'static str, description: String) -> EsResult<Response> {
         let Some(me) = self.shared() else {
             return Err(EsError::new(500, "exception", "the server has not started"));
         };
@@ -4274,18 +4275,26 @@ impl Server {
             dropped = vec![false; ops.len()];
             ingest_errors.resize_with(ops.len(), || None);
             replaced.resize_with(ops.len(), || None);
+            let named = |i: usize| {
+                let at = op_pipelines.binary_search_by_key(&i, |(at, _)| *at).ok();
+                at.map(|at| op_pipelines[at].1.as_str()).or(req.param("pipeline"))
+            };
             for (i, (action, idx, id, src, _, _)) in ops.iter().enumerate() {
+                if i % crate::enrich::AHEAD == 0 {
+                    let next = ops.iter().enumerate().skip(i).take(crate::enrich::AHEAD);
+                    let made = next.filter(|(_, o)| matches!(o.0.as_str(), "index" | "create"));
+                    crate::enrich::ahead(
+                        self,
+                        made.filter_map(|(i, o)| Some((named(i), &*o.1, &**o.3.as_ref()?))),
+                    );
+                }
                 let (true, Some(source)) = (matches!(action.as_str(), "index" | "create"), src) else {
                     continue;
                 };
                 if ingest_errors[i].is_some() {
                     continue;
                 }
-                let requested = op_pipelines
-                    .binary_search_by_key(&i, |(at, _)| *at)
-                    .ok()
-                    .map(|at| op_pipelines[at].1.as_str())
-                    .or(req.param("pipeline"));
+                let requested = named(i);
                 let done = crate::ingest::apply(self, requested, idx, id.as_deref(), source);
                 ran |= !matches!(done, Ok(crate::ingest::Ingested::Unchanged));
                 let error = match done {

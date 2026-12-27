@@ -94,6 +94,7 @@ mod dslife;
 #[cfg(test)]
 mod edge_tests;
 mod embed;
+mod enrich;
 mod eql;
 mod error;
 mod esql;

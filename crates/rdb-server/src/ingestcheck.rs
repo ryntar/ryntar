@@ -134,6 +134,16 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "ignore_missing",
         ],
         "reroute" => &["destination", "type", "dataset", "namespace"],
+        "enrich" => &[
+            "policy_name",
+            "field",
+            "target_field",
+            "ignore_missing",
+            "override",
+            "max_matches",
+            "shape_relation",
+            "orientation",
+        ],
         "geoip" | "ip_location" => &[
             "field",
             "target_field",
@@ -269,6 +279,23 @@ fn wrong(property: &str, why: impl std::fmt::Display) -> EsError {
     let mut e = EsError::new(400, "parse_exception", format!("[{property}] {why}"));
     e.extra.push(("property_name".into(), J::String(property.into())));
     e
+}
+
+fn not_known(kind: &str, words: &[&str]) -> EsError {
+    let why = format!(
+        "processor [{kind}] doesn't support one or more provided configuration parameters [{}]",
+        words.join(", ")
+    );
+    EsError::new(400, "parse_exception", why)
+}
+
+/// The error about the words a processor does not know; `also`: those it does not know in this case.
+pub fn unknown(kind: &str, cfg: &J, also: impl Fn(&str) -> bool) -> Option<EsError> {
+    let known = options(kind).unwrap_or_default();
+    let words = cfg.as_object()?.keys().map(String::as_str);
+    let not = |k: &&str| !COMMON.contains(k) && (!known.contains(k) || also(k));
+    let list: Vec<&str> = words.filter(not).collect();
+    (!list.is_empty()).then(|| not_known(kind, &list))
 }
 
 /// Checks the words and the values of one processor. What it needs at least is checked elsewhere, before.
@@ -463,7 +490,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
     let of: &[&str] = match kind {
         "set" | "append" => &["field", "value"],
         "remove" => &["field"],
-        "rename" => &["field", "target_field"],
+        "rename" | "enrich" => &["field", "target_field"],
         "fail" => &["message"],
         "pipeline" => &["name"],
         "date" => &["timezone", "locale"],
@@ -505,14 +532,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         return Err(e);
     }
     if !unknown.is_empty() {
-        return Err(EsError::new(
-            400,
-            "parse_exception",
-            format!(
-                "processor [{kind}] doesn't support one or more provided configuration parameters [{}]",
-                unknown.join(", ")
-            ),
-        ));
+        return Err(not_known(kind, &unknown));
     }
     Ok(())
 }

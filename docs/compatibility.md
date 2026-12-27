@@ -107,7 +107,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
-| parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
+| parts this server does not have, asked what there is of them: `GET _transform`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
@@ -693,7 +693,7 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `enrich`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
@@ -732,9 +732,27 @@ new file over it. Without the file a document gets the tag `_geoip_database_unav
 documents were compared through 37 databases (the test files of MaxMind, and own ones for ipinfo). Different: the words of the errors
 about damaged files, and a file whose search tree is longer than the file is refused as a whole.
 
-Not implemented (a pipeline that uses one is refused): `redact`, `enrich`,
-`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
-pipelines included.
+### enrich
+
+`_enrich/policy` (`PUT`, `GET`, `DELETE`, `POST .../_execute` with `wait_for_completion`), `_enrich/_stats`, and the processor with
+all options. Policies are of the type `match`, `range` or `geo_match`, with a `query`. A run writes an index
+`.enrich-<policy>-<time>`, which takes the place of the last one at once; that one is deleted. The alias `.enrich-<policy>` leads to it.
+In a cluster the policies are in the cluster state, every data node gets a copy of the index, and any node can run the pipeline.
+A policy that a pipeline names cannot be deleted. Values of a bulk request are looked up 256 at once, and
+what was found stays in a cache of 16 MiB per process until the policy runs again.
+
+Some 3,800 definitions, runs and lookups were compared with Elasticsearch 9.5.7. What is left differs in the wording of
+errors, and in this:
+
+* A run reads the source indices one after another by their names, and each shard by itself. So the first matches are those
+  Elasticsearch gives, unless it merged the segments of a source in another order.
+* Elasticsearch remembers a lookup without its `shape_relation` and `orientation`: a second processor with another one gets
+  the answer of the first until the policy runs again. Here each is asked for itself.
+* A null in a list to match is an error 500 in both; which of its two texts Elasticsearch gives changes from call to call.
+* A policy whose `indices` is an empty text is 404, not 403.
+
+Not implemented (a pipeline that uses one is refused): `redact`, `inference`, `attachment`, `circle`, `geo_grid`, `cef`,
+`set_security_user`. Processors may be nested 100 deep, called pipelines included.
 
 ## Not served
 

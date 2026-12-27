@@ -571,6 +571,15 @@ const REQUESTS: &[(&str, &str)] = &[
     ("", "PUT /_index_template/t {\"index_patterns\":[\"t*\"],\"_meta\":{«N*\"m#\":[1,{}]»}}"),
     ("", "PUT /_component_template/c {\"template\":{\"mappings\":{\"_meta\":{«N*\"m#\":[1,{}]»}}}}"),
     ("", "PUT /_ingest/pipeline/p {\"processors\":[«5000*{\"set\":{\"field\":\"f#\",\"value\":\"«100^x»\"}}»]}"),
+    ("PUT /i {\"mappings\":{\"properties\":{\"k\":{\"type\":\"keyword\"}}}}", "PUT /_enrich/policy/p {\"match\":{\"indices\":\"i\",\"match_field\":\"k\",\"enrich_fields\":[«N*\"f#\"»]}}"),
+    (
+        "PUT /i {\"mappings\":{\"properties\":{\"k\":{\"type\":\"keyword\"}}}};POST /i/_bulk?refresh=true «N^{\"index\":{}}¶{\"k\":\"#\",\"v\":\"«50^x»\"}¶»;PUT /_enrich/policy/p {\"match\":{\"indices\":\"i\",\"match_field\":\"k\",\"enrich_fields\":[\"v\"]}}",
+        "POST /_enrich/policy/p/_execute",
+    ),
+    (
+        "PUT /i/_doc/1?refresh=true {\"k\":1,\"v\":\"«400000^x»\"};PUT /_enrich/policy/p {\"match\":{\"indices\":\"i\",\"match_field\":\"k\",\"enrich_fields\":[\"v\"]}};POST /_enrich/policy/p/_execute;PUT /_ingest/pipeline/p {\"processors\":[{\"enrich\":{\"policy_name\":\"p\",\"field\":\"k\",\"target_field\":\"u\"}}]}",
+        "PUT /j/_doc/1?pipeline=p {\"k\":1}",
+    ),
     ("", "PUT /_scripts/s {\"script\":{\"lang\":\"mustache\",\"source\":\"«60000^x»\"}}"),
     ("", "PUT /_ilm/policy/p {\"policy\":{\"_meta\":{«N*\"m#\":[1,{}]»},\"phases\":{}}}"),
     ("", "PUT /_cluster/settings {\"persistent\":{\"logger\":{\"«10000^k»\":{«1000*\"a#\":1»}}}}"),
@@ -706,6 +715,8 @@ fn run_requests(cluster: bool) {
         let (status, said) = ask(at, "DELETE /*");
         assert!(status < 300, "{status} {said}");
         ask(at, "DELETE /_index_template/t");
+        ask(at, "DELETE /_ingest/pipeline/p");
+        ask(at, "DELETE /_enrich/policy/p");
         for r in before.split(';').filter(|r| !r.is_empty()) {
             let (status, said) = ask(at, if r == "DOCS" { DOCS } else { r });
             assert!(status < 300, "{r:.100}: {status} {said}");

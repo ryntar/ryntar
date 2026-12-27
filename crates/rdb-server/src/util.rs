@@ -600,6 +600,21 @@ impl<T, const MOST: usize> Compiled<T, MOST> {
         self.map.len()
     }
 
+    /// What they keep.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Forgets those whose text begins so.
+    pub fn forget(&mut self, front: &str) {
+        self.map.retain(|k, v| {
+            let stays = !k.starts_with(front);
+            self.bytes -= if stays { 0 } else { v.1 };
+            stays
+        });
+        self.order.retain(|k| !k.starts_with(front));
+    }
+
     /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
     pub fn shrink(&mut self, bytes: usize) -> usize {
         let mut free = 0;
