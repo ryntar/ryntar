@@ -88,6 +88,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "a shard is published or reset, but the manifest it reads may be refused; operations that are done go to the \
          replicas, asked for in `shard_bulk`",
     ),
+    (
+        "rdb-server/src/enrich.rs",
+        "Firm::new(",
+        1,
+        "the index of an execution that failed goes again: its name, and the catalog as with every index that is deleted",
+    ),
     ("rdb-server/src/index.rs", "accepted(", 1, "a stored document"),
     ("rdb-server/src/index.rs", "unstoppable(", 1, "the refresh of an index that nobody searched for long"),
     (
