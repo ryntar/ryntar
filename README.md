@@ -18,7 +18,7 @@ Ryntar is an open-source search and analytics server. It speaks the Elasticsearc
 clients and queries and change only the address.
 
 - **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
-- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 36 MB Docker image.
+- **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 43 MB Docker image.
 - **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
   [MCP for AI agents](https://ryntar.com/docs/mcp/) in the same process.
@@ -26,7 +26,7 @@ clients and queries and change only the address.
 ## Quick start
 
 ```bash
-docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.3.2
+docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.4.0
 ```
 
 Add a document and find it:
