@@ -134,11 +134,28 @@ pub fn options(kind: &str) -> Option<&'static [&'static str]> {
             "ignore_missing",
         ],
         "reroute" => &["destination", "type", "dataset", "namespace"],
+        "geoip" | "ip_location" => &[
+            "field",
+            "target_field",
+            "database_file",
+            "properties",
+            "ignore_missing",
+            "first_only",
+            "download_database_on_pipeline_creation",
+        ],
+        "user_agent" => &[
+            "field",
+            "target_field",
+            "regex_file",
+            "properties",
+            "extract_device_type",
+            "ignore_missing",
+        ],
         _ => return None,
     })
 }
 
-const FLAGS: [&str; 16] = [
+const FLAGS: [&str; 19] = [
     "ignore_missing",
     "ignore_failure",
     "override",
@@ -155,19 +172,23 @@ const FLAGS: [&str; 16] = [
     "trace_match",
     "keep_original",
     "remove_if_successful",
+    "extract_device_type",
+    "first_only",
+    "download_database_on_pipeline_creation",
 ];
 
-const LISTS: [&str; 6] = [
+const LISTS: [&str; 7] = [
     "formats",
     "include_keys",
     "exclude_keys",
     "target_fields",
     "patterns",
     "date_formats",
+    "properties",
 ];
 
 /// Values that are texts wherever they stand (a number is taken for none of them).
-const TEXTS: [&str; 34] = [
+const TEXTS: [&str; 36] = [
     "field",
     "target_field",
     "copy_from",
@@ -202,6 +223,8 @@ const TEXTS: [&str; 34] = [
     "source_ip",
     "destination_ip",
     "transport",
+    "regex_file",
+    "database_file",
 ];
 
 /// The media types of a template, and how each puts a value into the text.
@@ -233,6 +256,13 @@ pub fn english(locale: &str) -> bool {
     let l = locale.to_ascii_lowercase();
     let l = l.split(['-', '_']).next().unwrap_or("");
     matches!(l, "" | "en" | "eng" | "english" | "root")
+}
+
+/// Whether an error is about a property that is read before those of the processor.
+pub fn is_common(e: &EsError) -> bool {
+    let first = ["tag", "description", "ignore_failure"];
+    let of = |(k, v): &(String, J)| k == "property_name" && v.as_str().is_some_and(|p| first.contains(&p));
+    e.extra.iter().any(of)
 }
 
 fn wrong(property: &str, why: impl std::fmt::Display) -> EsError {
@@ -415,6 +445,16 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
                     ));
                 }
             }
+        }
+        "geoip" | "ip_location" => {
+            crate::iploc::lookup(kind, cfg)?;
+        }
+        "user_agent" => {
+            crate::uagent::parser(text("regex_file")).map_err(|mut e| {
+                e.extra.push(("property_name".into(), "regex_file".into()));
+                e
+            })?;
+            crate::uagent::properties(cfg).map_err(|e| wrong("properties", e))?;
         }
         _ => {}
     }

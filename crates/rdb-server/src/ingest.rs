@@ -120,18 +120,11 @@ fn put(doc: &mut J, path: &str, value: J) -> Result<(), Box<(EsError, J)>> {
                     o.insert((*p).to_string(), value);
                     return Ok(());
                 }
-                let next = o.entry((*p).to_string()).or_insert_with(|| json!({}));
-                if next.is_null() {
-                    *next = json!({});
-                }
-                cur = next;
+                cur = o.entry((*p).to_string()).or_insert_with(|| json!({}));
             }
             J::Array(a) => {
                 let Ok(idx) = p.parse::<usize>() else {
-                    let e = failed(format!(
-                        "[{p}] is not an integer, cannot be used as an index as part of path [{path}]"
-                    ));
-                    return Err(Box::new((e, value)));
+                    return Err(Box::new((no_index(p, path), value)));
                 };
                 let len = a.len();
                 let Some(slot) = a.get_mut(idx) else {
@@ -147,15 +140,40 @@ fn put(doc: &mut J, path: &str, value: J) -> Result<(), Box<(EsError, J)>> {
                 cur = slot;
             }
             other => {
-                let e = failed(format!(
-                    "cannot set [{p}] with parent object of type [{}] as part of path [{path}]",
-                    type_name(other)
-                ));
-                return Err(Box::new((e, value)));
+                let e = match (last, &*other) {
+                    (true, J::Null) => format!("cannot set [{p}] with null parent as part of path [{path}]"),
+                    (true, other) => {
+                        let is = type_name(other);
+                        format!("cannot set [{p}] with parent object of type [{is}] as part of path [{path}]")
+                    }
+                    (false, other) => unresolved(other, p, path),
+                };
+                return Err(Box::new((failed(e), value)));
             }
         }
     }
     Ok(())
+}
+
+/// The error of a path that goes on where there is nothing to go into.
+fn unresolved(holder: &J, part: &str, path: &str) -> String {
+    match holder {
+        J::Null => format!("cannot resolve [{part}] from null as part of path [{path}]"),
+        other => {
+            let is = java_type(other);
+            format!("cannot resolve [{part}] from object of type [{is}] as part of path [{path}]")
+        }
+    }
+}
+
+/// The error of a path that names something else than a number in a list.
+fn no_index(part: &str, path: &str) -> EsError {
+    let mut e = failed(format!(
+        "[{part}] is not an integer, cannot be used as an index as part of path [{path}]"
+    ));
+    let why = json!({"type": "number_format_exception", "reason": format!("For input string: \"{part}\"")});
+    e.extra.push(("caused_by".into(), why));
+    e
 }
 
 /// Adds a value to the list a field has; one value that is there becomes the first of a list.
@@ -433,9 +451,9 @@ fn missing_field(doc: &J, path: &str) -> EsError {
             },
             J::Array(a) => match p.parse::<usize>() {
                 Err(_) => {
-                    return failed(format!(
-                        "[{p}] is not an integer, cannot be used as an index as part of path [{path}]"
-                    ))
+                    let mut e = no_index(p, path);
+                    e.extra.clear();
+                    return e;
                 }
                 Ok(i) => match a.get(i) {
                     Some(v) => v,
@@ -447,12 +465,7 @@ fn missing_field(doc: &J, path: &str) -> EsError {
                     }
                 },
             },
-            other => {
-                return failed(format!(
-                    "cannot resolve [{p}] from object of type [{}] as part of path [{path}]",
-                    java_type(other)
-                ))
-            }
+            other => return failed(unresolved(other, p, path)),
         };
     }
     failed(format!("field [{path}] not present as part of path [{path}]"))
@@ -2013,11 +2026,94 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 J::String(base64::engine::general_purpose::STANDARD.encode(digest)),
             )?;
         }
+        "geoip" | "ip_location" => {
+            let field = need_str(kind, cfg, "field")?;
+            let Some(lookup) = crate::iploc::lookup(kind, cfg)? else {
+                let file = opt_str(cfg, "database_file").unwrap_or(crate::iploc::DEFAULT_FILE);
+                let tag = J::String(format!("_{kind}_database_unavailable_{file}"));
+                match get(doc, "tags") {
+                    None => set(doc, "tags", J::Array(vec![tag]))?,
+                    Some(_) => append(doc, "tags", tag)?,
+                }
+                return Ok(Step::Next);
+            };
+            check_path(field)?;
+            let found = match get(doc, field) {
+                None if !ignore_missing => return Err(missing_field(doc, field)),
+                None | Some(J::Null) if ignore_missing => return Ok(Step::Next),
+                None | Some(J::Null) => {
+                    let why = format!("field [{field}] is null, cannot extract geoip information.");
+                    return Err(failed(why));
+                }
+                Some(J::String(ip)) => J::Object(lookup.of(ip)?),
+                Some(J::Array(ips)) => {
+                    let first_only = flag(cfg, "first_only", true);
+                    let mut all = Vec::with_capacity(ips.len());
+                    for ip in ips {
+                        on_time(cx.run.until)?;
+                        let J::String(ip) = ip else {
+                            return Err(failed(format!("array in field [{field}] should only contain strings")));
+                        };
+                        let one = Some(lookup.of(ip)?).filter(|m| !m.is_empty()).map(J::Object);
+                        if one.is_some() && first_only {
+                            all = vec![one];
+                            break;
+                        }
+                        all.push(one);
+                    }
+                    match all.iter().any(Option::is_some) {
+                        true if first_only => all.pop().flatten().unwrap_or(J::Null),
+                        true => J::Array(all.into_iter().map(|m| m.unwrap_or(J::Null)).collect()),
+                        false => J::Null,
+                    }
+                }
+                Some(_) => {
+                    let why = format!("field [{field}] should contain only string or array of strings");
+                    return Err(failed(why));
+                }
+            };
+            // (of an address nobody knows nothing is written)
+            if found.as_object().is_some_and(|m| !m.is_empty()) || found.is_array() {
+                set(doc, opt_str(cfg, "target_field").unwrap_or(kind), found)?;
+            }
+        }
+        "user_agent" => {
+            let field = need_str(kind, cfg, "field")?;
+            let Some(agent) = string_of(doc, field, ignore_missing)? else {
+                return match ignore_missing {
+                    true => Ok(Step::Next),
+                    false => Err(failed(format!("field [{field}] is null, cannot parse user-agent."))),
+                };
+            };
+            let parser = crate::uagent::parser(opt_str(cfg, "regex_file"))?;
+            let on = crate::uagent::properties(cfg).map_err(bad)?;
+            let with_type = flag(cfg, "extract_device_type", false);
+            let out = crate::uagent::details(&parser, &agent, on, with_type, &|| on_time(cx.run.until))?;
+            set(doc, opt_str(cfg, "target_field").unwrap_or("user_agent"), out)?;
+        }
         other => {
             return Err(bad(format!("No processor type exists with name [{other}]")));
         }
     }
     Ok(Step::Next)
+}
+
+/// The text a field has; `None` for null, and for a field that is not there where that is acceptable.
+fn string_of(doc: &J, field: &str, ignore_missing: bool) -> EsResult<Option<String>> {
+    check_path(field)?;
+    match get(doc, field) {
+        None if ignore_missing => Ok(None),
+        None => Err(missing_field(doc, field)),
+        Some(J::Null) => Ok(None),
+        Some(J::String(s)) => {
+            crate::memgov::made(s.len(), "<ingest>");
+            Ok(Some(s.clone()))
+        }
+        Some(other) => Err(failed(format!(
+            "field [{field}] of type [{}] cannot be cast to [java.lang.String]",
+            java_type(other)
+        ))),
+    }
 }
 
 /// The public suffix list as httpclient's `PublicSuffixMatcher` holds it: rule → whether it is a private one.
@@ -2205,7 +2301,7 @@ fn java_type(v: &J) -> &'static str {
         J::Number(n) if n.is_i64() || n.is_u64() => "java.lang.Long",
         J::Number(_) => "java.lang.Double",
         J::Array(_) => "java.util.ArrayList",
-        J::Object(_) => "java.util.LinkedHashMap",
+        J::Object(_) => "java.util.HashMap",
         _ => "java.lang.String",
     }
 }
@@ -2592,10 +2688,15 @@ fn validate(def: &J) -> EsResult<()> {
         }
     }
     fn check(list: Option<&J>, what: &str) -> EsResult<()> {
-        let Some(list) = list else { return Ok(()) };
-        let a = list
-            .as_array()
-            .ok_or_else(|| bad(format!("[{what}] property isn't a list")))?;
+        let Some(list) = list.filter(|l| !l.is_null()) else {
+            return Ok(());
+        };
+        let a = list.as_array().ok_or_else(|| {
+            let is = type_name(list);
+            let mut e = bad(format!("[{what}] property isn't a list, but of type [{is}]"));
+            e.extra.push(("property_name".into(), J::String(what.into())));
+            e
+        })?;
         for p in a {
             let (kind, cfg) = p
                 .as_object()
@@ -2606,7 +2707,11 @@ fn validate(def: &J) -> EsResult<()> {
                 return Err(bad(format!("No processor type exists with name [{kind}]")).with_processor(kind));
             }
             if !cfg.is_object() {
-                return Err(bad(format!("processor [{kind}] must be configured with an object")));
+                let why = match cfg {
+                    J::Null => "processor config cannot be [null]".to_string(),
+                    other => format!("property isn't a map, but of type [{}]", type_name(other)),
+                };
+                return Err(bad(why).with_processor(kind));
             }
             // a processor is checked when the pipeline is stored, not when a document reaches it
             let required: &[&str] = match kind.as_str() {
@@ -2628,20 +2733,28 @@ fn validate(def: &J) -> EsResult<()> {
                 "grok" => &["field", "patterns"],
                 "uri_parts" => &["field"],
                 "fingerprint" => &["fields"],
-                "registered_domain" => &["field"],
+                "registered_domain" | "user_agent" | "geoip" | "ip_location" => &["field"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
                 let mut e = bad(format!("[{missing}] required property is missing"));
                 if matches!(
                     kind.as_str(),
-                    "grok" | "fingerprint" | "registered_domain" | "date_index_name"
+                    "grok"
+                        | "fingerprint"
+                        | "registered_domain"
+                        | "date_index_name"
+                        | "user_agent"
+                        | "geoip"
+                        | "ip_location"
                 ) {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }
                 return Err(e.with_processor(kind));
             }
             crate::ingestcheck::check(kind, cfg).map_err(|e| match opt_str(cfg, "tag") {
+                // (what every processor has is read before the processor is known)
+                _ if crate::ingestcheck::is_common(&e) => e,
                 Some(tag) => {
                     let mut e = e.with_processor(kind);
                     e.extra.push(("processor_tag".into(), J::String(tag.into())));
@@ -2718,7 +2831,8 @@ fn validate(def: &J) -> EsResult<()> {
             match cfg.get("if") {
                 None | Some(J::Null) => {}
                 Some(J::String(c)) => {
-                    crate::painless::compile(c, &crate::painless::context::CONDITION)?;
+                    let made = crate::painless::compile(c, &crate::painless::context::CONDITION);
+                    made.map_err(|e| e.with_processor(kind))?;
                 }
                 Some(def @ J::Object(o)) => {
                     crate::painless::shape(def).map_err(|mut e| {
@@ -2732,10 +2846,10 @@ fn validate(def: &J) -> EsResult<()> {
                     }
                 }
                 Some(other) => {
-                    return Err(bad(format!(
-                        "[script] property isn't a map or string, but of type [{}]",
-                        type_name(other)
-                    )))
+                    let is = type_name(other);
+                    let mut e = bad(format!("[script] property isn't a map or string, but of type [{is}]"));
+                    e.extra.push(("property_name".into(), "script".into()));
+                    return Err(e.with_processor("conditional"));
                 }
             }
             if kind == "script" && cfg.get("id").is_none() {

@@ -571,6 +571,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
     crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
+    crate::iploc::configure(cfg.geoip_dir.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
     // buffer sizes and parallelism for this much memory, before anything is opened or built
     let sizes = memgov::init(memory.limit, rdb_common::sysinfo::total_memory() as usize);
@@ -1125,9 +1126,11 @@ impl memgov::Relief for Relief {
         // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when
         // writes have to wait anyway)
         let last = |n: usize, f: fn(usize) -> usize| if memgov::GOV.writes_wait() { f(n) } else { 0 };
-        let caches: [&dyn Fn(usize) -> usize; 4] = [
+        let caches: [&dyn Fn(usize) -> usize; 6] = [
             &|n| core.api.cache.shrink(n),
             &|n| index::STRUCTS.shrink(n),
+            &crate::uagent::shrink,
+            &crate::iploc::shrink,
             &|n| last(n, crate::ingest::shrink_regexes),
             &|n| last(n, crate::grok::shrink),
         ];

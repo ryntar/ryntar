@@ -98,6 +98,9 @@ pub struct Config {
     /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
     /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
     pub path_conf: Option<PathBuf>,
+    /// Directory of the databases (`.mmdb` files) the processors `geoip` and `ip_location` look addresses up in; a file
+    /// that is changed there is noticed at once. Default: `ingest-geoip` in the directory above.
+    pub geoip_dir: Option<PathBuf>,
     /// Requests that take at least this many milliseconds are written to the slow log (JSON lines on stderr).
     /// Default: off.
     pub slowlog_ms: Option<u64>,
@@ -216,6 +219,7 @@ impl Default for Config {
             gcs_endpoints: Vec::new(),
             s3_endpoints: Vec::new(),
             path_conf: None,
+            geoip_dir: None,
             slowlog_ms: None,
             otlp_endpoint: None,
             trace_sample: 0.0,
@@ -304,6 +308,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("cluster-secret-file", "file with the secret the nodes share"),
     ("path-repo", "directories fs repositories may be in, comma-separated"),
     ("path-conf", "directory of analysis files"),
+    ("geoip-dir", "directory of the .mmdb files for the geoip processor"),
     ("gcs-endpoints", "endpoints a gcs repository may name"),
     ("s3-endpoints", "endpoints an s3 repository may name"),
     ("slowlog-ms", "requests slower than this are logged"),
@@ -679,6 +684,9 @@ impl Config {
             path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
+            geoip_dir: Some(get("geoip-dir", "RYNTAR_GEOIP_DIR", "").trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
             slowlog_ms: read("slowlog-ms", "RYNTAR_SLOWLOG_MS", "an integer ≥ 0", &|v| {
                 v.parse().ok()
             })
@@ -866,6 +874,7 @@ mod tests {
             "--path-repo=/a, /b,",
             "--s3-endpoints=http://minio:9000",
             "--path-conf=/etc/ryntar",
+            "--geoip-dir=/var/geoip",
         ]))
         .unwrap();
         assert_eq!(c.http_addr, "127.0.0.1:0");
@@ -876,6 +885,7 @@ mod tests {
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
         assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
+        assert_eq!(c.geoip_dir.as_deref(), Some(std::path::Path::new("/var/geoip")));
         assert!(matches!(
             Config::from_args(&args(&["--masters", "a=h:1"])),
             Err(Error::Config(m)) if m.starts_with("cluster mode requires")

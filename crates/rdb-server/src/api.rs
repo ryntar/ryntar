@@ -1932,6 +1932,7 @@ impl Server {
             (_, ["_scripts", id]) => self.stored_script(req, id, req.param("context")),
             (_, ["_scripts", id, context]) => self.stored_script(req, id, Some(context)),
             (_, ["_ingest", "pipeline", rest @ ..]) => crate::ingest::route(self, req, rest),
+            (_, ["_ingest", kind @ ("geoip" | "ip_location"), rest @ ..]) => crate::iploc::route(req, kind, rest),
             ("POST", ["_index_template", "_simulate_index", name]) => ok(self.templates().simulate_index(name)?),
             ("POST", ["_index_template", "_simulate"]) => self.simulate_template(req, None),
             ("POST", ["_index_template", "_simulate", name]) => self.simulate_template(req, Some(name)),

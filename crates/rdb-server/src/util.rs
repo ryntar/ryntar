@@ -574,15 +574,18 @@ impl Pace {
     }
 }
 
-/// Compiled patterns by their text, up to [`Compiled::MOST`] bytes of them.
-pub struct Compiled<T> {
+/// (counted as if each expression had been searched with until its tables were full, which few are)
+const COMPILED: usize = 96 << 20;
+
+/// Compiled patterns by their text, up to `MOST` bytes of them.
+pub struct Compiled<T, const MOST: usize = COMPILED> {
     map: std::collections::HashMap<std::sync::Arc<str>, (T, usize)>,
     /// the oldest first
     order: std::collections::VecDeque<std::sync::Arc<str>>,
     bytes: usize,
 }
 
-impl<T> Default for Compiled<T> {
+impl<T, const MOST: usize> Default for Compiled<T, MOST> {
     fn default() -> Self {
         Compiled {
             map: Default::default(),
@@ -592,7 +595,11 @@ impl<T> Default for Compiled<T> {
     }
 }
 
-impl<T> Compiled<T> {
+impl<T, const MOST: usize> Compiled<T, MOST> {
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
     /// Forgets the oldest until about `bytes` are free or nothing is left; how many are.
     pub fn shrink(&mut self, bytes: usize) -> usize {
         let mut free = 0;
@@ -606,10 +613,7 @@ impl<T> Compiled<T> {
     }
 }
 
-impl<T: Clone> Compiled<T> {
-    /// (counted as if each expression had been searched with until its tables were full, which few are)
-    const MOST: usize = 96 << 20;
-
+impl<T: Clone, const MOST: usize> Compiled<T, MOST> {
     pub fn get(&self, key: &str) -> Option<T> {
         self.map.get(key).map(|v| v.0.clone())
     }
@@ -618,7 +622,7 @@ impl<T: Clone> Compiled<T> {
     pub fn insert(&mut self, key: String, v: T, bytes: usize) {
         let key: std::sync::Arc<str> = key.into();
         let bytes = bytes + key.len();
-        while self.bytes + bytes > Self::MOST {
+        while self.bytes + bytes > MOST {
             let Some(old) = self.order.pop_front() else { break };
             self.bytes -= self.map.remove(&old).map_or(0, |v| v.1);
         }

@@ -693,7 +693,7 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
@@ -710,7 +710,29 @@ zone names, optional parts and `TAI64N`; a text without a year is in this one. S
 errors, and in this: a bad `dissect` pattern or `script` configuration is a 400, where Elasticsearch answers with 500;
 `sort` takes values of mixed types; the keys of a printed object are in the order of the document.
 
-Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
+### user_agent
+
+All options. The expressions are those of uap-core that Elasticsearch 9.5.7 has, with the newer crawlers it knows. 48,410
+agents (the test files of uap-core, changed ones, and names of bots) were compared with Elasticsearch, the type of the
+device included: no difference. `regex_file` names a file in `ingest-user-agent` of the configuration directory
+(`--path-conf`), at most 5 MiB; it may be added or changed while the server runs. An expression with a lookaround, a back
+reference or a possessive quantifier is refused, and of YAML such a file may have lists of `key: value` with values on one line.
+
+### geoip and ip_location
+
+All options, for databases of MaxMind (`-City`, `-Country`, `-ASN`, `-Anonymous-IP`, `-Connection-Type`, `-Domain`,
+`-Enterprise`, `-ISP`) and, in `ip_location`, of ipinfo.io. **The server has no database and downloads none**: put `.mmdb` files
+into `ingest-geoip` of the configuration directory, or into the directory `--geoip-dir` / `RYNTAR_GEOIP_DIR` names, on
+every node that takes writes. A file that is added, changed or removed is noticed with the next document; replace one by renaming a
+new file over it. Without the file a document gets the tag `_geoip_database_unavailable_<file>` as in Elasticsearch, and
+`download_database_on_pipeline_creation` changes nothing.
+
+`GET _ingest/geoip/stats` answers as an Elasticsearch whose downloader is off, for the node that is asked;
+`GET _ingest/ip_location/database` lists the files; `PUT` there is refused, as nothing is downloaded. Some 18,400
+documents were compared through 37 databases (the test files of MaxMind, and own ones for ipinfo). Different: the words of the errors
+about damaged files, and a file whose search tree is longer than the file is refused as a whole.
+
+Not implemented (a pipeline that uses one is refused): `redact`, `enrich`,
 `inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
 pipelines included.
 
