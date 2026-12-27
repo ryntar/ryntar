@@ -5,6 +5,7 @@ use crate::expr::{CompiledExpr, Expr};
 use crate::hll::Hll;
 use crate::scan::SegmentView;
 use rdb_codec::{simd, Bitmap};
+use rdb_common::float::{higher, lower};
 use rdb_common::hash::{hash_bytes, hash_u64};
 use rdb_common::mem::Reservation;
 use rdb_common::stage::{self, Stage};
@@ -75,12 +76,8 @@ impl AggState {
     fn add_f64(&mut self, v: f64) {
         self.count += 1;
         self.sum += v;
-        if v < self.min {
-            self.min = v;
-        }
-        if v > self.max {
-            self.max = v;
-        }
+        self.min = lower(self.min, v);
+        self.max = higher(self.max, v);
     }
     #[inline]
     fn add_i64(&mut self, v: i64) {
@@ -97,8 +94,8 @@ impl AggState {
         self.count += o.count;
         self.sum += o.sum;
         self.isum += o.isum;
-        self.min = self.min.min(o.min);
-        self.max = self.max.max(o.max);
+        self.min = lower(self.min, o.min);
+        self.max = higher(self.max, o.max);
         self.imin = self.imin.min(o.imin);
         self.imax = self.imax.max(o.imax);
         if let Some(h) = &o.hll {
@@ -490,8 +487,8 @@ pub fn segment_agg(
                                         s.imin = s.imin.min(bm.min as i64);
                                         s.imax = s.imax.max(bm.max as i64);
                                     } else {
-                                        s.min = s.min.min(f64::from_bits(bm.min));
-                                        s.max = s.max.max(f64::from_bits(bm.max));
+                                        s.min = lower(s.min, f64::from_bits(bm.min));
+                                        s.max = higher(s.max, f64::from_bits(bm.max));
                                     }
                                 }
                                 continue;
@@ -546,8 +543,8 @@ pub fn segment_agg(
                                     s.sum += sum;
                                     s.count += c;
                                     if let Some((mn, mx)) = simd::min_max_f64(&fv, valid.as_ref()) {
-                                        s.min = s.min.min(mn);
-                                        s.max = s.max.max(mx);
+                                        s.min = lower(s.min, mn);
+                                        s.max = higher(s.max, mx);
                                     }
                                 } else {
                                     for_rows!(|i| {
@@ -636,8 +633,8 @@ pub fn segment_agg(
                                 s.sum += sum;
                                 s.count += c;
                                 if let Some((mn, mx)) = simd::min_max_f64(vals, valid) {
-                                    s.min = s.min.min(mn);
-                                    s.max = s.max.max(mx);
+                                    s.min = lower(s.min, mn);
+                                    s.max = higher(s.max, mx);
                                 }
                             } else {
                                 for_rows!(|i| {
@@ -874,12 +871,8 @@ fn dense_group(
                             acc.cnt[g] += 1;
                             acc.sum[g] += v;
                             if mm {
-                                if v < acc.min[g] {
-                                    acc.min[g] = v;
-                                }
-                                if v > acc.max[g] {
-                                    acc.max[g] = v;
-                                }
+                                acc.min[g] = lower(acc.min[g], v);
+                                acc.max[g] = higher(acc.max[g], v);
                             }
                         }};
                     }
@@ -912,8 +905,8 @@ fn dense_group(
                                             } else {
                                                 (f64::INFINITY, f64::NEG_INFINITY)
                                             };
-                                            mn = if lo < mn { lo } else { mn };
-                                            mx = if hi > mx { hi } else { mx };
+                                            mn = lower(mn, lo);
+                                            mx = higher(mx, hi);
                                         }
                                     }
                                     ((acc4[0] + acc4[2]) + (acc4[1] + acc4[3]), c, mn, mx)
@@ -922,8 +915,8 @@ fn dense_group(
                             acc.cnt[g] += c;
                             acc.sum[g] += sum;
                             if mm {
-                                acc.min[g] = acc.min[g].min(mn);
-                                acc.max[g] = acc.max[g].max(mx);
+                                acc.min[g] = lower(acc.min[g], mn);
+                                acc.max[g] = higher(acc.max[g], mx);
                             }
                         }
                         continue;
@@ -1006,10 +999,10 @@ fn dense_group(
                 t.sum[g] += a.sum[g];
             }
             for (g, v) in a.min.iter().enumerate() {
-                t.min[g] = t.min[g].min(*v);
+                t.min[g] = lower(t.min[g], *v);
             }
             for (g, v) in a.max.iter().enumerate() {
-                t.max[g] = t.max[g].max(*v);
+                t.max[g] = higher(t.max[g], *v);
             }
         }
     }

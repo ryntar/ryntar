@@ -87,7 +87,7 @@ fn contains(ivs: &[(i64, i64)], lo: i64, hi: i64) -> bool {
 }
 
 /// Key range of the values of a block (`None`: no value that can match: all null or all NaN). A zero bound of
-/// a double block covers both zero keys (`f64::min`/`max` may keep either sign).
+/// a double block covers both zero keys (before 1.4.0 the bounds had either sign).
 fn block_keys(ty: ColType, m: &BlockMeta) -> Option<(i64, i64)> {
     if !m.has_minmax {
         return None;

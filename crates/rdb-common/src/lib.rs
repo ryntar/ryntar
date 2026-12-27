@@ -2,6 +2,7 @@
 pub mod btree;
 pub mod config;
 pub mod error;
+pub mod float;
 pub mod hash;
 pub mod holders;
 pub mod log;

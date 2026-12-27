@@ -1343,8 +1343,8 @@ impl NestedKeys<'_> {
                         ),
                         _ => (None, std::iter::empty::<f64>().sum::<f64>(), 0),
                     };
-                    lo = lo.min(first);
-                    hi = hi.max(last.unwrap_or(first));
+                    lo = rdb_common::float::lower(lo, first);
+                    hi = rdb_common::float::higher(hi, last.unwrap_or(first));
                     sum += first + rest_sum;
                     values += 1 + rest_len;
                 }

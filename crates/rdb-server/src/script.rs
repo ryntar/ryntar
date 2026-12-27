@@ -2156,8 +2156,8 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);
             Val::Num(match f.as_str() {
-                "max" => g(0).max(g(1)),
-                "min" => g(0).min(g(1)),
+                "max" => rdb_common::float::higher(g(0), g(1)),
+                "min" => rdb_common::float::lower(g(0), g(1)),
                 "abs" => g(0).abs(),
                 "sqrt" => g(0).sqrt(),
                 "log" => g(0).ln(),

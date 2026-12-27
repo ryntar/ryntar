@@ -1267,8 +1267,8 @@ fn pick(nums: &mut [f64], mode: Mode) -> f64 {
     match mode {
         Mode::Avg => nums.iter().sum::<f64>() / nums.len() as f64,
         Mode::Sum => nums.iter().sum(),
-        Mode::Min => nums.iter().copied().fold(f64::INFINITY, f64::min),
-        Mode::Max => nums.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        Mode::Min => nums.iter().copied().fold(f64::INFINITY, rdb_common::float::lower),
+        Mode::Max => nums.iter().copied().fold(f64::NEG_INFINITY, rdb_common::float::higher),
         Mode::Median => {
             nums.sort_by(f64::total_cmp);
             let n = nums.len();

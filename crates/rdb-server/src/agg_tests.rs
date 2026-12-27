@@ -1251,6 +1251,79 @@ fn runtime_fields_of_runtime_fields() {
     assert!(t.elapsed().as_secs() < 60, "{:?}", t.elapsed());
 }
 
+/// `-0.0` is below `0.0` wherever a smallest and a largest value are told (`Math.min`, `Math.max`): in any order of the
+/// documents, in one segment and in many, over a column, in buckets and by a script, on every processor.
+#[test]
+fn the_smallest_and_largest_of_two_zeros() {
+    let s = crate::oracle::server();
+    let metrics = |v: J| {
+        json!({"min": {"min": v}, "max": {"max": v}, "stats": {"stats": v}, "ext": {"extended_stats": v},
+            "box": {"boxplot": v}})
+    };
+    let by = |m: J| {
+        let mut all = m.clone();
+        all["t"] = json!({"terms": {"field": "k"}, "aggs": m.clone()});
+        all["h"] = json!({"histogram": {"field": "n", "interval": 1000}, "aggs": m.clone()});
+        all["f"] = json!({"filter": {"range": {"n": {"gte": 0}}}, "aggs": m});
+        all["one"] = json!({"terms": {"field": "n"}, "aggs": {"m": {"min": {"field": "d"}}}});
+        all["over"] = json!({"stats_bucket": {"buckets_path": "one>m"}});
+        all
+    };
+    let mut wrong = Vec::new();
+    let orders = [
+        "0.0 -0.0",
+        "-0.0 0.0",
+        "0.0 0.0 -0.0",
+        "-0.0 -0.0 0.0",
+        "0.0 -0.0 0.0 0.0 0.0 0.0 0.0",
+    ];
+    for (i, order) in orders.iter().enumerate() {
+        for apart in [false, true] {
+            let index = format!("z{i}{apart}");
+            let map = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"d":{"type":"double"},"n":{"type":"long"},"k":{"type":"keyword"}}}}"#;
+            good(&s, &format!("PUT /{index}"), map);
+            for (n, x) in order.split(' ').enumerate() {
+                let path = format!("PUT /{index}/_doc/{n}?refresh={apart}");
+                good(&s, &path, &format!(r#"{{"d":{x},"n":{n},"k":"a"}}"#));
+            }
+            good(&s, &format!("POST /{index}/_refresh"), "");
+            for v in [
+                json!({"field": "d"}),
+                json!({"script": "doc['d'].value"}),
+                json!({"field": "d", "missing": 0.0}),
+            ] {
+                let body = json!({"size": 0, "aggs": by(metrics(v))}).to_string();
+                let r = good(&s, &format!("POST /{index}/_search"), &body)["aggregations"].clone();
+                let mut see = |at: String, m: &J| {
+                    let is = [
+                        &m["min"]["value"],
+                        &m["max"]["value"],
+                        &m["stats"]["min"],
+                        &m["stats"]["max"],
+                        &m["ext"]["min"],
+                        &m["ext"]["max"],
+                        &m["box"]["min"],
+                        &m["box"]["max"],
+                    ];
+                    let is: Vec<String> = is.iter().map(|x| x.to_string()).collect();
+                    if is != ["-0.0", "0.0"].repeat(4) {
+                        wrong.push(format!("{order} {apart} {at}: {is:?} {body}"));
+                    }
+                };
+                see("all".into(), &r);
+                see("terms".into(), &r["t"]["buckets"][0]);
+                see("histogram".into(), &r["h"]["buckets"][0]);
+                see("filter".into(), &r["f"]);
+                let over = (r["over"]["min"].to_string(), r["over"]["max"].to_string());
+                if over != ("-0.0".into(), "0.0".into()) {
+                    wrong.push(format!("{order} {apart} over buckets: {over:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// Zeros with a sign in doc values, `_source`, parameters and results of scripts, as Elasticsearch 9.5.7 has them:
 /// `-0` is the whole 0, `-0.0` is a double below `0.0`. (`testdata/es_recorded_script_zeros.jsonl`: request, answer.)
 #[test]

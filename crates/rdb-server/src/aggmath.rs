@@ -1,6 +1,7 @@
 //! Numeric building blocks of the metric aggregations: the quantile sketch behind `percentiles` and
 //! `percentile_ranks`, and the accumulator behind `extended_stats`.
 use crate::aggs::Kahan;
+use rdb_common::float::{higher, lower};
 
 /// Default `tdigest.compression`.
 pub const DEFAULT_COMPRESSION: f64 = 100.0;
@@ -61,8 +62,8 @@ impl Digest {
         if !v.is_finite() {
             refused(v);
         }
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
+        self.min = lower(self.min, v);
+        self.max = higher(self.max, v);
         self.vals.push(v);
         // an approximate sketch folds its buffer in portions; an exact one — once it outgrows the limit
         if self.vals.len() > self.exact_limit() {
@@ -80,8 +81,8 @@ impl Digest {
             if !v.is_finite() {
                 refused(v);
             }
-            min = min.min(v);
-            max = max.max(v);
+            min = lower(min, v);
+            max = higher(max, v);
             self.vals.push(v);
             if self.vals.len() > limit {
                 (self.min, self.max) = (min, max);
@@ -104,8 +105,8 @@ impl Digest {
             let (mut min, mut max) = (self.min, self.max);
             for &v in run {
                 let v = v as f64;
-                min = min.min(v);
-                max = max.max(v);
+                min = lower(min, v);
+                max = higher(max, v);
             }
             (self.min, self.max) = (min, max);
             self.vals.extend(run.iter().map(|&v| v as f64));
@@ -129,8 +130,8 @@ impl Digest {
             }
             return;
         }
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
+        self.min = lower(self.min, v);
+        self.max = higher(self.max, v);
         // (folded together once there are many, or when the sketch is asked)
         self.centroids.push((v, count as f64));
         if self.centroids.len() > self.exact_limit() {
@@ -145,8 +146,8 @@ impl Digest {
     }
 
     pub fn merge(&mut self, other: Digest) {
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
+        self.min = lower(self.min, other.min);
+        self.max = higher(self.max, other.max);
         self.vals.extend(other.vals);
         if !other.centroids.is_empty() {
             self.centroids.extend(other.centroids);
@@ -247,7 +248,7 @@ impl Digest {
         let points = self.vals.iter().copied().chain(self.centroids.iter().map(|c| c.0));
         for v in points.chain([self.min, self.max]) {
             if v >= lo && v <= hi {
-                out = (out.0.min(v), out.1.max(v));
+                out = (lower(out.0, v), higher(out.1, v));
             }
         }
         out
@@ -405,16 +406,16 @@ impl ExtMet {
         self.count += 1;
         self.sum.add(v);
         self.sum_sq.add(v * v);
-        self.min = self.min.min(v);
-        self.max = self.max.max(v);
+        self.min = lower(self.min, v);
+        self.max = higher(self.max, v);
     }
 
     pub fn merge(&mut self, o: &ExtMet) {
         self.count += o.count;
         self.sum.add(o.sum.value);
         self.sum_sq.add(o.sum_sq.value);
-        self.min = self.min.min(o.min);
-        self.max = self.max.max(o.max);
+        self.min = lower(self.min, o.min);
+        self.max = higher(self.max, o.max);
     }
 
     pub fn avg(&self) -> Option<f64> {

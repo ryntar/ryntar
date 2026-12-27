@@ -3,6 +3,7 @@
 //! The kernels are written in a form the compiler vectorizes on its own; on x86-64 the same code is additionally
 //! compiled with `avx2` and selected at startup; on ARM64 NEON is part of the baseline.
 use crate::bitmap::Bitmap;
+use rdb_common::float::{higher, lower, with_zeros};
 use std::sync::OnceLock;
 
 #[inline(always)]
@@ -32,14 +33,14 @@ fn minmax_impl(v: &[f64]) -> (f64, f64) {
         }
     }
     let (mut a, mut b) = (
-        mn[0].min(mn[1]).min(mn[2].min(mn[3])),
-        mx[0].max(mx[1]).max(mx[2].max(mx[3])),
+        lower(lower(mn[0], mn[1]), lower(mn[2], mn[3])),
+        higher(higher(mx[0], mx[1]), higher(mx[2], mx[3])),
     );
     for x in chunks.remainder() {
-        a = a.min(*x);
-        b = b.max(*x);
+        a = lower(a, *x);
+        b = higher(b, *x);
     }
-    (a, b)
+    with_zeros(a, b, v)
 }
 
 #[inline(always)]
@@ -157,8 +158,8 @@ pub fn min_max_f64(v: &[f64], validity: Option<&Bitmap>) -> Option<(f64, f64)> {
                     } else {
                         (f64::INFINITY, f64::NEG_INFINITY)
                     };
-                    mn = if lo < mn { lo } else { mn };
-                    mx = if hi > mx { hi } else { mx };
+                    mn = lower(mn, lo);
+                    mx = higher(mx, hi);
                 }
             }
         }
@@ -196,6 +197,28 @@ mod tests {
             prop_assert_eq!(mm, (!v.is_empty()).then_some((nmin, nmax)));
             let r = range_f64(&v, lo, hi);
             for (i, x) in v.iter().enumerate() { prop_assert_eq!(r.get(i), *x >= lo && *x <= hi); }
+        }
+    }
+
+    /// Every place of the two zeros among others gives `-0.0` as the smallest and `0.0` as the largest.
+    #[test]
+    fn the_zeros_are_told_apart() {
+        let bits = |m: Option<(f64, f64)>| m.map(|(a, b)| (a.to_bits(), b.to_bits()));
+        let want = |a: f64, b: f64| Some((a.to_bits(), b.to_bits()));
+        for n in [2, 3, 4, 5, 8, 9, 70, 200] {
+            let all = Bitmap::new(n, true);
+            for at in 0..n {
+                let mut v = vec![0.0; n];
+                v[at] = -0.0;
+                assert_eq!(bits(min_max_f64(&v, None)), want(-0.0, 0.0), "{n} {at}");
+                assert_eq!(bits(min_max_f64(&v, Some(&all))), want(-0.0, 0.0), "{n} {at}");
+                let v: Vec<f64> = v.iter().map(|x| -x).collect();
+                assert_eq!(bits(min_max_f64(&v, None)), want(-0.0, 0.0), "{n} {at}");
+                assert_eq!(bits(min_max_f64(&v, Some(&all))), want(-0.0, 0.0), "{n} {at}");
+                // (one that has no value does not count)
+                let others = Bitmap::from_fn(n, |i| i != at);
+                assert_eq!(bits(min_max_f64(&v, Some(&others))), want(-0.0, -0.0), "{n} {at}");
+            }
         }
     }
 

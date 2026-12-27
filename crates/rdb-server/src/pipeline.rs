@@ -7,6 +7,7 @@
 use crate::error::{EsError, EsResult};
 use crate::painless::{context, V};
 use crate::rowscript::BucketScript;
+use rdb_common::float::{higher, lower};
 use serde_json::{json, Map, Value as J};
 
 #[derive(Debug)]
@@ -426,7 +427,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
             let n = present.len() as f64;
             let sum: f64 = present.iter().sum();
             let (min, max) = present.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(*v), hi.max(*v))
+                (lower(lo, *v), higher(hi, *v))
             });
             let mean = sum / n;
             let sd = (present.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
@@ -576,7 +577,7 @@ pub fn apply_sibling(p: &Pipe, siblings: &Map<String, J>) -> EsResult<J> {
         }
     };
     let (min, max) = nums.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-        (lo.min(*v), hi.max(*v))
+        (lower(lo, *v), higher(hi, *v))
     });
     Ok(match kind {
         Sibling::Avg => json!({"value": if nums.is_empty() { J::Null } else { num(sum / n) }}),

@@ -11,6 +11,7 @@ use crate::compress::{self, Compression};
 use crate::double::{self, F64Scheme, F64View};
 use crate::int::{self, IntView};
 use crate::{bitpack, Rd};
+use rdb_common::float::{higher, lower};
 use rdb_common::{Error, Result};
 use std::sync::OnceLock;
 
@@ -159,8 +160,8 @@ fn stats_f64(vals: &[f64], s: &mut BlockStats) {
     for v in vals {
         if !v.is_nan() {
             any = true;
-            mn = mn.min(*v);
-            mx = mx.max(*v);
+            mn = lower(mn, *v);
+            mx = higher(mx, *v);
         } else {
             s.has_nan = true;
         }

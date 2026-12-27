@@ -739,8 +739,8 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
         Mode::Avg => (a + b) / 2.0,
         // (as `Math.max` and `Math.min`: what is no number stays none)
         Mode::Max | Mode::Min if a.is_nan() || b.is_nan() => f64::NAN,
-        Mode::Max => a.max(b),
-        Mode::Min => a.min(b),
+        Mode::Max => rdb_common::float::higher(a, b),
+        Mode::Min => rdb_common::float::lower(a, b),
         Mode::Replace | Mode::First => b,
     }
 }

@@ -6,6 +6,7 @@ use crate::error::{EsError, EsResult};
 use crate::index::{Dv, SegState};
 use crate::mapping::{FType, FieldDef};
 use crate::query::{self, limits, ShardCtx, Q};
+use rdb_common::float::{higher, lower};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
@@ -4220,8 +4221,8 @@ fn collect_hist(d: &AggDef, p: &Prep, s: &mut St, row: u32) -> EsResult<()> {
                 m.count = m.count.saturating_add(c);
                 if *kind != MetricKind::ValueCount {
                     m.sum.add(v * c as f64);
-                    m.min = m.min.min(v);
-                    m.max = m.max.max(v);
+                    m.min = lower(m.min, v);
+                    m.max = higher(m.max, v);
                 }
             }
         }
@@ -5096,8 +5097,8 @@ fn met_add(m: &mut Met, kind: MetricKind, v: Option<f64>) {
         m.count += 1;
         if kind != MetricKind::ValueCount {
             m.sum.add(v);
-            m.min = m.min.min(v);
-            m.max = m.max.max(v);
+            m.min = lower(m.min, v);
+            m.max = higher(m.max, v);
         }
     }
 }
@@ -5124,8 +5125,8 @@ pub(crate) fn met_add_run(m: &mut Met, kind: MetricKind, vals: &[f64], rows: &[u
             delta = corrected - (updated - value);
             value = updated;
         }
-        lo = lo.min(v);
-        hi = hi.max(v);
+        lo = lower(lo, v);
+        hi = higher(hi, v);
     }
     m.sum.value = value;
     m.sum.delta = delta;
@@ -5181,8 +5182,8 @@ fn ext_add_ints(
     m.count += cnt;
     m.sum.add(sum as f64);
     m.sum_sq.add(sq as f64);
-    m.min = m.min.min(lo as f64);
-    m.max = m.max.max(hi as f64);
+    m.min = lower(m.min, lo as f64);
+    m.max = higher(m.max, hi as f64);
 }
 
 /// Dense loop for a root aggregation if its shape is supported; otherwise false (general row-by-row path).
@@ -6564,8 +6565,8 @@ fn collect_primary(
                 m.count += 1;
                 if *kind != MetricKind::ValueCount {
                     m.sum.add(v);
-                    m.min = m.min.min(v);
-                    m.max = m.max.max(v);
+                    m.min = lower(m.min, v);
+                    m.max = higher(m.max, v);
                 }
             } else if *kind == MetricKind::ValueCount
                 && (p.dv.as_ref().is_some_and(|dv| dv.has(r))
@@ -7839,8 +7840,8 @@ fn merge_state(d: &AggDef, into: &mut St, from: St, plain: bool) {
             a.count += b.count;
             let _ = plain;
             a.sum.add(b.sum.value);
-            a.min = a.min.min(b.min);
-            a.max = a.max.max(b.max);
+            a.min = lower(a.min, b.min);
+            a.max = higher(a.max, b.max);
         }
         (St::Card(a), St::Card(b)) => a.merge(b),
         (St::Comp(a, cut_a), St::Comp(b, cut_b)) => {
@@ -9268,7 +9269,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             // empty buckets between the first and last when min_doc_count = 0; extended_bounds widen the range
             let (low, high) = (bounds.0.map(floor), bounds.1.map(floor));
             let range = match (entries.first(), entries.last()) {
-                (Some((a, _)), Some((z, _))) => Some((low.map_or(*a, |lo| a.min(lo)), high.map_or(*z, |hi| z.max(hi)))),
+                (Some((a, _)), Some((z, _))) => {
+                    Some((low.map_or(*a, |lo| lower(*a, lo)), high.map_or(*z, |hi| higher(*z, hi))))
+                }
                 // (nothing was found: the bounds alone, when both are given)
                 _ => low.zip(high),
             };
@@ -9279,7 +9282,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             };
             let range = match &nan {
                 Some(_) => entries.last().map_or(low.zip(high), |z| {
-                    range.map(|(a, _)| (a, high.map_or(z.0, |hi| z.0.max(hi))))
+                    range.map(|(a, _)| (a, high.map_or(z.0, |hi| higher(z.0, hi))))
                 }),
                 None => range,
             };
