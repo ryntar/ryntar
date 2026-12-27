@@ -1729,6 +1729,47 @@ const ATTACKS: &[Attack] = &[
             t.json("POST", "/_ingest/pipeline/_simulate", simulated);
         }
     }),
+    ("names in place of every character", |t| {
+        let text = "a".repeat(t.n(4_000_000));
+        let redact =
+            |patterns: Value, prefix: String| json!({"redact": {"field": "f", "patterns": patterns, "prefix": prefix}});
+        // (each finds something, or nothing at all, at every place)
+        simulate(
+            t,
+            vec![redact(json!(["(?<A>.*?)", "(?<B>x*)", "(?<C>a)"]), "<".into())],
+            json!({ "f": text }),
+        );
+        simulate(
+            t,
+            vec![redact(json!(["(?<A>.*?)"]), "p".repeat(t.n(100_000)))],
+            json!({ "f": text }),
+        );
+    }),
+    ("documents that a policy makes longer", |t| {
+        let i = t.ix();
+        let map = json!({"mappings": {"dynamic": false, "properties": {"k": {"type": "keyword"}}}});
+        t.json("PUT", &format!("/{i}"), map);
+        let long = "x".repeat(t.n(1_000_000));
+        for d in 0..40 {
+            t.json("PUT", &format!("/{i}/_doc/{d}"), json!({"k": "a", "v": long}));
+        }
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        let policy = json!({"match": {"indices": i, "match_field": "k", "enrich_fields": ["v"]}});
+        t.json("PUT", &format!("/_enrich/policy/{i}"), policy);
+        t.send("POST", &format!("/_enrich/policy/{i}/_execute"), "");
+        let enrich = json!({"enrich": {"policy_name": i, "field": "k", "target_field": "u", "max_matches": 128}});
+        t.json(
+            "PUT",
+            &format!("/_ingest/pipeline/{i}"),
+            json!({ "processors": [enrich] }),
+        );
+        let line = "{\"index\":{}}\n{\"k\":\"a\"}\n{\"index\":{}}\n{\"k\":\"b\"}\n";
+        t.send("POST", &format!("/{i}-to/_bulk?pipeline={i}"), &line.repeat(t.n(200)));
+        t.send("DELETE", &format!("/{i}-to"), "");
+        t.send("DELETE", &format!("/_ingest/pipeline/{i}"), "");
+        t.send("DELETE", &format!("/_enrich/policy/{i}"), "");
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
     ("a slow search of many parts", |t| {
         t.few();
         let b = "{}\n{\"query\":{\"match_all\":{}},\"aggs\":{\"a\":{\"terms\":{\"field\":\"n\"}}}}\n";
