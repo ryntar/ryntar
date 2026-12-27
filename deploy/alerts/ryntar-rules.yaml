@@ -110,6 +110,27 @@ groups:
         annotations:
           summary: "ryntar: search p95 more than doubled compared to the previous hour"
 
+  - name: ryntar.kv
+    rules:
+      - alert: RyntarKvShardWithoutPrimary
+        # (every node tells what it knows of the cluster: one that is cut off knows less)
+        expr: max by (shard) (ryntar_kv_shard_has_primary) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar: the kv shard {{ $labels.shard }} has no primary, its keys take no writes"
+      - alert: RyntarKvJournalFailed
+        expr: max by (instance) (ryntar_kv_journal_failed) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "ryntar {{ $labels.instance }}: the kv journal cannot be written, writes are refused"
+      - alert: RyntarKvReplicaBehind
+        expr: max by (instance, replica) (ryntar_kv_replica_lag_bytes) > 64 * 1024 * 1024
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "ryntar {{ $labels.instance }}: the kv replica {{ $labels.replica }} is more than 64 MB behind"
+
   - name: ryntar.replication
     rules:
       - alert: RyntarReplicaLag

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generates crates/cdb-server/src/uax29_tables.rs: the character classes of Lucene's StandardTokenizer.
+"""Generates crates/rdb-server/src/uax29_tables.rs: the character classes of Lucene's StandardTokenizer.
 
 The tokenizer's grammar is compiled against fixed Unicode data, so the tables come from those versions and not
 from the newest ones:
 
-    gen.py <ucd dir> <emoji-data.txt> <ucd version> <emoji version> > crates/cdb-server/src/uax29_tables.rs
+    gen.py <ucd dir> <emoji-data.txt> <ucd version> <emoji version> > crates/rdb-server/src/uax29_tables.rs
 
 <ucd dir> holds WordBreakProperty.txt, LineBreak.txt and Scripts.txt of the Unicode Character Database
 (https://www.unicode.org/Public/<version>/ucd/, the first one under auxiliary/); emoji-data.txt is

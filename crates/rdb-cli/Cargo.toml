@@ -1,0 +1,25 @@
+[package]
+license.workspace = true
+name = "rdb-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ryntar"
+path = "src/main.rs"
+
+[dependencies]
+rdb-common.workspace = true
+signal-hook.workspace = true
+crc32fast.workspace = true
+libc.workspace = true
+rdb-codec.workspace = true
+rdb-format.workspace = true
+rdb-engine.workspace = true
+mimalloc = { workspace = true, optional = true }
+
+[features]
+default = ["mimalloc"]
+
+[lints]
+workspace = true

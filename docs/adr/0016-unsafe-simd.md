@@ -10,10 +10,10 @@ it is checked by CI on x86-64.
 
 | where | why | test |
 |---|---|---|
-| `cdb-codec/simd.rs` (x86-64 only) | calling functions with `target_feature(avx2)` | property test `matches_scalar` (on x86 — in CI) |
-| `cdb-format/storage.rs` (3 blocks) | mmap / munmap / a slice over the mapping | `all_backends` (mmap mode) |
-| `cdb-common/sysinfo.rs` (macOS) | `sysctlbyname("hw.memsize")` | `sysinfo::sane` |
-| `cdb-engine/query.rs` (Linux) | `sched_setaffinity` | `pinned_thread_pool_executes_queries` (in CI on Linux) |
+| `rdb-codec/simd.rs` (x86-64 only) | calling functions with `target_feature(avx2)` | property test `matches_scalar` (on x86 — in CI) |
+| `rdb-format/storage.rs` (3 blocks) | mmap / munmap / a slice over the mapping | `all_backends` (mmap mode) |
+| `rdb-common/sysinfo.rs` (macOS) | `sysctlbyname("hw.memsize")` | `sysinfo::sane` |
+| `rdb-engine/query.rs` (Linux) | `sched_setaffinity` | `pinned_thread_pool_executes_queries` (in CI on Linux) |
 | test `log_noalloc`, benchmark `alloc` | a counting allocator, direct `GlobalAlloc` calls | — |
 
 The rule "unsafe only with a measured gain" was met as follows: mmap gives 13% on a cold read (ADR-0006) and stays an

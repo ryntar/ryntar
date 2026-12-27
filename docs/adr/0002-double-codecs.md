@@ -4,7 +4,7 @@
 go to the integer codec, values that do not round-trip bit-for-bit are exceptions). If exceptions > 1/8, the smaller of
 XOR and byte-stream-split + general compression (or raw) is chosen; runs of repeats go through RLE on the bit representation.
 
-**Measurements** (`cargo bench -p cdb-codec`, bytes per value / ns per value on read):
+**Measurements** (`cargo bench -p rdb-codec`, bytes per value / ns per value on read):
 
 | dataset | ALP-lite | BSS+lz4 | BSS+zstd | XOR | raw |
 |---|---|---|---|---|---|

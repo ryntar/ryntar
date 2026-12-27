@@ -3,7 +3,7 @@
 **Context.** Tables with 2000+ numeric columns; a query touches 2–10 of them and must finish in milliseconds on
 cold data. The starting point of the assignment: "Parquet metadata scales poorly to thousands of columns — verify".
 
-**Verification (measured, `tools/parquet-check`, crate `parquet` 55, 65,536 rows × 4 row groups):**
+**Verification (measured, a bench of its own, crate `parquet` 55, 65,536 rows × 4 row groups):**
 
 | | 30 columns | 2000 columns |
 |---|---|---|
@@ -16,7 +16,7 @@ cold data. The starting point of the assignment: "Parquet metadata scales poorly
 The Parquet footer is parsed in full and grows as "columns × row groups": at 10M rows and 8192-row blocks that is
 ~1200 groups, i.e. hundreds of milliseconds for metadata alone.
 
-**Decision.** A custom format (`cdb-format/src/segment.rs`): data → column metadata blobs → a catalog of
+**Decision.** A custom format (`rdb-format/src/segment.rs`): data → column metadata blobs → a catalog of
 fixed 24-byte records → a 48-byte footer. Opening = one read of the file tail; a column = direct hit by
 id (or binary search) + one read of its metadata; the other columns are not parsed. CRC32 on every block, metadata
 blob, catalog and footer; the CRC of the whole file is in the manifest (for replication). The format version is in the footer, dispatch by

@@ -114,6 +114,9 @@ def main():
     missing = [x for x in ids if x not in have]
     print(f"writes acknowledged: {sum(acked.values())} counters, {len(ids)} stream entries; "
           f"counters behind: {lost}, stream entries missing: {len(missing)}")
+    if not acked or not ids:
+        print("nothing was acknowledged: this shows nothing")
+        sys.exit(2)
     sys.exit(1 if lost or missing else 0)
 
 

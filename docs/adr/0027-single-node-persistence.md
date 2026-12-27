@@ -12,3 +12,5 @@ and on SIGTERM; on SIGTERM the buffers are flushed into segments. At startup the
 
 **Limitation.** There is no operation log (translog): documents that were accepted but did not reach a refresh are
 lost on `kill -9` (in ES the translog saves them). In a cluster they are preserved by the replicas (the replicas' operation log, ADR-0024).
+
+**Since 2026-12-25** a single node has a journal: ADR-0046.

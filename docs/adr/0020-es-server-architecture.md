@@ -8,13 +8,13 @@ ADR-0034, ADR-0035; decoded columns remain for the paths listed there); flush an
 two consequences at the end were lifted earlier by ADR-0027 and ADR-0033.
 
 **Context.** We need a server that, for a Go application using the official client, is indistinguishable from Elasticsearch 9.5.7
-(test bench: 498 requests, reference responses). The core table (`cdb-engine::Table`) stores columns, but ES semantics also require
+(test bench: 498 requests, reference responses). The core table (`rdb-engine::Table`) stores columns, but ES semantics also require
 per segment: a stored `_source` in the original bytes, `_id` → row, a full-text index with positions
 and Lucene norms, `_ignored`, geo_shape, document versions/seq_no, visibility by refresh.
 
-**Decision.** The `cdb-server` crate builds its own "index → shards → segments" layer from core parts:
-`SegmentWriter/SegmentReader` (doc-value columns), `BlockCache` and `Storage` (`cdb-format`), the `Pred` filters
-and `SegmentView` (`cdb-engine`), the memory budget, configuration, logs and metrics (`cdb-common`). On top is its own:
+**Decision.** The `rdb-server` crate builds its own "index → shards → segments" layer from core parts:
+`SegmentWriter/SegmentReader` (doc-value columns), `BlockCache` and `Storage` (`rdb-format`), the `Pred` filters
+and `SegmentView` (`rdb-engine`), the memory budget, configuration, logs and metrics (`rdb-common`). On top is its own:
 * a shard = an indexing buffer + unpublished segments + a published snapshot `Arc<ShardSnapshot>`;
   refresh atomically swaps the snapshot (search sees either the old or the new state in full);
 * `_source` is a separate segment file, in blocks of 128 documents, lz4, through the block cache;
