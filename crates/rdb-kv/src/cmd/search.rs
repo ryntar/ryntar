@@ -3632,12 +3632,12 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
         "sum" => AV::N(nums().iter().sum()),
         "min" => nums()
             .into_iter()
-            .reduce(f64::min)
+            .reduce(|a, b| if b < a { b } else { a })
             .map(AV::N)
             .unwrap_or(AV::N(f64::INFINITY)),
         "max" => nums()
             .into_iter()
-            .reduce(f64::max)
+            .reduce(|a, b| if b > a { b } else { a })
             .map(AV::N)
             .unwrap_or(AV::N(f64::NEG_INFINITY)),
         "avg" => {

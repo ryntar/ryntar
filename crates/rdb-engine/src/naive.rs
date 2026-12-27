@@ -238,10 +238,12 @@ impl NaiveTable {
         let fv: Vec<f64> = vals.iter().filter_map(|v| v.as_f64()).collect();
         let sum: f64 = fv.iter().sum();
         let non_nan = fv.iter().copied().filter(|v| !v.is_nan());
-        let min = non_nan
-            .clone()
-            .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.min(v))));
-        let max = non_nan.fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))));
+        let min = non_nan.clone().fold(None, |m: Option<f64>, v| {
+            Some(m.map_or(v, |m| rdb_common::float::lower(m, v)))
+        });
+        let max = non_nan.fold(None, |m: Option<f64>, v| {
+            Some(m.map_or(v, |m| rdb_common::float::higher(m, v)))
+        });
         match a.func {
             AggFunc::Sum => AggOut::Float((n > 0).then_some(sum)),
             AggFunc::Min => AggOut::Float(min),

@@ -9,6 +9,8 @@ const STAYS: &[(&str, &str)] = &[
     ("crates/rdb-server/src/cluster.rs", "cdbP"),   // ids of points in time
     ("crates/rdb-server/src/scope.rs", "cdbP00"),
     ("crates/rdb-server/tests/cluster.rs", "cdbS00"),
+    // what those who embed the crates have to change
+    ("docs/releases/1.4.0.md", "`cdb-*` are `rdb-*`"),
     ("crates/rdb-common/tests/names.rs", ""),
 ];
 

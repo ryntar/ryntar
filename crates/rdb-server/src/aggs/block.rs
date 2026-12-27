@@ -623,8 +623,8 @@ impl Reader {
             if m.has_minmax {
                 any = true;
                 let (a, z) = self.meta_f64(b);
-                lo = lo.min(a);
-                hi = hi.max(z);
+                lo = lower(lo, a);
+                hi = higher(hi, z);
             }
         }
         (any.then_some((lo, hi)), nan)
@@ -2004,8 +2004,8 @@ impl Acc {
                 m.count += c;
                 if *kind != MetricKind::ValueCount {
                     m.sum.add(sum[o] as f64);
-                    m.min = m.min.min(min[o] as f64);
-                    m.max = m.max.max(max[o] as f64);
+                    m.min = lower(m.min, min[o] as f64);
+                    m.max = higher(m.max, max[o] as f64);
                 }
             }
             (Acc::Float { mets, init, .. }, St::Met(m)) => {

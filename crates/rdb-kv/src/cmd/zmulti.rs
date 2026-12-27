@@ -71,8 +71,10 @@ fn agg(a: Agg, x: f64, y: f64) -> f64 {
                 s
             }
         }
-        Agg::Min => x.min(y),
-        Agg::Max => x.max(y),
+        // (of the two zeros the first, as in Redis)
+        Agg::Min if y < x => y,
+        Agg::Max if y > x => y,
+        Agg::Min | Agg::Max => x,
     }
 }
 
