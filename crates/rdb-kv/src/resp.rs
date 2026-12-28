@@ -358,6 +358,8 @@ impl Reader {
             return true;
         }
         match (self.left, b.first()) {
+            // (one digit, as nearly all have)
+            (0, Some(b'*')) if b.get(2) == Some(&b'\r') => false,
             // (an error, or one that has not come, takes nothing)
             (0, Some(b'*')) => find_crlf(b, 0)
                 .and_then(|e| num(&b[1..e]))
