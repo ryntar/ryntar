@@ -4,6 +4,9 @@
 //! Every attack runs in a process of its own ([`attacked`]), in sizes from small to the full one: a check that stands
 //! in one place often refuses the largest and lets a smaller one through. The allocator of this program gives out no
 //! more than [`TOTAL`]; past that the process ends, as a container does, and the attack is reported.
+//!
+//! They make very many small files in the folder for temporary ones (`TMPDIR`): on a slow disk some take longer than the
+//! ten minutes they have. Nothing else that needs the network should run beside this test.
 // (the standard collections are kept out of the server, where memory may be refused)
 #![allow(clippy::disallowed_types)]
 use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
@@ -1268,12 +1271,14 @@ const ATTACKS: &[Attack] = &[
     ("histograms side by side", |t| {
         let h = json!({"histogram": {"field": "n", "interval": 1, "min_doc_count": 0, "extended_bounds": {"min": 0, "max": 65000 / 30}}});
         let subs = map(30, |i| (format!("s{i}"), json!({"max": {"field": "n"}})));
-        histogram(t, json!({}), subs);
+        t.few();
+        // (first: the other is refused in every size, and what it took may still be on its way back)
         t.json(
             "POST",
             "/few/_search",
             json!({"size": 0, "aggs": map(t.n(3000), |i| (format!("h{i}"), h.clone()))}),
         );
+        histogram(t, json!({}), subs);
     }),
     ("objects below a long name", |t| {
         let (i, name) = (t.ix(), "k".repeat(64_000));
@@ -6199,6 +6204,22 @@ const ALWAYS_REFUSED: &[&str] = &[];
 /// Some attacks at a time: each may take [`TOTAL`].
 const SIDE_BY_SIDE: usize = 6;
 
+/// Attacks with many connections, or much that waits in them, come after the others and each alone (parts of names): they
+/// use up the network buffers of the system, and nothing that runs beside them can connect then.
+const ALONE: &[&str] = &[
+    "kv many clients",
+    "kv connections that had many replies",
+    "kv prefixes and keys that begin alike",
+    "kv commands that wait",
+    "kv replies of what a client has set",
+    "kv what stands before a wait",
+    "kv many small things that stay",
+    "kv many empty things in a document",
+    "kv changes that many search indexes are told of",
+    "kv clients that wait and are told of long keys",
+    "kv keys of an index that go at once",
+];
+
 #[test]
 fn no_request_ends_the_server() {
     if let Ok(at) = std::env::var(PEER) {
@@ -6241,6 +6262,25 @@ fn no_request_ends_one_of_two_nodes() {
     attack(2, SIDE_BY_SIDE * 2 / 3);
 }
 
+/// The folder of one attack for its temporary files.
+struct Own(std::path::PathBuf);
+
+impl Own {
+    fn new() -> Own {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ryntar-memory-of-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        Own(dir)
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Every attack on a server, or a cluster of `nodes`.
 fn attack(nodes: usize, side_by_side: usize) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -6256,120 +6296,130 @@ fn attack(nodes: usize, side_by_side: usize) {
         .filter(|n| only.split('|').any(|o| n.contains(o)))
         .collect();
     assert!(!list.is_empty(), "no attack is named [{only}]");
-    let next = AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(Vec::new());
-    rdb_common::thread::scope(|s| {
-        for _ in 0..side_by_side {
-            s.spawn(|| {
-                while let Some(name) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let start = Instant::now();
-                    let out = once_more(CHILD, name)
-                        .env(NODES, nodes.to_string())
-                        .output()
-                        .expect("a process");
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
-                    let mut started_again = true;
-                    if let Some(at) = text.lines().find_map(|l| l.strip_prefix(KILLED)) {
-                        let c = once_more(AGAIN, at)
-                            .env(NODES, nodes.to_string())
-                            // (it is the same server, with the same memory)
-                            .env(CHILD, name)
-                            .output()
-                            .expect("the node");
-                        started_again = c.status.success();
-                        if !started_again {
-                            err.push_str(&format!("the node does not start again: {}\n", c.status));
+    let (alone, together): (Vec<&str>, Vec<&str>) = list.iter().partition(|n| ALONE.iter().any(|a| n.contains(a)));
+    for (list, side_by_side) in [(together, side_by_side), (alone, 1)] {
+        let next = AtomicUsize::new(0);
+        rdb_common::thread::scope(|s| {
+            for _ in 0..side_by_side {
+                s.spawn(|| {
+                    while let Some(name) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if side_by_side == 1 && cfg!(target_os = "macos") {
+                            // (the buffers of closed connections come back after some time)
+                            std::thread::sleep(Duration::from_secs(20));
                         }
-                        err.push_str(&String::from_utf8_lossy(&c.stderr));
-                        let _ = std::fs::remove_dir_all(place(at).1);
-                    }
-                    let took = start.elapsed().as_secs();
-                    let told = unasked(&err).is_some();
-                    let said = answers(&text);
-                    // (an attack whose every request is refused for its form attacks nothing; one that a limit refuses in
-                    // every size has shown that)
-                    let formless = !said.is_empty()
-                        && said
-                            .split(", ")
-                            .all(|a| a.ends_with("x 400") || a.ends_with("x kv-error"))
-                        && !text.lines().any(|l| {
-                            let why = l
-                                .split_once(" bytes): 400 ")
-                                .or_else(|| l.split_once(" bytes): kv-error "));
-                            why.is_some_and(|(_, a)| of_limit(a))
-                        });
-                    let kinds = formless_kinds(&text);
-                    if !kinds.is_empty() {
-                        println!(
-                            "       refused for their form in every size:\n         {}",
-                            kinds.join("\n         ")
-                        );
-                    }
-                    // (one in a thread ends only that)
-                    let idle = !said.is_empty() && !did_some(&text) && !ALWAYS_REFUSED.contains(name);
-                    if idle {
-                        println!("       nothing was done in the smallest size");
-                    }
-                    let silent = text.contains(CLOSED) && !err.contains("memory is short: connections");
-                    if silent {
-                        println!("       a connection was closed, and nothing says why");
-                    }
-                    let good = out.status.success()
-                        && !silent
-                        && kinds.is_empty()
-                        && started_again
-                        && !told
-                        && !formless
-                        && !idle
-                        && !err.contains("panicked at");
-                    let name = &format!("{nodes}: {name}");
-                    if good && said.is_empty() {
-                        println!("none   {name} ({took} s): it attacked nothing");
-                    } else if good {
-                        println!("ok     {name} ({took} s): {said}");
-                    } else {
-                        println!("FAILED {name} ({took} s): {}", out.status);
-                        failed.lock().unwrap().push(name.to_string());
-                    }
-                    // (a request that is refused for its form attacks nothing)
-                    for l in text
-                        .lines()
-                        .filter(|l| l.contains(" bytes): 400 ") || l.starts_with("  slow"))
-                    {
-                        let (request, answer) = l.split_once(" bytes): 400 ").unwrap_or((l, ""));
-                        // (the last reason is the one of the part that failed)
-                        let why = answer.rsplit("\"reason\":\"").next().unwrap_or(answer);
-                        println!("       {request}): {}", why.chars().take(160).collect::<String>());
-                    }
-                    if !good || !only.is_empty() {
-                        let last = |t: &str, n: usize| {
-                            let l: Vec<&str> = t.lines().filter(|l| !l.starts_with('{')).collect();
-                            l[l.len().saturating_sub(n)..].join("\n")
-                        };
-                        println!("{}\n{}\n", last(&text, 40), last(&err, 40));
-                        // (each process of the attack may have ended with one)
-                        for (at, _) in err.match_indices("panicked at") {
+                        let start = Instant::now();
+                        // (what an attack that ends its process leaves goes with this folder)
+                        let own = Own::new();
+                        let out = once_more(CHILD, name)
+                            .env("TMPDIR", &own.0)
+                            .env(NODES, nodes.to_string())
+                            .output()
+                            .expect("a process");
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        let mut err = String::from_utf8_lossy(&out.stderr).into_owned();
+                        let mut started_again = true;
+                        if let Some(at) = text.lines().find_map(|l| l.strip_prefix(KILLED)) {
+                            let c = once_more(AGAIN, at)
+                                .env(NODES, nodes.to_string())
+                                // (it is the same server, with the same memory)
+                                .env(CHILD, name)
+                                .output()
+                                .expect("the node");
+                            started_again = c.status.success();
+                            if !started_again {
+                                err.push_str(&format!("the node does not start again: {}\n", c.status));
+                            }
+                            err.push_str(&String::from_utf8_lossy(&c.stderr));
+                            let _ = std::fs::remove_dir_all(place(at).1);
+                        }
+                        let took = start.elapsed().as_secs();
+                        let told = unasked(&err).is_some();
+                        let said = answers(&text);
+                        // (an attack whose every request is refused for its form attacks nothing; one that a limit refuses in
+                        // every size has shown that)
+                        let formless = !said.is_empty()
+                            && said
+                                .split(", ")
+                                .all(|a| a.ends_with("x 400") || a.ends_with("x kv-error"))
+                            && !text.lines().any(|l| {
+                                let why = l
+                                    .split_once(" bytes): 400 ")
+                                    .or_else(|| l.split_once(" bytes): kv-error "));
+                                why.is_some_and(|(_, a)| of_limit(a))
+                            });
+                        let kinds = formless_kinds(&text);
+                        if !kinds.is_empty() {
                             println!(
-                                "PANIC {}",
-                                err[at..]
-                                    .lines()
-                                    .take(6)
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                                    .chars()
-                                    .take(1500)
-                                    .collect::<String>()
+                                "       refused for their form in every size:\n         {}",
+                                kinds.join("\n         ")
                             );
                         }
-                        // (where the first of it was)
-                        let at = unasked(&err).unwrap_or(err.len());
-                        println!("{}", err[at..].lines().take(90).collect::<Vec<_>>().join("\n"));
+                        // (one in a thread ends only that)
+                        let idle = !said.is_empty() && !did_some(&text) && !ALWAYS_REFUSED.contains(name);
+                        if idle {
+                            println!("       nothing was done in the smallest size");
+                        }
+                        let silent = text.contains(CLOSED) && !err.contains("memory is short: connections");
+                        if silent {
+                            println!("       a connection was closed, and nothing says why");
+                        }
+                        let good = out.status.success()
+                            && !silent
+                            && kinds.is_empty()
+                            && started_again
+                            && !told
+                            && !formless
+                            && !idle
+                            && !err.contains("panicked at");
+                        let name = &format!("{nodes}: {name}");
+                        if good && said.is_empty() {
+                            println!("none   {name} ({took} s): it attacked nothing");
+                        } else if good {
+                            println!("ok     {name} ({took} s): {said}");
+                        } else {
+                            println!("FAILED {name} ({took} s): {}", out.status);
+                            failed.lock().unwrap().push(name.to_string());
+                        }
+                        // (a request that is refused for its form attacks nothing)
+                        for l in text
+                            .lines()
+                            .filter(|l| l.contains(" bytes): 400 ") || l.starts_with("  slow"))
+                        {
+                            let (request, answer) = l.split_once(" bytes): 400 ").unwrap_or((l, ""));
+                            // (the last reason is the one of the part that failed)
+                            let why = answer.rsplit("\"reason\":\"").next().unwrap_or(answer);
+                            println!("       {request}): {}", why.chars().take(160).collect::<String>());
+                        }
+                        if !good || !only.is_empty() {
+                            let last = |t: &str, n: usize| {
+                                let l: Vec<&str> = t.lines().filter(|l| !l.starts_with('{')).collect();
+                                l[l.len().saturating_sub(n)..].join("\n")
+                            };
+                            println!("{}\n{}\n", last(&text, 40), last(&err, 40));
+                            // (each process of the attack may have ended with one)
+                            for (at, _) in err.match_indices("panicked at") {
+                                println!(
+                                    "PANIC {}",
+                                    err[at..]
+                                        .lines()
+                                        .take(6)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                        .chars()
+                                        .take(1500)
+                                        .collect::<String>()
+                                );
+                            }
+                            // (where the first of it was)
+                            let at = unasked(&err).unwrap_or(err.len());
+                            println!("{}", err[at..].lines().take(90).collect::<Vec<_>>().join("\n"));
+                        }
                     }
-                }
-            });
-        }
-    });
+                });
+            }
+        });
+    }
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "these ended the server: {failed:?}");
 }
