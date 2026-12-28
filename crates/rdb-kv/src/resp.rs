@@ -348,6 +348,26 @@ impl Reader {
         self.bytes > 64 << 10
     }
 
+    /// Whether the command that is read from `b` next may take memory to speak of, by what it becomes: each argument is
+    /// a vector of its own, many times as long as the few bytes it may have come in. For one client that is little, but
+    /// thousands may be read at the same moment, when what all of them waited for has come.
+    pub fn becomes_much(&self, b: &[u8]) -> bool {
+        /// (with their vectors they take less than the buffer they come in)
+        const FEW: usize = 128;
+        if b.len() > 64 << 10 || self.is_long() {
+            return true;
+        }
+        match (self.left, b.first()) {
+            // (an error, or one that has not come, takes nothing)
+            (0, Some(b'*')) => find_crlf(b, 0)
+                .and_then(|e| num(&b[1..e]))
+                .is_some_and(|n| n > FEW as i64),
+            // (a word has one byte at least, and a space)
+            (0, _) => b.len() > 2 * FEW && b.iter().take_while(|&&c| c != b'\n').take(2 * FEW + 1).count() > 2 * FEW,
+            (left, _) => self.args.len() + left > FEW,
+        }
+    }
+
     /// The next command of `b`, and how many bytes of `b` were used (also when more are needed). A client that has
     /// not signed in may send 10 arguments of 16 KB, as with Redis.
     pub fn next(&mut self, b: &[u8], authed: bool) -> (Parsed, usize) {
@@ -667,6 +687,25 @@ pub fn encode_cmd<A: AsRef<[u8]>>(out: &mut Vec<u8>, args: &[A]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_of_many_short_arguments_is_much() {
+        let many = |n: usize| format!("*{n}\r\n{}", "$1\r\na\r\n".repeat(n)).into_bytes();
+        let much = |b: &[u8]| Reader::default().becomes_much(b);
+        assert!(!much(&many(3)) && !much(&many(128)));
+        assert!(much(&many(129)) && much(&many(2300)));
+        // (many commands together are not one)
+        assert!(!much(&many(2).repeat(500)) && !much(&b"PING\r\n".repeat(500)));
+        // words of a line, also of one whose end has not come
+        assert!(much("a ".repeat(1000).as_bytes()) && much(format!("{}\r\n", "a ".repeat(1000)).as_bytes()));
+        assert!(!much(b"") && !much(b"*") && !much(b"*x\r\n") && !much(b"*-1\r\n"));
+        // the rest of a command, however little comes at a time
+        let (all, mut r) = (many(2300), Reader::default());
+        let (_, used) = r.next(&all[..5000], true);
+        assert!(r.becomes_much(&all[used..used + 7]));
+        r.next(&all[used..], true);
+        assert!(!r.becomes_much(&many(3)));
+    }
 
     #[test]
     fn multibulk_and_inline_commands_are_read() {

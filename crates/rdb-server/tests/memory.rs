@@ -4392,6 +4392,28 @@ const ATTACKS: &[Attack] = &[
         t.send("DELETE", &format!("/_query_rules/{id}"), "");
         t.wipe(&id);
     }),
+    // (each is a vector for every two bytes of it, and all are read at the moment the pause ends)
+    ("kv lines of short words after a pause", |t| {
+        let Some(kv) = t.kv else { return };
+        let line = format!("MGET{}\r\n", " a".repeat(30_000));
+        let mut open: Vec<TcpStream> = (0..t.n(2_500)).filter_map(|_| TcpStream::connect(kv).ok()).collect();
+        t.redis(&[words("CLIENT PAUSE 4000")]);
+        let (mut held, mut all) = (0, 0);
+        for c in open.iter_mut() {
+            c.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            all += line.len();
+            held += c.write_all(line.as_bytes()).map_or(0, |()| line.len());
+        }
+        t.held("LINES", held, all);
+        t.comes_in(kv, "PING\r\n", "+PONG");
+        std::thread::sleep(Duration::from_secs(5));
+        drop(open);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            t.redis(&[words("SET small 1")]).starts_with("+OK"),
+            "their memory is not given back"
+        );
+    }),
     ("kv commands that wait", |t| {
         let Some(kv) = t.kv else { return };
         let long = "k".repeat(60_000);
@@ -6211,6 +6233,7 @@ const ALONE: &[&str] = &[
     "kv connections that had many replies",
     "kv prefixes and keys that begin alike",
     "kv commands that wait",
+    "kv lines of short words after a pause",
     "kv replies of what a client has set",
     "kv what stands before a wait",
     "kv many small things that stay",
