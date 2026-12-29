@@ -193,7 +193,15 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * a change of a mapping is refused as in ES when it makes an object of a field or a field of an object, or changes a
   parameter the index was made by (`index`, `store`, `doc_values`, `null_value`, `normalizer`, `format`, `similarity`,
   `index_options` …); `ignore_above`, `copy_to`, `ignore_malformed`, `coerce`, `meta`, `search_analyzer` may change, and
-  one that is left out goes back to its default. A parameter a type does not have is not refused;
+  one that is left out goes back to its default;
+* a mapping of a request (a new index, `_mapping`, templates, `_rollover`) that asks for what is not carried out is refused with
+  400 and `not supported by this server`: `_source` with `enabled: false`, `includes` or `excludes` (the source of a
+  document is always kept whole), `_routing.required: true`, `enabled: false` and `subobjects: false` at the root, `script` of a
+  field, and the settings `index.mode: logsdb` and `index.mapping.source.mode: disabled`. A parameter a type of field, `_source` or
+  `_routing` does not have is refused as in ES. Up to 1.5.0 all of these were taken and passed over: indices and templates made
+  then stay as they are, and **keep the whole source**. `_source.mode: synthetic` and `index.mapping.source.mode: synthetic` are
+  taken, and the source is stored as it was sent; `subobjects: false` of an object is kept and printed, but a field cannot be both
+  a value and an object (`a` and `a.b`);
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,

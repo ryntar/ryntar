@@ -1019,11 +1019,11 @@ impl Templates {
         let alone = |part: &J| {
             let mut l = Layers::new(kind == Kind::Legacy);
             l.add(part);
-            crate::api::check_index_body(&l.body()).map_err(|(_, e)| *e)
+            crate::api::check_index_body(&l.body(), part).map_err(|(_, e)| *e)
         };
         match kind {
             Kind::Legacy => alone(body),
-            Kind::Index => self.check_composed(name, body),
+            Kind::Index => self.check_composed(name, body, &body["template"]),
             Kind::Component => {
                 alone(&body["template"])?;
                 let users = self
@@ -1036,7 +1036,7 @@ impl Templates {
                 };
                 with.component.insert(name.to_string(), Arc::new(body.clone()));
                 for (user, t) in users {
-                    with.check_composed(user, t).map_err(|e| {
+                    with.check_composed(user, t, &J::Null).map_err(|e| {
                         because(
                             format!("updating component template [{name}] results in invalid composable template [{user}] after templates are merged"),
                             &e,
@@ -1048,8 +1048,8 @@ impl Templates {
         }
     }
 
-    fn check_composed(&self, name: &str, t: &J) -> EsResult<()> {
-        crate::api::check_index_body(&self.composed(t).body()).map_err(|(of_mapping, e)| {
+    fn check_composed(&self, name: &str, t: &J, own: &J) -> EsResult<()> {
+        crate::api::check_index_body(&self.composed(t).body(), own).map_err(|(of_mapping, e)| {
             let e = match of_mapping {
                 true => because(format!("invalid composite mappings for [{name}]"), &e),
                 false => *e,

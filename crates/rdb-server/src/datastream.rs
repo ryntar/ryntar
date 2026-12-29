@@ -867,6 +867,8 @@ pub fn rollover_alias(
     dry_run: bool,
     conditions: &[Condition],
 ) -> EsResult<J> {
+    crate::mapcheck::settings(&body["settings"])?;
+    crate::mapcheck::check(&body["mappings"])?;
     // (as one after the other: when another rollover was first, this one looks again at the index that is written to now)
     const TRIES: usize = 50;
     let catch_up = || srv.node.get().into_iter().for_each(|n| n.catch_up());

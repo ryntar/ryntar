@@ -1003,3 +1003,63 @@ fn a_verbose_simulation_tells_of_each_processor() {
     let r = run(json!([{"drop": {}}, {"set": {"field": "c", "value": 3}}]));
     assert_eq!(of(&r), ["drop dropped"], "{r:?}");
 }
+
+/// A mapping that asks for what is not done is refused wherever a request can bring one, and leaves nothing behind.
+#[test]
+fn a_mapping_that_is_not_carried_out_is_refused_everywhere() {
+    let s = S::new();
+    let m = json!({"mappings": {"_source": {"excludes": ["secret"]}}});
+    let why = "not supported by this server: [_source.excludes]";
+    s.ok("PUT", "/logs-1", json!({"aliases": {"logs": {"is_write_index": true}}}));
+    for (method, path, body) in [
+        ("PUT", "/new", m.clone()),
+        ("PUT", "/logs-1/_mapping", m["mappings"].clone()),
+        (
+            "PUT",
+            "/_index_template/t",
+            json!({"index_patterns": ["n*"], "template": m}),
+        ),
+        ("PUT", "/_component_template/t", json!({"template": m})),
+        (
+            "PUT",
+            "/_template/t",
+            json!({"index_patterns": ["n*"], "mappings": m["mappings"]}),
+        ),
+        ("POST", "/logs/_rollover", m.clone()),
+        (
+            "POST",
+            "/_index_template/_simulate",
+            json!({"index_patterns": ["n*"], "template": m}),
+        ),
+    ] {
+        let (status, answer) = s.call(method, path, &body.to_string());
+        assert!(
+            status == 400 && answer.to_string().contains(why),
+            "{method} {path}: {status} {answer}"
+        );
+    }
+    for path in ["/new", "/logs-000002", "/_index_template/t", "/_component_template/t"] {
+        assert_eq!(s.call("GET", path, "").0, 404, "{path}");
+    }
+}
+
+/// Templates an earlier version stored with settings that are refused now can be put right one after another.
+#[test]
+fn old_templates_can_be_put_right_one_by_one() {
+    use crate::templates::{Kind, Templates};
+    let c = json!({"template": {"mappings": {"_source": {"excludes": ["s"]}}}});
+    let t = json!({"index_patterns": ["n*"], "composed_of": ["c"],
+        "template": {"mappings": {"_routing": {"required": true}}}});
+    let mut old = Templates::default();
+    old.put(Kind::Component, "c", Arc::new(c.clone()), false).unwrap();
+    old.put(Kind::Index, "t", Arc::new(t.clone()), false).unwrap();
+    old.check(Kind::Component, "c", &json!({"template": {}})).unwrap();
+    old.check(
+        Kind::Index,
+        "t",
+        &json!({"index_patterns": ["n*"], "composed_of": ["c"]}),
+    )
+    .unwrap();
+    assert!(old.check(Kind::Component, "c", &c).is_err());
+    assert!(old.check(Kind::Index, "t", &t).is_err());
+}
