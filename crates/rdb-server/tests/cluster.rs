@@ -2754,7 +2754,8 @@ fn stored_scripts_and_odd_values_go_between_nodes() {
     }
 }
 
-/// The first writes to a stream, from every node at once, all go to it.
+/// The first writes to a stream, from every node at once, all go to it. (A node that had heard of a stream, and had not
+/// made its index yet, refused writes to it: the writes come one after another, so that some fall into that moment.)
 #[test]
 fn first_writes_to_a_stream_at_once_all_arrive() {
     let c = Cluster::start("streams-at-once");
@@ -2764,22 +2765,27 @@ fn first_writes_to_a_stream_at_once_all_arrive() {
         "/_index_template/t",
         r#"{"index_patterns":["once-*"],"data_stream":{},"template":{"settings":{"number_of_replicas":0}}}"#,
     );
-    rdb_common::thread::scope(|s| {
-        for i in 0..9 {
-            let c = &c;
-            s.spawn(move || {
-                let r = c.call(
-                    i % 3,
-                    "POST",
-                    "/once-a/_bulk",
-                    "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01\"}\n",
-                );
-                assert_eq!(r["errors"], json!(false), "{r}");
-            });
-        }
-    });
-    c.call(0, "POST", "/once-a/_refresh", "");
-    assert_eq!(c.call(1, "POST", "/once-a/_count", "")["count"], json!(9));
+    const STREAMS: usize = 20;
+    for stream in 0..STREAMS {
+        rdb_common::thread::scope(|s| {
+            for i in 0..9 {
+                let c = &c;
+                s.spawn(move || {
+                    std::thread::sleep(Duration::from_millis((i * stream) as u64));
+                    let r = c.call(
+                        i % 3,
+                        "POST",
+                        &format!("/once-{stream}/_bulk"),
+                        "{\"create\":{}}\n{\"@timestamp\":\"2026-01-01\"}\n",
+                    );
+                    assert_eq!(r["errors"], json!(false), "{stream} {i}: {r}");
+                });
+            }
+        });
+    }
+    c.call(0, "POST", "/once-*/_refresh", "");
+    let count = c.call(1, "POST", "/once-*/_count", "")["count"].clone();
+    assert_eq!(count, json!(9 * STREAMS));
 }
 
 /// Fields that came with an update, and the dimensions of a vector field, were known to one node only: the next change

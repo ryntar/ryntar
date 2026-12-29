@@ -751,7 +751,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
             .filter(|i| payload.contains_key(i.as_str()))
             .map(|i| renamed(i))
             .collect::<EsResult<Vec<_>>>()?);
-        if srv.meta("data_streams").contains_key(&name) {
+        if crate::datastream::all(srv).contains_key(&name) {
             return Err(err(format!(
                 "cannot restore data stream [{name}] because a data stream with the same name already exists"
             )));

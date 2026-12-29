@@ -2531,7 +2531,7 @@ impl Server {
                 let create = req.flag("create");
                 // (made outside of the lock of the catalog: the analysis of a template may take long)
                 let seen = self.templates();
-                let streams: Vec<String> = self.meta(crate::datastream::SECTION).into_keys().collect();
+                let streams: Vec<String> = crate::datastream::all(self).into_keys().collect();
                 guarded_reading(|| {
                     let mut new = seen.clone();
                     new.put(kind, name, body.clone(), create)?;
@@ -2550,7 +2550,7 @@ impl Server {
             }
             "DELETE" => {
                 let name = name.ok_or_else(missing_name)?;
-                let streams: Vec<String> = self.meta(crate::datastream::SECTION).into_keys().collect();
+                let streams: Vec<String> = crate::datastream::all(self).into_keys().collect();
                 self.templates_update(|t| {
                     let before = t.clone();
                     t.delete(kind, name)?;
