@@ -152,8 +152,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `exclude` lists, partitions), `cardinality`, `value_count`, `missing`, `composite` and `multi_terms` sources,
   `ip_range` (`from` / `to`, `mask`, `key`, `keyed`, `missing`) and `ip_prefix`. `index: false` together with
   `doc_values: false` refuses queries and `doc_values: false` refuses sorting and aggregations, as in ES; the
-  parameters at their defaults are not printed. Not supported: the `script` / `on_script_error` parameters
-  (rejected), a custom `missing` address in a sort (rejected, as ES does). Differences: `prefix` / fuzzy /
+  parameters at their defaults are not printed. Not supported: a custom `missing` address in a sort (rejected, as ES does). Differences: `prefix` / fuzzy /
   regular-expression terms of a query string on an `ip` field match nothing where ES fails the request, the
   `numeric_type` option of a sort and `format` of `terms` are ignored where ES fails the request,
   `_explanation` describes a term as `field:address`;
@@ -195,12 +194,18 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `index_options` …); `ignore_above`, `copy_to`, `ignore_malformed`, `coerce`, `meta`, `search_analyzer` may change, and
   one that is left out goes back to its default;
 * a mapping of a request (a new index, `_mapping`, templates, `_rollover`) that asks for what is not carried out is refused with
-  400 and `not supported by this server`: `enabled: false` and `subobjects: false` at the root, `script` of a field, a `completion` or
+  400 and `not supported by this server`: `enabled: false` and `subobjects: false` at the root, `script` of some fields (see below), a `completion` or
   `percolator` field that `_source` leaves out, and the setting `index.mode: logsdb`. A parameter a type of field, `_source` or
   `_routing` does not have is refused as in ES. Up to 1.5.0 all of these were taken and passed over: indices made then stay as they
   are. `_source.mode: synthetic` and `index.mapping.source.mode: synthetic` are taken, and the source is stored as it was sent;
   `subobjects: false` of an object is kept and printed, but a field cannot be both a value and an object (`a` and `a.b`),
   neither in a mapping nor in one document (400, as in ES);
+* `script` and `on_script_error` of a field of the types `long`, `double`, `keyword`, `date`, `date_nanos`, `ip`, `boolean` and
+  `geo_point`: the values are made when a document is written, are searched, sorted and aggregated as any others and are not in
+  `_source`; `fields` runs the script again, as ES does. Such scripts may read one another. Refused: a script of a field in a nested
+  object, of a multi-field and in a dynamic template (ES takes the last two, and then refuses each document that brings a value), of a
+  `geo_shape`, in another language than `painless`, and a value that is no finite number. A script that reads a field which the same
+  document brings for the first time finds it here; ES refuses the document;
 * names of fields that ES refuses (empty, blank, `.`, `a..b`, and `_id`, `_source` and the like at the top) are refused in documents
   and in mappings. A name that ends with a dot (`a.`), which ES takes for `a`, is refused too. Up to 1.5.2 all of them were taken: what
   is stored stays, but a new document with such a name is refused unless the field is in the mapping already;

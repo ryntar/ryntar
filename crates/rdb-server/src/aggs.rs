@@ -6021,8 +6021,12 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
                 mapping: ctx.mapping,
                 analyzers: &ctx.index.analyzers,
                 index: &ctx.index.name,
+                whole: None,
             };
-            let behind = match (kept.is_whole(), m.docvalue_fields.is_empty()) {
+            let behind = match (
+                kept.is_whole(),
+                m.docvalue_fields.is_empty() && ctx.mapping.scripted.is_empty(),
+            ) {
                 (false, false) => Some(crate::util::read_back(&whole, "the source of a document")?),
                 _ => None,
             };

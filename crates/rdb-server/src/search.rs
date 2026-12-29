@@ -5519,7 +5519,7 @@ fn fetch_part(
             let seen = st.seg.seen_of(raw)?;
             if extras
                 && !(t.index.mapping().source.is_whole()
-                    || req.docvalue_fields.is_empty() && req.stored_fields.is_empty())
+                    || req.docvalue_fields.is_empty() && req.stored_fields.is_empty() && !t.index.has_scripts())
             {
                 whole = Some(parse(raw)?);
             }
@@ -5606,6 +5606,7 @@ fn fetch_part(
                     mapping: &mapping,
                     analyzers: &t.index.analyzers,
                     index: &t.index.name,
+                    whole: None,
                 };
                 out.read(&reader, src, whole.as_ref(), &req.docvalue_fields, &req.fields, scope)?;
                 if nest.is_none() {

@@ -323,6 +323,7 @@ pub fn source_fields(
         mapping,
         analyzers: &analyzers,
         index: "i",
+        whole: None,
     };
     source_fields_at(&reader, src, reqs, doc_values, None, out, ignored)
 }
@@ -345,7 +346,8 @@ pub fn source_fields_at(
     for r in reqs {
         for f in mapping.matching(&r.pattern) {
             // internal subfields of search_as_you_type are not fields of the document
-            if f.shingle != 0 {
+            // (nor has a nested object what a script makes of the document)
+            if f.shingle != 0 || scope.is_some() && crate::fieldscript::of(f).is_some() {
                 continue;
             }
             if has_nested {
@@ -441,7 +443,13 @@ impl HitFields {
             ignored,
         } = self;
         source_fields_at(reader, whole.unwrap_or(src), doc_values, true, scope, direct, ignored)?;
-        source_fields_at(reader, src, fields, false, scope, fetched, ignored)
+        let reader = Reader {
+            mapping: reader.mapping,
+            analyzers: reader.analyzers,
+            index: reader.index,
+            whole,
+        };
+        source_fields_at(&reader, src, fields, false, scope, fetched, ignored)
     }
 
     /// The value of the collapsed field or of a script, unless the name is taken.

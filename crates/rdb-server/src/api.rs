@@ -394,6 +394,7 @@ pub(crate) fn found_doc(
             mapping: &mapping,
             analyzers: &index.analyzers,
             index: &index.name,
+            whole: None,
         };
         let mut out = serde_json::Map::new();
         for name in list(names) {

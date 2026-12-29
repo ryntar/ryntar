@@ -4228,6 +4228,91 @@ fn a_node_that_reached_the_wrong_one_finds_the_master() {
     assert_eq!(c.call(2, "GET", "/a/_doc/1", "")["_source"]["n"], json!(1));
 }
 
+/// What the settings make of a mapping (a normalizer, a constant) stays when documents bring new fields.
+#[test]
+fn a_new_field_leaves_the_others_as_they_were() {
+    let c = Cluster::start("resolved");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1,"analysis":{"normalizer":{"low":{"type":"custom","filter":["lowercase"]}}}},"mappings":{"properties":{"k":{"type":"keyword","normalizer":"low"},"b":{"type":"keyword","normalizer":"lowercase"},"c":{"type":"constant_keyword","value":"one"}}}}"#;
+    c.call(0, "PUT", "/h", m);
+    for i in 0..12 {
+        c.call(
+            i % 3,
+            "PUT",
+            &format!("/h/_doc/{i}"),
+            &format!("{{\"k\":\"ABC\",\"b\":\"ABC\",\"new{i}\":1}}"),
+        );
+    }
+    c.call(0, "POST", "/h/_refresh", "");
+    for n in 0..3 {
+        for q in [
+            r#"{"term":{"k":"abc"}}"#,
+            r#"{"term":{"k":"ABC"}}"#,
+            r#"{"term":{"b":"abc"}}"#,
+            r#"{"term":{"b":"ABC"}}"#,
+            r#"{"exists":{"field":"c"}}"#,
+        ] {
+            let r = c.call(n, "POST", "/h/_search", &format!("{{\"query\":{q}}}"));
+            assert_eq!(r["hits"]["total"]["value"], json!(12), "node {n}, {q}: {r}");
+        }
+        let r = c.call(
+            n,
+            "POST",
+            "/h/_search",
+            r#"{"size":0,"aggs":{"k":{"terms":{"field":"k"}},"c":{"value_count":{"field":"c"}}}}"#,
+        );
+        assert_eq!(
+            r["aggregations"]["k"]["buckets"],
+            json!([{"key": "abc", "doc_count": 12}]),
+            "{r}"
+        );
+        assert_eq!(r["aggregations"]["c"]["value"], json!(12), "{r}");
+    }
+}
+
+/// The values a script gives a field are there on every node, also in a copy that has to answer alone.
+#[test]
+fn a_field_with_a_script_is_the_same_on_every_node() {
+    let mut c = Cluster::start("fieldscript");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"n":{"type":"long"},"x":{"type":"long","script":"emit(doc['n'].value * 2)"}}}}"#;
+    c.call(0, "PUT", "/h", m);
+    let mut lines = String::new();
+    for i in 0..30 {
+        lines += &format!("{{\"index\":{{\"_index\":\"h\",\"_id\":\"{i}\"}}}}\n{{\"n\":{i},\"new{i}\":1}}\n");
+    }
+    lines += "{\"index\":{\"_index\":\"h\",\"_id\":\"none\"}}\n{}\n";
+    let r = c.call(1, "POST", "/_bulk?refresh=true", &lines);
+    let bad = |i: &&J| i["index"]["status"] != 201;
+    let failed: Vec<&J> = r["items"].as_array().expect("items").iter().filter(bad).collect();
+    assert_eq!(failed.len(), 1, "{r}");
+    let why = "Error executing script on field [x]";
+    assert_eq!(failed[0]["index"]["error"]["reason"], json!(why));
+    let look = |c: &Cluster, n: usize| {
+        let q = r#"{"size":2,"query":{"range":{"x":{"gte":20}}},"sort":[{"x":"desc"}],"fields":["x"],"aggs":{"s":{"sum":{"field":"x"}}}}"#;
+        let (s, r) = c.try_call(n, "POST", "/h/_search", q).unwrap_or_default();
+        s == 200
+            && r["_shards"]["failed"] == 0
+            && r["hits"]["total"]["value"] == 20
+            && r["hits"]["hits"][0]["fields"]["x"] == json!([58])
+            && r["aggregations"]["s"]["value"] == 780.0
+    };
+    for n in 0..3 {
+        assert!(look(&c, n), "node {n}");
+        let (status, r) = c.try_call(n, "PUT", "/h/_doc/1", r#"{"x":1}"#).expect("an answer");
+        assert!(
+            status == 400 && r.to_string().contains("Cannot index data directly"),
+            "{r}"
+        );
+    }
+    // (the copies answer now)
+    c.nodes[2].kill().expect("kill");
+    let _ = c.nodes[2].wait();
+    let end = Instant::now() + Duration::from_secs(60);
+    while !(0..2).all(|n| look(&c, n)) {
+        assert!(Instant::now() < end, "the copies do not have the values");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// `_source` and `_routing` of a mapping hold on every node, and a copy has also what is not shown.
 #[test]
 fn what_a_mapping_hides_is_hidden_on_every_node() {

@@ -3912,7 +3912,8 @@ impl Index {
                 }
                 r => r,
             }
-            .and_then(|doc| {
+            .and_then(|mut doc| {
+                self.run_scripts(src, &mut doc)?;
                 // (what is kept of it is built into a segment by work that cannot be ended, and there it is copied)
                 let (most, bytes) = (crate::memgov::GOV.ceiling() / 8, doc.bytes());
                 if most != 0 && bytes > most && !crate::memgov::is_acknowledged() {
@@ -4089,6 +4090,7 @@ impl Index {
                     }
                 };
                 if f.alias_of.is_some()
+                    || crate::fieldscript::of(f).is_some()
                     || !f.copy_to.is_empty()
                     || matches!(f.ty, FType::Range(_) | FType::DenseVector(_))
                 {
@@ -4428,6 +4430,10 @@ impl Index {
     fn change_own<T>(&self, f: impl FnOnce(&mut Mapping) -> T) -> T {
         assert!(self.learns, "the mapping of an index in use is replaced, not changed");
         self.mapping.change_own(f)
+    }
+
+    pub(crate) fn has_scripts(&self) -> bool {
+        !self.mapping_brief().scripted.is_empty()
     }
 
     /// Whether `path` is an object the mapping has to be told of.
@@ -4877,6 +4883,9 @@ impl Index {
                 "[1:1] Cannot write to a field alias [{path}]."
             )));
         }
+        if crate::fieldscript::of(f).is_some() {
+            return crate::fieldscript::no_value(f, v);
+        }
         // the common case — no copy_to, a scalar type — reads the definitions in place, without copies
         if (!follow || f.copy_to.is_empty()) && !matches!(f.ty, FType::Range(_) | FType::DenseVector(_)) {
             let values = values_of(f, v);
@@ -4991,7 +5000,7 @@ impl Index {
     }
 
     /// Converts the values of a field and of its multi-fields into column values of the document.
-    fn index_defs<'d>(
+    pub(crate) fn index_defs<'d>(
         &self,
         defs: impl Iterator<Item = &'d FieldDef>,
         values: &[&'d J],

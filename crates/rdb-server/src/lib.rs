@@ -107,6 +107,9 @@ mod fielddata;
 mod fieldnames;
 #[cfg(test)]
 mod fieldnames_tests;
+mod fieldscript;
+#[cfg(test)]
+mod fieldscript_tests;
 mod folding;
 mod geo;
 mod geototals;

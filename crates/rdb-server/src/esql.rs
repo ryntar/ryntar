@@ -6039,6 +6039,10 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         for path in crate::present::paths(r.mapping, f) {
             crate::hitfields::source_holders(src, path, &mut raw);
         }
+        let made = crate::fieldscript::of(f)
+            .map(|def| crate::fieldscript::run(f, def, r.whole.unwrap_or(src), r.mapping, r.index, false));
+        let made = made.and_then(Result::ok).unwrap_or_default();
+        raw.extend(&made);
         let mut out = Vec::new();
         for v in raw {
             spatial_values(v, name, ty, &mut out)?;
@@ -6392,6 +6396,7 @@ fn scrolled(srv: &Server, p: &Plan, mut search: J, ex: &mut Exec) -> EsResult<(u
                     mapping,
                     analyzers: &index.analyzers,
                     index: &index.name,
+                    whole: None,
                 };
                 let told: Vec<&str> = h["matched_queries"]
                     .as_array()
@@ -6582,6 +6587,7 @@ fn ran(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
         }
         (Some((index, fields)), None) => {
             let mut names = std::collections::HashSet::new();
+            let mut all = false;
             let plain = fields.len() - metas;
             for i in srv.cat().resolve(index, true)? {
                 let m = i.mapping();
@@ -6589,6 +6595,8 @@ fn ran(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
                     .iter()
                     .filter(|(n, t)| *t != Ty::Unsupported || p.unions.contains(n));
                 for f in read.filter_map(|(n, _)| m.get(n)) {
+                    // (a script may read all of the document)
+                    all |= crate::fieldscript::of(f).is_some();
                     names.extend(crate::present::paths(&m, f).into_iter().map(|p| p.to_string()));
                 }
             }
@@ -6596,7 +6604,7 @@ fn ran(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
             let plain = fields.len() - metas;
             let wanted = |name: &str| fields[plain..].iter().any(|(n, t)| n == name && *t != Ty::Unsupported);
             let whole = wanted("_source");
-            let source = match (whole, names.is_empty()) {
+            let source = match (whole || all, names.is_empty()) {
                 (true, _) => J::Bool(true),
                 (_, true) => J::Bool(false),
                 _ => json!(names),

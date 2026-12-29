@@ -734,6 +734,7 @@ impl Reader {
             mapping: &self.mapping,
             analyzers: &self.of.index.analyzers,
             index: &self.of.index.name,
+            whole: None,
         };
         let kept = &self.mapping.source;
         let mut bytes = 0;

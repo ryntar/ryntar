@@ -404,6 +404,9 @@ pub struct Mapping {
     /// `constant_keyword` fields with a value: (path, column, value) — every document has them
     #[serde(default)]
     pub constants: Vec<(String, u32, String)>,
+    /// The fields whose values a script gives (see `fieldscript`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripted: Vec<String>,
     /// `index.mapping.exclude_source_vectors: false`: vectors stay in `_source` as they were written
     /// (set from the index settings when the index is opened)
     #[serde(default)]
@@ -644,11 +647,8 @@ fn ip_options(path: &str, given: &Map<String, J>, extra: &mut BTreeMap<String, J
             "type" | "fields" | "copy_to" | "null_value" | "meta" => continue,
             "index" | "doc_values" => J::Bool(true),
             "store" | "ignore_malformed" | "time_series_dimension" => J::Bool(false),
-            "script" | "on_script_error" => {
-                return Err(EsError::mapper_parsing(format!(
-                    "not supported by this server: parameter [{k}] on mapper [{path}] of type [ip]"
-                )))
-            }
+            // (they are in it already)
+            "script" | "on_script_error" => continue,
             _ => {
                 return Err(EsError::mapper_parsing(format!(
                     "unknown parameter [{k}] on mapper [{path}] of type [ip]"
@@ -1538,6 +1538,20 @@ impl Mapping {
                         });
                         def.extra.insert(k.clone(), x.clone());
                     }
+                    // (without a value they are not there, and one is the default)
+                    "script" | "on_script_error" if x.is_null() => {}
+                    "on_script_error" if x == "fail" => {}
+                    "script" => {
+                        if def.nested.is_some() || def.source_path != path {
+                            let of = if def.nested.is_some() {
+                                "a nested object"
+                            } else {
+                                "a multi-field"
+                            };
+                            return Err(EsError::unsupported(format!("[script] of the field [{path}] in {of}")));
+                        }
+                        def.extra.insert(k.clone(), crate::fieldscript::normal(x));
+                    }
                     "index" => {
                         def.index = x.as_bool().unwrap_or(true);
                         def.extra.insert(k.clone(), x.clone());
@@ -1665,6 +1679,8 @@ impl Mapping {
         }
         self.sync_aliases();
         self.set_weight();
+        let scripted = |f: &&FieldDef| f.alias_of.is_none() && crate::fieldscript::of(f).is_some();
+        self.scripted = self.fields.values().filter(scripted).map(|f| f.path.clone()).collect();
         self.constants = self
             .fields
             .values()
@@ -2467,6 +2483,7 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
         ("index_phrases", "false"),
         ("index_prefixes", "null"),
         ("time_series_metric", "null"),
+        ("on_script_error", "fail"),
         ("index_options", "positions"),
     ] {
         if name == "index_options" && !ty.is_text() {
@@ -2475,6 +2492,8 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
         let word = |v: Option<&J>| v.map_or_else(|| default.to_string(), json_word);
         differs(name, &word(old.extra.get(name)), &word(v.get(name)));
     }
+    let script = crate::fieldscript::printed;
+    differs("script", &script(old.extra.get("script")), &script(v.get("script")));
     use crate::ranges::RangeKind::Date as Dates;
     if let (FType::Date { format: was }, FType::Date { format: now })
     | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)

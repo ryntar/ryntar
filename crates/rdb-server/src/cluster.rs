@@ -2171,6 +2171,11 @@ impl Node {
                             // (dimensions this node learned before the masters kept them stay)
                             let mut new = im.mapping.clone();
                             new.take_dims(&i.mapping());
+                            // (the masters keep it as it was declared: what the settings make of it is made here)
+                            let made = settings_for(im).and_then(|s| new.resolve(&s.analysis, s.analysis_version));
+                            if let Err(e) = made {
+                                failed.get_or_insert(e);
+                            }
                             if let Ok(mut m) = i.mapping.write() {
                                 m.replace(new);
                             }

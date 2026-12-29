@@ -13,7 +13,8 @@ const FIELDS: &[(&str, &str)] = &[
     ("keyword", "doc_values eager_global_ordinals ignore_above index index_options normalizer norms null_value on_script_error script similarity split_queries_on_whitespace store time_series_dimension"),
     ("wildcard", "ignore_above null_value"),
     ("constant_keyword", "value"),
-    ("long integer short byte double float half_float", "coerce doc_values ignore_malformed index null_value on_script_error script store time_series_dimension time_series_metric"),
+    ("long double", "coerce doc_values ignore_malformed index null_value on_script_error script store time_series_dimension time_series_metric"),
+    ("integer short byte float half_float", "coerce doc_values ignore_malformed index null_value store time_series_dimension time_series_metric"),
     ("scaled_float", "coerce doc_values ignore_malformed index null_value scaling_factor store time_series_metric"),
     ("unsigned_long", "doc_values ignore_malformed index null_value store time_series_dimension time_series_metric"),
     ("date date_nanos", "doc_values format ignore_malformed index locale null_value on_script_error script store"),
@@ -290,6 +291,11 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
         if k == "boost" {
             return Err(parsing(format!("Unknown parameter [boost] on mapper [{name}]")));
         }
+        if matches!(k.as_str(), "script" | "on_script_error")
+            && matches!(ty, "integer" | "short" | "byte" | "float" | "half_float")
+        {
+            return Err(illegal(format!("Unknown parameter [{k}] for mapper [{name}]")));
+        }
         if !has(COMMON, k) && !has(known, k) {
             return Err(parsing(format!(
                 "unknown parameter [{k}] on mapper [{name}] of type [{ty}]"
@@ -303,11 +309,15 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
         if ty == "flattened" && k == "copy_to" {
             return Err(illegal(format!("flattened field [{path}] does not support [copy_to]")));
         }
-        if k == "script" && ty != "ip" {
-            return Err(EsError::unsupported(format!(
-                "[script] of the field [{path}] (a value can be computed by an ingest pipeline, or by [runtime_mappings] of a search)"
-            )));
-        }
+    }
+    if o.contains_key("script") || o.contains_key("on_script_error") {
+        // (what is not supported here is said as it is, like everywhere else)
+        crate::fieldscript::check(name, ty, o).map_err(|e| {
+            match e.reason.starts_with("not supported by this server") {
+                true => e,
+                false => failed(e),
+            }
+        })?;
     }
     Ok(())
 }
@@ -317,6 +327,12 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
     let Some(m) = t.get("mapping").and_then(J::as_object) else {
         return Ok(());
     };
+    // (a field that a value makes has a value, which a field with a script refuses: no document would be taken)
+    if m.contains_key("script") {
+        return Err(EsError::unsupported(format!(
+            "[script] in the dynamic template [{name}]"
+        )));
+    }
     let matches = ["match", "path_match", "match_mapping_type"];
     if !matches.iter().any(|k| t.get(k).is_some()) {
         return Ok(());
@@ -370,7 +386,7 @@ mod tests {
         for m in [
             json!({"enabled": false}),
             json!({"subobjects": false}),
-            json!({"properties": {"o": {"properties": {"a": {"type": "keyword", "script": "emit('x')"}}}}}),
+            json!({"properties": {"o": {"properties": {"a": {"type": "geo_shape", "script": "emit('x')"}}}}}),
         ] {
             let e = check(&m).expect_err(&m.to_string());
             assert!(

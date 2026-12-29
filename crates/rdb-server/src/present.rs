@@ -11,6 +11,8 @@ pub struct Reader<'a> {
     pub analyzers: &'a crate::analysis::Registry,
     /// the name of the index, for errors
     pub index: &'a str,
+    /// the document as it was written, where the mapping lets less of it be seen
+    pub whole: Option<&'a J>,
 }
 
 fn number(v: &J) -> Option<f64> {
@@ -139,6 +141,9 @@ pub fn values(r: &Reader<'_>, f: &FieldDef, src: &J, format: Option<&str>, doc_v
     if let Some(constant) = &f.constant {
         return vec![json!(constant)];
     }
+    if let Some(def) = crate::fieldscript::of(f) {
+        return crate::fieldscript::shown(r, f, def, src, format, doc_values);
+    }
     let whole = matches!(f.ty, FType::GeoPoint | FType::GeoShape);
     let mut raw = Vec::new();
     for path in paths(r.mapping, f) {
@@ -215,7 +220,7 @@ pub fn of_raw<'v>(
 }
 
 /// The points a value of a `geo_point` stands for: an array holds several, unless it is one of two numbers.
-fn points_of(v: &J) -> Vec<(f64, f64)> {
+pub(crate) fn points_of(v: &J) -> Vec<(f64, f64)> {
     match v {
         J::Array(a) if a.first().is_none_or(|x| !x.is_number()) => {
             a.iter().filter_map(crate::geo::parse_point).collect()
