@@ -2042,9 +2042,8 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
         let history = kv.repl.id();
         let granted = may_lead(&node, me, Some(&history))
             || node.conf.masters.iter().filter(|(id, _)| id != me).any(|(_, addr)| {
-                let url = crate::tls::peer_url(addr, "/_internal/kv/lease");
                 match node
-                    .internal_get(&url)
+                    .internal_get(addr, "/_internal/kv/lease")
                     .query("node", me)
                     .query("history", &history)
                     .timeout(Duration::from_millis(800))

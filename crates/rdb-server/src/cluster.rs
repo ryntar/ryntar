@@ -1436,8 +1436,20 @@ impl Node {
     }
 
     /// Internal GET to another node, authenticated with the cluster secret.
-    pub(crate) fn internal_get(&self, url: &str) -> ureq::Request {
-        crate::auth::sign(self.agent.get(url))
+    pub(crate) fn internal_get(&self, addr: &str, path: &str) -> ureq::Request {
+        let r = crate::auth::sign(self.agent.get(&crate::tls::peer_url(addr, path)));
+        meant_for(r, self.name_at(addr).as_deref(), addr)
+    }
+
+    /// The node that is to be at `addr`; `None`: nobody known, or more than one.
+    fn name_at(&self, addr: &str) -> Option<String> {
+        if let Some((id, _)) = self.conf.masters.iter().find(|(_, a)| a == addr) {
+            return Some(id.clone());
+        }
+        let s = self.sm.get();
+        let mut there = s.nodes.iter().filter(|(_, n)| n.alive && n.addr == addr);
+        let (id, _) = there.next()?;
+        there.next().is_none().then(|| id.clone())
     }
 
     /// What `/_health/ready` reports: shard copies are started and the node is not being drained. A node that is nothing
@@ -1453,6 +1465,7 @@ impl Node {
     fn req(&self, addr: &str, path: &str) -> ureq::Request {
         let r = crate::auth::sign(self.agent.post(&crate::tls::peer_url(addr, path)))
             .set("content-type", "application/json");
+        let r = meant_for(r, self.name_at(addr).as_deref(), addr);
         match crate::obs::current() {
             Some(t) => r.set("traceparent", &t.traceparent()),
             None => r,
@@ -1534,6 +1547,7 @@ impl Node {
         let text = crate::api::guarded_reading(|| serde_json::to_string(body).map_err(err500))?;
         match self.req(addr, path).send_string(&text) {
             Ok(r) => bytes_of(r),
+            Err(ureq::Error::Status(MISDIRECTED, _)) => Err(another_node(addr)),
             Err(ureq::Error::Status(code, resp)) => {
                 let v: J = crate::util::read_deep(resp.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
                 let mut e = EsError::new(
@@ -1615,8 +1629,12 @@ impl Node {
                             .send_string(cmd.get())
                             .map_err(Box::new);
                         // (it never reached a master)
-                        let unsent = matches!(&r, Err(e) if matches!(&**e, ureq::Error::Transport(t)
-                            if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns)));
+                        let unsent = matches!(&r, Err(e) if match &**e {
+                            ureq::Error::Transport(t) => {
+                                matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns)
+                            }
+                            ureq::Error::Status(code, _) => *code == MISDIRECTED,
+                        });
                         match answer_of(addr, r.map_err(|e| *e)) {
                             Ok(v) => {
                                 out = Some(v["result"].clone());
@@ -1739,7 +1757,7 @@ impl Node {
         for addr in nodes {
             while Instant::now() < end {
                 let v = self
-                    .internal_get(&crate::tls::peer_url(&addr, "/_internal/state/applied"))
+                    .internal_get(&addr, "/_internal/state/applied")
                     .timeout(Duration::from_secs(1))
                     .call()
                     .ok()
@@ -1798,11 +1816,12 @@ impl Node {
     fn ask_masters(&self) -> u64 {
         let ask = |addr: &String| {
             let form = self
-                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
+                .internal_get(addr, "/_internal/state/form")
                 .timeout(Duration::from_secs(2))
                 .call();
             match form.map(|r| r.into_string()) {
                 Ok(Ok(t)) => Some(t.trim().parse().unwrap_or(0)),
+                Err(ureq::Error::Status(MISDIRECTED, _)) => None,
                 // (it does not know the path. 5xx: it starts, or stops)
                 Err(ureq::Error::Status(400..=499, _)) => Some(0),
                 Ok(Err(_)) | Err(_) => None,
@@ -1854,7 +1873,7 @@ impl Node {
             .filter(|(id, n)| n.form < FORM && **id != self.conf.id && (n.alive || n.master));
         let knows = |addr: &str| {
             let form = self
-                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/form"))
+                .internal_get(addr, "/_internal/state/form")
                 .timeout(Duration::from_secs(2))
                 .call();
             let form = form.ok().and_then(|r| r.into_string().ok());
@@ -1873,7 +1892,7 @@ impl Node {
         let mut best = self.sm.version();
         for (_, addr) in &self.conf.masters {
             if let Ok(v) = self
-                .internal_get(&crate::tls::peer_url(addr, "/_internal/state/version"))
+                .internal_get(addr, "/_internal/state/version")
                 .timeout(Duration::from_secs(2))
                 .call()
             {
@@ -1938,8 +1957,8 @@ impl Node {
                 for _ in 0..self.conf.masters.len() {
                     let (_, addr) = &self.conf.masters[at % self.conf.masters.len()];
                     let have = self.sm.version();
-                    let url = crate::tls::peer_url(addr, &format!("/_internal/state?since={have}&brief=true"));
-                    let r = self.internal_get(&url).timeout(Duration::from_secs(30)).call();
+                    let path = format!("/_internal/state?since={have}&brief=true");
+                    let r = self.internal_get(addr, &path).timeout(Duration::from_secs(30)).call();
                     if let Ok(r) = r.map_err(|_| ()).and_then(|r| match r.status() {
                         204 => Err(()),
                         _ => Ok(r),
@@ -2014,7 +2033,7 @@ impl Node {
                             if id == &me.conf.id {
                                 return true;
                             }
-                            me.internal_get(&crate::tls::peer_url(&n.addr, "/_internal/ping"))
+                            me.internal_get(&n.addr, "/_internal/ping")
                                 .timeout(Duration::from_millis(800))
                                 .call()
                                 .is_ok()
@@ -3773,9 +3792,40 @@ fn keep_place(e: &mut EsError, answer: &J) {
     }
 }
 
+/// Whom a request of the internal protocol is for: name and address.
+const MEANT_FOR: &str = "x-ryntar-to";
+/// The answer of a node that is not the one a request is for, which has done nothing.
+pub(crate) const MISDIRECTED: u16 = 421;
+
+/// Says in the request which node it is for. A connection stays with the node it was made to: when the addresses of nodes
+/// change hands (Kubernetes gives those of pods anew after a restart), it leads to another one, which answers, too, and would be
+/// asked for ever. That one refuses the request and closes the connection ([`misdirected`]), and the next one is made to
+/// where the name leads then.
+pub(crate) fn meant_for(r: ureq::Request, id: Option<&str>, addr: &str) -> ureq::Request {
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+    match id.filter(|id| plain(id) && plain(addr)) {
+        Some(id) => r.set(MEANT_FOR, &format!("{id} {addr}")),
+        None => r,
+    }
+}
+
+/// The refusal of a request for another node. (One that has the address the request is for, or the name, is the right one: a
+/// node may be listed under an address or a name that is not its own.)
+fn misdirected(conf: &NodeConf, to: &str) -> Option<EsError> {
+    let (id, addr) = to.split_once(' ')?;
+    (id != conf.id && addr != conf.addr).then(|| {
+        EsError::new(
+            MISDIRECTED,
+            "node_not_connected_exception",
+            format!("the request is for the node [{id}] at [{addr}], this is [{}]", conf.id),
+        )
+    })
+}
+
 /// What the node at `addr` answered.
 fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> {
     match r {
+        Err(ureq::Error::Status(MISDIRECTED, _)) => Err(another_node(addr)),
         Ok(resp) => crate::util::read_deep(&bytes_of(resp)?).map_err(err500),
         Err(ureq::Error::Status(code, resp)) => {
             let v: J = crate::util::read_deep(resp.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
@@ -3799,6 +3849,12 @@ fn answer_of(addr: &str, r: Result<ureq::Response, ureq::Error>) -> EsResult<J> 
             format!("[{addr}] {e}"),
         )),
     }
+}
+
+/// The node that is to be at `addr` was not reached.
+fn another_node(addr: &str) -> EsError {
+    let why = format!("[{addr}] another node answered");
+    EsError::new(503, "node_not_connected_exception", why)
 }
 
 /// Finishes a slot on every exit path, including a panic in the bulk: waiters are never left hanging.
@@ -4309,6 +4365,11 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
     // begins like that is one of the cluster)
     if parts.first().is_some_and(|p| crate::percolate::is_live(p)) {
         return None;
+    }
+    if parts.first() == Some(&"_internal") {
+        if let Some(e) = req.header(MEANT_FOR).and_then(|to| misdirected(&n.conf, to)) {
+            return Some(Err(e));
+        }
     }
     let m = req.method.as_str();
     let r = match (m, parts) {
@@ -5460,7 +5521,7 @@ pub(crate) fn ask_node(n: &Node, addr: &str, path: &str) -> EsResult<J> {
 
 /// [`ask_node`], for so long.
 pub(crate) fn ask_node_for(n: &Node, addr: &str, path: &str, time: Duration) -> EsResult<J> {
-    let r = n.internal_get(&crate::tls::peer_url(addr, path));
+    let r = n.internal_get(addr, path);
     answer_of(addr, r.timeout(time).call())
 }
 

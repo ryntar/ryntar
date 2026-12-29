@@ -116,10 +116,18 @@ impl Cluster {
     }
 
     fn spawn_as(&self, i: usize, first: Option<u16>) -> Child {
+        self.spawn_with(i, first, None)
+    }
+
+    /// `only`: the address of node 0, the one master that node `i` knows then.
+    fn spawn_with(&self, i: usize, first: Option<u16>, only: Option<u16>) -> Child {
         let (dir, ports, kv) = (&self.dir, &self.ports, &self.kv);
         let masters = (0..3).map(|i| format!("n{i}=127.0.0.1:{}", ports[i]));
         let first_of = first.map(|p| format!("a=127.0.0.1:{p}"));
-        let masters: Vec<String> = first_of.into_iter().chain(masters).collect();
+        let masters: Vec<String> = match only {
+            Some(p) => vec![format!("n0=127.0.0.1:{p}")],
+            None => first_of.into_iter().chain(masters).collect(),
+        };
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -133,7 +141,7 @@ impl Cluster {
             }
             cmd.args(&self.kv_args);
         }
-        if first.is_some() {
+        if first.or(only).is_some() {
             cmd.args(["--roles", "data,coordinator"]);
         }
         cmd.args(["--http-addr", &format!("127.0.0.1:{}", ports[i])])
@@ -4168,4 +4176,58 @@ fn a_policy_enriches_documents_through_every_node() {
         let r = c.call(node, "GET", "/_enrich/policy", "");
         assert_eq!(r["policies"], json!([]), "node {node}");
     }
+}
+
+/// The addresses of nodes change hands: a connection made to the address of the master leads to another node, which is none,
+/// and stays open. (Seen in Kubernetes after a restart of all pods: the nodes asked the wrong one for ever.)
+#[test]
+fn a_node_that_reached_the_wrong_one_finds_the_master() {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let mut c = Cluster::start("misdirected");
+    c.call(0, "PUT", "/a/_doc/1?refresh=true", r#"{"n":1}"#);
+    let _ = c.nodes[2].kill();
+    let _ = c.nodes[2].wait();
+    // a connection goes where the address leads when it is made, and stays there
+    let front = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = front.local_addr().expect("address").port();
+    let (leads_to, made) = (Arc::new(AtomicU16::new(c.ports[2])), Arc::new(AtomicUsize::new(0)));
+    let (to, count) = (leads_to.clone(), made.clone());
+    rdb_common::thread::spawn(move || {
+        for from in front.incoming().map_while(Result::ok) {
+            let Ok(there) = TcpStream::connect(("127.0.0.1", to.load(Ordering::SeqCst))) else {
+                continue;
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            let (Ok(from2), Ok(there2)) = (from.try_clone(), there.try_clone()) else {
+                continue;
+            };
+            for (mut r, mut w) in [(from, there), (there2, from2)] {
+                rdb_common::thread::spawn(move || {
+                    let _ = std::io::copy(&mut r, &mut w);
+                    let _ = w.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+    c.nodes[2] = c.spawn_with(2, None, Some(port));
+    let end = Instant::now() + Duration::from_secs(30);
+    while made.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < end, "the node asked no master");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    leads_to.store(c.ports[0], Ordering::SeqCst);
+    let end = Instant::now() + Duration::from_secs(30);
+    let joined = |r: &(u16, J)| r.1["number_of_data_nodes"] == 3;
+    while !c
+        .try_call(2, "GET", "/_cluster/health", "")
+        .as_ref()
+        .is_some_and(joined)
+    {
+        assert!(Instant::now() < end, "the node goes on asking the wrong one");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(c.call(2, "GET", "/a/_doc/1", "")["_source"]["n"], json!(1));
 }
