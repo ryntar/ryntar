@@ -371,6 +371,39 @@ pub fn parse_value(kind: &RangeKind, coerce: bool, v: &J) -> Result<(Pt, Pt), St
     Ok((lo, hi))
 }
 
+/// A range as `stored_fields` print it: its bounds as they were given, `[1 : 5)`.
+pub(crate) fn stored(kind: &RangeKind, coerce: bool, v: &J) -> Option<String> {
+    let (lo, hi) = parse_value(kind, coerce, v).ok()?;
+    let (mut lo, mut hi, mut open) = (lo, hi, (false, false));
+    if let J::Object(o) = v {
+        let opts = kind.date_opts(0);
+        let all = kind.limits();
+        (lo, hi) = all;
+        for (key, x) in o {
+            let (lower, inclusive) = (key.starts_with('g'), key.ends_with('e'));
+            let p = match x.is_null() {
+                true => None,
+                false => Some(doc_point(kind, coerce, x, lower != inclusive, &opts).ok()?),
+            };
+            match lower {
+                true => (lo, open.0) = (p.unwrap_or(lo), !inclusive),
+                false => (hi, open.1) = (p.unwrap_or(hi), !inclusive),
+            }
+        }
+    }
+    let text = |p: Pt| match (kind, p) {
+        (RangeKind::Float, Pt::N(k)) => {
+            let x = crate::util_fmt::float_digits(key_float(k) as f32);
+            crate::util_fmt::java_double_string(x)
+        }
+        (RangeKind::Double, Pt::N(k)) => crate::util_fmt::java_double_string(key_float(k)),
+        (_, Pt::N(x)) => x.to_string(),
+        (_, Pt::A(a)) => crate::ip::format(&a.to_be_bytes()),
+    };
+    let ends = (if open.0 { '(' } else { '[' }, if open.1 { ')' } else { ']' });
+    Some(format!("{}{} : {}{}", ends.0, text(lo), text(hi), ends.1))
+}
+
 fn column_val(p: Pt) -> Val {
     match p {
         Pt::N(x) => Val::I(x),

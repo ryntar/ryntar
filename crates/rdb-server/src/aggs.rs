@@ -1986,13 +1986,6 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
             Kind::MultiTerms { sources, .. } if sources.iter().any(|s| is_version(&s.field)) => {
                 return Err(EsError::unsupported("[multi_terms] on [version] fields"));
             }
-            Kind::TopHits { sort, .. }
-                if sort
-                    .iter()
-                    .any(|s| matches!(&s.field, crate::search::SortField::Field(f) if is_version(f))) =>
-            {
-                return Err(EsError::unsupported("[top_hits] sorted on [version] fields"));
-            }
             Kind::Composite { sources, after, .. } => {
                 for s in sources.iter() {
                     let java = match after.as_ref().and_then(|a| a.get(&s.name)) {
@@ -2525,7 +2518,7 @@ fn numbers_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
 /// back as versions; numeric ones are refused as Elasticsearch refuses them, the others as not implemented.
 fn version_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
     let numeric = match &d.kind {
-        Kind::Terms { .. } | Kind::Cardinality { .. } => return Ok(()),
+        Kind::Terms { .. } | Kind::Cardinality { .. } | Kind::Missing { .. } => return Ok(()),
         Kind::Metric {
             kind: MetricKind::ValueCount,
             missing: None,
@@ -4513,6 +4506,32 @@ fn values_of(
     Ok(column)
 }
 
+/// The points of a `geo_point` as one number each: its columns are the latitudes and the longitudes, and two points
+/// may have one of them in common.
+#[cold]
+#[inline(never)]
+fn point_column(st: &SegState, f: &FieldDef) -> EsResult<(Arc<Dv>, Arc<crate::index::MultiCol>)> {
+    let points = crate::index::GeoPts::open(&st.seg, f.col)?;
+    let n = st.seg.rows as usize;
+    crate::memgov::take(n * 8, "<agg>");
+    let (mut vals, mut further) = (vec![0i64; n], Vec::new());
+    for row in 0..n as u32 {
+        crate::util::paced(1);
+        let mut first = true;
+        points.each(row, |lat, lon| {
+            let at = crate::geo::doc_value(lat, lon);
+            match std::mem::take(&mut first) {
+                true => vals[row as usize] = at,
+                false => further.push((row, at)),
+            }
+        });
+    }
+    crate::memgov::take(further.len() * 16, "<agg>");
+    let valid = Some(rdb_codec::Bitmap::from_fn(n, |r| points.lat.has(r)));
+    let multi = crate::index::MultiCol::build(&further, crate::index::MvData::I);
+    Ok((Arc::new(Dv::I { vals, valid }), Arc::new(multi)))
+}
+
 /// The column of an aggregation as if documents without a value had the value `fill`, with `shift` taken off all
 /// values.
 fn filled_column(
@@ -4578,6 +4597,12 @@ fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
         };
         for f in read.into_iter().filter(|f| ctx.runtime_field(f).is_none()) {
             if let Some(f) = ctx.mapping.get(f).filter(|f| !f.ty.is_text()) {
+                if f.declared.as_deref() == Some("completion") {
+                    return Err(EsError::illegal(format!(
+                        "Fielddata is not supported on field [{}] of type [completion]",
+                        f.path
+                    )));
+                }
                 crate::fielddata::check_doc_values(ctx.mapping, f)?;
             }
         }
@@ -4607,6 +4632,15 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         return Err(crate::search::id_fielddata());
     }
     let rt = field_name.and_then(|f| ctx.runtime_field(f)).cloned();
+    if let Some(name) = field_name.filter(|f| rt.is_none() && ctx.mapping.is_binary(f)) {
+        let has = ctx.mapping.binary_doc_values(name);
+        return Err(match has {
+            true => EsError::unsupported(format!("aggregation [{}] on the [binary] field [{name}]", d.name)),
+            false => EsError::illegal(format!(
+                "Can't load fielddata on [{name}] because fielddata is unsupported on fields of type [binary]. Use doc values instead."
+            )),
+        });
+    }
     let field = field_name
         .filter(|_| rt.is_none())
         .and_then(|f| ctx.mapping.get(f))
@@ -4678,6 +4712,13 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         }
         if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE)) = f.declared.as_deref() {
             return Err(crate::search::rank_feature_no_values(t));
+        }
+        if matches!(f.ty, FType::GeoShape) && agg_name(d) != "this" {
+            return Err(EsError::illegal(format!(
+                "Field [{}] of type [geo_shape] is not supported for aggregation [{}]",
+                f.path,
+                agg_name(d)
+            )));
         }
         if matches!(f.ty, FType::Ip) {
             ip_field_check(d, f)?;
@@ -4760,6 +4801,10 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
     let ignored = match rt {
         Some(rf) => Some(rf.column(st, ctx)?),
         None => terms.or(ignored),
+    };
+    let ignored = match (&field, &d.kind) {
+        (Some(f), Kind::Cardinality { .. }) if matches!(f.ty, FType::GeoPoint) => Some(point_column(st, f)?),
+        _ => ignored,
     };
     let const_key = (field_name == Some("_index")).then(|| TKey::S(Arc::from(ctx.index.name.as_str())));
     let mut comp = Vec::new();
@@ -5994,6 +6039,7 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         source,
         exclude_vectors,
         more,
+        sort,
         ..
     } = &d.kind
     else {
@@ -6081,6 +6127,10 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         if !ignored.is_empty() {
             extra.insert("ignored_field_values".into(), J::Object(ignored));
         }
+    }
+    // (the mapping that says how the sort values are printed is known here)
+    if let Some(values) = crate::sortform::top_values(&hit.keys, sort, ctx.mapping) {
+        extra.insert("sort".into(), values);
     }
     let last = top_last(nested, extra);
     Ok((hit.keys.clone(), src, score, ctx.index.name.clone(), id, last))
@@ -9515,7 +9565,10 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                         h.insert("_source".into(), src);
                     }
                     take(&mut h, &["fields", "ignored_field_values"]);
-                    if !sort.is_empty() {
+                    if let Some(keys) = extra.shift_remove("sort") {
+                        h.insert("sort".into(), keys);
+                    } else if !sort.is_empty() {
+                        // (as a node before 1.6 answers)
                         let keys = J::Array(
                             keys.iter()
                                 .enumerate()

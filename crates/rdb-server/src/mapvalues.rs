@@ -269,8 +269,42 @@ fn null_value(ty: &str, v: &J, o: &Map<String, J>) -> EsResult<()> {
                 )),
             }
         }
+        "geo_point" if !v.is_null() => null_point(v).map(|_| ()),
         _ => Ok(()),
     }
+}
+
+/// The point a `null_value` stands for.
+fn null_point(v: &J) -> EsResult<(f64, f64)> {
+    if let J::Object(o) = v {
+        let known = ["lon", "lat", "z", "type", "coordinates"];
+        if let Some(k) = o.keys().find(|k| !known.contains(&k.as_str())) {
+            let why = format!("field [{k}] not supported - must be one of: lon, lat, z, type, coordinates");
+            return Err(EsError::new(400, "parse_exception", why));
+        }
+    }
+    let Some((lat, lon)) = crate::geo::parse_point(v) else {
+        let text = json_word(v);
+        let letter = |c: &char| !"0123456789bcdefghjkmnpqrstuvwxyz".contains(*c);
+        return Err(
+            match text
+                .chars()
+                .find(letter)
+                .filter(|_| v.is_string() && !text.contains([',', '(']))
+            {
+                Some(c) => EsError::illegal(format!("unsupported symbol [{c}] in geohash [{text}]")),
+                None => EsError::new(400, "parse_exception", "geo_point expected"),
+            },
+        );
+    };
+    let shown = crate::util_fmt::java_double_string;
+    if !(-90.0..=90.0).contains(&lat) {
+        return Err(EsError::illegal(format!("illegal latitude value [{}]", shown(lat))));
+    }
+    if !(-180.0..=180.0).contains(&lon) {
+        return Err(EsError::illegal(format!("illegal longitude value [{}]", shown(lon))));
+    }
+    Ok((lat, lon))
 }
 
 fn text_like(ty: &str) -> bool {
@@ -345,6 +379,10 @@ pub(crate) fn kept(ty: &str, name: &str, v: &J) -> Option<J> {
             })
         }
         "null_value" => match ty {
+            "geo_point" => match null_point(v) {
+                Ok((lat, lon)) => json!({"lat": lat, "lon": lon}),
+                Err(_) => v.clone(),
+            },
             "boolean" => match text.as_str() {
                 "true" => J::Bool(true),
                 "false" => J::Bool(false),

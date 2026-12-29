@@ -654,6 +654,11 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
     // field → type → (searchable, aggregatable, metadata, indices that map it so)
     type Caps = (bool, bool, bool, Vec<String>);
+    // (field, type) → the `meta` of its mappings: every value a key has
+    let mut told: crate::btree::BTreeMap<
+        (String, &str),
+        crate::btree::BTreeMap<String, crate::btree::BTreeSet<String>>,
+    > = Default::default();
     let mut fields: crate::btree::BTreeMap<String, crate::btree::BTreeMap<&'static str, Caps>> = Default::default();
     let mut add = |field: &str, ty: &'static str, searchable: bool, aggregatable: bool, meta: bool, index: &str| {
         let e = fields.entry(field.to_string()).or_default().entry(ty).or_insert((
@@ -707,6 +712,12 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 }
                 let (ty, searchable, aggregatable) = caps_of(f);
                 add(&f.path, ty, searchable, aggregatable, false, &i.name);
+                if let Some(J::Object(meta)) = f.extra.get("meta") {
+                    let of = told.entry((f.path.clone(), ty)).or_default();
+                    for (k, v) in meta {
+                        of.entry(k.clone()).or_default().insert(crate::mapping::json_word(v));
+                    }
+                }
             }
             if !no_parent {
                 // an object is listed when it matches, or when a field below it does
@@ -760,6 +771,9 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             if listed {
                 in_indices.sort();
                 c["indices"] = json!(in_indices);
+            }
+            if let Some(meta) = told.get(&(field.clone(), ty)).filter(|m| !m.is_empty()) {
+                c["meta"] = json!(meta);
             }
             entry.insert(ty.to_string(), c);
         }

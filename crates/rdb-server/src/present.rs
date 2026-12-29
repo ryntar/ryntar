@@ -144,17 +144,64 @@ pub fn values(r: &Reader<'_>, f: &FieldDef, src: &J, format: Option<&str>, doc_v
     if let Some(def) = crate::fieldscript::of(f) {
         return crate::fieldscript::shown(r, f, def, src, format, doc_values);
     }
+    of_raw(r, f, raw_values(r, f, src, doc_values), format, doc_values)
+}
+
+/// `stored_fields` of a field: the values in the form the index of Elasticsearch stores them in.
+#[cold]
+#[inline(never)]
+pub(crate) fn stored(r: &Reader<'_>, f: &FieldDef, src: &J) -> Vec<J> {
+    if crate::fieldscript::of(f).is_none() {
+        let coerce = !f.strict;
+        match &f.ty {
+            FType::GeoPoint => {
+                let of = crate::util_fmt::java_double_string;
+                let points = raw_values(r, f, src, true).into_iter().flat_map(|v| points_of(f, v));
+                return points
+                    .map(|(lat, lon)| J::String(format!("{}, {}", of(lat), of(lon))))
+                    .collect();
+            }
+            FType::GeoShape => return values(r, f, src, Some("wkb"), false),
+            FType::Range(kind) => {
+                let raw = raw_values(r, f, src, true).into_iter();
+                return raw
+                    .filter_map(|v| crate::ranges::stored(kind, coerce, v))
+                    .map(J::String)
+                    .collect();
+            }
+            // (as it was given: the doc values have the half of it)
+            FType::HalfFloat => {
+                let raw = raw_values(r, f, src, true).into_iter();
+                let single = |v: &J| value(f, v, None, false).and_then(|_| number(v)).map(|x| x as f32);
+                return raw
+                    .filter_map(|v| Some(f64_json(crate::util_fmt::float_digits(single(v)?))))
+                    .collect();
+            }
+            _ if f.type_name() == "unsigned_long" => {
+                let all = values(r, f, src, None, false).into_iter();
+                return all.map(|v| J::String(crate::mapping::json_word(&v))).collect();
+            }
+            _ => {}
+        }
+    }
+    values(r, f, src, None, false)
+}
+
+/// What `_source` has at the paths of a field. `indexed`: as the index has it (`fields` do not show the point a null
+/// stands for).
+fn raw_values<'v>(r: &Reader<'_>, f: &'v FieldDef, src: &'v J, indexed: bool) -> Vec<&'v J> {
     let whole = matches!(f.ty, FType::GeoPoint | FType::GeoShape);
     let mut raw = Vec::new();
     for path in paths(r.mapping, f) {
         match &f.null_value {
             // (a point or a shape is one value even when it is written as an array or an object)
+            Some(null) if whole && indexed => crate::hitfields::source_holders_or(src, path, null, &mut raw),
             _ if whole => crate::hitfields::source_holders(src, path, &mut raw),
             Some(null) => crate::hitfields::source_values_or(src, path, null, &mut raw),
             None => crate::hitfields::source_values(src, path, &mut raw),
         }
     }
-    of_raw(r, f, raw, format, doc_values)
+    raw
 }
 
 /// [`values`] of what `_source` has.
@@ -204,7 +251,7 @@ pub fn of_raw<'v>(
         return numbers(counts.into_iter().map(J::from).collect(), format);
     }
     if matches!(f.ty, FType::GeoPoint) && doc_values {
-        let points = raw.into_iter().flat_map(points_of);
+        let points = raw.into_iter().flat_map(|v| points_of(f, v));
         let mut at: Vec<(i64, (f64, f64))> = points
             .map(|(lat, lon)| (crate::geo::doc_value(lat, lon), crate::geo::quantize(lat, lon)))
             .collect();
@@ -216,7 +263,7 @@ pub fn of_raw<'v>(
         return at.into_iter().map(text).collect();
     }
     if matches!(f.ty, FType::GeoPoint) {
-        let points = raw.into_iter().flat_map(points_of);
+        let points = raw.into_iter().flat_map(|v| points_of(f, v));
         let shape = |(lat, lon): (f64, f64)| json!({"coordinates": [lon, lat], "type": "Point"});
         return points.filter_map(|p| printed(&shape(p), format)).collect();
     }
@@ -251,12 +298,19 @@ pub(crate) fn passed_over(f: &FieldDef, v: &J) -> bool {
 }
 
 /// The points a value of a `geo_point` stands for: an array holds several, unless it is one of two numbers.
-pub(crate) fn points_of(v: &J) -> Vec<(f64, f64)> {
+pub(crate) fn points_of(f: &FieldDef, v: &J) -> Vec<(f64, f64)> {
+    let one = |v: &J| {
+        let v = if v.is_null() { f.null_value.as_ref()? } else { v };
+        let (lat, lon) = crate::geo::parse_point(v)?;
+        // (as the index has it)
+        Some(match f.ignore_malformed {
+            true => crate::geo::normalize_point(lat, lon, true),
+            false => (lat, lon),
+        })
+    };
     match v {
-        J::Array(a) if a.first().is_none_or(|x| !x.is_number()) => {
-            a.iter().filter_map(crate::geo::parse_point).collect()
-        }
-        v => crate::geo::parse_point(v).into_iter().collect(),
+        J::Array(a) if a.first().is_none_or(|x| !x.is_number()) => a.iter().filter_map(one).collect(),
+        v => one(v).into_iter().collect(),
     }
 }
 
@@ -630,11 +684,16 @@ fn wkb(g: &J, out: &mut Vec<u8>) -> Option<()> {
         let (x, y) = xy(p)?;
         out.extend(x.to_le_bytes());
         out.extend(y.to_le_bytes());
+        if let Some(z) = p.get(2).and_then(J::as_f64) {
+            out.extend(z.to_le_bytes());
+        }
         Some(())
     }
+    // (a geometry whose points have an altitude is of a type of its own)
+    let high = u32::from(crate::geo::altitude(g).is_some()) * 1000;
     let head = |code: u32, out: &mut Vec<u8>| {
         out.push(1);
-        out.extend(code.to_le_bytes());
+        out.extend((code + high).to_le_bytes());
     };
     let (typ, c) = (g["type"].as_str()?, &g["coordinates"]);
     let parts = |code: u32, of: &str, out: &mut Vec<u8>| -> Option<()> {
@@ -852,7 +911,13 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
                 all.dedup();
                 all.into_iter().map(J::String).collect()
             }
-            false => raw.into_iter().cloned().collect(),
+            false => {
+                let each = raw.into_iter().flat_map(|v| match v {
+                    J::Array(a) if typ == "binary" => a.iter().filter(|x| !x.is_null()).cloned().collect(),
+                    v => vec![v.clone()],
+                });
+                each.collect()
+            }
         };
         if !vals.is_empty() {
             out.insert(path.clone(), J::Array(vals));

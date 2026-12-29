@@ -482,7 +482,7 @@ impl HitFields {
             .flat_map(|n| reader.mapping.matching(n))
             .filter(|f| f.is_stored())
         {
-            let vals = crate::present::values(reader, f, whole, None, false);
+            let vals = crate::present::stored(reader, f, whole);
             if !vals.is_empty() {
                 self.direct(&f.path, J::Array(vals));
             }
@@ -551,17 +551,23 @@ impl HitFields {
 
 /// Values at a path without descending into the value itself (geo values are objects or arrays).
 pub(crate) fn source_holders<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
+    source_holders_or(v, path, &J::Null, out);
+}
+
+/// [`source_holders`] with `null` in the place of a null.
+pub(crate) fn source_holders_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut Vec<&'a J>) {
     match v {
-        J::Array(a) => a.iter().for_each(|x| source_holders(x, path, out)),
+        J::Array(a) => a.iter().for_each(|x| source_holders_or(x, path, null, out)),
         J::Object(o) => {
             if let Some(x) = o.get(path) {
+                let x = if x.is_null() { null } else { x };
                 if !x.is_null() {
                     out.push(x);
                 }
             }
             for (i, _) in path.match_indices('.') {
                 if let Some(x) = o.get(&path[..i]) {
-                    source_holders(x, &path[i + 1..], out);
+                    source_holders_or(x, &path[i + 1..], null, out);
                 }
             }
         }

@@ -4738,6 +4738,9 @@ impl Index {
             // (an object that is one value)
             Some("histogram") => {
                 self.index_value(root, v, out)?;
+                if out.ignored.contains(root) {
+                    return Ok(());
+                }
                 // the pairs of non-zero counts, "value count", in a hidden keyword field
                 let nums = |k: &str| -> Vec<f64> {
                     v.get(k)
@@ -5174,7 +5177,13 @@ impl Index {
             let zero = J::from(0.0);
             let marker = [&zero];
             let values: &[&J] = if def.declared.as_deref() == Some("histogram") {
-                histogram_check(def, values)?;
+                match histogram_check(def, values) {
+                    Err(_) if def.ignore_malformed => {
+                        out.ignore(&def.path)?;
+                        continue;
+                    }
+                    checked => checked?,
+                }
                 &marker
             } else {
                 values
@@ -5563,6 +5572,11 @@ impl Index {
                                     }
                                 }
                                 return Err(bad("geo_point"));
+                            };
+                            // (a point outside of the map is put where it lies on it)
+                            let (lat, lon) = match def.ignore_malformed {
+                                true => crate::geo::normalize_point(lat, lon, true),
+                                false => (lat, lon),
                             };
                             if !(-90.0..=90.0).contains(&lat) {
                                 return Err(plain(

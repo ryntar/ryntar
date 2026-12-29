@@ -162,6 +162,8 @@ mod mapcheck;
 mod mapping;
 #[cfg(test)]
 mod mapscores_tests;
+#[cfg(test)]
+mod mapshape_tests;
 mod mapvalues;
 #[cfg(test)]
 mod mapvalues_tests;
@@ -235,6 +237,7 @@ mod snapshot;
 #[cfg(test)]
 mod snaptests;
 mod snowball;
+mod sortform;
 mod spans;
 mod sparse;
 mod sql;

@@ -860,6 +860,12 @@ impl Mapping {
             .is_some_and(|d| d.get("type").and_then(|t| t.as_str()) == Some("binary"))
     }
 
+    /// Whether the values of a `binary` field are doc values as well.
+    pub(crate) fn binary_doc_values(&self, path: &str) -> bool {
+        let of = self.declared.get(path).and_then(|d| d.get("doc_values"));
+        of.is_some_and(|v| json_word(v) == "true")
+    }
+
     /// Refuses a definition that makes a field of an object, or an object of a field. `declared`: the type of it.
     fn check_kind(&self, name: &str, path: &str, declared: &str, v: &J) -> EsResult<()> {
         let object = matches!(declared, "object" | "nested");
@@ -1492,9 +1498,9 @@ impl Mapping {
                     if declared_type == "join" {
                         crate::join::check_mapping(&path, v)?;
                         if let Some(f) = self.fields.get_mut(&path) {
-                            f.extra
-                                .entry("eager_global_ordinals".to_string())
-                                .or_insert(J::Bool(true));
+                            f.extra.entry("eager_global_ordinals".to_string()).or_insert(J::Bool(
+                                v.get("eager_global_ordinals").map(json_word).as_deref() != Some("false"),
+                            ));
                         }
                         // the parent ids of children, per parent relation
                         let parents: Vec<String> = self

@@ -158,7 +158,15 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `doc_values` of a `binary` one, a `locale` other than of English words with a format that writes words, and an
   `unsigned_long` above 9223372036854775807;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
-  milliseconds);
+  milliseconds: two dates of one millisecond are equal in a sort). Sort values are printed in nanoseconds, and
+  `search_after` takes them back;
+* values have the form ES gives them: a `float` sorts by the digits it prints, `numeric_type` of a sort (`long`, `double`,
+  `date`, `date_nanos`) changes the keys and is refused on other fields than numbers and dates, `top_hits` prints the same
+  sort values as a search, `stored_fields` prints numbers, points (`1.5, 2.5`), shapes (WKB) and ranges (`[1 : 5)`) as they
+  are stored, `null_value` of a `geo_point` is in the index and not in `fields`, a `geo_point` out of its bounds under
+  `ignore_malformed` is brought into them, and `_field_caps` has the `meta` of a field. Differences: a `scaled_float` is
+  the stored number divided by the factor, where ES multiplies by the inverse (3.3 here, 3.3000000000000003 there);
+  `numeric_type` on a nested or a runtime field is refused;
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
   arrays, `null_value`, `ignore_malformed`; `term` / `terms` / `match` with an address or a CIDR block, `range`
   (IPv4 ordered inside the IPv6 space), `exists`, `query_string` / `simple_query_string` terms and ranges;
@@ -168,8 +176,8 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `ip_range` (`from` / `to`, `mask`, `key`, `keyed`, `missing`) and `ip_prefix`. `index: false` together with
   `doc_values: false` refuses queries and `doc_values: false` refuses sorting and aggregations, as in ES; the
   parameters at their defaults are not printed. Not supported: a custom `missing` address in a sort (rejected, as ES does). Differences: `prefix` / fuzzy /
-  regular-expression terms of a query string on an `ip` field match nothing where ES fails the request, the
-  `numeric_type` option of a sort and `format` of `terms` are ignored where ES fails the request,
+  regular-expression terms of a query string on an `ip` field match nothing where ES fails the request,
+  `format` of `terms` is ignored where ES fails the request,
   `_explanation` describes a term as `field:address`;
 * range types: a value is an object of `gt` / `gte` / `lt` / `lte` (any subset, read in order, `null` bounds,
   open ends), for `ip_range` also a CIDR block; arrays of ranges; numbers given as strings and fractions of
@@ -194,8 +202,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `too_many_buckets_exception` (ES runs into its request circuit breaker, 429); `cardinality` above
   `precision_threshold` is an estimate over different hashes than ES's; a multi-field under a range field and
   `copy_to` fail every document that has a value (as in ES for `copy_to` and for sub-fields that cannot read
-  an object; a range-typed sub-field, which ES would index, fails too); `stored_fields` does not print
-  stored ranges; `_explanation` describes the query as `field:[from TO to]`; a `missing` parameter on the
+  an object; a range-typed sub-field, which ES would index, fails too); `_explanation` describes the query as `field:[from TO to]`; a `missing` parameter on the
   `missing` aggregation is ignored where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
@@ -356,7 +363,7 @@ the unified highlighter does; it ends with the `timeout` of the search, after 10
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
 `fields` and `docvalue_fields` (patterns, date, number and geometry `format`; values are read from `_source`, go through
 the parsing of the field — date formats, normalizer, scaling, `copy_to` — and are presented by the mapped type), `stored_fields` (`_none_`, or a list of names and patterns: `_source` and fields with `store: true`), `script_fields`, `collapse` (keyword and
-numeric fields, and beyond Elasticsearch `boolean`, dates, `scaled_float`, `constant_keyword` and `wildcard`; `inner_hits` with a second
+numeric fields, and beyond Elasticsearch `boolean`, `date`, `constant_keyword` and `wildcard`; a row with several values fails the request; `inner_hits` with a second
 `collapse`, not on runtime fields), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).
 The `knn` section: see "Vectors and kNN search". `runtime_mappings`: see `docs/stopped-tasks.md`. `suggest`: `completion`, `term`, `phrase` (see `docs/stopped-tasks.md`). A `completion` field of nested objects is not supported; options obey the filter of the alias that is searched (ES shows those of the whole index). Not supported: highlighter types other than `unified`, `matched_fields` of other fields.
@@ -476,7 +483,7 @@ Differences and what is refused:
 * `dense_vector` inside a nested object: see "Vectors and kNN search".
 * Refused with a clear error: `dynamic:
   runtime` on a nested object, `collapse` inside `inner_hits`, `max_children` of a nested sort that has
-  further levels, `nested` in `_geo_distance` and `_script` sorts, a nested sort on `ip`, `geo_point` or
+  further levels, `nested` in `_geo_distance` and `_script` sorts, a nested sort on `geo_point` or
   `geo_shape` fields, and `fields` of range and geo fields inside nested objects.
 * Cluster mode: the tables are part of the segment files that are published and installed, and the per-shard
   results travel as before, but this has not been run against a multi-node cluster.

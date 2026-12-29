@@ -10,6 +10,7 @@ use crate::mapping::{FType, FieldDef};
 use crate::masks::{Look, Masks, Reading};
 use crate::painless::V;
 use crate::query::{self, ShardCtx, Q};
+use crate::sortform;
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
 use serde_json::{json, Map, Value as J};
@@ -86,6 +87,8 @@ pub struct SortSpec {
     pub unmapped: Option<String>,
     /// `format`: how the values of the sort are written
     pub format: Option<String>,
+    /// `numeric_type`: what the values of a numeric field are taken as
+    pub numeric: Option<sortform::NumericType>,
 }
 
 impl SortSpec {
@@ -98,6 +101,7 @@ impl SortSpec {
             mode: None,
             unmapped: None,
             format: None,
+            numeric: None,
         }
     }
 }
@@ -466,6 +470,7 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         mode,
         unmapped: None,
         format: None,
+        numeric: None,
     })
 }
 
@@ -496,6 +501,7 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         mode: None,
         unmapped: None,
         format: None,
+        numeric: None,
     })
 }
 
@@ -548,6 +554,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         };
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
+        let mut numeric = None;
         let unmapped = opts
             .and_then(|o| o.get("unmapped_type"))
             .and_then(|t| t.as_str())
@@ -583,6 +590,9 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                     Some(x) => missing_value = Some(x.clone()),
                 }
                 mode = parse_sort_mode(m)?;
+                if let Some(n) = m.get("numeric_type") {
+                    numeric = sortform::NumericType::parse(n)?;
+                }
                 if let Some(n) = m.get("nested") {
                     let nested = crate::nested::parse_sort(name, n)?;
                     return Ok(SortSpec {
@@ -593,6 +603,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                         mode,
                         unmapped,
                         format,
+                        numeric,
                     });
                 }
                 if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
@@ -620,6 +631,7 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             mode,
             unmapped,
             format,
+            numeric,
         })
     };
     match v {
@@ -1394,8 +1406,24 @@ fn unmapped_field_type(name: &str) -> EsResult<FType> {
 
 /// [`missing_num`] of an integer, boolean or date field: a field of a 32-bit type sorts as one, the keys of
 /// documents without a value are the bounds of that type.
-pub(crate) fn missing_int(s: &SortSpec, ty: &FType) -> EsResult<SK> {
-    let narrow = matches!(ty, FType::Integer | FType::Short | FType::Byte) && s.missing_value.is_none();
+pub(crate) fn missing_int(s: &SortSpec, f: &FieldDef) -> EsResult<SK> {
+    Ok(match int_missing(s, &f.ty)? {
+        SK::I(i64::MIN) if s.missing_value.is_none() && sortform::is_from_zero(f) => SK::I(0),
+        other => other,
+    })
+}
+
+/// [`missing_num`] of a floating-point field: that of a `float` is of single precision.
+pub(crate) fn missing_float(s: &SortSpec, ty: &FType) -> EsResult<SK> {
+    Ok(match missing_num(s, false)? {
+        SK::F(x) if sortform::is_single(s, ty) => SK::F(x as f32 as f64),
+        other => other,
+    })
+}
+
+fn int_missing(s: &SortSpec, ty: &FType) -> EsResult<SK> {
+    let narrow =
+        matches!(ty, FType::Integer | FType::Short | FType::Byte) && s.missing_value.is_none() && s.numeric.is_none();
     Ok(match missing_num(s, true)? {
         SK::I(i64::MAX) if narrow => SK::I(i32::MAX as i64),
         SK::I(i64::MIN) if narrow => SK::I(i32::MIN as i64),
@@ -1413,7 +1441,7 @@ pub(crate) fn unmapped_key(s: &SortSpec) -> EsResult<SK> {
     if ty.is_float() {
         missing_num(s, false)
     } else if ty.is_numeric() || matches!(ty, FType::Boolean | FType::Date { .. }) {
-        missing_int(s, &ty)
+        int_missing(s, &ty)
     } else {
         let text = |v: &J| Arc::from(v.as_str().map_or_else(|| v.to_string(), String::from));
         Ok(SK::S(s.missing_value.as_ref().map(text)))
@@ -1455,6 +1483,15 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
         }
         if let Some(f) = &s.format {
             check_sort_format(ctx, name, s, f)?;
+        }
+        if let (Some(n), Some(f)) = (s.numeric, ctx.mapping.get(name)) {
+            n.check(f)?;
+            let apart = matches!(s.field, SortField::Nested(_)) || ctx.runtime_field(name).is_some();
+            if apart && n.cast(&f.ty).is_some() {
+                return Err(EsError::unsupported(format!(
+                    "[numeric_type] of another kind than field [{name}] of nested objects or of a runtime field"
+                )));
+            }
         }
         // (a key of a `flattened` field is mapped whether a document has it or not)
         let known = ctx.mapping.get(name).is_some()
@@ -1556,6 +1593,9 @@ pub(crate) enum KeySrc {
         ScriptKey,
         rdb_common::sync::Mutex<Option<EsError>>,
     ),
+    /// The keys of another source as doubles (`true`) or whole numbers (`numeric_type`), or those of single
+    /// precision (`None`), and the key of a row without a value: the source has `null` there.
+    Cast(Box<KeySrc>, Option<bool>, SK),
     Missing(SK),
     /// A field of nested objects: the key of every row, computed from its objects when the segment is
     /// prepared, then a key of the kind of the keys and the key of a row without a value.
@@ -1967,6 +2007,7 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
             Some(f) if matches!(f.ty, FType::DenseVector(_)) => return Err(crate::vectors::no_sort(name)),
             Some(f) => {
                 let multi = st.seg.multi.get(&f.col);
+                let cast = s.numeric.and_then(|n| n.cast(&f.ty));
                 if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), true) =
                     (s.mode, f.ty.is_keyword_column())
                 {
@@ -1979,17 +2020,23 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                 if let (Some(mode @ (SortMode::Sum | SortMode::Avg | SortMode::Median)), Some(mv)) = (s.mode, multi) {
                     let int = !f.ty.is_float();
                     let dv = st.seg.dv(f.col)?;
-                    return Ok(KeyPlan::Src(KeySrc::Agg(
-                        dv,
-                        mv.clone(),
-                        mode,
-                        int,
-                        if int {
-                            missing_int(s, &f.ty)?
-                        } else {
-                            missing_num(s, false)?
-                        },
-                    )));
+                    let missing = if int {
+                        missing_int(s, f)?
+                    } else {
+                        missing_float(s, &f.ty)?
+                    };
+                    return Ok(KeyPlan::Src(match (sortform::is_single(s, &f.ty), cast) {
+                        (false, None) => KeySrc::Agg(dv, mv.clone(), mode, int, missing),
+                        (single, to) => {
+                            let of = KeySrc::Agg(dv, mv.clone(), mode, false, SK::S(None));
+                            let missing = match to {
+                                Some(double) => missing_num(s, !double)?,
+                                None => missing,
+                            };
+                            debug_assert!(single || to.is_some());
+                            KeySrc::Cast(Box::new(of), to, missing)
+                        }
+                    }));
                 }
                 // the column holds the smallest value; the largest one needs the further values
                 let largest = match s.mode {
@@ -2002,6 +2049,17 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     f.declared.as_deref()
                 {
                     return Err(rank_feature_no_values(t));
+                }
+                if let Some(double) = cast {
+                    let (dv, none) = (st.seg.dv(f.col)?, SK::S(None));
+                    let of = match (double, mv) {
+                        (true, None) => KeySrc::I(dv, none),
+                        (true, Some(mv)) => KeySrc::IMax(dv, mv, none),
+                        (false, None) => KeySrc::F(dv, none),
+                        (false, Some(mv)) => KeySrc::FMax(dv, mv, none),
+                    };
+                    let missing = missing_num(s, !double)?;
+                    return Ok(KeyPlan::Src(KeySrc::Cast(Box::new(of), cast, missing)));
                 }
                 let plan = match (&f.ty, mv) {
                     (FType::Ip | FType::Version, _) if s.missing_value.is_some() => {
@@ -2028,13 +2086,13 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         col: f.col,
                         kind: ColKind::F,
                         largest: mv,
-                        missing: missing_num(s, false)?,
+                        missing: missing_float(s, &f.ty)?,
                     },
-                    (ty, mv) => ColPlan {
+                    (_, mv) => ColPlan {
                         col: f.col,
                         kind: ColKind::I,
                         largest: mv,
-                        missing: missing_int(s, ty)?,
+                        missing: missing_int(s, f)?,
                     },
                 };
                 return Ok(KeyPlan::Col(plan));
@@ -2067,7 +2125,9 @@ pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i6
             _ => SK::S(dv.str_arc(row as usize).or_else(|| m.clone())),
         },
         KeySrc::Missing(m) => m.clone(),
-        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) => make_key_rare(k, row, score),
+        KeySrc::Agg(..) | KeySrc::Geo(..) | KeySrc::Script(..) | KeySrc::Nested(..) | KeySrc::Cast(..) => {
+            make_key_rare(k, row, score)
+        }
     }
 }
 
@@ -2078,6 +2138,13 @@ pub(crate) fn make_key(k: &KeySrc, row: u32, score: f32, doc: i64, shard_doc: i6
 fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
     match k {
         KeySrc::Nested(keys, _, missing) => keys.get(row as usize).unwrap_or(missing).clone(),
+        KeySrc::Cast(of, to, missing) => match (make_key(of, row, score, 0, 0), to) {
+            (SK::S(_), _) => missing.clone(),
+            (SK::I(x), Some(true)) => SK::F(x as f64),
+            (SK::F(x), Some(false)) => SK::I(x as i64),
+            (SK::F(x), None) => SK::F(x as f32 as f64),
+            (k, _) => k,
+        },
         KeySrc::Agg(dv, mv, mode, int, m) => {
             let Some(first) = dv.f64(row as usize) else {
                 return m.clone();
@@ -2281,6 +2348,8 @@ pub(crate) fn src_like(src: &KeySrc) -> (SK, Option<SK>) {
         KeySrc::Script(_, ScriptKey::Number, _) => (SK::F(0.0), None),
         KeySrc::Script(..) => (SK::S(None), None),
         KeySrc::Missing(m) => (m.clone(), Some(m.clone())),
+        KeySrc::Cast(_, Some(false), m) => (SK::I(0), Some(m.clone())),
+        KeySrc::Cast(_, _, m) => (SK::F(0.0), Some(m.clone())),
         KeySrc::Nested(_, like, m) => (like.clone(), Some(m.clone())),
     }
 }
@@ -2393,12 +2462,12 @@ fn collapse_field<'m>(c: &Collapse, mapping: &'m crate::mapping::Mapping) -> EsR
         .get(&c.field)
         .ok_or_else(|| EsError::illegal(format!("no mapping found for `{}` in order to collapse on", c.field)))?;
     let number = (f.ty.is_float() || f.ty.is_integer()) && !matches!(f.ty, FType::Date { .. } | FType::Boolean);
-    let fits = matches!(f.ty, FType::Keyword { .. }) || number;
+    let fits = matches!(f.ty, FType::Keyword { .. }) || (number && f.scaling.is_none());
     if !fits || mapping.flattened.contains(&c.field) {
         return Err(EsError::illegal(format!(
             "collapse is not supported for the field [{}] of the type [{}]",
             c.field,
-            if fits { "flattened" } else { f.ty.name() }
+            if fits { "flattened" } else { f.type_name() }
         )));
     }
     if crate::ip::disabled(f, "doc_values") {
@@ -2649,13 +2718,12 @@ fn search_shard(
     }
     ctx.dfs_stats = req.dfs_stats.clone();
     ctx.dfs_collect = req.dfs_collect.clone();
-    // `search_after` gives the values of `ip` sorts as addresses and those with a format as texts; the keys are
-    // compared in their stored form
-    let ip_after = match after {
-        Some(a) => ip_after_keys(specs, a, &mapping)?,
+    // `search_after` gives the values as the hits show them; the keys are compared in their stored form
+    let after_keys = match after {
+        Some(a) => sortform::after(specs, a, &mapping)?,
         None => None,
     };
-    let after = ip_after.as_ref().or(after);
+    let after = after_keys.as_ref().or(after);
     let mut total = 0u64;
     let mut cands: Vec<Cand> = Vec::new();
     // the candidates of the shard's top k are counted before they are collected
@@ -2735,6 +2803,7 @@ fn search_shard(
                 missing_first,
                 missing_value: None,
                 mode: None,
+                numeric: None,
                 ..
             }),
             Some(key),
@@ -3315,8 +3384,14 @@ fn search_shard(
             if let (Some(col), true) = (&req.collapse, k > 0) {
                 let srcs = key_sources(specs, &ctx, st)?;
                 let group_src = collapse_source(col, &ctx, st)?;
+                let multi = st.seg.multi.get(&collapse_field(col, ctx.mapping)?.col);
                 let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
                 for row in &docs {
+                    if multi.is_some_and(|m| !m.range(row).is_empty()) {
+                        return Err(EsError::illegal(format!(
+                            "failed to extract doc:{row}, the grouping field must be single valued"
+                        )));
+                    }
                     let score = res.scores.as_ref().map_or(f32::NAN, |s| s[row as usize]);
                     if score > max_score {
                         max_score = score;
@@ -4144,95 +4219,6 @@ pub fn rank_feature_no_values(t: &str) -> EsError {
         return EsError::unsupported("sorting, scripting or aggregating on [histogram] fields");
     }
     EsError::illegal(format!("[{t}] fields do not support sorting, scripting or aggregating"))
-}
-
-/// The sort positions (as bits) whose keys are `ip` keys in this index, and (bits 64 and up) those whose
-/// keys are `version` keys.
-#[cold]
-#[inline(never)]
-fn ip_sort_mask(specs: &[SortSpec], mapping: &crate::mapping::Mapping) -> u128 {
-    let mut mask = 0;
-    for (i, s) in specs.iter().enumerate().take(64) {
-        if let SortField::Field(name) = &s.field {
-            match mapping.get(name).map(|f| &f.ty) {
-                Some(FType::Ip) => mask |= 1 << i,
-                Some(FType::Version) => mask |= 1 << (64 + i),
-                _ => {}
-            }
-        }
-        if matches!(&s.field, SortField::Script(s) if s.kind == ScriptKey::Version) {
-            mask |= 1 << (64 + i);
-        }
-    }
-    mask
-}
-
-/// The value of a sort with a `format`; a document without a value has none.
-fn formatted_key(k: &SK, format: &str) -> J {
-    match k {
-        SK::I(i64::MIN | i64::MAX) => J::Null,
-        SK::I(ms) => J::String(crate::datemath::format_date(Some(format), *ms, &crate::tz::Zone::UTC)),
-        k => sort_value_json(k),
-    }
-}
-
-/// Whether the keys are not printed as they are.
-fn special_keys(specs: &[SortSpec], mask: u128) -> bool {
-    mask != 0 || specs.iter().any(|s| s.format.is_some())
-}
-
-/// Sort values of a hit when some of them are `ip` keys, which are printed as addresses, or have a format.
-#[cold]
-#[inline(never)]
-fn special_sort_values(keys: &[SK], specs: &[SortSpec], mask: u128) -> J {
-    let n = specs.len();
-    let one = |(i, k): (usize, &SK)| match k {
-        k if specs[i].format.is_some() => formatted_key(k, specs[i].format.as_deref().unwrap_or_default()),
-        SK::S(Some(s)) if i < 64 && mask >> i & 1 == 1 => J::String(crate::ip::key_text(s)),
-        SK::S(Some(s)) if i < 64 && mask >> (64 + i) & 1 == 1 => J::String(crate::version::text(s)),
-        k => sort_value_json(k),
-    };
-    J::Array(keys.iter().take(n).enumerate().map(one).collect())
-}
-
-/// `search_after` values of sorts on `ip` fields, given as addresses, and of sorts with a `format`, as the keys the
-/// sort compares. `None` — no sort of the request is one of these.
-#[cold]
-#[inline(never)]
-fn ip_after_keys(specs: &[SortSpec], after: &[SK], mapping: &crate::mapping::Mapping) -> EsResult<Option<Vec<SK>>> {
-    let mask = ip_sort_mask(specs, mapping);
-    if !special_keys(specs, mask) {
-        return Ok(None);
-    }
-    let mut out = after.to_vec();
-    for (k, s) in out.iter_mut().zip(specs) {
-        if let (SK::S(Some(text)), Some(f)) = (&*k, &s.format) {
-            let opts = crate::datemath::DateOpts::new(Some(f), None).map_err(EsError::illegal)?;
-            let ms = crate::datemath::resolve(&J::String(text.to_string()), false, &opts)
-                .map_err(|e| EsError::new(400, "parse_exception", format!("{e}: [{e}]")))?;
-            *k = SK::I(ms);
-        }
-    }
-    for (i, k) in out.iter_mut().enumerate().take(64) {
-        let version = mask >> (64 + i) & 1 == 1;
-        if mask >> i & 1 == 0 && !version {
-            continue;
-        }
-        let text = match k {
-            SK::S(None) => continue,
-            SK::S(Some(s)) => s.to_string(),
-            SK::I(x) => x.to_string(),
-            SK::F(x) => x.to_string(),
-            SK::Score(x) => x.to_string(),
-        };
-        if version {
-            *k = SK::S(Some(Arc::from(crate::version::key(&text))));
-            continue;
-        }
-        let a = crate::ip::parse(&text).ok_or_else(|| EsError::illegal(crate::ip::not_literal(&text)))?;
-        *k = SK::S(Some(Arc::from(crate::ip::key(&a))));
-    }
-    Ok(Some(out))
 }
 
 fn sort_value_json(k: &SK) -> J {
@@ -5383,13 +5369,16 @@ fn fetch_part(
     let mut bound: std::collections::HashMap<(usize, usize, &str), crate::rowscript::SegScript> = Default::default();
     let mut named_rows: std::collections::HashMap<(usize, usize, usize), RoaringBitmap> =
         std::collections::HashMap::new();
-    // per target: which sort positions hold `ip` keys (resolved on the first hit of the target; only sorts
-    // by a field can)
+    // per target: how the sort values are printed (resolved on the first hit of the target; only sorts by a field
+    // or a script differ)
     let field_sorts = req.explicit_sort
-        && specs
-            .iter()
-            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
-    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+        && specs.iter().any(|s| {
+            matches!(
+                s.field,
+                SortField::Field(_) | SortField::Script(_) | SortField::Nested(_)
+            )
+        });
+    let mut sort_forms: Vec<Option<Vec<sortform::KeyForm>>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     // spans of level 1 (obs), summed over the hits of this part: the clock is read between the parts of a hit
     // only when the request is traced (and not for the hits of `inner_hits`, fetched per hit)
     let trace = if nest.is_none() { crate::obs::current() } else { None };
@@ -5757,16 +5746,16 @@ fn fetch_part(
         acc[3].lap(&mut lap_at);
         if req.explicit_sort {
             // a collapsed candidate carries its group value after the sort keys
-            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
-                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
-                None => 0,
+            let forms = match sort_forms.get_mut(c.shard_idx) {
+                Some(m) => &m.get_or_insert_with(|| sortform::forms(specs, &t.index.mapping()))[..],
+                None => &[],
             };
             h.insert(
                 "sort".into(),
-                if !special_keys(specs, ip_mask) {
+                if forms.is_empty() {
                     J::Array(c.keys.iter().take(specs.len()).map(sort_value_json).collect())
                 } else {
-                    special_sort_values(&c.keys, specs, ip_mask)
+                    sortform::values(&c.keys, specs, forms)
                 },
             );
         }
@@ -5947,10 +5936,13 @@ fn serialized_part(
     let scored = !req.explicit_sort || req.track_scores || specs.iter().any(|s| matches!(s.field, SortField::Score));
     let source = matches!(req.source, SourceFilter::All);
     let field_sorts = req.explicit_sort
-        && specs
-            .iter()
-            .any(|s| matches!(s.field, SortField::Field(_) | SortField::Script(_)));
-    let mut ip_sorts: Vec<Option<u128>> = vec![None; if field_sorts { targets.len() } else { 0 }];
+        && specs.iter().any(|s| {
+            matches!(
+                s.field,
+                SortField::Field(_) | SortField::Script(_) | SortField::Nested(_)
+            )
+        });
+    let mut sort_forms: Vec<Option<Vec<sortform::KeyForm>>> = vec![None; if field_sorts { targets.len() } else { 0 }];
     let mut last_score: Option<(u32, String)> = None;
     // (the level-1 spans of `fetch_part`, for the stages this hit has)
     let trace = crate::obs::current();
@@ -6027,12 +6019,12 @@ fn serialized_part(
         }
         acc[0].lap(&mut lap_at);
         if req.explicit_sort {
-            let ip_mask = match ip_sorts.get_mut(c.shard_idx) {
-                Some(m) => *m.get_or_insert_with(|| ip_sort_mask(specs, &t.index.mapping())),
-                None => 0,
+            let forms = match sort_forms.get_mut(c.shard_idx) {
+                Some(m) => &m.get_or_insert_with(|| sortform::forms(specs, &t.index.mapping()))[..],
+                None => &[],
             };
             h.push_str(",\"sort\":");
-            if !special_keys(specs, ip_mask) {
+            if forms.is_empty() {
                 h.push('[');
                 for (i, k) in c.keys.iter().take(specs.len()).enumerate() {
                     if i > 0 {
@@ -6042,7 +6034,7 @@ fn serialized_part(
                 }
                 h.push(']');
             } else {
-                put_json(&mut h, &special_sort_values(&c.keys, specs, ip_mask))?;
+                put_json(&mut h, &sortform::values(&c.keys, specs, forms))?;
             }
         }
         h.push('}');
@@ -6160,6 +6152,7 @@ mod request_limit_tests {
             mode: None,
             unmapped: None,
             format: None,
+            numeric: None,
         }
     }
 

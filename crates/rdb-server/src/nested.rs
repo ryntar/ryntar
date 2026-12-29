@@ -1127,6 +1127,8 @@ pub(crate) struct NestedKeys<'a> {
     pub missing: crate::search::SK,
     /// the field is not mapped (every row is missing, the legacy keys are empty)
     pub unmapped: bool,
+    /// the keys are of single precision
+    pub single: bool,
     mode: crate::search::SortMode,
     max_children: usize,
     /// `None`: no row has a selected object with a value
@@ -1151,7 +1153,7 @@ pub(crate) fn sort_prepare<'a>(
     ns: &NestedSort,
 ) -> EsResult<NestedKeys<'a>> {
     use crate::mapping::FType;
-    use crate::search::{missing_num, SortMode, SK};
+    use crate::search::{missing_float, SortMode, SK};
     if ns.max_children_below {
         return Err(EsError::new(
             400,
@@ -1176,6 +1178,7 @@ pub(crate) fn sort_prepare<'a>(
             like: m.clone(),
             missing: m,
             unmapped: true,
+            single: false,
             mode: SortMode::Min,
             max_children: 0,
             objs: None,
@@ -1197,13 +1200,21 @@ pub(crate) fn sort_prepare<'a>(
         t if t.is_text() => return Err(crate::fielddata::disabled(f, ctx)),
         FType::Range(_) => return Err(crate::ranges::no_sort(&ns.field)),
         FType::DenseVector(_) => return Err(crate::vectors::no_sort(&ns.field)),
-        FType::Ip | FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
-        FType::Keyword { .. } => {
+        FType::GeoPoint | FType::GeoShape => return Err(unsupported(f.ty.name())),
+        FType::Ip | FType::Version if spec.missing_value.is_some() => {
+            return Err(EsError::unsupported(format!(
+                "a custom [missing] value of a sort on field [{}] of type [{}]; use [_first] or [_last]",
+                ns.field,
+                f.ty.name()
+            )))
+        }
+        FType::Keyword { .. } | FType::Ip | FType::Version => {
             if matches!(mode, SortMode::Sum | SortMode::Avg) {
                 return Err(EsError::illegal(format!(
-                    "sort mode [{}] is not supported for field [{}] of type [keyword]: use [min] or [max]",
+                    "sort mode [{}] is not supported for field [{}] of type [{}]: use [min] or [max]",
                     format!("{mode:?}").to_lowercase(),
-                    ns.field
+                    ns.field,
+                    f.ty.name()
                 )));
             }
             let m = spec
@@ -1212,13 +1223,14 @@ pub(crate) fn sort_prepare<'a>(
                 .map(|v| Arc::from(v.as_str().map(String::from).unwrap_or_else(|| v.to_string())));
             (SK::S(None), SK::S(m))
         }
-        t if t.is_float() => (SK::F(0.0), missing_num(spec, false)?),
-        t => (SK::I(0), crate::search::missing_int(spec, t)?),
+        t if t.is_float() => (SK::F(0.0), missing_float(spec, t)?),
+        _ => (SK::I(0), crate::search::missing_int(spec, f)?),
     };
     let mut nk = NestedKeys {
         like,
         missing,
         unmapped: false,
+        single: crate::sortform::is_single(spec, &f.ty),
         mode,
         max_children: ns.max_children.unwrap_or(usize::MAX),
         objs: None,
@@ -1362,12 +1374,15 @@ impl NestedKeys<'_> {
                 SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
                 _ => ilo,
             }),
-            _ => SK::F(match mode {
-                SortMode::Max => hi,
-                SortMode::Sum => sum,
-                SortMode::Avg => sum / values.max(1) as f64,
-                _ => lo,
-            }),
+            _ => {
+                let x = match mode {
+                    SortMode::Max => hi,
+                    SortMode::Sum => sum,
+                    SortMode::Avg => sum / values.max(1) as f64,
+                    _ => lo,
+                };
+                SK::F(if self.single { x as f32 as f64 } else { x })
+            }
         })
     }
 }

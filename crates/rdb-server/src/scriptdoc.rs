@@ -515,13 +515,16 @@ impl Record {
         };
         for path in paths {
             match &f.null_value {
+                Some(null) if matches!(f.ty, FType::GeoPoint) => {
+                    crate::hitfields::source_holders_or(source, path, null, &mut found)
+                }
                 _ if matches!(f.ty, FType::GeoPoint) => crate::hitfields::source_holders(source, path, &mut found),
                 Some(null) => crate::hitfields::source_values_or(source, path, null, &mut found),
                 None => crate::hitfields::source_values(source, path, &mut found),
             }
         }
         if matches!(f.ty, FType::GeoPoint) {
-            let points = found.into_iter().flat_map(crate::present::points_of);
+            let points = found.into_iter().flat_map(|v| crate::present::points_of(f, v));
             return Ok(points
                 .map(|(lat, lon)| crate::geo::quantize(lat, lon))
                 .map(|(lat, lon)| painless::point_of(lat, lon))
