@@ -487,9 +487,14 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
         Some("match_only_text") => Some("text"),
         _ => None,
     };
+    let searchable = !crate::fielddata::unsearchable(f);
     match &f.ty {
-        FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", true, false),
-        other => (declared.unwrap_or(other.name()), true, true),
+        FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", searchable, crate::fielddata::enabled(f)),
+        other => (
+            declared.unwrap_or(other.name()),
+            searchable,
+            !crate::ip::disabled(f, "doc_values"),
+        ),
     }
 }
 

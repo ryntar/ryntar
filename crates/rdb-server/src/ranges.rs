@@ -412,7 +412,7 @@ pub fn index_value(f: &FieldDef, kind: &RangeKind, v: &J, has_subfields: bool, o
             kind.name()
         )));
     }
-    let coerce = f.extra.get("coerce") != Some(&J::Bool(false));
+    let coerce = !f.strict;
     let mut ranges = Vec::with_capacity(values.len());
     for x in values {
         let r = parse_value(kind, coerce, x).map_err(|reason| {
@@ -967,7 +967,7 @@ pub fn fetch_value(f: &FieldDef, kind: &RangeKind, v: &J, format: Option<&str>) 
         }
         _ => return None,
     };
-    let coerce = !disabled(f, "coerce");
+    let coerce = !f.strict;
     let opts = kind.date_opts(0);
     // keys in the order Elasticsearch prints them (that of a Java hash map)
     let mut out = Map::new();

@@ -2464,7 +2464,6 @@ pub(crate) fn add_number_strings(j: &mut J, f: &crate::decfmt::DecFmt, key_text_
 #[cold]
 #[inline(never)]
 fn ip_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
-    crate::ip::check_doc_values(f)?;
     let name = match &d.kind {
         Kind::Metric {
             kind: MetricKind::ValueCount,
@@ -4553,6 +4552,38 @@ fn filled_column(
         None => dv,
     };
     (Arc::new(dv), multi)
+}
+
+/// Refuses the fields without doc values, whether there are documents or not.
+fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
+    for d in defs {
+        crate::util::paced(1);
+        let read: Vec<&str> = match &d.kind {
+            Kind::Terms { field, .. }
+            | Kind::Metric { field, .. }
+            | Kind::Cardinality { field, .. }
+            | Kind::ExtStats { field, .. }
+            | Kind::Percentiles { field, .. }
+            | Kind::Missing { field, .. }
+            | Kind::Histogram { field, .. }
+            | Kind::Range { field, .. }
+            | Kind::IpRange { field, .. }
+            | Kind::IpPrefix { field, .. } => vec![field],
+            Kind::Nums { fields, .. } => fields.iter().map(String::as_str).collect(),
+            Kind::MultiTerms { sources, .. } | Kind::Composite { sources, .. } => {
+                sources.iter().map(|s| s.field.as_str()).collect()
+            }
+            Kind::X(x) => x.fields(),
+            _ => vec![],
+        };
+        for f in read.into_iter().filter(|f| ctx.runtime_field(f).is_none()) {
+            if let Some(f) = ctx.mapping.get(f).filter(|f| !f.ty.is_text()) {
+                crate::fielddata::check_doc_values(ctx.mapping, f)?;
+            }
+        }
+        check_values(&d.subs, ctx)?;
+    }
+    Ok(())
 }
 
 fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>> {
@@ -6902,6 +6933,7 @@ impl ShardAggs {
                 e
             }
         })?;
+        check_values(&defs, ctx).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
         check_top_sorts(&defs, ctx)?;
         ext::check_shard(&defs, ctx, false).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
         let states = defs.iter().map(new_state).collect();

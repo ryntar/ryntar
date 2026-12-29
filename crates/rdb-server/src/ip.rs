@@ -314,9 +314,13 @@ pub fn check_searchable(f: &FieldDef) -> EsResult<()> {
 pub fn check_doc_values(f: &FieldDef) -> EsResult<()> {
     if disabled(f, "doc_values") {
         return Err(EsError::illegal(format!(
-            "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [ip]. Use doc values \
+            "Can't load fielddata on [{}] because fielddata is unsupported on fields of type [{}]. Use doc values \
              instead.",
-            f.path
+            f.path,
+            match f.token_count {
+                Some(_) => "integer",
+                None => f.type_name(),
+            }
         )));
     }
     Ok(())

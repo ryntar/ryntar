@@ -21,6 +21,27 @@ pub fn disabled(f: &FieldDef, ctx: &ShardCtx<'_>) -> EsError {
     disabled_in(&f.path, &ctx.index.name)
 }
 
+/// Whether no query can find a value of the field by itself: only `exists`, and that finds nothing.
+pub fn unsearchable(f: &FieldDef) -> bool {
+    let off = |k: &str| crate::ip::disabled(f, k);
+    off("index") && (f.ty.is_text() || off("doc_values"))
+}
+
+/// Sorting, aggregations and scripts read doc values: a field mapped with `doc_values: false` has none.
+pub fn check_doc_values(mapping: &crate::mapping::Mapping, f: &FieldDef) -> EsResult<()> {
+    // (a key of a flattened object is as the object)
+    if let Some(root) = f.hidden.then(|| mapping.get(&f.source_path)).flatten() {
+        if crate::ip::disabled(root, "doc_values") {
+            return Err(EsError::illegal(format!(
+                "Can't load fielddata on [{}._keyed] because fielddata is unsupported on fields of type [flattened]. Use doc values instead.",
+                root.path
+            )));
+        }
+        return Ok(());
+    }
+    crate::ip::check_doc_values(f)
+}
+
 pub fn disabled_in(field: &str, index: &str) -> EsError {
     EsError::illegal(format!(
         "Fielddata is disabled on [{}] in [{}]. Text fields are not optimised for operations that require per-document field data like aggregations and sorting, so these operations are disabled by default. Please use a keyword field instead. Alternatively, set fielddata=true on [{}] in order to load field data by uninverting the inverted index. Note that this can use significant memory.",

@@ -1407,6 +1407,27 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
     }
 }
 
+/// The first third coordinate of a point or shape, in any of the forms they are written.
+pub fn altitude(v: &serde_json::Value) -> Option<f64> {
+    use serde_json::Value as J;
+    match v {
+        J::Array(a) if a.first().is_some_and(J::is_number) => a.get(2)?.as_f64(),
+        J::Array(a) => a.iter().find_map(altitude),
+        J::Object(o) => match o.get("z") {
+            Some(z) => z.as_f64(),
+            None => altitude(o.get("coordinates").or_else(|| o.get("geometries"))?),
+        },
+        J::String(s) => {
+            let numbers = |t: &str| -> Option<f64> { t.split_whitespace().nth(2)?.parse().ok() };
+            match s.contains('(') {
+                true => s.split(['(', ')', ',']).find_map(numbers),
+                false => s.split(',').nth(2)?.trim().parse().ok(),
+            }
+        }
+        _ => None,
+    }
+}
+
 const GEOHASH_ALPHABET: &[u8] = b"0123456789bcdefghjkmnpqrstuvwxyz";
 
 /// Bounds of a geohash cell: (min_lat, max_lat, min_lon, max_lon).

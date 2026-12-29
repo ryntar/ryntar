@@ -60,6 +60,12 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ("rdb-server/src/kvglue.rs", "accepted(", 1, "`refuse::accepted`"),
     ("rdb-server/src/kvglue.rs", "acknowledged(", 1, "`refuse::stored`"),
     (
+        "rdb-server/src/mapvalues_tests.rs",
+        "acknowledged(",
+        1,
+        "a test: a document that an older version took",
+    ),
+    (
         "rdb-server/src/mcp.rs",
         "unstoppable(",
         2,

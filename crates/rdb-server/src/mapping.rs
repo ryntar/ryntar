@@ -153,6 +153,58 @@ pub struct FieldDef {
     /// nested objects, the empty string for the document itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
+    /// `coerce: false`, of the field or of the index: a number is neither written as a string nor rounded
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
+    /// `index.mapping.ignore_above`, for a field without one of its own
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<usize>,
+}
+
+/// What the settings of an index say of the fields that say nothing themselves.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct FieldDefaults {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ignore_malformed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub above: Option<usize>,
+}
+
+impl FieldDefaults {
+    fn of(settings: &Settings) -> FieldDefaults {
+        let word = |k: &str| settings.raw.get(format!("index.mapping.{k}")).map(json_word);
+        FieldDefaults {
+            strict: word("coerce").as_deref() == Some("false"),
+            ignore_malformed: word("ignore_malformed").as_deref() == Some("true"),
+            above: word("ignore_above").and_then(|n| n.parse().ok()),
+        }
+    }
+
+    fn settle(&self, f: &mut FieldDef) {
+        let number = (f.ty.is_integer() || f.ty.is_float()) && !matches!(f.ty, FType::Boolean | FType::Date { .. });
+        let own = |k: &str| f.extra.get(k).map(json_word);
+        f.strict = (number || matches!(f.ty, FType::Range(_))) && own("coerce").map_or(self.strict, |c| c == "false");
+        let plain = f
+            .declared
+            .as_deref()
+            .is_none_or(|d| matches!(d, "scaled_float" | "unsigned_long" | "date_nanos"));
+        let may = plain
+            && (number
+                || matches!(
+                    f.ty,
+                    FType::Boolean | FType::Date { .. } | FType::Ip | FType::GeoPoint | FType::GeoShape
+                ));
+        f.ignore_malformed = own("ignore_malformed").map_or(self.ignore_malformed && may, |i| i == "true");
+        let keyword = matches!(f.ty, FType::Keyword { .. })
+            && f.declared
+                .as_deref()
+                .is_none_or(|d| matches!(d, "wildcard" | "flattened"));
+        // (that of a keyword is in its type)
+        let own_above = own("ignore_above").and_then(|n| n.trim().parse().ok());
+        f.above = own_above.or(self.above.filter(|_| keyword));
+    }
 }
 
 /// One step of a keyword normalizer.
@@ -187,6 +239,8 @@ impl FieldDef {
             constant: None,
             token_count: None,
             alias_of: None,
+            strict: false,
+            above: None,
             hidden: true,
             nested: None,
             also: Vec::new(),
@@ -270,8 +324,12 @@ impl FieldDef {
                     def.insert("search_analyzer".into(), json!(s));
                 }
             }
-            FType::SearchAsYouType { analyzer } if analyzer != "standard" => {
-                def.insert("analyzer".into(), json!(analyzer));
+            FType::SearchAsYouType { analyzer } => {
+                def.insert("doc_values".into(), J::Bool(false));
+                def.entry("max_shingle_size").or_insert_with(|| json!(3));
+                if analyzer != "standard" {
+                    def.insert("analyzer".into(), json!(analyzer));
+                }
             }
             FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
                 if format != "strict_date_optional_time||epoch_millis" =>
@@ -291,6 +349,14 @@ impl FieldDef {
     }
 
     /// Type name as `_mapping` prints it.
+    /// `ignore_above` of a keyword field, its own or that of the index.
+    pub fn longest(&self) -> usize {
+        match &self.ty {
+            FType::Keyword { ignore_above: Some(n) } => *n,
+            _ => self.above.unwrap_or(usize::MAX),
+        }
+    }
+
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
     }
@@ -382,6 +448,8 @@ pub struct Mapping {
     pub dynamic: Dynamic,
     pub dynamic_templates: Vec<(String, J)>,
     next_col: u32,
+    #[serde(default)]
+    defaults: FieldDefaults,
     /// Declarations that are not indexable fields, printed back in `_mapping`: objects with options
     /// (`nested`, `flattened`, `enabled`, `dynamic`), `binary` fields. Path → definition without `properties`.
     #[serde(default)]
@@ -433,7 +501,7 @@ pub struct Mapping {
 
 /// Checks the `meta` of a field as Elasticsearch does.
 fn check_meta(path: &str, v: &J) -> EsResult<()> {
-    let bad = |what: String| Err(EsError::mapper_parsing(format!("Failed to parse mapping: {what}")));
+    let bad = |what: String| Err(crate::mapcheck::failed(EsError::mapper_parsing(what)));
     let kind = |v: &J| match v {
         J::Bool(_) => "Boolean",
         J::Number(n) if n.is_f64() => "Double",
@@ -774,7 +842,7 @@ impl Mapping {
     }
 
     /// A `binary` field has no column: it is only in the definitions.
-    fn is_binary(&self, path: &str) -> bool {
+    pub(crate) fn is_binary(&self, path: &str) -> bool {
         self.declared
             .get(path)
             .is_some_and(|d| d.get("type").and_then(|t| t.as_str()) == Some("binary"))
@@ -846,7 +914,7 @@ impl Mapping {
             .to_string();
         Ok(Some(match t {
             "keyword" | "constant_keyword" | "wildcard" | "completion" | "join" | "percolator" => FType::Keyword {
-                ignore_above: v.get("ignore_above").and_then(|x| x.as_u64()).map(|x| x as usize),
+                ignore_above: v.get("ignore_above").and_then(|x| json_word(x).trim().parse().ok()),
             },
             "text" | "match_only_text" => FType::Text {
                 analyzer,
@@ -1034,8 +1102,13 @@ impl Mapping {
                 hidden: false,
                 nested,
                 also,
+                strict: false,
+                above: None,
             },
         );
+        if let Some(f) = self.fields.get_mut(path) {
+            self.defaults.settle(f);
+        }
         Ok(())
     }
 
@@ -1223,7 +1296,7 @@ impl Mapping {
         let enabled = o
             .get("enabled")
             .or_else(|| self.declared.get(path).and_then(|d| d.get("enabled")));
-        if enabled == Some(&J::Bool(false)) {
+        if enabled.is_some_and(|e| json_word(e) == "false") {
             printed.insert("enabled".into(), json!(false));
             self.disabled.insert(path.to_string());
         }
@@ -1318,6 +1391,17 @@ impl Mapping {
                     opts.remove("properties");
                     if let Some(d) = opts.get("dynamic").filter(|_| declared_type == "object") {
                         object_dynamic(name, d)?;
+                        let word = J::String(json_word(d));
+                        opts.insert("dynamic".into(), word);
+                    }
+                    match opts.get("enabled").map(json_word).as_deref() {
+                        Some("true") if declared_type != "binary" => {
+                            opts.remove("enabled");
+                        }
+                        Some("false") => {
+                            opts.insert("enabled".into(), J::Bool(false));
+                        }
+                        _ => {}
                     }
                     if declared_type == "binary" || opts.get("enabled") == Some(&J::Bool(false)) {
                         self.disabled.insert(path.clone());
@@ -1482,7 +1566,8 @@ impl Mapping {
                     "search_analyzer" if matches!(def.ty, FType::SearchAsYouType { .. }) => {
                         def.extra.insert(k.clone(), x.clone());
                     }
-                    "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format" => {}
+                    "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format"
+                        if declared != "flattened" => {}
                     "null_value" if declared == "ip" => {
                         if !x.is_null() {
                             crate::ip::value_addr(x).map_err(|e| {
@@ -1493,8 +1578,11 @@ impl Mapping {
                         }
                     }
                     "null_value" => {
-                        def.null_value = Some(x.clone()).filter(|n| !n.is_null());
-                        def.extra.insert(k.clone(), x.clone());
+                        def.null_value = crate::mapvalues::kept(declared, k, x);
+                        match &def.null_value {
+                            Some(x) => def.extra.insert(k.clone(), x.clone()),
+                            None => def.extra.remove(k),
+                        };
                     }
                     "copy_to" => {
                         copy_to = match x {
@@ -1512,8 +1600,8 @@ impl Mapping {
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "ignore_malformed" => {
-                        def.ignore_malformed = x.as_bool().or_else(|| x.as_str().map(|s| s == "true")).unwrap_or(false);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.ignore_malformed = json_word(x) == "true";
+                        def.extra.insert(k.clone(), J::Bool(def.ignore_malformed));
                     }
                     "normalizer" => {
                         if !matches!(def.ty, FType::Keyword { .. }) {
@@ -1525,18 +1613,15 @@ impl Mapping {
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "scaling_factor" if declared == "scaled_float" => {
-                        let f = x.as_f64().filter(|f| *f > 0.0).ok_or_else(|| {
+                        let f = json_word(x).parse::<f64>().ok().filter(|f| *f > 0.0).ok_or_else(|| {
                             EsError::mapper_parsing(format!("[scaling_factor] must be a positive number, got [{x}]"))
                         })?;
                         def.scaling = Some(f);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.extra.insert(k.clone(), J::from(f));
                     }
                     "value" if declared == "constant_keyword" => {
-                        def.constant = Some(match x {
-                            J::String(s) => s.clone(),
-                            other => other.to_string(),
-                        });
-                        def.extra.insert(k.clone(), x.clone());
+                        def.constant = Some(json_word(x));
+                        def.extra.insert(k.clone(), json!(def.constant));
                     }
                     // (without a value they are not there, and one is the default)
                     "script" | "on_script_error" if x.is_null() => {}
@@ -1553,11 +1638,17 @@ impl Mapping {
                         def.extra.insert(k.clone(), crate::fieldscript::normal(x));
                     }
                     "index" => {
-                        def.index = x.as_bool().unwrap_or(true);
-                        def.extra.insert(k.clone(), x.clone());
+                        def.index = json_word(x) != "false";
+                        match def.index {
+                            true => def.extra.remove(k),
+                            false => def.extra.insert(k.clone(), J::Bool(false)),
+                        };
                     }
                     _ => {
-                        def.extra.insert(k.clone(), x.clone());
+                        match crate::mapvalues::kept(declared, k, x) {
+                            Some(x) => def.extra.insert(k.clone(), x),
+                            None => def.extra.remove(k),
+                        };
                     }
                 }
             }
@@ -1575,14 +1666,14 @@ impl Mapping {
                     ("preserve_position_increments", J::Bool(true)),
                     ("preserve_separators", J::Bool(true)),
                 ] {
-                    match o.get(k) {
-                        Some(x) if k != "max_input_length" && x != &d => {
+                    match o.get(k).and_then(|x| crate::mapvalues::kept(declared, k, x)) {
+                        Some(x) if k != "max_input_length" && x != d => {
                             return Err(EsError::mapper_parsing(format!(
                                 "not supported by this server: [{k}] [{x}] of the completion field [{path}]"
                             )))
                         }
                         Some(x) => {
-                            def.extra.insert(k.into(), x.clone());
+                            def.extra.insert(k.into(), x);
                         }
                         None => {
                             def.extra.insert(k.into(), d);
@@ -1615,6 +1706,7 @@ impl Mapping {
                 def.extra.insert("analyzer".into(), json!(def.token_count));
             }
             def.copy_to = copy_to.clone();
+            self.defaults.settle(def);
         }
         // the targets learn where their values come from (text targets read them from `_source`)
         let source = self.fields.get(path).map(|d| d.source_path.clone()).unwrap_or_default();
@@ -1629,7 +1721,12 @@ impl Mapping {
 
     /// Links `copy_to` targets declared after their sources, and resolves normalizers against the analysis
     /// settings of the index. Called whenever the mapping or the settings change.
-    pub fn resolve(&mut self, analysis: &J, version: u32) -> EsResult<()> {
+    pub fn resolve(&mut self, settings: &Settings) -> EsResult<()> {
+        let (analysis, version) = (&settings.analysis, settings.analysis_version);
+        self.defaults = FieldDefaults::of(settings);
+        for f in self.fields.values_mut() {
+            self.defaults.settle(f);
+        }
         use std::collections::{HashMap, HashSet};
         let sources: Vec<(String, Vec<String>)> = self
             .fields
@@ -2233,6 +2330,21 @@ impl Mapping {
         for (path, opts) in &self.declared {
             merge_declared(&mut root, path, opts);
         }
+        // objects without fields
+        for path in &self.objects {
+            merge_declared(&mut root, path, &json!({}));
+        }
+        fn name_empty(props: &mut Map<String, J>) {
+            for o in props.values_mut().filter_map(J::as_object_mut) {
+                match o.get_mut("properties").and_then(J::as_object_mut) {
+                    Some(p) => name_empty(p),
+                    None => {
+                        o.entry("type").or_insert_with(|| json!("object"));
+                    }
+                }
+            }
+        }
+        name_empty(&mut root);
         let mut m = Map::new();
         if let Some(meta) = &self.meta {
             m.insert("_meta".into(), meta.clone());
@@ -2490,7 +2602,12 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
             continue;
         }
         let word = |v: Option<&J>| v.map_or_else(|| default.to_string(), json_word);
-        differs(name, &word(old.extra.get(name)), &word(v.get(name)));
+        let kept = |v: Option<&J>| v.and_then(|v| crate::mapvalues::kept(old.type_name(), name, v));
+        differs(
+            name,
+            &word(kept(old.extra.get(name)).as_ref()),
+            &word(kept(v.get(name)).as_ref()),
+        );
     }
     let script = crate::fieldscript::printed;
     differs("script", &script(old.extra.get("script")), &script(v.get("script")));
@@ -2517,7 +2634,10 @@ fn unchanged(path: &str, old: &FieldDef, declared: &str, ty: &FType, v: &J) -> E
         )));
     }
     check_fixed(path, old, ty, v)?;
-    if let (Some(was), Some(now)) = (old.scaling, v.get("scaling_factor").and_then(|f| f.as_f64())) {
+    if let (Some(was), Some(now)) = (
+        old.scaling,
+        v.get("scaling_factor").and_then(|f| json_word(f).parse::<f64>().ok()),
+    ) {
         if was != now {
             return Err(EsError::illegal(format!(
                 "Mapper for [{path}] conflicts with existing mapper:\n\tCannot update parameter [scaling_factor] from [{was:?}] to [{now:?}]"

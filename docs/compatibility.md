@@ -139,9 +139,18 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 * an empty string in a numeric field is a null, as in ES (no value, or the `null_value`)
 * field parameters: `null_value` (a multi-field has its own), `copy_to`, `ignore_malformed` (the field is listed in `_ignored`), `normalizer`
   (custom with `lowercase` / `uppercase` / `asciifolding` / `trim`, and the built-in `lowercase`), `fields`,
-  `ignore_above`; object `enabled: false`; mapping `_meta`; `index`, `doc_values`, `store`, `coerce` and the
-  like are kept and printed but do not change behaviour. So are `norms`, `similarity` and `index_options` of `text`
-  fields: they always have norms, frequencies and positions, and are scored with BM25;
+  `ignore_above`; object `enabled: false`; mapping `_meta`;
+* `index`, `doc_values`, `store`, `coerce`, `ignore_z_value`, `depth_limit`, `enable_position_increments` and the index
+  settings `index.mapping.coerce`, `index.mapping.ignore_malformed` and `index.mapping.ignore_above` do what they do in ES: a
+  field that is neither indexed nor has doc values is not searched and is not there for `exists`, one without doc values is not
+  sorted by nor aggregated, a value `coerce: false` does not take is refused. Their values are checked, and printed as ES
+  prints them. An index that was made before keeps its documents; what is written from now on is held to its mapping.
+  `norms`, `similarity` and `index_options` of `text` fields are kept and printed only: they always have norms, frequencies
+  and positions, and are scored with BM25;
+* an object given to a field that takes none is refused as in ES (up to 1.5.2 `date_nanos`, `token_count`, `rank_feature`
+  and `version` fields got fields below them). Refused where ES takes them: `properties` of a `flattened` field, `store` and
+  `doc_values` of a `binary` one, a `locale` other than of English words with a format that writes words, and an
+  `unsigned_long` above 9223372036854775807;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
   milliseconds);
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),

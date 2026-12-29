@@ -1251,7 +1251,7 @@ const EXISTS: &str = "_exists_";
 /// Whether a field takes part in a pattern of fields: values that queries can address by term.
 pub(crate) fn searchable(f: &FieldDef) -> bool {
     f.shingle == 0
-        && !(f.ty.is_text() && crate::ip::disabled(f, "index"))
+        && !crate::fielddata::unsearchable(f)
         && (f.ty.is_text()
             || f.ty.is_keyword_column()
             || f.ty.is_numeric()

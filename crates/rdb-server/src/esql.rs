@@ -5989,10 +5989,10 @@ fn keyword_under<'a>(
         .map(|(_, k)| k)
         .filter(|k| k.source_path == f.path && k.type_name() == "keyword");
     let k = subs.find(|k| k.normalizer.is_none() && (is(k, "doc_values", true) || is(k, "store", false)))?;
-    let crate::mapping::FType::Keyword { ignore_above } = &k.ty else {
+    if !matches!(k.ty, crate::mapping::FType::Keyword { .. }) {
         return None;
-    };
-    is(k, "doc_values", true).then_some((k, ignore_above.unwrap_or(usize::MAX)))
+    }
+    is(k, "doc_values", true).then_some((k, k.longest()))
 }
 
 /// Whether a value of `_source` is one of the field only if the index has seen it as such, as Elasticsearch decides it: a

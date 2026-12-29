@@ -188,7 +188,7 @@ fn plain_of(m: &Mapping, name: &str, ty: Ty, segs: &ShardSnapshot) -> From {
     };
     let written = From::Written(
         ty,
-        seen_by_index(m, name, ty).then(|| {
+        (seen_by_index(m, name, ty) && !(ty == Ty::Flattened && f.longest() < usize::MAX)).then(|| {
             Box::new(Q::Exists {
                 field: name.to_string(),
                 boost: 1.0,

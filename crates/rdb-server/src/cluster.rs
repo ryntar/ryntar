@@ -2172,7 +2172,7 @@ impl Node {
                             let mut new = im.mapping.clone();
                             new.take_dims(&i.mapping());
                             // (the masters keep it as it was declared: what the settings make of it is made here)
-                            let made = settings_for(im).and_then(|s| new.resolve(&s.analysis, s.analysis_version));
+                            let made = settings_for(im).and_then(|s| new.resolve(&s));
                             if let Err(e) = made {
                                 failed.get_or_insert(e);
                             }
@@ -4940,6 +4940,7 @@ fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<Index
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
     crate::index::check_analyzers(&mapping, &analyzers)?;
+    crate::index::check_similarities(&mapping, None, &settings)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
         o.remove("mappings");

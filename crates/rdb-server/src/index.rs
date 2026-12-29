@@ -172,8 +172,22 @@ impl<'s> Waiting<'s> {
 /// The values of a field in a document, with its nulls (a point of two numbers is one value).
 fn values_of<'v>(f: &FieldDef, v: &'v J) -> Vec<&'v J> {
     match v {
-        J::Array(a) if !matches!(f.ty, FType::GeoPoint) || a.first().is_none_or(|x| !x.is_number()) => {
+        J::Array(a) if matches!(f.ty, FType::GeoPoint) && a.first().is_none_or(|x| !x.is_number()) => {
             a.iter().collect()
+        }
+        J::Array(a) if !matches!(f.ty, FType::GeoPoint) => {
+            let mut out = Vec::with_capacity(a.len());
+            // (arrays in arrays are the values in them)
+            fn each<'v>(a: &'v [J], out: &mut Vec<&'v J>) {
+                for v in a {
+                    match v {
+                        J::Array(a) => each(a, out),
+                        v => out.push(v),
+                    }
+                }
+            }
+            each(a, &mut out);
+            out
         }
         x => vec![x],
     }
@@ -638,6 +652,28 @@ pub(crate) fn write_multi(
 
 /// An `unsigned_long` value (number or numeric string, a decimal part is truncated as ES does). Values are stored
 /// as `i64`: negatives are rejected like ES, values above `i64::MAX` are reported unsupported rather than clamped.
+fn no_altitude(z: f64) -> String {
+    format!("found Z value [{z:?}] but [ignore_z_value] parameter is [false]")
+}
+
+/// A number type by the name of its class in Java.
+fn java_number(t: &FType) -> &'static str {
+    match t {
+        FType::Integer => "Integer",
+        FType::Short => "Short",
+        // (read as an int)
+        FType::Byte => "Integer",
+        FType::Float | FType::HalfFloat => "Float",
+        FType::Double => "Double",
+        _ => "Long",
+    }
+}
+
+/// With `coerce: false` a string is no number.
+fn as_string(t: &FType) -> EsError {
+    EsError::illegal(format!("{} value passed as String", java_number(t)))
+}
+
 fn unsigned_long(v: &str) -> EsResult<i64> {
     let out = || EsError::illegal(format!("Value [{v}] is out of range for unsigned_long"));
     if let Ok(u) = v.parse::<u64>() {
@@ -655,6 +691,9 @@ fn unsigned_long(v: &str) -> EsResult<i64> {
     match v.parse::<f64>() {
         Ok(f) if f.is_finite() && !v.contains(|c: char| c.is_alphabetic() && c != 'e' && c != 'E') => {
             let t = f.trunc();
+            if t != f && !crate::memgov::is_acknowledged() {
+                return Err(EsError::illegal(format!("Value \"{v}\" has a decimal part")));
+            }
             if t < 0.0 || t >= 1.8446744073709552e19 {
                 Err(out())
             } else if t >= -(i64::MIN as f64) {
@@ -2998,6 +3037,45 @@ pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Seri
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
 /// field is indexed with one that is for searches only.
+/// The similarities a mapping names are those of the settings, `BM25` and `boolean`.
+/// (`now`: the mapping before the change. What it has already does not stand in the way of another one.)
+pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &Settings) -> EsResult<()> {
+    let mut flat = Default::default();
+    crate::mapping::flatten_settings("", &settings.raw, &mut flat);
+    let of_settings = |name: &str| {
+        let own = |k: &str| {
+            k.strip_prefix("index.")
+                .unwrap_or(k)
+                .strip_prefix("similarity.")?
+                .split('.')
+                .next()
+                .map(String::from)
+        };
+        flat.iter().any(|(k, _)| own(k).as_deref() == Some(name))
+    };
+    for f in mapping
+        .fields
+        .values()
+        .filter(|f| !matches!(f.ty, FType::DenseVector(_)))
+    {
+        let Some(s) = f.extra.get("similarity").filter(|s| !s.is_null()) else {
+            continue;
+        };
+        let old = now.and_then(|m| m.fields.get(&f.path)?.extra.get("similarity"));
+        if old == Some(s) {
+            continue;
+        }
+        let name = crate::mapping::json_word(s);
+        if !matches!(name.as_str(), "BM25" | "boolean") && !of_settings(&name) {
+            let of = f.path.rsplit('.').next().unwrap_or_default();
+            return Err(crate::mapcheck::failed(EsError::mapper_parsing(format!(
+                "Unknown Similarity type [{name}] for field [{of}]"
+            ))));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> {
     let for_index = |name: &str| {
         analyzers.get_for_index(name).map_err(|e| {
@@ -3568,8 +3646,9 @@ impl Index {
                 .clone();
             let mut copy = now.clone();
             copy.update(body)?;
-            copy.resolve(&settings.analysis, settings.analysis_version)?;
+            copy.resolve(&settings)?;
             check_analyzers(&copy, &self.analyzers)?;
+            check_similarities(&copy, Some(now), &settings)?;
             crate::nested::check_fields_limit(&copy, &settings)?;
             Ok(copy)
         })
@@ -3650,7 +3729,7 @@ impl Index {
         storage: Arc<dyn Storage>,
         cache: Arc<BlockCache>,
     ) -> EsResult<Index> {
-        mapping.resolve(&settings.analysis, settings.analysis_version)?;
+        mapping.resolve(&settings)?;
         let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
         let series = name.to_string();
         // all mapping analyzers must exist
@@ -4030,6 +4109,9 @@ impl Index {
                     return Ok(false);
                 }
                 if has_disabled && m.disabled.contains(path) {
+                    if (v.is_object() || v.is_array()) && m.is_binary(path) {
+                        return Ok(false);
+                    }
                     continue;
                 }
                 if has_nested {
@@ -4170,6 +4252,13 @@ impl Index {
                 }
                 // `enabled: false` and binary fields are kept in `_source` only
                 if has_disabled && self.mapping_brief().disabled.contains(&path) {
+                    if !crate::memgov::is_acknowledged() {
+                        let object = v.is_object() || v.as_array().is_some_and(|a| a.iter().any(J::is_object));
+                        if object && self.mapping_brief().is_binary(&path) {
+                            let why = "Malformed content, found extra data after parsing: END_OBJECT";
+                            return Err(EsError::illegal(why));
+                        }
+                    }
                     continue;
                 }
                 if has_flattened && self.mapping_brief().flattened.contains(&path) {
@@ -4282,9 +4371,9 @@ impl Index {
                 }
                 let multi = {
                     let m = self.mapping_brief();
-                    let sub = m
-                        .get(&path)
-                        .filter(|f| !f.source_path.is_empty() && f.source_path != path && !f.hidden);
+                    let sub = m.get(&path).filter(|f| {
+                        !f.source_path.is_empty() && f.source_path != path && !f.hidden && f.alias_of.is_none()
+                    });
                     sub.and_then(|f| m.get(&f.source_path).cloned())
                 };
                 // (a multi-field is written with its field; a name of its own puts an object in the place of that)
@@ -4333,7 +4422,10 @@ impl Index {
                             )),
                         ));
                     }
-                    if !completion
+                    // (up to 1.5.2 the object given to such a field became fields below it, and a document from then is
+                    // read as it was; now the field takes it or refuses it, as every other)
+                    if crate::memgov::is_acknowledged()
+                        && !completion
                         && !scalar
                         && !matches!(
                             ty,
@@ -4691,11 +4783,22 @@ impl Index {
             all: Vec<J>,
             /// keys a document may have: as many as the index
             most: usize,
+            depth: usize,
+            deepest: usize,
+            above: usize,
+            null: Option<J>,
         }
         impl Leaves {
             fn take(&mut self, root: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
                 match v {
                     J::Object(o) => {
+                        if self.depth == self.deepest && !crate::memgov::is_acknowledged() {
+                            return Err(EsError::illegal(format!(
+                                "The provided [flattened] field [{root}] exceeds the maximum depth limit of [{}].",
+                                self.deepest
+                            )));
+                        }
+                        self.depth += 1;
                         let up = self.path.len();
                         for (k, x) in o {
                             flattened_length(root, up + 1 + k.len() - root.len().min(up))?;
@@ -4704,9 +4807,15 @@ impl Index {
                             self.take(root, x, out)?;
                             self.path.truncate(up);
                         }
+                        self.depth -= 1;
                     }
                     J::Array(a) => a.iter().try_for_each(|x| self.take(root, x, out))?,
-                    J::Null => {}
+                    J::Null => {
+                        if let Some(n) = self.null.clone().filter(|_| self.depth > 0) {
+                            self.take(root, &n, out)?;
+                        }
+                    }
+                    J::String(s) if s.len() > self.above && s.encode_utf16().count() > self.above => {}
                     other => {
                         const ONE: usize = std::mem::size_of::<J>();
                         out.hold(2 * (ONE + crate::util::json_heap(other)))?;
@@ -4726,11 +4835,17 @@ impl Index {
                 Ok(())
             }
         }
+        let options = self.mapping_brief().get(root).cloned();
+        let number = |k: &str| Some(options.as_ref()?.extra.get(k)?.as_u64()? as usize);
         let mut found = Leaves {
             path: root.to_string(),
             by_key: ByKey::new(),
             all: Vec::new(),
             most: self.most_flattened(),
+            depth: 0,
+            deepest: number("depth_limit").unwrap_or(20),
+            above: options.as_ref().map_or(usize::MAX, |f| f.longest()),
+            null: options.as_ref().and_then(|f| f.null_value.clone()),
         };
         found.take(root, v, out)?;
         let (by_key, all) = (found.by_key, found.all);
@@ -5094,6 +5209,8 @@ impl Index {
             for &x in values {
                 // an empty string is a null for a number (the coercion of Elasticsearch)
                 let x = if matches!(x, J::String(s) if s.is_empty())
+                    && !(def.strict && (def.ignore_malformed || !crate::memgov::is_acknowledged()))
+                    && def.token_count.is_none()
                     && (def.ty.is_float() || def.ty.is_integer())
                     && !matches!(def.ty, FType::Date { .. } | FType::Boolean)
                 {
@@ -5147,6 +5264,16 @@ impl Index {
                             "json_parse_exception",
                             "Current token (START_OBJECT) not of boolean type",
                         ),
+                        J::Number(_) | J::Bool(_) if matches!(def.ty, FType::Ip) => {
+                            EsError::illegal(format!("'{x}' is not an IP string literal."))
+                        }
+                        J::Number(n) if matches!(def.ty, FType::Boolean) => EsError::jackson(
+                            "json_parse_exception",
+                            &format!(
+                                "Current token (VALUE_NUMBER_{}) not of boolean type",
+                                if n.is_f64() { "FLOAT" } else { "INT" }
+                            ),
+                        ),
                         J::Bool(b) => EsError::jackson(
                             "json_parse_exception",
                             &format!(
@@ -5176,29 +5303,43 @@ impl Index {
                         J::String(t) => {
                             // (as Java reads one: a whole number is not looked at in the way another is)
                             let typ = match def.ty {
-                                FType::Long | FType::Integer | FType::Short | FType::Byte => {
-                                    "illegal_argument_exception"
-                                }
+                                FType::Long => "illegal_argument_exception",
                                 _ => "number_format_exception",
                             };
-                            EsError::new(400, typ, format!("For input string: \"{t}\""))
+                            match t.trim().is_empty() && !matches!(def.ty, FType::Long) {
+                                true => EsError::new(400, typ, "empty String"),
+                                false => EsError::new(400, typ, format!("For input string: \"{t}\"")),
+                            }
                         }
                         _ => EsError::illegal(format!("cannot parse [{x}]")),
                     })
                 };
+                // (a document that was accepted is read as it was then)
+                let firm = def.ignore_malformed || !crate::memgov::is_acknowledged();
                 // a count of tokens instead of the value itself
                 if let Some(analyzer) = &def.token_count {
-                    if let J::String(text) = x {
+                    if def.null_value.as_ref().is_some_and(|n| std::ptr::eq(n, x)) {
+                        let n = crate::mapping::json_word(x).parse::<f64>().unwrap_or(0.0);
+                        got.push(Val::I(n as i64));
+                        continue;
+                    }
+                    if firm && x.is_object() {
+                        let why = format!("Expected text at {} but found START_OBJECT", crate::error::DOC_START);
+                        return Err(fail(EsError::illegal(why)));
+                    }
+                    let holes = !crate::ip::disabled(def, "enable_position_increments");
+                    let written = (firm && (x.is_number() || x.is_boolean())).then(|| x.to_string());
+                    if let Some(text) = x.as_str().or(written.as_deref()) {
                         let an = self.analyzers.get(analyzer)?;
                         use crate::memgov;
                         let n = if memgov::must() || rdb_common::sync::is_firm() {
                             // (the field may be younger than the document: see `text::each_term`. With a lock held it
                             // is one of a replica that has got a manifest)
-                            an.analyze_stored(text, |t| t.map(|t| t.len()))
+                            an.analyze_stored(text, |t| t.map(|t| an.positions(text, &t, holes)))
                         } else if memgov::is_acknowledged() {
-                            Some(an.analyze_accepted(text).len())
+                            Some(an.positions(text, &an.analyze_accepted(text), holes))
                         } else {
-                            Some(an.analyze(text).len())
+                            Some(an.positions(text, &an.analyze(text), holes))
                         };
                         match n {
                             Some(n) => got.push(Val::I(n as i64)),
@@ -5210,16 +5351,18 @@ impl Index {
                     continue;
                 }
                 let mut ignored_above = false;
+                let number = scalar && !matches!(def.ty, FType::Date { .. } | FType::Boolean);
+                let strict = def.strict && firm;
                 let converted = (|| -> EsResult<Option<Val>> {
                     Ok(Some(match &def.ty {
-                        FType::Keyword { ignore_above } => {
+                        FType::Keyword { .. } => {
                             let s = match x {
                                 J::String(s) => s.clone(),
                                 J::Bool(b) => b.to_string(),
                                 J::Number(n) => n.to_string(),
                                 _ => return Err(bad("keyword")),
                             };
-                            if ignore_above.is_some_and(|n| s.len() > n && s.encode_utf16().count() > n) {
+                            if crate::present::too_long(def, &s) {
                                 ignored_above = true;
                                 return Ok(None);
                             }
@@ -5240,6 +5383,7 @@ impl Index {
                         },
                         FType::Version => match x {
                             J::String(s) => Val::S(crate::version::key(s)),
+                            J::Bool(_) | J::Number(_) => Val::S(crate::version::key(&x.to_string())),
                             _ => return Err(bad("version")),
                         },
                         t if t.is_integer() && !matches!(t, FType::Date { .. } | FType::Boolean) => {
@@ -5262,6 +5406,13 @@ impl Index {
                             let unsigned = def.declared.as_deref() == Some("unsigned_long");
                             let n = match x {
                                 J::Number(n) if unsigned => Some(unsigned_long(&n.to_string()).map_err(&fail)?),
+                                J::Number(n) if strict && n.as_f64().is_some_and(|f| f.fract() != 0.0) => {
+                                    return Err(fail(EsError::illegal(format!(
+                                        "{n} cannot be converted to {} without data loss",
+                                        java_number(t)
+                                    ))))
+                                }
+                                J::String(_) if strict && !unsigned => return Err(fail(as_string(t))),
                                 J::Number(n) => {
                                     let f = n.as_i64().map(|i| i as f64).or_else(|| n.as_f64()).unwrap_or(f64::NAN);
                                     let exact_long = n.as_i64().is_some();
@@ -5283,6 +5434,9 @@ impl Index {
                                         }));
                                     }
                                     n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64))
+                                }
+                                J::String(s) if firm && matches!(t, FType::Long) && s.trim() != s => {
+                                    return Err(fail(EsError::illegal(format!("For input string: \"{s}\""))))
                                 }
                                 J::String(s) if !unsigned => {
                                     let v = s.trim();
@@ -5322,6 +5476,12 @@ impl Index {
                         }),
                         t if t.is_float() => {
                             let f = match x {
+                                J::String(_) if strict => {
+                                    return Err(fail(as_string(match def.scaling {
+                                        Some(_) => &FType::Double,
+                                        None => t,
+                                    })))
+                                }
                                 J::String(v) if matches!(v.trim(), "NaN" | "Infinity" | "-Infinity") => {
                                     return Err(fail(EsError::illegal(format!(
                                         "[{}] supports only finite values, but got [{}]",
@@ -5369,10 +5529,21 @@ impl Index {
                                 e.doc_at = Some(Box::new((def.path.clone(), x.clone())));
                                 e
                             };
-                            let Some((lat, lon)) = crate::geo::parse_point(x) else {
+                            if crate::ip::disabled(def, "ignore_z_value") && firm {
+                                if let Some(z) = crate::geo::altitude(x) {
+                                    let why = format!("Exception parsing coordinates: {}", no_altitude(z));
+                                    return Err(plain(EsError::new(400, "parse_exception", why), true));
+                                }
+                            }
+                            // (a geohash has no spaces around it)
+                            let spaced = |t: &str| firm && t.trim() != t && !t.contains([',', '(']);
+                            let point = match x {
+                                J::String(t) if spaced(t) => None,
+                                x => crate::geo::parse_point(x),
+                            };
+                            let Some((lat, lon)) = point else {
                                 if let J::String(t) = x {
-                                    let t = t.trim();
-                                    if !t.contains(',') && !t.to_ascii_uppercase().starts_with("POINT") {
+                                    if !t.contains(',') && !t.trim().to_ascii_uppercase().starts_with("POINT") {
                                         if let Some(c) =
                                             t.chars().find(|c| !"0123456789bcdefghjkmnpqrstuvwxyz".contains(*c))
                                         {
@@ -5409,6 +5580,11 @@ impl Index {
                             Val::Geo(lat, lon)
                         }
                         FType::GeoShape => {
+                            if crate::ip::disabled(def, "ignore_z_value") && firm {
+                                if let Some(z) = crate::geo::altitude(x) {
+                                    return Err(fail(EsError::illegal(no_altitude(z))));
+                                }
+                            }
                             let close = def
                                 .extra
                                 .get("coerce")
@@ -5441,6 +5617,15 @@ impl Index {
                     Ok(Some(val)) => got.push(val),
                     Ok(None) => {}
                     // the malformed value is left out; the document is still indexed
+                    // (an object is no malformed number: Elasticsearch passes over single values only)
+                    Err(e)
+                        if def.ignore_malformed
+                            && x.is_object()
+                            && (number || matches!(def.ty, FType::Boolean | FType::Ip))
+                            && !crate::memgov::is_acknowledged() =>
+                    {
+                        return Err(e)
+                    }
                     Err(_) if def.ignore_malformed => out.ignore(&def.path)?,
                     Err(e) => return Err(e),
                 }
@@ -10698,7 +10883,9 @@ mod audit_value_tests {
     #[test]
     fn unsigned_long_range() {
         assert_eq!(unsigned_long("5").unwrap(), 5);
-        assert_eq!(unsigned_long("5.9").unwrap(), 5);
+        assert_eq!(unsigned_long("5.0").unwrap(), 5);
+        assert!(unsigned_long("5.9").is_err());
+        assert_eq!(crate::memgov::acknowledged(|| unsigned_long("5.9")).unwrap(), 5);
         assert!(unsigned_long("-5").is_err());
         assert!(unsigned_long("18446744073709551615").is_err());
         assert!(unsigned_long("18446744073709551616").is_err());

@@ -52,14 +52,12 @@ impl SegBinding {
                     st.seg.multi.get(&f.col).cloned(),
                 ),
                 Some(f) => {
+                    crate::fielddata::check_doc_values(ctx.mapping, f)?;
                     let dv = st.seg.dv(f.col)?;
                     let mv = st.seg.multi.get(&f.col).cloned();
                     match &f.ty {
                         FType::Keyword { .. } => Col::Str(dv, mv),
-                        FType::Ip => {
-                            crate::ip::check_doc_values(f)?;
-                            Col::Ip(dv, mv)
-                        }
+                        FType::Ip => Col::Ip(dv, mv),
                         FType::Range(_) => Col::Range(dv, f.path.clone()),
                         FType::Version => {
                             return Err(EsError::illegal(
@@ -280,7 +278,7 @@ pub(crate) fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut 
 /// An empty string in a numeric field is a null (see the indexing of values): it stands for the `null_value`.
 pub(crate) fn empty_strings_as_null<'a>(f: &'a FieldDef, raw: &mut [&'a J]) {
     let Some(null) = &f.null_value else { return };
-    if (f.ty.is_float() || f.ty.is_integer()) && !matches!(f.ty, FType::Date { .. } | FType::Boolean) {
+    if (f.ty.is_float() || f.ty.is_integer()) && !f.strict && !matches!(f.ty, FType::Date { .. } | FType::Boolean) {
         for v in raw.iter_mut() {
             if matches!(v, J::String(s) if s.is_empty()) {
                 *v = null;
@@ -348,6 +346,13 @@ pub fn source_fields_at(
             // internal subfields of search_as_you_type are not fields of the document
             // (nor has a nested object what a script makes of the document)
             if f.shingle != 0 || scope.is_some() && crate::fieldscript::of(f).is_some() {
+                continue;
+            }
+            // (see `present::kept`)
+            if scope.is_none() && f.alias_of.is_none() && crate::present::flattened_root(mapping, f).is_some() {
+                if doc_values {
+                    crate::present::check(reader, f, r.format.as_deref(), true, r.pattern.contains('*'))?;
+                }
                 continue;
             }
             if has_nested {
@@ -504,7 +509,11 @@ impl HitFields {
             let mut found = Vec::new();
             source_values(src, field.map_or(&**name, source_path), &mut found);
             // (the other values of the field are among its `fields`)
-            found.retain(|v| field.is_none_or(|f| crate::present::value(f, v, None, false).is_none()));
+            found.retain(|v| {
+                field.is_none_or(|f| {
+                    crate::present::passed_over(f, v) || crate::present::value(f, v, None, false).is_none()
+                })
+            });
             if !found.is_empty() {
                 let found = found.into_iter().cloned().collect();
                 self.ignored.insert(name.to_string(), J::Array(found));

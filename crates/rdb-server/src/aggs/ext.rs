@@ -542,7 +542,11 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
             let Some(sort) = v.get("sort") else {
                 return Err(EsError::request("Required [sort]"));
             };
-            let req = crate::search::SearchReq::parse(&json!({ "sort": sort }), &[])?;
+            let mut req = crate::search::SearchReq::parse(&json!({ "sort": sort }), &[])?;
+            // (by the score alone, best first, is no sort of a search)
+            if req.sort.is_empty() && sort.as_array().is_none_or(|s| !s.is_empty()) {
+                req.sort.push(crate::search::SortSpec::score());
+            }
             let built = |why: &str| {
                 let mut e = EsError::x_content("Failed to build [top_metrics] after last required field arrived");
                 e.extra = vec![(

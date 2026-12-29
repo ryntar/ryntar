@@ -68,7 +68,7 @@ fn of_type(table: &[(&str, &'static str)], ty: &str) -> Option<&'static str> {
 }
 
 /// `Failed to parse mapping: WHY`, with its cause, as Elasticsearch answers.
-fn failed(cause: EsError) -> EsError {
+pub(crate) fn failed(cause: EsError) -> EsError {
     let mut e = EsError::mapper_parsing(format!("Failed to parse mapping: {}", cause.reason));
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
     e
@@ -83,7 +83,7 @@ fn illegal(why: String) -> EsError {
 }
 
 /// A value as Java prints it.
-fn java(v: &J) -> String {
+pub(crate) fn java(v: &J) -> String {
     match v {
         J::String(s) => s.clone(),
         J::Array(a) => format!("[{}]", a.iter().map(java).collect::<Vec<_>>().join(", ")),
@@ -96,13 +96,26 @@ fn java(v: &J) -> String {
 }
 
 fn flag(v: &J) -> EsResult<bool> {
+    flag_value(v).map_err(failed)
+}
+
+/// Without the words an error of a mapping begins with.
+pub(crate) fn flag_value(v: &J) -> EsResult<bool> {
     match v {
         J::Bool(b) => Ok(*b),
         J::String(s) if s == "true" || s == "false" => Ok(s == "true"),
-        v => Err(illegal(format!(
+        v => Err(EsError::illegal(format!(
             "Failed to parse value [{}] as only [true] or [false] are allowed.",
             java(v)
         ))),
+    }
+}
+
+/// What is not supported here is said as it is, like everywhere else.
+fn failed_or_unsupported(e: EsError) -> EsError {
+    match e.reason.starts_with("not supported by this server") {
+        true => e,
+        false => failed(e),
     }
 }
 
@@ -232,13 +245,6 @@ fn fields(all: Option<&J>, within: &str, multi: Option<&str>) -> EsResult<()> {
         let Some(o) = f.as_object() else { continue };
         let path = format!("{within}{name}");
         parameters(name, &path, o)?;
-        if let Some(v) = o.get("position_increment_gap") {
-            crate::analysis::position_gap(v).ok_or_else(|| {
-                EsError::mapper_parsing(format!(
-                    "Failed to parse mapping: [position_increment_gap] of the field [{name}] must be a positive number, got {v}"
-                ))
-            })?;
-        }
         fields(o.get("properties"), &format!("{path}."), None)?;
         for (sub, s) in o.get("fields").and_then(J::as_object).into_iter().flatten() {
             let Some(s) = s.as_object() else { continue };
@@ -275,6 +281,17 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
             .filter(|(k, _)| *k != "type" && !has(known, k))
             .map(|(k, v)| format!("[{k} : {}]", java(v)))
             .collect();
+        for k in ["include_in_parent", "include_in_root", "enabled"] {
+            match o.get(k) {
+                Some(J::Null) if k != "enabled" => {
+                    return Err(parsing(format!(
+                        "Mapping definition for [{name}] has unsupported parameters:  [{k} : null]"
+                    )))
+                }
+                Some(v) => flag_value(v).map(|_| ()).map_err(failed)?,
+                None => {}
+            }
+        }
         return match bad.is_empty() {
             true => Ok(()),
             false => Err(parsing(format!(
@@ -311,15 +328,9 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
         }
     }
     if o.contains_key("script") || o.contains_key("on_script_error") {
-        // (what is not supported here is said as it is, like everywhere else)
-        crate::fieldscript::check(name, ty, o).map_err(|e| {
-            match e.reason.starts_with("not supported by this server") {
-                true => e,
-                false => failed(e),
-            }
-        })?;
+        crate::fieldscript::check(name, ty, o).map_err(failed_or_unsupported)?;
     }
-    Ok(())
+    crate::mapvalues::check(name, path, ty, o).map_err(failed_or_unsupported)
 }
 
 /// A template that can match gives a field its parameters: they have to be known, too.

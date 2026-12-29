@@ -334,12 +334,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             }
         }
         Q::Exists { field, boost } => {
-            let fields: Vec<_> = ctx
-                .mapping
-                .matching(field)
-                .into_iter()
-                .chain(ctx.mapping.matching(&format!("{field}.*")))
-                .collect();
+            let fields = ctx.exists_fields(field);
             // text fields: presence comes from the text index
             if fields.iter().any(|f| f.ty.is_text()) {
                 return legacy();
@@ -765,10 +760,8 @@ pub fn const_shape(ctx: &ShardCtx, q: &Q) -> bool {
             field == "_id"
                 || (field != "_ignored"
                     && !ctx
-                        .mapping
-                        .matching(field)
+                        .exists_fields(field)
                         .into_iter()
-                        .chain(ctx.mapping.matching(&format!("{field}.*")))
                         .any(|f| f.ty.is_text() || f.is_opaque()))
         }
         Q::Match { field, fuzz, .. } => {

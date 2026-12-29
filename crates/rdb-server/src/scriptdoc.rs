@@ -170,6 +170,11 @@ impl SegCols {
             let (dv, multi) = crate::fielddata::column(ctx, st, f)?;
             return Ok((Col::Values(As::Text, dv, Some(multi)), classes(&keyword)));
         }
+        if !f.ty.is_text() {
+            if let Err(e) = crate::fielddata::check_doc_values(ctx.mapping, f) {
+                return refused(e);
+            }
+        }
         let col = match &f.ty {
             t if t.is_text() => return refused(crate::fielddata::disabled(f, ctx)),
             FType::GeoPoint => Col::Geo(GeoPts::open(&st.seg, f.col)?),
@@ -181,12 +186,7 @@ impl SegCols {
                     f.type_name()
                 )))
             }
-            ty => {
-                if matches!(ty, FType::Ip) {
-                    crate::ip::check_doc_values(f)?;
-                }
-                Col::Values(SegDoc::kind(ty), st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned())
-            }
+            ty => Col::Values(SegDoc::kind(ty), st.seg.dv(f.col)?, st.seg.multi.get(&f.col).cloned()),
         };
         Ok((col, classes(&f.ty)))
     }
@@ -574,9 +574,9 @@ impl Record {
             }
             FType::Ip => V::str(crate::ip::format(&crate::ip::parse(&text()?)?)),
             FType::Version | FType::Text { .. } | FType::SearchAsYouType { .. } => V::str(text()?),
-            FType::Keyword { ignore_above } => {
+            FType::Keyword { .. } => {
                 let s = text()?;
-                if ignore_above.is_some_and(|n| s.chars().count() > n) {
+                if crate::present::too_long(f, &s) {
                     return None;
                 }
                 V::str(&*f.normalize(&s))

@@ -1436,6 +1436,12 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
             SortField::Geo(g) if !g.ignore_unmapped && ctx.mapping.get(&g.field).is_none() => {
                 return Err(no_geo_sort_field(&g.field))
             }
+            SortField::Geo(g) => {
+                if let Some(f) = ctx.mapping.get(&g.field) {
+                    crate::fielddata::check_doc_values(ctx.mapping, f)?;
+                }
+                continue;
+            }
             _ => continue,
         };
         // (asked of an empty shard, and for a page of no hits, as well)
@@ -1444,7 +1450,7 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
                 _ if f.ty.is_text() && !crate::fielddata::enabled(f) => return Err(crate::fielddata::disabled(f, ctx)),
                 FType::Range(_) => return Err(crate::ranges::no_sort(name)),
                 FType::DenseVector(_) => return Err(crate::vectors::no_sort(name)),
-                _ => {}
+                _ => crate::fielddata::check_doc_values(ctx.mapping, f)?,
             }
         }
         if let Some(f) = &s.format {
@@ -2006,9 +2012,6 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                         )))
                     }
                     (FType::Keyword { .. } | FType::Ip | FType::Version, mv) => {
-                        if matches!(f.ty, FType::Ip) {
-                            crate::ip::check_doc_values(f)?;
-                        }
                         let m = s
                             .missing_value
                             .as_ref()
@@ -2389,12 +2392,19 @@ fn collapse_field<'m>(c: &Collapse, mapping: &'m crate::mapping::Mapping) -> EsR
     let f = mapping
         .get(&c.field)
         .ok_or_else(|| EsError::illegal(format!("no mapping found for `{}` in order to collapse on", c.field)))?;
-    let fits = matches!(f.ty, FType::Keyword { .. }) || f.ty.is_float() || f.ty.is_integer();
+    let number = (f.ty.is_float() || f.ty.is_integer()) && !matches!(f.ty, FType::Date { .. } | FType::Boolean);
+    let fits = matches!(f.ty, FType::Keyword { .. }) || number;
     if !fits || mapping.flattened.contains(&c.field) {
         return Err(EsError::illegal(format!(
             "collapse is not supported for the field [{}] of the type [{}]",
             c.field,
             if fits { "flattened" } else { f.ty.name() }
+        )));
+    }
+    if crate::ip::disabled(f, "doc_values") {
+        return Err(EsError::illegal(format!(
+            "cannot collapse on field `{}` without `doc_values`",
+            c.field
         )));
     }
     Ok(f)

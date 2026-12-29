@@ -3704,6 +3704,27 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Evaluate the query on a segment. `scored` — whether _score is needed (query context, not filter).
+    /// The fields an `exists` over `field` looks at: it and those below it. What is neither indexed nor has doc values has
+    /// left no trace of itself in Elasticsearch, unless it is stored.
+    pub(crate) fn exists_fields(&self, field: &str) -> Vec<&'a FieldDef> {
+        let mapping: &'a Mapping = self.mapping;
+        let traced = |f: &&FieldDef| {
+            // (a key of a flattened object is found by its terms)
+            if let Some(root) = f.hidden.then(|| mapping.get(&f.source_path)).flatten() {
+                return !crate::ip::disabled(root, "index");
+            }
+            let stored = f.extra.get("store") == Some(&J::Bool(true)) && !f.ty.is_text();
+            stored || !crate::fielddata::unsearchable(f)
+        };
+        let below = mapping.matching(&format!("{field}.*"));
+        mapping
+            .matching(field)
+            .into_iter()
+            .chain(below)
+            .filter(traced)
+            .collect()
+    }
+
     pub fn eval(&self, q: &Q, st: &SegState, scored: bool) -> EsResult<Res> {
         let need = scored && self.scores;
         let rows = st.seg.rows;
@@ -3875,12 +3896,7 @@ impl<'a> ShardCtx<'a> {
             }
             Q::Exists { field, boost } => {
                 let mut docs = RoaringBitmap::new();
-                for f in self
-                    .mapping
-                    .matching(field)
-                    .into_iter()
-                    .chain(self.mapping.matching(&format!("{field}.*")))
-                {
+                for f in self.exists_fields(field) {
                     if f.ty.is_text() {
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         for r in tf.present.iter() {
@@ -5910,6 +5926,20 @@ impl<'a> ShardCtx<'a> {
                     f.path
                 )))
             }
+            // (a range field says so where it is searched, and nothing is asked of a field by no terms)
+            q if crate::fielddata::unsearchable(f)
+                && !f.ty.is_text()
+                && !matches!(f.ty, FType::Range(_))
+                && !matches!(q, Q::Terms { values, .. } if values.is_empty()) =>
+            {
+                Err(unmade(format!(
+                    "Cannot search on field [{}] since it is not indexed nor has doc values.",
+                    f.path
+                )))
+            }
+            _ if !f.hidden && self.mapping.flattened.contains(&f.path) && crate::ip::disabled(f, "index") => Err(
+                unmade(format!("Cannot search on field [{}] since it is not indexed.", f.path)),
+            ),
             _ => Ok(()),
         }
     }
@@ -5938,6 +5968,18 @@ impl<'a> ShardCtx<'a> {
             if query.split_whitespace().nth(1).is_some() {
                 parse_msm(least, 2)?;
             }
+        }
+        let read: Vec<&str> = match q {
+            Q::FunctionScore(fs) => fs.functions.iter().filter_map(|f| f.kind.field()).collect(),
+            Q::DistanceFeature { field, .. } => vec![field],
+            _ => vec![],
+        };
+        for f in read
+            .into_iter()
+            .filter_map(|f| self.field(f))
+            .filter(|f| !f.ty.is_text())
+        {
+            crate::fielddata::check_doc_values(self.mapping, f)?;
         }
         let analyzer = match q {
             Q::Match { analyzer, .. } => Some(("match", analyzer)),

@@ -39,6 +39,17 @@ pub struct Func {
     pub kind: FuncKind,
 }
 
+impl FuncKind {
+    /// The field whose values the function reads.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            FuncKind::FieldValue { field, .. } | FuncKind::Decay { field, .. } => Some(field),
+            FuncKind::Random { field, .. } => field.as_deref(),
+            FuncKind::Weight | FuncKind::Script(_) => None,
+        }
+    }
+}
+
 // (one a query has, not one a document)
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
@@ -54,6 +65,7 @@ pub enum FuncKind {
     Script(Arc<RowScript>),
     Random {
         seed: u32,
+        field: Option<String>,
     },
     Decay {
         shape: Shape,
@@ -212,7 +224,8 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     // no seed: a different order on every request
                     _ => crate::util::now_ms() as u32,
                 };
-                set(FuncKind::Random { seed }, k)?;
+                let field = v.get("field").and_then(|f| f.as_str()).map(String::from);
+                set(FuncKind::Random { seed, field }, k)?;
             }
             "gauss" | "exp" | "linear" => {
                 let shape = match k.as_str() {
@@ -508,7 +521,7 @@ fn bind<'a>(f: &'a Func, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Bound<'a
             },
         },
         FuncKind::Script(s) => Bound::Script(s.bind(ctx, st)?),
-        FuncKind::Random { seed } => Bound::Random(*seed),
+        FuncKind::Random { seed, .. } => Bound::Random(*seed),
         FuncKind::Decay {
             shape,
             field,

@@ -1771,6 +1771,15 @@ impl Analyzer {
         }
         toks
     }
+    /// How many positions these tokens of a text take, with those a filter emptied (`holes`) or without.
+    pub fn positions(&self, text: &str, toks: &[Token], holes: bool) -> usize {
+        match toks.last() {
+            Some(t) if holes => t.pos as usize + 1 + t.after as usize,
+            Some(_) => 1 + toks.windows(2).filter(|w| w[0].pos != w[1].pos).count(),
+            None if holes => self.tokens(text).last().map_or(0, |t| t.pos as usize + 1),
+            None => 0,
+        }
+    }
     /// Terms only (for queries).
     pub fn terms(&self, text: &str) -> Vec<String> {
         self.analyze(text).into_iter().map(|t| t.term).collect()

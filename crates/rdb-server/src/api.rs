@@ -300,6 +300,7 @@ pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsErr
     let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
     crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
     crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
+    crate::index::check_similarities(&mapping, None, &settings).map_err(of_mapping)?;
     for (alias, def) in body["aliases"].as_object().into_iter().flatten() {
         if let Some(f) = def.get("filter") {
             check_alias_filter(alias, f).map_err(other)?;
@@ -2944,6 +2945,8 @@ impl Server {
         };
         free(&self.cat())?;
         // (made without the lock of the catalog: it may take long, and much memory)
+        // (a copy of an index has what that one has)
+        let of_another = analysis_of.is_some();
         let (idx, metas) = guarded_reading(|| {
             let mut settings = Settings::parse(body.get("settings").unwrap_or(&J::Null), util::uuid(), util::now_ms())?;
             settings.replicas = crate::expandrep::wanted(&settings, self.data_nodes()).unwrap_or(settings.replicas);
@@ -2958,6 +2961,9 @@ impl Server {
             mapping.source.off = crate::keptsource::is_off(&settings);
             mapping.check_index_sort(&settings)?;
             crate::nested::check_fields_limit(&mapping, &settings)?;
+            if !of_another {
+                crate::index::check_similarities(&mapping, None, &settings)?;
+            }
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
             self.open_index(&idx)?;
@@ -5765,7 +5771,7 @@ impl Server {
                 let mut one = crate::mapping::Mapping::from_json(
                     &json!({"properties": {"k": {"type": "keyword", "normalizer": name}}}),
                 )?;
-                one.resolve(&settings.analysis, settings.analysis_version)?;
+                one.resolve(&settings)?;
                 one.get("k").cloned()
             }
             (None, Some(f)) => index.mapping().get(f).filter(|d| !d.norm_ops.is_empty()).cloned(),
@@ -11269,7 +11275,7 @@ mod server_tests {
         let m = &r["m"]["mappings"];
         assert_eq!((&m["_meta"], &m["dynamic"]), (&json!({"v": 1}), &json!("strict")));
         let p = &m["properties"];
-        assert_eq!(p["sf"], json!({"type": "scaled_float", "scaling_factor": 100}));
+        assert_eq!(p["sf"], json!({"type": "scaled_float", "scaling_factor": 100.0}));
         for (field, ty) in [
             ("dn", "date_nanos"),
             ("w", "wildcard"),
