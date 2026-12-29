@@ -3018,6 +3018,7 @@ impl Server {
                     "new index name is not supported for data stream rollover",
                 ));
             }
+            crate::datastream::check_rollover(&body)?;
             if crate::datastream::lazy(req, true, &conditions)? {
                 let dry_run = req.param("dry_run") == Some("true");
                 return ok(crate::datastream::rollover_later(self, target, dry_run)?);

@@ -199,7 +199,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `percolator` field that `_source` leaves out, and the setting `index.mode: logsdb`. A parameter a type of field, `_source` or
   `_routing` does not have is refused as in ES. Up to 1.5.0 all of these were taken and passed over: indices made then stay as they
   are. `_source.mode: synthetic` and `index.mapping.source.mode: synthetic` are taken, and the source is stored as it was sent;
-  `subobjects: false` of an object is kept and printed, but a field cannot be both a value and an object (`a` and `a.b`);
+  `subobjects: false` of an object is kept and printed, but a field cannot be both a value and an object (`a` and `a.b`),
+  neither in a mapping nor in one document (400, as in ES);
+* names of fields that ES refuses (empty, blank, `.`, `a..b`, and `_id`, `_source` and the like at the top) are refused in documents
+  and in mappings. A name that ends with a dot (`a.`), which ES takes for `a`, is refused too. Up to 1.5.2 all of them were taken: what
+  is stored stays, but a new document with such a name is refused unless the field is in the mapping already;
 * `_source` with `enabled: false`, `includes` and `excludes`, and `index.mapping.source.mode: disabled`: documents are shown, highlighted,
   updated, reindexed and read by scripts as in ES, without what is left out; doc values and fields with `store: true` still have it.
   **What is left out is hidden and not removed**: it stays in the files of the index and in its snapshots, so this saves no room on

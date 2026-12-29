@@ -3942,6 +3942,8 @@ impl Index {
     /// `parse_doc` key by key, for any mapping. A field that is not in it is an error ([`crate::mapping::not_agreed`]),
     /// but for a [`Index::learner`], which gets it.
     pub(crate) fn parse_slow(&self, root: &serde_json::Map<String, J>) -> EsResult<ParsedDoc> {
+        let spelled = crate::fieldnames::spelled_out(&self.mapping(), root)?;
+        let root = spelled.as_ref().unwrap_or(root);
         let mut out = ParsedDoc::default();
         let mut state = NestState {
             count: 0,
@@ -4004,6 +4006,8 @@ impl Index {
     ) -> EsResult<bool> {
         let has_disabled = !m.disabled.is_empty();
         let has_nested = !m.nested.is_empty();
+        // (keys with a dot may lead into such an object, see `fieldnames`)
+        let has_special = has_disabled || has_nested;
         let mut stack = vec![Waiting::at(&prefix, obj)];
         let mut key = String::new();
         // the path of a key below the top: built in one buffer
@@ -4021,6 +4025,9 @@ impl Index {
                     deep.push_str(k);
                     &deep
                 };
+                if has_special && k.contains('.') && crate::fieldnames::special_above(m, &prefix, k).is_some() {
+                    return Ok(false);
+                }
                 if has_disabled && m.disabled.contains(path) {
                     continue;
                 }
@@ -4070,8 +4077,10 @@ impl Index {
                     }
                 }
                 let Some(f) = m.get(path) else {
+                    // (most names are told at a glance to be good; the others are looked at by `parse_into`)
+                    let plain = |b: u8| b.is_ascii_alphanumeric();
                     match v {
-                        J::Null => continue,
+                        J::Null if k.bytes().next().is_some_and(plain) && !k.contains('.') => continue,
                         J::Object(o) if m.objects.contains(path) => {
                             stack.push(Waiting::below(&prefix, k, o));
                             continue;
@@ -4167,6 +4176,10 @@ impl Index {
                 }
                 let known = self.mapping_brief().get(&path).is_some();
                 if !known {
+                    crate::fieldnames::check(&prefix, k, v)?;
+                    if k.contains('.') && self.within_a_field(&prefix, k, &path, v, out)? {
+                        continue;
+                    }
                     if let J::Object(o) = v {
                         let (mut as_field, mut as_nested) = (false, false);
                         if self.new_object(&path) {
@@ -4190,7 +4203,12 @@ impl Index {
                         continue;
                     }
                     // a concrete value where the mapping has an object
-                    if self.mapping_brief().objects.contains(&path) {
+                    // (one that no more than its fields tell of did not always count: a document from then is read again)
+                    let is_object = match crate::memgov::is_acknowledged() {
+                        true => self.mapping_brief().objects.contains(&path),
+                        false => !self.new_object(&path),
+                    };
+                    if is_object {
                         let concrete = match v {
                             J::Array(a) => a.iter().find(|x| !x.is_null() && !x.is_object()),
                             x if !x.is_object() => Some(x),
@@ -4330,6 +4348,40 @@ impl Index {
             }
         }
         Ok(())
+    }
+
+    /// A key with dots that leads into a field (`k.x` where `k` is a value): the field gets the object it stands for,
+    /// which most of them refuse. `false`: it leads into none.
+    fn within_a_field(&self, prefix: &str, k: &str, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<bool> {
+        if crate::memgov::is_acknowledged() {
+            return Ok(false);
+        }
+        let start = path.len() - k.len();
+        debug_assert!(start == 0 || start == prefix.len() + 1);
+        let found = {
+            let m = self.mapping_brief();
+            let mut dots = k.match_indices('.');
+            dots.find_map(|(i, _)| m.get(&path[..start + i]).map(|f| (i, f.clone())))
+        };
+        let Some((dot, f)) = found else { return Ok(false) };
+        let field = &path[..start + dot];
+        let object = crate::fieldnames::below(k, dot, v);
+        let done = match f.alias_of.is_none() && (f.ty.is_text() || f.ty.is_keyword_column()) {
+            true => {
+                let typ = f.declared.as_deref().unwrap_or(f.ty.name());
+                let why = format!("Can't get text on a START_OBJECT at {}", crate::error::DOC_KEY);
+                let cause = EsError::new(400, "illegal_state_exception", why);
+                Err(EsError::doc_field(field, typ, &object, cause))
+            }
+            false => self.index_value(field, &object, out),
+        };
+        // (its place in the text is that of the value)
+        done.map(|()| true).map_err(|mut e| {
+            if e.doc_at.is_some() {
+                e.doc_at = Some(Box::new((path.to_string(), v.clone())));
+            }
+            e
+        })
     }
 
     /// The spec of the vector field `path`, whose dimensions `set` gives it unless it has some.

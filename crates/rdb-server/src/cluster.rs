@@ -7310,6 +7310,7 @@ fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResu
                 "new index name is not supported for data stream rollover",
             ));
         }
+        crate::datastream::check_rollover(&body)?;
         if crate::datastream::lazy(req, true, &conditions)? {
             let dry_run = req.param("dry_run") == Some("true");
             return ok(crate::datastream::rollover_later(&n.server, target, dry_run)?);

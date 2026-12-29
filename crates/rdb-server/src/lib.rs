@@ -104,6 +104,9 @@ mod esql_tests;
 mod exec;
 mod expandrep;
 mod fielddata;
+mod fieldnames;
+#[cfg(test)]
+mod fieldnames_tests;
 mod folding;
 mod geo;
 mod geototals;

@@ -168,7 +168,7 @@ pub(crate) fn check(m: &J) -> EsResult<()> {
             unknown.join(" ")
         )));
     }
-    fields(o.get("properties"), "")
+    fields(o.get("properties"), "", None)
 }
 
 /// The fields of a mapping that are not columns of the documents.
@@ -213,8 +213,21 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
 }
 
 /// `within`: the path of the object they are of, with its dot.
-fn fields(all: Option<&J>, within: &str) -> EsResult<()> {
-    for (name, f) in all.and_then(J::as_object).into_iter().flatten() {
+/// `multi`: the field they are the multi-fields of.
+fn fields(all: Option<&J>, within: &str, multi: Option<&str>) -> EsResult<()> {
+    let Some(all) = all.and_then(J::as_object) else {
+        return Ok(());
+    };
+    for (name, f) in all {
+        match multi {
+            None => crate::fieldnames::check_mapped(name, within, all)?,
+            Some(of) if name.contains('.') => {
+                return Err(parsing(format!(
+                    "Field name [{name}] which is a multi field of [{of}] cannot contain '.'"
+                )))
+            }
+            Some(_) => {}
+        }
         let Some(o) = f.as_object() else { continue };
         let path = format!("{within}{name}");
         parameters(name, &path, o)?;
@@ -225,7 +238,7 @@ fn fields(all: Option<&J>, within: &str) -> EsResult<()> {
                 ))
             })?;
         }
-        fields(o.get("properties"), &format!("{path}."))?;
+        fields(o.get("properties"), &format!("{path}."), None)?;
         for (sub, s) in o.get("fields").and_then(J::as_object).into_iter().flatten() {
             let Some(s) = s.as_object() else { continue };
             if !s.contains_key("type") {
@@ -244,7 +257,7 @@ fn fields(all: Option<&J>, within: &str) -> EsResult<()> {
                 )));
             }
         }
-        fields(o.get("fields"), &format!("{path}."))?;
+        fields(o.get("fields"), &format!("{path}."), Some(name))?;
     }
     Ok(())
 }

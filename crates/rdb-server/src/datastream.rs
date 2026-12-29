@@ -858,6 +858,17 @@ pub fn next_name(old: &str) -> EsResult<String> {
     Ok(format!("{prefix}-{:06}", n.checked_add(1).ok_or_else(bad)?))
 }
 
+/// What a rollover of a data stream may not bring: its next index is made by the template.
+pub(crate) fn check_rollover(body: &J) -> EsResult<()> {
+    let given = |k: &str| body[k].as_object().is_some_and(|o| !o.is_empty());
+    match ["aliases", "mappings", "settings"].into_iter().any(given) {
+        true => Err(EsError::illegal(
+            "aliases, mappings, and index settings may not be specified when rolling over a data stream",
+        )),
+        false => Ok(()),
+    }
+}
+
 /// `POST <alias>/_rollover[/<new_index>]`: a new index takes over the alias (as its write index when the
 /// alias has one; otherwise the alias moves).
 pub fn rollover_alias(

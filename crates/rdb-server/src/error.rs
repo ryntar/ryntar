@@ -41,6 +41,8 @@ pub type EsResult<T> = Result<T, EsError>;
 /// Marks in the reasons of a document parsing error, replaced by `EsError::fill_doc`: where the parser
 /// stands, where the failed value starts, the document's id.
 pub const DOC_POS: &str = "\u{1}pos";
+/// where the name of the failed value starts
+pub const DOC_KEY: &str = "\u{1}key";
 pub const DOC_START: &str = "\u{1}start";
 pub const DOC_ID: &str = "\u{1}id";
 /// line and column right after the failed value, the document's text as the JSON parser quotes it
@@ -205,9 +207,9 @@ impl EsError {
     /// document parsing error (see `doc_field`).
     pub fn fill_doc(&mut self, raw: Option<&[u8]>, id: &str) {
         let Some(at) = self.doc_at.take() else { return };
-        let (end, start, after) =
+        let (end, start, after, key) =
             raw.and_then(|r| crate::docpos::locate3(r, &at.0, &at.1))
-                .unwrap_or(((1, 1), (1, 1), (1, 1)));
+                .unwrap_or(((1, 1), (1, 1), (1, 1), (1, 1)));
         // (Jackson quotes at most 500 bytes of its source)
         let text = raw.map(|r| String::from_utf8_lossy(r).into_owned()).unwrap_or_default();
         let quoted = if text.len() > 500 {
@@ -219,7 +221,7 @@ impl EsError {
         } else {
             text
         };
-        let marks: [(&str, &str); 8] = [
+        let marks: [(&str, &str); 9] = [
             (DOC_RAW, &quoted),
             (DOC_LINE, &end.0.to_string()),
             (DOC_COL, &end.1.to_string()),
@@ -227,6 +229,7 @@ impl EsError {
             (DOC_AFTER_COL, &after.1.to_string()),
             (DOC_POS, &format!("{}:{}", end.0, end.1)),
             (DOC_START, &format!("{}:{}", start.0, start.1)),
+            (DOC_KEY, &format!("{}:{}", key.0, key.1)),
             (DOC_ID, id),
         ];
         let fill = |s: &mut String| {
