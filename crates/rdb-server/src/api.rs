@@ -280,20 +280,23 @@ pub(crate) fn check_create_body(body: &J) -> EsResult<()> {
             _ => return bad(format!("unknown key [{k}] for create index")),
         }
     }
-    check_mapping_body(&body["mappings"])
+    crate::mapcheck::settings(&body["settings"])?;
+    crate::mapcheck::check(&body["mappings"])
 }
 
 /// Whether an index can be made of `body`, with everything that comes from its templates; the error, and whether it is
-/// one of the mapping.
-pub(crate) fn check_index_body(body: &J) -> Result<(), (bool, Box<EsError>)> {
+/// one of the mapping. `own`: the part of it that the request brings. Only that may hold nothing that is not carried out:
+/// templates that were stored before that was refused must not stand in the way of a change of another one.
+pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsError>)> {
     let other = |e: EsError| (false, Box::new(e));
     let of_mapping = |e: EsError| (true, Box::new(e));
     check_read_block(&body["settings"]).map_err(other)?;
+    crate::mapcheck::settings(&own["settings"]).map_err(other)?;
     let settings = Settings::parse(&body["settings"], util::uuid(), util::now_ms()).map_err(other)?;
     let files = crate::analysis_files::collect(&settings.analysis).map_err(other)?;
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &files).map_err(other)?;
-    check_mapping_body(&body["mappings"]).map_err(of_mapping)?;
+    crate::mapcheck::check(&own["mappings"]).map_err(of_mapping)?;
     let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
     crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
     crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
@@ -303,77 +306,6 @@ pub(crate) fn check_index_body(body: &J) -> Result<(), (bool, Box<EsError>)> {
         }
     }
     Ok(())
-}
-
-/// Refuses a mapping of a request with something on its first level that is none of a mapping, or that is not done.
-pub(crate) fn check_mapping_body(m: &J) -> EsResult<()> {
-    let failed = |why: String| {
-        let mut e = EsError::mapper_parsing(format!("Failed to parse mapping: {why}"));
-        e.extra
-            .push(("caused_by".into(), J::Object(EsError::mapper_parsing(why).cause())));
-        Err(e)
-    };
-    let Some(o) = m.as_object() else { return Ok(()) };
-    let mut unknown = Vec::new();
-    for (k, v) in o {
-        match k.as_str() {
-            "properties" => {
-                if !v.is_object() && v.as_array().is_none_or(|a| !a.is_empty()) {
-                    return failed("properties must be a map type".into());
-                }
-            }
-            "dynamic_templates" => {
-                if !v.is_array() {
-                    return failed("Dynamic template syntax error. An array of named objects is expected.".into());
-                }
-            }
-            "runtime" => {
-                if v.as_object().is_none_or(|r| !r.is_empty()) {
-                    return Err(EsError::unsupported(
-                        "[runtime] fields of a mapping (they can be defined in a search, as [runtime_mappings])",
-                    ));
-                }
-            }
-            "dynamic"
-            | "date_detection"
-            | "numeric_detection"
-            | "dynamic_date_formats"
-            | "_meta"
-            | "_source"
-            | "_routing"
-            | "_field_names"
-            | "_data_stream_timestamp"
-            | "subobjects"
-            | "enabled"
-            | "_size" => {}
-            _ => unknown.push(format!(
-                "[{k} : {}]",
-                v.as_str().map_or_else(|| v.to_string(), String::from)
-            )),
-        }
-    }
-    fn gaps(fields: Option<&J>) -> EsResult<()> {
-        for (name, f) in fields.and_then(J::as_object).into_iter().flatten() {
-            if let Some(v) = f.get("position_increment_gap") {
-                crate::analysis::position_gap(v).ok_or_else(|| {
-                    EsError::mapper_parsing(format!(
-                        "Failed to parse mapping: [position_increment_gap] of the field [{name}] must be a positive number, got {v}"
-                    ))
-                })?;
-            }
-            gaps(f.get("properties"))?;
-            gaps(f.get("fields"))?;
-        }
-        Ok(())
-    }
-    gaps(o.get("properties"))?;
-    match unknown.is_empty() {
-        true => Ok(()),
-        false => failed(format!(
-            "Root mapping definition has unsupported parameters:  {}",
-            unknown.join(" ")
-        )),
-    }
 }
 
 /// What the parameters of a request for a document ask for of its source.
@@ -598,7 +530,7 @@ pub(crate) fn mapping_body(req: &Request) -> EsResult<J> {
         return Err(EsError::new(400, "parse_exception", "request body is required"));
     }
     let body = body_json(req)?;
-    check_mapping_body(&body)?;
+    crate::mapcheck::check(&body)?;
     Ok(body)
 }
 

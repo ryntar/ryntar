@@ -868,6 +868,15 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
         .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
         .collect();
     c.call(1, "POST", "/logs/_bulk?refresh=true", &docs);
+    // (what is not carried out is refused, and no index is made)
+    let bad = r#"{"mappings":{"_source":{"excludes":["secret"]}}}"#;
+    let (status, r) = c.try_call(2, "POST", "/logs/_rollover", bad).expect("an answer");
+    assert_eq!(status, 400, "{r}");
+    assert!(
+        r.to_string()
+            .contains("not supported by this server: [_source.excludes]"),
+        "{r}"
+    );
     let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":13}}"#);
     assert_eq!(
         (&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]),

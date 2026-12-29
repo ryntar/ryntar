@@ -149,6 +149,7 @@ mod layout;
 mod longest;
 #[cfg(test)]
 mod low_search_tests;
+mod mapcheck;
 mod mapping;
 mod marks;
 mod masks;

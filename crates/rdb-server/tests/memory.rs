@@ -1461,13 +1461,15 @@ const ATTACKS: &[Attack] = &[
     }),
     ("options of a dynamic template for every field", |t| {
         let i = t.ix();
-        let mapping = json!({"type": "keyword", "x": "y".repeat(t.n(1 << 20))});
-        for (n, option) in [("a", "x"), ("b", "null_value"), ("c", "meta")] {
+        // (a parameter that is known and kept as it was written)
+        const KEPT: &str = "synthetic_source_keep";
+        let mapping = json!({"type": "keyword", KEPT: "y".repeat(t.n(1 << 20))});
+        for (n, option) in [("a", KEPT), ("b", "null_value"), ("c", "meta")] {
             let mut m = mapping.clone();
             m[option] = if option == "meta" {
-                json!({"k": mapping["x"]})
+                json!({"k": mapping[KEPT]})
             } else {
-                mapping["x"].clone()
+                mapping[KEPT].clone()
             };
             let templates = json!([{"d": {"match": "*", "mapping": m}}]);
             t.json(
@@ -1483,7 +1485,7 @@ const ATTACKS: &[Attack] = &[
             // (what the fields took is free again)
             t.send("DELETE", &format!("/{i}-{n}"), "");
         }
-        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}, "x": mapping["x"]}});
+        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}, KEPT: mapping[KEPT]}});
         t.json("PUT", &format!("/{i}-r"), json!({"mappings": {"properties": props}}));
         t.json(
             "PUT",
