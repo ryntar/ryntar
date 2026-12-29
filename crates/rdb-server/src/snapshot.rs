@@ -1194,7 +1194,7 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
             }
         }
     }
-    let streams = srv.meta("data_streams");
+    let streams = crate::datastream::all(srv);
     // (what follows is work for each pattern: the catalog is not held meanwhile)
     let (indices, aliases) = {
         let cat = srv.cat();
@@ -2165,7 +2165,7 @@ fn create(srv: &Server, req: &Request, rname: &str, snap: &str) -> EsResult<Resp
         _ => None,
     };
     if !streams.is_empty() {
-        let all = srv.meta("data_streams");
+        let all = crate::datastream::all(srv);
         let defs: Map<String, J> = streams
             .iter()
             .filter_map(|s| Some((s.clone(), (**all.get(s)?).clone())))

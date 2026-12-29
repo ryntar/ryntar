@@ -39,9 +39,10 @@ fn backing_name(name: &str, generation: u64) -> String {
     format!(".ds-{name}-{}-{generation:06}", today())
 }
 
-/// The stream of this name, if there is one.
+/// The stream of this name, if there is one. (From the catalog, which gets a stream and its indices at once: a node hears
+/// of a new cluster state a moment before its catalog is made of it, and would know a stream without its index.)
 pub fn get(srv: &Server, name: &str) -> Option<Arc<J>> {
-    srv.meta_doc(SECTION, name)
+    srv.cat().meta.get(SECTION)?.get(name).cloned()
 }
 
 /// Whether `meta` has a stream of this name.
@@ -49,9 +50,9 @@ pub(crate) fn is_in(meta: &crate::index::MetaDocs, name: &str) -> bool {
     meta.get(SECTION).is_some_and(|s| s.contains_key(name))
 }
 
-/// Every stream: name → state.
+/// Every stream: name → state (from the catalog, as [`get`]).
 pub fn all(srv: &Server) -> crate::index::Docs {
-    srv.meta(SECTION)
+    srv.cat().meta.get(SECTION).cloned().unwrap_or_default()
 }
 
 /// Whether wildcards leave out the stream `name`: its template says so, or its name begins with a dot.
