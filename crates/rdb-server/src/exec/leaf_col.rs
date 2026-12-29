@@ -66,7 +66,7 @@ fn normalize(mut v: Ivs) -> Ivs {
 
 /// Whether `k` is in one of the intervals.
 #[inline]
-fn in_ivs(ivs: &[(i64, i64)], k: i64) -> bool {
+pub(super) fn in_ivs(ivs: &[(i64, i64)], k: i64) -> bool {
     if ivs.len() <= 4 {
         return ivs.iter().any(|&(a, b)| a <= k && k <= b);
     }
@@ -836,6 +836,10 @@ impl Clause for ColLeaf {
             }),
             _ => None,
         }
+    }
+
+    fn keys(&self, col: u32) -> Option<&[(i64, i64)]> {
+        self.col.as_ref().filter(|c| c.id() == col).map(|_| &self.ivs[..])
     }
 
     fn name(&self) -> &'static str {

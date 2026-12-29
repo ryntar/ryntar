@@ -376,6 +376,82 @@ mod tests {
         assert!(crate::exec::clause::MANY_RUNS.load(std::sync::atomic::Ordering::Relaxed) > runs);
     }
 
+    /// A sort by the field a filter is about passes over the values that filter excludes, and gives the same hits.
+    #[test]
+    fn a_sort_passes_over_values_that_are_excluded() {
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        let maps = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"k": {"type": "keyword"},
+            "l": {"type": "long"}, "f": {"type": "double"}, "m": {"type": "keyword"}, "n": {"type": "integer"}}}});
+        let (st, r) = http(&s, "PUT", "/gr", maps.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        for part in 0..2u32 {
+            let mut bulk = String::new();
+            for i in part * 6000..(part + 1) * 6000 {
+                // (most rows have the first value; some have none; `m` has two)
+                let x = if i % 7 < 5 { 0 } else { (i * 31) % 40 };
+                let mut d = json!({"n": i, "m": [format!("m{}", x % 4), "m9"]});
+                if i % 11 != 0 {
+                    d["k"] = json!(if x == 0 { String::new() } else { format!("k{x:02}") });
+                    d["l"] = json!(x as i64 - 3);
+                    d["f"] = json!([-0.0, 0.0, 1.5, -2.5][(x % 4) as usize]);
+                }
+                bulk.push_str("{\"index\":{}}\n");
+                bulk.push_str(&d.to_string());
+                bulk.push('\n');
+            }
+            let (st, r) = http(&s, "POST", "/gr/_bulk?refresh=true", bulk.as_bytes());
+            assert_eq!(st, 200, "{r}");
+        }
+        let del = json!({"query": {"range": {"n": {"gte": 100, "lt": 400}}}}).to_string();
+        http(&s, "POST", "/gr/_delete_by_query?refresh=true", del.as_bytes());
+        let passed = &crate::exec::topk::cov::GROUPS_PASSED;
+        let before = passed.load(std::sync::atomic::Ordering::Relaxed);
+        let not = |q: J| json!({"bool": {"must_not": [q]}});
+        let filters = [
+            not(json!({"term": {"k": ""}})),
+            not(json!({"terms": {"k": ["", "k07", "k39", "zz"]}})),
+            not(json!({"term": {"l": -3}})),
+            not(json!({"range": {"l": {"lt": 5}}})),
+            not(json!({"term": {"f": 0.0}})),
+            not(json!({"term": {"f": -0.0}})),
+            not(json!({"term": {"m": "m0"}})),
+            not(json!({"bool": {"filter": [{"term": {"k": ""}}, {"range": {"n": {"lt": 5000}}}]}})),
+            json!({"terms": {"k": ["k07", "k33"]}}),
+            json!({"terms": {"m": ["m1", "m3"]}}),
+            json!({"constant_score": {"filter": {"terms": {"l": [1, 9, 20]}}}}),
+            json!({"bool": {"filter": [{"range": {"n": {"gte": 50}}}, {"wildcard": {"k": "*3"}}],
+                "must_not": [{"term": {"k": "k13"}}, {"exists": {"field": "f"}}]}}),
+            json!({"bool": {"filter": [{"range": {"n": {"gte": 50}}}], "must_not": [{"prefix": {"k": "k1"}}, {"term": {"k": ""}}]}}),
+            json!({"bool": {"should": [{"term": {"k": "k07"}}, {"term": {"n": 9000}}]}}),
+        ];
+        for (i, q) in filters.iter().enumerate() {
+            for by in ["k", "l", "f", "m"] {
+                for (j, order) in ["asc", "desc"].iter().enumerate() {
+                    for missing in ["_last", "_first"] {
+                        let mut b =
+                            json!({"size": 12, "query": q, "sort": [{by: {"order": order, "missing": missing}}]});
+                        if (i + j) % 2 == 0 {
+                            b["sort"].as_array_mut().unwrap().push(json!({"n": "desc"}));
+                        }
+                        if i % 3 == 0 {
+                            b["track_total_hits"] = json!(false);
+                        }
+                        let body = b.to_string();
+                        let (st, new) = http(&s, "POST", "/gr/_search", body.as_bytes());
+                        let (_, old) = with_legacy(true, || http(&s, "POST", "/gr/_search", body.as_bytes()));
+                        assert_eq!(st, 200, "{body}\n{new}");
+                        assert_eq!(new["hits"], old["hits"], "{body}");
+                        assert_eq!(new["error"], old["error"], "{body}");
+                    }
+                }
+            }
+        }
+        let passed = passed.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert!(passed > 10, "{passed}");
+    }
+
     /// Row windows that stop compiling segments once no later segment can give hits or counts, and shards that
     /// stop counting once the request's shared count passes the limit: random queries of native leaves and
     /// keyword patterns, sizes and `track_total_hits` limits over many small segments give the hits, totals and

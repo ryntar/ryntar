@@ -16,7 +16,7 @@
 //! bounds ignored, depending on how many rows the other filters left; a `bool` holding such a filter (two lower
 //! or two upper bounds, or a bound that is not a number) is compiled as a whole to the legacy clause.
 
-use super::clause::{compile, universe, Clause, Est, Verifier, Within};
+use super::clause::{compile, universe, Clause, Est, KeyTest, Verifier, Within};
 use super::leaf_basic::MatchNone;
 use crate::error::EsResult;
 use crate::index::SegState;
@@ -390,6 +390,17 @@ impl Verifier for BoolVerifier<'_> {
 impl Clause for BoolClause {
     fn est(&self) -> Est {
         self.est
+    }
+
+    fn key_tests<'a>(&'a self, col: u32, out: &mut Vec<KeyTest<'a>>) {
+        self.req.iter().for_each(|c| c.key_tests(col, out));
+        // (of what is prohibited only a clause that is about the key and nothing else)
+        out.extend(
+            self.not
+                .iter()
+                .filter_map(|c| c.keys(col))
+                .map(|ranges| KeyTest { ranges, within: false }),
+        );
     }
 
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {

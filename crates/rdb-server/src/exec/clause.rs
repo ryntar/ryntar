@@ -81,6 +81,12 @@ pub struct KeyRange {
     pub hi: i64,
 }
 
+/// The key of a row that has one value has to be in one of the ranges, or (`within` is false) in none.
+pub struct KeyTest<'a> {
+    pub ranges: &'a [(i64, i64)],
+    pub within: bool,
+}
+
 /// A query compiled for one segment (see the module documentation for the contract).
 pub trait Clause: Send + Sync {
     /// Matches, deleted rows not subtracted.
@@ -94,6 +100,16 @@ pub trait Clause: Send + Sync {
     /// The clause is exactly "key of column c in [lo, hi]" (lets a sort or a histogram be answered by the index).
     fn as_key_range(&self) -> Option<KeyRange> {
         None
+    }
+    /// The clause is exactly "some value of column `col` has its key in one of these ranges" (ascending, apart).
+    fn keys(&self, _col: u32) -> Option<&[(i64, i64)]> {
+        None
+    }
+    /// What every match has to meet by its value of column `col` alone, as far as the clause can tell.
+    fn key_tests<'a>(&'a self, col: u32, out: &mut Vec<KeyTest<'a>>) {
+        if let Some(ranges) = self.keys(col) {
+            out.push(KeyTest { ranges, within: true });
+        }
     }
     /// The live matches in `st` and the total of their points in the `geo_point` field whose latitude column is
     /// `col`, when the clause can tell them without its rows (a region of that field, by the geo index).

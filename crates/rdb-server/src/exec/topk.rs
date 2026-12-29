@@ -12,8 +12,10 @@
 //!   without a value form one more group at the rank of the `missing` key, merged with the group of equal rank;
 //!   the two zero keys of a double column form one group; a row of a multi-valued column is taken only in the
 //!   group of its own key. A `range` query on the sort column (`Clause::as_key_range`) becomes the walk's
-//!   bounds. A walk that visits more than `2m + 4096` entries (`m` the filter's estimate: the filter and the
-//!   sort order are correlated badly) is abandoned for the other strategy.
+//!   bounds, and what other clauses say of its keys alone ([`Clause::key_tests`]) passes over whole groups: the
+//!   rows of a value that a `must_not` names are not looked at one by one. A walk that visits more than
+//!   `2m + 4096` entries (`m` the filter's estimate: the filter and the sort order are correlated badly) is
+//!   abandoned for the other strategy.
 //! - **Filter-first** ([`SegRank::select_filtered`]): the matches are materialized; the column's blocks are
 //!   read best first by their statistics (block min/max, NaN and null flags: no per-column structure is
 //!   built) and skipped once they cannot hold a row better than the `k`-th held one; a heap-like selection
@@ -37,7 +39,8 @@
 //! ranked here, reading the scores of matched rows only.
 
 use super::super::search::{cmp_keys, trim, Cand, Cursor, SearchReq, SortSpec, SK};
-use super::clause::{Clause, Verifier};
+use super::clause::{Clause, KeyTest, Verifier};
+use super::leaf_col::in_ivs;
 use super::sortkey::{after_for, ColKey, KeyIx, RowKeys, StartAt};
 use super::window::{Count, Matches};
 use crate::col::ColCursor;
@@ -58,6 +61,7 @@ pub(crate) mod cov {
     pub static WALKS: AtomicU64 = AtomicU64::new(0);
     pub static WALKS_ABANDONED: AtomicU64 = AtomicU64::new(0);
     pub static RANGE_WALKS: AtomicU64 = AtomicU64::new(0);
+    pub static GROUPS_PASSED: AtomicU64 = AtomicU64::new(0);
     pub static FILTER_FIRST: AtomicU64 = AtomicU64::new(0);
     pub static MATCHED_FIRST: AtomicU64 = AtomicU64::new(0);
     pub static SKIPPED_SEGS: AtomicU64 = AtomicU64::new(0);
@@ -612,12 +616,15 @@ impl<'a> SegRank<'a> {
 
     /// Index-order walk (see the module documentation): the best `need` rows of the segment that pass `test`,
     /// in sort order; `range`: the walk's key bounds (a range query on the sort column, whose rows need no
-    /// other test). `None`: abandoned after `budget` entries, or the first key has no value index.
+    /// other test); `keys`: what a row has to meet by its key alone (given only for a column with one value a
+    /// row): the groups of other keys are passed over without their rows. `None`: abandoned after `budget`
+    /// entries, or the first key has no value index.
     pub(crate) fn walk(
         &mut self,
         test: &mut Test<'_>,
         need: usize,
         range: Option<(i64, i64)>,
+        keys: &[KeyTest<'_>],
         budget: u64,
     ) -> EsResult<Option<Vec<u32>>> {
         let ixs = self.keys.ixs;
@@ -696,6 +703,14 @@ impl<'a> SegRank<'a> {
             }
             w.eq = self.starts.iter().any(|s| s.0 == r);
             let with_missing = miss_pending && ck.miss_rank == r;
+            if !with_missing && keys.iter().any(|t| in_ivs(t.ranges, key) != t.within) {
+                bump!(GROUPS_PASSED);
+                w.visited += 1;
+                if w.visited > w.budget {
+                    return Ok(None);
+                }
+                continue;
+            }
             if !with_missing {
                 // the common case: the group's rows as they come
                 let mut flow = Flow::More;
@@ -986,7 +1001,11 @@ pub(crate) fn sorted_shard(
                 if si % 2 == 1 {
                     budget = m / 4 + 4;
                 }
-                rows = sr.walk(&mut test, k, range, budget)?;
+                let mut keys = Vec::new();
+                if let (Some(col), true) = (col_id, single_valued) {
+                    cs.iter().for_each(|c| c.key_tests(col, &mut keys));
+                }
+                rows = sr.walk(&mut test, k, range, &keys, budget)?;
                 if rows.is_none() {
                     bump!(WALKS_ABANDONED);
                 }
