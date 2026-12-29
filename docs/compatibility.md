@@ -81,7 +81,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes`; `preserve_existing` of `PUT` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
-| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
+| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `_source`, `if_seq_no`, `if_primary_term`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless"); a wrong body of an update refuses the whole `_bulk`, as in ES |
 | `_refresh`, `_forcemerge` with `max_num_segments`, `only_expunge_deletes` or neither, which leaves as many segments as the merge policy wants (`wait_for_completion=false` returns a task) | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
@@ -308,7 +308,7 @@ Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / su
 `_shard_doc` (added to every sort of a search in a point in time), `_score` (alone and descending it is no sort: the
 hits have scores and no sort values), `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
 type number or string, multiple keys),
-`_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
+`_source` (true/false/includes/excludes; masks reach into arrays of objects; a `*` in includes stands for part of one name, `**` for any names, and with a `*` in excludes, in nested hits, in updates and beside `fields` a `*` goes over dots, all as in ES), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
 `post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `tags_schema`, `encoder`, `fragment_size`,
 `number_of_fragments`, `no_match_size`, `order`, `highlight_query`, `require_field_match`, `max_analyzed_offset` and the index setting of

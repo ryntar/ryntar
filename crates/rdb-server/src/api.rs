@@ -378,19 +378,7 @@ pub(crate) fn check_mapping_body(m: &J) -> EsResult<()> {
 
 /// What the parameters of a request for a document ask for of its source.
 fn asked_source(req: &Request) -> EsResult<search::SourceFilter> {
-    let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
-    Ok(
-        match (
-            req.param("_source"),
-            req.param("_source_includes"),
-            req.param("_source_excludes"),
-        ) {
-            (Some("false"), _, _) => search::SourceFilter::None,
-            (Some(s), _, _) if s != "true" => search::SourceFilter::of(list(s), vec![])?,
-            (_, None, None) => search::SourceFilter::All,
-            (_, i, e) => search::SourceFilter::of(i.map(list).unwrap_or_default(), e.map(list).unwrap_or_default())?,
-        },
-    )
+    search::parse_source(source_of_url(req).as_ref())
 }
 
 /// [`asked_source`] of `GET /{index}/_source/{id}`, which has nothing else to answer with.
@@ -477,7 +465,7 @@ pub(crate) fn found_doc(
         out
     });
     let unasked = stored.is_some()
-        && ["_source", "_source_includes", "_source_excludes"]
+        && ["_source", "_source_includes", "_source_excludes", SOURCE_GIVEN]
             .iter()
             .all(|k| req.param(k).is_none())
         && !req
@@ -518,24 +506,90 @@ pub(crate) fn found_doc(
     ok(b)
 }
 
-/// The body of `_update`, with the `_source` that the URL asks for.
-pub(crate) fn update_body(req: &Request) -> EsResult<J> {
-    let mut body = body_json(req)?;
-    let list = |s: &str| s.split(',').map(str::to_string).collect::<Vec<_>>();
-    let (inc, exc) = (req.param("_source_includes"), req.param("_source_excludes"));
-    let asked = match req.param("_source") {
-        Some("true" | "") => Some(json!(true)),
-        Some("false") => Some(json!(false)),
-        Some(s) => Some(json!(list(s))),
-        None if inc.is_some() || exc.is_some() => {
-            Some(json!({"includes": list(inc.unwrap_or("*")), "excludes": exc.map(list).unwrap_or_default()}))
-        }
-        None => None,
-    };
-    if let (Some(s), J::Object(b)) = (asked, &mut body) {
-        b.insert("_source".into(), s);
+/// Reads the body of `_update` before anything is done; the text to carry out, with the `_source` that the URL asks for
+/// if the body itself asks for none.
+pub(crate) fn update_text(req: &Request, cas: Option<(u64, u64)>, retries: u32) -> EsResult<Vec<u8>> {
+    use crate::updates;
+    if req.body.is_empty() {
+        updates::invalid(&updates::Asked::default().lacks(true, cas, retries))?;
     }
-    Ok(body)
+    let asked = crate::memgov::stoppable(|| updates::look(&req.body))?;
+    updates::invalid(&asked.lacks(true, cas, retries))?;
+    let source = source_of_url(req).filter(|_| !asked.source);
+    Ok(updates::text(&req.body, asked, source)?.unwrap_or_else(|| req.body.clone()))
+}
+
+/// Looks through the updates of a bulk request: one that is no update refuses all of it, before anything is done.
+pub(crate) fn check_updates(req: &Request, default_index: bool) -> EsResult<()> {
+    use crate::updates;
+    let has = |what: &[u8]| memchr::memmem::find(&req.body, what).is_some();
+    if !has(b"\"update\"") && !has(b"\"delete\"") {
+        return Ok(());
+    }
+    let mut lines = req
+        .body
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.iter().all(|b| b.is_ascii_whitespace()));
+    let mut lacks = Vec::new();
+    let mut n = 0;
+    while let Some(line) = lines.next() {
+        n += 1;
+        if let Some((_, index, _)) = simple_action_line(line) {
+            if index.is_none() && !default_index {
+                lacks.push("index is missing".to_string());
+            }
+            lines.next();
+            continue;
+        }
+        // (a line that is no action is refused where the actions are read: what is before it was looked through)
+        let Ok(meta) = guarded_reading(|| Ok(crate::jsonin::from_slice::<J>(line).unwrap_or(J::Null))) else {
+            break;
+        };
+        let Some((action, m)) = meta.as_object().and_then(|o| o.iter().next()) else {
+            break;
+        };
+        if m.get("_index").and_then(J::as_str).is_none() && !default_index {
+            lacks.push("index is missing".to_string());
+        }
+        let id = m.get("_id").filter(|x| !x.is_null()).map(|x| x.to_string());
+        match action.as_str() {
+            "index" | "create" => {
+                lines.next();
+            }
+            "delete" if id.is_none() => lacks.push("id is missing".to_string()),
+            "delete" => {}
+            "update" => {
+                let cas = Server::cas_meta(m, action, id.as_deref())?;
+                let retries = util::retries(m.get("retry_on_conflict"))?;
+                source_of_line(req, m, n)?;
+                let Some(body) = lines.next() else { break };
+                let asked = crate::memgov::stoppable(|| updates::look(body))?;
+                lacks.extend(asked.lacks(id.is_some(), cas, retries));
+            }
+            _ => break,
+        }
+    }
+    updates::invalid(&lacks)
+}
+
+/// The `_source` an update of a bulk request answers with, if its line or the URL asks for one: it goes before that of
+/// its body. `n`: the number of the line.
+pub(crate) fn source_of_line(req: &Request, line: &J, n: usize) -> EsResult<Option<J>> {
+    match line.get("_source") {
+        None | Some(J::Null) => Ok(source_of_url(req)),
+        Some(J::Array(_)) => Err(EsError::illegal(format!(
+            "Malformed action/metadata line [{n}], expected a simple value for field [_source] but found [START_ARRAY]"
+        ))),
+        Some(s) => match search::parse_source(Some(s)) {
+            Err(e) if e.typ == "parsing_exception" => Err(EsError::because(
+                400,
+                "parse_exception",
+                "could not parse bulk request body".into(),
+                e,
+            )),
+            r => r.map(|_| Some(s.clone())),
+        },
+    }
 }
 
 /// The body of a mapping request, which has to have one.
@@ -926,19 +980,39 @@ pub(crate) fn shard_error_in(e: EsError, first: Option<(&str, &str)>) -> EsError
     EsError::shard_failure(e, first.map_or("", |f| f.0))
 }
 
-/// What the URL of a search says of `_source`, which goes before the body.
+/// The parameter with which `_mget` asks for the `_source` of one of its documents, as JSON.
+pub(crate) const SOURCE_GIVEN: &str = "_source(given)";
+
+/// What the parameters of a request say of `_source`, as a body would say it. Everything that takes these parameters
+/// reads them here.
 fn source_of_url(req: &Request) -> Option<J> {
-    let list = |k: &str| req.param(k).map(|s| s.split(',').map(J::from).collect::<Vec<_>>());
-    let (all, shown, hidden) = (req.param("_source"), list("_source_includes"), list("_source_excludes"));
-    let shown = match all {
-        Some("false") => return Some(J::Bool(false)),
-        None | Some("true") => shown,
-        Some(_) => shown.or(list("_source")),
-    };
-    match (shown, hidden) {
-        (None, None) => all.map(|_| J::Bool(true)),
-        (shown, hidden) => Some(json!({"includes": shown.unwrap_or_default(), "excludes": hidden.unwrap_or_default()})),
+    if let Some(given) = req.param(SOURCE_GIVEN) {
+        return crate::jsonin::from_str(given).ok();
     }
+    // (as Java splits: there are no empty names at the end)
+    let list = |s: &str| -> Vec<J> {
+        match s.trim_end_matches(',') {
+            "" => Vec::new(),
+            s => s.split(',').map(J::from).collect(),
+        }
+    };
+    let (all, shown, hidden) = (
+        req.param("_source"),
+        req.param("_source_includes"),
+        req.param("_source_excludes"),
+    );
+    if all.is_none() && shown.is_none() && hidden.is_none() {
+        return None;
+    }
+    if all == Some("false") {
+        return Some(J::Bool(false));
+    }
+    let shown = shown.or(all.filter(|a| *a != "true")).map(list).unwrap_or_default();
+    let hidden = hidden.map(list).unwrap_or_default();
+    Some(match shown.is_empty() && hidden.is_empty() {
+        true => J::Bool(true),
+        false => json!({"includes": shown, "excludes": hidden}),
+    })
 }
 
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
@@ -3743,7 +3817,11 @@ impl Server {
         body: &J,
         script: &J,
     ) -> EsResult<Update> {
-        let def = self.script_of_update(script)?;
+        let failed = |e: EsError| {
+            let mut out = EsError::illegal("failed to execute script");
+            out.extra.push(("caused_by".into(), J::Object(e.cause())));
+            out
+        };
         let current = index.get_doc(id, routing, true)?;
         let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
@@ -3760,7 +3838,10 @@ impl Server {
                 }
                 Some(up) => {
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                    let mut parsed = index.parse_doc(up)?;
+                    let mut parsed = index.parse_doc(up).map_err(|mut e| {
+                        e.fill_doc(Some(&bytes), id);
+                        e
+                    })?;
                     parsed.set_routing(routing.map(String::from))?;
                     return Ok(Update::Write {
                         source: bytes.into(),
@@ -3791,15 +3872,17 @@ impl Server {
             meta.push(("_type", json!("_doc")));
             meta.push(("_version", json!(version)));
         }
+        let def = self.script_of_update(script).map_err(|e| match e.typ.as_str() {
+            "resource_not_found_exception" => failed(e),
+            _ => e,
+        })?;
         let (outcome, _) = crate::painless::run_update(&def, &crate::painless::context::UPDATE, source, &meta, op)
-            .map_err(|e| match e.typ == "script_exception" {
-                true => {
-                    let mut out = EsError::illegal("failed to execute script");
-                    out.extra.push(("caused_by".into(), J::Object(e.cause())));
-                    out
-                }
-                false => e,
-            })?;
+            .map_err(
+                |e| match e.typ == "script_exception" || e.reason.starts_with("script_lang not supported") {
+                    true => failed(e),
+                    false => e,
+                },
+            )?;
         match outcome {
             crate::painless::Outcome::Index(src) => {
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -3946,27 +4029,10 @@ impl Server {
         cas: Option<(u64, u64)>,
     ) -> EsResult<(crate::index::OpOutcome, Option<J>)> {
         let filter = match body.get("_source") {
-            None | Some(J::Null | J::Bool(false)) => None,
-            s => Some(search::parse_source(s)?),
+            None | Some(J::Bool(false)) => None,
+            Some(s) => Some(search::parse_source_of_update(s)?),
         };
-        if cas.is_some() {
-            let invalid = |why: &str| {
-                Err(EsError::new(
-                    400,
-                    "action_request_validation_exception",
-                    format!("Validation Failed: 1: {why};"),
-                ))
-            };
-            if retry_on_conflict > 0 {
-                return invalid("compare and write operations can not be retried");
-            }
-            if body["doc_as_upsert"] == true {
-                return invalid("compare and write operations can not be used with upsert");
-            }
-            if body.get("upsert").is_some_and(|u| !u.is_null()) {
-                return invalid("upsert requests don't support `if_seq_no` and `if_primary_term`");
-            }
-        }
+        let cas = crate::updates::condition(body, cas)?;
         let mut attempt = 0;
         loop {
             // (until the write it changes nothing, and it holds the document several times)
@@ -4117,7 +4183,10 @@ impl Server {
             }
         };
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-        let mut parsed = index.parse_doc(&merged)?;
+        let mut parsed = index.parse_doc(&merged).map_err(|mut e| {
+            e.fill_doc(Some(&bytes), id);
+            e
+        })?;
         // (an update keeps the routing of the document)
         match index.get_routing(id, routing) {
             Some(r) => parsed.routing = Some(r.to_string()),
@@ -4143,6 +4212,7 @@ impl Server {
     fn bulk(&self, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
         let t0 = Instant::now();
         check_bulk_body(req)?;
+        check_updates(req, default_index.is_some())?;
         let mut press = util::PRESSURE.acquire(req.body.len() * 3)?;
         crate::memgov::admit_write(req.body.len())?;
         let body = &req.body;
@@ -4167,6 +4237,8 @@ impl Server {
         let mut routings: Vec<Option<String>> = Vec::new();
         // (position of the action, its `pipeline`)
         let mut op_pipelines: Vec<(usize, String)> = Vec::new();
+        // (position of an update, the `_source` it answers with)
+        let mut op_sources: Vec<(usize, J)> = Vec::new();
         // (position of an action that cannot be done, why)
         let mut wrong: Vec<(usize, EsError)> = Vec::new();
         // documents rewritten by a pipeline: (index, id, source); the actions borrow the sources from here
@@ -4234,6 +4306,9 @@ impl Server {
             let retry = util::retries(m.get("retry_on_conflict"))?;
             if let Some(p) = m.get("pipeline").and_then(|x| x.as_str()) {
                 op_pipelines.push((ops.len(), p.to_string()));
+            }
+            if action == "update" {
+                op_sources.extend(source_of_line(req, m, ops.len() + 1)?.map(|s| (ops.len(), s)));
             }
             let given = m
                 .get("routing")
@@ -4675,10 +4750,12 @@ impl Server {
                                     "Validation Failed: 1: id is missing;",
                                 )
                             })?;
-                            let body: J = guarded_reading(|| {
-                                crate::jsonin::from_slice(src.unwrap_or(b"{}"))
-                                    .map_err(|e| EsError::x_content(e.to_string()))
-                            })?;
+                            let mut body = guarded_reading(|| crate::updates::read(src.unwrap_or(b"{}")))?;
+                            if let (Ok(at), J::Object(b)) =
+                                (op_sources.binary_search_by_key(&i, |(at, _)| *at), &mut body)
+                            {
+                                b.insert("_source".into(), op_sources[at].1.clone());
+                            }
                             let (o, g) = self.do_update(&index, &id, routings[i].as_deref(), &body, *retry, *cas)?;
                             got = g;
                             let st = if matches!(o.result, OpResult::Created) {
@@ -4832,10 +4909,11 @@ impl Server {
         crate::memgov::admit_write(req.body.len())?;
         Self::check_id(Some(id))?;
         let cas = Self::cas_param(req, "update", Some(id))?;
+        let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
+        let text = update_text(req, cas, retry)?;
+        let body = guarded_reading(|| crate::updates::read(&text))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
         let index = self.write_target(idx).map_err(EsError::closed_is_a_block)?;
-        let body = update_body(req)?;
-        let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let routing = self.write_routing(idx, req.param("routing"))?;
         let (o, got) = self.do_update(&index, id, routing.as_deref(), &body, retry, cas)?;
         self.after_write(req, std::slice::from_ref(&index))?;
@@ -4922,6 +5000,8 @@ impl Server {
             if body.is_null() {
                 body = json!({});
             }
+            // (what the body says is read all the same)
+            search::parse_source(body.get("_source"))?;
             body["_source"] = source;
         }
         // URL parameters that duplicate the body
@@ -11431,7 +11511,11 @@ mod server_tests {
         assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 200);
         assert_eq!(call(&s, "GET", "/_scripts/inc", "").0, 404);
         assert_eq!(call(&s, "DELETE", "/_scripts/inc", "").0, 404);
-        assert_eq!(update("2", json!({"script": {"id": "inc"}})).0, 404);
+        let r = update("2", json!({"script": {"id": "inc"}}));
+        assert_eq!(
+            (r.0, &r.1["error"]["reason"]),
+            (400, &json!("failed to execute script"))
+        );
         // in a bulk request, per item
         let bulk = "{\"update\":{\"_index\":\"su\",\"_id\":\"2\"}}\n{\"script\":{\"source\":\"ctx._source.n = 1\"}}\n{\"update\":{\"_index\":\"su\",\"_id\":\"3\"}}\n{\"script\":\"ctx.op = 'delete'\"}\n";
         let (_, r) = call(&s, "POST", "/_bulk?refresh=true", bulk);

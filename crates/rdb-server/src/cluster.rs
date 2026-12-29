@@ -6371,6 +6371,7 @@ fn parse_bulk(
     press: &mut util::PressureGuard,
 ) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
     crate::api::check_bulk_body(req)?;
+    crate::api::check_updates(req, default_index.is_some())?;
     let count = req.body.iter().filter(|b| **b == b'\n').count();
     let all = count * 1024 + req.body.len();
     crate::memgov::check_room(all, "<bulk>")?;
@@ -6429,6 +6430,12 @@ fn parse_bulk(
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
+        if action == "update" {
+            let source = crate::api::source_of_line(req, m, pos + 1)?;
+            if let Some(text) = crate::updates::text(&src, crate::updates::look(&src)?, source)? {
+                src = text;
+            }
+        }
         crate::api::Server::check_id(id.as_deref())?;
         let cas = crate::api::Server::cas_meta(m, action, id.as_deref())?;
         let retry = util::retries(m.get("retry_on_conflict"))?;
@@ -6709,20 +6716,16 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     crate::memgov::admit_write(req.body.len())?;
     crate::api::Server::check_id(Some(id))?;
     let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
+    let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
+    let body = crate::api::update_text(req, cas, retry)?;
     n.server
         .check_required(idx, crate::api::Server::required(req, &J::Null))?;
     let index = write_index(n, idx, false, None).map_err(EsError::closed_is_a_block)?;
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),
-        src: match ["_source", "_source_includes", "_source_excludes"]
-            .iter()
-            .any(|k| req.param(k).is_some())
-        {
-            true => crate::api::update_body(req)?.to_string(),
-            false => text_of(req.body.clone(), "update")?,
-        },
-        retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
+        src: text_of(body, "update")?,
+        retry,
         cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };

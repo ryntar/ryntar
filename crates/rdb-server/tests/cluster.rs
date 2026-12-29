@@ -527,7 +527,11 @@ fn an_index_is_closed_and_opened_on_every_node() {
     let status = |c: &Cluster, node: usize, method: &str, path: &str, want: u16| {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
-            let r = c.try_call(node, method, path, r#"{"n":3}"#);
+            let body = match path.contains("/_update/") {
+                true => r#"{"doc":{"n":3}}"#,
+                false => r#"{"n":3}"#,
+            };
+            let r = c.try_call(node, method, path, body);
             if r.as_ref().is_some_and(|r| r.0 == want) {
                 return r.expect("an answer").1;
             }
@@ -3081,6 +3085,30 @@ fn a_cluster_reads_requests_as_one_node_does() {
     let line = json!({"update": {"_index": "r", "_id": "2", "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}});
     let r = c.call(0, "POST", "/_bulk", &format!("{line}\n{up}\n"));
     assert_eq!(r["items"][0]["update"]["status"], 409, "{r}");
+    // ... with the condition in its body, too, and what an update answers with
+    let up = json!({"doc": {"a": 4}, "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}).to_string();
+    refused(1, "POST /r/_update/2", up.as_bytes(), 409, "version_conflict");
+    for n in 0..3 {
+        let line = r#"{"update":{"_index":"r","_id":"2","_source":"*.x"}}"#;
+        let bulk = format!("{line}\n{{\"doc\":{{\"a\":3}},\"detect_noop\":\"true\"}} x\n");
+        let r = c.call(n, "POST", "/_bulk?_source=a", &bulk);
+        let u = &r["items"][0]["update"];
+        assert_eq!(
+            (&u["result"], &u["get"]["_source"]),
+            (&json!("noop"), &json!({"o": {"x": 1}})),
+            "{r}"
+        );
+        let up = br#"{"doc":{"a":3}}"#;
+        let (_, r) = c.try_send(n, "POST", "/r/_update/2?_source_excludes=*.y", up).unwrap();
+        assert_eq!(r["get"]["_source"], json!({"a": 3, "o": {"x": 1}}), "{r}");
+        // one that is none refuses all of the request: no index is made for the rest of it
+        let bulk =
+            b"{\"index\":{\"_index\":\"fresh\"}}\n{}\n{\"update\":{\"_index\":\"r\",\"_id\":\"2\"}}\n{\"foo\":1}\n";
+        refused(n, "POST /_bulk", bulk, 400, "[1:2] [UpdateRequest] unknown field [foo]");
+        refused(n, "POST /fresh/_update/1", b"{}", 400, "script or doc is missing");
+        let (st, _) = c.try_call(n, "GET", "/fresh", "").unwrap();
+        assert_eq!(st, 404);
+    }
     // segments: without a number as many as the policy leaves
     let count = |n: usize| {
         let r = c.call(n, "GET", "/_cat/segments/seg?format=json", "");

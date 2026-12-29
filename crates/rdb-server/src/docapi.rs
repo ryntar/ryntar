@@ -18,16 +18,53 @@ fn bad_method(req: &Request) -> EsError {
     )
 }
 
+/// The `_source` of an entry of `_mget`, as a search would have it: it has a reader of its own in Elasticsearch, which
+/// takes `"true"` as true.
+fn source_of_mget(s: &J) -> EsResult<J> {
+    Ok(match s {
+        J::String(t) if t == "true" || t == "false" => J::Bool(t == "true"),
+        J::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in m {
+                let list: Vec<&J> = match (k.as_str(), v) {
+                    ("exclude_vectors", _) => {
+                        out.insert(k.clone(), v.clone());
+                        continue;
+                    }
+                    ("includes" | "include" | "excludes" | "exclude", J::String(_)) => vec![v],
+                    ("includes" | "include" | "excludes" | "exclude", J::Array(a)) => {
+                        // (what is no text is passed over, and the list still leaves the rest out)
+                        static NOTHING: J = J::String(String::new());
+                        let texts: Vec<&J> = a.iter().filter(|x| x.is_string()).collect();
+                        match texts.is_empty() && !a.is_empty() {
+                            true => vec![&NOTHING],
+                            false => texts,
+                        }
+                    }
+                    ("includes" | "include" | "excludes" | "exclude", _) => {
+                        return Err(EsError::new(
+                            400,
+                            "parse_exception",
+                            "unexpected token while parsing source settings",
+                        ))
+                    }
+                    _ => return Err(EsError::illegal("Expected text but found FIELD_NAME")),
+                };
+                out.insert(k.clone(), json!(list));
+            }
+            J::Object(out)
+        }
+        _ => {
+            crate::search::parse_source(Some(s))?;
+            s.clone()
+        }
+    })
+}
+
 /// `_source` selection of one `_mget` entry as URL parameters of a document GET.
 fn source_params(spec: Option<&J>, req: &Request) -> EsResult<Vec<(String, String)>> {
-    let list = |v: &J| -> String {
-        match v {
-            J::String(s) => s.clone(),
-            J::Array(a) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
-            _ => String::new(),
-        }
-    };
     let mut out = Vec::new();
+    let spec = spec.filter(|s| !s.is_null());
     match spec {
         None => {
             for k in [
@@ -41,23 +78,9 @@ fn source_params(spec: Option<&J>, req: &Request) -> EsResult<Vec<(String, Strin
                 }
             }
         }
-        Some(J::Bool(b)) => out.push(("_source".into(), b.to_string())),
-        Some(v @ (J::String(_) | J::Array(_))) => out.push(("_source_includes".into(), list(v))),
-        Some(J::Object(o)) => {
-            for (key, param) in [
-                ("includes", "_source_includes"),
-                ("include", "_source_includes"),
-                ("excludes", "_source_excludes"),
-                ("exclude", "_source_excludes"),
-            ] {
-                if let Some(v) = o.get(key) {
-                    out.push((param.to_string(), list(v)));
-                }
-            }
-        }
-        Some(_) => return Err(EsError::parsing("[_source] malformed")),
+        Some(s) => out.push((crate::api::SOURCE_GIVEN.into(), source_of_mget(s)?.to_string())),
     }
-    if spec.is_none() || spec.is_some_and(J::is_null) {
+    if spec.is_none() {
         if let Some(v) = req.param("stored_fields") {
             out.push(("stored_fields".into(), v.to_string()));
         }
@@ -188,6 +211,13 @@ fn mget_entries<'a>(body: &'a J, default_index: Option<&'a str>) -> EsResult<Vec
 pub fn mget(srv: &Server, req: &Request, default_index: Option<&str>) -> EsResult<Response> {
     if !matches!(req.method.as_str(), "GET" | "POST") {
         return Err(bad_method(req));
+    }
+    if req.body.is_empty() {
+        return Err(EsError::new(
+            400,
+            "parse_exception",
+            "request body or source parameter is required",
+        ));
     }
     let body = body_json(req)?;
     let entries = mget_entries(&body, default_index)?;

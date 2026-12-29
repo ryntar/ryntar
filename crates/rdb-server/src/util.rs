@@ -7,6 +7,11 @@ pub fn wildcard(pattern: &str, s: &str) -> bool {
     compare::<true>(pattern.as_bytes(), s.as_bytes()).0
 }
 
+/// The same of a pattern in which a `?` is only itself.
+pub fn stars(pattern: &str, s: &str) -> bool {
+    compare::<false>(pattern.as_bytes(), s.as_bytes()).0
+}
+
 /// Whether the pattern `p` matches `t`, and the steps it took; `ONE`: a `?` stands for any byte.
 #[inline]
 fn compare<const ONE: bool>(p: &[u8], t: &[u8]) -> (bool, usize) {

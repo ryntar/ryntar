@@ -634,7 +634,7 @@ fn beside(body: &[u8], path: &str, last: &str) -> Option<usize> {
     }
 }
 
-fn line_col(body: &[u8], target: usize) -> (usize, usize) {
+pub(crate) fn line_col(body: &[u8], target: usize) -> (usize, usize) {
     let before = &body[..target];
     let line = 1 + before.iter().filter(|b| **b == b'\n').count();
     let col = 1 + target - before.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);

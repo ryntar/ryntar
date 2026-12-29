@@ -238,6 +238,7 @@ mod tz;
 mod uagent;
 mod uax29;
 mod uax29_tables;
+mod updates;
 mod util;
 mod util_fmt;
 mod vectors;

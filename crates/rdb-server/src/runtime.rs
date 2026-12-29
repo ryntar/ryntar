@@ -37,6 +37,13 @@ pub struct RuntimeField {
     made: Mutex<Vec<Made>>,
 }
 
+impl RuntimeField {
+    /// Whether its values come from the source of a document: it has no script, or one that names it.
+    pub fn reads_source(&self) -> bool {
+        self.script.as_ref().is_none_or(|s| s.to_string().contains("_source"))
+    }
+}
+
 type Column = (Arc<crate::index::Dv>, Arc<crate::index::MultiCol>);
 
 /// The column of a field in a segment: many scripts of a request may read it, each of them more than once.

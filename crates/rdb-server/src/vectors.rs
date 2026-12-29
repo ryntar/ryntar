@@ -1000,7 +1000,7 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
         _ => &crate::masks::Masks::default(),
     };
     for (f, spec) in fields {
-        let named = includes.meet(&f.path) || includes.above(&f.path);
+        let named = includes.names(&f.path);
         let strip = exclude.unwrap_or(true) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
         let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
@@ -1285,10 +1285,10 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
         return false;
     }
     let mapping = index.mapping();
-    mapping.fields.values().any(|f| {
-        (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f))
-            && (includes.meet(&f.path) || includes.above(&f.path))
-    })
+    mapping
+        .fields
+        .values()
+        .any(|f| (matches!(f.ty, FType::DenseVector(_)) || crate::sparse::is_sparse(f)) && includes.names(&f.path))
 }
 
 // ------------------------------------------------------------------ segment storage
