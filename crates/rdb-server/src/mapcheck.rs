@@ -7,7 +7,7 @@ use crate::error::{EsError, EsResult};
 use serde_json::{Map, Value as J};
 
 /// The parameters of the types of fields in Elasticsearch 9.5.7 (asked of it type by type), besides [`COMMON`].
-const FIELDS: &[(&str, &str)] = &[
+pub(crate) const FIELDS: &[(&str, &str)] = &[
     ("text", "analyzer doc_values eager_global_ordinals fielddata fielddata_frequency_filter index index_options index_phrases index_prefixes norms position_increment_gap search_analyzer search_quote_analyzer similarity store term_vector"),
     ("match_only_text", "doc_values index"),
     ("keyword", "doc_values eager_global_ordinals ignore_above index index_options normalizer norms null_value on_script_error script similarity split_queries_on_whitespace store time_series_dimension"),
@@ -39,7 +39,7 @@ const FIELDS: &[(&str, &str)] = &[
     ("aggregate_metric_double", "default_metric ignore_malformed metrics time_series_metric"),
     ("counted_keyword", "index"),
 ];
-const COMMON: &str = "type copy_to fields meta synthetic_source_keep";
+pub(crate) const COMMON: &str = "type copy_to fields meta synthetic_source_keep";
 /// Those of the types that are no fields of their own.
 const OBJECTS: &[(&str, &str)] = &[
     (
@@ -323,8 +323,21 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
                 "using deprecated parameters [{k}] in mapper [{name}] of type [geo_shape] is no longer allowed"
             )));
         }
-        if ty == "flattened" && k == "copy_to" {
-            return Err(illegal(format!("flattened field [{path}] does not support [copy_to]")));
+        if ty == "flattened" && matches!(k.as_str(), "copy_to" | "fields") {
+            return Err(illegal(format!("flattened field [{path}] does not support [{k}]")));
+        }
+        // (Elasticsearch gives them the text of a `binary` and of a CIDR block, the geohash of a point, and no
+        // others)
+        if k == "fields"
+            && matches!(
+                ty,
+                "binary" | "geo_point" | "geo_shape" | "shape" | "histogram" | "rank_features"
+            )
+            || k == "copy_to" && ty == "binary"
+        {
+            return Err(EsError::mapper_parsing(format!(
+                "not supported by this server: [{k}] of the {ty} field [{path}]"
+            )));
         }
     }
     if o.contains_key("script") || o.contains_key("on_script_error") {

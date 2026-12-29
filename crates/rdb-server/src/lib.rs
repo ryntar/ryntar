@@ -159,6 +159,8 @@ mod longest;
 #[cfg(test)]
 mod low_search_tests;
 mod mapcheck;
+#[cfg(test)]
+mod mapeffect_tests;
 mod mapping;
 #[cfg(test)]
 mod mapscores_tests;

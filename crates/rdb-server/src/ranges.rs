@@ -429,12 +429,7 @@ pub fn index_value(f: &FieldDef, kind: &RangeKind, v: &J, has_subfields: bool, o
         return Ok(());
     }
     if !f.copy_to.is_empty() {
-        return Err(EsError::document_parsing(format!(
-            "[1:1] Cannot copy field [{}] to fields [{}]. Copy-to currently only works for value-type fields, not \
-             objects.",
-            f.path,
-            f.copy_to.join(", ")
-        )));
+        return Err(crate::index::no_copy(f, v));
     }
     if has_subfields {
         // a multi-field would have to read the range as a value of its own type, as in Elasticsearch
@@ -519,7 +514,7 @@ pub fn mapping_options(
     let is_date = matches!(kind, RangeKind::Date { .. });
     for (k, x) in given {
         let default = match k.as_str() {
-            "type" | "fields" | "meta" => continue,
+            "type" | "fields" | "meta" | "synthetic_source_keep" => continue,
             "copy_to" => {
                 // printed as a list
                 if let J::String(target) = x {

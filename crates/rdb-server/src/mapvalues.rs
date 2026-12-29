@@ -196,8 +196,29 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
                     )));
                 }
             }
-            "doc_values" if ty == "text" && json_word(v) == "true" => {
-                return Err(EsError::unsupported(format!("[{k}] of the text field [{path}]")));
+            "doc_values" if matches!(ty, "text" | "match_only_text") && json_word(v) == "true" => {
+                return Err(EsError::unsupported(format!("[{k}] of the {ty} field [{path}]")));
+            }
+            "doc_values" if ty == "search_as_you_type" && json_word(v) == "true" => {
+                return Err(EsError::mapper_parsing(format!(
+                    "Cannot set [doc_values] on field of type [{ty}]"
+                )));
+            }
+            "synthetic_source_keep" => one_of(k, v, &["none", "arrays", "all"])?,
+            "time_series_dimension" if json_word(v) == "true" => {
+                if ty == "geo_point" {
+                    return Err(EsError::illegal(format!("Parameter [{k}] cannot be set to geo_point")));
+                }
+                if o.get("doc_values").is_some_and(|d| json_word(d) == "false") {
+                    return Err(EsError::illegal(format!(
+                        "Field [{k}] requires that [doc_values] is true"
+                    )));
+                }
+                if o.get("time_series_metric").is_some_and(|m| !m.is_null()) {
+                    return Err(EsError::illegal(format!(
+                        "Field [{k}] cannot be set in conjunction with field [time_series_metric]"
+                    )));
+                }
             }
             "index_phrases" if json_word(v) == "true" && !crate::memgov::is_acknowledged() => {
                 let given = |k: &str| o.get(k).map(json_word).unwrap_or_default();

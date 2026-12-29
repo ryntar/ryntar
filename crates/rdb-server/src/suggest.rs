@@ -75,6 +75,29 @@ pub fn inputs(v: &J) -> Result<Vec<(String, i64)>, String> {
 /// A completion field of an index: where in a document its values are.
 struct Inputs {
     paths: Vec<String>,
+    longest: usize,
+}
+
+/// `max_input_length` of a completion field.
+pub fn longest(f: &crate::mapping::FieldDef) -> usize {
+    let given = f.extra.get("max_input_length").and_then(J::as_u64);
+    given.map_or(50, |n| n as usize)
+}
+
+/// What a completion field keeps of an input: its first `longest` UTF-16 units, no character cut in two.
+pub fn kept(mut input: String, longest: usize) -> String {
+    if input.len() > longest {
+        let mut units = 0;
+        let over = input.char_indices().find(|(_, c)| {
+            let before = units;
+            units += c.len_utf16();
+            before >= longest
+        });
+        if let Some((at, _)) = over {
+            input.truncate(at);
+        }
+    }
+    input
 }
 
 impl Inputs {
@@ -96,7 +119,8 @@ impl Inputs {
             )));
         }
         let paths = [&f.source_path].into_iter().chain(&f.copy_from).cloned().collect();
-        Ok(Inputs { paths })
+        let longest = longest(f);
+        Ok(Inputs { paths, longest })
     }
 
     fn read(&self, source: &J) -> Vec<(String, i64)> {
@@ -104,7 +128,8 @@ impl Inputs {
         for p in &self.paths {
             crate::hitfields::source_values(source, p, &mut found);
         }
-        found.into_iter().flat_map(|v| inputs(v).unwrap_or_default()).collect()
+        let all = found.into_iter().flat_map(|v| inputs(v).unwrap_or_default());
+        all.map(|(input, weight)| (kept(input, self.longest), weight)).collect()
     }
 }
 

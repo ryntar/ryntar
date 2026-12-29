@@ -479,17 +479,32 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
     let declared = match f.declared.as_deref() {
         Some("scaled_float") => Some("scaled_float"),
         Some("date_nanos") => Some("date_nanos"),
-        Some("wildcard") => Some("wildcard"),
-        Some("constant_keyword") => Some("constant_keyword"),
+        // (told by the family of types they are of)
+        Some("wildcard" | "constant_keyword") => Some("keyword"),
         Some("unsigned_long") => Some("unsigned_long"),
         Some("flattened") => Some("flattened"),
         Some("token_count") => Some("integer"),
         Some("match_only_text") => Some("text"),
+        Some("shape") => Some("shape"),
         _ => None,
     };
     let searchable = !crate::fielddata::unsearchable(f);
+    match f.declared.as_deref() {
+        Some("histogram") => return ("histogram", false, true),
+        Some("rank_feature") => return ("rank_feature", true, false),
+        Some("rank_features") => return ("rank_features", true, false),
+        Some("completion") => return ("completion", true, false),
+        Some(crate::sparse::TYPE) => return (crate::sparse::TYPE, true, false),
+        _ => {}
+    }
     match &f.ty {
-        FType::Text { .. } | FType::SearchAsYouType { .. } => ("text", searchable, crate::fielddata::enabled(f)),
+        _ if f.shingle != 0 => match f.path.ends_with("._index_prefix") {
+            true => ("prefix", searchable, false),
+            false => ("search_as_you_type", searchable, false),
+        },
+        FType::Text { .. } => ("text", searchable, crate::fielddata::enabled(f)),
+        FType::SearchAsYouType { .. } => ("search_as_you_type", searchable, false),
+        FType::DenseVector(_) => ("dense_vector", searchable, false),
         other => (
             declared.unwrap_or(other.name()),
             searchable,
@@ -703,8 +718,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 if !is_full(&f.path) {
                     continue;
                 }
-                // internal subfields (search_as_you_type, keys of flattened objects) are not reported
-                if f.shingle != 0 || f.hidden || !wanted(&f.path) {
+                // (the keys of flattened objects are no fields)
+                if f.hidden || f.path.ends_with(crate::mapping::PAIRS) || !wanted(&f.path) {
                     continue;
                 }
                 if (no_nested && f.nested.is_some()) || (no_multi && f.source_path != f.path && f.alias_of.is_none()) {
@@ -712,8 +727,26 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 }
                 let (ty, searchable, aggregatable) = caps_of(f);
                 add(&f.path, ty, searchable, aggregatable, false, &i.name);
-                if let Some(J::Object(meta)) = f.extra.get("meta") {
+                if let Some(J::Object(meta)) = f.extra.get("meta").filter(|_| f.shingle == 0) {
                     let of = told.entry((f.path.clone(), ty)).or_default();
+                    for (k, v) in meta {
+                        of.entry(k.clone()).or_default().insert(crate::mapping::json_word(v));
+                    }
+                }
+            }
+            // (a `binary` field has no column: it is only in the definitions)
+            for (path, def) in m
+                .declared
+                .iter()
+                .filter(|(p, _)| with_empty && wanted(p) && m.is_binary(p))
+            {
+                let in_nested = m.nested.keys().any(|n| path.starts_with(&format!("{n}.")));
+                if no_nested && in_nested {
+                    continue;
+                }
+                add(path, "binary", false, false, false, &i.name);
+                if let Some(J::Object(meta)) = def.get("meta") {
+                    let of = told.entry((path.clone(), "binary")).or_default();
                     for (k, v) in meta {
                         of.entry(k.clone()).or_default().insert(crate::mapping::json_word(v));
                     }

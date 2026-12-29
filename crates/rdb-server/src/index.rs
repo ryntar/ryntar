@@ -169,6 +169,19 @@ impl<'s> Waiting<'s> {
     }
 }
 
+/// A `copy_to` takes single values.
+#[cold]
+pub(crate) fn no_copy(f: &FieldDef, v: &J) -> EsError {
+    let mut e = EsError::document_parsing(format!(
+        "[{}] Cannot copy field [{}] to fields [{}]. Copy-to currently only works for value-type fields, not objects.",
+        crate::error::DOC_POS,
+        f.path,
+        f.copy_to.join(", ")
+    ));
+    e.doc_at = Some(Box::new((f.path.clone(), v.clone())));
+    e
+}
+
 /// The values of a field in a document, with its nulls (a point of two numbers is one value).
 fn values_of<'v>(f: &FieldDef, v: &'v J) -> Vec<&'v J> {
     match v {
@@ -4909,7 +4922,14 @@ impl Index {
         };
         let fail = |why: String| fail_at(why, root, v);
         let o = match v {
-            J::Object(o) => o,
+            J::Object(o) => {
+                if let Some(f) = self.mapping_brief().get(root).filter(|f| !f.copy_to.is_empty()) {
+                    if !crate::memgov::is_acknowledged() {
+                        return Err(no_copy(f, v));
+                    }
+                }
+                o
+            }
             J::Null => return Ok(()),
             other => {
                 let token = match other {
@@ -5054,6 +5074,11 @@ impl Index {
             return Ok(());
         }
         if follow && !f.copy_to.is_empty() {
+            let whole = matches!(f.ty, FType::GeoPoint) || f.declared.as_deref() == Some("completion");
+            let object = whole && v.is_array() || values.iter().any(|x| x.is_object() || x.is_array());
+            if object && !crate::memgov::is_acknowledged() {
+                return Err(no_copy(&f, v));
+            }
             out.hold(
                 values
                     .iter()
@@ -5195,6 +5220,7 @@ impl Index {
                 // the inputs, analyzed, are the terms of the field (see `suggest`)
                 let mut keys: Vec<Val> = Vec::new();
                 for v in values {
+                    let longest = crate::suggest::longest(def);
                     for (input, _) in crate::suggest::inputs(v).map_err(|why| {
                         let mut e =
                             EsError::document_parsing(format!("[{}] failed to parse: {why}", crate::error::DOC_POS));
@@ -5208,7 +5234,7 @@ impl Index {
                         e.doc_at = Some(Box::new(at));
                         e
                     })? {
-                        keys.push(Val::S(crate::suggest::analyze(&input)));
+                        keys.push(Val::S(crate::suggest::analyze(&crate::suggest::kept(input, longest))));
                     }
                 }
                 keys.sort_by(Val::cmp_scalar);

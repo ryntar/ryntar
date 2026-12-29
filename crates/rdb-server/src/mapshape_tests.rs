@@ -397,3 +397,88 @@ fn field_caps_tell_the_meta_of_all_indices() {
     let want = json!({"unit": ["ms", "s"], "metric": ["gauge"]});
     assert_eq!(v["fields"]["x"]["long"]["meta"], want);
 }
+
+#[test]
+fn field_caps_name_the_type_of_a_field() {
+    for (def, typ, searchable, aggregatable) in [
+        (json!({"type": "histogram"}), "histogram", false, true),
+        (json!({"type": "rank_feature"}), "rank_feature", true, false),
+        (json!({"type": "rank_features"}), "rank_features", true, false),
+        (json!({"type": "sparse_vector"}), "sparse_vector", true, false),
+        (json!({"type": "dense_vector", "dims": 2}), "dense_vector", true, false),
+        (json!({"type": "completion"}), "completion", true, false),
+        (json!({"type": "search_as_you_type"}), "search_as_you_type", true, false),
+        (json!({"type": "binary"}), "binary", false, false),
+        (json!({"type": "shape"}), "shape", true, true),
+        (json!({"type": "wildcard"}), "keyword", true, true),
+        (json!({"type": "constant_keyword"}), "keyword", true, true),
+    ] {
+        let s = filled(def, json!([]));
+        let v = good(&s, "GET /p/_field_caps?fields=x*", "");
+        let c = &v["fields"]["x"][typ];
+        assert_eq!(
+            (&c["searchable"], &c["aggregatable"]),
+            (&json!(searchable), &json!(aggregatable)),
+            "{v}"
+        );
+        let parts = if typ == "search_as_you_type" { 4 } else { 1 };
+        assert_eq!(v["fields"].as_object().unwrap().len(), parts, "{v}");
+    }
+    let s = filled(json!({"type": "text", "index_phrases": true}), json!([]));
+    let v = good(&s, "GET /p/_field_caps?fields=*&filters=-metadata", "");
+    assert_eq!(v["fields"].as_object().unwrap().len(), 1, "{v}");
+}
+
+#[test]
+fn copy_to_takes_no_objects() {
+    let s = server();
+    let map = json!({"mappings": {"properties": {
+        "x": {"type": "geo_point", "copy_to": "y"}, "y": {"type": "geo_point"}, "n": {"type": "long", "copy_to": "m"},
+        "r": {"type": "rank_features", "copy_to": "m"}}}});
+    good(&s, "PUT /p", &map.to_string());
+    for bad in [
+        json!({"x": [1, 2]}),
+        json!({"x": {"lat": 1, "lon": 2}}),
+        json!({"r": {"a": 1}}),
+    ] {
+        let (status, v) = call(&s, "PUT /p/_doc/0", &bad.to_string());
+        let why = "Copy-to currently only works for value-type fields, not objects.";
+        assert!(status == 400 && v.to_string().contains(why), "{bad}: {v}");
+    }
+    good(
+        &s,
+        "PUT /p/_doc/1?refresh=true",
+        &json!({"x": "1,2", "n": [1, 2]}).to_string(),
+    );
+    let v = search(
+        &s,
+        json!({"query": {"bool": {"filter": [{"exists": {"field": "y"}}, {"term": {"m": 2}}]}}}),
+    );
+    assert_eq!(v["hits"]["total"]["value"], 1);
+}
+
+#[test]
+fn completion_keeps_the_beginning_of_an_input() {
+    let given = |def: J, docs: J, prefix: &str| {
+        let s = filled(def, docs);
+        let v = search(
+            &s,
+            json!({"suggest": {"s": {"prefix": prefix, "completion": {"field": "x"}}}}),
+        );
+        let all = v["suggest"]["s"][0]["options"].as_array().unwrap().clone();
+        all.iter()
+            .map(|o| o["text"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let two = json!({"type": "completion", "max_input_length": 2});
+    let docs = json!(["abcd", "ab", "a\u{1f600}b"]);
+    assert_eq!(given(two.clone(), docs.clone(), "ab"), ["ab", "ab"]);
+    assert_eq!(given(two.clone(), docs.clone(), "abc"), [""; 0]);
+    // (a character of two units is not cut)
+    assert_eq!(given(two, docs, "a").last().unwrap(), "a\u{1f600}");
+    let long = "a".repeat(60);
+    assert_eq!(
+        given(json!({"type": "completion"}), json!([long]), "a"),
+        ["a".repeat(50)]
+    );
+}

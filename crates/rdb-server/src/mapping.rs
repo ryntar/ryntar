@@ -724,7 +724,7 @@ fn date_format(path: &str, v: &J) -> EsResult<String> {
 fn ip_options(path: &str, given: &Map<String, J>, extra: &mut BTreeMap<String, J>) -> EsResult<()> {
     for (k, x) in given {
         let default = match k.as_str() {
-            "type" | "fields" | "copy_to" | "null_value" | "meta" => continue,
+            "type" | "fields" | "copy_to" | "null_value" | "meta" | "synthetic_source_keep" => continue,
             "index" | "doc_values" => J::Bool(true),
             "store" | "ignore_malformed" | "time_series_dimension" => J::Bool(false),
             // (they are in it already)
@@ -969,9 +969,15 @@ impl Mapping {
             other => match crate::ranges::RangeKind::of_type(other, String::new) {
                 Some(kind) => FType::Range(kind),
                 None => {
-                    return Err(EsError::mapper_parsing(format!(
-                        "No handler for type [{other}] declared on field [{path}]"
-                    )))
+                    if let "point" | "counted_keyword" | "aggregate_metric_double" | "passthrough" = other {
+                        return Err(EsError::mapper_parsing(format!(
+                            "not supported by this server: the type [{other}] of the field [{path}]"
+                        )));
+                    }
+                    let name = path.rsplit('.').next().unwrap_or(path);
+                    return Err(crate::mapcheck::failed(EsError::mapper_parsing(format!(
+                        "The mapper type [{other}] declared on field [{name}] does not exist. It might have been created within a future version or requires a plugin to be installed. Check the documentation."
+                    ))));
                 }
             },
         }))
@@ -1671,7 +1677,7 @@ impl Mapping {
                         // (a target named twice still gets a value once)
                         let mut seen = std::collections::HashSet::new();
                         copy_to.retain(|t| seen.insert(t.clone()));
-                        def.extra.insert(k.clone(), x.clone());
+                        def.extra.insert(k.clone(), json!(copy_to));
                     }
                     "ignore_malformed" => {
                         def.ignore_malformed = json_word(x) == "true";

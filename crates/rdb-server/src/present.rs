@@ -124,11 +124,12 @@ pub fn check(r: &Reader<'_>, f: &FieldDef, format: Option<&str>, doc_values: boo
     match f.ty {
         FType::GeoShape if by_pattern => return Ok(false),
         FType::GeoShape => {
+            crate::fielddata::check_doc_values(r.mapping, f)?;
             return Err(EsError::new(
                 500,
                 "unsupported_operation_exception",
                 "scripts and term aggs are not supported by geo_shape or shape doc values",
-            ))
+            ));
         }
         _ if by_pattern && crate::ip::disabled(f, "doc_values") => return Ok(false),
         _ => crate::fielddata::check_doc_values(r.mapping, f)?,

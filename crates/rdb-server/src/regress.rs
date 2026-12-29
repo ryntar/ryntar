@@ -1421,7 +1421,7 @@ fn placeholders_of_dynamic_templates() {
     let p = good(&s, "GET /m/_mapping", "")["m"]["mappings"]["properties"].clone();
     assert_eq!(p["s_x"], json!({"type": "text", "meta": {"s_x": "text"}}));
     assert_eq!(p["n_x"], json!({"type": "float", "meta": {"n_x": "float"}}));
-    assert_eq!(p["c"]["copy_to"], "c_all");
+    assert_eq!(p["c"]["copy_to"], json!(["c_all"]));
     assert_eq!(p["english"]["analyzer"], "english");
     assert_eq!(p["english"]["fields"], json!({"english_k": {"type": "keyword"}}));
 }

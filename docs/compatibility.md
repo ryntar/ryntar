@@ -154,8 +154,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `combined_fields` over a `match_only_text` field scores a word by its boost; a phrase of a query string on a text with
   `index: false` finds nothing where ES fails the request;
 * an object given to a field that takes none is refused as in ES (up to 1.5.2 `date_nanos`, `token_count`, `rank_feature`
-  and `version` fields got fields below them). Refused where ES takes them: `properties` of a `flattened` field, `store` and
-  `doc_values` of a `binary` one, a `locale` other than of English words with a format that writes words, and an
+  and `version` fields got fields below them), and so is an object or a point given as an array to a field with `copy_to`.
+  Refused where ES takes them: `properties` of a `flattened` field, `store`, `doc_values`, `copy_to` and `fields` of a `binary`
+  one, `fields` of `geo_point`, `geo_shape`, `shape`, `histogram`, `rank_features`, `sparse_vector` and `dense_vector`, `copy_to`
+  of vectors, `doc_values: true` of `match_only_text`, the types `point`, `counted_keyword`, `aggregate_metric_double` and
+  `passthrough`, a `locale` other than of English words with a format that writes words, and an
   `unsigned_long` above 9223372036854775807;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
   milliseconds: two dates of one millisecond are equal in a sort). Sort values are printed in nanoseconds, and
@@ -167,6 +170,11 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `ignore_malformed` is brought into them, and `_field_caps` has the `meta` of a field. Differences: a `scaled_float` is
   the stored number divided by the factor, where ES multiplies by the inverse (3.3 here, 3.3000000000000003 there);
   `numeric_type` on a nested or a runtime field is refused;
+* every parameter ES knows for a type of field is carried out or refused, and one it does not know is refused; a test asks for each
+  of them (`mapeffect_tests.rs`). Kept and printed without an effect are those that have none in ES either (`time_series_*` of
+  indices that are no time series, `similarity` of a `flattened` field, `synthetic_source_keep`: the source is kept as given) and
+  those of speed (`eager_global_ordinals`, `index_prefixes`, `index_options` of vectors). `constant_keyword` is copied by
+  `copy_to`, which ES leaves out;
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
   arrays, `null_value`, `ignore_malformed`; `term` / `terms` / `match` with an address or a CIDR block, `range`
   (IPv4 ordered inside the IPv6 space), `exists`, `query_string` / `simple_query_string` terms and ranges;
