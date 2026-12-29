@@ -64,7 +64,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
-      # (the attacks on the memory take hours here: the whole set runs before a release, see docs/memory.md)
+      # (the attacks on the memory have a workflow of their own, memory.yml)
       - run: cargo test --locked ${{ matrix.args }} --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: 1 # (the server crate takes gigabytes of memory in each of its forms)
@@ -93,6 +93,10 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 1
           RDB_FUZZ_ITERS: 20000 # mutation fuzzing of segment reads, more iterations in release
+
+  memory:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/memory.yml
 
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

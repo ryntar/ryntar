@@ -7,6 +7,9 @@
 //!
 //! They make very many small files in the folder for temporary ones (`TMPDIR`): on a slow disk some take longer than the
 //! ten minutes they have. Nothing else that needs the network should run beside this test.
+//!
+//! All of them take hours on one machine; `.github/workflows/memory.yml` runs them in parts on twelve. `NODES` (0, 1 or 2),
+//! `PART` (2/4), `ATTACK` (parts of names) and `SIDE` (how many at the same time) choose.
 // (the standard collections are kept out of the server, where memory may be refused)
 #![allow(clippy::disallowed_types)]
 use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
@@ -6321,6 +6324,13 @@ fn attack(nodes: usize, side_by_side: usize) {
         .filter(|n| only.split('|').any(|o| n.contains(o)))
         .collect();
     assert!(!list.is_empty(), "no attack is named [{only}]");
+    // (`2/4`: the second of four parts, which together are all of them: each on a machine of its own)
+    let part = std::env::var("PART").unwrap_or_else(|_| "1/1".into());
+    let (k, of) = part.split_once('/').expect("PART as 2/4");
+    let (k, of): (usize, usize) = (k.parse().expect("a number"), of.parse().expect("a number"));
+    assert!((1..=of).contains(&k), "PART is [{part}]");
+    let list: Vec<&str> = list.into_iter().skip(k - 1).step_by(of).collect();
+    let side_by_side = std::env::var("SIDE").map_or(side_by_side, |n| n.parse().expect("a number"));
     let failed = std::sync::Mutex::new(Vec::new());
     let (alone, together): (Vec<&str>, Vec<&str>) = list.iter().partition(|n| ALONE.iter().any(|a| n.contains(a)));
     for (list, side_by_side) in [(together, side_by_side), (alone, 1)] {
