@@ -327,6 +327,92 @@ fn roles_on_indices_apply_to_routes_and_inside() {
 }
 
 #[test]
+fn the_dashboard_is_for_those_who_may_look() {
+    let _one = alone();
+    let dir = Dir::new("dashboard");
+    let conf = Config {
+        credentials: vec![
+            credential("looker", Role::Monitor),
+            credential("shop", Role::None).on(Role::Admin, ["orders-*"]),
+            credential("root", Role::Admin),
+        ],
+        ..config(&dir.0)
+    };
+    let server = Server::builder(conf).start().unwrap();
+    let docs: String = (0..20)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{}}\n"))
+        .collect();
+    assert_eq!(
+        call(&server, Some("root"), "POST", "/orders-1/_bulk?refresh=true", &docs).0,
+        200
+    );
+    assert_eq!(
+        call(&server, Some("root"), "DELETE", "/orders-1/_doc/3?refresh=true", "").0,
+        200
+    );
+    assert_eq!(call(&server, Some("root"), "GET", "/orders-1/_search", "").0, 200);
+
+    let pages = ["", "/app.css", "/app.js", "/nodes", "/indices"].map(|p| format!("/_dashboard{p}"));
+    for p in &pages {
+        let (status, head, _) = raw(&server, None, "GET", p, "");
+        assert_eq!(status, 401, "{p}");
+        // (the browser asks for a name and a password by itself)
+        assert!(head.to_lowercase().contains("www-authenticate: basic"), "{p}: {head}");
+        assert_eq!(raw(&server, Some("shop"), "GET", p, "").0, 403, "{p}");
+        assert_eq!(raw(&server, Some("looker"), "GET", p, "").0, 200, "{p}");
+    }
+    let looker = Some("looker");
+    let (_, head, page) = raw(&server, looker, "GET", "/_dashboard", "");
+    assert!(
+        head.contains("text/html") && page.starts_with("<!doctype html>"),
+        "{head}"
+    );
+    assert!(
+        head.contains("default-src 'none'") && head.contains("frame-ancestors 'none'"),
+        "{head}"
+    );
+    assert_eq!(raw(&server, looker, "GET", "/_dashboard/", "").0, 301);
+    assert_eq!(call(&server, looker, "GET", "/_dashboard/zzz", "").0, 404);
+    assert_eq!(call(&server, looker, "GET", "/_dashboard/nodes?since=x", "").0, 400);
+
+    let (_, v) = call(&server, looker, "GET", "/_dashboard/indices", "");
+    let i = &v["indices"][0];
+    assert_eq!(
+        (&v["count"], &v["docs"], &i["name"]),
+        (&json!(1), &json!(19), &json!("orders-1")),
+        "{v}"
+    );
+    assert_eq!(i["shards"][0]["written"], 21, "{v}");
+
+    let (_, v) = call(&server, looker, "GET", "/_dashboard/nodes", "");
+    let n = &v["nodes"][0];
+    assert_eq!(
+        (&v["clustered"], &v["joined"], &v["away"]),
+        (&json!(false), &json!(true), &json!([])),
+        "{v}"
+    );
+    assert!(n["error"].is_null() && n["memory"]["used"].as_u64() > Some(0), "{v}");
+    assert_eq!(n["searches"][0][2], 1, "{v}");
+    // the first sample is there after 5 seconds, and only those that are asked for are told
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    let at = loop {
+        let (_, v) = call(&server, looker, "GET", "/_dashboard/nodes", "");
+        if let Some(at) = v["nodes"][0]["history"]["at"]
+            .as_array()
+            .and_then(|l| l.last()?.as_u64())
+        {
+            break at;
+        }
+        assert!(std::time::Instant::now() < end, "no sample: {v}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let (_, v) = call(&server, looker, "GET", &format!("/_dashboard/nodes?since={at}"), "");
+    let after = v["nodes"][0]["history"]["at"].as_array().unwrap();
+    assert!(after.iter().all(|t| t.as_u64() > Some(at)), "{v}");
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn refused_starts_leave_the_process_free() {
     let _one = alone();
     let dir = Dir::new("refused");

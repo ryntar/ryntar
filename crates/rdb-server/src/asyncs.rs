@@ -363,7 +363,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     let start = now();
     let job = Arc::new(Job {
         kind,
-        owner: crate::scope::caller().map(String::from),
+        owner: crate::scope::owner().map(|o| o.to_string()),
         start,
         expires: AtomicU64::new(start.saturating_add(millis(asked.keep))),
         done: Mutex::new(None),
@@ -483,7 +483,8 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
     let wait = time("wait_for_completion_timeout")?.unwrap_or(Duration::ZERO);
     let keep = time("keep_alive")?;
     let missing = || EsError::new(404, "resource_not_found_exception", id);
-    let owner = crate::scope::caller();
+    let owner = crate::scope::owner();
+    let owner = owner.as_deref();
     let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id);
     let text = text.ok().and_then(|t| String::from_utf8(t).ok());
     let node = text.as_deref().and_then(|t| t.split_once(':')).map(|t| t.1);

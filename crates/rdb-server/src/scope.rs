@@ -18,7 +18,9 @@
 //! The caller is kept per thread for the time of the request. Work handed to another thread has no caller there, so
 //! names are checked before it is handed over.
 use crate::api::Server;
-use crate::auth::{required_role, Credential, Role};
+#[cfg(test)]
+use crate::auth::Credential;
+use crate::auth::{required_role, Caller, Role};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
 use crate::index::{Catalog, Index};
@@ -26,42 +28,42 @@ use crate::util;
 use rdb_common::sync::Arc;
 use serde_json::Value as J;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 thread_local! {
-    static CALLER: Cell<Option<&'static Credential>> = const { Cell::new(None) };
+    static CALLER: RefCell<Option<Arc<Caller>>> = const { RefCell::new(None) };
     /// names the server itself uses on behalf of the caller (see [`with_names`])
     static OWN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Puts the previous caller back when the request is done.
-pub(crate) struct Entered(Option<&'static Credential>);
+pub(crate) struct Entered(Option<Arc<Caller>>);
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        CALLER.with(|c| c.set(self.0));
+        CALLER.with(|c| c.replace(self.0.take()));
     }
 }
 
 /// The requests of this thread are those of `caller` until the guard is dropped.
-pub(crate) fn enter(caller: Option<&'static Credential>) -> Entered {
+pub(crate) fn enter(caller: Option<Arc<Caller>>) -> Entered {
     Entered(CALLER.with(|c| c.replace(caller)))
 }
 
-/// The name scroll and point-in-time contexts are bound to: `None` without authentication.
-pub(crate) fn caller() -> Option<&'static str> {
-    CALLER.with(Cell::get).map(|c| c.name.as_str())
+/// What scroll and point-in-time contexts are bound to: `None` without authentication.
+pub(crate) fn owner() -> Option<Arc<str>> {
+    CALLER.with(|c| c.borrow().as_ref().map(|c| c.owner().clone()))
 }
 
 /// The caller, for a thread that works on.
-pub(crate) fn current() -> Option<&'static Credential> {
-    CALLER.with(Cell::get)
+pub(crate) fn current() -> Option<Arc<Caller>> {
+    CALLER.with(|c| c.borrow().clone())
 }
 
 /// A scroll or point-in-time id of a cluster, which holds the context itself: marked as given to the caller.
 pub(crate) fn seal(id: String) -> String {
-    match caller() {
-        Some(name) => format!("{id}.{}", crate::auth::seal(name, &id)),
+    match owner() {
+        Some(owner) => format!("{id}.{}", crate::auth::seal(&owner, &id)),
         None => id,
     }
 }
@@ -73,19 +75,19 @@ pub(crate) fn unseal(id: &str) -> Option<&str> {
         return Some(id.split_once('.').map_or(id, |(i, _)| i));
     };
     match id.split_once('.') {
-        Some((i, mark)) => crate::auth::sealed(&cred.name, i, mark).then_some(i),
+        Some((i, mark)) => crate::auth::sealed(cred.owner(), i, mark).then_some(i),
         // (opened before the upgrade that brought the marks)
         None => (cred.role >= Role::Read).then_some(id),
     }
 }
 
 /// The caller, when it has not the same role everywhere.
-fn limited() -> Option<&'static Credential> {
-    CALLER.with(Cell::get).filter(|c| c.limited())
+fn limited() -> Option<Arc<Caller>> {
+    CALLER.with(|c| c.borrow().as_ref().filter(|c| c.limited()).cloned())
 }
 
 pub(crate) fn is_limited() -> bool {
-    limited().is_some()
+    CALLER.with(|c| c.borrow().as_ref().is_some_and(|c| c.limited()))
 }
 
 /// Runs `work` with `names` permitted besides those of the caller: indices an expression that was checked leads to,
@@ -97,7 +99,7 @@ pub(crate) fn with_names<T>(names: impl IntoIterator<Item = String>, work: impl 
             OWN.with(|o| o.borrow_mut().truncate(self.0));
         }
     }
-    if limited().is_none() {
+    if !is_limited() {
         return work();
     }
     let _back = OWN.with(|o| {
@@ -166,7 +168,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cluster", "health", ..] => Cluster(Role::Monitor),
         ["_cluster", "state", ..] => cluster,
         ["_cluster", "settings" | "stats" | "pending_tasks" | "allocation", ..] => monitor,
-        ["_nodes", ..] | ["_license"] | ["_xpack"] => monitor,
+        ["_nodes", ..] | ["_license"] | ["_xpack"] | ["_dashboard", ..] => monitor,
         ["_tasks", ..] | ["_index_template" | "_component_template" | "_template", ..] => monitor,
         ["_scripts", ..] | ["_ingest", ..] | ["_snapshot" | "_slm", ..] => cluster,
         ["_ilm", "policy" | "status" | "start" | "stop", ..] => cluster,
@@ -179,7 +181,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", ..] => monitor,
         ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
         ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
-        ["_enrich", "policy"] | ["_inference", ..] | ["_transform", ..] | ["_monitoring", "bulk"] => cluster,
+        ["_enrich", ..] | ["_inference", ..] | ["_transform", ..] | ["_monitoring", "bulk"] => cluster,
         [_, "_ccr", "info"] | [_, "_rollup", "data"] => FIRST,
         ["_alias" | "_aliases"] if method == "GET" => AliasList,
         ["_alias", _] if matches!(method, "GET" | "HEAD") => AliasList,
@@ -201,6 +203,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_security", "user", "_has_privileges"] if matches!(method, "GET" | "POST") => Open,
         ["_security", "user", "_privileges"] if method == "GET" => Open,
         ["_security", "user", "_password"] if matches!(method, "PUT" | "POST") => Open,
+        ["_security", ..] if crate::apikeys::is_path(parts) => Open,
         ["_security", ..] => Cluster(Role::Admin),
         ["_render", "template"] | ["_render", "template", _] => cluster,
         ["_search", "template"] => Insert(0, Any),
@@ -247,7 +250,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
 }
 
 /// Whether `cred` has `need` on the index, alias or data stream `name`.
-fn permitted(cat: &Catalog, cred: &Credential, need: Role, name: &str) -> bool {
+fn permitted(cat: &Catalog, cred: &Caller, need: Role, name: &str) -> bool {
     if cred.role_on(name) >= need || OWN.with(|o| o.borrow().iter().any(|n| n == name)) {
         return true;
     }
@@ -262,13 +265,9 @@ fn permitted(cat: &Catalog, cred: &Credential, need: Role, name: &str) -> bool {
 }
 
 /// The request of `cred` is refused: the text of Elasticsearch.
-fn denied(cred: &Credential, action: (&str, &str), names: &[&str]) -> EsError {
+pub(crate) fn denied(cred: &Caller, action: (&str, &str), names: &[&str]) -> EsError {
     let (action, privileges) = action;
-    let mut reason = format!(
-        "action [{action}] is unauthorized for user [{}] with effective roles [{}]",
-        cred.name,
-        cred.roles_text()
-    );
+    let mut reason = format!("action [{action}] is unauthorized for {}", cred.described());
     if names.is_empty() {
         let kind = if action.starts_with("cluster:") || action.contains("_template") {
             "cluster"
@@ -307,6 +306,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
     const MAINTAIN: &str = "maintenance,manage,all";
     const WRITE: (&str, &str) = ("indices:data/write/bulk[s]", "create_doc,create,delete,index,write,all");
     const PIPELINES: &str = "manage_ingest_pipelines,manage_pipeline,manage,all";
+    const ENRICH: &str = "manage_enrich,manage,all";
     let endpoint = parts.iter().copied().find(|p| p.starts_with('_') && *p != "_all");
     let get = matches!(method, "GET" | "HEAD");
     match endpoint {
@@ -393,6 +393,13 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             ),
             "_ingest" if method == "DELETE" => ("cluster:admin/ingest/pipeline/delete", PIPELINES),
             "_ingest" => ("cluster:admin/ingest/pipeline/put", PIPELINES),
+            "_enrich" => match parts {
+                [_, "_stats"] => ("cluster:monitor/xpack/enrich/stats", ENRICH),
+                [.., "_execute"] => ("cluster:admin/xpack/enrich/execute", ENRICH),
+                _ if get => ("cluster:admin/xpack/enrich/get", ENRICH),
+                _ if method == "DELETE" => ("cluster:admin/xpack/enrich/delete", ENRICH),
+                _ => ("cluster:admin/xpack/enrich/put", ENRICH),
+            },
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),
@@ -421,7 +428,7 @@ fn nothing(names: Names) -> &'static str {
 /// with `ignore_unavailable`.
 fn expand(
     cat: &Catalog,
-    cred: &Credential,
+    cred: &Caller,
     need: Role,
     act: (&str, &str),
     expr: &str,
@@ -530,7 +537,7 @@ const MAX_EXPR_PARTS: usize = 10_000;
 
 /// Whether the caller may not read `name`, which is not a wildcard.
 pub(crate) fn denies(srv: &Server, name: &str) -> bool {
-    !name.contains(['*', '?']) && limited().is_some_and(|c| !permitted(&srv.cat(), c, Role::Read, name))
+    !name.contains(['*', '?']) && limited().is_some_and(|c| !permitted(&srv.cat(), &c, Role::Read, name))
 }
 
 /// Whether an index expression made by [`narrow`] leaves nothing to read.
@@ -551,7 +558,7 @@ pub(crate) fn narrow<'a>(
     let act = action(method, &[endpoint]);
     let e = expand(
         &srv.cat(),
-        cred,
+        &cred,
         Role::Read,
         act,
         expr.unwrap_or("_all"),
@@ -564,7 +571,7 @@ pub(crate) fn narrow<'a>(
 /// A write of a document to `name`, where it goes to after the pipelines.
 pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
     match limited() {
-        Some(c) if !permitted(&srv.cat(), c, Role::Write, name) => {
+        Some(c) if !permitted(&srv.cat(), &c, Role::Write, name) => {
             let cat = srv.cat();
             let there = cat.indices.contains_key(name)
                 || cat.aliases.contains_key(name)
@@ -575,14 +582,14 @@ pub(crate) fn check_write(srv: &Server, name: &str) -> EsResult<()> {
                 // (the write would create it)
                 ("indices:admin/auto_create", "auto_configure,create_index,manage,all")
             };
-            Err(denied(c, act, &[name]))
+            Err(denied(&c, act, &[name]))
         }
         _ => Ok(()),
     }
 }
 
 /// The indices on which the caller has `need` only through the filter of the alias `name`.
-fn hidden_behind(srv: &Server, cred: &Credential, need: Role, name: &str) -> Vec<String> {
+fn hidden_behind(srv: &Server, cred: &Caller, need: Role, name: &str) -> Vec<String> {
     let cat = srv.cat();
     if !cat.aliases.contains_key(name) {
         return Vec::new();
@@ -605,10 +612,10 @@ pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: b
     let aliases: Vec<String> = srv.cat().aliases.keys().filter(|a| named(a)).cloned().collect();
     match aliases
         .iter()
-        .find(|a| !hidden_behind(srv, cred, Role::Read, a).is_empty())
+        .find(|a| !hidden_behind(srv, &cred, Role::Read, a).is_empty())
     {
-        Some(a) => Err(denied(cred, action("GET", &["_search"]), &[a])),
-        None if filtered => Err(denied(cred, action("GET", &["_search"]), &["_pit"])),
+        Some(a) => Err(denied(&cred, action("GET", &["_search"]), &[a])),
+        None if filtered => Err(denied(&cred, action("GET", &["_search"]), &["_pit"])),
         None => Ok(()),
     }
 }
@@ -631,7 +638,7 @@ pub(crate) fn check_doc(
 ) -> EsResult<()> {
     let Some(cred) = limited() else { return Ok(()) };
     if last.as_ref().is_none_or(|(n, _)| n != name) {
-        *last = Some((name.to_string(), hidden_behind(srv, cred, need, name)));
+        *last = Some((name.to_string(), hidden_behind(srv, &cred, need, name)));
     }
     let behind = last.as_ref().map_or(&[][..], |(_, b)| b);
     if behind.is_empty() {
@@ -671,7 +678,7 @@ pub(crate) fn check_doc(
             })
         });
         if shown != Some(true) {
-            return Err(denied(cred, action("GET", &["_doc"]), &[name]));
+            return Err(denied(&cred, action("GET", &["_doc"]), &[name]));
         }
     }
     Ok(())
@@ -713,7 +720,7 @@ impl Through {
 
 /// Whether the caller may know of the index, alias or data stream `name`.
 pub(crate) fn visible(cat: &Catalog, name: &str) -> bool {
-    limited().is_none_or(|c| permitted(cat, c, Role::Read, name))
+    limited().is_none_or(|c| permitted(cat, &c, Role::Read, name))
 }
 
 /// Whether the index `name` is in a list of everything: the backing indices of data streams are not.
@@ -726,11 +733,11 @@ pub(crate) fn listed(cat: &Catalog, name: &str) -> bool {
 pub(crate) fn gate(srv: &Server, req: &Request) -> EsResult<Option<Request>> {
     match limited() {
         None => Ok(None),
-        Some(cred) => gate_of(srv, cred, req),
+        Some(cred) => gate_of(srv, &cred, req),
     }
 }
 
-fn gate_of(srv: &Server, cred: &Credential, req: &Request) -> EsResult<Option<Request>> {
+fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Request>> {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     let method = req.method.as_str();
@@ -954,7 +961,7 @@ mod tests {
     }
 
     fn text(s: &Server, who: Option<&'static Credential>, line: &str, body: &str) -> (u16, String) {
-        let _scope = enter(who);
+        let _scope = enter(who.map(|c| Arc::new(Caller::user(c.clone()))));
         let (method, target) = line.split_once(' ').unwrap();
         let (path, query) = crate::http::parse_target(target);
         let r = s.handle(&Request {
@@ -1099,6 +1106,34 @@ mod tests {
             .collect();
         n.sort();
         n
+    }
+
+    /// A policy of enrichment is for administrators; what it holds goes to who may write through a pipeline, and to
+    /// nobody by a search.
+    #[test]
+    fn a_policy_is_made_by_administrators_and_used_by_writers() {
+        let s = seeded();
+        let of =
+            |index: &str| json!({"match": {"indices": index, "match_field": "k", "enrich_fields": ["n"]}}).to_string();
+        let r = reader();
+        for line in [
+            "PUT /_enrich/policy/p",
+            "DELETE /_enrich/policy/p",
+            "POST /_enrich/policy/p/_execute",
+        ] {
+            refused(&s, r, line, &of("open1"));
+        }
+        good(&s, None, "PUT /_enrich/policy/p", &of("open1"));
+        good(&s, None, "POST /_enrich/policy/p/_execute", "");
+        // (the index of the policy is not among what the writer may read, the lookup is)
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        let p = r#"{"processors":[{"enrich":{"policy_name":"p","field":"k","target_field":"u"}}]}"#;
+        good(&s, None, "PUT /_ingest/pipeline/e", p);
+        refused(&s, w, "GET /.enrich-p/_search", "");
+        let key = good(&s, None, "GET /open1/_doc/1", "")["_source"]["k"].clone();
+        good(&s, w, "PUT /open2/_doc/e?pipeline=e", &json!({ "k": key }).to_string());
+        let doc = good(&s, None, "GET /open2/_doc/e", "");
+        assert_eq!(doc["_source"]["u"]["k"], key, "{doc}");
     }
 
     /// Who may manage an index by the name of an alias closes and opens it by that name, too (as Elasticsearch 9.5.7).
@@ -1861,6 +1896,7 @@ mod tests {
             (&[], include_str!("snapshot.rs")),
             (&[], include_str!("kvglue.rs")),
             (&["_ingest", "pipeline"], include_str!("ingest.rs")),
+            (&["_enrich"], include_str!("enrich.rs")),
             (&["_query_rules"], include_str!("qrules.rs")),
             (&["_application", "search_application"], include_str!("searchapp.rs")),
             (&["_security"], include_str!("rights.rs")),
@@ -1975,9 +2011,9 @@ mod tests {
         let before = enter(None);
         assert_eq!(unseal("cdbP00"), Some("cdbP00"));
         drop(before);
-        let _r = enter(reader());
+        let _r = enter(reader().map(|c| Arc::new(Caller::user(c.clone()))));
         assert_eq!(unseal("cdbP00"), None);
         assert_eq!(unseal("cdbP00.ff"), None);
-        assert_eq!(caller(), Some("r"));
+        assert_eq!(current().map(|c| c.name.clone()).as_deref(), Some("r"));
     }
 }

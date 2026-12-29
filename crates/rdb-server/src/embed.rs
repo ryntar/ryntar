@@ -1,5 +1,5 @@
 //! A server inside a process: start, the handling of a request from authentication to the slow log, shutdown.
-use crate::auth::{self, Credential, Role};
+use crate::auth::{self, Caller, Credential, Role};
 use crate::routes::{self, Database, Found, Request, Response, Route, Routes};
 use crate::settings::{check_cluster_secret, hostname, Config, Error, Memory};
 use crate::{
@@ -162,12 +162,9 @@ impl Core {
             return self.sound(|| self.answer(req));
         }
         // (what this is and how it does is told at any time)
-        if let Some(n) = self
-            .api
-            .node
-            .get()
-            .filter(|_| !matches!(req.path.as_str(), "/" | "/_prometheus/metrics"))
-        {
+        if let Some(n) = self.api.node.get().filter(|_| {
+            !matches!(req.path.as_str(), "/" | "/_prometheus/metrics") && !crate::dashboard::is_early(&req.path)
+        }) {
             if let Err(e) = n.wait_joined() {
                 return http::refusal(&e);
             }
@@ -180,12 +177,7 @@ impl Core {
     }
 
     /// Who asks, where that has to be known; the refusal of who may not.
-    fn caller(
-        &self,
-        req: &http::Request,
-        own: &Found<'_>,
-        mcp: bool,
-    ) -> Result<Option<&'static Credential>, http::Response> {
+    fn caller(&self, req: &http::Request, own: &Found<'_>, mcp: bool) -> Result<Option<Arc<Caller>>, http::Response> {
         let need = match own {
             Found::Route(r, _) => Some(r.role),
             // (the kv module checks the role of each operation itself)
@@ -194,7 +186,7 @@ impl Core {
             Found::Nothing if mcp => Some(Role::None),
             _ => None,
         };
-        auth::check(req, need, |n, s| crate::rights::sign_in(&self.api, n, s)).inspect_err(|denied| {
+        auth::check(req, need, &*self.api).inspect_err(|denied| {
             obs::count(
                 "http_requests_total",
                 &[("endpoint", "denied"), ("status", &denied.status.to_string())],
@@ -258,7 +250,7 @@ impl Core {
             Err(denied) => return denied,
         };
         if matches!(own, Found::Nothing) {
-            if let Some(r) = crate::kvglue::http(self, req, caller.map_or(Role::Admin, |c| c.role)) {
+            if let Some(r) = crate::kvglue::http(self, req, caller.as_ref().map_or(Role::Admin, |c| c.role)) {
                 return r;
             }
         }
@@ -297,12 +289,12 @@ impl Core {
         }
         obs::set_current(trace.clone());
         let traced = Untraced;
-        let _scope = crate::scope::enter(caller);
+        let _scope = crate::scope::enter(caller.clone());
         let mut resp = match own {
             Found::Nothing => self.api.handle(req),
             Found::Route(route, path) => {
                 // without authentication every client may do everything, as over HTTP
-                let role = caller.map_or(Role::Admin, |c: &'static Credential| c.role);
+                let role = caller.as_ref().map_or(Role::Admin, |c| c.role);
                 // (code of the program: nothing is thrown through it. Its requests to the server may end)
                 crate::memgov::unstoppable(|| route.call(req, &path, Database::new(self.clone(), caller, role)))
             }
@@ -480,10 +472,7 @@ fn init_auth(cfg: &mut Config) -> Result<(), Error> {
         }
     }
     let open = credentials.is_empty();
-    auth::init(auth::Auth {
-        cluster_secret: cfg.cluster_secret.take(),
-        credentials,
-    });
+    auth::init(auth::Auth::new(cfg.cluster_secret.take(), credentials));
     let addr = cfg.http_addr.as_str();
     let loopback = addr
         .rsplit_once(':')
@@ -574,6 +563,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
     crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
+    crate::iploc::configure(cfg.geoip_dir.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
     // buffer sizes and parallelism for this much memory, before anything is opened or built
     let sizes = memgov::init(memory.limit, rdb_common::sysinfo::total_memory() as usize);
@@ -734,10 +724,10 @@ impl Server {
     /// Handlers of routes should use [`Request::database`], which has the permissions of their client.
     pub fn database(&self, role: Role) -> Database {
         // below `read` the endpoints decide, as for a client with such a role
-        static LOW: rdb_common::sync::LazyLock<[Credential; 2]> = rdb_common::sync::LazyLock::new(|| {
-            [Role::None, Role::Monitor].map(|r| Credential::new("embedding program", "", r))
+        static LOW: rdb_common::sync::LazyLock<[Arc<Caller>; 2]> = rdb_common::sync::LazyLock::new(|| {
+            [Role::None, Role::Monitor].map(|r| Arc::new(Caller::user(Credential::new("embedding program", "", r))))
         });
-        let caller = LOW.iter().find(|c| c.role == role);
+        let caller = LOW.iter().find(|c| c.role == role).cloned();
         Database::new(self.core.clone(), caller, role)
     }
 
@@ -856,6 +846,9 @@ impl Server {
         if single {
             self.background()?;
         }
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("dashboard", move || crate::dashboard::watch(&server, &stop))?);
         // index lifecycle policies (in a cluster, the leader runs them)
         let (server, stop) = (self.core.api.clone(), self.stop.clone());
         self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
@@ -1125,9 +1118,12 @@ impl memgov::Relief for Relief {
         // (the expressions of a pipeline are needed again with the next document, and take long to make: they go when
         // writes have to wait anyway)
         let last = |n: usize, f: fn(usize) -> usize| if memgov::GOV.writes_wait() { f(n) } else { 0 };
-        let caches: [&dyn Fn(usize) -> usize; 4] = [
+        let caches: [&dyn Fn(usize) -> usize; 7] = [
             &|n| core.api.cache.shrink(n),
             &|n| index::STRUCTS.shrink(n),
+            &crate::uagent::shrink,
+            &crate::iploc::shrink,
+            &crate::enrich::shrink,
             &|n| last(n, crate::ingest::shrink_regexes),
             &|n| last(n, crate::grok::shrink),
         ];

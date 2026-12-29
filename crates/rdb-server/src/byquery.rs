@@ -827,6 +827,45 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     crate::memgov::unstoppable(|| response(t0, s, "reindex"))
 }
 
+/// Writes what `search` (`query`, `_source`) finds in the shard `shard` of the indices `from` into the index `to`, with
+/// new ids: documents of two indices may have the same. `false`: some were refused.
+pub(crate) fn copy(srv: &Server, from: &str, shard: u32, mut search: J, to: &str) -> EsResult<bool> {
+    let o = Options {
+        batch: DEFAULT_BATCH,
+        max_docs: None,
+        slice: None,
+        proceed: false,
+        refresh: false,
+        pipeline: None,
+        absent_is_deleted: false,
+    };
+    search["size"] = json!(o.batch);
+    let action = format!("{}\n", json!({"create": {"_index": to}}));
+    let mut s = Stats::default();
+    scan(
+        srv,
+        from,
+        &[("preference".to_string(), format!("_shards:{shard}"))],
+        search,
+        false,
+        |_| true,
+        |hits| {
+            let lines = crate::api::guarded_reading(|| {
+                let mut lines = String::new();
+                for h in hits {
+                    lines.push_str(&action);
+                    // (a number is written anew, as Java does: a keyword made of it has that text)
+                    lines.push_str(&String::from_utf8_lossy(&crate::util_fmt::to_vec(&h["_source"])));
+                    lines.push('\n');
+                }
+                Ok(lines)
+            })?;
+            crate::scope::with_names([to.to_string()], || bulk(srv, lines, &mut s, &o))
+        },
+    )?;
+    Ok(s.failures.is_empty())
+}
+
 #[cfg(test)]
 mod again_tests {
     use super::operations;

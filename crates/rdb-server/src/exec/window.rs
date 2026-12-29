@@ -245,6 +245,21 @@ impl<'a> Matches<'a> {
             return Ok(out);
         }
         let mut counting = count;
+        if need == 0 && (count == Count::Exact || count != Count::Skip && self.small) {
+            if let [c] = self.cs[..] {
+                // (nobody asked for the rows: they are not gathered, be they ever so few)
+                let n = match exact_live_count(c, self.st)? {
+                    None => c.count(self.st.deletes.as_deref())?,
+                    n => n,
+                };
+                if let Some(n) = n {
+                    out.counted = n;
+                    out.any = n > 0;
+                    out.over = matches!(count, Count::Upto(l) if n > l);
+                    return Ok(out);
+                }
+            }
+        }
         if counting != Count::Skip {
             if let Some(n) = self.free_count()? {
                 out.counted = n;
@@ -276,14 +291,7 @@ impl<'a> Matches<'a> {
             }
         }
         if counting == Count::Exact && need == 0 {
-            let direct = match self.cs[..] {
-                [c] => c.count(self.st.deletes.as_deref())?,
-                _ => None,
-            };
-            let n = match direct {
-                Some(n) => n,
-                None => self.all()?.len(),
-            };
+            let n = self.all()?.len();
             out.counted = n;
             out.any = n > 0;
             return Ok(out);

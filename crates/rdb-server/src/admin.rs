@@ -19,6 +19,11 @@ pub fn mark_started() {
     let _ = &*STARTED;
 }
 
+/// How long the server has been running.
+pub(crate) fn up() -> std::time::Duration {
+    STARTED.0.elapsed()
+}
+
 /// What one index (or one shard copy) holds on this node.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct IndexNumbers {
@@ -30,6 +35,9 @@ pub(crate) struct IndexNumbers {
     merging: u64,
     /// operations and bytes in the journal
     journal: (u64, u64),
+    /// operations of clients since the index was opened (a node before 1.5.0 does not tell)
+    #[serde(default)]
+    pub(crate) written: u64,
 }
 
 impl IndexNumbers {
@@ -40,6 +48,7 @@ impl IndexNumbers {
         segments: 0,
         merging: 0,
         journal: (0, 0),
+        written: 0,
     };
 
     fn add(&mut self, o: &IndexNumbers) {
@@ -48,6 +57,7 @@ impl IndexNumbers {
         self.bytes += o.bytes;
         self.segments += o.segments;
         self.merging += o.merging;
+        self.written += o.written;
         self.journal = (self.journal.0 + o.journal.0, self.journal.1 + o.journal.1);
     }
 }
@@ -66,6 +76,7 @@ pub(crate) fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
             }
             n.bytes = i.shard_store_bytes(s.id, &snap);
             n.merging = s.merging_now() as u64;
+            n.written = s.written();
             // (there is one for all shards of the index)
             if s.id == 0 {
                 n.journal = i.journal_size();
@@ -895,14 +906,7 @@ pub(crate) struct ClusterNumbers<'a> {
 
 pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsResult<Response> {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
-    let mut total = IndexNumbers {
-        docs: 0,
-        deleted: 0,
-        bytes: 0,
-        segments: 0,
-        merging: 0,
-        journal: (0, 0),
-    };
+    let mut total = IndexNumbers::ZERO;
     let mut shards = 0u64;
     let health = Index::health_of_all(&list);
     for i in &list {
@@ -989,14 +993,7 @@ pub(crate) fn node_info(srv: &Server) -> J {
 /// What `_nodes/stats` tells of this node.
 pub(crate) fn node_stats(srv: &Server) -> J {
     let list: Vec<Arc<Index>> = srv.cat().indices.values().cloned().collect();
-    let mut total = IndexNumbers {
-        docs: 0,
-        deleted: 0,
-        bytes: 0,
-        segments: 0,
-        merging: 0,
-        journal: (0, 0),
-    };
+    let mut total = IndexNumbers::ZERO;
     let mut shards = 0u64;
     for i in &list {
         let n = numbers(srv, i);

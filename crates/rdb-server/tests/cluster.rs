@@ -321,6 +321,61 @@ fn a_filtered_alias_hides_its_documents_on_every_node() {
 
 /// Requests that are answered from documents see those of every node.
 #[test]
+fn the_dashboard_shows_the_cluster_on_every_node() {
+    let mut c = Cluster::start("dashboard");
+    let m = r#"{"settings":{"number_of_shards":6,"number_of_replicas":1}}"#;
+    c.call(0, "PUT", "/d", m);
+    let docs: String = (0..60)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{}}\n"))
+        .collect();
+    let r = c.call(1, "POST", "/d/_bulk?refresh=true", &docs);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let len = |v: &J| v.as_array().map_or(0, |l| l.len());
+    for n in 0..3 {
+        let v = c.call(n, "GET", "/_dashboard/nodes", "");
+        let nodes = v["nodes"].as_array().expect("nodes");
+        assert_eq!(
+            (nodes.len(), &v["joined"], len(&v["away"])),
+            (3, &json!(true), 0),
+            "{v}"
+        );
+        assert!(
+            nodes
+                .iter()
+                .all(|n| n["error"].is_null() && n["cores"].as_u64() > Some(0)),
+            "{v}"
+        );
+        assert_eq!(nodes.iter().filter(|n| n["elected"] == json!(true)).count(), 1, "{v}");
+        let v = c.call(n, "GET", "/_dashboard/indices", "");
+        let shards = v["indices"][0]["shards"].as_array().expect("shards");
+        let sum = |k: &str| shards.iter().filter_map(|s| s[k].as_u64()).sum::<u64>();
+        assert_eq!((shards.len(), sum("docs"), sum("written")), (6, 60, 60), "{v}");
+        assert!(shards.iter().all(|s| len(&s["copies"]) == 2), "{v}");
+    }
+    c.nodes[2].kill().expect("kill");
+    let _ = c.nodes[2].wait();
+    // it is told at every moment, whether the cluster has noticed or not
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let asked = Instant::now();
+        let v = c.call(0, "GET", "/_dashboard/nodes", "");
+        assert!(asked.elapsed() < Duration::from_secs(10), "{:?}", asked.elapsed());
+        let silent = v["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["id"] == json!("n2") && !n["error"].is_null());
+        let away = v["away"] == json!(["n2"]);
+        assert!(silent || away, "{v}");
+        if away {
+            break;
+        }
+        assert!(Instant::now() < end, "{v}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+#[test]
 fn every_node_sees_the_documents_of_all() {
     let c = Cluster::start("reads");
     let a = c.filtered("r");
@@ -472,7 +527,11 @@ fn an_index_is_closed_and_opened_on_every_node() {
     let status = |c: &Cluster, node: usize, method: &str, path: &str, want: u16| {
         let end = Instant::now() + Duration::from_secs(60);
         loop {
-            let r = c.try_call(node, method, path, r#"{"n":3}"#);
+            let body = match path.contains("/_update/") {
+                true => r#"{"doc":{"n":3}}"#,
+                false => r#"{"n":3}"#,
+            };
+            let r = c.try_call(node, method, path, body);
             if r.as_ref().is_some_and(|r| r.0 == want) {
                 return r.expect("an answer").1;
             }
@@ -1772,6 +1831,58 @@ fn users_sign_in_to_an_application_on_every_node() {
     let _ = std::fs::remove_file(file);
 }
 
+/// An API key made on one node is good on every other, and of no use on any once it is invalidated.
+#[test]
+fn api_keys_are_those_of_the_cluster() {
+    let file = std::env::temp_dir().join(format!("ryntar-keys-{}", std::process::id()));
+    std::fs::write(&file, "root:admin:pw\n").unwrap();
+    let args = ["--auth-file", file.to_str().unwrap()];
+    const ROOT: &str = "Basic cm9vdDpwdw==";
+    let mut c = Cluster::start_as("keys", true, &args, Some(ROOT));
+    c.call(0, "PUT", "/a/_doc/1?refresh=true", r#"{"x":1}"#);
+    c.call(0, "PUT", "/b/_doc/1?refresh=true", r#"{"x":1}"#);
+    let body = r#"{"name":"k","role_descriptors":{"r":{"indices":[{"names":["a"],"privileges":["read"]}]}}}"#;
+    let made = c.call(0, "POST", "/_security/api_key", body);
+    let key: &'static str = format!("ApiKey {}", made["encoded"].as_str().unwrap()).leak();
+    let until = |c: &Cluster, node: usize, path: &str, want: u16| {
+        let t0 = Instant::now();
+        loop {
+            // (a node may be behind the others for a moment)
+            let (status, r) = c.try_call(node, "GET", path, "").unwrap();
+            if status == want {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{node} {path}: {status} {r}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    c.auth = Some(key);
+    for n in 0..3 {
+        until(&c, n, "/a/_search", 200);
+        assert_eq!(c.try_call(n, "GET", "/b/_search", "").unwrap().0, 403);
+        assert_eq!(c.try_call(n, "PUT", "/a/_doc/2", "{}").unwrap().0, 403);
+    }
+    c.auth = Some(ROOT);
+    // (what a client that types its answers asks for is answered by every node too)
+    let aggs = r#"{"size":0,"aggs":{"x":{"terms":{"field":"x"},"aggs":{"m":{"max":{"field":"x"}}}}}}"#;
+    for (n, path) in [(0, "/a/_search"), (1, "/a,b/_search"), (2, "/b/_search")] {
+        let r = c.call(n, "POST", &format!("{path}?typed_keys=true"), aggs);
+        assert_eq!(
+            r["aggregations"]["lterms#x"]["buckets"][0]["max#m"]["value"], 1.0,
+            "{r}"
+        );
+    }
+    let r = c.call(2, "DELETE", "/_security/api_key", r#"{"name":"k"}"#);
+    assert_eq!(r["invalidated_api_keys"], json!([made["id"]]));
+    let state = c.call(1, "GET", "/_cluster/state", "").to_string();
+    assert!(!state.contains("security_"));
+    c.auth = Some(key);
+    for n in 0..3 {
+        until(&c, n, "/a/_search", 401);
+    }
+    let _ = std::fs::remove_file(file);
+}
+
 /// The nodes of a cluster whose clients have credentials follow each other all the same.
 #[test]
 fn kv_replicas_follow_where_clients_sign_in() {
@@ -2974,6 +3085,30 @@ fn a_cluster_reads_requests_as_one_node_does() {
     let line = json!({"update": {"_index": "r", "_id": "2", "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}});
     let r = c.call(0, "POST", "/_bulk", &format!("{line}\n{up}\n"));
     assert_eq!(r["items"][0]["update"]["status"], 409, "{r}");
+    // ... with the condition in its body, too, and what an update answers with
+    let up = json!({"doc": {"a": 4}, "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}).to_string();
+    refused(1, "POST /r/_update/2", up.as_bytes(), 409, "version_conflict");
+    for n in 0..3 {
+        let line = r#"{"update":{"_index":"r","_id":"2","_source":"*.x"}}"#;
+        let bulk = format!("{line}\n{{\"doc\":{{\"a\":3}},\"detect_noop\":\"true\"}} x\n");
+        let r = c.call(n, "POST", "/_bulk?_source=a", &bulk);
+        let u = &r["items"][0]["update"];
+        assert_eq!(
+            (&u["result"], &u["get"]["_source"]),
+            (&json!("noop"), &json!({"o": {"x": 1}})),
+            "{r}"
+        );
+        let up = br#"{"doc":{"a":3}}"#;
+        let (_, r) = c.try_send(n, "POST", "/r/_update/2?_source_excludes=*.y", up).unwrap();
+        assert_eq!(r["get"]["_source"], json!({"a": 3, "o": {"x": 1}}), "{r}");
+        // one that is none refuses all of the request: no index is made for the rest of it
+        let bulk =
+            b"{\"index\":{\"_index\":\"fresh\"}}\n{}\n{\"update\":{\"_index\":\"r\",\"_id\":\"2\"}}\n{\"foo\":1}\n";
+        refused(n, "POST /_bulk", bulk, 400, "[1:2] [UpdateRequest] unknown field [foo]");
+        refused(n, "POST /fresh/_update/1", b"{}", 400, "script or doc is missing");
+        let (st, _) = c.try_call(n, "GET", "/fresh", "").unwrap();
+        assert_eq!(st, 404);
+    }
     // segments: without a number as many as the policy leaves
     let count = |n: usize| {
         let r = c.call(n, "GET", "/_cat/segments/seg?format=json", "");
@@ -3961,5 +4096,61 @@ fn esql_counts_the_rows_of_all_nodes() {
             sorted[0][0].as_f64().is_some_and(|d| d > 100_000.0),
             "node {node}: {sorted}"
         );
+    }
+}
+
+/// A policy that one node made is there for the pipelines of all, and so is what it holds after the next run.
+#[test]
+fn a_policy_enriches_documents_through_every_node() {
+    let c = Cluster::start("enrich");
+    let made = r#"{"settings":{"number_of_shards":3,"number_of_replicas":0},"mappings":{"properties":{"k":{"type":"keyword"}}}}"#;
+    c.call(0, "PUT", "/users", made);
+    let users = |of: std::ops::Range<u32>, name: &str| -> String {
+        of.map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"k\":\"u{i}\",\"name\":\"{name} {i}\"}}\n"))
+            .collect()
+    };
+    assert_eq!(
+        c.call(1, "POST", "/users/_bulk?refresh=true", &users(0..200, "first"))["errors"],
+        false
+    );
+    let policy = r#"{"match":{"indices":"users","match_field":"k","enrich_fields":["name"]}}"#;
+    c.call(1, "PUT", "/_enrich/policy/p", policy);
+    assert_eq!(c.try_call(2, "PUT", "/_enrich/policy/p", policy).unwrap().0, 400);
+    let run = |node: usize| {
+        let r = c.call(node, "POST", "/_enrich/policy/p/_execute", "");
+        assert_eq!(r["status"]["phase"], "COMPLETE", "{r}");
+    };
+    run(2);
+    let line = r#"{"processors":[{"enrich":{"policy_name":"p","field":"u","target_field":"user"}}]}"#;
+    c.call(0, "PUT", "/_ingest/pipeline/e", line);
+    let check = |round: &str, name: &str| {
+        for node in 0..3 {
+            let docs: String = (0..200)
+                .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"u\":\"u{i}\"}}\n"))
+                .collect();
+            let to = format!("/out-{round}-{node}");
+            let r = c.call(node, "POST", &format!("{to}/_bulk?refresh=true&pipeline=e"), &docs);
+            assert_eq!(r["errors"], false, "{r}");
+            for i in [0, 99, 199] {
+                let d = c.call(node, "GET", &format!("{to}/_doc/{i}"), "");
+                assert_eq!(d["_source"]["user"]["name"], format!("{name} {i}"), "node {node}: {d}");
+            }
+            let q = r#"{"query":{"exists":{"field":"user.name"}}}"#;
+            assert_eq!(c.call(node, "POST", &format!("{to}/_count"), q)["count"], 200);
+        }
+    };
+    check("a", "first");
+    c.call(0, "POST", "/users/_bulk?refresh=true", &users(0..200, "second"));
+    run(1);
+    check("b", "second");
+    // (the index before is gone, and the policy stays while the pipeline is there)
+    let left = c.call(0, "GET", "/.enrich-p*?expand_wildcards=all", "");
+    assert_eq!(left.as_object().map(|o| o.len()), Some(1), "{left}");
+    assert_eq!(c.try_call(2, "DELETE", "/_enrich/policy/p", "").unwrap().0, 409);
+    c.call(1, "DELETE", "/_ingest/pipeline/e", "");
+    c.call(2, "DELETE", "/_enrich/policy/p", "");
+    for node in 0..3 {
+        let r = c.call(node, "GET", "/_enrich/policy", "");
+        assert_eq!(r["policies"], json!([]), "node {node}");
     }
 }

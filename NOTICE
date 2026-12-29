@@ -36,6 +36,8 @@ THIRD-PARTY.md. In short:
   cue.language (Apache License 2.0), via Lucene.
 - The Public Suffix List (Mozilla Public License 2.0), unmodified; its source
   form is at https://publicsuffix.org/list/public_suffix_list.dat.
+- regexes.yaml of uap-core (Apache License 2.0), Copyright 2009 Google Inc.,
+  changed as THIRD-PARTY.md says.
 - The Rust crates in THIRD-PARTY-CRATES.md, under the terms named there.
 - HyperLogLog++ tables as shipped in Elasticsearch 7.10.2 (Apache License 2.0).
 - Unicode Character Database and ICU4X data (Unicode License).

@@ -1631,6 +1631,7 @@ pub(crate) fn top_hit(
     source: &crate::search::SourceFilter,
 ) -> EsResult<(String, J, J)> {
     let (id, nested) = identity(ctx, st, row)?;
+    let source = source.of_tree()?;
     let object: J = crate::util::read_back(raw, "the source of a document")?;
     let level = HitLevel {
         path: ctx.scope_path().unwrap_or_default(),

@@ -7,7 +7,7 @@ use crate::geo::Validation;
 use crate::highlight::Highlight;
 use crate::index::{Dv, Index, SegState, ShardSnapshot};
 use crate::mapping::{FType, FieldDef};
-use crate::masks::Masks;
+use crate::masks::{Look, Masks, Reading};
 use crate::painless::V;
 use crate::query::{self, ShardCtx, Q};
 use rdb_common::sync::Arc;
@@ -124,7 +124,13 @@ pub struct Cand {
 pub enum SourceFilter {
     All,
     None,
-    Filter { includes: Masks, excludes: Masks },
+    Filter {
+        includes: Masks,
+        excludes: Masks,
+        reading: Reading,
+        /// the same filter for a document that is an object already ([`SourceFilter::of_tree`]), made when it is needed
+        tree: Arc<std::sync::OnceLock<EsResult<Box<SourceFilter>>>>,
+    },
 }
 
 /// Position of the last hit of a scroll page in the total hit order (sort keys, then shard, then document).
@@ -269,6 +275,8 @@ pub struct Collapse {
     pub field: String,
     /// `inner_hits` definitions (name, request body)
     pub inner_hits: Vec<(String, J)>,
+    /// the request has a query of its own, which gives the hits of a group their scores
+    pub scored: bool,
 }
 
 const INNER_HITS: &[&str] = &[
@@ -337,7 +345,11 @@ impl Collapse {
             inner_hits.retain(|(n, _)| n != name);
             inner_hits.push((name.to_string(), d.clone()));
         }
-        Ok(Collapse { field, inner_hits })
+        Ok(Collapse {
+            field,
+            inner_hits,
+            scored: true,
+        })
     }
 }
 
@@ -626,29 +638,115 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
 impl SourceFilter {
     /// Every filter that a request gives is made here.
     pub(crate) fn of(includes: Vec<String>, excludes: Vec<String>) -> EsResult<SourceFilter> {
-        let (includes, excludes) = crate::masks::pair(includes, excludes)?;
-        Ok(SourceFilter::Filter { includes, excludes })
+        SourceFilter::read(includes, excludes, false)
+    }
+
+    fn read(includes: Vec<String>, excludes: Vec<String>, tree: bool) -> EsResult<SourceFilter> {
+        if includes.is_empty() && excludes.is_empty() {
+            return Ok(SourceFilter::All);
+        }
+        let (includes, excludes, reading) = crate::masks::pair(includes, excludes, tree)?;
+        Ok(SourceFilter::Filter {
+            includes,
+            excludes,
+            reading,
+            tree: Arc::default(),
+        })
+    }
+
+    /// The filter for a document that Elasticsearch has as an object already: one of nested objects, or a hit whose
+    /// `fields` were read from its source. It filters by [`Reading::Tree`].
+    pub fn of_tree(&self) -> EsResult<&SourceFilter> {
+        match self {
+            SourceFilter::Filter {
+                includes,
+                excludes,
+                reading: Reading::Text,
+                tree,
+            } => {
+                let made = tree.get_or_init(|| {
+                    Ok(Box::new(SourceFilter::Filter {
+                        includes: includes.of_tree()?,
+                        excludes: excludes.of_tree()?,
+                        reading: Reading::Tree,
+                        tree: Arc::default(),
+                    }))
+                });
+                made.as_ref().map(|f| &**f).map_err(Clone::clone)
+            }
+            _ => Ok(self),
+        }
     }
 }
 
 pub(crate) fn parse_source(v: Option<&J>) -> EsResult<SourceFilter> {
-    let list = |x: Option<&J>| -> Vec<String> {
-        match x {
-            Some(J::String(s)) => vec![s.clone()],
-            Some(J::Array(a)) => a.iter().filter_map(|s| s.as_str().map(String::from)).collect(),
-            _ => vec![],
-        }
-    };
-    Ok(match v {
-        None | Some(J::Bool(true)) => SourceFilter::All,
-        Some(J::Bool(false)) => SourceFilter::None,
-        Some(J::String(_)) | Some(J::Array(_)) => SourceFilter::of(list(v), vec![])?,
-        Some(J::Object(m)) => SourceFilter::of(
-            list(m.get("includes").or(m.get("include"))),
-            list(m.get("excludes").or(m.get("exclude"))),
-        )?,
-        Some(_) => return Err(EsError::parsing("[_source] malformed")),
+    source_filter(v, false)
+}
+
+/// What an update shows of the document it made, which Elasticsearch has as an object there ([`Reading::Tree`]).
+pub(crate) fn parse_source_of_update(v: &J) -> EsResult<SourceFilter> {
+    if matches!(v, J::Null | J::Number(_)) {
+        let found = crate::docapi::token_name(v);
+        return Err(EsError::x_content(format!(
+            "[{{pos}}] [UpdateRequest] _source doesn't support values of type: {found}"
+        ))
+        .at_value("_source"));
+    }
+    source_filter(Some(v), true).map_err(|e| match e.typ.as_str() {
+        "parsing_exception" => EsError::wrapped(e, "[UpdateRequest] failed to parse field [_source]"),
+        _ => e,
     })
+}
+
+fn source_filter(v: Option<&J>, tree: bool) -> EsResult<SourceFilter> {
+    use crate::docapi::token_name;
+    // (a list of its own takes numbers as their text, one of an object does not)
+    let texts = |a: &[J], key: Option<&str>| -> EsResult<Vec<String>> {
+        a.iter()
+            .map(|x| match (x, key) {
+                (J::String(s), _) => Ok(s.clone()),
+                (J::Number(_) | J::Bool(_), None) => Ok(x.to_string()),
+                _ => Err(unknown_key(x, key.unwrap_or("_source"))),
+            })
+            .collect()
+    };
+    match v {
+        None | Some(J::Bool(true)) => Ok(SourceFilter::All),
+        Some(J::Bool(false)) => Ok(SourceFilter::None),
+        Some(J::String(s)) => SourceFilter::read(vec![s.clone()], vec![], tree),
+        Some(J::Array(a)) => SourceFilter::read(texts(a, None)?, vec![], tree),
+        Some(J::Object(m)) => {
+            let (mut includes, mut excludes) = (Vec::new(), Vec::new());
+            for (k, x) in m {
+                let list = match (k.as_str(), x) {
+                    ("exclude_vectors", J::Bool(_)) => continue,
+                    ("exclude_vectors", J::String(s)) if matches!(s.as_str(), "true" | "false") => continue,
+                    ("includes" | "include", _) => &mut includes,
+                    ("excludes" | "exclude", _) => &mut excludes,
+                    _ => return Err(unknown_key(x, k).at_value(&format!("_source\0{k}"))),
+                };
+                *list = match x {
+                    J::String(s) => vec![s.clone()],
+                    J::Array(a) => texts(a, Some(k))?,
+                    _ => return Err(unknown_key(x, k).at_value(&format!("_source\0{k}"))),
+                };
+            }
+            SourceFilter::read(includes, excludes, tree)
+        }
+        Some(J::Null) => Err(unknown_key(&J::Null, "_source").at_value("_source")),
+        Some(n) => Err(EsError::parsing(format!(
+            "Expected one of [VALUE_BOOLEAN, VALUE_STRING, START_ARRAY, START_OBJECT] but found [{}]",
+            token_name(n)
+        ))
+        .at_value("_source")),
+    }
+}
+
+fn unknown_key(v: &J, key: &str) -> EsError {
+    EsError::parsing(format!(
+        "Unknown key for a {} in [{key}].",
+        crate::docapi::token_name(v)
+    ))
 }
 
 impl SearchReq {
@@ -877,7 +975,10 @@ impl SearchReq {
         }
         let collapse = match o.get("collapse") {
             None | Some(J::Null) => None,
-            Some(c) => Some(Collapse::parse(c)?),
+            Some(c) => Some(Collapse {
+                scored: query_def.is_some() || knn_def.is_some(),
+                ..Collapse::parse(c)?
+            }),
         };
         let mut rescore = Vec::new();
         let rescore_defs: Vec<&J> = match o.get("rescore") {
@@ -3675,93 +3776,161 @@ pub(crate) fn trim(c: &mut Vec<Cand>, specs: &[SortSpec], k: usize) {
     c.sort_by(|a, b| cand_cmp(specs, a, b));
 }
 
-/// Filtering `_source` by includes/excludes masks.
+/// What a filter leaves of a source; None: nothing of it was asked for.
 pub fn filter_source(src: &J, f: &SourceFilter) -> Option<J> {
+    let mut path = String::new();
     match f {
         SourceFilter::All => Some(src.clone()),
         SourceFilter::None => None,
-        SourceFilter::Filter { includes, excludes } => {
-            let mut path = String::new();
-            Some(filter_obj(src, &mut path, includes, excludes))
+        SourceFilter::Filter {
+            includes,
+            excludes,
+            reading: Reading::Tree,
+            ..
+        } => Some(match src {
+            J::Object(m) => J::Object(tree_object(
+                m,
+                &mut path,
+                Some(includes).filter(|i| !i.is_empty()),
+                excludes,
+            )),
+            _ => src.clone(),
+        }),
+        SourceFilter::Filter {
+            includes,
+            excludes,
+            reading: Reading::Text,
+            ..
+        } => {
+            let shown = match includes.is_empty() {
+                true => None,
+                false => Some(only(src, &mut path, includes).unwrap_or_else(|| J::Object(Map::new()))),
+            };
+            if excludes.is_empty() {
+                return shown.or_else(|| Some(src.clone()));
+            }
+            let left = without(shown.as_ref().unwrap_or(src), &mut path, excludes);
+            Some(left.unwrap_or_else(|| J::Object(Map::new())))
         }
     }
 }
 
-/// The members of an object that the masks keep. `path` is the dotted path of the object (a buffer the
-/// member names are appended to, so that no string is built per member); an empty `inc` keeps everything.
-fn filter_obj(v: &J, path: &mut String, inc: &Masks, exc: &Masks) -> J {
-    let J::Object(m) = v else { return v.clone() };
-    let mut out = Map::new();
+/// Calls `f` with the path of each member of an object at `path`: a buffer the names are appended to, so that no text is
+/// made per member.
+fn members(m: &Map<String, J>, path: &mut String, mut f: impl FnMut(&str, &J, &mut String)) {
     let base = path.len();
     for (k, x) in m {
         if base > 0 {
             path.push('.');
         }
         path.push_str(k);
-        let kept = filter_member(x, path, inc, exc);
+        f(k, x, path);
         path.truncate(base);
-        if let Some(y) = kept {
-            out.insert(k.clone(), y);
-        }
     }
-    J::Object(out)
 }
 
-/// One member at `path`: its value as filtered, or `None` when the masks drop it.
-fn filter_member(x: &J, path: &mut String, inc: &Masks, exc: &Masks) -> Option<J> {
-    if exc.meet(path) {
-        return None;
+/// The members of an object the masks keep ([`Reading::Tree`]). Without `inc` all of them are included. A named object or
+/// list stays when nothing is left in it; another does not, and neither does an element of a list.
+fn tree_object(m: &Map<String, J>, path: &mut String, inc: Option<&Masks>, exc: &Masks) -> Map<String, J> {
+    let mut out = Map::new();
+    members(m, path, |k, x, path| {
+        let left = exc.look(path);
+        let named = match inc.map_or(Look::Named, |i| i.look(path)) {
+            _ if left == Look::Named => return,
+            Look::No => return,
+            look => look == Look::Named,
+        };
+        if named && left == Look::No {
+            out.insert(k.to_string(), x.clone());
+            return;
+        }
+        let below = inc.filter(|_| !named);
+        let (y, empty) = match x {
+            J::Object(o) => {
+                let o = tree_object(o, path, below, exc);
+                let empty = o.is_empty();
+                (J::Object(o), empty)
+            }
+            J::Array(a) => {
+                let a = tree_list(a, path, below, exc);
+                let empty = a.is_empty();
+                (J::Array(a), empty)
+            }
+            _ => (x.clone(), true),
+        };
+        if named || !empty {
+            out.insert(k.to_string(), y);
+        }
+    });
+    out
+}
+
+/// The elements of a list at `path`. (A list in a list is at the same path.)
+fn tree_list(a: &[J], path: &mut String, inc: Option<&Masks>, exc: &Masks) -> Vec<J> {
+    let mut out = Vec::new();
+    for e in a {
+        match e {
+            J::Object(o) => out.extend(
+                Some(tree_object(o, path, inc, exc))
+                    .filter(|o| !o.is_empty())
+                    .map(J::Object),
+            ),
+            J::Array(a) => out.extend(
+                Some(tree_list(a, path, inc, exc))
+                    .filter(|a| !a.is_empty())
+                    .map(J::Array),
+            ),
+            _ if inc.is_none() => out.push(e.clone()),
+            _ => {}
+        }
     }
-    let full = inc.is_empty() || inc.meet(path) || inc.above(path);
-    if full {
-        // everything below is included; only the excludes can still remove something
-        return Some(match x {
-            _ if exc.is_empty() => x.clone(),
-            J::Object(_) => filter_obj(x, path, &Masks::default(), exc),
-            J::Array(a) => J::Array(a.iter().map(|e| without(e, path, exc)).collect()),
-            _ => x.clone(),
-        });
-    }
-    // an include may name something below this member: `a.b` under `a`, or a pattern that can match there
-    let len = path.len();
-    let mut deeper = inc.below(path);
-    if !deeper && inc.any_wild() {
-        path.push_str(".x");
-        deeper = inc.wild(path);
-        path.truncate(len);
-    }
-    if !deeper {
-        return None;
-    }
-    match x {
-        J::Object(_) => Some(filter_obj(x, path, inc, exc)).filter(|y| y.as_object().is_some_and(|o| !o.is_empty())),
-        // objects in an array are filtered one by one; those left empty are dropped
-        J::Array(a) => only(a, path, inc, exc),
+    out
+}
+
+/// What `inc` names below `path` ([`Reading::Text`]); None: nothing.
+fn only(v: &J, path: &mut String, inc: &Masks) -> Option<J> {
+    match v {
+        J::Object(m) => {
+            let mut out = Map::new();
+            members(m, path, |k, x, path| {
+                let y = match inc.look(path) {
+                    Look::Named => Some(x.clone()),
+                    Look::Deeper => only(x, path, inc),
+                    Look::No => None,
+                };
+                out.extend(y.map(|y| (k.to_string(), y)));
+            });
+            (!out.is_empty()).then_some(J::Object(out))
+        }
+        J::Array(a) => {
+            let out: Vec<J> = a.iter().filter_map(|e| only(e, path, inc)).collect();
+            (!out.is_empty()).then_some(J::Array(out))
+        }
         _ => None,
     }
 }
 
-/// An element of an array at `path` without what `exc` names below it. (An array in an array is at the same path.)
-fn without(e: &J, path: &mut String, exc: &Masks) -> J {
-    match e {
-        J::Object(_) => filter_obj(e, path, &Masks::default(), exc),
-        J::Array(a) => J::Array(a.iter().map(|e| without(e, path, exc)).collect()),
-        _ => e.clone(),
-    }
-}
-
-/// The objects of an array at `path`, and of the arrays in it, with what `inc` names below them.
-fn only(a: &[J], path: &mut String, inc: &Masks, exc: &Masks) -> Option<J> {
-    let mut items = Vec::new();
-    for e in a {
-        match e {
-            J::Object(_) => items
-                .extend(Some(filter_obj(e, path, inc, exc)).filter(|y| y.as_object().is_some_and(|o| !o.is_empty()))),
-            J::Array(a) => items.extend(only(a, path, inc, exc)),
-            _ => {}
+/// What is left at `path` without what `exc` names below it ([`Reading::Text`]); None: nothing, though there was something.
+fn without(v: &J, path: &mut String, exc: &Masks) -> Option<J> {
+    match v {
+        J::Object(m) if !m.is_empty() => {
+            let mut out = Map::new();
+            members(m, path, |k, x, path| {
+                let y = match exc.look(path) {
+                    Look::Named => None,
+                    Look::Deeper => without(x, path, exc),
+                    Look::No => Some(x.clone()),
+                };
+                out.extend(y.map(|y| (k.to_string(), y)));
+            });
+            (!out.is_empty()).then_some(J::Object(out))
         }
+        J::Array(a) if !a.is_empty() => {
+            let out: Vec<J> = a.iter().filter_map(|e| without(e, path, exc)).collect();
+            (!out.is_empty()).then_some(J::Array(out))
+        }
+        _ => Some(v.clone()),
     }
-    (!items.is_empty()).then_some(J::Array(items))
 }
 
 #[cfg(test)]
@@ -3790,98 +3959,138 @@ mod source_filter_tests {
         }
     }
 
-    /// The straightforward implementation (a string per member and per mask), kept as the reference.
-    fn reference(v: &J, prefix: &str, inc: &[String], exc: &[String]) -> J {
-        let J::Object(m) = v else { return v.clone() };
-        let mut out = Map::new();
-        for (k, x) in m {
-            let p = if prefix.is_empty() {
-                k.clone()
-            } else {
-                format!("{prefix}.{k}")
-            };
-            if exc.iter().any(|e| crate::util::wildcard(e, &p)) {
-                continue;
-            }
-            let full = inc.is_empty()
-                || inc
-                    .iter()
-                    .any(|i| crate::util::wildcard(i, &p) || p.starts_with(&format!("{i}.")));
-            let deeper = inc.iter().any(|i| {
-                i.starts_with(&format!("{p}.")) || (i.contains('*') && crate::util::wildcard(i, &format!("{p}.x")))
-            });
-            if full {
-                let y = if x.is_object() {
-                    reference(x, &p, &[], exc)
-                } else {
-                    x.clone()
-                };
-                out.insert(k.clone(), y);
-            } else if deeper && x.is_object() {
-                let y = reference(x, &p, inc, exc);
-                if y.as_object().is_some_and(|o| !o.is_empty()) {
-                    out.insert(k.clone(), y);
-                }
-            }
-        }
-        J::Object(out)
+    fn filtered(doc: &J, inc: &str, exc: &str, tree: bool) -> J {
+        let list = |s: &str| s.split(' ').filter(|m| !m.is_empty()).map(String::from).collect();
+        filter_source(doc, &SourceFilter::read(list(inc), list(exc), tree).unwrap()).unwrap()
     }
 
+    /// Answers of Elasticsearch 9.5.7: of `GET _doc` and `_search`, and of `_update`, which has the document as an object.
     #[test]
-    fn masks_agree_with_the_reference_on_objects() {
+    fn sources_are_filtered_as_in_elasticsearch() {
+        let x = json!({"a": {"x": {"b": 1, "c": 2}, "b": 3}, "b": 4});
+        let dots = json!({"a": {"b.c": 1, "b": {"c": 2, "d": 3}}});
+        let list = json!({"a": [1, {"b": 1}, [2, {"b": 3}]]});
+        let deep = json!({"a": {"b": {"c": {"d": 1}}}});
+        for (doc, inc, exc, text, tree) in [
+            (
+                &x,
+                "*.b",
+                "",
+                json!({"a": {"b": 3}}),
+                json!({"a": {"x": {"b": 1}, "b": 3}}),
+            ),
+            (
+                &x,
+                "*b",
+                "",
+                json!({"b": 4}),
+                json!({"a": {"x": {"b": 1}, "b": 3}, "b": 4}),
+            ),
+            (&x, "a*c", "", json!({}), json!({"a": {"x": {"c": 2}}})),
+            (
+                &x,
+                "a.*.b",
+                "",
+                json!({"a": {"x": {"b": 1}}}),
+                json!({"a": {"x": {"b": 1}}}),
+            ),
+            (
+                &x,
+                "",
+                "*.b",
+                json!({"a": {"x": {"c": 2}}, "b": 4}),
+                json!({"a": {"x": {"c": 2}}, "b": 4}),
+            ),
+            (&x, "", "a.*", json!({"a": {}, "b": 4}), json!({"a": {}, "b": 4})),
+            (
+                &x,
+                "*b",
+                "*c",
+                json!({"a": {"x": {"b": 1}, "b": 3}, "b": 4}),
+                json!({"a": {"x": {"b": 1}, "b": 3}, "b": 4}),
+            ),
+            (
+                &dots,
+                "a.b.c",
+                "",
+                json!({"a": {"b.c": 1, "b": {"c": 2}}}),
+                json!({"a": {"b.c": 1, "b": {"c": 2}}}),
+            ),
+            (&dots, "", "a.b", json!({}), json!({"a": {}})),
+            (
+                &list,
+                "a.b",
+                "",
+                json!({"a": [{"b": 1}, [{"b": 3}]]}),
+                json!({"a": [{"b": 1}, [{"b": 3}]]}),
+            ),
+            (&list, "", "a.b", json!({"a": [1, [2]]}), json!({"a": [1, [2]]})),
+            (&deep, "", "a.b.c", json!({}), json!({"a": {"b": {}}})),
+            (&deep, "a.b.c", "a.b.c.d", json!({}), json!({"a": {"b": {"c": {}}}})),
+            (&json!({"a": [{}]}), "", "a.b", json!({"a": [{}]}), json!({"a": []})),
+            (
+                &json!({"a": [{"b": 1}, {}]}),
+                "",
+                "a.b",
+                json!({"a": [{}]}),
+                json!({"a": []}),
+            ),
+            (&json!({"a?": 1, "ab": 2}), "a?", "", json!({"a?": 1}), json!({"a?": 1})),
+            (
+                &json!({"a": {"b": {}}}),
+                "a.b",
+                "",
+                json!({"a": {"b": {}}}),
+                json!({"a": {"b": {}}}),
+            ),
+        ] {
+            assert_eq!(
+                filtered(doc, inc, exc, false),
+                text,
+                "{doc} includes [{inc}] excludes [{exc}]"
+            );
+            assert_eq!(
+                filtered(doc, inc, exc, true),
+                tree,
+                "{doc} includes [{inc}] excludes [{exc}] of an update"
+            );
+        }
+    }
+
+    /// The same by many masks, which are looked up in another way.
+    #[test]
+    fn many_masks_filter_as_few_do() {
         let doc = json!({
             "a": 1, "ab": {"c": 2, "cd": {"e": 3, "f": [1, 2]}}, "b": {"a": 4, "x.y": 5}, "long_name": "v",
-            "n": {"m": {"k": {"deep": true}}}, "arr": [1, 2, 3]
+            "n": {"m": {"k": {"deep": true}}}, "arr": [1, {"c": 2}, 3]
         });
         let masks = [
             "a",
-            "ab",
             "ab.c",
-            "ab.cd",
             "ab.cd.e",
             "a*",
             "*.c",
             "ab.*",
             "*",
             "b.x.y",
-            "n.m",
             "n.*.k",
             "n.m.k.deep",
             "*.cd.f",
-            "long*",
             "zz",
             "ab.c*",
             "*b",
             "arr",
         ];
-        // every pair of masks as includes, against none or one exclude
-        for i in 0..masks.len() {
-            for j in i..masks.len() {
-                for e in std::iter::once(None).chain(masks.iter().map(Some)) {
-                    let inc = vec![masks[i].to_string(), masks[j].to_string()];
-                    let exc: Vec<String> = e.iter().map(|x| x.to_string()).collect();
-                    let got = filter_source(&doc, &SourceFilter::of(inc.clone(), exc.clone()).unwrap());
-                    assert_eq!(
-                        got,
-                        Some(reference(&doc, "", &inc, &exc)),
-                        "includes {inc:?} excludes {exc:?}"
-                    );
-                    let SourceFilter::Filter { includes, excludes } =
-                        SourceFilter::of(inc.clone(), exc.clone()).unwrap()
-                    else {
-                        unreachable!()
-                    };
-                    let (many, no) = (includes.as_many(), excludes.as_many());
-                    let same = filter_obj(&doc, &mut String::new(), &many, &no);
-                    assert_eq!(got, Some(same), "as many: includes {inc:?} excludes {exc:?}");
+        let others: String = (0..40).map(|n| format!(" *none{n}*x")).collect();
+        for inc in masks {
+            for exc in std::iter::once("").chain(masks) {
+                for tree in [false, true] {
+                    let few = filtered(&doc, inc, exc, tree || exc.is_empty());
+                    let many = filtered(&doc, &format!("{inc}{others}"), exc, tree || exc.is_empty());
+                    assert_eq!(few, many, "includes [{inc}] excludes [{exc}]");
                 }
             }
         }
-        let only_exc = SourceFilter::of(vec![], vec!["ab.cd".into(), "*.a".into()]).unwrap();
-        assert_eq!(
-            filter_source(&doc, &only_exc),
-            Some(reference(&doc, "", &[], &["ab.cd".into(), "*.a".into()]))
-        );
     }
 
     #[test]
@@ -4913,7 +5122,10 @@ fn collapse_inner_hits(
         Some(k) => json!({"term": {&col.field: {"value": sort_value_json(k)}}}),
     };
     inner.query = Q::Bool {
-        must: vec![req.query.clone()],
+        must: match col.scored {
+            true => vec![req.query.clone()],
+            false => vec![],
+        },
         filter: vec![query::parse(&group)?],
         should: vec![],
         must_not: vec![],
@@ -5163,6 +5375,21 @@ fn fetch_part(
     let trace = if nest.is_none() { crate::obs::current() } else { None };
     let mut lap_at = crate::obs::clock(&trace);
     let mut acc: [crate::obs::Acc; 5] = Default::default();
+    // how the source is filtered, by the target: `fields` that are read from a source make an object of it
+    let filters: Vec<&SourceFilter> = targets
+        .iter()
+        .map(|t| {
+            let mapping = t.index.mapping();
+            let read = || {
+                let mut found = req.fields.iter().flat_map(|r| mapping.matching(&r.pattern));
+                found.any(|f| f.shingle == 0) || req.runtime_fields.iter().any(|(f, _)| f.reads_source())
+            };
+            match nest.is_some() || read() {
+                true => req.source.of_tree(),
+                false => Ok(&req.source),
+            }
+        })
+        .collect::<EsResult<_>>()?;
     // (a segment after another: its part of the query is evaluated for all its hits at once)
     let mut explained: Vec<J> = Vec::new();
     if req.explain {
@@ -5275,13 +5502,18 @@ fn fetch_part(
             // an index with vector fields returns `_source` without them, or with them read back
             let vectors = if source_wanted && t.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
                 match nest {
-                    None => crate::vectors::hit_source(t.index, raw, &req.source, req.exclude_vectors)?,
+                    None => crate::vectors::hit_source(t.index, raw, filters[c.shard_idx], req.exclude_vectors)?,
                     Some(level) => {
                         let whole = level
                             .wrap(crate::util::read_back(raw, "the source of a document")?)
                             .to_string();
-                        crate::vectors::hit_source(t.index, whole.as_bytes(), &req.source, req.exclude_vectors)?
-                            .map(|v| level.unwrap(Some(v)))
+                        crate::vectors::hit_source(
+                            t.index,
+                            whole.as_bytes(),
+                            filters[c.shard_idx],
+                            req.exclude_vectors,
+                        )?
+                        .map(|v| level.unwrap(Some(v)))
                     }
                 }
             } else {
@@ -5290,7 +5522,7 @@ fn fetch_part(
             if let Some(src) = vectors {
                 h.insert("_source".into(), src);
             } else if source_wanted {
-                match &req.source {
+                match filters[c.shard_idx] {
                     // (the source of a nested object is written anew in Elasticsearch)
                     SourceFilter::All if nest.is_some() => {
                         let v = crate::jsonin::from_slice(raw);

@@ -364,6 +364,14 @@ impl Gate {
         (self.waits.fetch_add(1, Ordering::SeqCst) < MOST_WAITS).then_some(w)
     }
     fn enter(&self) -> Admit {
+        let admit = self.let_in();
+        if matches!(admit, Admit::Rejected) {
+            rdb_common::metrics::METRICS.http_rejected_total.inc();
+        }
+        admit
+    }
+    fn let_in(&self) -> Admit {
+        use rdb_common::metrics::METRICS;
         let Ok(mut s) = self.state.lock() else {
             return Admit::Rejected;
         };
@@ -372,23 +380,27 @@ impl Gate {
         }
         if s.0 < self.limits.max_inflight {
             s.0 += 1;
+            METRICS.http_running.set(s.0 as i64);
             return Admit::Ok;
         }
         if s.1 >= self.limits.max_queue {
             return Admit::Rejected;
         }
         s.1 += 1;
+        METRICS.http_waiting.set(s.1 as i64);
         let deadline = Instant::now() + self.limits.queue_timeout;
         let mut slim = false;
         while s.0 >= self.limits.max_inflight {
             let now = Instant::now();
             if now >= deadline {
                 s.1 -= 1;
+                METRICS.http_waiting.set(s.1 as i64);
                 return Admit::Rejected;
             }
             // (one that is ended for what it holds does not wait for its turn, nor one whose client is gone)
             if rdb_common::holders::is_over() {
                 s.1 -= 1;
+                METRICS.http_waiting.set(s.1 as i64);
                 return Admit::Rejected;
             }
             match self
@@ -409,16 +421,20 @@ impl Gate {
             }
             if self.is_closed() {
                 s.1 -= 1;
+                METRICS.http_waiting.set(s.1 as i64);
                 return Admit::Closed;
             }
         }
         s.1 -= 1;
         s.0 += 1;
+        METRICS.http_waiting.set(s.1 as i64);
+        METRICS.http_running.set(s.0 as i64);
         Admit::Ok
     }
     fn leave(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.0 = s.0.saturating_sub(1);
+            rdb_common::metrics::METRICS.http_running.set(s.0 as i64);
         }
         self.cv.notify_one();
     }

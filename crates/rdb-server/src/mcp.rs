@@ -17,7 +17,7 @@
 //! - `index(index, doc, id?)`: writes a document, `refresh` stays the server's;
 //! - `console.log(...)`: lines returned next to the result (at most 100).
 //!   The program is the body of a function: `return` gives the result (a JSON value).
-use crate::auth::{Credential, Role};
+use crate::auth::{Caller, Role};
 use crate::embed::Core;
 use crate::http::{Request, Response};
 use crate::routes::Database;
@@ -83,7 +83,7 @@ fn out(status: u16, body: &J) -> Response {
 }
 
 /// `/_mcp`: one JSON-RPC message or a batch per POST.
-pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>) -> Response {
+pub fn http(core: &Arc<Core>, req: &Request, caller: Option<Arc<Caller>>) -> Response {
     let Some(cfg) = core.mcp.as_ref() else {
         return out(
             400,
@@ -100,7 +100,7 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<&'static Credential>
         Ok(Err(_)) => return out(400, &rpc_error(&J::Null, -32700, "parse error")),
         Err(e) => return out(e.status, &rpc_error(&J::Null, -32000, e.reason)),
     };
-    let role = caller.map_or(Role::Admin, |c| c.role);
+    let role = caller.as_ref().map_or(Role::Admin, |c| c.role);
     let db = Database::new(core.clone(), caller, role);
     // (the messages of a batch share the limits of one call)
     let limits = Arc::new(Limits {

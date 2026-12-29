@@ -43,7 +43,7 @@ fn only_reading_the_own_privileges_is_open() {
 #[test]
 fn an_encoded_slash_in_a_name_stays_in_the_name() {
     let s = crate::oracle::server();
-    let reader: &'static Credential = Box::leak(Box::new(Credential::new("r", "x", Role::Read)));
+    let reader = std::sync::Arc::new(crate::auth::Caller::user(Credential::new("r", "x", Role::Read)));
     let entered = crate::scope::enter(Some(reader));
     for (line, body) in [
         ("POST /x%2F_doc%2F1%3F/_terms_enum", r#"{"field":"k","string":"T"}"#),
@@ -1745,7 +1745,7 @@ fn source_filters_reach_into_arrays_of_arrays() {
     let of = |src: J| search(&s, "/c/_search", json!({"_source": src}))["hits"]["hits"][0]["_source"].clone();
     assert_eq!(
         of(json!({"excludes": ["a.x"]})),
-        json!({"a": [[{"y": 2}], [[{}], 5]], "b": 1})
+        json!({"a": [[{"y": 2}], [5]], "b": 1})
     );
     assert_eq!(of(json!(["a.x"])), json!({"a": [[{"x": 1}], [[{"x": 3}]]]}));
 }
@@ -3553,4 +3553,126 @@ fn the_series_of_a_deleted_index_are_dropped() {
     let mut text = String::new();
     crate::obs::render(&mut text, &[]);
     assert!(!text.contains("gone-metrics") && text.contains("kept-metrics"));
+}
+
+/// `_source` says the same wherever it is given: answers of Elasticsearch 9.5.7.
+#[test]
+fn the_source_that_is_asked_for() {
+    let s = crate::oracle::server();
+    let doc = json!({"mail": "a", "n": {"b": 1, "c": 2}, "list": [{"x": 1, "y": 2}, {"x": 3}]});
+    good(&s, "PUT /sx/_doc/1?refresh=true", &doc.to_string());
+    let shown = |r: &J| {
+        let at = [
+            &r["hits"]["hits"][0],
+            &r["docs"][0],
+            &r["get"],
+            &r["items"][0]["update"]["get"],
+            r,
+        ];
+        at.iter().find_map(|x| x.get("_source").cloned())
+    };
+    let line =
+        |of: &str| format!("{{\"update\":{{\"_index\":\"sx\",\"_id\":\"1\"{of}}}}}\n{{\"doc\":{{\"mail\":\"a\"}}}}\n");
+    for (url, want) in [
+        ("_source", doc.clone()),
+        ("_source=", doc.clone()),
+        ("_source=true", doc.clone()),
+        ("_source=n", json!({"n": {"b": 1, "c": 2}})),
+        ("_source=n&_source_excludes=n.c", json!({"n": {"b": 1}})),
+        ("_source=mail&_source_includes=n.b", json!({"n": {"b": 1}})),
+        ("_source=*.b", json!({"n": {"b": 1}})),
+        ("_source_excludes=list.x,n", json!({"mail": "a", "list": [{"y": 2}]})),
+        ("_source=,", doc.clone()),
+    ] {
+        for (path, body) in [
+            ("GET /sx/_doc/1", String::new()),
+            ("GET /sx/_search", String::new()),
+            ("POST /sx/_mget", r#"{"ids":["1"]}"#.into()),
+            ("POST /_bulk", line("")),
+        ] {
+            // (an update shows nothing unless it is asked to)
+            let r = good(&s, &format!("{path}?{url}"), &body);
+            assert_eq!(shown(&r).as_ref(), Some(&want), "{path}?{url}");
+        }
+    }
+    // what is nearer to the document goes first
+    let r = good(&s, "POST /_bulk?_source=mail", &line(r#","_source":"n.b""#));
+    assert_eq!(shown(&r), Some(json!({"n": {"b": 1}})));
+    let r = good(
+        &s,
+        "POST /sx/_mget?_source=mail",
+        r#"{"docs":[{"_id":"1","_source":"n.b"}]}"#,
+    );
+    assert_eq!(shown(&r), Some(json!({"n": {"b": 1}})));
+    let r = good(&s, "POST /sx/_mget", r#"{"docs":[{"_id":"1","_source":"false"}]}"#);
+    assert_eq!(shown(&r), None);
+    // a hit whose fields were read from its source has it as an object
+    let of = |more: J| {
+        let mut body = json!({"_source": {"excludes": ["n.b", "n.c"]}});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        shown(&search(&s, "/sx/_search", body)).unwrap()["n"].clone()
+    };
+    assert_eq!(of(json!({})), J::Null);
+    assert_eq!(of(json!({"fields": ["zz"]})), J::Null);
+    assert_eq!(of(json!({"fields": ["mail"]})), json!({}));
+    for (body, why) in [
+        (r#"{"_source":1}"#, "Expected one of [VALUE_BOOLEAN"),
+        (r#"{"_source":{"x":1}}"#, "Unknown key for a VALUE_NUMBER in [x]."),
+        (r#"{"_source":null}"#, "Unknown key for a VALUE_NULL in [_source]."),
+    ] {
+        let (status, r) = call(&s, "POST /sx/_search", body);
+        assert_eq!(status, 400);
+        assert!(r["error"]["reason"].as_str().unwrap().starts_with(why), "{r}");
+    }
+}
+
+/// An update that is none was refused alone, and the rest of the bulk was carried out; a condition in the body of an
+/// update was passed over, so that it wrote over what another one had written.
+#[test]
+fn a_wrong_update_refuses_the_whole_request() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /u/_doc/1?refresh=true", r#"{"m":7}"#);
+    for body in [
+        r#"{"foo":1}"#,
+        r#"{"doc":1}"#,
+        r#"{"doc":{},"script":"x"}"#,
+        r#"{"upsert":{}}"#,
+        r#"{"doc":{"m":1},"detect_noop":1}"#,
+        r#"{"doc":{"m":1},"if_seq_no":0}"#,
+        r#"{"doc":{"m":1},"_source":1}"#,
+        r#"{"doc":{"m":1}"#,
+        "[1]",
+    ] {
+        let bulk = format!(
+            "{{\"index\":{{\"_index\":\"new\",\"_id\":\"1\"}}}}\n{{\"m\":1}}\n{{\"update\":{{\"_index\":\"u\",\"_id\":\"1\"}}}}\n{body}\n"
+        );
+        assert_eq!(call(&s, "POST /_bulk", &bulk).0, 400, "{body}");
+        assert_eq!(call(&s, "POST /new/_update/1", body).0, 400, "{body}");
+        assert_eq!(call(&s, "GET /new", "").0, 404, "{body}");
+    }
+    let r = call(
+        &s,
+        "POST /_bulk",
+        "{\"update\":{\"_index\":\"u\"}}\n{}\n{\"delete\":{\"_index\":\"u\"}}\n{\"index\":{}}\n{}\n",
+    )
+    .1;
+    assert_eq!(
+        r["error"]["reason"],
+        "Validation Failed: 1: id is missing;2: script or doc is missing;3: id is missing;4: index is missing;"
+    );
+    let at = good(&s, "GET /u/_doc/1", "");
+    let body = json!({"doc": {"m": 8}, "if_seq_no": at["_seq_no"], "if_primary_term": at["_primary_term"]}).to_string();
+    good(&s, "POST /u/_update/1", &body);
+    let body = body.replace('8', "9");
+    assert_eq!(call(&s, "POST /u/_update/1", &body).0, 409);
+    let r = good(
+        &s,
+        "POST /_bulk",
+        &format!("{{\"update\":{{\"_index\":\"u\",\"_id\":\"1\"}}}}\n{body}\n"),
+    );
+    assert_eq!(r["items"][0]["update"]["status"], 409);
+    assert_eq!(good(&s, "GET /u/_doc/1", "")["_source"], json!({"m": 8}));
+    // flags may be texts, and what comes after the body is not looked at
+    good(&s, "POST /u/_update/2", r#"{"doc":{"m":1},"doc_as_upsert":"true"} x"#);
+    assert_eq!(good(&s, "GET /u/_doc/2", "")["_source"], json!({"m": 1}));
 }

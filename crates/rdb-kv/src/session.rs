@@ -391,7 +391,7 @@ impl Session {
             loop {
                 // (a command that does not fit in the memory there is, or a client that broke the protocol)
                 reader.large = self.importing.is_some();
-                let read = match reader.is_long() || buf.len() - at > LONG {
+                let read = match reader.becomes_much(&buf[at..]) {
                     false => Ok(reader.next(&buf[at..], self.authed)),
                     true => crate::refuse::run(|| reader.next(&buf[at..], self.authed)),
                 };

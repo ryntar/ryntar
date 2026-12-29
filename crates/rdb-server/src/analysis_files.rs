@@ -167,6 +167,25 @@ fn directory() -> Option<PathBuf> {
     DIRECTORY.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// When the file `path` names under the configuration directory was changed; `None` when it is not there.
+pub fn changed(path: &str) -> Option<std::time::SystemTime> {
+    let base = directory()?;
+    let full = std::fs::canonicalize(base.join(path)).ok()?;
+    let kind = std::fs::metadata(&full).ok()?;
+    (full.starts_with(&base) && kind.is_file()).then(|| kind.modified().ok())?
+}
+
+/// The text of the file `path` names under the configuration directory.
+pub fn read(setting: &str, path: &str) -> EsResult<String> {
+    let base = directory().ok_or_else(|| EsError::illegal("the server has no configuration directory"))?;
+    read_under(&base, setting, path)
+}
+
+/// A directory in the configuration directory.
+pub fn below(name: &str) -> Option<PathBuf> {
+    Some(directory()?.join(name))
+}
+
 /// The text of the file `path` names under `base` (a canonical path).
 fn read_under(base: &Path, setting: &str, path: &str) -> EsResult<String> {
     let denied = || EsError::illegal(format!("Access denied trying to read file {setting}: {path}"));

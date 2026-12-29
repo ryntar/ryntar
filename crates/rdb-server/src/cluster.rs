@@ -1682,15 +1682,23 @@ impl Node {
         self.applied.load(Ordering::SeqCst) >= self.sm.version()
     }
 
+    /// Whether [`Node::wait_joined`] would return at once.
+    pub(crate) fn has_joined(&self) -> bool {
+        self.joined.load(Ordering::Acquire) || self.wait_joined_for(Duration::ZERO).is_ok()
+    }
+
     /// Returns once this node has, for the first time since its start, all that the cluster had decided: the state on its
     /// disk is that of before, and until its catalog is made an index that exists is none it knows. (Elasticsearch opens
     /// its port only then.) From there on it answers with what it knows, also when it loses the others.
     pub(crate) fn wait_joined(&self) -> EsResult<()> {
-        const AT_MOST: Duration = Duration::from_secs(30);
+        self.wait_joined_for(Duration::from_secs(30))
+    }
+
+    fn wait_joined_for(&self, time: Duration) -> EsResult<()> {
         if self.joined.load(Ordering::Acquire) {
             return Ok(());
         }
-        let end = Instant::now() + AT_MOST;
+        let end = Instant::now() + time;
         // the version of the state that has it all, once it is here
         let mut all = None;
         loop {
@@ -4377,6 +4385,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
         ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
         ("GET", ["_internal", "node", "info"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Info)),
+        ("GET", ["_internal", "node", "dashboard"]) => ok(crate::dashboard::tell(&n.server, req)),
         ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
         ("POST", ["_internal", "shard", "numbers"]) => n.shard_numbers(&body(req)).and_then(ok),
         ("POST", ["_internal", "shard", "segments"]) => n.shard_segments(&body(req)).and_then(ok),
@@ -5424,11 +5433,21 @@ pub(crate) fn members(n: &Node) -> Vec<crate::layout::Member> {
         .collect()
 }
 
+/// The nodes the cluster knows and that do not answer it.
+pub(crate) fn away(n: &Node) -> Vec<String> {
+    let s = n.sm.get();
+    s.nodes
+        .iter()
+        .filter(|(_, x)| !x.alive)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 /// The elected master, which a node that is none asks the masters for.
 pub(crate) fn leader_of(n: &Node) -> Option<String> {
     n.raft.as_ref().and_then(|r| r.leader()).map(|l| l.0).or_else(|| {
         n.conf.masters.iter().find_map(|(_, a)| {
-            let v = ask_node(n, a, "/_internal/raft/status").ok()?;
+            let v = ask_node_for(n, a, "/_internal/raft/status", Duration::from_secs(3)).ok()?;
             v["leader"].as_str().map(String::from)
         })
     })
@@ -5436,8 +5455,13 @@ pub(crate) fn leader_of(n: &Node) -> Option<String> {
 
 /// A GET of the internal protocol; a node that does not answer soon is one that failed.
 pub(crate) fn ask_node(n: &Node, addr: &str, path: &str) -> EsResult<J> {
+    ask_node_for(n, addr, path, Duration::from_secs(10))
+}
+
+/// [`ask_node`], for so long.
+pub(crate) fn ask_node_for(n: &Node, addr: &str, path: &str, time: Duration) -> EsResult<J> {
     let r = n.internal_get(&crate::tls::peer_url(addr, path));
-    answer_of(addr, r.timeout(Duration::from_secs(10)).call())
+    answer_of(addr, r.timeout(time).call())
 }
 
 /// Where the copies of these indices are, with the numbers of their shards when they are asked for.
@@ -6347,6 +6371,7 @@ fn parse_bulk(
     press: &mut util::PressureGuard,
 ) -> EsResult<(Vec<WOp>, Vec<(usize, String, J)>)> {
     crate::api::check_bulk_body(req)?;
+    crate::api::check_updates(req, default_index.is_some())?;
     let count = req.body.iter().filter(|b| **b == b'\n').count();
     let all = count * 1024 + req.body.len();
     crate::memgov::check_room(all, "<bulk>")?;
@@ -6367,6 +6392,8 @@ fn parse_bulk(
     let ingest_any = req.param("pipeline").is_some() || crate::ingest::any_index_pipeline(&n.server);
     // (once an operation was refused for want of memory all after it are: see `Server::bulk`)
     let mut full: Option<EsError> = None;
+    // (documents whose values were looked up at once, still to come)
+    let mut looked_at = 0;
     while let Some(line) = lines.next() {
         let meta: J = crate::api::guarded_reading(|| {
             crate::jsonin::from_slice(line)
@@ -6403,6 +6430,12 @@ fn parse_bulk(
             "delete" => vec![],
             other => return Err(EsError::illegal(format!("Malformed action/metadata line [{}], expected one of [create, delete, index, update] but found [{other}]", pos + 1))),
         };
+        if action == "update" {
+            let source = crate::api::source_of_line(req, m, pos + 1)?;
+            if let Some(text) = crate::updates::text(&src, crate::updates::look(&src)?, source)? {
+                src = text;
+            }
+        }
         crate::api::Server::check_id(id.as_deref())?;
         let cas = crate::api::Server::cas_meta(m, action, id.as_deref())?;
         let retry = util::retries(m.get("retry_on_conflict"))?;
@@ -6432,6 +6465,14 @@ fn parse_bulk(
         // ingest pipelines run on the coordinator, before the document is routed to its shard
         if matches!(action.as_str(), "index" | "create") && (ingest_any || m.get("pipeline").is_some()) {
             let requested = m.get("pipeline").and_then(|p| p.as_str()).or(req.param("pipeline"));
+            if looked_at == 0 {
+                // (the documents after this one are taken as its like: where they are not it is only of no use)
+                looked_at = crate::enrich::AHEAD;
+                let next: Vec<&[u8]> = lines.clone().skip(1).step_by(2).take(looked_at - 1).collect();
+                let all = std::iter::once(&src[..]).chain(next);
+                crate::enrich::ahead(&n.server, all.map(|s| (requested, &*idx, s)));
+            }
+            looked_at -= 1;
             let done = crate::ingest::apply(&n.server, requested, &idx, id.as_deref(), &src);
             let done = done.and_then(|d| {
                 if let crate::ingest::Ingested::Doc { source, .. } = &d {
@@ -6675,20 +6716,16 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     crate::memgov::admit_write(req.body.len())?;
     crate::api::Server::check_id(Some(id))?;
     let cas = crate::api::Server::cas_param(req, "update", Some(id))?;
+    let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
+    let body = crate::api::update_text(req, cas, retry)?;
     n.server
         .check_required(idx, crate::api::Server::required(req, &J::Null))?;
     let index = write_index(n, idx, false, None).map_err(EsError::closed_is_a_block)?;
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),
-        src: match ["_source", "_source_includes", "_source_excludes"]
-            .iter()
-            .any(|k| req.param(k).is_some())
-        {
-            true => crate::api::update_body(req)?.to_string(),
-            false => text_of(req.body.clone(), "update")?,
-        },
-        retry: util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?,
+        src: text_of(body, "update")?,
+        retry,
         cas,
         routing: n.server.write_routing(idx, req.param("routing"))?,
     };
@@ -6866,6 +6903,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     let mut b = n.server.search_body(req)?;
     // (where the searches inside this one look)
     let within = crate::join::target_of(idx.copied(), &b);
+    let typed = crate::typedkeys::Typed::of(&req.query, &b);
     let (rewritten, inner) =
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
@@ -6952,8 +6990,12 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         false => e,
     })?;
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
+    let mut searched: Vec<Arc<Index>> = Vec::new();
     {
         let cat = n.server.cat();
+        if typed.is_some() {
+            searched.extend(shards.iter().filter_map(|s| cat.indices.get(&s.index)).cloned());
+        }
         let window = shards
             .iter()
             .filter_map(|s| cat.indices.get(&s.index))
@@ -7011,6 +7053,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
     crate::percolate::fill_hits(&mut out, &rewritten.slots);
     crate::joinagg::fill(&n.server, &within, &mut out, &joins)?;
     crate::join::fill_inner_hits(&n.server, &within, &mut out, &inner)?;
+    if let Some(t) = &typed {
+        t.put(searched.iter(), &mut out);
+    }
     let answer = ok(crate::api::with_took_first(out, t0))?;
     if let Some(p) = opened {
         p.keep();
@@ -7450,7 +7495,7 @@ impl Drop for Pinned<'_> {
 fn pin(n: &Node, shards: Vec<RShard>, ms: u64, scroll: bool) -> EsResult<Pinned<'_>> {
     let scroll = scroll.then(|| Scroll {
         id: util::new_id(),
-        owner: crate::scope::caller().map(String::from),
+        owner: crate::scope::owner().map(|o| o.to_string()),
     });
     let mut out = Pinned {
         node: n,
@@ -7809,7 +7854,7 @@ fn scroll(n: &Node, req: &Request, path_id: Option<&str>) -> EsResult<Response> 
 
 /// Closes the scrolls of the caller on every node. (On one of 1.3.2 they stay until they expire.)
 fn close_all_scrolls(n: &Node) -> usize {
-    let what = json!({"scrolls": true, "owner": crate::scope::caller()});
+    let what = json!({"scrolls": true, "owner": crate::scope::owner().as_deref()});
     let state = n.sm.get();
     let nodes = state.nodes.values().filter(|x| x.alive && x.data).map(|x| &x.addr);
     let close = |addr: &String| n.post(addr, "/_internal/ctx/close", &what);

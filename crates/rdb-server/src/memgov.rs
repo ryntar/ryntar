@@ -1523,7 +1523,7 @@ pub fn pretend(total: usize) {
 }
 
 /// The memory of the container or machine.
-fn total_memory() -> usize {
+pub fn total_memory() -> usize {
     match PRETENDED.load(Ordering::Relaxed) {
         0 => rdb_common::sysinfo::total_memory() as usize,
         n => n,

@@ -17,6 +17,7 @@
 //! the wire. Confidentiality on an untrusted network is the job of the transport below (mesh mTLS, WireGuard).
 use crate::http::{error_body, Request, Response};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::Arc;
 
 pub const CLUSTER_HEADER: &str = "x-ryntar-cluster-auth";
 /// Secrets shorter than this are refused at startup: the cluster secret guards cluster-state writes.
@@ -90,6 +91,15 @@ impl Credential {
         }
     }
 
+    /// A user with the roles [`Credential::roles_text`] gave, and nothing if they cannot be read.
+    pub(crate) fn of_roles(name: &str, text: &str) -> Credential {
+        let (role, indices) = parse_roles(text).unwrap_or((Role::None, Vec::new()));
+        Credential {
+            indices,
+            ..Credential::new(name, "", role)
+        }
+    }
+
     /// Adds `role` on the indices, aliases and data streams that match `patterns`.
     pub fn on<S: Into<String>>(mut self, role: Role, patterns: impl IntoIterator<Item = S>) -> Credential {
         self.indices.push(IndexRole {
@@ -131,6 +141,101 @@ impl Credential {
         );
         out.join(";")
     }
+}
+
+/// Who a request comes from: a user, or a user by one of its API keys.
+pub(crate) struct Caller {
+    /// The name of the user; of a key, that of the user who made it.
+    pub(crate) name: String,
+    /// What it may do everywhere.
+    pub(crate) role: Role,
+    rights: Credential,
+    pub(crate) key: Option<ByKey>,
+    /// Its roles, as an error names them.
+    roles: String,
+    /// What scrolls, points in time and the results of asynchronous searches belong to.
+    owner: Arc<str>,
+}
+
+/// The API key a request came with.
+pub(crate) struct ByKey {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// The rights of the user who made it, beyond which the key gives none; `None`: they are all it has.
+    limit: Option<Credential>,
+}
+
+impl Caller {
+    pub(crate) fn user(rights: Credential) -> Caller {
+        Caller {
+            name: rights.name.clone(),
+            role: rights.role,
+            roles: format!("[{}]", rights.roles_text()),
+            owner: rights.name.as_str().into(),
+            rights,
+            key: None,
+        }
+    }
+
+    /// The caller with the key `id`: what both `rights` and `limit` allow.
+    pub(crate) fn with_key(id: &str, name: &str, rights: Credential, limit: Option<Credential>) -> Caller {
+        Caller {
+            name: rights.name.clone(),
+            role: limit.as_ref().map_or(rights.role, |l| l.role.min(rights.role)),
+            roles: String::new(),
+            // (no user has a line break in the name: a key is not taken for a user, nor for another key)
+            owner: format!("{}\n{id}", rights.name).into(),
+            rights,
+            key: Some(ByKey {
+                id: id.to_string(),
+                name: name.to_string(),
+                limit,
+            }),
+        }
+    }
+
+    pub(crate) fn with_roles(self, roles: String) -> Caller {
+        Caller { roles, ..self }
+    }
+
+    fn limit(&self) -> Option<&Credential> {
+        self.key.as_ref()?.limit.as_ref()
+    }
+
+    /// Whether what it may do depends on the index.
+    pub(crate) fn limited(&self) -> bool {
+        self.rights.limited() || self.limit().is_some_and(Credential::limited)
+    }
+
+    /// What it may do on an index, alias or data stream, by the patterns.
+    pub(crate) fn role_on(&self, name: &str) -> Role {
+        let own = self.rights.role_on(name);
+        self.limit().map_or(own, |l| own.min(l.role_on(name)))
+    }
+
+    /// Whether it may have `need` on some index (a key: each of the two sides gives it somewhere).
+    pub(crate) fn grants(&self, need: Role) -> bool {
+        self.rights.grants(need) && self.limit().is_none_or(|l| l.grants(need))
+    }
+
+    pub(crate) fn owner(&self) -> &Arc<str> {
+        &self.owner
+    }
+
+    /// Who is refused, as Elasticsearch names it.
+    pub(crate) fn described(&self) -> String {
+        match &self.key {
+            None => format!("user [{}] with effective roles {}", self.name, self.roles),
+            Some(k) => format!("API key id [{}] of user [{}]", k.id, self.name),
+        }
+    }
+}
+
+/// Where the users and the API keys are that the auth file does not have.
+pub(crate) trait Accounts {
+    fn user(&self, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>>;
+    /// The error: why the key is not taken.
+    fn key(&self, id: &str, secret: &[u8]) -> Result<Arc<Caller>, String>;
 }
 
 /// The role field of the auth file: `role`, or parts separated by `;`, each a role that holds everywhere or
@@ -177,7 +282,18 @@ impl std::fmt::Debug for Credential {
 #[derive(Default)]
 pub struct Auth {
     pub cluster_secret: Option<String>,
-    pub credentials: Vec<Credential>,
+    /// (what requests hold of them: see [`Auth::new`])
+    credentials: Vec<(Credential, Arc<Caller>)>,
+}
+
+impl Auth {
+    pub fn new(cluster_secret: Option<String>, credentials: Vec<Credential>) -> Auth {
+        let caller = |c: Credential| (c.clone(), Arc::new(Caller::user(c)));
+        Auth {
+            cluster_secret,
+            credentials: credentials.into_iter().map(caller).collect(),
+        }
+    }
 }
 
 static AUTH: AtomicPtr<Auth> = AtomicPtr::new(std::ptr::null_mut());
@@ -341,6 +457,8 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
             | ("GET" | "POST", ["_security", "user", "_has_privileges"])
             | ("GET", ["_security", "user", "_privileges"])
             | ("PUT" | "POST", ["_security", "user", "_password"]) => Role::None,
+            // (what of the keys one may see and change is decided by the privileges: `apikeys`)
+            _ if crate::apikeys::is_path(parts) => Role::None,
             _ => Role::Admin,
         };
     }
@@ -417,17 +535,18 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
 }
 
 fn security_error(status: u16, reason: &str) -> Response {
-    if status == 401 {
-        let e = unauthenticated(reason);
-        let mut r = Response::json(status, crate::util_fmt::to_vec(&e.to_json()));
-        r.headers.push((
-            "WWW-Authenticate".into(),
-            "Basic realm=\"security\", charset=\"UTF-8\"".into(),
-        ));
-        r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
-        return r;
-    }
     Response::json(status, error_body(status, "security_exception", reason))
+}
+
+fn unauthorized(reason: &str, why: Option<&str>) -> Response {
+    let e = refused_credentials(reason, why);
+    let mut r = Response::json(401, crate::util_fmt::to_vec(&e.to_json()));
+    r.headers.push((
+        "WWW-Authenticate".into(),
+        "Basic realm=\"security\", charset=\"UTF-8\"".into(),
+    ));
+    r.headers.push(("WWW-Authenticate".into(), "ApiKey".into()));
+    r
 }
 
 /// The user a request with basic authentication names.
@@ -439,47 +558,52 @@ fn basic_name(req: &Request) -> Option<String> {
 }
 
 /// The user of the auth file with this name and secret.
-fn client_of_file(name: &[u8], secret: &[u8]) -> Option<&'static Credential> {
+fn client_of_file(name: &[u8], secret: &[u8]) -> Option<Arc<Caller>> {
     // every candidate is compared, so timing does not reveal which names exist
     let mut found = None;
-    for c in &get().credentials {
+    for (c, caller) in &get().credentials {
         if ct_eq(c.name.as_bytes(), name) & ct_eq(c.secret.as_bytes(), secret) {
-            found = Some(c);
+            found = Some(caller);
         }
     }
-    found
+    found.cloned()
 }
 
 /// The user of the auth file with this name.
 pub(crate) fn of_file(name: &str) -> Option<&'static Credential> {
-    get().credentials.iter().find(|c| c.name == name)
+    get().credentials.iter().map(|(c, _)| c).find(|c| c.name == name)
 }
 
-/// Who has this name and password, in the auth file or among `users`.
-pub(crate) fn signed_in(
-    name: &[u8],
-    secret: &[u8],
-    users: impl Fn(&[u8], &[u8]) -> Option<&'static Credential>,
-) -> Option<&'static Credential> {
+/// Who has this name and password, in the auth file or among `accounts`.
+pub(crate) fn signed_in(name: &[u8], secret: &[u8], accounts: &dyn Accounts) -> Option<Arc<Caller>> {
     let native = || {
         let taken = std::str::from_utf8(name).is_ok_and(in_file);
         // (a name of the file is refused in the time any other takes: a name nobody has derives a key as well)
-        users(if taken { b"" } else { name }, secret).filter(|_| !taken)
+        accounts.user(if taken { b"" } else { name }, secret).filter(|_| !taken)
     };
     client_of_file(name, secret).or_else(native)
 }
 
 /// The error for a name and a password that nobody has.
 pub(crate) fn unauthenticated(reason: &str) -> crate::error::EsError {
+    refused_credentials(reason, None)
+}
+
+/// [`unauthenticated`], with why the credentials were not taken.
+pub(crate) fn refused_credentials(reason: &str, why: Option<&str>) -> crate::error::EsError {
     let mut e = crate::error::EsError::new(401, "security_exception", reason);
-    e.extra = vec![(
+    e.extra = why
+        .map(|w| ("additional_unsuccessful_credentials".into(), w.into()))
+        .into_iter()
+        .collect();
+    e.extra.push((
         "header".into(),
         serde_json::json!({"WWW-Authenticate": ["Basic realm=\"security\", charset=\"UTF-8\"", "ApiKey"]}),
-    )];
+    ));
     e
 }
 
-fn client_credential(req: &Request) -> Option<&'static Credential> {
+fn client_credential(req: &Request) -> Option<Arc<Caller>> {
     let h = req.header("authorization")?;
     let (scheme, value) = h.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") && !scheme.eq_ignore_ascii_case("apikey") {
@@ -493,7 +617,7 @@ fn client_credential(req: &Request) -> Option<&'static Credential> {
 /// The role of a user and its password, for clients of the kv module (constant-time over all users).
 pub fn verify(name: &str, secret: &str) -> Option<Role> {
     let mut found = None;
-    for c in &get().credentials {
+    for (c, _) in &get().credentials {
         if ct_eq(c.name.as_bytes(), name.as_bytes()) & ct_eq(c.secret.as_bytes(), secret.as_bytes()) {
             found = Some(c.role);
         }
@@ -503,7 +627,7 @@ pub fn verify(name: &str, secret: &str) -> Option<Role> {
 
 /// Whether the auth file has a user with this name.
 pub(crate) fn in_file(name: &str) -> bool {
-    get().credentials.iter().any(|c| c.name == name)
+    get().credentials.iter().any(|(c, _)| c.name == name)
 }
 
 /// The name and the password of basic authentication.
@@ -524,15 +648,40 @@ pub(crate) fn password_of_cluster(req: &Request) -> Option<(Vec<u8>, Vec<u8>)> {
     basic(req)
 }
 
-/// Decides whether the request may proceed: the credential it came with (`None`: client authentication is off, or
+/// The id and the secret of an API key: `base64(id:secret)`. `None`: it is not one.
+pub(crate) fn api_key(text: &str) -> Option<(String, Vec<u8>)> {
+    let mut id = base64_decode(text.trim())?;
+    let at = id.iter().position(|c| *c == b':')?;
+    let secret = id.split_off(at + 1);
+    id.truncate(at);
+    Some((String::from_utf8(id).ok()?, secret))
+}
+
+/// Who asks with `Authorization: ApiKey` or a scheme that is not known; the error: why it is not taken.
+fn by_key(req: &Request, accounts: &dyn Accounts) -> Result<Arc<Caller>, Option<String>> {
+    let (scheme, value) = req
+        .header("authorization")
+        .and_then(|h| h.split_once(' '))
+        .ok_or(None)?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return Err(Some("oauth2 token: invalid token".into()));
+    }
+    if !scheme.eq_ignore_ascii_case("apikey") {
+        return Err(None);
+    }
+    let of = |why: String| Some(format!("API key: {why}"));
+    let (id, secret) = api_key(value).ok_or_else(|| of("invalid ApiKey value".into()))?;
+    accounts.key(&id, &secret).map_err(of)
+}
+
+/// Decides whether the request may proceed: who it comes from (`None`: client authentication is off, or
 /// a node-to-node request), or the rejection to send. `need` is the role the request needs when that is not
 /// decided by its path (a route of the embedding program).
-/// `users`: finds a user that is not in the auth file by its name and password.
-pub fn check(
+pub(crate) fn check(
     req: &Request,
     need: Option<Role>,
-    users: impl Fn(&[u8], &[u8]) -> Option<&'static Credential>,
-) -> Result<Option<&'static Credential>, Response> {
+    accounts: &dyn Accounts,
+) -> Result<Option<Arc<Caller>>, Response> {
     let path = req.path.trim_start_matches('/');
     let first = path.split('/').next().unwrap_or("");
     if first == "_internal" {
@@ -544,17 +693,23 @@ pub fn check(
     }
     let native = || {
         let (name, secret) = basic(req)?;
-        signed_in(&name, &secret, &users)
+        signed_in(&name, &secret, accounts)
     };
-    let Some(cred) = client_credential(req).or_else(native) else {
-        let reason = if let Some(name) = basic_name(req) {
-            format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
-        } else if req.header("authorization").is_some() {
-            "unable to authenticate: invalid credentials".to_string()
-        } else {
-            format!("missing authentication credentials for REST request [{}]", req.path)
-        };
-        return Err(security_error(401, &reason));
+    let cred = match client_credential(req).or_else(native) {
+        Some(c) => c,
+        None => by_key(req, accounts).map_err(|why| {
+            let reason = if let Some(name) = basic_name(req) {
+                format!("unable to authenticate user [{name}] for REST request [{}]", req.path)
+            } else if why.is_some() {
+                "unable to authenticate with provided credentials and anonymous access is not allowed for this request"
+                    .to_string()
+            } else if req.header("authorization").is_some() {
+                "unable to authenticate: invalid credentials".to_string()
+            } else {
+                format!("missing authentication credentials for REST request [{}]", req.path)
+            };
+            unauthorized(&reason, why.as_deref())
+        })?,
     };
     // what a credential with roles on indices may do is decided where the names are known (`scope::gate`)
     let by_index = need.is_none() && cred.limited() && first != "_prometheus";

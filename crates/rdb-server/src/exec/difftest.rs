@@ -282,7 +282,8 @@ fn check_seg(
         let m = Matches::new(vec![&*c], st).expect("matches");
         for _ in 0..2 {
             let from = r.below(rows as u64 + 1) as u32;
-            let need = r.below(20) as usize;
+            // (who only counts asks for no row)
+            let need = if r.pct(40) { 0 } else { r.below(20) as usize };
             let count = match r.below(3) {
                 0 => Count::Skip,
                 1 => Count::Upto(r.below(n + 2)),
@@ -323,7 +324,8 @@ fn check_seg(
         let m = window::Matches::new(vec![&*c], st).expect("matches");
         for _ in 0..3 {
             let from = r.below(rows as u64 + 1) as u32;
-            let need = r.below(20) as usize;
+            // (who only counts asks for no row)
+            let need = if r.pct(40) { 0 } else { r.below(20) as usize };
             let (count, limit) = match r.below(3) {
                 0 => (window::Count::Skip, None),
                 1 => (window::Count::Exact, None),

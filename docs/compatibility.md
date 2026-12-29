@@ -29,6 +29,7 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | `Accept: application/vnd.elasticsearch+json;compatible-with=N` → same content-type in the response | yes |
 | content-type of a JSON answer from `format=json` or the JSON type of `Accept` with its parameters (`charset`, `pretty`, `compatible-with`); `_cat` tables as JSON when `Accept` asks for JSON | yes; YAML, CBOR and Smile answers are JSON |
 | `Accept` / `Content-Type` checked as Elasticsearch checks them: 400 `media_type_header_exception` for an empty or unparsable value and for compatible versions other than 8 and 9 or that do not agree; 406 for a body without a type Elasticsearch reads | yes, for the API (not for the routes of an embedding program); `compatible-with=x` is a 400 here, Elasticsearch closes the connection |
+| `typed_keys` of `_search`, `_msearch`, the template searches and `_security/_query/api_key` (names such as `sterms#colors`, which the Java client asks for) | yes; compared with Elasticsearch for every kind of aggregation and suggester here |
 | `GET /` and `HEAD /` with version 9.5.7, `lucene_version`, `minimum_*_compatibility_version` | yes |
 | body limit (`--http-max-body`, default 100 MB) → 413; request line 16 KiB → 414; headers 64 KiB → 431 | yes |
 | slow clients: headers within 30 s, body at ≥ 16 KiB/s → 408 | yes (Elasticsearch has no such limit) |
@@ -38,12 +39,13 @@ with `icu_analyzer`, `smartcn`, `kuromoji`, `nori` and `thai`.
 | HTTPS (TLS 1.2, 1.3), client certificates, reload of renewed files | optional ([security.md](security.md#tls)); `xpack.security.http.ssl.*` settings do not exist, see the flags there |
 | authentication: `Authorization: Basic` / `ApiKey`, roles none / monitor / read / write / admin, everywhere or on index patterns → 401 / 403 `security_exception` | optional, off by default ([security.md](security.md)) |
 | `GET /_health/live`, `GET /_health/ready` (not in ES) | probes, always open |
-| requests to a node of a cluster that has just started | wait until the node has the state the cluster agreed on, 30 s at most, then 503 `cluster_block_exception`; `GET /`, `/_health/*` and `/_prometheus/metrics` are answered at once. (ES opens its port only then) |
+| requests to a node of a cluster that has just started | wait until the node has the state the cluster agreed on, 30 s at most, then 503 `cluster_block_exception`; `GET /`, `/_health/*`, `/_prometheus/metrics` and the page `/_dashboard`, which then says so, are answered at once. (ES opens its port only then) |
 | `filter_path` (includes, `-excludes`, `*`, `**`) | yes |
 | `pretty` | yes: JSON answers are laid out as Elasticsearch does |
 | `error_trace`, `human` | ignored (same response) |
 | JSON key order | as in ES (inserted in ES order), except `_source` — it is returned byte-for-byte as loaded |
 | `/_prometheus/metrics` (not in ES) | process metrics |
+| `/_dashboard` (not in ES) | a page for the browser: how the server or the cluster is doing, its nodes, indices and the load of the shards ([ADR-0047](adr/0047-dashboard.md)) |
 
 ## Errors
 
@@ -79,7 +81,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `PUT /{index}` (settings, mappings, aliases), `DELETE`, `HEAD`, `GET /{index}` | yes; index auto-creation on write; `DELETE` needs explicit names unless `RYNTAR_DESTRUCTIVE_REQUIRES_NAME=false` |
 | `GET/PUT /{index}/_mapping`, `GET/PUT /{index}/_settings` | yes; `flat_settings` here, for `GET /{index}`, the templates, `_cluster/state` and `_nodes`; `preserve_existing` of `PUT` (settings: `refresh_interval`, `max_result_window`, `number_of_replicas`, etc.) |
 | `_bulk` (index / create / update / delete, per-item errors, `refresh`), `/{index}/_bulk` | yes |
-| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless") |
+| `_doc` (PUT/POST/GET/HEAD/DELETE), `_create`, `_update` (`doc`, `doc_as_upsert`, `upsert`, `detect_noop`, `_source`, `if_seq_no`, `if_primary_term`, `retry_on_conflict`), `_source` | yes, including `script` in update (see "Painless"); a wrong body of an update refuses the whole `_bulk`, as in ES |
 | `_refresh`, `_forcemerge` with `max_num_segments`, `only_expunge_deletes` or neither, which leaves as many segments as the merge policy wants (`wait_for_completion=false` returns a task) | yes |
 | `_aliases` (add / remove / remove_index, atomic), `/{index}/_alias/{name}`, `GET _alias` | yes, with filters and `routing` / `index_routing` / `search_routing` |
 | custom `routing` | a document with a routing lives on the shard of its routing (Elasticsearch's murmur3 placement); `GET` / `_update` / `DELETE` take `routing`; a search `routing` (or an alias's `search_routing`) searches only the shards it leads to (`scripts/compat/dfs.txt`). Indices made by versions before 2026-12-04 place every document by `_id` and refuse search routing over several shards |
@@ -106,7 +108,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
-| parts this server does not have, asked what there is of them: `GET _transform`, `_enrich/policy`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
+| parts this server does not have, asked what there is of them: `GET _transform`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
@@ -306,7 +308,7 @@ Search: `from`, `size`, `sort` (field asc/desc, `missing`, `mode` min / max / su
 `_shard_doc` (added to every sort of a search in a point in time), `_score` (alone and descending it is no sort: the
 hits have scores and no sort values), `_geo_distance` with `unit` / `mode` / `distance_type` / `ignore_unmapped`, `_script` of
 type number or string, multiple keys),
-`_source` (true/false/includes/excludes; masks reach into arrays of objects), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
+`_source` (true/false/includes/excludes; masks reach into arrays of objects; a `*` in includes stands for part of one name, `**` for any names, and with a `*` in excludes, in nested hits, in updates and beside `fields` a `*` goes over dots, all as in ES), `track_total_hits` (bool/number), `track_scores`, `search_after` (values of another JSON type are converted to the
 sort field's type),
 `post_filter`, `highlight` (unified: `fields`, at most 4096 of them, `pre_tags`/`post_tags`, `tags_schema`, `encoder`, `fragment_size`,
 `number_of_fragments`, `no_match_size`, `order`, `highlight_query`, `require_field_match`, `max_analyzed_offset` and the index setting of
@@ -692,7 +694,7 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
@@ -709,16 +711,65 @@ zone names, optional parts and `TAI64N`; a text without a year is in this one. S
 errors, and in this: a bad `dissect` pattern or `script` configuration is a 400, where Elasticsearch answers with 500;
 `sort` takes values of mixed types; the keys of a printed object are in the order of the document.
 
-Not implemented (a pipeline that uses one is refused): `geoip`, `user_agent`, `redact`, `enrich`,
-`inference`, `attachment`, `circle`, `geo_grid`, `cef`, `set_security_user`. Processors may be nested 100 deep, called
-pipelines included.
+### user_agent
+
+All options. The expressions are those of uap-core that Elasticsearch 9.5.7 has, with the newer crawlers it knows. 48,410
+agents (the test files of uap-core, changed ones, and names of bots) were compared with Elasticsearch, the type of the
+device included: no difference. `regex_file` names a file in `ingest-user-agent` of the configuration directory
+(`--path-conf`), at most 5 MiB; it may be added or changed while the server runs. An expression with a lookaround, a back
+reference or a possessive quantifier is refused, and of YAML such a file may have lists of `key: value` with values on one line.
+
+### geoip and ip_location
+
+All options, for databases of MaxMind (`-City`, `-Country`, `-ASN`, `-Anonymous-IP`, `-Connection-Type`, `-Domain`,
+`-Enterprise`, `-ISP`) and, in `ip_location`, of ipinfo.io. **The server has no database and downloads none**: put `.mmdb` files
+into `ingest-geoip` of the configuration directory, or into the directory `--geoip-dir` / `RYNTAR_GEOIP_DIR` names, on
+every node that takes writes. A file that is added, changed or removed is noticed with the next document; replace one by renaming a
+new file over it. Without the file a document gets the tag `_geoip_database_unavailable_<file>` as in Elasticsearch, and
+`download_database_on_pipeline_creation` changes nothing.
+
+`GET _ingest/geoip/stats` answers as an Elasticsearch whose downloader is off, for the node that is asked;
+`GET _ingest/ip_location/database` lists the files; `PUT` there is refused, as nothing is downloaded. Some 18,400
+documents were compared through 37 databases (the test files of MaxMind, and own ones for ipinfo). Different: the words of the errors
+about damaged files, and a file whose search tree is longer than the file is refused as a whole.
+
+### enrich
+
+`_enrich/policy` (`PUT`, `GET`, `DELETE`, `POST .../_execute` with `wait_for_completion`), `_enrich/_stats`, and the processor with
+all options. Policies are of the type `match`, `range` or `geo_match`, with a `query`. A run writes an index
+`.enrich-<policy>-<time>`, which takes the place of the last one at once; that one is deleted. The alias `.enrich-<policy>` leads to it.
+In a cluster the policies are in the cluster state, every data node gets a copy of the index, and any node can run the pipeline.
+A policy that a pipeline names cannot be deleted. Values of a bulk request are looked up 256 at once, and
+what was found stays in a cache of 16 MiB per process until the policy runs again.
+
+Some 3,800 definitions, runs and lookups were compared with Elasticsearch 9.5.7. What is left differs in the wording of
+errors, and in this:
+
+* A run reads the source indices one after another by their names, and each shard by itself. So the first matches are those
+  Elasticsearch gives, unless it merged the segments of a source in another order.
+* Elasticsearch remembers a lookup without its `shape_relation` and `orientation`: a second processor with another one gets
+  the answer of the first until the policy runs again. Here each is asked for itself.
+* A null in a list to match is an error 500 in both; which of its two texts Elasticsearch gives changes from call to call.
+* A policy whose `indices` is an empty text is 404, not 403.
+
+### redact
+
+All options; the patterns are those of `grok`. Elasticsearch needs a paid licence for it, so it follows the public
+documentation and **was not compared** with a running one; the errors of its configuration were (585 cases; the words
+about a bad regular expression differ). `skip_if_unlicensed` is accepted and changes nothing: there is no licence to miss
+here. Where matches overlap or touch they become one, with the name of the longest. A pattern without a name
+(`%{IP}` instead of `%{IP:CLIENT}`) is an error for a document in which it finds something.
+
+Not implemented (a pipeline that uses one is refused): `inference`, `attachment`, `circle`, `geo_grid`, `cef`,
+`set_security_user`. Processors may be nested 100 deep, called pipelines included.
 
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here. making a `_transform`; `_security/api_key` and the other parts
-of `_security` not named in `security.md`; `_ml/*` and making an `_inference` endpoint (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
-ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Also not served: the `plain` and `fvh`
+Basic licence, have no endpoint here. making a `_transform`; the parts of `_security` not
+named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` and making an `_inference` endpoint (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Bodies in YAML, CBOR and SMILE are
+refused: JSON only. Also not served: the `plain` and `fvh`
 highlighters, the Cartesian `point` type, the `semantic_text` and `passthrough` types, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
 

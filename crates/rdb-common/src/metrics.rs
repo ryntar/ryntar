@@ -178,6 +178,10 @@ metrics! {
         Gauge memory_used_bytes "Tracked memory in use",
         Gauge memory_limit_bytes "Configured memory limit",
         Counter segments_written_total "Segments written",
+        Counter documents_written_total "Documents written or deleted on primary shards",
+        Counter http_rejected_total "Requests refused because the queue was full",
+        Gauge http_running "Requests being executed",
+        Gauge http_waiting "Requests waiting for their turn",
         Counter checksum_failures_total "Checksum mismatches detected",
     }
 }

@@ -205,10 +205,18 @@ impl Clause for TextTermLeaf {
     }
 }
 
-/// How many rows that are not in `deletes` have all the terms. The rows of the rarest are bits, of one part of the
-/// segment after another; a term that is not much more frequent gives its bits too, a more frequent one is looked up.
+/// How many rows that are not in `deletes` have all the terms. The rows of the rarest are taken from one part of the
+/// segment after another; which of them another term has is told by marks of all its rows in the part, or, where it is far
+/// more frequent, by looking each up.
 pub(crate) fn count_all(mut terms: Vec<&TermDocs>, deletes: Option<&RoaringBitmap>, rows: u32) -> EsResult<u64> {
-    const ROWS: u32 = 1 << 17;
+    const ROWS: usize = 1 << 16;
+    /// how a term is asked
+    enum Ask {
+        /// a byte per row (the frequent ones: many rows are near each other)
+        Bytes,
+        Bits,
+        LookUp,
+    }
     terms.sort_by_key(|t| t.df());
     let Some((lead, others)) = terms.split_first() else {
         return Ok(0);
@@ -216,39 +224,57 @@ pub(crate) fn count_all(mut terms: Vec<&TermDocs>, deletes: Option<&RoaringBitma
     let mut c = lead.cursor()?;
     let mut others = others
         .iter()
-        .map(|t| Ok((t.cursor()?, t.df() / 8 < lead.df())))
+        .map(|t| {
+            let ask = match t.df() {
+                df if df / 16 >= lead.df() => Ask::LookUp,
+                df if df > u64::from(rows) / 64 => Ask::Bytes,
+                _ => Ask::Bits,
+            };
+            Ok((t.cursor()?, ask))
+        })
         .collect::<EsResult<Vec<_>>>()?;
-    let (mut words, mut bits) = (vec![0u64; (ROWS / 64) as usize], vec![0u64; (ROWS / 64) as usize]);
+    fn keep(rows: &mut [u32], mut has: impl FnMut(u32) -> bool) -> usize {
+        let mut n = 0;
+        for i in 0..rows.len() {
+            let d = rows[i];
+            rows[n] = d;
+            n += usize::from(has(d));
+        }
+        n
+    }
+    let (mut found, mut bits) = (vec![0u32; ROWS], [0u64; ROWS / 64]);
+    let mut bytes = Box::new([0u8; ROWS]);
     let mut n = 0;
     while c.doc() < rows {
         crate::util::paced(1024);
-        let lo = c.doc() & !(ROWS - 1);
-        let hi = lo.saturating_add(ROWS).min(rows);
-        words.fill(0);
-        c.set_bits(lo, hi, &mut words);
-        for (o, near) in &mut others {
-            if *near {
-                bits.fill(0);
-                o.advance(lo);
-                o.set_bits(lo, hi, &mut bits);
-                words.iter_mut().zip(&bits).for_each(|(w, b)| *w &= b);
-                continue;
-            }
-            for (i, w) in words.iter_mut().enumerate().filter(|(_, w)| **w != 0) {
-                let mut left = *w;
-                while left != 0 {
-                    let row = lo + i as u32 * 64 + left.trailing_zeros();
-                    if o.advance(row) != row {
-                        *w &= !left.isolate_lowest_one();
-                    }
-                    left &= left - 1;
+        let lo = c.doc() - c.doc() % ROWS as u32;
+        let hi = lo.saturating_add(ROWS as u32).min(rows);
+        let mut k = c.docs_before(hi, &mut found);
+        for (o, ask) in &mut others {
+            let of = &mut found[..k];
+            let Some(&first) = of.first() else {
+                break;
+            };
+            k = match ask {
+                Ask::LookUp => keep(of, |d| o.advance_docs(d) == d),
+                Ask::Bytes => {
+                    bytes.fill(0);
+                    o.advance_docs(first);
+                    o.set_bytes(hi, &mut bytes);
+                    keep(of, |d| bytes[d as usize % ROWS] != 0)
                 }
-            }
+                Ask::Bits => {
+                    bits.fill(0);
+                    o.advance_docs(first);
+                    o.set_bits(lo, hi, &mut bits);
+                    keep(of, |d| bits[d as usize % ROWS / 64] >> (d % 64) & 1 != 0)
+                }
+            };
         }
-        for d in deletes.iter().flat_map(|d| d.range(lo..hi)) {
-            words[((d - lo) / 64) as usize] &= !(1 << (d % 64));
+        if let Some(gone) = deletes {
+            k = keep(&mut found[..k], |d| !gone.contains(d));
         }
-        n += words.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
+        n += k as u64;
     }
     c.status()?;
     others.iter().try_for_each(|(o, _)| o.status())?;

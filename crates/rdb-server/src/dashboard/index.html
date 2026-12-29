@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ryntar</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23257de0'/%3E%3Cpath d='M8 21l5-7 4 4 7-9' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="_dashboard/app.css">
+<script src="_dashboard/app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <div class="wrap">
+    <strong class="brand">ryntar</strong>
+    <span id="cluster" class="soft"></span>
+    <span id="live" class="live" role="status"></span>
+    <div id="theme" class="segments" role="group" aria-label="Appearance"></div>
+  </div>
+</header>
+<main class="wrap" id="main" hidden>
+  <section class="hero">
+    <div id="mark" class="mark" aria-hidden="true"></div>
+    <div>
+      <h1 id="headline"></h1>
+      <p id="summary" class="soft"></p>
+    </div>
+  </section>
+  <ul id="issues" class="issues"></ul>
+
+  <section aria-labelledby="h-activity">
+    <div class="head">
+      <h2 id="h-activity">Activity</h2>
+      <div class="tools">
+        <select id="node" aria-label="Node" hidden></select>
+        <div id="form" class="segments" role="group" aria-label="Show as"></div>
+        <div id="range" class="segments" role="group" aria-label="Time"></div>
+      </div>
+    </div>
+    <div id="charts" class="charts"></div>
+    <div id="numbers" class="card scroll" tabindex="0" hidden></div>
+  </section>
+
+  <section aria-labelledby="h-nodes">
+    <div class="head"><h2 id="h-nodes">Nodes</h2></div>
+    <div id="nodes" class="nodes"></div>
+  </section>
+
+  <section aria-labelledby="h-data">
+    <div class="head">
+      <h2 id="h-data">Data</h2>
+      <div class="tools">
+        <input id="find" type="search" placeholder="Find an index" aria-label="Find an index" autocomplete="off" spellcheck="false">
+        <div id="view" class="segments" role="group" aria-label="List"></div>
+      </div>
+    </div>
+    <div class="card scroll" tabindex="0" role="region" aria-labelledby="h-data"><table id="table"></table></div>
+    <p id="more" class="soft foot"></p>
+  </section>
+</main>
+<div id="wait" class="wait"><p id="waiting">Asking the server…</p></div>
+<div id="tip" class="tip" hidden></div>
+<noscript><p class="wait">This page needs JavaScript. The same numbers are at <code>/_nodes/stats</code>, <code>/_cat/shards</code> and <code>/_prometheus/metrics</code>.</p></noscript>
+</body>
+</html>
