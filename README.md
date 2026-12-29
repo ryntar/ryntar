@@ -4,7 +4,7 @@
 
 # Ryntar
 
-**Elasticsearch-compatible search server in Rust: 4.7× lower median latency in Rally tests, a third of the memory.**
+**Elasticsearch-compatible search server in Rust: about twice as fast in text search, a third of the memory.**
 
 [**Website**](https://ryntar.com/) · [**Documentation**](https://ryntar.com/docs/) · [**Benchmarks**](https://ryntar.com/benchmarks/) · [**Live demo**](https://ryntar.com/demo/)
 
@@ -17,7 +17,8 @@
 Ryntar is an open-source search and analytics server. It speaks the Elasticsearch 9 REST API, so you keep your
 clients and queries and change only the address.
 
-- **Fast.** 4.7× lower median latency than Elasticsearch 9.5.7 over 144 operations.
+- **Fast.** [On a 16 vCPU Linux server](https://github.com/ryntar/bench/tree/develop/external/servertest-2026-12-28) text queries run
+  1.95× as fast as in Elasticsearch 9.5.7 and those of ClickBench 1.69×, in the geometric mean.
 - **Small.** 6 MB of memory when idle, 318 MB against 907 MB after loading 500,000 documents, runs from 256 MB. One binary, no JVM, a 45 MB Docker image.
 - **Capable.** Full text, aggregations, geo, vectors, ES|QL, snapshots, clusters with replicas.
 - **More than search.** Optional [Redis protocol](https://ryntar.com/docs/redis/) and
@@ -56,7 +57,8 @@ More ways to run it: [Docker](https://ryntar.com/docs/docker/) ·
   <img src="docs/img/latency-light.svg" alt="Median latency by type of query, Ryntar against Elasticsearch" width="820">
 </picture>
 
-Seven Rally tracks, both engines on the same machine with 4 GB of memory each, 21 December 2026. Of 157 operations,
+Seven Rally tracks, version 1.3.0, both engines on the same Mac mini with 4 GB of memory each, 21 December 2026: 4.7× lower
+median latency, the geometric mean of 144 operations. Of all 157,
 141 are no worse than Elasticsearch in p50, p90 and throughput, 5 are worse and 11 cannot be compared. The main loss
 is nested queries: 20.5 ms against 18.7 ms.
 

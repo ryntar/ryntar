@@ -569,6 +569,104 @@ fn adding_to_a_state_is_planned() {
     }
 }
 
+/// A script that groups, which adds a value to what its state has for a key, has a short way for the keys that are there.
+#[test]
+fn grouping_in_a_state_is_planned() {
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = crate::oracle::server();
+    let map = r#"{"mappings":{"properties":{"l":{"type":"long"},"f":{"type":"double"},"k":{"type":"keyword"},"d":{"type":"date"}}}}"#;
+    good(&s, "PUT /g", map);
+    for i in 0..80 {
+        let mut doc = json!({"l": i % 4 - 1, "f": (i % 3) as f64 - 0.5, "k": format!("é{}", i % 5), "d": i % 2});
+        if i % 40 == 39 {
+            doc = json!({"k": "", "f": -0.0, "d": 1});
+        }
+        good(&s, "POST /g/_doc", &doc.to_string());
+    }
+    good(&s, "POST /g/_refresh", "");
+    let ask = |state: &str, map: &str, all: bool| {
+        let of = json!({"init_script": format!("state.x = {state}"), "map_script": map, "params": {"p": "q"},
+            "combine_script": "return state.x",
+            "reduce_script": "def r = []; for (x in states) { for (e in x.entrySet()) { r.add([e.getKey(), e.getValue()]) } } return r"});
+        let query = match all {
+            true => json!({"match_all": {}}),
+            false => json!({"exists": {"field": "l"}}),
+        };
+        let q = json!({"size": 0, "query": query, "aggs": {"m": {"scripted_metric": of},
+            "t": {"terms": {"field": "k"}, "aggs": {"m": {"scripted_metric": of}}}}});
+        let (_, mut r) = call(&s, "POST /g/_search", &q.to_string());
+        r["took"] = J::Null;
+        r
+    };
+    let keys = [
+        "String k = String.valueOf(doc['l'].value);",
+        "String k = doc['k'].value;",
+        "def k = doc['l'].value;",
+        "long k = doc['l'].value * 2;",
+        "String k = doc['l'].value + ' ' + doc['k'].value;",
+        "def n = doc['k'].value; String k = params.p + n + 1;",
+        "def k = doc['l'].size() == 0 ? null : doc['l'].value;",
+        "def k = doc['f'].value;",
+        "String k = '' + doc['f'].value;",
+        "String k = String.valueOf(doc['d'].value);",
+        "String k = String.valueOf(doc['l'].value > 0);",
+    ];
+    let ways = [
+        "Set s = state.x.get(k); if (s == null) { s = new HashSet(); state.x.put(k, s); } s.add(V)",
+        "def s = state.x[k]; if (s == null) { s = []; state.x[k] = s; } s.add(V)",
+        "Map m = state.x; List s = m.get(k); if (s == null) { s = new ArrayList(); m.put(k, s); } s.add(V)",
+        "HashSet s = state.x.get(k); if (s == null) { s = new HashSet(); state.x.put(k, s); } s.add(V)",
+        "if (!state.x.containsKey(k)) { state.x.put(k, new TreeSet()); } state.x.get(k).add(V)",
+        "if (state.x.containsKey(k) == false) { state.x[k] = new HashSet() } state.x[k].add(V)",
+        "state.x.computeIfAbsent(k, x -> new HashSet()).add(V)",
+        // (some that are not the same though they look like it)
+        "Set s = state.x.get(k); if (s == null) { s = new HashSet(); state.x.put(k, s); } else { s = new HashSet() } s.add(V)",
+        "def s = state.x.get(k); def z = 1 / doc['l'].value; if (s == null) { s = []; state.x.put(k, s); } s.add(V)",
+        "TreeSet s = state.x.get(k); if (s == null) { state.x.put(k, new HashSet()); return } s.add(V)",
+        "if (!state.x.containsKey(k)) { state.x.put(k, 5) } state.x.get(k).add(V)",
+        "if (!state.x.containsKey(k)) { state.x.put(k, []) } state.x.get('é1').add(V)",
+        "state.x.computeIfAbsent(k, () -> new HashSet()).add(V)",
+    ];
+    let (mut wrong, mut short) = (Vec::new(), 0);
+    for state in [
+        "new HashMap()",
+        "new TreeMap()",
+        "['é1': [], '1': new HashSet()]",
+        "Collections.emptyMap()",
+    ] {
+        for (i, key) in keys.iter().enumerate() {
+            for (j, way) in ways.iter().enumerate() {
+                let value = ["doc['l'].value", "doc['k'].value", "doc['l'].size()"][(i + j) % 3];
+                let one = format!("{key} {}", way.replace('V', value));
+                for all in [false, true] {
+                    let before = crate::scriptdoc::PLANNED.load(Relaxed);
+                    let is = ask(state, &one, all);
+                    let planned = crate::scriptdoc::PLANNED.load(Relaxed) > before;
+                    crate::scriptdoc::NO_PLANS.store(true, Relaxed);
+                    let want = ask(state, &one, all);
+                    crate::scriptdoc::NO_PLANS.store(false, Relaxed);
+                    short += planned as usize;
+                    if is != want {
+                        wrong.push(format!("{state} {one}\n  plan {is}\n  run  {want}"));
+                    }
+                    // (every way but the last ones, for the keys a plan can make: not of a sum of two values of no known type)
+                    if !all && state == "new HashMap()" && j < 7 && j != 5 && ![5, 8, 9].contains(&i) {
+                        assert!(planned, "{one}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(5)].join("\n")
+    );
+    assert!(short > 200, "{short}");
+}
+
 /// The short way a script takes ([`crate::painless::plan`]) gives what the interpreter gives: values, types and errors.
 #[test]
 fn plans_give_what_the_interpreter_gives() {
