@@ -179,21 +179,16 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
     for (k, v) in o {
         match (name, k.as_str()) {
             ("_source", "enabled") => {
-                if !flag(v)? {
-                    return Err(EsError::unsupported(
-                        "[_source.enabled: false]: the source of every document is kept",
-                    ));
+                flag(v)?;
+                if o.contains_key("mode") {
+                    return Err(parsing("Cannot set both [mode] and [enabled] parameters".into()));
                 }
             }
-            ("_source", "includes" | "excludes") => match v.as_array() {
-                Some(a) if a.is_empty() => {}
-                Some(_) => {
-                    return Err(EsError::unsupported(format!(
-                        "[_source.{k}] of a mapping: the source is kept whole (a search can leave fields out of its answer)"
-                    )))
+            ("_source", "includes" | "excludes") => {
+                if !v.is_array() {
+                    return Err(illegal(format!("[{name}.{k}] must be a list of names, got [{}]", java(v))));
                 }
-                None => return Err(illegal(format!("[{name}.{k}] must be a list of names, got [{}]", java(v)))),
-            },
+            }
             ("_source", "mode") => {
                 let known = ["disabled", "stored", "synthetic"];
                 if !v.as_str().is_some_and(|m| known.contains(&m.to_lowercase().as_str())) {
@@ -201,11 +196,7 @@ fn metadata(name: &str, v: &J) -> EsResult<()> {
                 }
             }
             ("_routing", "required") => {
-                if flag(v)? {
-                    return Err(EsError::unsupported(
-                        "[_routing.required: true]: documents without a routing would be taken",
-                    ));
-                }
+                flag(v)?;
             }
             ("_field_names", "enabled") => {
                 return Err(parsing(
@@ -346,11 +337,6 @@ pub(crate) fn settings(raw: &J) -> EsResult<()> {
         let is = |x: &str| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(x));
         match k.strip_prefix("index.").unwrap_or(k) {
             "mode" if is("logsdb") => return Err(EsError::unsupported("[index.mode: logsdb]")),
-            "mapping.source.mode" if is("disabled") => {
-                return Err(EsError::unsupported(
-                    "[index.mapping.source.mode: disabled]: the source of every document is kept",
-                ))
-            }
             _ => {}
         }
     }
@@ -369,11 +355,6 @@ mod tests {
     #[test]
     fn what_is_not_carried_out_is_refused() {
         for m in [
-            json!({"_source": {"enabled": false}}),
-            json!({"_source": {"enabled": "false"}}),
-            json!({"_source": {"includes": ["a"]}}),
-            json!({"_source": {"excludes": ["secret"]}}),
-            json!({"_routing": {"required": true}}),
             json!({"enabled": false}),
             json!({"subobjects": false}),
             json!({"properties": {"o": {"properties": {"a": {"type": "keyword", "script": "emit('x')"}}}}}),
@@ -385,11 +366,7 @@ mod tests {
                 e.reason
             );
         }
-        for s in [
-            json!({"index": {"mode": "logsdb"}}),
-            json!({"index.mapping.source.mode": "disabled"}),
-            json!({"mode": "LOGSDB"}),
-        ] {
+        for s in [json!({"index": {"mode": "logsdb"}}), json!({"mode": "LOGSDB"})] {
             assert!(settings(&s).is_err(), "{s}");
         }
         settings(&json!({"index": {"mode": "standard", "mapping.source.mode": "synthetic"}})).unwrap();
@@ -398,7 +375,12 @@ mod tests {
     #[test]
     fn defaults_are_taken() {
         for m in [
-            json!({"_source": {"enabled": true, "includes": [], "excludes": [], "mode": "synthetic"}}),
+            json!({"_source": {"includes": [], "excludes": [], "mode": "synthetic"}}),
+            json!({"_source": {"enabled": false}}),
+            json!({"_source": {"enabled": "false"}}),
+            json!({"_source": {"includes": ["a"]}}),
+            json!({"_source": {"excludes": ["secret"]}}),
+            json!({"_routing": {"required": true}}),
             json!({"_source": {}, "_routing": {"required": false}, "_field_names": {}, "enabled": "true", "subobjects": true}),
             json!({"_data_stream_timestamp": {"enabled": true}}),
             json!({"properties": {"o": {"subobjects": false, "properties": {}}, "x": {"type": "of a later version", "y": 1}}}),

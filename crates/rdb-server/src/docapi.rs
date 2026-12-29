@@ -360,7 +360,7 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
 pub fn error_of(status: u16, v: &J) -> EsError {
     let e = &v["error"];
     let cause = e["root_cause"].get(0).unwrap_or(e);
-    EsError::new(
+    let mut out = EsError::new(
         status,
         cause["type"].as_str().or(e["type"].as_str()).unwrap_or("exception"),
         cause["reason"]
@@ -368,7 +368,11 @@ pub fn error_of(status: u16, v: &J) -> EsError {
             .or(e["reason"].as_str())
             .unwrap_or("request failed")
             .to_string(),
-    )
+    );
+    if out.typ == "routing_missing_exception" {
+        out.extra.push(("index".into(), cause["index"].clone()));
+    }
+    out
 }
 
 /// `GET|POST /_validate/query`, `/{index}/_validate/query`.
@@ -865,6 +869,11 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
             walk("", p, &mut all);
         }
         let mut found = Map::new();
+        for name in ["_routing", "_source"] {
+            if let Some(def) = m.get(name).filter(|_| wanted(name)) {
+                found.insert(name.into(), json!({"full_name": name, "mapping": {name: def}}));
+            }
+        }
         for (full, name, def) in all {
             // objects are not fields: only their leaves are reported
             if wanted(&full)
@@ -1177,6 +1186,14 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         .next()
         .ok_or_else(|| EsError::index_not_found(index))?;
     // the document: stored, or an artificial one given in the request
+    let kept = idx.mapping();
+    let mut apart: Vec<&str> = (kept.fields.values())
+        .filter(|f| f.is_stored() && kept.source.hides(&f.source_path))
+        .map(|f| f.path.as_str())
+        .collect();
+    if !apart.is_empty() {
+        apart.push("_source");
+    }
     let (source, version, found_id) = match (id, body.get("doc")) {
         (_, Some(doc)) => (doc.clone(), None, id.map(String::from)),
         (Some(id), None) => {
@@ -1193,6 +1210,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
                         let of_body = || body.get(k).map(listed).filter(|_| *k == "routing");
                         Some((k.to_string(), req.param(k).map(String::from).or_else(of_body)?))
                     })
+                    .chain((!apart.is_empty()).then(|| ("stored_fields".to_string(), apart.join(","))))
                     .collect(),
                 &J::Null,
             );
@@ -1204,7 +1222,15 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             if status >= 400 {
                 return Err(error_of(status, &d));
             }
-            (d["_source"].clone(), d["_version"].as_u64(), Some(id.to_string()))
+            // (what the mapping leaves out of the source is still there of fields with `store: true`)
+            let mut source = d["_source"].clone();
+            for (path, values) in d["fields"].as_object().into_iter().flatten() {
+                if !source.is_object() {
+                    source = json!({});
+                }
+                source[path] = values.clone();
+            }
+            (source, d["_version"].as_u64(), Some(id.to_string()))
         }
         (None, None) => {
             return Err(EsError::new(

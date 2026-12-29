@@ -5969,7 +5969,15 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
         return Err(EsError::new(500, "exception", "not a top_hits"));
     };
     let (row, score) = (hit.row, hit.score);
-    let raw = st.seg.source(row)?;
+    let whole = st.seg.source(row)?;
+    let raw = st.seg.seen_of(&whole)?;
+    let kept = &ctx.mapping.source;
+    kept.check_filter(source, &ctx.index.name)?;
+    let source = if kept.is_there() {
+        source
+    } else {
+        &crate::search::SourceFilter::None
+    };
     crate::memgov::take(raw.len(), "<agg>");
     let nested_level = st.seg.child.is_some();
     let (id, nested, src) = if nested_level {
@@ -6014,7 +6022,11 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
                 analyzers: &ctx.index.analyzers,
                 index: &ctx.index.name,
             };
-            out.read(&reader, &doc, &m.docvalue_fields, &m.fields, None)?;
+            let behind = match (kept.is_whole(), m.docvalue_fields.is_empty()) {
+                (false, false) => Some(crate::util::read_back(&whole, "the source of a document")?),
+                _ => None,
+            };
+            out.read(&reader, &doc, behind.as_ref(), &m.docvalue_fields, &m.fields, None)?;
             if let Some(names) = st.seg.ignored.get(&row) {
                 out.read_ignored(ctx.mapping, &doc, names, &m.fields);
             }

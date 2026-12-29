@@ -1008,8 +1008,8 @@ fn a_verbose_simulation_tells_of_each_processor() {
 #[test]
 fn a_mapping_that_is_not_carried_out_is_refused_everywhere() {
     let s = S::new();
-    let m = json!({"mappings": {"_source": {"excludes": ["secret"]}}});
-    let why = "not supported by this server: [_source.excludes]";
+    let m = json!({"mappings": {"enabled": false}});
+    let why = "not supported by this server";
     s.ok("PUT", "/logs-1", json!({"aliases": {"logs": {"is_write_index": true}}}));
     for (method, path, body) in [
         ("PUT", "/new", m.clone()),
@@ -1047,9 +1047,9 @@ fn a_mapping_that_is_not_carried_out_is_refused_everywhere() {
 #[test]
 fn old_templates_can_be_put_right_one_by_one() {
     use crate::templates::{Kind, Templates};
-    let c = json!({"template": {"mappings": {"_source": {"excludes": ["s"]}}}});
+    let c = json!({"template": {"mappings": {"enabled": false}}});
     let t = json!({"index_patterns": ["n*"], "composed_of": ["c"],
-        "template": {"mappings": {"_routing": {"required": true}}}});
+        "template": {"mappings": {"subobjects": false}}});
     let mut old = Templates::default();
     old.put(Kind::Component, "c", Arc::new(c.clone()), false).unwrap();
     old.put(Kind::Index, "t", Arc::new(t.clone()), false).unwrap();

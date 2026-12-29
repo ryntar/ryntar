@@ -1497,6 +1497,7 @@ pub struct Seg {
     keep: std::sync::atomic::AtomicBool,
     storage: Arc<dyn Storage>,
     cache: Arc<BlockCache>,
+    mapping: SharedMapping,
 }
 
 /// Raised when a file is added to a segment that is already published (a text index built on first use), so
@@ -1987,7 +1988,22 @@ impl Seg {
         }
     }
 
-    /// `_source` of a row (raw JSON bytes).
+    /// What the mapping lets be seen of the source of a row; `raw`: the source.
+    pub fn seen_of<'a>(&self, raw: &'a [u8]) -> EsResult<std::borrow::Cow<'a, [u8]>> {
+        let mapping = self.mapping.0.read().unwrap_or_else(|p| p.into_inner()).clone();
+        mapping.source.of(raw, self.child.as_deref().map(|c| c.path.as_str()))
+    }
+
+    /// The `_source` of a row for who asks for it: without what the mapping leaves out.
+    pub fn seen(&self, row: u32) -> EsResult<Arc<[u8]>> {
+        let raw = self.source(row)?;
+        Ok(match self.seen_of(&raw)? {
+            std::borrow::Cow::Borrowed(s) if s.len() == raw.len() => raw,
+            s => Arc::from(&*s),
+        })
+    }
+
+    /// The source of a row as it was written (raw JSON bytes), for the index itself.
     pub fn source(&self, row: u32) -> EsResult<Arc<[u8]>> {
         let mut memo = None;
         let raw = self.source_in(row, &mut memo)?;
@@ -2087,8 +2103,9 @@ impl Seg {
         Ok(blk)
     }
 
-    /// String values of field `path` of row `row` from `_source` (None — no such field).
-    pub fn text_values(&self, path: &str, row: u32) -> EsResult<Option<Vec<String>>> {
+    /// String values of field `path` of row `row` from `_source` (None — no such field). `stored`: the field keeps its values
+    /// itself (`store: true`), whatever the mapping leaves out of the source.
+    pub fn text_values(&self, path: &str, row: u32, stored: bool) -> EsResult<Option<Vec<String>>> {
         // the source of a nested object is the object: paths inside it are relative to its own
         let path = match &self.child {
             None => path,
@@ -2097,7 +2114,7 @@ impl Seg {
                 None => return Ok(None),
             },
         };
-        let src = self.source(row)?;
+        let src = if stored { self.source(row)? } else { self.seen(row)? };
         let v: J = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut out = Vec::new();
         let parts: Vec<&str> = path.split('.').collect();
@@ -2813,11 +2830,16 @@ impl Shard {
 ///
 /// The number goes up with every change that may alter the answer of a search over the same segments: a part of the
 /// keys of cached results.
-pub struct MappingCell(RwLock<Arc<Mapping>>, AtomicU64);
+pub struct MappingCell(Arc<RwLock<Arc<Mapping>>>, AtomicU64);
 
 impl MappingCell {
     pub fn new(m: Mapping) -> Self {
-        MappingCell(RwLock::new(Arc::new(m)), AtomicU64::new(0))
+        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(0))
+    }
+
+    /// The mapping as it is at any time, for the segments of the index.
+    fn shared(&self) -> SharedMapping {
+        SharedMapping(self.0.clone())
     }
 
     pub fn generation(&self) -> u64 {
@@ -2826,7 +2848,7 @@ impl MappingCell {
 
     /// A mapping read from the disk, with the number it was written with.
     fn restored(m: Mapping, generation: u64) -> Self {
-        MappingCell(RwLock::new(Arc::new(m)), AtomicU64::new(generation))
+        MappingCell(Arc::new(RwLock::new(Arc::new(m))), AtomicU64::new(generation))
     }
 
     /// The mapping together with its number (a change moves the number under the write lock).
@@ -2862,6 +2884,9 @@ impl MappingCell {
         }
     }
 }
+
+/// The mapping of the index a segment is of.
+struct SharedMapping(Arc<RwLock<Arc<Mapping>>>);
 
 /// The mapping under its write lock. The first change copies the mapping if a snapshot of it is in use.
 pub struct MappingWrite<'a>(rdb_common::sync::RwLockWriteGuard<'a, Arc<Mapping>>, &'a AtomicU64);
@@ -3711,7 +3736,7 @@ impl Index {
             name: self.name.clone(),
             uuid: self.uuid.clone(),
             settings: self.settings.clone(),
-            mapping: MappingCell(RwLock::new(mapping), AtomicU64::new(0)),
+            mapping: MappingCell(Arc::new(RwLock::new(mapping)), AtomicU64::new(0)),
             analyzers: self.analyzers.clone(),
             shards: Vec::new(),
             seg_ids: SegIds::new(),
@@ -5768,6 +5793,7 @@ impl Index {
 
     /// Delete a document; with `if_seq` — only if it is still the version with that sequence number.
     pub fn delete_doc_cas(&self, id: &str, routing: Option<&str>, if_seq: Option<(u64, u64)>) -> EsResult<OpOutcome> {
+        self.check_routing(id, routing)?;
         crate::memgov::commit();
         let sh = self.shard_of(id, routing);
         let shard = &self.shards[sh as usize];
@@ -5852,6 +5878,34 @@ impl Index {
         }
     }
 
+    /// An error if the mapping requires a routing and there is none.
+    pub fn check_routing(&self, id: &str, routing: Option<&str>) -> EsResult<()> {
+        match routing.is_none_or(str::is_empty) && self.mapping().routing_required {
+            true => Err(crate::keptsource::no_routing(&self.name, id)),
+            false => Ok(()),
+        }
+    }
+
+    /// The document an update begins with ([`Index::get_doc`], as the mapping lets it be seen).
+    pub fn doc_to_update(&self, id: &str, routing: Option<&str>) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
+        let Some((raw, seq, version)) = self.get_doc(id, routing, true)? else {
+            return Ok(None);
+        };
+        let mapping = self.mapping();
+        if !mapping.source.is_there() {
+            let why = format!("[{id}]: document source missing");
+            let mut e = EsError::new(400, "document_source_missing_exception", why);
+            e.extra = self.of_shard(self.shard_of(id, routing));
+            return Err(e);
+        }
+        let seen = match mapping.source.is_whole() {
+            true => raw,
+            false => Arc::from(&*mapping.source.of(&raw, None)?),
+        };
+        Ok(Some((seen, seq, version)))
+    }
+
+    /// The document as it was written, whatever the mapping leaves out of `_source`.
     pub fn get_doc(&self, id: &str, routing: Option<&str>, realtime: bool) -> EsResult<Option<(Arc<[u8]>, u64, u64)>> {
         self.check_whole()?;
         let sh = self.shard_of(id, routing);
@@ -6969,6 +7023,7 @@ impl Index {
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
+            mapping: self.mapping.shared(),
         })
     }
 
@@ -7265,6 +7320,7 @@ impl Index {
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
+            mapping: self.mapping.shared(),
         };
         Ok(seg)
     }
@@ -9713,6 +9769,7 @@ impl Index {
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
+            mapping: self.mapping.shared(),
         };
         drop(firm);
         crate::vectors::queue_missing(&seg, &self.mapping());

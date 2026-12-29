@@ -267,6 +267,7 @@ pub(crate) fn scan(
 ) -> EsResult<()> {
     let size = search["size"].as_u64().unwrap_or(0) as usize;
     search["sort"] = json!(["_doc"]);
+    let wants = search.get("_source") != Some(&J::Bool(false));
     search["seq_no_primary_term"] = json!(true);
     search["version"] = json!(true);
     search["track_total_hits"] = json!(true);
@@ -310,6 +311,11 @@ pub(crate) fn scan(
         };
         let whole = hits.len();
         hits.retain(&takes);
+        if let Some(h) = hits.iter().find(|h| wants && h.get("_source").is_none()) {
+            let name = |k: &str| h[k].as_str().unwrap_or("");
+            let why = format!("[{}][{}] didn't store _source", name("_index"), name("_id"));
+            return Err(EsError::illegal(why));
+        }
         if whole == 0 || (!hits.is_empty() && !batch(&hits)?) || whole < size {
             return Ok(());
         }
@@ -525,8 +531,9 @@ fn script_of(
     }
 }
 
-fn refresh(srv: &Server, index: &str, o: &Options) {
-    if o.refresh {
+fn refresh(srv: &Server, index: &str, o: &Options, s: &Stats) {
+    // (as in Elasticsearch: only where something was changed)
+    if o.refresh && s.created + s.updated + s.deleted > 0 {
         // (the search has judged the names: one it left out must not keep the others from being refreshed)
         let lenient = vec![("ignore_unavailable".to_string(), "true".to_string())];
         let path = format!("/{}/_refresh", crate::util::url_encode(index));
@@ -575,7 +582,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         },
     );
     tell(ended, &mut s)?;
-    refresh(srv, index, &o);
+    refresh(srv, index, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "delete"))
 }
 
@@ -647,7 +654,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         },
     );
     tell(ended, &mut s)?;
-    refresh(srv, index, &o);
+    refresh(srv, index, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
 
@@ -823,7 +830,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     });
     tell(ended, &mut s)?;
-    refresh(srv, to, &o);
+    refresh(srv, to, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "reindex"))
 }
 

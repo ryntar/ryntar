@@ -438,7 +438,11 @@ impl Reader {
         for (body, scored) in
             std::iter::once((&asked.search, asked.scored)).chain(asked.questions.iter().map(|q| (&q.0, q.1)))
         {
-            let req = SearchReq::parse(body, &[])?;
+            let mut req = SearchReq::parse(body, &[])?;
+            // (the values of the columns are not read from the hits then, see `written`)
+            if !mapping.source.is_there() {
+                req.source = crate::search::SourceFilter::None;
+            }
             let names = req.names.of(&index, &mapping);
             searches.push(Search { req, names, scored });
         }
@@ -731,15 +735,32 @@ impl Reader {
             analyzers: &self.of.index.analyzers,
             index: &self.of.index.name,
         };
+        let kept = &self.mapping.source;
         let mut bytes = 0;
         for (k, (h, r)) in hits.iter().zip(rows.iter()).enumerate() {
             crate::util::paced(1);
-            let src = crate::util::source_of(h);
+            // (doc values and what is stored are there also of what the mapping leaves out of the source)
+            let (src, whole) = match kept.is_whole() {
+                true => (crate::util::source_of(h), None),
+                false => {
+                    let raw = self.of.snap.segs[self.seg].seg.source(*r)?;
+                    let read = |b: &[u8]| crate::util::read_back::<J>(b, "the source of a document");
+                    (read(&kept.of(&raw, None)?)?, Some(read(&raw)?))
+                }
+            };
             for (i, c) in self.cols.iter().enumerate() {
                 let From::Written(ty, _) = c else { continue };
                 let v = match &self.held[i] {
                     Some(has) if !has.contains(*r) => V::Null,
-                    _ => field_value(&reader, &self.asked.fields[i].0, *ty, &src)?,
+                    _ => {
+                        let name = &self.asked.fields[i].0;
+                        let only_there = |f: &crate::mapping::FieldDef| f.ty.is_text() && !f.is_stored();
+                        let from = match &whole {
+                            Some(whole) if !self.mapping.get(name).is_some_and(only_there) => whole,
+                            _ => &src,
+                        };
+                        field_value(&reader, name, *ty, from)?
+                    }
                 };
                 let n = v.heap();
                 crate::memgov::try_made(n, "esql")?;

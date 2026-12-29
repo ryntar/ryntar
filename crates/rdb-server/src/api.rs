@@ -329,9 +329,16 @@ pub(crate) fn source_filter(req: &Request) -> EsResult<search::SourceFilter> {
 pub(crate) fn found_source(
     req: &Request,
     index: &Index,
+    id: &str,
     src: &[u8],
     filter: &search::SourceFilter,
 ) -> EsResult<Response> {
+    let mapping = index.mapping();
+    if !mapping.source.is_there() {
+        let why = format!("Source not found [{}]/[{id}]", index.name);
+        return Err(EsError::new(404, "resource_not_found_exception", why));
+    }
+    let src: &[u8] = &mapping.source.of(src, None)?;
     if index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
         let exclude = req.param("_source_exclude_vectors").map(|x| x == "true");
         if let Some(s) = crate::vectors::hit_source(index, src, filter, exclude)? {
@@ -374,6 +381,10 @@ pub(crate) fn found_doc(
             return Err(EsError::new(409, "version_conflict_engine_exception", why));
         }
     }
+    let kept = index.mapping();
+    // (what `store: true` keeps does not depend on what the mapping leaves out of the source)
+    let whole: J = util::read_back(src, "the source of a document")?;
+    let src: &[u8] = &kept.source.of(src, None)?;
     let source: J = util::read_back(src, "the source of a document")?;
     let list = |s: &str| s.split(',').map(String::from).collect::<Vec<_>>();
     // the fields the mapping stores (`store: true`); `_source` then goes out only when it is asked for
@@ -386,10 +397,8 @@ pub(crate) fn found_doc(
         };
         let mut out = serde_json::Map::new();
         for name in list(names) {
-            let field = mapping
-                .get(&name)
-                .filter(|f| f.extra.get("store") == Some(&J::Bool(true)));
-            let vals = field.map(|f| crate::present::values(&reader, f, &source, None, false));
+            let field = mapping.get(&name).filter(|f| f.is_stored());
+            let vals = field.map(|f| crate::present::values(&reader, f, &whole, None, false));
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
                 out.insert(name, J::Array(vals));
             }
@@ -405,7 +414,11 @@ pub(crate) fn found_doc(
             .is_some_and(|s| s.split(',').any(|n| n == "_source"));
     let filter = match unasked {
         true => search::SourceFilter::None,
-        false => asked_source(req)?,
+        // (what is asked is read, and its errors told, also where there is none)
+        false => match (asked_source(req)?, kept.source.is_there()) {
+            (_, false) => search::SourceFilter::None,
+            (f, true) => f,
+        },
     };
     let mut b = json!({"_index": index.name, "_id": id, "_version": ver, "_seq_no": seq, "_primary_term": 1});
     // (without `_source` Elasticsearch loads no stored metadata fields)
@@ -2937,10 +2950,11 @@ impl Server {
                 Some(other) => (settings.analysis_version, settings.analysis_files) = other,
                 None => settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?,
             }
-            let mapping = match body.get("mappings") {
+            let mut mapping = match body.get("mappings") {
                 Some(m) => Mapping::from_json(m)?,
                 None => Mapping::new(),
             };
+            mapping.source.off = crate::keptsource::is_off(&settings);
             mapping.check_index_sort(&settings)?;
             crate::nested::check_fields_limit(&mapping, &settings)?;
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
@@ -3685,6 +3699,11 @@ impl Server {
         if_seq: Option<(u64, u64)>,
         routing: Option<&str>,
     ) -> EsResult<(String, crate::index::OpOutcome)> {
+        let id = match id {
+            None if index.mapping().routing_required => Some(util::new_id()),
+            id => id,
+        };
+        index.check_routing(id.as_deref().unwrap_or(""), routing)?;
         // (up to the change of the index the document may turn out to be too much)
         let (id, src, doc) = guarded_reading(|| {
             let parsed: J = crate::jsonin::from_slice(src)
@@ -3754,7 +3773,7 @@ impl Server {
             out.extra.push(("caused_by".into(), J::Object(e.cause())));
             out
         };
-        let current = index.get_doc(id, routing, true)?;
+        let current = index.doc_to_update(id, routing)?;
         let shard = index.shard_of(id, routing);
         let (source, based_on, op, version) = match &current {
             Some((src, seq, ver)) => (
@@ -3960,6 +3979,7 @@ impl Server {
         retry_on_conflict: u32,
         cas: Option<(u64, u64)>,
     ) -> EsResult<(crate::index::OpOutcome, Option<J>)> {
+        index.check_routing(id, routing)?;
         let filter = match body.get("_source") {
             None | Some(J::Bool(false)) => None,
             Some(s) => Some(search::parse_source_of_update(s)?),
@@ -4000,7 +4020,7 @@ impl Server {
                     let read = |b: &[u8]| util::read_back::<J>(b, "the source of a document");
                     let new = match &planned {
                         Update::Write { source, .. } => Some(read(source)?),
-                        Update::Done(_) => index.get_doc(id, routing, true)?.map(|d| read(&d.0)).transpose()?,
+                        Update::Done(_) => index.doc_to_update(id, routing)?.map(|d| read(&d.0)).transpose()?,
                         Update::Delete(_) => None,
                     };
                     Ok(new.map(|new| search::filter_source(&new, filter)))
@@ -4037,7 +4057,7 @@ impl Server {
         let Some(script) = body.get("script") else {
             return Ok(None);
         };
-        let (source, op, version) = match index.get_doc(id, routing, true)? {
+        let (source, op, version) = match index.doc_to_update(id, routing)? {
             Some((src, _, ver)) => {
                 let v = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 (v, "index", ver)
@@ -4077,7 +4097,7 @@ impl Server {
         let doc = body.get("doc");
         let upsert = body.get("upsert");
         let doc_as_upsert = body.get("doc_as_upsert").and_then(|x| x.as_bool()).unwrap_or(false);
-        let current = index.get_doc(id, routing, true)?;
+        let current = index.doc_to_update(id, routing)?;
         // what the write must still find in the index: the version that was merged, or no document at all
         let based_on = current.as_ref().map(|(_, seq, _)| (*seq, crate::index::PRIMARY_TERM));
         let merged = match (current, doc) {
@@ -4491,6 +4511,14 @@ impl Server {
             // (the operations of one window; those of the windows before are in the buffers, which have a limit)
             crate::memgov::next_part();
             let end = refused.as_ref().map_or(window.end, |r| r.0.min(window.end));
+            // (the ids made for documents that fail: their errors name them)
+            let made_ids = std::sync::Mutex::new(crate::btree::BTreeMap::<usize, String>::new());
+            let id_of_failed = |i: usize| -> String {
+                ops[i].2.clone().unwrap_or_else(|| {
+                    let mut made = made_ids.lock().unwrap_or_else(|p| p.into_inner());
+                    made.entry(i).or_insert_with(util::new_id).clone()
+                })
+            };
             let prepare = || -> Vec<Prepared> {
                 use rayon::prelude::*;
                 // (a thread that waits for the parts of a search does some of these meanwhile: the end of that search is
@@ -4529,17 +4557,21 @@ impl Server {
                                                 "[1:1] failed to parse: root must be an object",
                                             ));
                                         }
-                                        // (only a join field asks for a routing)
+                                        if index.mapping().routing_required
+                                            && routings[i].as_deref().is_none_or(str::is_empty)
+                                        {
+                                            index.check_routing(&id_of_failed(i), None)?;
+                                        }
                                         if join {
                                             crate::join::routing_check(&index, &v, routings[i].is_some()).map_err(
                                                 |mut e| {
-                                                    e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                                    e.fill_doc(Some(s), &id_of_failed(i));
                                                     e
                                                 },
                                             )?;
                                         }
                                         let mut d = index.parse_doc(&v).map_err(|mut e| {
-                                            e.fill_doc(Some(s), ops[i].2.as_deref().unwrap_or(""));
+                                            e.fill_doc(Some(s), &id_of_failed(i));
                                             e
                                         })?;
                                         d.set_routing(routings[i].clone())?;
@@ -4720,7 +4752,8 @@ impl Server {
                             refused = Some((i + 1, e.clone()));
                         }
                         let e = kept.keep(e);
-                        let it = Self::item_err(idx, id.as_deref().unwrap_or(""), &e);
+                        let auto = made_ids.lock().unwrap_or_else(|p| p.into_inner()).remove(&i);
+                        let it = Self::item_err(idx, id.as_deref().or(auto.as_deref()).unwrap_or(""), &e);
                         items.push(&json!({ action.as_str(): it }), place(op));
                     }
                 }
@@ -4867,9 +4900,11 @@ impl Server {
     fn get_doc(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let list = self.cat().resolve(idx, false)?;
         let realtime = req.param("realtime") != Some("false");
+        let given = self.write_routing(idx, req.param("routing"))?;
         for index in &list {
-            if let Some((src, seq, ver)) = index.get_doc(id, req.param("routing"), realtime)? {
-                let routing = index.get_routing(id, req.param("routing"));
+            index.check_routing(id, given.as_deref())?;
+            if let Some((src, seq, ver)) = index.get_doc(id, given.as_deref(), realtime)? {
+                let routing = index.get_routing(id, given.as_deref());
                 return found_doc(req, index, id, (&src, seq, ver, routing.as_deref()));
             }
         }
@@ -4883,9 +4918,11 @@ impl Server {
     fn get_source(&self, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
         let filter = source_filter(req)?;
         let realtime = req.param("realtime") != Some("false");
+        let given = self.write_routing(idx, req.param("routing"))?;
         for index in self.cat().resolve(idx, false)? {
-            if let Some((src, _, _)) = index.get_doc(id, req.param("routing"), realtime)? {
-                return found_source(req, &index, &src, &filter);
+            index.check_routing(id, given.as_deref())?;
+            if let Some((src, _, _)) = index.get_doc(id, given.as_deref(), realtime)? {
+                return found_source(req, &index, id, &src, &filter);
             }
         }
         Err(no_source(idx, id))

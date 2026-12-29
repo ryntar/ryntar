@@ -1351,7 +1351,7 @@ pub(super) fn collect(
             }
             sig.subset += 1;
             let keys = match (&xp.text, xp.dv.as_deref()) {
-                (Some((analyzer, paths)), _) => text_terms(analyzer, paths, &st.seg.source(row)?),
+                (Some((analyzer, paths)), _) => text_terms(analyzer, paths, &st.seg.seen(row)?),
                 (None, Some(dv)) => {
                     let mut keys = row_terms(dv, xp.multi.as_deref(), row);
                     keys.dedup();

@@ -719,7 +719,7 @@ impl Bound {
     #[inline(never)]
     fn read_source(&self, row: u32, params: &V) -> EsResult<()> {
         let V::Map(params) = params else { return Ok(()) };
-        let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+        let src: J = crate::util::read_back(&self.seg.seen(row)?, "the source of a document")?;
         params.inside()?.insert("_source", V::from_json(&src));
         Ok(())
     }

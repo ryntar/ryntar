@@ -195,13 +195,17 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `index_options` …); `ignore_above`, `copy_to`, `ignore_malformed`, `coerce`, `meta`, `search_analyzer` may change, and
   one that is left out goes back to its default;
 * a mapping of a request (a new index, `_mapping`, templates, `_rollover`) that asks for what is not carried out is refused with
-  400 and `not supported by this server`: `_source` with `enabled: false`, `includes` or `excludes` (the source of a
-  document is always kept whole), `_routing.required: true`, `enabled: false` and `subobjects: false` at the root, `script` of a
-  field, and the settings `index.mode: logsdb` and `index.mapping.source.mode: disabled`. A parameter a type of field, `_source` or
-  `_routing` does not have is refused as in ES. Up to 1.5.0 all of these were taken and passed over: indices and templates made
-  then stay as they are, and **keep the whole source**. `_source.mode: synthetic` and `index.mapping.source.mode: synthetic` are
-  taken, and the source is stored as it was sent; `subobjects: false` of an object is kept and printed, but a field cannot be both
-  a value and an object (`a` and `a.b`);
+  400 and `not supported by this server`: `enabled: false` and `subobjects: false` at the root, `script` of a field, a `completion` or
+  `percolator` field that `_source` leaves out, and the setting `index.mode: logsdb`. A parameter a type of field, `_source` or
+  `_routing` does not have is refused as in ES. Up to 1.5.0 all of these were taken and passed over: indices made then stay as they
+  are. `_source.mode: synthetic` and `index.mapping.source.mode: synthetic` are taken, and the source is stored as it was sent;
+  `subobjects: false` of an object is kept and printed, but a field cannot be both a value and an object (`a` and `a.b`);
+* `_source` with `enabled: false`, `includes` and `excludes`, and `index.mapping.source.mode: disabled`: documents are shown, highlighted,
+  updated, reindexed and read by scripts as in ES, without what is left out; doc values and fields with `store: true` still have it.
+  **What is left out is hidden and not removed**: it stays in the files of the index and in its snapshots, so this saves no room on
+  the disk and is no way to keep a secret from whoever can read the files. When `enabled` goes from `true` to `false`, the documents
+  written before are hidden too, as in ES;
+* `_routing.required: true`: a request for a document without a routing fails with `routing_missing_exception`, as in ES;
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
   `mapping.total_fields.limit`, `index.sort.*`, `analysis` (custom analyzers, tokenizers, filters);
 * index settings are checked by the list of those ES 9.5.7 has, in `PUT /{index}`, templates and `PUT _settings`: unknown,
@@ -327,7 +331,7 @@ the unified highlighter does; it ends with the `timeout` of the search, after 10
 `timeout` (checked between segments and within long work; `timed_out: true` with the partial result), `explain` (`_explanation` with the
 BM25 breakdown of term scores in Lucene's wording; other queries are explained by their score and description),
 `fields` and `docvalue_fields` (patterns, date, number and geometry `format`; values are read from `_source`, go through
-the parsing of the field — date formats, normalizer, scaling, `copy_to` — and are presented by the mapped type), `stored_fields` (`_none_`, or a list — only `_source` is stored), `script_fields`, `collapse` (keyword and
+the parsing of the field — date formats, normalizer, scaling, `copy_to` — and are presented by the mapped type), `stored_fields` (`_none_`, or a list of names and patterns: `_source` and fields with `store: true`), `script_fields`, `collapse` (keyword and
 numeric fields, and beyond Elasticsearch `boolean`, dates, `scaled_float`, `constant_keyword` and `wildcard`; `inner_hits` with a second
 `collapse`, not on runtime fields), `rescore` (query rescorer: `window_size`, weights, `score_mode`), `indices_boost`,
 `profile` (one entry per shard with the query-phase time; no per-clause breakdown; with a `knn` section also `dfs.knn` per clause), `stats` and `ext` (accepted).

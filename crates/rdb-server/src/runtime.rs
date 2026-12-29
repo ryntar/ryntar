@@ -452,7 +452,7 @@ impl Rows<'_> {
         let field = self.field;
         let mut out: Vec<J> = match &mut self.run {
             None => {
-                let src: J = crate::util::read_back(&self.seg.source(row)?, "the source of a document")?;
+                let src: J = crate::util::read_back(&self.seg.seen(row)?, "the source of a document")?;
                 let mut raw = Vec::new();
                 collect(&src, &field.name, &mut raw);
                 // (what a document has there need not be of the type: such a value is passed over)

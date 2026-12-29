@@ -423,11 +423,14 @@ pub struct HitFields {
 }
 
 impl HitFields {
-    /// Reads `docvalue_fields` and `fields` of a hit ([`source_fields_at`]).
+    /// Reads `docvalue_fields` and `fields` of a hit ([`source_fields_at`]). `whole`: its source as it was written, which doc
+    /// values are read from, where that is not `src`.
+    #[allow(clippy::too_many_arguments)]
     pub fn read(
         &mut self,
         reader: &Reader<'_>,
         src: &J,
+        whole: Option<&J>,
         doc_values: &[FieldReq],
         fields: &[FieldReq],
         scope: Option<&str>,
@@ -437,7 +440,7 @@ impl HitFields {
             fetched,
             ignored,
         } = self;
-        source_fields_at(reader, src, doc_values, true, scope, direct, ignored)?;
+        source_fields_at(reader, whole.unwrap_or(src), doc_values, true, scope, direct, ignored)?;
         source_fields_at(reader, src, fields, false, scope, fetched, ignored)
     }
 
@@ -457,6 +460,20 @@ impl HitFields {
             Err(e) => return Err(e),
         }
         Ok(())
+    }
+
+    /// `stored_fields`: the values of the fields that a mapping has with `store: true`; `whole`: the source as it was written.
+    pub fn read_stored(&mut self, reader: &Reader<'_>, whole: &J, names: &[String]) {
+        for f in names
+            .iter()
+            .flat_map(|n| reader.mapping.matching(n))
+            .filter(|f| f.is_stored())
+        {
+            let vals = crate::present::values(reader, f, whole, None, false);
+            if !vals.is_empty() {
+                self.direct(&f.path, J::Array(vals));
+            }
+        }
     }
 
     pub fn direct(&mut self, name: &str, v: J) {

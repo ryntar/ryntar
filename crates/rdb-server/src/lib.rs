@@ -139,6 +139,9 @@ mod journal;
 mod journal_tests;
 mod jsheap;
 mod jsonin;
+mod keptsource;
+#[cfg(test)]
+mod keptsource_tests;
 mod kql;
 mod kstem;
 mod kuromoji;

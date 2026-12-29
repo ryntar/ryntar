@@ -283,6 +283,13 @@ impl FieldDef {
         def
     }
 
+    /// `store: true`: its values are kept beside the source.
+    pub fn is_stored(&self) -> bool {
+        self.extra
+            .get("store")
+            .is_some_and(|v| v == &J::Bool(true) || v.as_str() == Some("true"))
+    }
+
     /// Type name as `_mapping` prints it.
     pub fn type_name(&self) -> &str {
         self.declared.as_deref().unwrap_or(self.ty.name())
@@ -388,6 +395,12 @@ pub struct Mapping {
     /// `_meta` of the mapping
     #[serde(default)]
     pub meta: Option<J>,
+    /// `_source`: what is seen of the documents
+    #[serde(default)]
+    pub source: crate::keptsource::KeptSource,
+    /// `_routing.required`
+    #[serde(default)]
+    pub routing_required: bool,
     /// `constant_keyword` fields with a value: (path, column, value) — every document has them
     #[serde(default)]
     pub constants: Vec<(String, u32, String)>,
@@ -1726,11 +1739,31 @@ impl Mapping {
 
     pub fn from_json(m: &J) -> EsResult<Mapping> {
         let mut mp = Mapping::new();
+        // (what cannot change later is what the index is made with)
+        if let Some(v) = m.get("_source") {
+            mp.source = crate::keptsource::KeptSource::read(v)?;
+        }
+        mp.routing_required = crate::keptsource::routing_required(m).unwrap_or(false);
         mp.update(m)?;
         Ok(mp)
     }
 
     pub fn update(&mut self, m: &J) -> EsResult<()> {
+        // (an empty one says nothing)
+        if let Some(v) = m
+            .get("_source")
+            .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+        {
+            self.source = self.source.changed(crate::keptsource::KeptSource::read(v)?)?;
+        }
+        if let Some(now) = crate::keptsource::routing_required(m) {
+            if self.routing_required && !now {
+                return Err(EsError::illegal(
+                    "Mapper for [_routing] conflicts with existing mapper:\n\tCannot update parameter [required] from [true] to [false]",
+                ));
+            }
+            self.routing_required = now;
+        }
         if let Some(d) = m.get("dynamic") {
             self.dynamic = match json_word(d).as_str() {
                 "false" => Dynamic::False,
@@ -1823,6 +1856,21 @@ impl Mapping {
             self.check_paths(0, more)?;
             if hidden > before.1 && hidden > most_path_bytes() {
                 return Err(too_heavy(most_path_bytes()));
+            }
+        }
+        // (what these fields answer with is read from the source)
+        if !self.source.is_whole() {
+            for f in self.fields.values() {
+                let kind = f
+                    .declared
+                    .as_deref()
+                    .filter(|d| matches!(*d, "completion" | "percolator"));
+                if let Some(kind) = kind.filter(|_| self.source.hides(&f.source_path)) {
+                    return Err(EsError::unsupported(format!(
+                        "a [{kind}] field [{}] that [_source] of the mapping leaves out",
+                        f.path
+                    )));
+                }
             }
         }
         let weight = self.weigh();
@@ -2172,6 +2220,12 @@ impl Mapping {
         let mut m = Map::new();
         if let Some(meta) = &self.meta {
             m.insert("_meta".into(), meta.clone());
+        }
+        if self.routing_required {
+            m.insert("_routing".into(), json!({"required": true}));
+        }
+        if let Some(s) = self.source.shown() {
+            m.insert("_source".into(), s);
         }
         if self.dynamic != Dynamic::True {
             m.insert(

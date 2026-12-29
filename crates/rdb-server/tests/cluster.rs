@@ -877,14 +877,10 @@ fn an_alias_rolls_over_on_the_numbers_of_all_nodes() {
         .collect();
     c.call(1, "POST", "/logs/_bulk?refresh=true", &docs);
     // (what is not carried out is refused, and no index is made)
-    let bad = r#"{"mappings":{"_source":{"excludes":["secret"]}}}"#;
+    let bad = r#"{"mappings":{"enabled":false}}"#;
     let (status, r) = c.try_call(2, "POST", "/logs/_rollover", bad).expect("an answer");
     assert_eq!(status, 400, "{r}");
-    assert!(
-        r.to_string()
-            .contains("not supported by this server: [_source.excludes]"),
-        "{r}"
-    );
+    assert!(r.to_string().contains("not supported by this server"), "{r}");
     let r = c.call(2, "POST", "/logs/_rollover", r#"{"conditions":{"max_docs":13}}"#);
     assert_eq!(
         (&r["rolled_over"], &r["conditions"]["[max_docs: 13]"]),
@@ -4230,4 +4226,89 @@ fn a_node_that_reached_the_wrong_one_finds_the_master() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(c.call(2, "GET", "/a/_doc/1", "")["_source"]["n"], json!(1));
+}
+
+/// `_source` and `_routing` of a mapping hold on every node, and a copy has also what is not shown.
+#[test]
+fn what_a_mapping_hides_is_hidden_on_every_node() {
+    let mut c = Cluster::start("keptsource");
+    let m = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"_source":{"excludes":["t"]},"_routing":{"required":true},"properties":{"t":{"type":"text"}}}}"#;
+    c.call(0, "PUT", "/h", m);
+    let off = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1,"index.mapping.source.mode":"disabled"}}"#;
+    c.call(0, "PUT", "/off", off);
+    let mut lines = String::from("{\"index\":{\"_index\":\"h\",\"_id\":\"none\"}}\n{\"n\":1}\n");
+    for i in 0..30 {
+        lines += &format!(
+            "{{\"index\":{{\"_index\":\"h\",\"_id\":\"{i}\",\"routing\":\"r{i}\"}}}}\n{{\"t\":\"fox\",\"n\":{i}}}\n"
+        );
+        lines += &format!("{{\"index\":{{\"_index\":\"off\",\"_id\":\"{i}\"}}}}\n{{\"t\":\"fox\",\"n\":{i}}}\n");
+    }
+    let r = c.call(1, "POST", "/_bulk?refresh=true", &lines);
+    let failed: Vec<&J> = r["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|i| i["index"]["status"] != 201)
+        .collect();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert_eq!(failed[0]["index"]["error"]["type"], json!("routing_missing_exception"));
+    let check = |c: &Cluster, n: usize| {
+        for (index, shown) in [("h", true), ("off", false)] {
+            let r = c.call(
+                n,
+                "POST",
+                &format!("/{index}/_search"),
+                r#"{"size":50,"query":{"match":{"t":"fox"}}}"#,
+            );
+            assert_eq!(r["hits"]["total"]["value"], json!(30), "{r}");
+            for h in r["hits"]["hits"].as_array().expect("hits") {
+                assert!(
+                    h.get("_source").is_some() == shown && h["_source"].get("t").is_none(),
+                    "{h}"
+                );
+            }
+        }
+        for i in 0..6 {
+            let r = c.call(n, "GET", &format!("/h/_doc/{i}?routing=r{i}"), "");
+            assert_eq!(r["_source"], json!({ "n": i }), "{r}");
+            assert!(c.call(n, "GET", &format!("/off/_doc/{i}"), "").get("_source").is_none());
+        }
+        for (method, path, body, kind) in [
+            ("GET", "/h/_doc/1", "", "routing_missing_exception"),
+            ("GET", "/h/_source/1", "", "routing_missing_exception"),
+            ("PUT", "/h/_doc/1", "{}", "routing_missing_exception"),
+            ("DELETE", "/h/_doc/1", "", "routing_missing_exception"),
+            ("POST", "/h/_update/1", r#"{"doc":{}}"#, "routing_missing_exception"),
+            ("GET", "/off/_source/1", "", "resource_not_found_exception"),
+            (
+                "POST",
+                "/off/_update/1",
+                r#"{"doc":{}}"#,
+                "document_source_missing_exception",
+            ),
+        ] {
+            let (status, r) = c.try_call(n, method, path, body).expect("an answer");
+            assert!(
+                status >= 400 && r["error"]["type"] == json!(kind),
+                "{method} {path}: {r}"
+            );
+        }
+    };
+    (0..3).for_each(|n| check(&c, n));
+    // (the copies answer now)
+    c.nodes[2].kill().expect("kill");
+    let _ = c.nodes[2].wait();
+    let end = Instant::now() + Duration::from_secs(60);
+    while c.call(0, "GET", "/_cluster/health", "")["number_of_data_nodes"] != 2
+        || !["h", "off"].iter().all(|i| {
+            let (s, r) = c
+                .try_call(0, "POST", &format!("/{i}/_search"), "{}")
+                .unwrap_or_default();
+            s == 200 && r["_shards"]["failed"] == 0 && r["hits"]["total"]["value"] == 30
+        })
+    {
+        assert!(Instant::now() < end, "the copies do not answer");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    (0..2).for_each(|n| check(&c, n));
 }

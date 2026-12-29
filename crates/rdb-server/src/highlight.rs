@@ -418,7 +418,7 @@ pub(crate) fn fragments(
     if !touched && opts.no_match == 0 {
         return Ok(None);
     }
-    let Some(mut vals) = st.seg.text_values(&f.source_path, row)? else {
+    let Some(mut vals) = st.seg.text_values(&f.source_path, row, f.is_stored())? else {
         return Ok(None);
     };
     // (as the index has them)

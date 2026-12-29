@@ -4925,10 +4925,11 @@ fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<Index
         settings.analysis_version = 1;
     }
     settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
-    let mapping = match b.get("mappings") {
+    let mut mapping = match b.get("mappings") {
         Some(m) => Mapping::from_json(m)?,
         None => Mapping::new(),
     };
+    mapping.source.off = crate::keptsource::is_off(&settings);
     mapping.check_index_sort(&settings)?;
     crate::nested::check_fields_limit(&mapping, &settings)?;
     let analyzers =
@@ -6832,11 +6833,17 @@ struct Stored {
 }
 
 /// The document `id` of the first of these indices that has it.
-fn stored_doc(n: &Node, req: &Request, list: &[Arc<Index>], id: &str) -> EsResult<Option<Stored>> {
-    let routing = req.param("routing");
+fn stored_doc(
+    n: &Node,
+    req: &Request,
+    list: &[Arc<Index>],
+    id: &str,
+    routing: Option<&str>,
+) -> EsResult<Option<Stored>> {
     let realtime = req.param("realtime") != Some("false");
     let s = n.sm.get();
     for index in list {
+        index.check_routing(id, routing)?;
         let sh = index.shard_of(id, routing);
         let r = s
             .indices
@@ -6890,7 +6897,8 @@ fn stored_doc(n: &Node, req: &Request, list: &[Arc<Index>], id: &str) -> EsResul
 
 fn get_doc(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
     let list = n.server.cat().resolve(idx, false)?;
-    match stored_doc(n, req, &list, id)? {
+    let routing = n.server.write_routing(idx, req.param("routing"))?;
+    match stored_doc(n, req, &list, id, routing.as_deref())? {
         Some(d) => {
             let doc = (d.source.as_bytes(), d.seq, d.version, d.routing.as_deref());
             crate::api::found_doc(req, &d.index, id, doc)
@@ -6909,8 +6917,9 @@ fn get_doc(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
 fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response> {
     let filter = crate::api::source_filter(req)?;
     let list = n.server.cat().resolve(idx, false)?;
-    let d = stored_doc(n, req, &list, id)?.ok_or_else(|| crate::api::no_source(idx, id))?;
-    crate::api::found_source(req, &d.index, d.source.as_bytes(), &filter)
+    let routing = n.server.write_routing(idx, req.param("routing"))?;
+    let d = stored_doc(n, req, &list, id, routing.as_deref())?.ok_or_else(|| crate::api::no_source(idx, id))?;
+    crate::api::found_source(req, &d.index, id, d.source.as_bytes(), &filter)
 }
 
 /// Overall timeout of an internal shard refresh or force merge.

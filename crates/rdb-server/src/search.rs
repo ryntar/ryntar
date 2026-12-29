@@ -196,6 +196,8 @@ pub struct SearchReq {
     pub explain: bool,
     /// `stored_fields`
     pub stored: Stored,
+    /// the names and patterns of `stored_fields`
+    pub stored_fields: Vec<String>,
     /// `fields`: values read from `_source` and presented by the mapped type
     pub fields: Vec<crate::hitfields::FieldReq>,
     pub docvalue_fields: Vec<crate::hitfields::FieldReq>,
@@ -257,8 +259,8 @@ impl std::fmt::Debug for AllSegments {
     }
 }
 
-/// `stored_fields`: no field of this server is stored apart from `_source`, so the option only decides
-/// whether `_source` and the metadata are returned.
+/// `stored_fields`: whether `_source` and the metadata are returned. The values of the fields it names, of those with
+/// `store: true`, are read from the document as it was written ([`SearchReq::stored_fields`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stored {
     /// option absent: `_source` by its own rules
@@ -925,6 +927,13 @@ impl SearchReq {
             },
             Some(_) => return Err(EsError::parsing("[stored_fields] malformed")),
         };
+        let mut stored_fields: Vec<String> = match (o.get("stored_fields"), param("stored_fields")) {
+            (Some(J::String(x)), _) => vec![x.clone()],
+            (Some(J::Array(a)), _) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            (None, Some(list)) => list.split(',').map(String::from).collect(),
+            _ => Vec::new(),
+        };
+        stored_fields.retain(|f| f != "_source" && f != "_none_");
         if stored == Stored::Nothing && o.get("_source").is_some_and(|x| x != &J::Bool(false)) {
             return Err(EsError::illegal(
                 "[stored_fields] cannot be disabled if [_source] is requested",
@@ -1165,6 +1174,7 @@ impl SearchReq {
             terminate_after,
             explain: flag("explain")?,
             stored,
+            stored_fields,
             fields: field_list("fields")?,
             docvalue_fields: field_list("docvalue_fields")?,
             script_fields,
@@ -5344,7 +5354,7 @@ fn fetch_part(
         Stored::Nothing => false,
         Stored::Listed { source } => source && !matches!(req.source, SourceFilter::None),
     };
-    let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty();
+    let extras = !req.fields.is_empty() || !req.docvalue_fields.is_empty() || !req.stored_fields.is_empty();
     // named queries (`_name`) and, per segment, the rows each of them matches
     let named: Vec<(&str, &Q)> = req
         .query
@@ -5378,8 +5388,15 @@ fn fetch_part(
     // how the source is filtered, by the target: `fields` that are read from a source make an object of it
     let filters: Vec<&SourceFilter> = targets
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(at, t)| {
             let mapping = t.index.mapping();
+            if source_wanted && page.iter().any(|c| c.shard_idx == at) {
+                mapping.source.check_filter(&req.source, &t.index.name)?;
+            }
+            if !mapping.source.is_there() {
+                return Ok(&SourceFilter::None);
+            }
             let read = || {
                 let mut found = req.fields.iter().flat_map(|r| mapping.matching(&r.pattern));
                 found.any(|f| f.shingle == 0) || req.runtime_fields.iter().any(|(f, _)| f.reads_source())
@@ -5424,6 +5441,7 @@ fn fetch_part(
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
+        let source_wanted = source_wanted && !matches!(filters[c.shard_idx], SourceFilter::None);
         let mut h = Map::new();
         if req.explain {
             h.insert("_shard".into(), J::String(format!("[{}][{}]", t.index.name, t.shard)));
@@ -5470,6 +5488,8 @@ fn fetch_part(
         acc[0].lap(&mut lap_at);
         // parsed `_source`, when something other than the verbatim copy needs it
         let mut parsed: Option<J> = None;
+        // (as it was written, for doc values, where the mapping leaves something out of the source)
+        let mut whole: Option<J> = None;
         if source_wanted || req.highlight.is_some() || extras {
             if legacy || src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
@@ -5496,6 +5516,14 @@ fn fetch_part(
                     None => v,
                 })
             };
+            let seen = st.seg.seen_of(raw)?;
+            if extras
+                && !(t.index.mapping().source.is_whole()
+                    || req.docvalue_fields.is_empty() && req.stored_fields.is_empty())
+            {
+                whole = Some(parse(raw)?);
+            }
+            let raw: &[u8] = &seen;
             if extras {
                 parsed = Some(parse(raw)?);
             }
@@ -5579,7 +5607,10 @@ fn fetch_part(
                     analyzers: &t.index.analyzers,
                     index: &t.index.name,
                 };
-                out.read(&reader, src, &req.docvalue_fields, &req.fields, scope)?;
+                out.read(&reader, src, whole.as_ref(), &req.docvalue_fields, &req.fields, scope)?;
+                if nest.is_none() {
+                    out.read_stored(&reader, whole.as_ref().unwrap_or(src), &req.stored_fields);
+                }
                 if nest.is_none() {
                     if let Some(names) = st.seg.ignored.get(&c.row) {
                         out.read_ignored(&mapping, src, names, &req.fields);
@@ -5808,6 +5839,7 @@ fn serialized_fetch_fits(targets: &[FetchTarget<'_>], page: &[Cand], req: &Searc
         && !req.explain
         && req.highlight.is_none()
         && req.fields.is_empty()
+        && req.stored_fields.is_empty()
         && req.docvalue_fields.is_empty()
         && req.script_fields.is_empty()
         && req.runtime_fields.is_empty()
@@ -5917,12 +5949,15 @@ fn serialized_part(
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
         // (`_source` is read first, to size the hit)
+        let source = source && t.index.mapping().source.is_there();
+        let seen;
         let text = if source {
             if src_memo.0 != (c.shard_idx, c.seg) {
                 src_memo = ((c.shard_idx, c.seg), None);
             }
             let raw = st.seg.source_in(c.row, &mut src_memo.1)?;
-            let text = std::str::from_utf8(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+            seen = st.seg.seen_of(raw)?;
+            let text = std::str::from_utf8(&seen).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
             text.trim()
         } else {
             ""
