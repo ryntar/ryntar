@@ -1,0 +1,63 @@
+name: memory
+
+# The attacks on the memory (crates/rdb-server/tests/memory.rs), all of them, in twelve parts at the same time: a server, a node and
+# a cluster of two, each in four parts on machines of their own. On one machine they take two and a half hours.
+# By hand (`gh workflow run memory --ref BRANCH`), before a release, and once a week from ci.yml.
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: |
+          cargo test --locked --config profile.dev.debug=0 --no-run -p rdb-server --test memory 2>&1 | tee out.txt
+          cp "$(sed -n 's/.*Executable .* (\(.*\))$/\1/p' out.txt)" memory-test
+        shell: bash # (with pipefail)
+        env:
+          CARGO_BUILD_JOBS: 2
+          CARGO_TERM_COLOR: never
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: memory-test
+          path: memory-test
+          retention-days: 3
+          if-no-files-found: error
+
+  attacks:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        nodes: [0, 1, 2]
+        part: [1, 2, 3, 4]
+    name: attacks (nodes ${{ matrix.nodes }}, part ${{ matrix.part }} of 4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      # (some tests read files of the repository)
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: memory-test
+          path: bin
+      - run: |
+          chmod +x "$GITHUB_WORKSPACE/bin/memory-test"
+          ulimit -n 65536
+          cd crates/rdb-server
+          "$GITHUB_WORKSPACE/bin/memory-test" --nocapture
+        env:
+          NODES: ${{ matrix.nodes }}
+          PART: ${{ matrix.part }}/4
+          SIDE: 3 # (at the same time: the machine has four processors)

@@ -148,6 +148,7 @@ The rules, for whoever changes the code. The module `memgov` has the details.
 
 `crates/rdb-server/tests/memory.rs` attacks a server, a node and a cluster of two in 640 MB with requests of growing
 size, and starts each again over its files. Whatever is added to the API and can be made long gets an attack there.
+Before a release all of them run on GitHub, in twelve parts at the same time: `gh workflow run memory --ref develop`.
 
 ## At normal memory
 

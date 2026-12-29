@@ -1136,11 +1136,11 @@ impl Raft {
 
     /// The single place where outgoing internal requests are built (authentication headers go here).
     fn request(&self, addr: &str, what: &str) -> ureq::Request {
-        crate::auth::sign(
-            self.agent
-                .post(&crate::tls::peer_url(addr, &format!("/_internal/raft/{what}"))),
-        )
-        .set("content-type", "application/json")
+        let r = self
+            .agent
+            .post(&crate::tls::peer_url(addr, &format!("/_internal/raft/{what}")));
+        let id = self.peers.iter().find(|p| p.1 == addr).map(|p| p.0.as_str());
+        crate::cluster::meant_for(crate::auth::sign(r), id, addr).set("content-type", "application/json")
     }
 
     fn rpc(&self, addr: &str, what: &str, body: &impl Serialize) -> Option<J> {
@@ -1155,6 +1155,8 @@ impl Raft {
             .timeout(time_for(body.len()))
             .send_string(&body)
             .map_err(|e| match e {
+                // (another node: the one that was asked has not answered)
+                ureq::Error::Status(crate::cluster::MISDIRECTED, _) => None,
                 ureq::Error::Status(code, _) => Some(code),
                 ureq::Error::Transport(_) => None,
             })?;

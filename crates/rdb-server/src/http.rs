@@ -1267,6 +1267,7 @@ fn status_text(s: u16) -> &'static str {
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",
+        421 => "Misdirected Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         401 => "Unauthorized",
@@ -1806,6 +1807,10 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
                 resp
             }
         };
+        // (a node that has come to the wrong one, or to one of another cluster: over this connection it always will)
+        if resp.status == crate::cluster::MISDIRECTED || resp.status == 401 && req.path.starts_with("/_internal/") {
+            keep_alive = false;
+        }
         // (such a client keeps the connection only when it is told so)
         if http10 && keep_alive {
             resp.headers.push(("connection".into(), "keep-alive".into()));
