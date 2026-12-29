@@ -1,6 +1,6 @@
 name: release
 
-# A merge into main is a release: nothing runs for develop or for pull requests.
+# A merge into main is a release: develop and pull requests have ci.yml, which releases nothing.
 #
 #   1. plan     the version of Cargo.toml. When its tag is there already, nothing else runs.
 #   2. tests    format, clippy and all tests; beside them the image and the programs are built, for both processors.
