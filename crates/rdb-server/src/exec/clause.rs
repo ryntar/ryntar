@@ -28,6 +28,7 @@ use super::leaf_text::TextTermLeaf;
 use crate::error::EsResult;
 use crate::index::SegState;
 use crate::mapping::{FType, FieldDef};
+use crate::patterns::Found;
 use crate::query::{range_pred, term_pred, terms_pred, value_text, Fuzz, ShardCtx, Q};
 use crate::vix::VxKind;
 use rdb_common::sync::Arc;
@@ -527,40 +528,60 @@ fn keyword_multi_term(ctx: &ShardCtx, q: &Q, st: &SegState, need: bool) -> EsRes
                 };
                 lo..hi
             };
-            // the packed chunks of the dictionary, from the block cache: the column itself (its codes and the
-            // values as strings) is read only when the runs are too many for intervals
-            let mut runs: Vec<(u32, u32)> = Vec::new();
-            matcher.codes(
-                range,
-                rdb_format::SegmentReader::dict_chunk_len(),
-                |c| reader.dict_chunk_at(&meta, c),
-                |c| match runs.last_mut() {
-                    Some(r) if r.1 + 1 == c => r.1 = c,
-                    _ => runs.push((c, c)),
-                },
-            )?;
-            if runs.len() > MAX_PATTERN_RUNS {
-                // too many runs for intervals: the rows of the matching codes as the legacy evaluation finds them
-                // (`ShardCtx::keyword_rows`)
-                let mut codes: Vec<u32> = Vec::with_capacity(runs.iter().map(|r| (r.1 - r.0 + 1) as usize).sum());
-                for &(a, b) in &runs {
-                    codes.extend(a..=b);
+            let looked = range.end - range.start;
+            let find = || -> EsResult<(Found, usize)> {
+                // the packed chunks of the dictionary, from the block cache: the column itself (its codes and the
+                // values as strings) is read only when the runs are too many for intervals
+                let mut runs: Vec<(u32, u32)> = Vec::new();
+                matcher.codes(
+                    range,
+                    rdb_format::SegmentReader::dict_chunk_len(),
+                    |c| reader.dict_chunk_at(&meta, c),
+                    |c| match runs.last_mut() {
+                        Some(r) if r.1 + 1 == c => r.1 = c,
+                        _ => runs.push((c, c)),
+                    },
+                )?;
+                if runs.len() > MAX_PATTERN_RUNS {
+                    // too many runs for intervals: the rows of the matching codes as the legacy evaluation finds them
+                    // (`ShardCtx::keyword_rows`)
+                    let mut codes: Vec<u32> = Vec::with_capacity(runs.iter().map(|r| (r.1 - r.0 + 1) as usize).sum());
+                    for &(a, b) in &runs {
+                        codes.extend(a..=b);
+                    }
+                    let docs = ctx.keyword_rows_of(st, f, codes)?;
+                    let bytes = crate::qmem::bitmap_bytes(&docs);
+                    return Ok((Found::Rows(docs), bytes));
                 }
-                #[cfg(test)]
-                MANY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let docs = ctx.keyword_rows_of(st, f, codes)?;
-                return Ok(Some(Box::new(LegacyClause::with_docs(ctx, docs, score)?)));
-            }
-            let value =
-                |c: u32| -> EsResult<rdb_engine::schema::Value> { Ok(str_value(&reader.dict_entry(&meta, c)?)) };
-            let mut preds = Vec::with_capacity(runs.len());
-            for &(a, b) in &runs {
-                preds.push(Pred::range(f.col, Some((value(a)?, true)), Some((value(b)?, true))));
-            }
-            match preds.len() {
-                0 => leaf(None),
-                1 => leaf(preds.pop()),
-                _ => leaf(Some(Pred::Or(preds))),
+                let mut bytes = 0;
+                let mut value = |c: u32| -> EsResult<rdb_engine::schema::Value> {
+                    let v = reader.dict_entry(&meta, c)?;
+                    bytes += v.len() + 64;
+                    Ok(str_value(&v))
+                };
+                let mut preds = Vec::with_capacity(runs.len());
+                for &(a, b) in &runs {
+                    preds.push(Pred::range(f.col, Some((value(a)?, true)), Some((value(b)?, true))));
+                }
+                let pred = match preds.len() {
+                    0 | 1 => preds.pop(),
+                    _ => Some(Pred::Or(preds)),
+                };
+                Ok((Found::Values(pred.map(Arc::new)), bytes))
+            };
+            match &*crate::patterns::known(reader.file_id(), f.col, looked, matcher.source(), find)? {
+                Found::Values(pred) => {
+                    Ok(ColLeaf::new(st, pred.clone(), score, "multi_term")?.map(|c| Box::new(c) as Box<dyn Clause>))
+                }
+                Found::Rows(docs) => {
+                    #[cfg(test)]
+                    MANY_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let docs = match &st.deletes {
+                        Some(d) => docs - &**d,
+                        None => docs.clone(),
+                    };
+                    Ok(Some(Box::new(LegacyClause::with_docs(ctx, docs, score)?)))
+                }
             }
         }
         _ => Ok(None),

@@ -175,6 +175,7 @@ mod openclose_tests;
 #[cfg(test)]
 mod oracle;
 mod painless;
+mod patterns;
 mod percolate;
 mod phrase;
 mod phrasematch;

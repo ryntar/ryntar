@@ -6362,14 +6362,29 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// [`ShardCtx::keyword_rows`] of the given codes (ascending).
+    /// (Deleted ones too.)
     pub(crate) fn keyword_rows_of(&self, st: &SegState, f: &FieldDef, codes: Vec<u32>) -> EsResult<RoaringBitmap> {
-        self.keyword_rows(st, f, |_| codes)
+        self.all_keyword_rows(st, f, |_| codes)
+    }
+
+    /// [`ShardCtx::all_keyword_rows`] without the deleted ones.
+    fn keyword_rows(
+        &self,
+        st: &SegState,
+        f: &FieldDef,
+        pick: impl FnOnce(&[Arc<str>]) -> Vec<u32>,
+    ) -> EsResult<RoaringBitmap> {
+        let mut docs = self.all_keyword_rows(st, f, pick)?;
+        if let Some(d) = &st.deletes {
+            docs -= &**d;
+        }
+        Ok(docs)
     }
 
     /// Rows of a keyword column one of whose values has one of the dictionary codes chosen by `pick`
     /// (ascending). The scan compares integers; a handful of codes is answered from the inverted index of the
     /// column when it has one.
-    fn keyword_rows(
+    fn all_keyword_rows(
         &self,
         st: &SegState,
         f: &FieldDef,
@@ -6439,9 +6454,6 @@ impl<'a> ShardCtx<'a> {
                     }
                 }
             }
-        }
-        if let Some(d) = &st.deletes {
-            docs -= &**d;
         }
         Ok(docs)
     }

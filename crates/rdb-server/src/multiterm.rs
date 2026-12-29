@@ -59,6 +59,12 @@ enum Syntax {
 }
 
 impl Source {
+    /// The bytes of its text.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
     pub fn matcher(&self) -> EsResult<TermMatcher> {
         let ci = self.case_insensitive;
         Ok(match self.kind {

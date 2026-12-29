@@ -9517,6 +9517,12 @@ impl StructCache {
         self.charge(&mut g, k, n);
     }
 
+    /// The bytes an entry is counted with.
+    pub fn size_of(&self, k: StructKey) -> Option<usize> {
+        let g = self.map.read().unwrap_or_else(|p| p.into_inner());
+        g.0.get(&k).map(|e| e.w)
+    }
+
     /// Drops one entry (a structure replaced by another).
     pub fn remove(&self, k: (u64, u8, u32)) {
         let mut g = self.map.write().unwrap_or_else(|p| p.into_inner());
