@@ -9,7 +9,7 @@
 //! ten minutes they have. Nothing else that needs the network should run beside this test.
 //!
 //! All of them take hours on one machine; `.github/workflows/memory.yml` runs them in parts on twelve. `NODES` (0, 1 or 2),
-//! `PART` (2/4), `ATTACK` (parts of names) and `SIDE` (how many at the same time) choose.
+//! `PART` (2/4), `ATTACK` (parts of names) and `SIDE` (how many at the same time) choose; `PATIENCE` multiplies the time they have.
 // (the standard collections are kept out of the server, where memory may be refused)
 #![allow(clippy::disallowed_types)]
 use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
@@ -162,7 +162,7 @@ impl Target {
     ) -> (u16, String) {
         let start = Instant::now();
         let mut c = TcpStream::connect(self.http).expect("connect");
-        c.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
+        c.set_read_timeout(Some(patience(90))).unwrap();
         let head = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{}{head}\r\n\r\n",
             if signs_in() { BASIC } else { "" }
@@ -5981,13 +5981,19 @@ fn peer(at: &str) {
     std::process::exit(0);
 }
 
+/// So many seconds, times `PATIENCE`: for slower machines.
+fn patience(secs: u64) -> Duration {
+    let times = std::env::var("PATIENCE").map_or(1, |n| n.parse().expect("a number"));
+    Duration::from_secs(secs * times)
+}
+
 /// The process of one attack.
 fn attacked(name: &str, nodes: usize) {
     let attack = ATTACKS.iter().find(|a| a.0 == name).expect("an attack").1;
     // (a server that hangs fails, too)
     rdb_common::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(600));
-        eprintln!("the attack takes more than ten minutes");
+        std::thread::sleep(patience(600));
+        eprintln!("the attack takes more than its {} s", patience(600).as_secs());
         std::process::abort();
     });
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));

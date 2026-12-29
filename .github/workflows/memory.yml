@@ -61,3 +61,4 @@ jobs:
           NODES: ${{ matrix.nodes }}
           PART: ${{ matrix.part }}/4
           SIDE: 3 # (at the same time: the machine has four processors)
+          PATIENCE: 3 # (and they are slower than those the limits of time are made for)
