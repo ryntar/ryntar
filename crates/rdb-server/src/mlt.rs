@@ -253,8 +253,8 @@ impl Mlt {
             match f {
                 Some(f) if f.declared.is_some() || !matches!(f.ty, FType::Text { .. } | FType::Keyword { .. }) => {
                     if self.strict {
-                        return Err(refused(format!(
-                            "failed to create query: more_like_this only supports text/keyword fields: [{name}]"
+                        return Err(crate::query::unmade(format!(
+                            "more_like_this only supports text/keyword fields: [{name}]"
                         )));
                     }
                 }

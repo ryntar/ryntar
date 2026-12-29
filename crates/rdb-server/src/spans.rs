@@ -981,7 +981,7 @@ pub fn eval(ctx: &ShardCtx<'_>, q: &Positional, boost: f32, st: &SegState, need:
                 sum_idf += idf(df, dc) as f64;
             }
         }
-        Some(ctx.bm25(boost, sum_idf as f32, dc, ttf))
+        Some(ctx.bm25(f, boost, sum_idf as f32, dc, ttf))
     } else {
         None
     };

@@ -66,6 +66,7 @@ pub struct TextField {
     pub norms: Norms,
     pub doc_count: u64,
     pub sum_ttf: u64,
+    sum_df: rdb_common::sync::OnceLock<u64>,
     /// rows where the field has a value (for exists)
     pub present: roaring::RoaringBitmap,
 }
@@ -288,7 +289,8 @@ impl Collected {
     }
 
     #[inline]
-    fn add(&mut self, row: u32, term: &str, pos: u32) {
+    /// Whether the term is new in the row.
+    fn add(&mut self, row: u32, term: &str, pos: u32) -> bool {
         let slot = match self.slots.get(term) {
             Some(&s) => s,
             None => {
@@ -300,7 +302,8 @@ impl Collected {
             }
         };
         let acc = &mut self.accs[slot as usize];
-        if acc.docs.last() != Some(&row) {
+        let new = acc.docs.last() != Some(&row);
+        if new {
             acc.docs.push(row);
             acc.freqs.push(0);
             self.made += 12;
@@ -311,6 +314,7 @@ impl Collected {
         if let Some(f) = acc.freqs.last_mut() {
             *f += 1;
         }
+        new
     }
 
     /// The row at hand is complete, or goes on in another run.
@@ -342,6 +346,7 @@ impl Collected {
 fn analyze_range(
     an: &crate::analysis::Analyzer,
     shingle: u8,
+    freqs: bool,
     gap: u32,
     a: u32,
     b: u32,
@@ -363,12 +368,12 @@ fn analyze_range(
             let mut prev_pos: Option<u32> = None;
             for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
                 // overlapping tokens (same position) do not count towards length (discountOverlaps)
-                if prev_pos != Some(pos) {
-                    len += 1;
-                }
+                let longer = prev_pos != Some(pos);
                 prev_pos = Some(pos);
                 last = last.max(pos);
-                held.add(row, term, base.saturating_add(pos));
+                let new = held.add(row, term, base.saturating_add(pos));
+                // (without frequencies a document is as long as it has distinct terms)
+                len += u32::from(if freqs { longer } else { new });
                 ttf += 1;
                 if held.made > room && failed.is_none() {
                     held.end_row();
@@ -555,6 +560,7 @@ impl TextField {
         use rayon::prelude::*;
         let an = analyzer_of(f, reg)?;
         let gap = reg.gap(f);
+        let freqs = Rule::of(f).freqs;
         let n = rows as usize;
         let mut st = Stats::new(n);
         let mut maps = new_maps();
@@ -579,7 +585,7 @@ impl TextField {
                     .par_iter()
                     .map(|&(x, y)| {
                         // (sorted on this thread: a wait for others here would start more ranges on top of this one)
-                        analyze_range(&an, f.shingle, gap, x, y, room, get, &|k, mut list| {
+                        analyze_range(&an, f.shingle, freqs, gap, x, y, room, get, &|k, mut list| {
                             list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
                             write(format!("r{x}-{k}"), list)
                         })
@@ -1356,6 +1362,7 @@ impl TextField {
         })?;
         let (map, off, len) = file.norms_view();
         Ok(TextField {
+            sum_df: Default::default(),
             norms: Norms { map, off, len },
             doc_count: file.doc_count,
             sum_ttf: file.sum_ttf,
@@ -1383,12 +1390,15 @@ impl TextField {
 
     /// The sum of the document frequencies of all terms, from the dictionary (no postings are read).
     pub fn sum_df(&self) -> EsResult<u64> {
+        if let Some(sum) = self.sum_df.get() {
+            return Ok(*sum);
+        }
         let mut sum = 0;
         let mut it = self.file.all_terms();
         while it.next()? {
             sum += u64::from(it.info().df);
         }
-        Ok(sum)
+        Ok(*self.sum_df.get_or_init(|| sum))
     }
 
     /// The number of a term, if the dictionary has it.
@@ -1661,11 +1671,54 @@ pub fn idf(doc_freq: u64, doc_count: u64) -> f32 {
     (1.0 + (doc_count as f64 - doc_freq as f64 + 0.5) / (doc_freq as f64 + 0.5)).ln() as f32
 }
 
+/// What the mapping of a field leaves of the score of a term.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Rule {
+    /// `similarity: boolean`, and the texts that are only matched: the boost is the score
+    pub flat: bool,
+    /// the length of the document counts
+    pub norms: bool,
+    /// how often the term is in the document counts
+    pub freqs: bool,
+    /// only matched: also how near a term is to the one asked for does not count
+    pub constant: bool,
+}
+
+impl Rule {
+    pub const FULL: Rule = Rule {
+        flat: false,
+        norms: true,
+        freqs: true,
+        constant: false,
+    };
+
+    pub fn of(f: &crate::mapping::FieldDef) -> Rule {
+        if f.extra.is_empty() && f.declared.is_none() {
+            return Self::FULL;
+        }
+        let word = |k: &str| f.extra.get(k).and_then(|v| v.as_str());
+        let constant = matches!(f.type_name(), "match_only_text" | "wildcard")
+            || !f.ty.is_text() && crate::ip::disabled(f, "index");
+        // (a flattened object keeps the option and scores as without it)
+        let boolean = word("similarity") == Some("boolean") && f.type_name() != "flattened";
+        Rule {
+            constant,
+            flat: boolean || constant,
+            norms: !crate::ip::disabled(f, "norms"),
+            freqs: !(f.ty.is_text() && word("index_options") == Some("docs")),
+        }
+    }
+}
+
 /// BM25 scorer for a single term (or phrase): weight and the table of inverse norms.
 pub struct Bm25 {
     weight: f32,
     avgdl: f32,
     cache: [f32; 256],
+    /// the frequency that counts at most
+    most: f32,
+    /// not of [`Rule::FULL`]: what blocks of postings tell of their best scores is of no use
+    loose: bool,
 }
 
 impl Bm25 {
@@ -1692,7 +1745,30 @@ impl Bm25 {
             weight: boost * idf,
             avgdl,
             cache,
+            most: f32::INFINITY,
+            loose: false,
         }
+    }
+
+    /// The scorer of a field whose mapping leaves something out.
+    pub fn ruled(mut self, rule: Rule, boost: f32) -> Bm25 {
+        if rule == Rule::FULL {
+            return self;
+        }
+        self.loose = true;
+        if rule.flat {
+            // (`score` then gives the weight itself)
+            self.weight = boost;
+            self.cache = [f32::INFINITY; 256];
+            return self;
+        }
+        if !rule.norms {
+            self.cache = [Self::inv_norm(self.avgdl, 1); 256];
+        }
+        if !rule.freqs {
+            self.most = 1.0;
+        }
+        self
     }
 
     #[inline]
@@ -1721,6 +1797,9 @@ impl Bm25 {
     /// their mean length were `mean`. What the length takes off changes by no more than the mean does.
     #[inline]
     pub fn bound(&self, freq: f32, norm: u8, mean: f32) -> f32 {
+        if self.loose {
+            return self.max();
+        }
         if mean == self.avgdl {
             return self.score(freq, norm);
         }
@@ -1731,6 +1810,9 @@ impl Bm25 {
 
     /// For every norm a frequency below which no score is above `thr`.
     pub fn least_freqs(&self, thr: f32, out: &mut [f32; 256]) {
+        if self.loose {
+            return out.fill(0.0);
+        }
         // (the score is reckoned with a few roundings of its weight)
         let (w, thr) = (self.weight as f64, thr as f64 - self.weight as f64 * 3e-7);
         let tf = if thr < w { w / (w - thr) - 1.0 } else { f64::INFINITY };
@@ -1747,7 +1829,7 @@ impl Bm25 {
     #[inline]
     pub fn score(&self, freq: f32, norm: u8) -> f32 {
         let ni = self.cache[norm as usize];
-        self.weight - self.weight / (1.0 + freq * ni)
+        self.weight - self.weight / (1.0 + freq.min(self.most) * ni)
     }
 }
 
@@ -1919,6 +2001,7 @@ mod tests {
                     analyze_range(
                         &an,
                         0,
+                        true,
                         POSITION_GAP,
                         0,
                         rows.len() as u32,

@@ -399,7 +399,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
                 return legacy();
             };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let graph = ctx.query_graph(&an, query);
+            let graph = ctx.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(Box::new(MatchNone::new(Some(0.0))));
             }

@@ -249,7 +249,7 @@ impl Marker<'_, '_> {
                     self.pattern(&if prefix { format!("{query}*") } else { query.clone() });
                     return Ok(known || self.matches_row(q)?);
                 }
-                let toks = ctx.search_analyzer(f, analyzer.as_deref())?.analyze(query);
+                let toks = ctx.phrase_analyzer(f, analyzer.as_deref())?.analyze(query);
                 let base = toks.first().map_or(0, |t| t.pos);
                 let n = toks.len();
                 let slots: Vec<(Vec<Word>, u32)> = toks

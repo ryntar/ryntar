@@ -3097,6 +3097,13 @@ pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> 
             FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => {
                 for_index(analyzer)?;
                 analyzers.get(f.search_analyzer().unwrap_or(analyzer))?;
+                if let Some(quoted) = f.extra.get("search_quote_analyzer").and_then(|a| a.as_str()) {
+                    if analyzers.get(quoted).is_err() && !crate::memgov::is_acknowledged() {
+                        return Err(EsError::illegal(format!(
+                            "analyzer [{quoted}] has not been configured in mappings"
+                        )));
+                    }
+                }
             }
             _ => {}
         }

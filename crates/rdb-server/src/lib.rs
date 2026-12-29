@@ -160,6 +160,8 @@ mod longest;
 mod low_search_tests;
 mod mapcheck;
 mod mapping;
+#[cfg(test)]
+mod mapscores_tests;
 mod mapvalues;
 #[cfg(test)]
 mod mapvalues_tests;

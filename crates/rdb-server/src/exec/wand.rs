@@ -291,7 +291,7 @@ fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: boo
     let mut pre = Vec::new();
     let sim = if scored {
         let (dc, ttf) = ctx.field_stats(f)?;
-        let sim = ctx.bm25(boost, idf(ctx.doc_freq_keep(f, &term, Some(&mut pre))?, dc), dc, ttf);
+        let sim = ctx.bm25(f, boost, idf(ctx.doc_freq_keep(f, &term, Some(&mut pre))?, dc), dc, ttf);
         pre.sort_unstable_by_key(|p| p.0);
         sim
     } else {
@@ -353,7 +353,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let graph = ctx.query_graph(&an, query);
+            let graph = ctx.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -408,7 +408,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 return Ok(None);
             };
             let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let graph = ctx.query_graph(&an, query);
+            let graph = ctx.query_graph(f.shingle, &an, query);
             if graph.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -441,8 +441,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
             };
-            let an = ctx.search_analyzer(f, analyzer.as_deref())?;
-            let toks = an.analyze(query);
+            let an = ctx.phrase_analyzer(f, analyzer.as_deref())?;
+            let (f, toks) = ctx.phrase_words(f, &an, query, *slop);
             if toks.is_empty() {
                 return Ok(Some(Node::Nothing));
             }
@@ -465,7 +465,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                     p.sort_unstable_by_key(|p| p.0);
                     pre.push(p);
                 }
-                ctx.bm25(*boost, sum_idf as f32, dc, ttf)
+                ctx.bm25(f, *boost, sum_idf as f32, dc, ttf)
             } else {
                 Bm25::new(0.0, 0.0, 0, 0)
             };
@@ -489,7 +489,13 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             let Some(f) = text_field(ctx, field) else {
                 return Ok(None);
             };
-            let mut toks = ctx.search_analyzer(f, analyzer.as_deref())?.analyze(query);
+            let mut toks = ctx.phrase_analyzer(f, analyzer.as_deref())?.analyze(query);
+            if crate::ip::disabled(f, "index") {
+                return Ok(Some(Node::Nothing));
+            }
+            if let Some((f, start)) = ctx.phrase_start(f, &toks, *slop) {
+                return Ok(Some(term_node(ctx, f, start, *boost, scored)?));
+            }
             let Some(end) = toks.pop() else {
                 return Ok(Some(Node::Nothing));
             };
@@ -520,7 +526,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
                 for t in &toks {
                     sum_idf += idf(ctx.doc_freq(f, &t.term)?, dc) as f64;
                 }
-                ctx.bm25(*boost, sum_idf as f32, dc, ttf)
+                ctx.bm25(f, *boost, sum_idf as f32, dc, ttf)
             } else {
                 Bm25::new(0.0, 0.0, 0, 0)
             };

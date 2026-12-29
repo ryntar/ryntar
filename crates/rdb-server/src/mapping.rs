@@ -317,10 +317,20 @@ impl FieldDef {
                 analyzer,
                 search_analyzer,
             } => {
+                let quoted = def.contains_key("search_quote_analyzer");
                 if analyzer != "standard" {
                     def.insert("analyzer".into(), json!(analyzer));
+                } else if search_analyzer.is_some() || quoted {
+                    // (whether it was named is told by the option)
+                    def.entry("analyzer").or_insert_with(|| json!("default"));
                 }
-                if let Some(s) = search_analyzer {
+                let searched = search_analyzer.clone();
+                let searched = searched.or_else(|| {
+                    quoted
+                        .then(|| def.get("analyzer")?.as_str().map(String::from))
+                        .flatten()
+                });
+                if let Some(s) = searched {
                     def.insert("search_analyzer".into(), json!(s));
                 }
             }
@@ -329,6 +339,8 @@ impl FieldDef {
                 def.entry("max_shingle_size").or_insert_with(|| json!(3));
                 if analyzer != "standard" {
                     def.insert("analyzer".into(), json!(analyzer));
+                } else if def.contains_key("search_analyzer") {
+                    def.entry("analyzer").or_insert_with(|| json!("default"));
                 }
             }
             FType::Date { format } | FType::Range(crate::ranges::RangeKind::Date { format })
@@ -910,6 +922,7 @@ impl Mapping {
         let analyzer = v
             .get("analyzer")
             .and_then(|a| a.as_str())
+            .filter(|a| *a != "default")
             .unwrap_or("standard")
             .to_string();
         Ok(Some(match t {
@@ -918,7 +931,11 @@ impl Mapping {
             },
             "text" | "match_only_text" => FType::Text {
                 analyzer,
-                search_analyzer: v.get("search_analyzer").and_then(|a| a.as_str()).map(String::from),
+                search_analyzer: v
+                    .get("search_analyzer")
+                    .and_then(|a| a.as_str())
+                    .filter(|a| *a != "default")
+                    .map(String::from),
             },
             "search_as_you_type" => FType::SearchAsYouType { analyzer },
             "long" | "unsigned_long" => FType::Long,
@@ -1110,6 +1127,32 @@ impl Mapping {
             self.defaults.settle(f);
         }
         Ok(())
+    }
+
+    /// The fields a text keeps for its own use score by the options of the text.
+    fn inner_options(&mut self, path: &str) {
+        let Some(of) = self.fields.get(path).map(|f| f.extra.clone()) else {
+            return;
+        };
+        for suffix in ["._2gram", "._3gram", "._4gram", "._index_prefix", PAIRS] {
+            let Some(f) = self
+                .fields
+                .get_mut(&format!("{path}{suffix}"))
+                .filter(|f| f.shingle != 0)
+            else {
+                continue;
+            };
+            for name in ["norms", "similarity", "index_options"] {
+                // (the pairs of words are scored as usual)
+                match of.get(name).filter(|_| name != "similarity" || suffix != PAIRS) {
+                    Some(v) => f.extra.insert(name.into(), v.clone()),
+                    None => f.extra.remove(name),
+                };
+            }
+            if f.shingle == 255 {
+                f.extra.insert("norms".into(), J::Bool(false));
+            }
+        }
     }
 
     /// The nested paths a field or object path lies in, outermost first.
@@ -1463,8 +1506,26 @@ impl Mapping {
                             self.flattened_key(&format!("{path}#{p}"), &path)?;
                         }
                     }
+                    let pairs = v.get("index_phrases").is_some_and(|x| json_word(x) == "true");
+                    if let (true, Some(FType::Text { analyzer, .. })) =
+                        (pairs, self.fields.get(&path).map(|f| f.ty.clone()))
+                    {
+                        let ty = FType::Text {
+                            analyzer,
+                            search_analyzer: None,
+                        };
+                        self.add_field(&format!("{path}{PAIRS}"), ty, &path, 2)?;
+                    }
                     if sayt {
-                        for (suffix, sh) in [("._2gram", 2u8), ("._3gram", 3), ("._index_prefix", 255)] {
+                        let most = v.get("max_shingle_size").and_then(|n| json_word(n).parse().ok());
+                        let most = most.unwrap_or(3u8);
+                        let kept = [
+                            ("._2gram", 2u8),
+                            ("._3gram", 3),
+                            ("._4gram", 4),
+                            ("._index_prefix", 255),
+                        ];
+                        for (suffix, sh) in kept.into_iter().filter(|k| k.1 <= most || k.1 == 255) {
                             self.add_field(
                                 &format!("{path}{suffix}"),
                                 FType::Text {
@@ -1476,6 +1537,7 @@ impl Mapping {
                             )?;
                         }
                     }
+                    self.inner_options(&path);
                     if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
                         for (sub, sv) in fs {
                             let sp = format!("{path}.{sub}");
@@ -1564,6 +1626,12 @@ impl Mapping {
                 match k.as_str() {
                     // printed from the typed definition, or handled by the caller
                     "search_analyzer" if matches!(def.ty, FType::SearchAsYouType { .. }) => {
+                        def.extra.insert(k.clone(), x.clone());
+                    }
+                    "analyzer"
+                        if matches!(def.ty, FType::Text { .. } | FType::SearchAsYouType { .. })
+                            && x.as_str() == Some("standard") =>
+                    {
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "type" | "fields" | "properties" | "analyzer" | "search_analyzer" | "ignore_above" | "format"
@@ -2413,6 +2481,9 @@ fn merge_declared(root: &mut Map<String, J>, path: &str, opts: &J) {
         }
     }
 }
+
+/// The name, after that of a text with `index_phrases`, of the field with its pairs of words.
+pub(crate) const PAIRS: &str = "._index_phrase";
 
 /// The levels a mapping may have, whatever `index.mapping.depth.limit` says.
 pub const MAX_LEVELS: usize = 100;

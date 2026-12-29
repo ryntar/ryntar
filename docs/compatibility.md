@@ -128,7 +128,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   answers nothing from the one it had. A closed index stays in memory as an open one does: closing frees nothing. `wait_for_active_shards` is
   taken and not waited for;
 * types: `keyword` (`ignore_above` → `_ignored`), `text` (analyzer / search_analyzer, multi-fields), `search_as_you_type`
-  (`_2gram`, `_3gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
+  (`_2gram`, `_3gram`, `_4gram`, `_index_prefix`), `long`, `integer`, `short`, `byte`, `double`, `float`, `half_float`,
   `date` (the `format` of the field is what documents and queries are read by), `boolean`, `geo_point`,
   `geo_shape`, `scaled_float` (`scaling_factor`), `unsigned_long`, `date_nanos`, `wildcard`, `match_only_text`,
   `constant_keyword`, `token_count`, `flattened` (queries on the field and on `field.key`), `binary`, `ip`,
@@ -145,8 +145,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   field that is neither indexed nor has doc values is not searched and is not there for `exists`, one without doc values is not
   sorted by nor aggregated, a value `coerce: false` does not take is refused. Their values are checked, and printed as ES
   prints them. An index that was made before keeps its documents; what is written from now on is held to its mapping.
-  `norms`, `similarity` and `index_options` of `text` fields are kept and printed only: they always have norms, frequencies
-  and positions, and are scored with BM25;
+* `norms`, `similarity` (`BM25`, `boolean`), `index_options`, `index_phrases`, `max_shingle_size`, `search_quote_analyzer`
+  and `split_queries_on_whitespace` do what they do in ES, to the scores: without positions a phrase, a span and an interval
+  are refused. (Up to 1.5.2 they were kept and printed only; in an index made by such a version a text with
+  `index_options: docs` keeps the lengths of its documents until it is reindexed, and phrases of a text with
+  `index_phrases` are scored by their words.) Refused where ES takes them: `norms: true` and `index_options: freqs` of a
+  `keyword` or `flattened` field, `doc_values: true` and `fielddata_frequency_filter` of a `text` one. Differences:
+  `combined_fields` over a `match_only_text` field scores a word by its boost; a phrase of a query string on a text with
+  `index: false` finds nothing where ES fails the request;
 * an object given to a field that takes none is refused as in ES (up to 1.5.2 `date_nanos`, `token_count`, `rank_feature`
   and `version` fields got fields below them). Refused where ES takes them: `properties` of a `flattened` field, `store` and
   `doc_values` of a `binary` one, a `locale` other than of English words with a format that writes words, and an

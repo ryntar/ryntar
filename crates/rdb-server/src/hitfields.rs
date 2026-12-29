@@ -691,6 +691,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 Some(f) => {
                     let an = self.ctx.search_analyzer(f, analyzer.as_deref())?;
                     let graph = self.ctx.query_graph(
+                        f.shingle,
                         &an,
                         match q {
                             Q::Match { query, .. } => query,
@@ -740,11 +741,24 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let Ok(i) = p.docs.binary_search(&row) else {
             return Ok(None);
         };
-        let freq = p.freqs[i] as f32;
+        let rule = crate::text::Rule::of(f);
+        let freq = if rule.freqs { p.freqs[i] as f32 } else { 1.0 };
+        let named = format!("weight({}:{term} in {row}) [PerFieldSimilarity], result of:", f.path);
+        if rule.constant {
+            return Ok(Some(node(boost, format!("ConstantScore({}:{term})", f.path), vec![])));
+        }
+        if rule.flat {
+            let boosted = vec![node(boost, "boost, query boost", vec![])];
+            let of = node(boost, "score(BooleanWeight), computed from:", boosted);
+            return Ok(Some(node(boost, named, vec![of])));
+        }
         let (dc, ttf) = self.ctx.field_stats(f)?;
         let df = self.ctx.doc_freq(f, term)?;
         let idf = crate::text::idf(df, dc);
-        let dl = crate::text::byte4_to_int(tf.norms[row as usize]) as f32;
+        let dl = match rule.norms {
+            true => crate::text::byte4_to_int(tf.norms[row as usize]) as f32,
+            false => 1.0,
+        };
         let avgdl = if dc == 0 { 1.0 } else { (ttf as f64 / dc as f64) as f32 };
         let (k1, b) = (crate::text::K1, crate::text::B);
         let tf_part = freq / (freq + k1 * (1.0 - b + b * dl / avgdl));
@@ -752,7 +766,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let value = self.ctx.term_sim(f, term, boost)?.score(freq, tf.norms[row as usize]);
         Ok(Some(node(
             value,
-            format!("weight({}:{term} in {row}) [PerFieldSimilarity], result of:", f.path),
+            named,
             vec![node(
                 value,
                 format!("score(freq={freq:.1}), computed as boost * idf * tf from:"),

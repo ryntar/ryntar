@@ -532,6 +532,70 @@ fn or(mut ways: Vec<SpanQ>) -> SpanQ {
 }
 
 impl ShardCtx<'_> {
+    /// `split_queries_on_whitespace` of a keyword: a `match` with several words is one of each of them.
+    fn words_of_keyword(&self, f: &FieldDef, q: &Q) -> Option<Q> {
+        let root = f
+            .hidden
+            .then(|| self.mapping.get(&f.source_path))
+            .flatten()
+            .unwrap_or(f);
+        let split = root.extra.get("split_queries_on_whitespace") == Some(&serde_json::Value::Bool(true));
+        let (query, and, msm, boost) = match q {
+            Q::Match {
+                query,
+                and,
+                msm,
+                boost,
+                analyzer: None,
+                ..
+            } => (query, and, msm, boost),
+            Q::BoolPrefix { query, boost, more, .. } if more.analyzer.is_none() => (query, &more.and, &more.msm, boost),
+            _ => return None,
+        };
+        // (Elasticsearch splits no text for a field with a normalizer)
+        let split = split && root.normalizer.is_none();
+        if !split || !query.contains(char::is_whitespace) {
+            return None;
+        }
+        let one = |word: &str| {
+            let mut one = q.clone();
+            match &mut one {
+                Q::Match { query, msm, boost, .. } => (*query, *msm, *boost) = (word.to_string(), None, 1.0),
+                Q::BoolPrefix { query, boost, .. } => (*query, *boost) = (word.to_string(), 1.0),
+                _ => {}
+            }
+            one
+        };
+        let mut words: Vec<Q> = query.split_whitespace().map(one).collect();
+        if let Q::BoolPrefix { field, query, .. } = q {
+            let list: Vec<&str> = query.split_whitespace().collect();
+            let whole = |w: &&str| Q::Term {
+                field: field.clone(),
+                value: serde_json::Value::String(w.to_string()),
+                boost: 1.0,
+            };
+            let start = words.pop();
+            words = list
+                .iter()
+                .take(list.len().saturating_sub(1))
+                .map(whole)
+                .chain(start)
+                .collect();
+        }
+        if words.is_empty() {
+            return Some(Q::MatchNone);
+        }
+        let (must, should) = if *and { (words, vec![]) } else { (vec![], words) };
+        Some(Q::Bool {
+            must,
+            filter: vec![],
+            should,
+            must_not: vec![],
+            msm: msm.clone(),
+            boost: *boost,
+        })
+    }
+
     /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
     /// query is one of a plain row of words.
     pub(crate) fn graph_query(&self, q: &Q) -> EsResult<Option<Q>> {
@@ -568,10 +632,16 @@ impl ShardCtx<'_> {
             } => (field, query, more.analyzer.as_deref(), *boost),
             _ => return Ok(None),
         };
-        let Some(f) = self.mapping.get(field).filter(|f| f.ty.is_text()) else {
+        let Some(f) = self.mapping.get(field) else {
             return Ok(None);
         };
-        let an = self.search_analyzer(f, analyzer)?;
+        if !f.ty.is_text() {
+            return Ok(self.words_of_keyword(f, q));
+        }
+        let an = match q {
+            Q::MatchPhrase { .. } | Q::MatchPhrasePrefix { .. } => self.phrase_analyzer(f, analyzer)?,
+            _ => self.search_analyzer(f, analyzer)?,
+        };
         if let Q::BoolPrefix { more, .. } = q {
             // a word with something after it (a space, a stop word) is a whole word, not the start of one; only a
             // text that is a graph takes its last part for a prefix in any case

@@ -136,6 +136,7 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
                 )));
             }
             "fielddata_frequency_filter" => {
+                let option = k;
                 let Some(given) = v.as_object() else {
                     return Err(EsError::mapper_parsing(format!(
                         "[{k}] of the field [{name}] must be an object"
@@ -155,6 +156,9 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
                             )))
                         }
                     }
+                }
+                if !given.is_empty() {
+                    return Err(EsError::unsupported(format!("[{option}] of the field [{path}]")));
                 }
             }
             "index_prefixes" => {
@@ -191,6 +195,32 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
                         json_word(v)
                     )));
                 }
+            }
+            "doc_values" if ty == "text" && json_word(v) == "true" => {
+                return Err(EsError::unsupported(format!("[{k}] of the text field [{path}]")));
+            }
+            "index_phrases" if json_word(v) == "true" && !crate::memgov::is_acknowledged() => {
+                let given = |k: &str| o.get(k).map(json_word).unwrap_or_default();
+                if given("index") == "false" {
+                    return Err(EsError::illegal(format!(
+                        "Cannot set index_phrases on unindexed field [{path}]"
+                    )));
+                }
+                if matches!(given("index_options").as_str(), "docs" | "freqs") {
+                    return Err(EsError::illegal(format!(
+                        "Cannot set index_phrases on field [{path}] if positions are not enabled"
+                    )));
+                }
+            }
+            // (neither is kept for a keyword: a value written twice in a document is there once)
+            "norms" if matches!(ty, "keyword" | "flattened") && json_word(v) == "true" => {
+                return Err(EsError::unsupported(format!("[{k}] of the {ty} field [{path}]")));
+            }
+            "index_options" if matches!(ty, "keyword" | "flattened") && json_word(v) != "docs" => {
+                return Err(EsError::unsupported(format!(
+                    "[{k}: {}] of the {ty} field [{path}]",
+                    json_word(v)
+                )));
             }
             "store" | "doc_values" if ty == "binary" && json_word(v) == "true" => {
                 return Err(EsError::unsupported(format!("[{k}] of the binary field [{path}]")));

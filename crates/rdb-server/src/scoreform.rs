@@ -923,7 +923,7 @@ impl ShardCtx<'_> {
             return Ok(None);
         };
         let an = self.search_analyzer(f, analyzer.as_deref())?;
-        let graph = self.query_graph(&an, query);
+        let graph = self.query_graph(f.shingle, &an, query);
         let n = graph.len();
         if n == 0 || graph.iter().any(|a| a.len() != 1 || a[0].len() != 1) {
             return Ok(None);
