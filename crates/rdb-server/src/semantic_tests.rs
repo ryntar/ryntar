@@ -229,6 +229,28 @@ fn a_text_is_sent_to_the_service_once() {
 }
 
 #[test]
+fn documents_written_again_have_vectors_of_their_text() {
+    let (s, _) = ready();
+    call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "a cat"}));
+    let script = json!({"script": {"source": "ctx._source.s = 'a dog'"}});
+    call(&s, "POST /docs/_update_by_query?refresh=true", script);
+    let dog = json!({"semantic": {"field": "s", "query": "dog"}});
+    assert_eq!(found(&s, "docs", dog.clone()), of(&[("1", 1.0)]));
+    let fields = json!({"s": {"type": "semantic_text", "inference_id": "e"}});
+    call(&s, "PUT /copy", json!({"mappings": {"properties": fields}}));
+    let to = json!({"source": {"index": "docs"}, "dest": {"index": "copy"}});
+    call(&s, "POST /_reindex?refresh=true", to);
+    assert_eq!(found(&s, "copy", dog), of(&[("1", 1.0)]));
+    // (an index without such a field gets the text alone)
+    call(
+        &s,
+        "POST /_reindex?refresh=true",
+        json!({"source": {"index": "docs"}, "dest": {"index": "plain"}}),
+    );
+    assert_eq!(call(&s, "GET /plain/_doc/1", J::Null)["_source"], json!({"s": "a dog"}));
+}
+
+#[test]
 fn a_semantic_field_says_what_it_cannot_do() {
     let (s, _) = ready();
     call(&s, "PUT /docs/_doc/1?refresh=true", json!({"s": "a cat"}));

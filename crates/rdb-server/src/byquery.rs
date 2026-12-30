@@ -257,6 +257,22 @@ fn page_as_written(srv: &Server, method: &str, path: &str, query: Vec<(String, S
     Ok(page)
 }
 
+/// The `_source` of a search whose documents are written again: with their vectors, which a search leaves out unless it
+/// is asked for them. `asked`: what the request says, which goes before.
+fn whole_source(asked: Option<&J>) -> J {
+    let mut filter = match asked {
+        None | Some(J::Bool(true)) => serde_json::Map::new(),
+        Some(J::Object(o)) => o.clone(),
+        Some(names @ (J::String(_) | J::Array(_))) => {
+            serde_json::Map::from_iter([("includes".to_string(), names.clone())])
+        }
+        // (nothing of the source, or what the search refuses)
+        Some(other) => return other.clone(),
+    };
+    filter.entry("exclude_vectors").or_insert(J::Bool(false));
+    J::Object(filter)
+}
+
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path. `as_written`: a `_source` is the
 /// text it was sent as (see [`crate::util::raw_json`]). `search` has the `size` of a page.
@@ -272,6 +288,11 @@ pub(crate) fn scan(
     let size = search["size"].as_u64().unwrap_or(0) as usize;
     search["sort"] = json!(["_doc"]);
     let wants = search.get("_source") != Some(&J::Bool(false));
+    // (the vectors of a semantic text come with the others. They are made anew where it is written: a script may have
+    // changed the text, another index may have another model)
+    let of_texts = crate::semantic::KEY;
+    let bare =
+        search["_source"]["exclude_vectors"] == json!(false) && !search["_source"].to_string().contains(of_texts);
     search["seq_no_primary_term"] = json!(true);
     search["version"] = json!(true);
     search["track_total_hits"] = json!(true);
@@ -315,6 +336,12 @@ pub(crate) fn scan(
         };
         let whole = hits.len();
         hits.retain(&takes);
+        if bare {
+            let sources = hits.iter_mut().filter_map(|h| h.get_mut("_source")?.as_object_mut());
+            sources.for_each(|o| {
+                o.shift_remove(of_texts);
+            });
+        }
         if let Some(h) = hits.iter().find(|h| wants && h.get("_source").is_none()) {
             let name = |k: &str| h[k].as_str().unwrap_or("");
             let why = format!("[{}][{}] didn't store _source", name("_index"), name("_id"));
@@ -621,7 +648,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
-        json!({"query": query, "size": o.batch}),
+        json!({"query": query, "_source": whole_source(None), "size": o.batch}),
         false,
         takes,
         |hits| {
@@ -771,9 +798,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         o.pipeline = pipeline;
     }
     let mut search = json!({"query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
-    if let Some(filter) = source.get("_source") {
-        search["_source"] = filter.clone();
-    }
+    search["_source"] = whole_source(source.get("_source"));
     if remote.is_some() {
         let invalid = |why: String| {
             let why = format!("Validation Failed: 1: {why};");
@@ -902,6 +927,7 @@ pub(crate) fn copy(srv: &Server, from: &str, shard: u32, mut search: J, to: &str
         absent_is_deleted: false,
     };
     search["size"] = json!(o.batch);
+    search["_source"] = whole_source(search.get("_source"));
     let action = format!("{}\n", json!({"create": {"_index": to}}));
     let mut s = Stats::default();
     scan(

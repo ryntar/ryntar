@@ -590,6 +590,70 @@ fn a_reindex_that_deletes_what_is_not_there_has_no_conflict() {
 }
 
 #[test]
+fn documents_written_again_keep_their_vectors() {
+    let s = server();
+    let fields = json!({"v": {"type": "dense_vector", "dims": 2}, "raw": {"type": "dense_vector", "dims": 2, "index": false},
+        "b": {"type": "dense_vector", "dims": 2, "element_type": "byte"}, "w": {"type": "sparse_vector"},
+        "o": {"type": "nested", "properties": {"v": {"type": "dense_vector", "dims": 2}}}, "t": {"type": "keyword"}});
+    let mapping = json!({"mappings": {"properties": fields}});
+    good(&s, "PUT /from", mapping.clone());
+    let doc =
+        json!({"t": "a", "v": [3.0, 4.0], "raw": [2, 0.5], "b": [1, 2], "w": {"cat": 0.5}, "o": [{"v": [1.0, 2.0]}]});
+    good(&s, "PUT /from/_doc/1?refresh=true", doc.clone());
+    let source = |index: &str| {
+        let line = format!("GET /{index}/_doc/1?_source_exclude_vectors=false");
+        good(&s, &line, J::Null)["_source"].clone()
+    };
+    let shown = source("from");
+    assert_eq!(shown, doc);
+    let nearest = |index: &str| {
+        let knn = json!({"knn": {"field": "v", "query_vector": [3, 4], "k": 3}});
+        good(&s, &format!("POST /{index}/_search"), knn)["hits"]["total"]["value"].clone()
+    };
+
+    good(&s, "POST /from/_update_by_query?refresh=true", J::Null);
+    assert_eq!((source("from"), nearest("from")), (shown.clone(), json!(1)));
+    let script = json!({"script": {"source": "ctx._source.t = 'b'"}});
+    good(&s, "POST /from/_update_by_query?refresh=true", script.clone());
+    let mut changed = shown.clone();
+    changed["t"] = json!("b");
+    assert_eq!((source("from"), nearest("from")), (changed.clone(), json!(1)));
+
+    // what the request says of `_source` goes before
+    let cases = [
+        (J::Null, changed.clone()),
+        (json!(true), changed.clone()),
+        (json!(["t", "v"]), json!({"t": "b", "v": [3.0, 4.0]})),
+        (json!("o.*"), json!({"o": [{"v": [1.0, 2.0]}]})),
+        (
+            json!({"exclude": "raw", "includes": ["raw", "w"]}),
+            json!({"w": {"cat": 0.5}}),
+        ),
+        (
+            json!({"excludes": ["v", "o", "raw", "b"]}),
+            json!({"t": "b", "w": {"cat": 0.5}}),
+        ),
+        (json!({"exclude_vectors": true}), json!({"t": "b", "o": [{}]})),
+    ];
+    for (i, (filter, left)) in cases.into_iter().enumerate() {
+        let to = format!("to{i}");
+        good(&s, &format!("PUT /{to}"), mapping.clone());
+        let mut from = json!({"index": "from"});
+        if !filter.is_null() {
+            from["_source"] = filter.clone();
+        }
+        good(
+            &s,
+            "POST /_reindex?refresh=true",
+            json!({"source": from, "dest": {"index": to}}),
+        );
+        assert_eq!(source(&to), left, "{filter}");
+    }
+    let null = json!({"source": {"index": "from", "_source": null}, "dest": {"index": "to0"}});
+    assert_eq!(bad(&s, "POST /_reindex", null).0, 400);
+}
+
+#[test]
 fn the_subdomain_is_found_in_letters_of_any_script() {
     let s = server();
     let r = good(
