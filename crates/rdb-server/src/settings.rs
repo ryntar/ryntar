@@ -72,6 +72,10 @@ pub struct Config {
     /// mimalloc, `malloc_trim(0)` of glibc). Called from a thread of the server, up to 100 times a second, while the
     /// process is close to the memory of the machine or the container. Default: none.
     pub release_memory: Option<fn()>,
+    /// The program that reads the files of the ingest processor `attachment`: `ryntar-server`, or one that calls
+    /// [`crate::read_file`] when its first argument is [`crate::READ_FILE`]. Each file is then read by a process of its
+    /// own, with a limit of memory and time. Default: none, files are read in this process.
+    pub read_files_with: Option<PathBuf>,
     /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
     pub block_cache_size: Option<usize>,
     /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
@@ -206,6 +210,7 @@ impl Default for Config {
             data_dir: "./data".into(),
             memory_limit: None,
             release_memory: None,
+            read_files_with: None,
             block_cache_size: None,
             query_memory: None,
             ingest_memory: None,
@@ -669,6 +674,7 @@ impl Config {
             data_dir: core.data_dir,
             memory_limit: Some(core.memory_limit),
             release_memory: None,
+            read_files_with: None,
             block_cache_size: Some(core.block_cache_size),
             query_memory: Some(core.query_memory),
             ingest_memory: Some(core.ingest_memory),

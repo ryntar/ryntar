@@ -239,7 +239,7 @@ fn grows(now: usize, more: usize) {
     }
 }
 
-fn text(v: &J) -> String {
+pub fn text(v: &J) -> String {
     crate::memgov::made(crate::util::json_heap(v), "<ingest>");
     match v {
         J::String(s) => s.clone(),
@@ -1056,6 +1056,15 @@ fn handled(handlers: &[J], e: EsError, doc: &mut J, cx: &Cx<'_>) -> EsResult<Ste
     // (of a script the cause, not that it is one)
     let message = match e.reason.strip_prefix("runtime error: ") {
         Some(cause) if e.typ == "script_exception" => cause.to_string(),
+        // (of a file that cannot be read why)
+        _ if e.typ == "parse_exception" && e.reason.starts_with("Error parsing document in field [") => {
+            let mut why = e.extra.iter().find(|(k, _)| k == "caused_by").map(|(_, c)| c);
+            while let Some(c) = why.and_then(|w| w.get("caused_by")) {
+                why = Some(c);
+            }
+            why.and_then(|w| w["reason"].as_str())
+                .map_or(e.reason.clone(), String::from)
+        }
         _ => e.reason,
     };
     let (kind, tag, pipeline) = match from {
@@ -2120,6 +2129,55 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 set(doc, opt_str(cfg, "target_field").unwrap_or(kind), found)?;
             }
         }
+        "attachment" => {
+            let field = need_str(kind, cfg, "field")?;
+            check_path(field)?;
+            let file = match get(doc, field) {
+                None if !ignore_missing => return Err(missing_field(doc, field)),
+                None | Some(J::Null) if ignore_missing => return Ok(Step::Next),
+                None | Some(J::Null) => return Err(failed(format!("field [{field}] is null, cannot parse."))),
+                Some(J::String(s)) => crate::attachment::decode(s)?,
+                Some(other) => {
+                    let is = java_type(other);
+                    let why = format!("Content field [{field}] of unknown type [{is}], must be string or byte array");
+                    return Err(failed(why));
+                }
+            };
+            let name = match opt_str(cfg, "resource_name") {
+                Some(f) => string_of(doc, f, true)?,
+                None => None,
+            };
+            let said = match opt_str(cfg, "indexed_chars_field") {
+                Some(f) => {
+                    check_path(f)?;
+                    get(doc, f).filter(|v| !v.is_null()).map(|v| (f, v))
+                }
+                None => None,
+            };
+            let chars = match said {
+                Some((_, J::Number(n))) if java_type(&J::Number(n.clone())) == "java.lang.Integer" => n.as_i64(),
+                Some((f, v)) => {
+                    let is = java_type(v);
+                    let why = format!("field [{f}] of type [{is}] cannot be cast to [java.lang.Integer]");
+                    return Err(failed(why));
+                }
+                None => cfg.get("indexed_chars").and_then(int_of),
+            };
+            let chars = chars.unwrap_or(crate::attachment::USUAL_CHARS);
+            let found = crate::attachment::read(field, &file, name.as_deref(), chars, cx.run.until)?;
+            drop(file);
+            let on = cfg.get("properties").and_then(|p| p.as_array());
+            let on = |p: &str| {
+                let is = |x: &J| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case(p));
+                on.is_none_or(|on| on.iter().any(is))
+            };
+            let target = opt_str(cfg, "target_field").unwrap_or("attachment");
+            check_path(target)?;
+            set(doc, target, found.properties(on))?;
+            if flag(cfg, "remove_binary", false) {
+                remove(doc, field);
+            }
+        }
         "user_agent" => {
             let field = need_str(kind, cfg, "field")?;
             let Some(agent) = string_of(doc, field, ignore_missing)? else {
@@ -2139,6 +2197,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
         }
     }
     Ok(Step::Next)
+}
+
+/// A setting that is a whole number of 32 bits, or a text with one.
+pub fn int_of(v: &J) -> Option<i64> {
+    let n = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
+    i32::try_from(n).ok().map(i64::from)
 }
 
 /// The text a field has; `None` for null, and for a field that is not there where that is acceptable.
@@ -2786,7 +2850,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                 "grok" | "redact" => &["field", "patterns"],
                 "uri_parts" => &["field"],
                 "fingerprint" => &["fields"],
-                "registered_domain" | "user_agent" | "geoip" | "ip_location" => &["field"],
+                "registered_domain" | "user_agent" | "geoip" | "ip_location" | "attachment" => &["field"],
                 _ => &[],
             };
             if let Some(missing) = required.iter().find(|k| cfg.get(**k).is_none_or(|v| v.is_null())) {
@@ -2801,6 +2865,7 @@ fn validate(srv: &Server, def: &J) -> EsResult<()> {
                         | "user_agent"
                         | "geoip"
                         | "ip_location"
+                        | "attachment"
                 ) {
                     e.extra.push(("property_name".into(), J::String(missing.to_string())));
                 }

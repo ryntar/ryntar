@@ -154,6 +154,12 @@ const THREADS: &[(&str, usize, &str)] = &[
     ),
     ("rdb-server/src/asyncs.rs", 1, "a job; its answer is moved, not copied"),
     (
+        "rdb-server/src/attachment.rs",
+        3,
+        "a file is read as a part of its request (`along`, `guarded`); the other two are in the process that reads one file, \
+         which has a limit of its own: a clock, and the reader",
+    ),
+    (
         "rdb-server/src/cluster.rs",
         4,
         "loops whose steps are jobs; the recovery of a shard; what is released",

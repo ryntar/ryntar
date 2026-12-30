@@ -777,6 +777,9 @@ impl Server {
         memory_limit: usize,
         tls: Option<(Arc<tls::Tls>, tls::Follower)>,
     ) -> Result<(), Error> {
+        if let Some(program) = &cfg.read_files_with {
+            crate::attachment::read_with(program.clone());
+        }
         // what is measured from here on keeps the process under its memory
         if let Some(mut governor) = memgov::Governor::new(cfg.release_memory) {
             let (relief, quit) = (Relief(Arc::downgrade(&self.core)), self.quit.clone());

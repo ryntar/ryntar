@@ -113,6 +113,9 @@ fn main() {
     tune_huge_pages();
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == rdb_server::READ_FILE) {
+        std::process::exit(rdb_server::read_file());
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{}", rdb_server::help());
         return;
@@ -132,6 +135,11 @@ fn main() {
     }
     let mut config = Config::from_args(&args).unwrap_or_else(|e| fail(e));
     config.release_memory = Some(release_memory);
+    // (on Linux this program stays there when its file is replaced by a newer one)
+    config.read_files_with = match cfg!(target_os = "linux") && std::path::Path::new("/proc/self/exe").exists() {
+        true => Some("/proc/self/exe".into()),
+        false => std::env::current_exe().ok(),
+    };
     // SIGTERM/SIGINT: the server stops only after the node has left the cluster. Registered before the start: a
     // signal that arrives during it stops the server as soon as it has started
     let term = Arc::new(AtomicBool::new(false));

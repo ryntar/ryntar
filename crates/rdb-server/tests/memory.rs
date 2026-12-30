@@ -1062,15 +1062,13 @@ const ATTACKS: &[Attack] = &[
     ("a shape in many sub-fields", |t| {
         let i = t.ix();
         let subs = map(t.n(500), |i| (format!("s{i}"), json!({"type": "geo_shape"})));
-        let props = json!({"g": {"type": "geo_shape", "fields": subs}});
+        let props = json!({"g": {"type": "keyword", "ignore_above": 1, "fields": subs}});
         t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
-        let ring: Vec<Value> = (0..200_000)
-            .map(|i| json!([(i % 170) as f64 + 0.5, (i % 80) as f64]))
-            .collect();
+        let ring: Vec<String> = (0..200_000).map(|i| format!("{}.5 {}", i % 170, i % 80)).collect();
         t.json(
             "PUT",
             &format!("/{i}/_doc/1?refresh=true"),
-            json!({"g": {"type": "linestring", "coordinates": ring}}),
+            json!({"g": format!("LINESTRING({})", ring.join(","))}),
         );
         t.send("DELETE", &format!("/{i}"), "");
     }),
@@ -1464,17 +1462,10 @@ const ATTACKS: &[Attack] = &[
     }),
     ("options of a dynamic template for every field", |t| {
         let i = t.ix();
-        // (a parameter that is known and kept as it was written)
-        const KEPT: &str = "synthetic_source_keep";
-        let mapping = json!({"type": "keyword", KEPT: "y".repeat(t.n(1 << 20))});
-        for (n, option) in [("a", KEPT), ("b", "null_value"), ("c", "meta")] {
-            let mut m = mapping.clone();
-            m[option] = if option == "meta" {
-                json!({"k": mapping[KEPT]})
-            } else {
-                mapping[KEPT].clone()
-            };
-            let templates = json!([{"d": {"match": "*", "mapping": m}}]);
+        // (a value of any length that every field of the template has)
+        let long = "y".repeat(t.n(1 << 20));
+        for (n, kind) in [("a", "keyword"), ("b", "wildcard")] {
+            let templates = json!([{"d": {"match": "*", "mapping": {"type": kind, "null_value": long}}}]);
             t.json(
                 "PUT",
                 &format!("/{i}-{n}"),
@@ -1488,7 +1479,7 @@ const ATTACKS: &[Attack] = &[
             // (what the fields took is free again)
             t.send("DELETE", &format!("/{i}-{n}"), "");
         }
-        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}, KEPT: mapping[KEPT]}});
+        let props = json!({"r": {"type": "rank_features", "meta": {"k": "v"}}});
         t.json("PUT", &format!("/{i}-r"), json!({"mappings": {"properties": props}}));
         t.json(
             "PUT",
@@ -2174,6 +2165,20 @@ const ATTACKS: &[Attack] = &[
             json!({"sort": {"field": "b"}}),
         ] {
             simulate(t, vec![split.clone(), next], json!({ "a": a }));
+        }
+    }),
+    ("files within documents", |t| {
+        use base64::Engine;
+        let n = t.n(6_000_000);
+        for file in [
+            format!("{{\\rtf1 {}\\row}}", "\\cell".repeat(n)),
+            format!("{{\\rtf1 {}", "{".repeat(n)),
+            format!("<html>{}", "<p title=a>\u{1}".repeat(n / 2)),
+            "\u{1}é ".repeat(n * 2),
+        ] {
+            let d = base64::engine::general_purpose::STANDARD.encode(file);
+            let read = json!({"attachment": {"field": "a", "indexed_chars": -1}});
+            simulate(t, vec![read.clone(), read], json!({ "a": d }));
         }
     }),
     ("control characters as text", |t| {

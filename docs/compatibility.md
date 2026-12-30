@@ -745,7 +745,7 @@ or drop the document. Stored in the cluster state in cluster mode.
 Processors: `set`, `remove` (`keep`), `rename`, `lowercase`, `uppercase`, `trim`, `convert`, `split`, `join`,
 `append`, `gsub`, `sort`, `json`, `kv`, `urldecode`, `html_strip`, `bytes`, `date`, `dissect`, `csv`,
 `dot_expander`, `fail`, `drop`, `script`, `foreach`, `pipeline`, `grok`, `uri_parts`, `fingerprint`,
-`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
+`community_id`, `registered_domain`, `user_agent`, `geoip`, `ip_location`, `attachment`, `enrich`, `redact`, `network_direction`, `terminate`, `date_index_name`, `reroute` (`destination`, or data stream
 `type` / `dataset` / `namespace` with field references and fallbacks; the target index's own pipelines run next,
 with index cycle detection); `if` conditions, `on_failure`, `ignore_failure`,
 `ignore_missing`, `{{field}}` templates. Compared with Elasticsearch through `_simulate` on 92 processor
@@ -769,6 +769,30 @@ agents (the test files of uap-core, changed ones, and names of bots) were compar
 device included: no difference. `regex_file` names a file in `ingest-user-agent` of the configuration directory
 (`--path-conf`), at most 5 MiB; it may be added or changed while the server runs. An expression with a lookaround, a back
 reference or a possessive quantifier is refused, and of YAML such a file may have lists of `key: value` with values on one line.
+
+### attachment
+
+All options. Files are read by [ryntar-extract](https://github.com/ryntar/ryntar-extract), not by Apache Tika: PDF, Word, Excel and
+PowerPoint since 2007, OpenDocument, EPUB, RTF, HTML, XML and text. The configuration, its errors, the properties and the text
+were compared with Elasticsearch 9.5.7, the last two over 331 files of Tika's own tests. What is different:
+
+* The words are the same for most files, not for all; line breaks and blanks between them are often others. Numbers of lists and names of
+  files within a file are part of the text here; words that Tika tears apart or joins are whole.
+* `content_length` counts the empty lines at both ends of a text too, as in Elasticsearch, and there may be some more or fewer of
+  them: for PDF, RTF, HTML and PowerPoint the number is often a few characters less.
+* **Text in an old encoding** (windows-1251, Shift_JIS, GBK) is read by what its bytes say. Elasticsearch takes a file without a
+  `resource_name` for binary where a tenth of its bytes are not ASCII, and gives no text; with a name it may choose a wrong encoding
+  (windows-1251 as `x-MacCyrillic`, whose letters are others). A few bytes that are no file at all may so have a text here.
+* **Office files before 2007** (`.doc`, `.xls`, `.ppt`) are not read: the document gets an error that says so.
+* Of a file whose type is known but has no text here (a picture, an archive) only `content_type` and `content_length` are set, as in
+  Elasticsearch. Some rare types have another name or `text/plain`.
+* `language` is found in another way and is left out where the text is too short to tell; Elasticsearch always names one.
+* A character of two UTF-16 units is not cut in two by `indexed_chars`.
+* An error of a file names another cause; that a file is encrypted is said in the same words.
+
+Each file is read by a process of its own, a second start of the server's program, with a limit of memory (an eighth of the server's,
+96 to 512 MiB) and of time (30 s for all pipelines of a document). A file that takes more is an error of its document. All of
+them together take a quarter of the memory at most, others wait. A file unpacks to 256 MiB at most, its text has 64 MiB at most.
 
 ### geoip and ip_location
 
@@ -811,7 +835,7 @@ about a bad regular expression differ). `skip_if_unlicensed` is accepted and cha
 here. Where matches overlap or touch they become one, with the name of the longest. A pattern without a name
 (`%{IP}` instead of `%{IP:CLIENT}`) is an error for a document in which it finds something.
 
-Not implemented (a pipeline that uses one is refused): `inference`, `attachment`, `circle`, `geo_grid`, `cef`,
+Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `geo_grid`, `cef`,
 `set_security_user`. Processors may be nested 100 deep, called pipelines included.
 
 ## Not served

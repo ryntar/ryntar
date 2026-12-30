@@ -70,6 +70,7 @@ mod api;
 mod apikeys;
 mod appprivs;
 mod asyncs;
+mod attachment;
 mod auth;
 mod brstem;
 mod btree;
@@ -267,6 +268,7 @@ mod version;
 mod vix;
 mod vixpart;
 
+pub use attachment::{main as read_file, COMMAND as READ_FILE};
 pub use auth::{Credential, Role};
 pub use embed::{Builder, Server, StopHandle};
 pub use http::Limits as HttpLimits;

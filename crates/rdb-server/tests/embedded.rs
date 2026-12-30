@@ -1466,3 +1466,96 @@ fn a_search_ends_with_its_client() {
     assert_eq!(call(&server, None, "GET", "/d/_count", "").1["count"], 20_000);
     server.shutdown().expect("a clean end");
 }
+
+/// The processor `attachment`: each file in a process of its own, whatever becomes of it.
+#[test]
+fn files_are_read_by_another_process() {
+    use base64::Engine;
+    let _one = alone();
+    let dir = Dir::new("attachment");
+    let mut c = config(&dir.0);
+    c.read_files_with = Some(env!("CARGO_BIN_EXE_ryntar-server").into());
+    let s = Server::builder(c).start().unwrap();
+    let file = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let pipeline =
+        json!({"processors": [{"attachment": {"field": "data", "remove_binary": true, "indexed_chars": -1}}]});
+    assert_eq!(
+        call(&s, None, "PUT", "/_ingest/pipeline/files", &pipeline.to_string()).0,
+        200
+    );
+
+    let put = |id: &str, b: &[u8]| {
+        let doc = json!({"data": file(b)}).to_string();
+        call(
+            &s,
+            None,
+            "PUT",
+            &format!("/f/_doc/{id}?pipeline=files&refresh=true"),
+            &doc,
+        )
+    };
+    let rtf = br"{\rtf1{\info{\title A title}{\author Ann}{\subject what}}Some words about lions.}";
+    assert_eq!(put("1", rtf).0, 201);
+    let (_, d) = call(&s, None, "GET", "/f/_source/1", "");
+    let want = json!({"attachment": {
+        "content": "Some words about lions.", "content_length": 24, "content_type": "application/rtf",
+        "title": "A title", "author": "Ann", "keywords": "what", "language": d["attachment"]["language"],
+    }});
+    assert_eq!(d["attachment"]["content"], want["attachment"]["content"]);
+    for (k, v) in want["attachment"].as_object().unwrap() {
+        assert_eq!(&d["attachment"][k], v, "{k}");
+    }
+    let (_, found) = call(&s, None, "GET", "/f/_search?q=attachment.content:lions", "");
+    assert_eq!(found["hits"]["total"]["value"], 1);
+
+    // a file that is broken, and one that takes more memory than there is for one
+    let (code, e) = put("2", b"%PDF-1.4 nothing");
+    assert_eq!((code, &e["error"]["type"]), (400, &json!("parse_exception")));
+    assert_eq!(e["error"]["reason"], "Error parsing document in field [data]");
+    let cells = "\\cell".repeat(9 << 20);
+    let (code, e) = put("3", format!("{{\\rtf1 {cells}\\row}}").as_bytes());
+    let why = e["error"]["caused_by"]["reason"].as_str().unwrap_or("").to_string();
+    assert!(code == 201 || (code == 400 && why.contains("memory")), "{code} {e}");
+
+    // many at once, good and bad, and each gets its own answer
+    let mut bulk = String::new();
+    for i in 0..200 {
+        let b = match i % 4 {
+            0 => b"%PDF-1.4 nothing".to_vec(),
+            _ => format!("text number{i}").into_bytes(),
+        };
+        bulk += &format!("{{\"index\":{{\"_id\":\"b{i}\"}}}}\n{}\n", json!({"data": file(&b)}));
+    }
+    let (code, r) = call(&s, None, "POST", "/g/_bulk?pipeline=files&refresh=true", &bulk);
+    assert_eq!(code, 200);
+    for (i, item) in r["items"].as_array().unwrap().iter().enumerate() {
+        let status = if i % 4 == 0 { 400 } else { 201 };
+        assert_eq!(item["index"]["status"], status, "{item}");
+    }
+    let (_, d) = call(&s, None, "GET", "/g/_source/b199", "");
+    assert_eq!(d["attachment"]["content"], "text number199");
+    s.shutdown().unwrap();
+}
+
+/// Without such a program the files are read here, with the same answers.
+#[test]
+fn files_are_read_in_this_process() {
+    let _one = alone();
+    let dir = Dir::new("attachment-here");
+    let s = Server::builder(config(&dir.0)).start().unwrap();
+    let ask = |data: &str| {
+        let body = json!({"pipeline": {"processors": [{"attachment": {"field": "d", "properties": ["content", "Content_Type"]}}]},
+            "docs": [{"_source": {"d": data}}]});
+        let (code, r) = call(&s, None, "POST", "/_ingest/pipeline/_simulate", &body.to_string());
+        assert_eq!(code, 200);
+        r["docs"][0].clone()
+    };
+    let d = ask("PGh0bWw+PHA+b25lPHA+dHdv")["doc"]["_source"]["attachment"].clone();
+    let want = json!({"content": "one\ntwo", "content_type": "text/html; charset=ISO-8859-1"});
+    assert_eq!(d, want);
+    assert_eq!(
+        ask("%")["error"]["reason"],
+        "Input byte[] should at least have 2 bytes for base64 bytes"
+    );
+    s.shutdown().unwrap();
+}

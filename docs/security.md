@@ -234,6 +234,14 @@ The same directory holds regex files of the `user_agent` processor (`ingest-user
 file by its name only, never by a path. Databases are read as data that may be damaged or hostile: each place is checked,
 and a record has limits in values, bytes and depth. Whoever may write through a pipeline, or simulate one, can read what they say.
 
+## Files in the processor `attachment`
+
+PDF and office files come from people nobody knows, and reading them is much code. The server does not do it itself: each file goes
+through a pipe to a process of its own, the same program started as `ryntar-server read-file`. It gets no environment, no
+data directory, no secret and no argument from the document; it has a limit of memory and of time, and what it answers is
+checked. A program that has the server as a library names such a program in `Config::read_files_with`; without it files are read in
+its own process. The reading code is Rust without `unsafe` of its own.
+
 ## Policies of enrichment
 
 Making, running and deleting a policy (`_enrich/policy`) needs `admin`. A run copies the match field and the fields the policy names,

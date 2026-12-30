@@ -1516,6 +1516,13 @@ impl Governor {
 /// The memory a test gives the server, 0: none (see [`pretend`]).
 static PRETENDED: AtomicUsize = AtomicUsize::new(0);
 
+/// For a process that does one piece of work: a [`request`] in it ends once the allocator has given out `most` bytes.
+pub fn alone(most: usize) {
+    PRETENDED.store(most, Ordering::Relaxed);
+    end_requests();
+    GOV.ceiling.store(most / REFUSE * 100, Ordering::Relaxed);
+}
+
 /// For tests, before a server starts: it has `total` bytes of memory and uses what the allocator counts
 /// ([`allocated`]), whatever the machine has and whatever else runs in the same process.
 pub fn pretend(total: usize) {
