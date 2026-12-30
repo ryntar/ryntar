@@ -931,6 +931,30 @@ const SRC_MAGIC: &[u8; 8] = b"RSRC0002";
 /// Before the checksums of the blocks, which stand between the blocks and the directory: versions before 1.3.2 do not
 /// look there.
 const SRC_SUMS: &[u8; 8] = b"SRCSUM01";
+/// In the place of [`SRC_SUMS`] where every document is without what nobody reads ([`crate::keptsource::Bare`]), and where
+/// some are.
+const SRC_BARE: &[u8; 8] = b"SRCSUM02";
+const SRC_PART: &[u8; 8] = b"SRCSUM03";
+
+/// Whether the documents of a `.src` file are as they were written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Kept {
+    Whole,
+    /// some are, some are without what nobody reads
+    Part,
+    /// none is there with it
+    Bare,
+}
+
+impl Kept {
+    fn mark(self) -> &'static [u8; 8] {
+        match self {
+            Kept::Whole => SRC_SUMS,
+            Kept::Part => SRC_PART,
+            Kept::Bare => SRC_BARE,
+        }
+    }
+}
 
 /// Where the `_source` blocks of a segment are.
 enum SrcDir {
@@ -953,6 +977,10 @@ pub struct SrcFile {
     rows: u32,
     /// where the checksums of the blocks are; files of older versions have none
     sums_at: Option<usize>,
+    pub(crate) kept: Kept,
+    /// The columns of the text indexes that were made while the texts were there, where not all are any more: after the
+    /// checksums, `count u32 | columns`.
+    texts: Vec<u32>,
 }
 
 fn u32_le(b: &[u8], at: usize) -> Option<u32> {
@@ -986,6 +1014,8 @@ impl SrcFile {
             dir,
             rows,
             sums_at: None,
+            kept: Kept::Whole,
+            texts: Vec::new(),
         };
         if let SrcDir::Tail { nb, offs_at, .. } = f.dir {
             let end = f.off(nb);
@@ -993,8 +1023,23 @@ impl SrcFile {
                 return Err(bad());
             }
             let at = end as usize + SRC_SUMS.len();
-            if at + nb * 4 == offs_at && f.map.bytes().get(end as usize..at) == Some(SRC_SUMS) {
-                f.sums_at = Some(at);
+            let mark = f.map.bytes().get(end as usize..at);
+            let kinds = [Kept::Whole, Kept::Part, Kept::Bare];
+            let kept = kinds.into_iter().find(|k| mark == Some(k.mark()));
+            let after = at + nb * 4;
+            match kept {
+                Some(Kept::Whole) if after == offs_at => f.sums_at = Some(at),
+                None | Some(Kept::Whole) => {}
+                Some(kept) => {
+                    let b = f.map.bytes();
+                    let n = u32_le(b, after).ok_or_else(bad)? as usize;
+                    if n.checked_mul(4).and_then(|x| x.checked_add(after + 4)) != Some(offs_at) {
+                        return Err(bad());
+                    }
+                    f.texts = (0..n).filter_map(|i| u32_le(b, after + 4 + i * 4)).collect();
+                    f.sums_at = Some(at);
+                    f.kept = kept;
+                }
             }
         }
         Ok(f)
@@ -1135,6 +1180,8 @@ struct SrcWriter {
     first: u32,
     lens: Vec<u32>,
     docs: Vec<u8>,
+    kept: Kept,
+    texts: Vec<u32>,
 }
 
 impl SrcWriter {
@@ -1150,6 +1197,8 @@ impl SrcWriter {
             first: 0,
             lens: Vec::with_capacity(SRC_BLOCK_DOCS),
             docs: Vec::with_capacity(SRC_BLOCK_BYTES * 2),
+            kept: Kept::Whole,
+            texts: Vec::new(),
         })
     }
 
@@ -1252,9 +1301,15 @@ impl SrcWriter {
         }
         let nb = self.firsts.len();
         let mut tail = Vec::with_capacity((nb + 1) * 8 + nb * 8 + 24);
-        tail.extend_from_slice(SRC_SUMS);
+        tail.extend_from_slice(self.kept.mark());
         for s in &self.sums {
             tail.extend_from_slice(&s.to_le_bytes());
+        }
+        if self.kept != Kept::Whole {
+            tail.extend_from_slice(&(self.texts.len() as u32).to_le_bytes());
+            for c in &self.texts {
+                tail.extend_from_slice(&c.to_le_bytes());
+            }
         }
         for o in self.offs.iter().chain(std::iter::once(&self.pos)) {
             tail.extend_from_slice(&o.to_le_bytes());
@@ -2236,10 +2291,21 @@ impl Seg {
     fn load_text(&self, col: u32) -> EsResult<Option<TextField>> {
         let p = self.text_path(col);
         if self.storage.size(&p).is_err() {
+            // (never an empty one in its place: nobody would know that documents are not found)
+            if self.src.texts.contains(&col) {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("the text index [{p}] is missing, and its texts are not in the [_source] files any more"),
+                ));
+            }
             return Ok(None);
         }
-        // unreadable file (another format version) — the index will be rebuilt
-        Ok(TextField::open(self.storage.clone(), &p).ok())
+        // unreadable file (another format version) — the index will be rebuilt, if the texts are still there
+        match TextField::open(self.storage.clone(), &p) {
+            Err(e) if self.src.kept != Kept::Whole => Err(e),
+            t => Ok(t.ok()),
+        }
     }
 
     /// Builds the text index of a field from `_source` into its file (values are read a window of rows at a
@@ -2267,6 +2333,7 @@ impl Seg {
     pub fn prebuild_text(&self, fields: &[FieldDef], reg: &Registry) -> EsResult<()> {
         for f in fields {
             if self.storage.size(&self.text_path(f.col)).is_err() {
+                self.load_text(f.col)?;
                 self.build_text(f, reg)?;
             }
         }
@@ -2834,6 +2901,10 @@ pub struct Shard {
     fewer: Mutex<Option<(u64, std::time::Instant)>>,
     /// operations of clients on this primary since the index was opened
     written: AtomicU64,
+    /// Operations below this number are in every copy that there will be: a merge may leave out of their sources what nobody
+    /// reads. Those from it on a copy may have to take apart again ([`Index::newer_rows`]). In a cluster: what the last
+    /// stored manifest has; `u64::MAX` where there are no copies.
+    stored: AtomicU64,
     snap: RwLock<Arc<ShardSnapshot>>,
 }
 
@@ -3813,6 +3884,7 @@ impl Index {
                 merge_pause: Mutex::new(None),
                 fewer: Mutex::new(None),
                 written: AtomicU64::new(0),
+                stored: AtomicU64::new(u64::MAX),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })
             .collect();
@@ -6658,6 +6730,21 @@ impl Index {
         Ok(sh.write.lock().map(|w| w.published_seq).unwrap_or(0))
     }
 
+    /// The primary of a cluster is about to publish the shard: until [`Index::stored`] says more, only what it was installed
+    /// with is in the store.
+    pub fn storing(&self, id: u32) {
+        let sh = &self.shards[id as usize];
+        if let (u64::MAX, Ok(w)) = (sh.stored.load(Ordering::SeqCst), sh.write.lock()) {
+            // (that one may be a delete that is not in it, or none at all: it counts as not stored)
+            sh.stored.store(w.published_seq, Ordering::SeqCst);
+        }
+    }
+
+    /// A manifest with the operations below `below` is in the store.
+    pub fn stored(&self, id: u32, below: u64) {
+        self.shards[id as usize].stored.store(below, Ordering::SeqCst);
+    }
+
     /// Refresh of a shard that does not wait for the writers to pause: everything acknowledged before the call
     /// is published (the buffer is written out as a batch, and the batches being written out at the call are
     /// waited for), while batches taken later go on and are published by a later refresh. Under a steady bulk
@@ -7067,17 +7154,53 @@ impl Index {
             });
         }
         let base = format!("{}/{shard}/seg-{seg_id:08}", self.uuid);
+        let bare = self.bare_from(shard, &mapping, segs)?;
         // the nested objects of the kept rows follow them into tables of the merged segment
         let nested = if segs.iter().any(|st| !st.seg.nested.is_empty()) {
-            crate::nested::merge_tables(self, &base, seg_id, segs, &rows)?
+            crate::nested::merge_tables(self, &base, seg_id, segs, &rows, bare.as_ref())?
         } else {
             Vec::new()
         };
-        self.merge_rows(&base, None, seg_id, segs, &rows, nested).map(Some)
+        self.merge_rows(&base, None, seg_id, segs, &rows, nested, bare.as_ref())
+            .map(Some)
+    }
+
+    /// What a merge of these segments leaves out of the sources, if it may: every operation in them is one that no copy
+    /// takes apart again, and the text indexes are merged, not made from the sources (with an index sort they are).
+    fn bare_from(&self, shard: u32, mapping: &Mapping, segs: &[SegState]) -> EsResult<Option<crate::keptsource::Bare>> {
+        let lossy = segs.iter().any(|st| st.seg.src.kept != Kept::Whole);
+        let sorted = self.settings.read().map_or(true, |s| !s.sort_keys().is_empty());
+        let stored = self.shards[shard as usize].stored.load(Ordering::SeqCst);
+        let late = |st: &SegState| -> EsResult<bool> {
+            Ok(stored != u64::MAX && st.seg.idt.all_vers()?.iter().any(|(_, seq)| *seq >= stored))
+        };
+        let mut may = !mapping.source.is_whole() && !sorted && segs.iter().all(|st| st.seg.src.current());
+        for st in segs {
+            may = may && !late(st)?;
+        }
+        if may || lossy {
+            // (an index that is missing is made while its texts are there: a field that came after the segment)
+            for st in segs {
+                for seg in std::iter::once(&*st.seg).chain(st.seg.nested.iter().map(|t| &*t.seg)) {
+                    let scope = seg.child.as_ref().map(|c| c.path.as_str());
+                    let texts = mapping.fields.values().filter(|f| f.ty.is_text() && f.in_scope(scope));
+                    let missing = |f: &&FieldDef| !matches!(seg.load_text(f.col), Ok(Some(_)));
+                    let missing: Vec<FieldDef> = texts.filter(missing).cloned().collect();
+                    for f in &missing {
+                        // (one that cannot be read is an error where its texts are gone)
+                        if seg.load_text(f.col)?.is_none() {
+                            seg.build_text(f, &self.analyzers)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(may.then(|| crate::keptsource::Bare::of(mapping)))
     }
 
     /// Writes the given rows of segments, in this order, as one segment (`child` — as a table of nested
     /// objects, whose rows have no `_id` and no version).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn merge_rows(
         &self,
         base: &str,
@@ -7086,6 +7209,7 @@ impl Index {
         segs: &[SegState],
         rows: &[(u32, u32)],
         nested: Vec<NestedTable>,
+        bare: Option<&crate::keptsource::Bare>,
     ) -> EsResult<Seg> {
         let mapping = self.mapping().clone();
         let n = rows.len();
@@ -7274,6 +7398,18 @@ impl Index {
         let src_path = file("src");
         let legacy = legacy_layout(base);
         let mut sw = SrcWriter::create(&*self.storage, &src_path, legacy)?;
+        let bare = bare.filter(|_| !legacy);
+        sw.kept = match bare {
+            Some(_) => Kept::Bare,
+            None if segs.iter().any(|st| st.seg.src.kept != Kept::Whole) => Kept::Part,
+            None => Kept::Whole,
+        };
+        let within = child.as_ref().map(|c| c.path.as_str());
+        if sw.kept != Kept::Whole {
+            let texts = mapping.fields.values().filter(|f| f.ty.is_text() && f.in_scope(within));
+            sw.texts = texts.map(|f| f.col).collect();
+            sw.texts.sort_unstable();
+        }
         let mut memo: Vec<Option<(usize, Arc<SrcBlock>)>> = vec![None; segs.len()];
         // per source: where the bytes hinted to be read in end
         let mut hinted: Vec<usize> = vec![0; segs.len()];
@@ -7281,7 +7417,8 @@ impl Index {
         while i < n {
             let (si, r) = rows[i];
             let seg = &segs[si as usize].seg;
-            if seg.src.current() && !legacy {
+            let bare = bare.filter(|_| seg.src.kept != Kept::Bare);
+            if seg.src.current() && !legacy && bare.is_none() {
                 let b = seg.src.block_of(r);
                 let h = &mut hinted[si as usize];
                 let at = seg
@@ -7307,7 +7444,11 @@ impl Index {
                     continue;
                 }
             }
-            sw.push(seg.source_in(r, &mut memo[si as usize])?)?;
+            let raw = seg.source_in(r, &mut memo[si as usize])?;
+            match bare {
+                Some(b) => sw.push(&b.strip(raw, within)?)?,
+                None => sw.push(raw)?,
+            }
             i += 1;
         }
         let src_blocks = sw.finish()?;
@@ -9469,7 +9610,7 @@ mod tests {
         std::fs::remove_file(&file).expect("remove");
         std::fs::create_dir_all(file.join("x")).expect("directory");
         assert!(index.merge_with_writes_between(0, &[0, 1, 2], || ()).is_err());
-        assert!(index.install_shared_segments(0, Vec::new(), 1000, 1001).is_err());
+        assert!(index.install_shared_segments(0, Vec::new(), 1001, 1001).is_err());
         std::fs::remove_dir_all(&file).expect("remove");
         std::fs::write(&file, kept).expect("write");
         index.refresh().expect("refresh");
@@ -9503,7 +9644,7 @@ mod tests {
             });
             // (the first document was published and removed since)
             index
-                .install_shared_segments(0, Vec::new(), 0, 1)
+                .install_shared_segments(0, Vec::new(), 1, 1)
                 .expect("a manifest of nothing");
             more.join().expect("the writer");
         });
@@ -9511,6 +9652,44 @@ mod tests {
         assert_eq!(index.doc_count(), 202);
         drop(index);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The manifest of a shard that had nothing yet has the number 0, as one with the first operation: that operation
+    /// was lost, on the copy that got the manifest after it and where the journal was replayed.
+    #[test]
+    fn a_manifest_of_nothing_leaves_the_first_operation() {
+        let seg = || SegFile {
+            id: 1,
+            base: "x".into(),
+            files: vec![],
+            deletes: None,
+        };
+        let of = |seq, next, segs| Manifest {
+            seq,
+            next,
+            segs,
+            ..Manifest::default()
+        };
+        assert_eq!(of(0, None, vec![]).below(), 0);
+        assert_eq!(of(0, Some(1), vec![]).below(), 1);
+        assert_eq!(of(0, None, vec![seg()]).below(), 1);
+        assert_eq!(of(7, None, vec![]).below(), 8);
+        for published in [false, true] {
+            let (index, dir) = plain_index("first");
+            put_k(&index, "a", "x");
+            if published {
+                index.refresh().expect("refresh");
+            }
+            let below = Manifest::default().below();
+            index
+                .install_shared_segments(0, Vec::new(), below, below)
+                .expect("a manifest of nothing");
+            put_k(&index, "b", "x");
+            index.refresh().expect("refresh");
+            assert_eq!(index.doc_count(), 2, "published {published}");
+            drop(index);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Batches written out in another order than taken: of the versions of a document one row stays, the newest there is,
@@ -10099,6 +10278,17 @@ pub struct Manifest {
     pub heartbeat_ms: Option<u64>,
 }
 
+impl Manifest {
+    /// The operations below this number were given out before it was written, and are in it. (One of a shard that had
+    /// none yet has the number 0 too, as one with the operation 0 alone: that is not in it then.)
+    pub fn below(&self) -> u64 {
+        match self.seq == 0 && self.segs.is_empty() {
+            true => self.next.unwrap_or(0).min(1),
+            false => self.seq.saturating_add(1),
+        }
+    }
+}
+
 impl Index {
     pub fn storage(&self) -> &Arc<dyn Storage> {
         &self.storage
@@ -10181,7 +10371,7 @@ impl Index {
     }
 
     /// Replace the shard contents with a published set of segments (replica, recovery).
-    /// The buffer keeps operations with seq_no greater than `upto` (they have not yet gone into segments).
+    /// The buffer keeps operations from the number `below` on (they have not yet gone into segments).
     /// Documents in the shard buffer (not yet in segments).
     pub fn pending_docs(&self, shard: u32) -> usize {
         self.shards[shard as usize]
@@ -10208,6 +10398,9 @@ impl Index {
         w.tombs.clear();
         w.next_seq = 0;
         w.published_seq = 0;
+        if sh.stored.load(Ordering::SeqCst) != u64::MAX {
+            sh.stored.store(0, Ordering::SeqCst);
+        }
         w.dirty = false;
         let ver = sh.snapshot().version + 1;
         self.write_local_manifest(shard, &[], 0, 0)?;
@@ -10225,7 +10418,7 @@ impl Index {
         sh: &Shard,
         w: &ShardWrite,
         incoming: &std::collections::HashSet<u64>,
-        upto: u64,
+        below: u64,
     ) -> EsResult<Vec<NewerRow>> {
         let mut local: Vec<Arc<Seg>> = w.flushed.iter().map(|s| s.seg.clone()).collect();
         local.extend(
@@ -10238,14 +10431,14 @@ impl Index {
         let in_keep: std::collections::HashSet<&str> = w
             .pending
             .iter()
-            .filter(|p| p.seq_no > upto)
+            .filter(|p| p.seq_no >= below)
             .map(|p| p.id.as_str())
             .collect();
         let mut rows = Vec::new();
         for seg in local {
             // (of a segment that was merged away on the primary there is none: its ids are not looked at)
             for (r, (version, seq_no)) in seg.idt.all_vers()?.into_iter().enumerate() {
-                if seq_no <= upto {
+                if seq_no < below {
                     continue;
                 }
                 let r = r as u32;
@@ -10285,7 +10478,7 @@ impl Index {
         &self,
         shard: u32,
         segs: Vec<(Arc<Seg>, Option<RoaringBitmap>)>,
-        upto: u64,
+        below: u64,
         next: u64,
     ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
@@ -10309,7 +10502,7 @@ impl Index {
         let mut made: HashMap<(u64, u32), PendingDoc> = HashMap::new();
         let (mut w, mut revived) = loop {
             let w = sh.lock_settled()?;
-            let rows = self.newer_rows(sh, &w, &incoming, upto)?;
+            let rows = self.newer_rows(sh, &w, &incoming, below)?;
             if rows.iter().all(|(seg, r, ..)| made.contains_key(&(seg.id, *r))) {
                 let back = |(seg, r, ..): NewerRow| made.remove(&(seg.id, r));
                 break (w, rows.into_iter().filter_map(back).collect::<Vec<_>>());
@@ -10325,17 +10518,17 @@ impl Index {
         let tomb: Vec<(Box<str>, IdEntry)> = w
             .ids
             .iter()
-            .filter(|(_, e)| e.loc.is_none() && e.seq_no > upto)
+            .filter(|(_, e)| e.loc.is_none() && e.seq_no >= below)
             .map(|(k, e)| (k.clone(), *e))
             .collect();
         // (first the manifest: if it cannot be written, this copy stays as it is, with its buffer and its segments)
-        self.write_local_manifest(shard, &states, upto, next)?;
+        self.write_local_manifest(shard, &states, below.saturating_sub(1), next)?;
         w.settled = next;
         // (nothing fails from here on)
         // buffer operations newer than the manifest remain (the promoted copy will replay them)
         let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
             .into_iter()
-            .filter(|p| p.seq_no > upto)
+            .filter(|p| p.seq_no >= below)
             .collect();
         revived.sort_by_key(|p| p.seq_no);
         revived.extend(keep);
@@ -10348,10 +10541,13 @@ impl Index {
         w.pending_deletes.clear();
         w.replaced_by.clear();
         w.ids = ids;
-        w.next_seq = w.next_seq.max(upto.saturating_add(1));
+        w.next_seq = w.next_seq.max(below);
         // (a replica publishes nothing itself: the deletes that the manifest has are forgotten here)
-        w.published_seq = w.published_seq.max(upto);
-        w.tombs.retain(|(_, seq, _)| *seq > upto);
+        w.published_seq = w.published_seq.max(below.saturating_sub(1));
+        if sh.stored.load(Ordering::SeqCst) != u64::MAX {
+            sh.stored.store(below, Ordering::SeqCst);
+        }
+        w.tombs.retain(|(_, seq, _)| *seq >= below);
         w.tombs.shrink_to_fit();
         for (k, e) in tomb {
             if let Some(IdEntry {
@@ -10654,6 +10850,7 @@ impl Index {
             }
             let m: Manifest = StoredFile::json(&*self.storage, &path)?;
             let mut segs = Vec::new();
+            let below = m.below();
             for f in m.segs {
                 let del = match &f.deletes {
                     Some(b) => Some(
@@ -10665,7 +10862,7 @@ impl Index {
                 segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
             self.sweep(sh, &segs);
-            self.install_shared_segments(sh, segs, m.seq, m.next.unwrap_or(m.seq + 1))?;
+            self.install_shared_segments(sh, segs, below, m.next.unwrap_or(below))?;
         }
         Ok(())
     }

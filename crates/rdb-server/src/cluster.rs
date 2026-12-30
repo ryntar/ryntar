@@ -2438,7 +2438,7 @@ impl Node {
             Some((mname, m)) => {
                 self.install_newer(&index, shard, Some(&mname), &m, Some(alloc))?;
                 if primary {
-                    self.replay_wal(&index, shard, m.seq)?;
+                    self.replay_wal(&index, shard, m.below())?;
                 }
             }
             None if primary && self.replay_wal(&index, shard, 0)? > 0 => {}
@@ -2692,7 +2692,7 @@ impl Node {
                 crate::snapshot::validate_seg_file(&f.base, ext)?;
             }
         }
-        let upto = m.seq;
+        let below = m.below();
         for f in &m.segs {
             self.download(index, &f.base, &f.files, there)?;
         }
@@ -2714,7 +2714,7 @@ impl Node {
             out.push((seg, del));
         }
         there()?;
-        index.install_shared_segments(shard, out, upto, upto + 1)?;
+        index.install_shared_segments(shard, out, below, below)?;
         self.drop_ahead(index, shard, m);
         let mut up = self.uploaded.lock().map_err(err500)?;
         // (the copy consists of the segments of this manifest: those before it are not asked for again)
@@ -2726,9 +2726,9 @@ impl Node {
         Ok(())
     }
 
-    /// Replay journal objects with operations newer than `upto` (the installed manifest) into the shard buffer.
+    /// Replay journal objects with operations from the number `below` on (those the installed manifest does not have) into the shard buffer.
     /// Returns the number of operations applied. Journals of all terms are applied in (term, seq) order.
-    fn replay_wal(&self, index: &Arc<Index>, shard: u32, upto: u64) -> EsResult<usize> {
+    fn replay_wal(&self, index: &Arc<Index>, shard: u32, below: u64) -> EsResult<usize> {
         let names = self.store.list(&format!("idx/{}/{shard}/wal/", index.uuid))?;
         let mut parsed: Vec<(u64, u64, u64, String)> = names
             .into_iter()
@@ -2742,7 +2742,7 @@ impl Node {
                 );
                 Some((t, lo, hi, n))
             })
-            .filter(|x| x.2 > upto)
+            .filter(|x| x.2 >= below)
             .collect();
         parsed.sort();
         let mut applied = 0;
@@ -2754,7 +2754,7 @@ impl Node {
             let ops: Vec<ReplicaOp> = bincode::deserialize(&b).map_err(err500)?;
             for op in &ops {
                 let q = op.seq_no();
-                if q > upto {
+                if q >= below {
                     // (there may be no other copy of it)
                     crate::memgov::acknowledged(|| index.apply_replica_op(shard, op))?;
                     applied += 1;
@@ -2800,6 +2800,8 @@ impl Node {
             .into_iter()
             .map(|(s, _)| s.base.clone())
             .collect();
+        // the operations below this number are in each of them
+        let mut below = None;
         for m in names.iter().filter(|n| n.contains("/manifest-")) {
             // a manifest that cannot be read: skip this round (never delete without the full reference set)
             let Ok(Some(b)) = self.store.get(m) else { return };
@@ -2811,6 +2813,7 @@ impl Node {
                 let _ = self.store.delete(m);
                 continue;
             }
+            below = Some(below.map_or(v.below(), |b: u64| b.min(v.below())));
             keep.extend(v.segs.into_iter().map(|s| s.base));
         }
         // (nothing goes once this node is not the primary any more)
@@ -2818,26 +2821,15 @@ impl Node {
             return;
         }
         let mut deleted = 0u64;
-        #[derive(Deserialize)]
-        struct Seq {
-            seq: u64,
-        }
-        // journals fully covered by every retained manifest (seq ≤ the oldest retained manifest's seq)
-        let min_seq = names
-            .iter()
-            .filter(|n| n.contains("/manifest-"))
-            .filter_map(|m| self.store.get(m).ok().flatten())
-            .filter_map(|b| crate::jsonin::from_slice::<Seq>(&b).ok())
-            .map(|v| v.seq)
-            .min();
-        if let Some(ms) = min_seq {
+        // journals fully covered by every retained manifest
+        if let Some(below) = below {
             for n in names.iter().filter(|n| n.contains("/wal/")) {
                 let hi = n
                     .rsplit('/')
                     .next()
                     .and_then(|f| f.split('-').nth(2))
                     .and_then(|x| x.parse::<u64>().ok());
-                if hi.is_some_and(|h| h <= ms) && self.store.delete(n).is_ok() {
+                if hi.is_some_and(|h| h < below) && self.store.delete(n).is_ok() {
                     deleted += 1;
                 }
             }
@@ -2878,7 +2870,7 @@ impl Node {
     }
 
     /// Shard publication by the primary copy: refresh, upload of new segments, manifest, broadcast to replicas.
-    pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
+    pub fn publish(&self, index: &Arc<Index>, shard: u32) -> EsResult<Published> {
         // (what fails there fails here again, once the documents can be found on this node)
         let _ = self.send_ahead(index, shard);
         let lock = self.shard_lock(&index.uuid, shard);
@@ -2888,7 +2880,7 @@ impl Node {
     }
 
     /// [`Node::publish`], while the shard is held.
-    fn publish_held(&self, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
+    fn publish_held(&self, index: &Arc<Index>, shard: u32) -> EsResult<Published> {
         // only a started primary copy publishes (a recovering one or a replica does not)
         if !self.is_local_primary(&index.uuid, shard) {
             return Err(EsError::new(
@@ -2898,6 +2890,7 @@ impl Node {
             ));
         }
         let t_pub = Instant::now();
+        index.storing(shard);
         let seq = index.refresh_shard_id(shard)?;
         let ver = index.shards[shard as usize].snapshot().version;
         let (term, published, fenced) = self
@@ -2910,7 +2903,8 @@ impl Node {
             })
             .unwrap_or((0, 0, 0));
         if published == ver && ver > 0 && (fenced == term || term <= 1) {
-            return Ok(seq);
+            let everywhere = self.leads_term(index, shard, term);
+            return Ok(Published { seq, everywhere });
         }
         let mut files = Vec::new();
         for (seg, del) in index.shard_segments(shard) {
@@ -2967,6 +2961,7 @@ impl Node {
         };
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
         self.store.put(&name, &serde_json::to_vec(&manifest).map_err(err500)?)?;
+        index.stored(shard, manifest.below());
         self.set_base(&index.uuid, shard, Some(name.clone()));
         // old manifests: keep the last 3 (snapshots reference their own manifest copies)
         if let Ok(all) = self.store.list(&format!("idx/{}/{shard}/manifest-", index.uuid)) {
@@ -2977,7 +2972,6 @@ impl Node {
         self.gc_segments(index, shard);
         if let Ok(mut c) = self.copies.lock() {
             if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
-                x.published = ver;
                 x.fenced = term;
             }
         }
@@ -2989,9 +2983,12 @@ impl Node {
             }
         }
         // replicas apply the manifest synchronously: after the refresh response the data is visible on all copies
+        // (the role may have moved on while this went to the store: this node knows no replicas then, and the new primary
+        // has not made its operations visible)
         let s = self.sm.get();
-        if let Some(im) = s.indices.values().find(|m| m.uuid == index.uuid) {
-            let r = &im.routing[shard as usize];
+        let moved = AtomicBool::new(!self.leads_term(index, shard, term));
+        let route = s.indices.values().find(|m| m.uuid == index.uuid);
+        if let Some(r) = route.and_then(|im| im.routing.get(shard as usize)) {
             // (one text for all of them)
             let body = serde_json::to_string(&NewManifest {
                 uuid: index.uuid.as_str().into(),
@@ -3006,29 +3003,41 @@ impl Node {
                     let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                         continue;
                     };
-                    let body = &body;
+                    let (body, moved) = (&body, &moved);
                     let name = index.name.clone();
                     sc.spawn(move || {
                         let there = || self.is_replica(index, shard, rep, term);
-                        if self
-                            .post_patiently(&addr, "/_internal/shard/apply_manifest", body, &there)
-                            .is_err()
+                        if let Err(e) =
+                            self.post_patiently(&addr, "/_internal/shard/apply_manifest", body, &there)
                         {
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a copy did not take the published segments, it is made anew";
+                                index = name.as_str(), shard = shard as u64, node = rep.as_str(), error = e.reason.as_str());
                             crate::obs::count(
                                 "replication_failures_total",
                                 &[("index", &name), ("kind", "manifest")],
                                 1,
                             );
-                            let _ = self.propose(
+                            let heard = self.propose(
                                 json!({"op": "shard_failed", "name": name, "uuid": index.uuid, "shard": shard, "node": rep, "term": term}),
                             );
+                            // (a copy that is behind and stays: the masters know a later primary, or do not answer)
+                            if !heard.is_ok_and(|h| h != J::Bool(false)) {
+                                moved.store(true, Ordering::SeqCst);
+                            }
                         }
                     });
                 }
             });
         }
+        let everywhere = !moved.into_inner() && self.leads_term(index, shard, term);
+        // (else it is published again when it is asked for again)
+        if let (true, Ok(mut c)) = (everywhere, self.copies.lock()) {
+            if let Some(x) = c.get_mut(&(index.uuid.clone(), shard)) {
+                x.published = ver;
+            }
+        }
         crate::obs::observe("publish_seconds", &[("index", &index.name)], t_pub.elapsed());
-        Ok(seq)
+        Ok(Published { seq, everywhere })
     }
 
     /// The files of a segment in the object store: uploaded if they are not there, as streams with the crc32 computed on
@@ -3144,6 +3153,41 @@ impl Node {
                     .get(shard as usize)
                     .is_some_and(|r| r.primary.as_deref() == Some(self.conf.id.as_str()))
         })
+    }
+
+    /// Whether the cluster state names this node as the primary of the shard with the term `term`.
+    fn leads_term(&self, index: &Index, shard: u32, term: u64) -> bool {
+        let s = self.sm.get();
+        let im = s.indices.get(&index.name).filter(|im| im.uuid == index.uuid);
+        im.and_then(|im| im.routing.get(shard as usize))
+            .is_some_and(|r| r.term == term && r.primary.as_deref() == Some(self.conf.id.as_str()))
+    }
+
+    /// Has the primary of the shard, whichever node it is by then, do what `path` asks for: something that may be done
+    /// twice. A role that moves on meanwhile is followed for a while.
+    fn ask_primary(&self, uuid: &str, shard: u32, path: &str, body: &J) -> EsResult<J> {
+        let time = crate::search::time_left().map_or(SHARD_OP_TIMEOUT, |t| t.min(SHARD_OP_TIMEOUT));
+        let end = Instant::now() + time.min(PRIMARY_MOVES);
+        loop {
+            let s = self.sm.get();
+            let Some(im) = s.indices.values().find(|im| im.uuid == uuid) else {
+                let why = format!("no such index uuid [{uuid}]");
+                return Err(EsError::new(404, "index_not_found_exception", why));
+            };
+            let primary = im.routing.get(shard as usize).and_then(|r| r.primary.as_ref());
+            let r = match primary.and_then(|p| s.nodes.get(p)) {
+                Some(p) => self.post_timeout(&p.addr, path, body, Some(time)),
+                None => Err(EsError::new(
+                    503,
+                    "unavailable_shards_exception",
+                    "primary shard is not allocated",
+                )),
+            };
+            match r {
+                Err(e) if Instant::now() < end && no_primary_there(&e) => std::thread::sleep(Duration::from_millis(50)),
+                r => return r,
+            }
+        }
     }
 
     /// Whether this node has published a manifest of the term `term` of the shard.
@@ -4513,7 +4557,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             }
             let sh = b["shard"].as_u64().unwrap_or(0) as u32;
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
-                .and_then(|i| Ok((n.publish(&i, sh)?, n.base_of(&i.uuid, sh))))
+                .and_then(|i| Ok((publish_everywhere(n, &i, sh)?, n.base_of(&i.uuid, sh))))
                 .and_then(|(seq, manifest)| ok(json!({"seq": seq, "manifest": manifest})))
         }
         ("POST", ["_internal", "shard", "apply_manifest"]) => {
@@ -4575,7 +4619,7 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
             n.index_by_uuid(b["uuid"].as_str().unwrap_or(""))
                 .and_then(|i| {
                     i.forcemerge_shard(sh, Forced::read(&b))?;
-                    n.publish(&i, sh)
+                    publish_everywhere(n, &i, sh)
                 })
                 .and_then(|_| ok(json!({"ok": true})))
         }
@@ -5696,19 +5740,47 @@ fn shard_query_wire(n: &Node, b: &J) -> EsResult<Vec<u8>> {
     Ok(out)
 }
 
+/// What became of a publication.
+pub struct Published {
+    pub seq: u64,
+    /// This node was the primary to the end, and no copy is left without it. (Else what is in the store is of a primary
+    /// that was: the one there is now has to publish.)
+    pub everywhere: bool,
+}
+
+/// So long a request follows the primary of a shard that moves from node to node.
+const PRIMARY_MOVES: Duration = Duration::from_secs(10);
+
+/// Whether the error says that the primary of a shard is not, or not yet, where it was looked for.
+fn no_primary_there(e: &EsError) -> bool {
+    matches!(
+        e.typ.as_str(),
+        "shard_not_in_primary_mode_exception" | "unavailable_shards_exception" | "node_not_connected_exception"
+    )
+}
+
+/// [`Node::publish`] for who needs it to be seen on all copies.
+fn publish_everywhere(n: &Node, index: &Arc<Index>, shard: u32) -> EsResult<u64> {
+    let done = n.publish(index, shard)?;
+    match done.everywhere {
+        true => Ok(done.seq),
+        false => Err(EsError::new(
+            503,
+            "shard_not_in_primary_mode_exception",
+            format!(
+                "[{}][{shard}] the primary is not on [{}] any more",
+                index.name, n.conf.id
+            ),
+        )),
+    }
+}
+
 /// Publishes the primaries of an index. Of every shard: the manifest its primary has then in the object store (None: the
 /// node is of a version that does not say it), or why there is none.
 pub(crate) fn publish_shards(n: &Node, i: &Index) -> Vec<Result<Option<String>, String>> {
-    let s = n.sm.get();
-    let im = s.indices.get(&i.name).filter(|im| im.uuid == i.uuid);
-    let addr = |sh: u32| {
-        let node = im?.routing.get(sh as usize)?.primary.as_ref()?;
-        Some(s.nodes.get(node)?.addr.clone())
-    };
     let publish = |sh: u32| {
-        let addr = addr(sh).ok_or("primary shard is not allocated")?;
         let b = json!({"uuid": i.uuid, "shard": sh});
-        n.post_timeout(&addr, "/_internal/shard/publish", &b, Some(SHARD_OP_TIMEOUT))
+        n.ask_primary(&i.uuid, sh, "/_internal/shard/publish", &b)
             .map(|r| r["manifest"].as_str().map(String::from))
             .map_err(|e| e.reason)
     };
@@ -6082,7 +6154,20 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
         crate::obs::count("degraded_sync_publishes_total", &[("index", &index.name)], 1);
     }
     if publish {
-        n.publish(&index, sh)?;
+        let done = n.publish(&index, sh);
+        match done {
+            Ok(p) if p.everywhere || !b.refresh => {}
+            Err(e) if at.publish || !no_primary_there(&e) => return Err(e),
+            // (the operations are done and other copies, or the store, have them: whoever is the primary now makes them
+            // visible. Sent again they would be done twice)
+            _ => {
+                let ask = json!({"uuid": uuid, "shard": sh});
+                if let Err(e) = n.ask_primary(&uuid, sh, "/_internal/shard/publish", &ask) {
+                    rdb_common::log!(rdb_common::log::Module::Ingest, rdb_common::log::Level::Warn, "the refresh after a bulk failed";
+                        index = index.name.as_str(), shard = sh as u64, error = e.reason.as_str());
+                }
+            }
+        }
     }
     Ok(util::object([("items", std::mem::take(&mut at.items).into())]))
 }
@@ -6975,13 +7060,8 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     for i in &list {
         if let Some(im) = s.indices.get(&i.name) {
             for (sh, r) in im.routing.iter().enumerate() {
-                if let Some(p) = &r.primary {
-                    if let Some(addr) = s.nodes.get(p).map(|x| x.addr.clone()) {
-                        let mut b = extra.clone();
-                        b["uuid"] = J::String(im.uuid.clone());
-                        b["shard"] = json!(sh);
-                        jobs.push((addr, b));
-                    }
+                if r.primary.as_ref().is_some_and(|p| s.nodes.contains_key(p)) {
+                    jobs.push((im.uuid.clone(), sh as u32));
                 }
             }
         }
@@ -6989,8 +7069,12 @@ fn each_primary(n: &Node, expr: &str, path: &str, extra: J) -> EsResult<usize> {
     let n_jobs = jobs.len();
     crate::memgov::commit();
     // (the shards end what they began; who asked does not wait longer than it can)
-    let time = crate::search::time_left().map_or(SHARD_OP_TIMEOUT, |t| t.min(SHARD_OP_TIMEOUT));
-    let post = |(a, b): (String, J)| n.post_timeout(&a, path, &b, Some(time));
+    let post = |(uuid, sh): (String, u32)| {
+        let mut b = extra.clone();
+        b["uuid"] = J::String(uuid.clone());
+        b["shard"] = json!(sh);
+        n.ask_primary(&uuid, sh, path, &b)
+    };
     let done = rdb_common::thread::side_by_side(jobs, post).into_iter();
     // (all of them have ended before one says that it failed)
     done.map(|r| r.unwrap_or_else(|_| Err(err500("a shard gave no answer"))))

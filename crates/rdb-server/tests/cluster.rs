@@ -596,6 +596,70 @@ fn an_index_is_closed_and_opened_on_every_node() {
     assert_eq!(c.call(1, "GET", "/was/_count", "")["count"], json!(20));
 }
 
+/// A node that begins again publishes its shards while the masters give them to other nodes: a `_refresh` that was
+/// answered, and a bulk with `refresh`, show every document on every node, and nothing is done twice.
+#[test]
+fn a_refresh_follows_a_primary_that_moves() {
+    const INDICES: usize = 10;
+    let mut c = Cluster::start("moves");
+    let def = r#"{"settings":{"number_of_shards":2,"number_of_replicas":1,"refresh_interval":"-1"},"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    for x in 0..INDICES {
+        c.call(0, "PUT", &format!("/m{x}"), def);
+    }
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    let mut docs = 0;
+    for round in 0..3 {
+        let bulk = |from: usize, action: &str| -> String {
+            (from..from + 10)
+                .map(|i| format!("{{\"{action}\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{i}}}\n"))
+                .collect()
+        };
+        for x in 0..INDICES {
+            let r = c.call(x % 3, "POST", &format!("/m{x}/_bulk"), &bulk(docs, "create"));
+            assert_eq!(r["errors"], json!(false), "{r}");
+        }
+        docs += 10;
+        c.nodes[2].kill().expect("kill");
+        c.nodes[2].wait().expect("wait");
+        c.nodes[2] = c.spawn(2);
+        let (one, text) = (&c, bulk(docs, "create"));
+        rdb_common::thread::scope(|s| {
+            for x in 0..INDICES {
+                let text = &text;
+                s.spawn(move || {
+                    let end = Instant::now() + Duration::from_secs(60);
+                    let mut want = docs;
+                    if x % 2 == 0 {
+                        // (one half is refreshed by a bulk, in which each document is created once)
+                        let path = format!("/m{x}/_bulk?refresh=true");
+                        let r = one.call(x % 4 / 2, "POST", &path, text);
+                        assert_eq!(r["errors"], json!(false), "round {round}: {r}");
+                        want += 10;
+                    }
+                    loop {
+                        let r = one.try_call(x % 2, "POST", &format!("/m{x}/_refresh"), "");
+                        if r.as_ref().is_some_and(|r| r.0 == 200) {
+                            break;
+                        }
+                        assert!(Instant::now() < end, "round {round}: {r:?}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    for n in 0..2 {
+                        let r = one.call(n, "GET", &format!("/m{x}/_count"), "");
+                        assert_eq!(r["count"], json!(want), "round {round}, m{x} of node {n}: {r}");
+                    }
+                });
+            }
+        });
+        // (the other half gets the same documents, for the next round)
+        for x in (1..INDICES).step_by(2) {
+            c.call(0, "POST", &format!("/m{x}/_bulk?refresh=true"), &text);
+        }
+        docs += 10;
+        c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    }
+}
+
 /// An index is closed while its shards are copied to other nodes, a node of them dies: it stays closed, and opened again
 /// it has every document it had, on every copy.
 #[test]
@@ -3145,6 +3209,112 @@ fn a_late_manifest_of_an_older_term_hides_no_writes() {
     c.call(0, "POST", "/f/_refresh", "");
     let n = c.call(0, "GET", "/f/_count", "");
     assert_eq!(n["count"], 10, "{:?}", manifests(""));
+}
+
+/// Merges leave the texts out of sources that are not shown; every copy answers as before when the primary goes, when it
+/// comes back with segments that the others merged in another way, and when all have started again.
+#[test]
+fn sources_without_their_texts_are_searched_after_a_failover() {
+    let mut c = Cluster::start("bare");
+    let m = r#"{"settings":{"number_of_shards":1,"number_of_replicas":2,"refresh_interval":"-1"},"mappings":{"_source":{"enabled":false},"properties":{"t":{"type":"text"},"n":{"type":"long"}}}}"#;
+    c.call(0, "PUT", "/b", m);
+    let green = |c: &Cluster, n: usize| {
+        let end = Instant::now() + Duration::from_secs(90);
+        while !c
+            .try_call(n, "GET", "/_cluster/health/b?wait_for_status=green&timeout=10s", "")
+            .is_some_and(|h| h.1["status"] == "green")
+        {
+            assert!(Instant::now() < end, "not green");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    green(&c, 0);
+    let write = |c: &Cluster, node: usize, from: u32, to: u32| {
+        for i in from..to {
+            let end = Instant::now() + Duration::from_secs(60);
+            let doc = json!({"t": format!("writtentext{i} common"), "n": i}).to_string();
+            while !c
+                .try_call(node, "PUT", &format!("/b/_doc/{i}"), &doc)
+                .is_some_and(|r| r.0 < 300)
+            {
+                assert!(Instant::now() < end, "document {i} is not taken");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if i % 3 == 0 {
+                c.call(node, "POST", "/b/_refresh", "");
+            }
+        }
+    };
+    let all_there = |c: &Cluster, nodes: &[usize], n: u32| {
+        for &node in nodes {
+            c.call(node, "POST", "/b/_refresh", "");
+            // (a few times: the copies take turns)
+            for k in 0..3 {
+                let r = c.call(
+                    node,
+                    "POST",
+                    "/b/_search?size=0",
+                    r#"{"query":{"match":{"t":"common"}}}"#,
+                );
+                assert_eq!(r["hits"]["total"]["value"], json!(n), "node {node}: {r}");
+                let one = json!({"query": {"match": {"t": format!("writtentext{}", (k * 7) % n)}}});
+                let r = c.call(node, "POST", "/b/_search", &one.to_string());
+                assert_eq!(hits(&r).map(id).collect::<Vec<_>>(), [(k * 7) % n], "node {node}: {r}");
+            }
+        }
+    };
+    let merge = |c: &Cluster, node: usize| {
+        c.call(node, "POST", "/b/_forcemerge?max_num_segments=1", "");
+    };
+    write(&c, 0, 0, 10);
+    merge(&c, 0);
+    // (a merge can leave the texts out once the manifest with the documents is stored: they are gone from the files)
+    write(&c, 1, 10, 12);
+    merge(&c, 1);
+    all_there(&c, &[0, 1, 2], 12);
+    let r = c.call(0, "GET", "/_cat/shards/b?format=json&h=prirep,node", "");
+    let p = r.as_array().unwrap().iter().find(|s| s["prirep"] == "p").unwrap();
+    let old = p["node"].as_str().unwrap()[1..].parse::<usize>().unwrap();
+    // operations that are in no manifest yet, then the primary goes
+    write(&c, old, 12, 14);
+    let _ = c.nodes[old].kill();
+    let _ = c.nodes[old].wait();
+    let rest: Vec<usize> = (0..3).filter(|i| *i != old).collect();
+    write(&c, rest[0], 14, 20);
+    merge(&c, rest[0]);
+    all_there(&c, &rest, 20);
+    let back = c.spawn(old);
+    c.nodes[old] = back;
+    green(&c, rest[0]);
+    write(&c, rest[1], 20, 24);
+    merge(&c, rest[1]);
+    all_there(&c, &[0, 1, 2], 24);
+    for n in &mut c.nodes {
+        let _ = n.kill();
+        let _ = n.wait();
+    }
+    c.nodes = (0..3).map(|i| c.spawn(i)).collect();
+    green(&c, 0);
+    all_there(&c, &[0, 1, 2], 24);
+    assert!(c.call(0, "GET", "/b/_doc/3", "").get("_source").is_none());
+    // the text indexes go with a snapshot
+    let def = json!({"type": "fs", "settings": {"location": c.dir.join("repo")}});
+    c.call(0, "PUT", "/_snapshot/r", &def.to_string());
+    c.call(
+        1,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        r#"{"indices":"b"}"#,
+    );
+    c.call(0, "DELETE", "/b", "");
+    c.call(
+        2,
+        "POST",
+        "/_snapshot/r/s/_restore?wait_for_completion=true",
+        r#"{"indices":"b"}"#,
+    );
+    green(&c, 0);
+    all_there(&c, &[0, 1, 2], 24);
 }
 
 /// What one node refuses a cluster refuses with the same words, and what it understands a cluster does, too.

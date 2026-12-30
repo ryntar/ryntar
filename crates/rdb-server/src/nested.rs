@@ -157,6 +157,7 @@ pub(crate) fn merge_tables(
     seg_id: u64,
     segs: &[SegState],
     rows: &[(u32, u32)],
+    bare: Option<&crate::keptsource::Bare>,
 ) -> EsResult<Vec<NestedTable>> {
     // an enclosing path is a proper prefix of the paths inside it: shorter paths first
     let mut paths: Vec<&str> = Vec::new();
@@ -223,7 +224,7 @@ pub(crate) fn merge_tables(
             tag: format!("n{}", out.len()),
         };
         let tag = of.tag.clone();
-        let seg = index.merge_rows(base, Some(of), seg_id, &inputs, &new_rows, Vec::new())?;
+        let seg = index.merge_rows(base, Some(of), seg_id, &inputs, &new_rows, Vec::new(), bare)?;
         done.push((path, out.len() as u32, maps));
         out.push(NestedTable {
             dir: NestedDir {

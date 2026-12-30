@@ -247,8 +247,12 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   is stored stays, but a new document with such a name is refused unless the field is in the mapping already;
 * `_source` with `enabled: false`, `includes` and `excludes`, and `index.mapping.source.mode: disabled`: documents are shown, highlighted,
   updated, reindexed and read by scripts as in ES, without what is left out; doc values and fields with `store: true` still have it.
-  **What is left out is hidden and not removed**: it stays in the files of the index and in its snapshots, so this saves no room on
-  the disk and is no way to keep a secret from whoever can read the files. When `enabled` goes from `true` to `false`, the documents
+  **What is left out goes from the disk with the first merge of a segment**, as in Elasticsearch, whose copies need it until then:
+  mostly the texts, whose indexes are merged without them (200,000 articles of Wikipedia: 190 MB with their sources, 105 MB with
+  `enabled: false`). `_forcemerge` brings it about where there is more than one segment. What is still read stays in the files: values of
+  fields other than `text` (doc values print them as they were written), fields with `store: true`, strings that a `keyword` field holds
+  too (not those over its `ignore_above`), and everything in an index with `index.sort`. So it is no way to keep a secret from whoever
+  can read the files. Up to 1.5.2 nothing was removed; those indexes get smaller with their next merges. When `enabled` goes from `true` to `false`, the documents
   written before are hidden too, as in ES;
 * `_routing.required: true`: a request for a document without a routing fails with `routing_missing_exception`, as in ES;
 * settings: `number_of_shards`, `number_of_replicas`, `refresh_interval` (including `-1` and `null`), `max_result_window`,
@@ -1140,7 +1144,7 @@ Refused with 400, never answered in another way:
   in another language than English.
 
 Known differences: a `text` field that was added to the mapping after a document finds it by its words (they are
-indexed from `_source`; Elasticsearch indexes only what comes later); the score of a key of a `flattened` field counts
+indexed from `_source`, unless it left them out and a merge removed them; Elasticsearch indexes only what comes later); the score of a key of a `flattened` field counts
 the documents with that key, not those with any; what is similar to an unknown name is looked for among all fields, not
 only those the query names; of several problems in a query the first is told, not all ("Found 2 problems"); groups without a
 `SORT`, and rows that are equal by it, may come in another order; an `unsigned_long` ends at 2^63-1; functions that need

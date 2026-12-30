@@ -2325,6 +2325,37 @@ const ATTACKS: &[Attack] = &[
         let input = vec!["a"; t.n(500_000)];
         t.json("POST", &format!("/_inference/{i}wide"), json!({ "input": input }));
     }),
+    ("merges that thin the sources", |t| {
+        let list = format!("[{}1]", "1,".repeat(t.n(3_000_000)));
+        let words = "word ".repeat(t.n(1_000_000));
+        let parts = format!("[{}{{}}]", "{\"t\":\"some words\"},".repeat(t.n(5_000)));
+        for source in [json!({"enabled": false}), json!({"excludes": ["t", "un", "ns.t"]})] {
+            let i = t.ix();
+            let fields = json!({"t": {"type": "text"}, "k": {"type": "keyword"}, "ns": {"type": "nested", "properties": {"t": {"type": "text"}}}});
+            t.ok(
+                "PUT",
+                &format!("/{i}"),
+                json!({"settings": {"number_of_shards": 1}, "mappings": {"dynamic": false, "_source": source, "properties": fields}}),
+            );
+            for k in 0..6 {
+                let doc = match k % 3 {
+                    0 => format!("{{\"k\":\"k\",\"un\":{list}}}"),
+                    1 => format!("{{\"k\":\"k\",\"t\":\"{words}\"}}"),
+                    _ => format!("{{\"k\":\"k\",\"ns\":{parts}}}"),
+                };
+                t.send("PUT", &format!("/{i}/_doc/{k}?refresh=true"), &doc);
+            }
+            for _ in 0..2 {
+                t.send("POST", &format!("/{i}/_forcemerge?max_num_segments=1"), "");
+            }
+            t.ok(
+                "POST",
+                &format!("/{i}/_search"),
+                json!({"query": {"match": {"t": "word"}}, "docvalue_fields": ["k"]}),
+            );
+            t.send("DELETE", &format!("/{i}"), "");
+        }
+    }),
     ("control characters as text", |t| {
         let mut p = doubled("a", doublings(t, 22));
         p.push(json!({"set": {"field": "l", "value": [["{{a}}", "{{a}}", "{{a}}"]]}}));

@@ -79,9 +79,13 @@ the cluster recovered. The causes found:
     The first operations a primary acknowledges in a term above the first one are published with a manifest of that
     term: a former primary that is cut off from the masters may still publish what it could not replicate, under
     numbers this term gives to other operations, and a recovery would take that manifest for all of them.
+    The `seq` of a manifest is the highest number given out; a shard that had no operation yet writes 0 too. What a
+    manifest covers is therefore counted from below (`Manifest::below`): nothing if it has the number 0 and no segments.
 14. Node-wide indexing-buffer budget (10% of the server limit; a shard over the budget flushes at ≥ 4 MiB); structure
     cache 30% of the limit in cluster mode (45% single-node); segment upload as a stream with the checksum computed
     on the way and cached per segment.
+    A publication is complete only if its node was still the primary, in that term, once the replicas had the manifest.
+    Else a `_refresh` is asked of the primary there is by then, and the replaced one does not answer for it.
 15. Data pods use `podManagementPolicy: OrderedReady` (one pod at a time, next only after Ready = copies recovered).
 16. `Index::reset_shard` clears a removed copy completely (segments, buffer, ids) and restarts the sequence counters
     from zero; a regression test checks that the next operation gets seq_no 0.
