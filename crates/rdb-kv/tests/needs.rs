@@ -89,18 +89,28 @@ fn the_keys_of_a_dump_take_what_was_said() {
                 ("small zsets", Box::new(|i| format!("ZADD k{} {i} {i}{x}", i / 5))),
             ];
             for (kind, command) in kinds {
+                let before = NOW.load(Relaxed);
                 let (from, to) = (start(), start());
                 send(&from, n, command);
                 let file = dir.join("dump");
                 let mut w = std::fs::File::create(&file).unwrap();
                 from.kv.dump().unwrap().write_to(&mut w).unwrap();
-                from.stop();
                 let need = to.kv.restore_needs(std::slice::from_ref(&file)).unwrap();
                 let had = NOW.load(Relaxed);
                 MOST.store(had, Relaxed);
                 to.kv.restore(std::slice::from_ref(&file)).unwrap();
                 let took = MOST.load(Relaxed) - had;
+                // (what a server had goes in a thread of its own, and must not go while the next one is measured)
+                from.stop();
                 to.stop();
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while NOW.load(Relaxed) > before + (1 << 18) {
+                    assert!(
+                        std::time::Instant::now() < end,
+                        "{kind}: the memory of a stopped server stays"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
                 let ok = took <= need + (1 << 20) && need <= took + took / 2 + (1 << 20);
                 let line = format!(
                     "{kind} of {n}, {len} bytes: took {took}, said {need} ({}%)\n",
