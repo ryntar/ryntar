@@ -421,16 +421,20 @@ pub(crate) fn numbered(seg: &Seg, ext: &str, tail: &str) -> EsResult<Vec<String>
         let of = s.strip_prefix(&own).and_then(|rest| rest.strip_suffix(tail));
         of.is_some_and(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit()))
     };
+    // (most of them are in the pack: whoever is not told of them would make them again from the documents)
+    let packed = seg.storage().packed(&seg.base)?;
     let mut out: Vec<String> = seg
         .storage()
         .list(dir)?
         .iter()
         .filter_map(|f| f.rsplit('/').next())
         .filter_map(|f| f.strip_prefix(&lead))
+        .chain(packed.iter().map(String::as_str))
         .filter(column)
         .map(str::to_string)
         .collect();
     out.sort_by_key(|s| (s.len(), s.clone()));
+    out.dedup();
     Ok(out)
 }
 

@@ -96,6 +96,10 @@ pub trait Storage: Send + Sync + 'static {
     fn packs(&self) -> bool {
         false
     }
+    /// The suffixes of the members of the pack of `base`, which [`Storage::list`] does not name.
+    fn packed(&self, _base: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// Exclusive lock (lock file): protects the table directory from a second writing process.
     /// The returned object holds the lock until it is dropped. The default is a no-op.

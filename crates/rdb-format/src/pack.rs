@@ -231,6 +231,12 @@ impl<S: Storage> PackFs<S> {
         if suffix == EXT || suffix.ends_with(".tmp") {
             return Ok(None);
         }
+        let pack = self.pack_of(base)?;
+        Ok(pack.and_then(|p| p.1.get(suffix).map(|&(o, l)| (p.0.clone(), o, l))))
+    }
+
+    /// The pack of a segment.
+    fn pack_of(&self, base: &str) -> Result<Option<Pack>> {
         let (known, forgotten) = {
             let packs = self.packs.read().unwrap_or_else(|p| p.into_inner());
             (packs.of.get(base).cloned(), packs.forgotten)
@@ -256,7 +262,7 @@ impl<S: Storage> PackFs<S> {
                 p
             }
         };
-        Ok(pack.and_then(|p| p.1.get(suffix).map(|&(o, l)| (p.0.clone(), o, l))))
+        Ok(pack)
     }
 
     /// `path` is a file of its own: it wins over a member of the same name.
@@ -343,6 +349,11 @@ impl<S: Storage> Storage for PackFs<S> {
     fn packs(&self) -> bool {
         true
     }
+    fn packed(&self, base: &str) -> Result<Vec<String>> {
+        Ok(self
+            .pack_of(base)?
+            .map_or(Vec::new(), |p| p.1.keys().cloned().collect()))
+    }
     fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
         self.inner.lock_exclusive(path)
     }
@@ -366,6 +377,9 @@ mod tests {
         assert_eq!(st.map("d/seg-1.vx3").unwrap().bytes(), &[1u8; 5000][..]);
         assert_eq!(st.read_all("d/seg-1.tx2c").unwrap(), b"text");
         assert_eq!(st.size("d/seg-1.tx2c").unwrap(), 4);
+        let mut members = st.packed("d/seg-1").unwrap();
+        members.sort();
+        assert_eq!(members, ["tx2c", "vx3"]);
         assert!(st.exists("d/seg-1.vx3").unwrap() && !st.exists("d/seg-1.gx1").unwrap());
         assert_eq!(st.read_all("d/seg-1.seg").unwrap(), b"core");
         // (a member starts at a multiple of 4096 in the pack)
