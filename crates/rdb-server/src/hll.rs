@@ -22,9 +22,14 @@ pub fn murmur3_128_h1(data: &[u8]) -> u64 {
 
 /// MurmurHash3 x64_128, seed 0: (h1, h2).
 pub fn murmur3_128(data: &[u8]) -> (u64, u64) {
+    murmur3_128_seeded(data, 0)
+}
+
+/// MurmurHash3 x64_128: (h1, h2).
+pub fn murmur3_128_seeded(data: &[u8], seed: u64) -> (u64, u64) {
     const C1: u64 = 0x87c3_7b91_1142_53d5;
     const C2: u64 = 0x4cf5_ad43_2745_937f;
-    let (mut h1, mut h2) = (0u64, 0u64);
+    let (mut h1, mut h2) = (seed, seed);
     let n = data.len() / 16;
     for i in 0..n {
         let b = &data[i * 16..i * 16 + 16];

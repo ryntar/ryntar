@@ -2404,7 +2404,7 @@ impl Node {
         }
     }
 
-    fn node_addr(&self, id: &str) -> Option<String> {
+    pub(crate) fn node_addr(&self, id: &str) -> Option<String> {
         self.sm.get().nodes.get(id).map(|n| n.addr.clone())
     }
 

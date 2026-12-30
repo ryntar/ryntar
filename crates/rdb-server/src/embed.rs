@@ -857,6 +857,9 @@ impl Server {
         // index lifecycle policies (in a cluster, the leader runs them)
         let (server, stop) = (self.core.api.clone(), self.stop.clone());
         self.threads.push(spawn("ilm", move || ilmrun::runner(server, stop))?);
+        let (server, stop) = (self.core.api.clone(), self.stop.clone());
+        self.threads
+            .push(spawn("transforms", move || crate::transform::runner(server, stop))?);
         snapshot::start(&self.core.api, self.stop.clone());
         let (core, stop) = (self.core.clone(), self.stop.clone());
         self.threads

@@ -1459,6 +1459,101 @@ fn a_lifecycle_policy_rolls_over_in_a_cluster() {
     }
 }
 
+/// A transform goes on when the node that runs it is killed, in the middle of a pass and afterwards, and what it wrote is
+/// what one that was left alone writes. Every node starts, stops and shows it.
+#[test]
+fn a_transform_survives_the_node_that_runs_it() {
+    let mut c = Cluster::start("transform");
+    let def = r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"k":{"type":"keyword"},"v":{"type":"long"},"at":{"type":"date"}}}}"#;
+    c.call(0, "PUT", "/src", def);
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    let now = || {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        t.expect("a clock").as_millis() as u64
+    };
+    let bulk = |from: usize, at: u64| -> String {
+        (from..from + 600)
+            .map(|i| {
+                let d = json!({"k": format!("k{}", i % 200), "v": i, "at": at});
+                format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{d}\n")
+            })
+            .collect()
+    };
+    let r = c.call(1, "POST", "/src/_bulk?refresh=true", &bulk(0, now() - 1000));
+    assert_eq!(r["errors"], json!(false), "{r}");
+    let def = |dest: &str, slow: bool| {
+        let mut d = json!({
+            "source": {"index": "src"}, "dest": {"index": dest}, "frequency": "1s",
+            "sync": {"time": {"field": "at", "delay": "0s"}},
+            "pivot": {"group_by": {"k": {"terms": {"field": "k"}}}, "aggregations": {"v": {"sum": {"field": "v"}}}}
+        });
+        if slow {
+            d["settings"] = json!({"max_page_search_size": 10, "docs_per_second": 150});
+        }
+        d.to_string()
+    };
+    c.call(2, "PUT", "/_transform/t", &def("out", true));
+    c.call(1, "POST", "/_transform/t/_start", "");
+    let stats = |c: &Cluster, node: usize| {
+        let r = c.try_call(node, "GET", "/_transform/t/_stats", "");
+        r.map_or(J::Null, |r| r.1["transforms"][0].clone())
+    };
+    let end = Instant::now() + Duration::from_secs(90);
+    let node = loop {
+        let s = stats(&c, 0);
+        let n = s["node"]["name"]
+            .as_str()
+            .and_then(|n| n.strip_prefix('n')?.parse::<usize>().ok());
+        if let Some(n) = n.filter(|_| s["state"] == "indexing") {
+            break n;
+        }
+        assert!(Instant::now() < end, "it does not run: {s}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::thread::sleep(Duration::from_millis(700));
+    c.nodes[node].kill().expect("kill");
+    c.nodes[node].wait().expect("wait");
+    let other = (node + 1) % 3;
+    let reaches = |c: &Cluster, checkpoint: u64| loop {
+        let s = stats(c, other);
+        if s["checkpointing"]["last"]["checkpoint"].as_u64() >= Some(checkpoint) {
+            break;
+        }
+        assert_ne!(s["state"], "failed", "{s}");
+        assert!(Instant::now() < end, "no checkpoint {checkpoint}: {s}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    reaches(&c, 1);
+    c.nodes[node] = c.spawn(node);
+    c.call(other, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    let r = c.call(other, "POST", "/src/_bulk?refresh=true", &bulk(600, now()));
+    assert_eq!(r["errors"], json!(false), "{r}");
+    reaches(&c, 2);
+    c.call(other, "POST", "/_transform/t/_stop?wait_for_completion=true", "");
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/_transform/t/_stats", "");
+        assert_eq!(r["transforms"][0]["state"], "stopped", "{r}");
+    }
+    c.call(other, "PUT", "/_transform/whole", &def("whole", false));
+    c.call(other, "POST", "/_transform/whole/_start", "");
+    while c.call(other, "GET", "/_transform/whole/_stats", "")["transforms"][0]["checkpointing"]["last"]["checkpoint"]
+        != 1
+    {
+        assert!(Instant::now() < end, "the second one does not end");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let docs = |index: &str| -> Vec<(String, J)> {
+        c.call(other, "POST", &format!("/{index}/_refresh"), "");
+        let r = c.call(other, "GET", &format!("/{index}/_search?size=1000"), "");
+        let mut all: Vec<_> = hits(&r).map(|h| (h["_id"].to_string(), h["_source"].clone())).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let whole = docs("whole");
+    assert_eq!(whole.len(), 200);
+    assert_eq!(docs("out"), whole);
+}
+
 /// A step that somebody asks for runs at once, whichever node was asked, and not when the policies are next looked at
 /// (after ten minutes by default).
 #[test]

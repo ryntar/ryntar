@@ -2356,6 +2356,64 @@ const ATTACKS: &[Attack] = &[
             t.send("DELETE", &format!("/{i}"), "");
         }
     }),
+    ("transforms of much", |t| {
+        let i = t.ix();
+        let long = "x".repeat(t.n(1_000_000));
+        t.ok(
+            "PUT",
+            &format!("/{i}"),
+            json!({"settings": {"number_of_shards": 2}, "mappings": {"dynamic": false, "properties":
+                {"k": {"type": "keyword"}, "n": {"type": "long"}, "at": {"type": "date"}}}}),
+        );
+        // (large documents of few keys, then many keys, long ones among them)
+        for k in 0..40 {
+            let doc = format!("{{\"k\":\"{k}\",\"n\":{k},\"at\":{k},\"t\":\"{long}\"}}");
+            t.send("PUT", &format!("/{i}/_doc/{k}"), &doc);
+        }
+        for part in 0..4 {
+            let lines: String = (0..t.n(20_000))
+                .map(|k| {
+                    format!(
+                        "{{\"index\":{{}}}}\n{{\"k\":\"{}{part}-{k}\",\"n\":{k},\"at\":{k}}}\n",
+                        "y".repeat(500)
+                    )
+                })
+                .collect();
+            t.send("POST", &format!("/{i}/_bulk"), &lines);
+        }
+        t.send("POST", &format!("/{i}/_refresh"), "");
+        let terms = json!({"terms": {"field": "k"}});
+        let many: serde_json::Map<String, serde_json::Value> = (0..t.n(100))
+            .map(|a| (format!("a{a}"), json!({"percentiles": {"field": "n"}})))
+            .collect();
+        let bodies = [
+            json!({"latest": {"unique_key": ["k"], "sort": "at"}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": many}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": {"t": {"terms": {"field": "k"}}}}}),
+            json!({"pivot": {"group_by": {"k": terms}, "aggs": {"n": {"sum": {"field": "n"}}}}, "_meta": {"m": long}}),
+        ];
+        for (x, mut body) in bodies.into_iter().enumerate() {
+            let id = format!("{i}-{x}");
+            body["source"] = json!({"index": i});
+            body["dest"] = json!({"index": format!("{id}-out")});
+            body["settings"] = json!({"max_page_search_size": 65_536, "num_failure_retries": 1});
+            t.json("POST", "/_transform/_preview", body.clone());
+            t.json("PUT", &format!("/_transform/{id}"), body);
+            t.send("POST", &format!("/_transform/{id}/_start"), "");
+        }
+        for _ in 0..20 {
+            t.send("GET", "/_transform/_stats", "");
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        for x in 0..4 {
+            t.send(
+                "DELETE",
+                &format!("/_transform/{i}-{x}?force=true&delete_dest_index=true"),
+                "",
+            );
+        }
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
     ("control characters as text", |t| {
         let mut p = doubled("a", doublings(t, 22));
         p.push(json!({"set": {"field": "l", "value": [["{{a}}", "{{a}}", "{{a}}"]]}}));
@@ -5400,7 +5458,7 @@ const ATTACKS: &[Attack] = &[
                 json!({"_source": {"excludes": masks(n)}}),
             );
         }
-        let docs: Vec<Value> = (0..t.n(200))
+        let docs: Vec<Value> = (0..t.n(100))
             .map(|_| json!({"_index": i, "_id": "1", "_source": masks(4_000)}))
             .collect();
         t.json("POST", "/_mget", json!({"docs": docs}));

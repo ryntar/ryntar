@@ -257,7 +257,7 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
         _ if running.is_empty() => json!({"nodes": {}}),
         _ => json!({"nodes": {node: {
             "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1",
-            "ip": "127.0.0.1:9300", "roles": ["data", "ingest", "master"], "attributes": {}, "tasks": running
+            "ip": "127.0.0.1:9300", "roles": ["data", "ingest", "master", "transform"], "attributes": {}, "tasks": running
         }}}),
     })
 }

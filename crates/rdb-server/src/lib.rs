@@ -262,6 +262,7 @@ mod textfmt;
 mod thai;
 mod tls;
 mod tokengraph;
+mod transform;
 mod tseries;
 mod typedkeys;
 mod tz;

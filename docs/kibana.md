@@ -43,6 +43,7 @@ made in Kibana (Stack Management, Security).
 | the dashboard "[Logs] Web Traffic" with its ES\|QL panels | in a browser; the queries compared with Elasticsearch |
 | the new alerting (`alerting_v2`): its data streams, views and the query of its dispatcher | with events made by hand, the answers compared with Elasticsearch |
 | Index Management: indices, closing and opening them, data streams, index and component templates; index lifecycle policies, ingest pipelines | HTTP API; closing and opening in a browser |
+| Transforms: the list, create with a data view, preview, start, stop, change, reset, delete with the index; the messages of a transform are empty (its errors are in its health) | HTTP API, the list in a browser, on 2026-12-30 |
 | saved objects: find, export, import, tags, spaces | HTTP API |
 | signing in, users, roles with privileges of Kibana and of indices, user profiles; what a role does not allow is not shown (403) | in a browser and by HTTP, as an administrator and as a user who may read one index; on three nodes too |
 | alerting rules with users: a rule runs with an API key of who made it, its action writes into an index; turning it off and on, a new key, deleting it | HTTP API, on 2026-12-27, as an administrator and as a user with `kibana_admin` and a role for two indices |
@@ -59,7 +60,7 @@ made in Kibana (Stack Management, Security).
 | with users: role mappings, SAML, OpenID Connect, Kerberos, service accounts, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
 | Streams | the `passthrough` type, failure stores, `normalize_for_stream`, `_streams/*/_enable` |
 | AI assistants, knowledge bases, migration of SIEM rules | the endpoints of `_inference` Elasticsearch brings with it, and the task `chat_completion` |
-| machine learning, Watcher, Fleet, transforms, rollups, cross-cluster replication | not in the server. What a client may ask about them is answered as by an Elasticsearch where none was made (see "Not served" in [compatibility.md](compatibility.md)); making one is refused |
+| machine learning, Watcher, Fleet, rollups, cross-cluster replication | not in the server. What a client may ask about them is answered as by an Elasticsearch where none was made (see "Not served" in [compatibility.md](compatibility.md)); making one is refused |
 | the policies, templates and pipelines Elasticsearch brings with it (`logs`, `metrics`, `ilm-history`, ...) | there are none: the lists of Index Management start with those of Kibana |
 
 Differences that are seen but harmless: document numbers in the sort values of hits (`_doc`, `_shard_doc`), and

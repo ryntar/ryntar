@@ -38,6 +38,9 @@ pub(crate) struct IndexNumbers {
     /// operations of clients since the index was opened (a node before 1.5.0 does not tell)
     #[serde(default)]
     pub(crate) written: u64,
+    /// operations of the shard so far (`None` of a node before 1.6.0)
+    #[serde(default)]
+    pub(crate) operations: Option<u64>,
 }
 
 impl IndexNumbers {
@@ -49,6 +52,7 @@ impl IndexNumbers {
         merging: 0,
         journal: (0, 0),
         written: 0,
+        operations: None,
     };
 
     fn add(&mut self, o: &IndexNumbers) {
@@ -77,6 +81,7 @@ pub(crate) fn shard_numbers(i: &Index) -> Vec<IndexNumbers> {
             n.bytes = i.shard_store_bytes(s.id, &snap);
             n.merging = s.merging_now() as u64;
             n.written = s.written();
+            n.operations = s.operations();
             // (there is one for all shards of the index)
             if s.id == 0 {
                 n.journal = i.journal_size();
@@ -372,6 +377,11 @@ pub(crate) fn stats_with(
                 if let J::Object(o) = stats_object(sn, 1, &metrics) {
                     copy.extend(o);
                 }
+                if let Some(n) = sn.operations {
+                    let last = n as i64 - 1;
+                    let seq = json!({"max_seq_no": last, "local_checkpoint": last, "global_checkpoint": last});
+                    copy.insert("seq_no".into(), seq);
+                }
                 by_shard.insert(id.to_string(), json!([copy]));
             }
             entry["shards"] = J::Object(by_shard);
@@ -449,7 +459,7 @@ fn node_brief(srv: &Server) -> J {
     })
 }
 
-const ROLES: [&str; 3] = ["data", "ingest", "master"];
+const ROLES: [&str; 4] = ["data", "ingest", "master", "transform"];
 
 /// `POST /_flush`, `/{index}/_flush`, `_cache/clear` and the like: operations whose effect this storage engine
 /// has continuously (segments are durable when published), acknowledged for the shards addressed.
@@ -960,7 +970,7 @@ pub(crate) fn cluster_stats_with(srv: &Server, c: Option<ClusterNumbers>) -> EsR
             "versions": [{"version": srv.conf.version, "index_count": list.len(), "primary_shard_count": shards, "total_primary_bytes": total.bytes}]
         },
         "nodes": {
-            "count": {"total": nodes, "coordinating_only": coord, "data": data, "ingest": nodes - coord, "master": master},
+            "count": {"total": nodes, "coordinating_only": coord, "data": data, "ingest": nodes - coord, "master": master, "transform": master},
             "versions": [srv.conf.version],
             "os": {"available_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "allocated_processors": std::thread::available_parallelism().map_or(1, |n| n.get()), "names": [{"name": std::env::consts::OS, "count": 1}], "mem": {"total_in_bytes": 0, "free_in_bytes": 0, "used_in_bytes": mem}},
             "process": {"cpu": {"percent": 0}, "open_file_descriptors": {"min": crate::obs::open_fds().unwrap_or(0), "max": crate::obs::open_fds().unwrap_or(0), "avg": crate::obs::open_fds().unwrap_or(0)}},
@@ -1091,6 +1101,7 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
                 "tasks",
                 "templates",
                 "thread_pool",
+                "transforms",
             ];
             let mut out = String::from("=^.^=\n");
             for l in list {
@@ -1132,6 +1143,8 @@ pub fn cat(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> {
             vec![],
         ),
         ["fielddata"] | ["fielddata", _] => table::<&str>(req, &["id", "host", "ip", "node", "field", "size"], vec![]),
+        ["transforms"] => crate::transform::cat(srv, req, None),
+        ["transforms", ids] => crate::transform::cat(srv, req, Some(ids)),
         ["repositories"] => crate::cat::table(req, &["id", "type"], 1, crate::snapshot::cat_repositories(srv)),
         ["snapshots"] | ["snapshots", _] => crate::cat::table(
             req,

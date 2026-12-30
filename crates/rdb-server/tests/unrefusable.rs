@@ -170,6 +170,11 @@ const THREADS: &[(&str, usize, &str)] = &[
         "loops whose steps are jobs, and `http-accept`",
     ),
     ("rdb-server/src/http.rs", 1, "connections: each request is one"),
+    (
+        "rdb-server/src/transform/run.rs",
+        1,
+        "a pass whose steps are jobs; what it keeps between them is a definition and the keys of one bucket",
+    ),
     ("rdb-server/src/index.rs", 1, "a batch that was accepted is written out"),
     (
         "rdb-server/src/kvglue.rs",

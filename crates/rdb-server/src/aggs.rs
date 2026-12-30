@@ -1127,6 +1127,11 @@ pub enum MissingOrder {
 fn after_value(a: &mut J, kind: &CompKind, ty: Option<&FType>) -> EsResult<()> {
     let whole = match (kind, ty) {
         (CompKind::Date { format: Some(_), .. }, _) => return Ok(()),
+        (CompKind::Tile(grid), _) => {
+            let text = a.as_str().map_or_else(|| a.to_string(), String::from);
+            *a = json!(grid.tile_number(&text)?);
+            return Ok(());
+        }
         (CompKind::Date { .. }, _) => true,
         (CompKind::Histogram { .. }, _) => false,
         (CompKind::Terms, Some(FType::Boolean)) => {
@@ -1225,6 +1230,8 @@ pub enum CompKind {
         /// `offset` of the request: see `Kind::Histogram`
         shift: f64,
     },
+    /// the map tiles points lie in: the keys are cells as [`geoagg::GridDef::cell`] numbers them
+    Tile(Arc<geoagg::GridDef>),
 }
 
 impl CompSource {
@@ -1233,7 +1240,7 @@ impl CompSource {
     fn key(&self, dv: &Dv, row: usize) -> Option<TKey> {
         match &self.kind {
             // (each reads the row of a part itself)
-            CompKind::Terms => match dv.whole() {
+            CompKind::Terms | CompKind::Tile(_) => match dv.whole() {
                 Dv::K { .. } => dv.str_arc(row).map(TKey::S),
                 Dv::I { .. } => dv.i64(row).map(TKey::I),
                 Dv::F { .. } => dv.f64(row).map(|f| TKey::F(f.to_bits())),
@@ -1267,7 +1274,7 @@ impl CompSource {
                     (((v - offset) / interval).floor() * interval + offset) as i64
                 })
             }
-            CompKind::Terms => return None,
+            CompKind::Terms | CompKind::Tile(_) => return None,
         })
     }
 
@@ -1281,7 +1288,7 @@ impl CompSource {
                     _ => None,
                 }
             }
-            (CompKind::Terms, MvVals::I(v)) => return Some(TKey::I(v.get(i))),
+            (CompKind::Terms | CompKind::Tile(_), MvVals::I(v)) => return Some(TKey::I(v.get(i))),
             (CompKind::Terms, MvVals::F(v)) => return Some(TKey::F(v.get(i).to_bits())),
             (_, MvVals::K(_)) => return None,
             (_, MvVals::I(v)) => v.get(i) as f64,
@@ -1332,6 +1339,7 @@ impl CompSource {
                     None => json!(instant),
                 }
             }
+            (Some(TKey::I(cell)), CompKind::Tile(grid)) => J::String(grid.tile_name(*cell)),
             (Some(TKey::I(i)), _) if self.boolean => json!(*i != 0),
             (Some(TKey::I(i)), _) => json!(i),
             (Some(TKey::F(bits)), _) => num_json(f64::from_bits(*bits)),
@@ -1681,6 +1689,19 @@ fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
                     format: body.get("format").and_then(|x| x.as_str()).map(String::from),
                     shift: date_offset(body)?,
                 }
+            }
+            "geotile_grid" => {
+                let mut grid = Map::new();
+                for k in ["field", "precision", "bounds"] {
+                    if let Some(v) = body.get(k) {
+                        grid.insert(k.into(), v.clone());
+                    }
+                }
+                CompKind::Tile(Arc::new(geoagg::GridDef::parse(
+                    "geotile_grid",
+                    name,
+                    &J::Object(grid),
+                )?))
             }
             other => return Err(EsError::unsupported(format!("composite source type [{other}]"))),
         };
@@ -4532,6 +4553,82 @@ fn point_column(st: &SegState, f: &FieldDef) -> EsResult<(Arc<Dv>, Arc<crate::in
     Ok((Arc::new(Dv::I { vals, valid }), Arc::new(multi)))
 }
 
+/// The tiles the points of the field of a source lie in.
+#[cold]
+#[inline(never)]
+fn tile_column(ctx: &ShardCtx<'_>, st: &SegState, s: &CompSource, grid: &geoagg::GridDef) -> EsResult<ext::Column> {
+    if let Some(rf) = ctx.runtime_field(&s.field) {
+        return Err(EsError::unsupported(format!(
+            "[geotile_grid] as a source of [composite] on the runtime field [{}] of type [{}]",
+            s.field, rf.typ
+        )));
+    }
+    let Some(f) = ctx.mapping.get(&s.field) else {
+        return Ok((Arc::new(Dv::Missing), None));
+    };
+    if !matches!(f.ty, FType::GeoPoint) {
+        return Err(crate::ranges::no_such_agg(f, "geotile_grid"));
+    }
+    let points = crate::index::GeoPts::open(&st.seg, f.col)?;
+    let n = st.seg.rows as usize;
+    crate::memgov::take(n * 8, "<agg>");
+    let mut rows = crate::geo::TileRows::new(1 << grid.precision);
+    let (mut vals, mut further) = (vec![i64::MIN; n], Vec::new());
+    let mut cells: Vec<i64> = Vec::new();
+    for row in 0..n as u32 {
+        crate::util::paced(1);
+        cells.clear();
+        points.each(row, |lat, lon| cells.extend(grid.cell_in(lat, lon, Some(&mut rows))));
+        // (a document is in each of its tiles once)
+        cells.sort_unstable();
+        cells.dedup();
+        if let Some((first, more)) = cells.split_first() {
+            vals[row as usize] = *first;
+            further.extend(more.iter().map(|c| (row, *c)));
+        }
+    }
+    let valid = Some(rdb_codec::Bitmap::from_fn(n, |r| vals[r] != i64::MIN));
+    if further.is_empty() {
+        return Ok((Arc::new(Dv::I { vals, valid }), None));
+    }
+    crate::memgov::take(further.len() * 16, "<agg>");
+    let multi = crate::index::MultiCol::build(&further, crate::index::MvData::I);
+    Ok((Arc::new(Dv::I { vals, valid }), Some(Arc::new(multi))))
+}
+
+/// Between which instants (the first of it, the first after it) the bucket of a `date_histogram` lies that `ms` is in.
+pub(crate) fn date_bucket(def: &J, ms: i64) -> EsResult<(i64, i64)> {
+    let spec = json!({"sources": [{"d": {"date_histogram": def}}]});
+    let Kind::Composite { sources, .. } = parse_composite("d", &spec)? else {
+        return Err(EsError::illegal("no date_histogram"));
+    };
+    let s = &sources[0];
+    let floor = |ms: i64| match (s.key_of(ms as f64), &s.kind) {
+        (Some(TKey::I(local)), CompKind::Date { zone, shift, .. }) => {
+            let utc = crate::tz::Zone::UTC;
+            let zone = zone.as_ref().unwrap_or(&utc);
+            zone.to_utc(local).saturating_add(*shift as i64)
+        }
+        _ => ms,
+    };
+    let first = floor(ms);
+    // (the bucket ends somewhere below `far`; when the clocks change its length is not that of others)
+    let (mut near, mut far, mut step) = (ms, ms, 1i64);
+    while floor(far) == first && step < 1 << 45 {
+        near = far;
+        far = ms.saturating_add(step);
+        step *= 2;
+    }
+    while far - near > 1 {
+        let mid = near + (far - near) / 2;
+        match floor(mid) == first {
+            true => near = mid,
+            false => far = mid,
+        }
+    }
+    Ok((first, far))
+}
+
 /// The column of an aggregation as if documents without a value had the value `fill`, with `shift` taken off all
 /// values.
 fn filled_column(
@@ -4610,7 +4707,8 @@ fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
         if let Kind::MultiTerms { sources, .. } | Kind::Composite { sources, .. } = &d.kind {
             for s in sources.iter().filter(|s| ctx.runtime_field(&s.field).is_none()) {
                 let Some(f) = ctx.mapping.get(&s.field) else { continue };
-                if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
+                let point = matches!((&s.kind, &f.ty), (CompKind::Tile(_), FType::GeoPoint));
+                if matches!(f.ty, FType::GeoPoint | FType::GeoShape) && !point {
                     return Err(crate::ranges::no_such_agg(f, source_name(d, s)));
                 }
             }
@@ -4927,6 +5025,12 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                     dict: Arc::new(vec![Arc::from(ctx.index.name.as_str())]),
                 }));
                 mcomp.push(None);
+                continue;
+            }
+            if let CompKind::Tile(grid) = &s.kind {
+                let (dv, multi) = tile_column(ctx, st, s, grid)?;
+                comp.push(dv);
+                mcomp.push(multi);
                 continue;
             }
             if let Some(rf) = ctx.runtime_field(&s.field) {
@@ -6293,6 +6397,7 @@ fn source_name(d: &AggDef, s: &CompSource) -> &'static str {
         (Kind::MultiTerms { .. }, _) => "multi_terms",
         (_, CompKind::Terms) => "terms",
         (_, CompKind::Histogram { .. }) => "histogram",
+        (_, CompKind::Tile(_)) => "geotile_grid",
         _ => "date_histogram",
     }
 }

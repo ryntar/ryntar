@@ -28,7 +28,13 @@ impl Member {
     }
 
     pub(crate) fn roles(&self) -> Vec<&'static str> {
-        let all = [("data", self.data), ("ingest", true), ("master", self.master)];
+        let all = [
+            ("data", self.data),
+            ("ingest", true),
+            ("master", self.master),
+            // (whichever of these leads the cluster runs them)
+            ("transform", self.master),
+        ];
         all.into_iter().filter(|r| r.1).map(|r| r.0).collect()
     }
 
@@ -655,7 +661,9 @@ fn pick<'a>(srv: &Server, all: &'a [Member], expr: Option<&str>) -> Vec<&'a Memb
         "_local" => n.id == crate::obs::node_id(),
         "_master" => *master.get_or_insert_with(|| elected(srv)) == Some(n.id.clone()),
         _ => match x.split_once(':') {
-            Some((role @ ("master" | "data" | "ingest"), v)) => n.roles().contains(&role).to_string() == v,
+            Some((role @ ("master" | "data" | "ingest" | "transform"), v)) => {
+                n.roles().contains(&role).to_string() == v
+            }
             Some(("zone", v)) => crate::util::named(v, &n.zone),
             _ => n.id == x || [&n.name, n.host(), &n.addr].iter().any(|v| crate::util::named(x, v)),
         },

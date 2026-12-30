@@ -269,6 +269,23 @@ impl GridDef {
         })
     }
 
+    /// A tile as answers name it, `zoom/x/y`, and its number by that name.
+    pub fn tile_name(&self, cell: i64) -> String {
+        format!("{}/{}/{}", self.precision, cell >> 29, cell & ((1 << 29) - 1))
+    }
+
+    pub fn tile_number(&self, name: &str) -> EsResult<i64> {
+        match geo::GridCell::tile(name) {
+            Ok(geo::GridCell::Tile(z, x, y)) if (0..1 << 29).contains(&x) && (0..1 << 29).contains(&y) && z >= 0 => {
+                Ok(x << 29 | y)
+            }
+            Ok(_) => Err(crate::error::EsError::illegal(format!(
+                "Invalid geotile_grid hash string of {name}"
+            ))),
+            Err(e) => Err(crate::error::EsError::illegal(e)),
+        }
+    }
+
     /// The cell a point (as the doc values hold it) is counted in, when the bounds take it.
     #[inline]
     pub fn cell(&self, lat: f64, lon: f64) -> Option<i64> {

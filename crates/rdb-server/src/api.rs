@@ -182,6 +182,8 @@ pub struct Server {
     /// the indices have journals: set before the first one is there, on a single node
     pub journaled: std::sync::atomic::AtomicBool,
     pub(crate) dashboard: crate::dashboard::State,
+    /// the transforms this node works on
+    pub(crate) transforms: crate::transform::Runs,
     /// this server, for work that goes on when the request is answered
     pub(crate) me: rdb_common::sync::OnceLock<rdb_common::sync::Weak<Server>>,
 }
@@ -1219,6 +1221,7 @@ impl Server {
             dashboard: Default::default(),
             me: Default::default(),
             journaled: Default::default(),
+            transforms: Default::default(),
         }
         .started()
     }
@@ -1836,6 +1839,7 @@ impl Server {
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr, req),
             (_, ["_inference", rest @ ..]) => crate::inference::route(self, req, rest),
             (_, ["_enrich", rest @ ..]) => crate::enrich::route(self, req, rest),
+            (_, ["_transform", rest @ ..]) => crate::transform::route(self, req, rest),
             ("GET", ["_stats"]) => crate::admin::stats(self, req, None, None),
             ("GET", ["_stats", metric]) => crate::admin::stats(self, req, None, Some(metric)),
             ("GET", ["_data_stream", "_stats"]) => ok(crate::datastream::stats(self, None, req)?),

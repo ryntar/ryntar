@@ -2643,6 +2643,22 @@ impl Shard {
         self.written.load(Ordering::Relaxed)
     }
 
+    /// The operations the shard has had: the number the next one gets.
+    ///
+    /// (While a write holds the shard, which can take long, what it was when this was asked last.)
+    pub(crate) fn operations(&self) -> Option<u64> {
+        let now = match self.write.try_lock() {
+            Ok(w) => w.next_seq,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().next_seq,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let n = self.operations.load(Ordering::Relaxed);
+                return (n > 0).then_some(n);
+            }
+        };
+        self.operations.store(now, Ordering::Relaxed);
+        Some(now)
+    }
+
     fn count_write(&self) {
         self.written.fetch_add(1, Ordering::Relaxed);
         rdb_common::metrics::METRICS.documents_written_total.inc();
@@ -2901,6 +2917,8 @@ pub struct Shard {
     fewer: Mutex<Option<(u64, std::time::Instant)>>,
     /// operations of clients on this primary since the index was opened
     written: AtomicU64,
+    /// what [`Shard::operations`] said last
+    operations: AtomicU64,
     /// Operations below this number are in every copy that there will be: a merge may leave out of their sources what nobody
     /// reads. Those from it on a copy may have to take apart again ([`Index::newer_rows`]). In a cluster: what the last
     /// stored manifest has; `u64::MAX` where there are no copies.
@@ -3884,6 +3902,7 @@ impl Index {
                 merge_pause: Mutex::new(None),
                 fewer: Mutex::new(None),
                 written: AtomicU64::new(0),
+                operations: AtomicU64::new(0),
                 stored: AtomicU64::new(u64::MAX),
                 snap: RwLock::new(Arc::new(ShardSnapshot::default())),
             })

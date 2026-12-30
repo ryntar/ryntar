@@ -131,6 +131,56 @@ fn caller_of(id: &str, key: &J) -> Caller {
     }
 }
 
+/// Who asks, to be kept with something that goes on in their name: [`kept_caller`]. Of a user the rights as they are now;
+/// of a key which one it is.
+pub(crate) fn keep_caller(srv: &Server) -> J {
+    let Some(c) = crate::scope::caller() else {
+        return J::Null;
+    };
+    if let Some(k) = &c.key {
+        return json!({"key": k.id, "name": k.name});
+    }
+    let mut out = json!({});
+    put_owner(srv, &mut out, &c.name);
+    json!({"username": out["username"], "limited_by": out["limited_by"], "file_roles": out["file_roles"]})
+}
+
+/// The caller that was kept; `None`: there was no authentication. A key that is not valid any more is an error.
+pub(crate) fn kept_caller(srv: &Server, kept: &J) -> EsResult<Option<Arc<Caller>>> {
+    if let Some(id) = kept["key"].as_str() {
+        let no = |why: String| EsError::new(401, "security_exception", why);
+        let key = srv.meta_doc(SECTION, id);
+        let key = key.ok_or_else(|| no(format!("unable to find apikey with id {id}")))?;
+        if key["invalidated"] != J::Bool(false) {
+            return Err(no(format!("api key [{id}] has been invalidated")));
+        }
+        if expired(&key, now()) {
+            return Err(no("api key is expired".into()));
+        }
+        return Ok(Some(Arc::new(caller_of(id, &key))));
+    }
+    let Some(name) = kept["username"].as_str() else {
+        return Ok(None);
+    };
+    let rights = match kept["file_roles"].as_str() {
+        Some(t) => Credential::of_roles(name, t),
+        None => rights::rights_of(
+            name,
+            kept["limited_by"].as_object().into_iter().flat_map(|m| m.values()),
+        ),
+    };
+    Ok(Some(Arc::new(Caller::user(rights))))
+}
+
+/// What was kept, as `authorization` shows it.
+pub(crate) fn kept_shown(kept: &J) -> Option<J> {
+    if kept["key"].is_string() {
+        return Some(json!({"api_key": {"id": kept["key"], "name": kept["name"]}}));
+    }
+    let roles = kept["limited_by"].as_object()?;
+    Some(json!({"roles": roles.keys().collect::<Vec<_>>()}))
+}
+
 /// The roles a key has its rights from: it may do what each of the lists allows.
 pub(crate) fn roles(srv: &Server, id: &str) -> Vec<Vec<J>> {
     let Some(key) = srv.meta_doc(SECTION, id) else {

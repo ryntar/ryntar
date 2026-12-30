@@ -417,7 +417,7 @@ pub(super) fn run(
     let mut srcs = Vec::with_capacity(sources.len());
     let mut scripts = Vec::new();
     for s in sources {
-        if ctx.runtime_field(&s.field).is_some() {
+        if ctx.runtime_field(&s.field).is_some() || matches!(s.kind, CompKind::Tile(_)) {
             return Ok(false);
         }
         let Some(f) = ctx.mapping.get(&s.field) else {

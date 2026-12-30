@@ -86,6 +86,11 @@ fn limited() -> Option<Arc<Caller>> {
     CALLER.with(|c| c.borrow().as_ref().filter(|c| c.limited()).cloned())
 }
 
+/// Who the request of this thread comes from.
+pub(crate) fn caller() -> Option<Arc<Caller>> {
+    CALLER.with(|c| c.borrow().clone())
+}
+
 pub(crate) fn is_limited() -> bool {
     CALLER.with(|c| c.borrow().as_ref().is_some_and(|c| c.limited()))
 }
@@ -177,7 +182,9 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery"] => Insert(2, Any),
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery", _] => Path(&[(2, Any)]),
         ["_cat", "aliases", ..] => AliasList,
-        ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates", ..] => cluster,
+        ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates" | "transforms", ..] => {
+            cluster
+        }
         ["_cat", ..] => monitor,
         ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
         ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
@@ -400,6 +407,15 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 _ if method == "DELETE" => ("cluster:admin/xpack/enrich/delete", ENRICH),
                 _ => ("cluster:admin/xpack/enrich/put", ENRICH),
             },
+            "_transform" if get => (
+                "cluster:monitor/transform/get",
+                "monitor_data_frame_transforms,monitor_transform,manage_data_frame_transforms,manage_transform,monitor,\
+                 manage,all",
+            ),
+            "_transform" => (
+                "cluster:admin/transform",
+                "manage_data_frame_transforms,manage_transform,manage,all",
+            ),
             "_inference" if get || method == "POST" => (
                 "cluster:monitor/xpack/inference",
                 "monitor_inference,manage_inference,monitor,manage,all",
@@ -1902,11 +1918,12 @@ mod tests {
             (&[], include_str!("kvglue.rs")),
             (&["_ingest", "pipeline"], include_str!("ingest.rs")),
             (&["_enrich"], include_str!("enrich.rs")),
+            (&["_transform"], include_str!("transform.rs")),
             (&["_query_rules"], include_str!("qrules.rs")),
             (&["_application", "search_application"], include_str!("searchapp.rs")),
             (&["_security"], include_str!("rights.rs")),
         ] {
-            let source = source.split("\nmod tests").next().unwrap();
+            let source = source.split("\nmod tests {").next().unwrap();
             let before = all.len();
             for c in arm.captures_iter(source) {
                 let methods: Vec<&str> = match &c[1] {
