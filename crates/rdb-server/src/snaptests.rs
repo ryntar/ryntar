@@ -420,6 +420,55 @@ fn deleted_rows_in_a_description() {
     assert_eq!(restored(&s, "r", "s", "a"), want);
 }
 
+/// A segment goes into a snapshot as the few files it is on the disk, however many columns it has, and comes back with all of
+/// its indexes: what is in its pack is not made again from the documents.
+#[test]
+fn a_segment_of_thousands_of_columns_is_few_files() {
+    let (d, rd) = (Dir::new("pack"), Dir::new("pack-repo"));
+    let local = rdb_format::LocalFs::with_options(&d.0, false, false).unwrap();
+    let s = server_on(Arc::new(rdb_format::pack::PackFs::new(local)), 256 << 20);
+    let st = fs(&rd.0);
+    let reg = Reg::new(st.clone());
+    good(&s, "PUT", "/_snapshot/r", reg.def());
+    let map = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {"f": {"type": "flattened"},
+        "t": {"type": "text"}, "g": {"type": "geo_point"}}}});
+    good(&s, "PUT", "/a", map);
+    let keys: serde_json::Map<String, J> = (0..4500).map(|k| (format!("k{k}"), json!("v"))).collect();
+    let doc = json!({"f": keys, "t": "some words", "g": {"lat": 1, "lon": 2}, "n": 7});
+    good(&s, "PUT", "/a/_doc/1?refresh=true", doc);
+    good(
+        &s,
+        "PUT",
+        "/_snapshot/r/s?wait_for_completion=true",
+        json!({"indices": "a"}),
+    );
+    let of = |index: &str| {
+        let index = s.cat().indices[index].clone();
+        let (seg, _) = index.shard_segments(0).remove(0);
+        let (mut all, carried) = (seg.file_suffixes().unwrap(), seg.carried_suffixes().unwrap());
+        all.sort();
+        (all, carried)
+    };
+    let (all, carried) = of("a");
+    assert!(all.len() > 4096, "{}", all.len());
+    assert!(
+        carried.len() < 10 && carried.contains(&"pack".to_string()),
+        "{carried:?}"
+    );
+    let v: J = crate::jsonin::from_slice(&st.get("snap-s.json").unwrap().unwrap()).unwrap();
+    let files = v["payload"]["a"]["shards"][0]["segs"][0]["files"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(files, carried.len());
+    let body = json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "b"});
+    good(&s, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", body);
+    assert_eq!(of("b"), (all, carried));
+    assert_eq!(contents(&s, "b"), contents(&s, "a"));
+    let q = json!({"query": {"bool": {"filter": [{"term": {"f.k4499": "v"}}, {"match": {"t": "words"}}, {"term": {"n": 7}}]}}});
+    assert_eq!(good(&s, "GET", "/b/_count", q)["count"], 1);
+}
+
 // ------------------------------------------------------------------ the API
 
 #[test]

@@ -1977,6 +1977,24 @@ impl Seg {
         Ok(out)
     }
 
+    /// Suffixes of the files a copy of the segment is made of: those of [`Seg::file_suffixes`], with the pack in the place of
+    /// what is in it. (A segment with thousands of columns is a few files on the disk, and stays that on its way.)
+    pub fn carried_suffixes(&self) -> EsResult<Vec<String>> {
+        let mut out = self.file_suffixes()?;
+        let packed: std::collections::HashSet<String> = self.storage.packed(&self.base)?.into_iter().collect();
+        if packed.is_empty() {
+            return Ok(out);
+        }
+        // (a file of its own wins over the member of that name)
+        let dir = self.base.rsplit_once('/').map_or("", |x| x.0);
+        let lead = format!("{}.", self.base);
+        let all = self.storage.list(dir)?;
+        let own: std::collections::HashSet<&str> = all.iter().filter_map(|f| f.strip_prefix(&lead)).collect();
+        out.retain(|s| !packed.contains(s) || own.contains(s.as_str()));
+        out.push(rdb_format::pack::EXT.into());
+        Ok(out)
+    }
+
     /// The core files and the part files of this segment or table, without its tables.
     fn own_suffixes(&self) -> EsResult<Vec<String>> {
         let mut out: Vec<String> = ["seg", "src", "meta"].iter().map(|s| self.suffix(s)).collect();
