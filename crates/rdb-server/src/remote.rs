@@ -34,13 +34,13 @@ struct Allowed {
 
 static ALLOWED: RwLock<Option<Allowed>> = RwLock::new(None);
 
-/// Sets what sources may be read; called once at the start.
-pub(crate) fn configure(hosts: &[String], ca: Option<&Path>) -> Result<(), String> {
-    let mut allowed = Allowed::default();
+/// The hosts the operator lets this server call by the option `name`, each as `host:port`; `*` stands for any characters.
+pub(crate) fn hosts_of(name: &str, hosts: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
     for h in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
         if h.contains("://") || !h.contains(':') {
             return Err(format!(
-                "reindex.remote.whitelist: [{h}] is not of the form host:port (`*` stands for any characters)"
+                "{name}: [{h}] is not of the form host:port (`*` stands for any characters)"
             ));
         }
         if ["nobody.has.this.name.invalid:1", "192.0.2.7:65535"]
@@ -48,11 +48,20 @@ pub(crate) fn configure(hosts: &[String], ca: Option<&Path>) -> Result<(), Strin
             .all(|any| crate::util::stars(h, any))
         {
             return Err(format!(
-                "reindex.remote.whitelist: [{h}] allows every address: who may write could make this server call any of them"
+                "{name}: [{h}] allows every address: who may write could make this server call any of them"
             ));
         }
-        allowed.hosts.push(h.to_ascii_lowercase());
+        out.push(h.to_ascii_lowercase());
     }
+    Ok(out)
+}
+
+/// Sets what sources may be read; called once at the start.
+pub(crate) fn configure(hosts: &[String], ca: Option<&Path>) -> Result<(), String> {
+    let mut allowed = Allowed {
+        hosts: hosts_of("reindex.remote.whitelist", hosts)?,
+        tls: None,
+    };
     if let Some(ca) = ca {
         allowed.tls = Some(crate::tls::trusting(ca)?);
     }
@@ -90,7 +99,7 @@ fn invalid(why: &str) -> EsError {
 
 /// The scheme, `host:port` and path of an address. Nothing else may be in it: a name and password, or signs that one
 /// program reads as the end of the host and another does not.
-fn address(host: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn address(host: &str) -> Option<(&str, &str, &str)> {
     let (scheme, rest) = host.split_once("://")?;
     let (at, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (name, port) = at.rsplit_once(':')?;
@@ -231,7 +240,7 @@ pub(crate) fn of(source: &J) -> EsResult<Option<Remote>> {
 // ------------------------------------------------------------------ requests
 
 /// Why a request has no answer.
-enum Failed {
+pub(crate) enum Failed {
     /// the answer is larger than the limit
     TooLarge,
     Status(u16, String),
@@ -266,7 +275,7 @@ impl Failed {
     }
 
     /// Whether the same request may have more luck later.
-    fn may_pass(&self, twice: bool) -> bool {
+    pub(crate) fn may_pass(&self, twice: bool) -> bool {
         match self {
             // (these say that nothing was done)
             Failed::Status(429 | 503, _) => true,
@@ -284,6 +293,84 @@ enum Again {
     /// only one that was not carried out
     Unsent,
     Yes,
+}
+
+/// What calls a server the operator allows.
+pub(crate) fn agent(connect: Duration, socket: Duration, tls: Option<&Arc<rustls::ClientConfig>>) -> ureq::Agent {
+    let mut agent = ureq::AgentBuilder::new()
+        .timeout_connect(connect)
+        .timeout_read(socket)
+        .timeout_write(socket)
+        // (it could lead to a host that is not allowed)
+        .redirects(0)
+        // (ureq takes the timeouts off a connection it keeps: a source that stands still would keep us for ever)
+        .max_idle_connections(0)
+        .user_agent("ryntar");
+    if let Some(tls) = tls {
+        agent = agent.tls_config(tls.clone());
+    }
+    agent.build()
+}
+
+/// One request and its answer, which may have `limit` bytes; `label` is what the memory is asked for.
+pub(crate) fn exchange(
+    agent: &ureq::Agent,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&J>,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>, Failed> {
+    let mut r = agent.request(method, url);
+    for (k, v) in headers {
+        r = r.set(k, v);
+    }
+    let sent = match body {
+        None => r.call(),
+        Some(b) => r
+            .set("Content-Type", "application/json")
+            .send_bytes(&crate::util_fmt::to_vec(b)),
+    };
+    let r = match sent {
+        Ok(r) if r.status() < 300 => r,
+        Ok(r) | Err(ureq::Error::Status(_, r)) => {
+            let status = r.status();
+            let mut text = Vec::new();
+            let _ = r.into_reader().take(4096).read_to_end(&mut text);
+            return Err(Failed::Status(status, String::from_utf8_lossy(&text).into_owned()));
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let unsent = matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns);
+            return Err(Failed::Lost {
+                why: t.to_string(),
+                sent: !unsent,
+            });
+        }
+    };
+    if r.header("content-length")
+        .and_then(|l| l.parse().ok())
+        .is_some_and(|l: usize| l > limit)
+    {
+        return Err(Failed::TooLarge);
+    }
+    let mut from = r.into_reader();
+    let (mut all, mut part) = (Vec::new(), vec![0u8; 64 << 10]);
+    loop {
+        let n = from.read(&mut part).map_err(|e| Failed::Lost {
+            why: e.to_string(),
+            sent: true,
+        })?;
+        if n == 0 {
+            return Ok(all);
+        }
+        if all.len() + n > limit {
+            return Err(Failed::TooLarge);
+        }
+        crate::memgov::check_growth(&all, n, label)?;
+        crate::search::check_time("an answer was not read to its end")?;
+        all.extend_from_slice(&part[..n]);
+    }
 }
 
 struct Client<'r> {
@@ -363,74 +450,23 @@ impl<'r> Client<'r> {
                 remote.at
             )));
         };
-        let mut agent = ureq::AgentBuilder::new()
-            .timeout_connect(remote.connect_timeout)
-            .timeout_read(remote.socket_timeout)
-            .timeout_write(remote.socket_timeout)
-            // (it could lead to a host that is not allowed)
-            .redirects(0)
-            // (ureq takes the timeouts off a connection it keeps: a source that stands still would keep us for ever)
-            .max_idle_connections(0)
-            .user_agent("ryntar");
-        if let Some(tls) = &a.tls {
-            agent = agent.tls_config(tls.clone());
-        }
         Ok(Client {
             remote,
-            agent: agent.build(),
+            agent: agent(remote.connect_timeout, remote.socket_timeout, a.tls.as_ref()),
         })
     }
 
     fn once(&self, method: &str, path: &str, body: Option<&J>, limit: usize) -> Result<Vec<u8>, Failed> {
-        let mut r = self.agent.request(method, &format!("{}{path}", self.remote.base));
-        for (k, v) in &self.remote.headers {
-            r = r.set(k, v);
-        }
-        let sent = match body {
-            None => r.call(),
-            Some(b) => r
-                .set("Content-Type", "application/json")
-                .send_bytes(&crate::util_fmt::to_vec(b)),
-        };
-        let r = match sent {
-            Ok(r) if r.status() < 300 => r,
-            Ok(r) | Err(ureq::Error::Status(_, r)) => {
-                let status = r.status();
-                let mut text = Vec::new();
-                let _ = r.into_reader().take(4096).read_to_end(&mut text);
-                return Err(Failed::Status(status, String::from_utf8_lossy(&text).into_owned()));
-            }
-            Err(ureq::Error::Transport(t)) => {
-                let unsent = matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns);
-                return Err(Failed::Lost {
-                    why: t.to_string(),
-                    sent: !unsent,
-                });
-            }
-        };
-        if r.header("content-length")
-            .and_then(|l| l.parse().ok())
-            .is_some_and(|l: usize| l > limit)
-        {
-            return Err(Failed::TooLarge);
-        }
-        let mut from = r.into_reader();
-        let (mut all, mut part) = (Vec::new(), vec![0u8; 64 << 10]);
-        loop {
-            let n = from.read(&mut part).map_err(|e| Failed::Lost {
-                why: e.to_string(),
-                sent: true,
-            })?;
-            if n == 0 {
-                return Ok(all);
-            }
-            if all.len() + n > limit {
-                return Err(Failed::TooLarge);
-            }
-            crate::memgov::check_growth(&all, n, "<reindex>")?;
-            crate::search::check_time("the documents from here on were not read")?;
-            all.extend_from_slice(&part[..n]);
-        }
+        let url = format!("{}{path}", self.remote.base);
+        exchange(
+            &self.agent,
+            method,
+            &url,
+            &self.remote.headers,
+            body,
+            limit,
+            "<reindex>",
+        )
     }
 
     fn call(&self, again: Again, method: &str, path: &str, body: Option<&J>, limit: usize) -> Result<Vec<u8>, Failed> {

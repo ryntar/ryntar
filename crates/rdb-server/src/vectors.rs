@@ -36,6 +36,8 @@ const MAX_BIT_DIMS: u32 = 4096 * 8;
 const UNIT_EPS: f32 = 1e-3;
 /// `num_candidates` limit of a kNN search.
 const MAX_CANDIDATES: usize = 10_000;
+/// The nearest pieces a query of a semantic field asks for, however few hits the request does (its aggregations count).
+const SEMANTIC_LEAST: usize = 10;
 /// Fields with fewer vectors in a segment get no graph: an exact scan of them costs no more than a search of one.
 const GRAPH_MIN: usize = 4096;
 /// Float vectors of fewer elements have no int8 form, their graph is built and searched on the floats: the errors
@@ -387,6 +389,12 @@ fn index_options(path: &str, spec: &VecSpec, given: Option<&J>) -> EsResult<Opti
     }
     check_options_dims(ty, spec.dims).map_err(|e| EsError::mapper_parsing(format!("Failed to parse mapping: {e}")))?;
     Ok(Some(J::Object(out)))
+}
+
+/// `index_options` for a field whose vectors come later, as they are printed.
+pub(crate) fn checked_options(path: &str, given: &J) -> EsResult<J> {
+    let spec = parse_spec(path, &json!({"type": "dense_vector"}))?;
+    Ok(index_options(path, &spec, Some(given))?.unwrap_or(J::Null))
 }
 
 /// Restrictions an index type puts on the number of dimensions (checked once they are known).
@@ -847,7 +855,7 @@ pub fn index_value(index: &Index, f: &FieldDef, spec: &VecSpec, v: &J, out: &mut
     Ok(())
 }
 
-fn f32_json(x: f32) -> J {
+pub(crate) fn f32_json(x: f32) -> J {
     // single precision, printed the way a float prints
     x.to_string()
         .parse::<f64>()
@@ -971,21 +979,21 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     }
     let mapping = index.mapping();
     let kept_in_source = mapping.vectors_in_source;
-    if kept_in_source && exclude != Some(true) {
+    if kept_in_source && exclude != Some(true) && mapping.semantic.is_empty() {
         return Ok(None);
     }
     // (without a `VecSpec`: a sparse vector)
     let fields: Vec<(&FieldDef, Option<&VecSpec>)> = mapping
         .fields
         .values()
-        .filter(|f| f.alias_of.is_none())
+        .filter(|f| f.alias_of.is_none() && !f.hidden)
         .filter_map(|f| match &f.ty {
             FType::DenseVector(spec) => Some((f, Some(spec))),
             _ if crate::sparse::is_sparse(f) => Some((f, None)),
             _ => None,
         })
         .collect();
-    if fields.is_empty() {
+    if fields.is_empty() && mapping.semantic.is_empty() {
         return Ok(None);
     }
     let mut src: J = crate::jsonin::from_slice(raw).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
@@ -993,6 +1001,10 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
         SourceFilter::Filter { includes, .. } => includes,
         _ => &crate::masks::Masks::default(),
     };
+    if !mapping.semantic.is_empty() {
+        let wanted = !exclude.unwrap_or(!kept_in_source) || includes.names(crate::semantic::KEY);
+        crate::semantic::show(&mut src, wanted);
+    }
     for (f, spec) in fields {
         let named = includes.names(&f.path);
         let strip = exclude.unwrap_or(true) && !named;
@@ -1279,6 +1291,9 @@ pub fn source_wants_vectors(index: &Index, filter: &SourceFilter, exclude: Optio
         return false;
     }
     let mapping = index.mapping();
+    if !mapping.semantic.is_empty() && includes.names(crate::semantic::KEY) {
+        return true;
+    }
     mapping
         .fields
         .values()
@@ -3007,6 +3022,8 @@ pub struct KnnQ {
     /// `query_vector` as given: read against the field of each index
     pub vector: J,
     pub k: Option<usize>,
+    /// without a `k`: at least so many
+    pub(crate) least: usize,
     pub num_candidates: Option<usize>,
     pub filter: Vec<Q>,
     /// the least similarity (in the terms of the field's similarity) a document must have
@@ -3021,6 +3038,26 @@ pub struct KnnQ {
     pub exact: bool,
     /// `inner_hits` of a clause of the `knn` section, as those of a `nested` query (whose path is the field's)
     pub inner: Option<Arc<crate::nested::NestedQ>>,
+}
+
+impl KnnQ {
+    /// A search for the nearest to `vector`, with the numbers of candidates of the request.
+    pub(crate) fn of(vector: J, boost: f32) -> KnnQ {
+        KnnQ {
+            field: String::new(),
+            vector,
+            k: None,
+            least: SEMANTIC_LEAST,
+            num_candidates: None,
+            filter: Vec::new(),
+            similarity: None,
+            boost,
+            scored: None,
+            section: false,
+            exact: false,
+            inner: None,
+        }
+    }
 }
 
 /// The nearest documents of a shard to a `knn` clause, per segment: rows ascending, and their scores.
@@ -3066,6 +3103,7 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
         field: String::new(),
         vector: J::Null,
         k: None,
+        least: 0,
         num_candidates: None,
         filter: Vec::new(),
         similarity: None,
@@ -3230,7 +3268,7 @@ fn nearest(ctx: &ShardCtx<'_>, q: &KnnQ) -> EsResult<ShardHits> {
         _ if spec.flat => usize::MAX,
         (Some(k), _) => k,
         (None, Some(c)) => c.min(ctx.knn.k),
-        (None, None) => ctx.knn.k,
+        (None, None) => ctx.knn.k.max(q.least),
     };
     if k == 0 {
         return Ok(out);
@@ -3568,7 +3606,7 @@ fn nearest_objects(
         _ if spec.flat || q.exact => usize::MAX,
         (Some(k), _) => k,
         (None, Some(c)) => c.min(ctx.knn.k),
-        (None, None) => ctx.knn.k,
+        (None, None) => ctx.knn.k.max(q.least),
     };
     if k == 0 {
         return Ok(out);
@@ -3837,6 +3875,10 @@ pub(crate) fn knn_topk(
     let per_seg: Vec<Option<(&[u32], &[f32])>>;
     let hits;
     let boost = match &req.query {
+        // (another query stands for it)
+        Q::Knn(q) if !q.section && ctx.mapping.get(&q.field).is_some_and(crate::semantic::is_semantic) => {
+            return Ok(None)
+        }
         Q::Knn(q) => {
             hits = shard_hits(ctx, q)?;
             per_seg = segs

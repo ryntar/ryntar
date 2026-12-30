@@ -32,6 +32,8 @@ enum Cut {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// `type`: the pieces of a `semantic_text` nearest to the query (`Some(true)`); `None`: by the type of the field
+    semantic: Option<bool>,
     pre: String,
     post: String,
     cut: Cut,
@@ -257,7 +259,7 @@ fn given(o: &Map<String, J>, path: &[&str], more: &[&str]) -> EsResult<Given> {
 impl Options {
     fn of(name: &str, field: Given, all: &Given) -> EsResult<Options> {
         match field.kind.as_deref().or(all.kind.as_deref()) {
-            None | Some("unified") => {}
+            None | Some("unified" | "semantic") => {}
             Some(t @ ("plain" | "fvh")) => return Err(EsError::unsupported(format!("highlighter type [{t}]"))),
             Some(t) => {
                 return Err(EsError::illegal(format!(
@@ -275,7 +277,9 @@ impl Options {
             _ => Cut::Sentences,
         };
         let text = |a: Option<String>, b: &Option<String>, d: &str| a.or_else(|| b.clone()).unwrap_or(d.into());
+        let kind = field.kind.or_else(|| all.kind.clone());
         Ok(Options {
+            semantic: kind.map(|k| k == "semantic"),
             pre: text(field.pre, &all.pre, "<em>"),
             post: text(field.post, &all.post, "</em>"),
             cut,
@@ -409,7 +413,18 @@ pub(crate) fn fragments(
     query: &Q,
     opts: &Options,
 ) -> EsResult<Option<Vec<String>>> {
-    if !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
+    let semantic = crate::semantic::is_semantic(f);
+    if semantic && opts.semantic != Some(false) {
+        let query = opts.query.as_deref().unwrap_or(query);
+        let best = crate::semantic::best_pieces(ctx, st, row, f, query, opts.fragments, opts.by_score)?;
+        let shown = best.into_iter().filter_map(|t| {
+            let mut out = String::new();
+            put_text(&mut out, &t, opts.html);
+            trimmed(&out)
+        });
+        return Ok(Some(shown.collect::<Vec<_>>()).filter(|s| !s.is_empty()));
+    }
+    if semantic || opts.semantic == Some(true) || !f.ty.is_text() && !matches!(f.ty, FType::Keyword { .. }) {
         return Ok(None);
     }
     let own = opts.query.as_deref();

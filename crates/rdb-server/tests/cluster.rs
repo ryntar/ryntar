@@ -166,7 +166,7 @@ impl Cluster {
             .args(["--store", &format!("file://{}", dir.join("store").display())])
             .arg("--path-repo")
             .arg(dir)
-            .args(["--memory-limit", "200MB"])
+            .args(["--memory-limit", "200MB", "--inference-hosts", "127.0.0.1:*"])
             .env("RYNTAR_CLUSTER_SECRET", "a secret of this test only")
             .env("RYNTAR_DESTRUCTIVE_REQUIRES_NAME", "false")
             .stdout(log.try_clone().expect("log"))
@@ -1007,6 +1007,118 @@ fn an_update_changes_every_copy() {
         let r = c.call(k % 3, "POST", "/u/_count", r#"{"query":{"term":{"n":6}}}"#);
         assert_eq!(r["count"], json!(6), "{r}");
     }
+}
+
+/// A service with vectors of two numbers: whether a text speaks of cats, and whether it does not.
+fn embeddings() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}/v1/embeddings", l.local_addr().expect("address"));
+    let serve = |mut to: std::net::TcpStream| -> Option<()> {
+        let mut from = BufReader::new(to.try_clone().ok()?);
+        loop {
+            let (mut len, mut h) = (0, String::new());
+            while h != "\r\n" {
+                h.clear();
+                if from.read_line(&mut h).ok()? == 0 {
+                    return None;
+                }
+                if let Some(n) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().ok()?;
+                }
+            }
+            let mut body = vec![0; len];
+            from.read_exact(&mut body).ok()?;
+            let body: J = serde_json::from_slice(&body).ok()?;
+            let one = [body["input"].clone()];
+            let texts = body["input"].as_array().map_or(&one[..], |a| &a[..]);
+            let of = |t: &J| {
+                if t.as_str().is_some_and(|t| t.contains("cat")) {
+                    json!([1.0, 0.0])
+                } else {
+                    json!([0.0, 1.0])
+                }
+            };
+            let data: Vec<J> = (texts.iter().enumerate())
+                .map(|(i, t)| json!({"object": "embedding", "index": i, "embedding": of(t)}))
+                .collect();
+            let used = json!({"prompt_tokens": 1, "total_tokens": 1});
+            let r = json!({"object": "list", "model": "m", "data": data, "usage": used}).to_string();
+            write!(to, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{r}", r.len()).ok()?;
+        }
+    };
+    rdb_common::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            rdb_common::thread::spawn(move || serve(s));
+        }
+    });
+    url
+}
+
+/// The vectors of a `semantic_text` are made by the node that is asked, and are those of every copy.
+#[test]
+fn a_semantic_field_is_searched_on_every_node() {
+    let c = Cluster::start("semantic");
+    let settings = json!({"api_key": "k", "model_id": "m", "url": embeddings()});
+    c.call(
+        1,
+        "PUT",
+        "/_inference/text_embedding/e",
+        &json!({"service": "openai", "service_settings": settings}).to_string(),
+    );
+    let fields = json!({"s": {"type": "semantic_text", "inference_id": "e"}, "k": {"type": "keyword"}});
+    let settings = json!({"number_of_shards": 3, "number_of_replicas": 2});
+    c.call(
+        2,
+        "PUT",
+        "/v",
+        &json!({"settings": settings, "mappings": {"properties": fields}}).to_string(),
+    );
+    c.call(0, "GET", "/_cluster/health?wait_for_status=green&timeout=30s", "");
+    let text = |i: u32| if i % 2 == 1 { "a cat" } else { "a dog" };
+    let lines: String = (1..=8)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"s\":\"{}\"}}\n", text(i)))
+        .collect();
+    let r = c.call(1, "POST", "/v/_bulk?refresh=true", &lines);
+    assert_eq!(r["errors"], json!(false), "{r}");
+    for i in 9..=12 {
+        c.call(
+            i as usize % 3,
+            "PUT",
+            &format!("/v/_doc/{i}?refresh=true"),
+            &json!({"s": text(i)}).to_string(),
+        );
+    }
+    // a change of another field, and of the field, through nodes that may not have the shard
+    c.call(0, "POST", "/v/_update/2?refresh=true", r#"{"doc":{"k":"x"}}"#);
+    c.call(1, "POST", "/v/_update/4?refresh=true", r#"{"doc":{"s":"two cats"}}"#);
+    c.call(
+        2,
+        "POST",
+        "/v/_update/6?refresh=true",
+        r#"{"script":{"source":"ctx._source.s = 'no cat'"}}"#,
+    );
+    let want = [1, 3, 4, 5, 6, 7, 9, 11];
+    for k in 0..12 {
+        for q in [
+            json!({"semantic": {"field": "s", "query": "cat"}}),
+            json!({"match": {"s": "cat"}}),
+        ] {
+            let r = c.call(k % 3, "POST", "/v/_search?size=20", &json!({"query": q}).to_string());
+            assert_eq!((hits(&r).count(), &r["_shards"]["failed"]), (12, &json!(0)), "{r}");
+            let mut near: Vec<u32> = hits(&r).filter(|h| h["_score"] == json!(1.0)).map(id).collect();
+            near.sort();
+            assert_eq!(near, want, "{r}");
+            assert!(hits(&r).all(|h| h["_source"].get("_inference_fields").is_none()), "{r}");
+        }
+    }
+    c.call(
+        1,
+        "POST",
+        "/_reindex?refresh=true",
+        r#"{"source":{"index":"v"},"dest":{"index":"w"}}"#,
+    );
+    assert_eq!(c.call(2, "GET", "/w/_count", "")["count"], json!(12));
 }
 
 /// Aliases changed on every node at once all stay, and an index removed with them is gone everywhere.

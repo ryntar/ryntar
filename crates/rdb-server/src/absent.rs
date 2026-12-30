@@ -11,7 +11,6 @@ pub fn answer(srv: &Server, method: &str, parts: &[&str]) -> Option<EsResult<Res
         // (the monitoring data of another product, when its collection is off)
         ("POST" | "PUT", ["_monitoring", "bulk"]) => json!({"took": 0, "ignored": true, "errors": false}),
         ("GET", ["_remote", "info"]) => json!({}),
-        ("GET", ["_inference"] | ["_inference", "_all"]) => json!({"endpoints": []}),
         ("GET", ["_streams", "status"]) => {
             let off = json!({"enabled": false});
             json!({"logs": off, "logs.ecs": off, "logs.otel": off})

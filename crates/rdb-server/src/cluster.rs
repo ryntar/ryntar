@@ -5085,6 +5085,8 @@ fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
         i.check_metadata_block()?;
     }
     crate::api::check_copies(&b, list.len())?;
+    list.iter()
+        .try_for_each(|i| crate::semantic::check_change(&n.server, i, &b))?;
     // (another request changed a mapping between the look at it and the command: once more, over what it made)
     const TRIES: usize = 50;
     for t in 0..TRIES {
@@ -6655,7 +6657,38 @@ fn parse_bulk(
         }
         pos += 1;
     }
-    Ok((ops, errs))
+    let mut left = Vec::with_capacity(ops.len());
+    let mut made = {
+        let semantic = |o: &&WOp| !o.index.mapping().semantic.is_empty();
+        let found = ops.iter().filter(semantic).map(|o| crate::semantic::Op {
+            index: o.index.clone(),
+            action: &o.op.action,
+            text: o.op.src.as_bytes(),
+        });
+        let found = found.collect::<Vec<_>>();
+        crate::semantic::prepare(&n.server, &found, false, &mut |from, to| press.longer(from, to))
+    }
+    .into_iter();
+    for mut o in ops {
+        if !o.index.mapping().semantic.is_empty() {
+            match made
+                .next()
+                .unwrap_or(Ok(None))
+                .and_then(|t| t.map(|t| text_of(t, &o.op.action)).transpose())
+            {
+                Ok(None) => {}
+                Ok(Some(text)) => o.op.src = text,
+                Err(e) => {
+                    let e = kept.keep(e);
+                    let it = crate::api::Server::item_err(&o.index.name, &o.op.id, &e);
+                    errs.push((o.pos, o.op.action, it));
+                    continue;
+                }
+            }
+        }
+        left.push(o);
+    }
+    Ok((left, errs))
 }
 
 fn bulk(n: &Node, req: &Request, default_index: Option<&&str>) -> EsResult<Response> {
@@ -6731,6 +6764,9 @@ fn single_write(n: &Node, req: &Request, idx: &str, id: Option<&&str>, create: b
     // (a document without an id is a new one, unless it is said to be indexed)
     let new = create || target.1.is_none() && req.param("op_type") != Some("index");
     let index = write_index(n, &target.0, new, Some(&src))?;
+    if let Some(text) = crate::semantic::prepare_one(&n.server, &index, "index", &src)? {
+        src = text;
+    }
     let id = target.1.unwrap_or_else(util::new_id);
     let op = ShardOp {
         action: if create { "create" } else { "index" }.into(),
@@ -6789,6 +6825,7 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     n.server
         .check_required(idx, crate::api::Server::required(req, &J::Null))?;
     let index = write_index(n, idx, false, None).map_err(EsError::closed_is_a_block)?;
+    let body = crate::semantic::prepare_one(&n.server, &index, "update", &body)?.unwrap_or(body);
     let op = ShardOp {
         action: "update".into(),
         id: id.to_string(),

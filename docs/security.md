@@ -298,6 +298,17 @@ is written, and every file against the CRC-32 recorded when it was copied. That 
 can write into the repository can change what a restore brings back. Files are stored as they are, without
 encryption by ryntar (`server_side_encryption` asks S3 to encrypt them).
 
+## Inference services
+
+An endpoint of `_inference` makes the server call an address that a request named, and send it the texts of documents. It calls only
+hosts the operator names: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated, `*` for any characters);
+`api.openai.com:443` by default, `none` for none. No redirect is followed, the answer is limited in size and checked, and at most half of
+the requests the server works on may wait for services (the others get 429).
+
+The `api_key` of an endpoint is never shown again. It is kept **in plain text** in the metadata of the server or the cluster, so
+protect the data directory and the store; it is not in snapshots. Making, changing and asking an endpoint needs the role `admin`;
+who may write to an index with a `semantic_text` field uses its endpoint without a right of their own.
+
 ## Resource limits that double as protection
 
 | Limit | Default | Elasticsearch counterpart |

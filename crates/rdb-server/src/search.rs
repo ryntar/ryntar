@@ -2055,8 +2055,9 @@ pub(crate) fn key_plan(s: &SortSpec, ctx: &ShardCtx<'_>, st: &SegState) -> EsRes
                     None => s.desc,
                 };
                 let mv = if largest { multi.cloned() } else { None };
-                if let Some(t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE)) =
-                    f.declared.as_deref()
+                if let Some(
+                    t @ ("rank_feature" | "rank_features" | "histogram" | crate::sparse::TYPE | crate::semantic::TYPE),
+                ) = f.declared.as_deref()
                 {
                     return Err(rank_feature_no_values(t));
                 }
@@ -5070,7 +5071,7 @@ fn query_type(q: &Q) -> &'static str {
         Q::DistanceFeature { .. } => "DistanceFeatureQuery",
         Q::Pinned { .. } => "DisjunctionMaxQuery",
         Q::Knn(_) | Q::KnnDocs(_) => "KnnScoreDocQuery",
-        Q::Nested(_) => "ESToParentBlockJoinQuery",
+        Q::Nested(_) | Q::Semantic(_) => "ESToParentBlockJoinQuery",
         Q::MoreLikeThis(_) => "BooleanQuery",
         Q::Positional(..) => "SpanNearQuery",
     }
@@ -5721,7 +5722,9 @@ fn fetch_part(
             let mut hm = Map::new();
             let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
                 for (pat, opts) in &hl.fields {
-                    for f in mapping.matching(pat) {
+                    // (a semantic field is highlighted when it is named)
+                    let hidden = |f: &FieldDef| pat.contains('*') && crate::semantic::is_semantic(f);
+                    for f in mapping.matching(pat).into_iter().filter(|f| !hidden(f)) {
                         crate::util::in_time();
                         if let Some(frags) = crate::highlight::fragments(ctx, st, c.row, f, &req.query, opts)? {
                             hm.insert(f.path.clone(), J::Array(frags.into_iter().map(J::String).collect()));

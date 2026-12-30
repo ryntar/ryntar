@@ -77,6 +77,7 @@ mod btree;
 mod byquery;
 mod cat;
 mod charfilter;
+mod chunking;
 mod cjkfilters;
 #[cfg(test)]
 mod client_tests;
@@ -131,6 +132,7 @@ mod idtable;
 mod ilm;
 mod ilmrun;
 mod index;
+mod inference;
 mod ingest;
 mod ingestcheck;
 mod intervals;
@@ -232,6 +234,9 @@ mod search;
 mod searchapp;
 mod secquery;
 mod segparts;
+mod semantic;
+#[cfg(test)]
+mod semantic_tests;
 mod settings;
 #[cfg(test)]
 mod shape_tests;

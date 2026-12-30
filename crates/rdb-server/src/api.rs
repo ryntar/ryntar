@@ -1834,6 +1834,7 @@ impl Server {
             ("GET", ["_license"]) => crate::admin::license(self),
             ("GET", ["_xpack"]) => crate::admin::xpack(self),
             ("GET", ["_resolve", "index", expr]) => crate::admin::resolve_index(self, expr, req),
+            (_, ["_inference", rest @ ..]) => crate::inference::route(self, req, rest),
             (_, ["_enrich", rest @ ..]) => crate::enrich::route(self, req, rest),
             ("GET", ["_stats"]) => crate::admin::stats(self, req, None, None),
             ("GET", ["_stats", metric]) => crate::admin::stats(self, req, None, Some(metric)),
@@ -3268,6 +3269,8 @@ impl Server {
             i.check_metadata_block()?;
         }
         check_copies(&body, list.len())?;
+        list.iter()
+            .try_for_each(|i| crate::semantic::check_change(self, i, &body))?;
         Index::put_mappings(&list, &body)?;
         ok(json!({"acknowledged": true}))
     }
@@ -3800,6 +3803,11 @@ impl Server {
                     (up.clone(), None, "create", 0)
                 }
                 Some(up) => {
+                    let mut up = std::borrow::Cow::Borrowed(up);
+                    if !index.mapping().semantic.is_empty() {
+                        crate::semantic::update(self, index, up.to_mut(), None, None)?;
+                    }
+                    let up = &*up;
                     let bytes = serde_json::to_vec(up).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                     let mut parsed = index.parse_doc(up).map_err(|mut e| {
                         e.fill_doc(Some(&bytes), id);
@@ -3824,6 +3832,13 @@ impl Server {
                 }
             },
         };
+        // (a script sees no vectors)
+        let mut source = source;
+        let semantic = !index.mapping().semantic.is_empty();
+        let old = (semantic && version > 0).then(|| source.clone());
+        if semantic {
+            crate::semantic::show(&mut source, false);
+        }
         let known = version > 0;
         let kept = if known { index.get_routing(id, routing) } else { None };
         let mut meta = vec![
@@ -3847,7 +3862,10 @@ impl Server {
                 },
             )?;
         match outcome {
-            crate::painless::Outcome::Index(src) => {
+            crate::painless::Outcome::Index(mut src) => {
+                if semantic {
+                    crate::semantic::update(self, index, &mut src, old.as_ref(), None)?;
+                }
                 let bytes = serde_json::to_vec(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 let mut parsed = index.parse_doc(&src).map_err(|mut e| {
                     e.fill_doc(Some(&bytes), id);
@@ -4035,7 +4053,12 @@ impl Server {
                         Update::Done(_) => index.doc_to_update(id, routing)?.map(|d| read(&d.0)).transpose()?,
                         Update::Delete(_) => None,
                     };
-                    Ok(new.map(|new| search::filter_source(&new, filter)))
+                    Ok(new.map(|mut new| {
+                        if !index.mapping().semantic.is_empty() {
+                            crate::semantic::show(&mut new, false);
+                        }
+                        search::filter_source(&new, filter)
+                    }))
                 })?,
             };
             let o = match planned.run(index, id, routing) {
@@ -4112,10 +4135,23 @@ impl Server {
         let current = index.doc_to_update(id, routing)?;
         // what the write must still find in the index: the version that was merged, or no document at all
         let based_on = current.as_ref().map(|(_, seq, _)| (*seq, crate::index::PRIMARY_TERM));
-        let merged = match (current, doc) {
+        // (the vectors are no part of what is compared and merged)
+        let semantic = !index.mapping().semantic.is_empty();
+        let (mut old, mut given, bare) = (None, None, doc.filter(|_| semantic).cloned());
+        let doc = match bare {
+            Some(mut d) => {
+                given = d.as_object_mut().and_then(|d| d.shift_remove(crate::semantic::KEY));
+                Some(std::borrow::Cow::Owned(d))
+            }
+            None => doc.map(std::borrow::Cow::Borrowed),
+        };
+        let mut merged = match (current, doc.as_deref()) {
             (Some((src, seq, ver)), Some(d)) => {
                 let mut cur: J =
                     crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                if semantic {
+                    old = Some(cur.clone());
+                }
                 let changed = merge_json(&mut cur, d);
                 if !changed && body.get("detect_noop").and_then(|x| x.as_bool()).unwrap_or(true) {
                     return Ok(Update::Done(crate::index::OpOutcome {
@@ -4146,6 +4182,9 @@ impl Server {
                 ))
             }
         };
+        if semantic {
+            crate::semantic::update(self, index, &mut merged, old.as_ref(), given)?;
+        }
         let bytes = serde_json::to_vec(&merged).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
         let mut parsed = index.parse_doc(&merged).map_err(|mut e| {
             e.fill_doc(Some(&bytes), id);
@@ -4368,6 +4407,43 @@ impl Server {
                 }
             }
             ingest_took = ran.then(|| ingest_t0.elapsed().as_millis() as u64);
+        }
+        if crate::inference::any(self) {
+            replaced.resize_with(ops.len(), || None);
+            ingest_errors.resize_with(ops.len(), || None);
+            dropped.resize(ops.len(), false);
+            let mut targets = crate::semantic::Targets::default();
+            let mut found = Vec::new();
+            for (i, (action, idx, _, src, ..)) in ops.iter().enumerate() {
+                let new = replaced[i].as_ref();
+                let (idx, src) = new.map_or((idx, *src), |(idx, _, s)| (idx, Some(s.as_slice())));
+                let Some(text) = src.filter(|_| action != "delete" && !dropped[i] && ingest_errors[i].is_none()) else {
+                    continue;
+                };
+                let index = targets.of(idx, || {
+                    crate::scope::check_write(self, idx)?;
+                    self.write_target_op(idx, action == "create", Some(text))
+                });
+                if let Some(index) = index {
+                    found.push((i, crate::semantic::Op { index, action, text }));
+                }
+            }
+            let (places, found): (Vec<usize>, Vec<_>) = found.into_iter().unzip();
+            let made = crate::semantic::prepare(self, &found, false, &mut |from, to| press.longer(from, to));
+            drop(found);
+            for (i, made) in places.into_iter().zip(made) {
+                match made {
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let (idx, id) = match replaced[i].take() {
+                            Some((idx, id, _)) => (idx, id),
+                            None => (ops[i].1.clone(), ops[i].2.clone()),
+                        };
+                        replaced[i] = Some((idx, id, text));
+                    }
+                    Err(e) => ingest_errors[i] = Some(kept.keep(e)),
+                }
+            }
         }
         if crate::scope::is_limited() {
             ingest_errors.resize_with(ops.len(), || None);
@@ -4828,6 +4904,10 @@ impl Server {
             create || target.1.is_none() && req.param("op_type") != Some("index"),
             Some(rewritten.as_deref().unwrap_or(&req.body)),
         )?;
+        let text = rewritten.as_deref().unwrap_or(&req.body);
+        if let Some(text) = crate::semantic::prepare_one(self, &index, "index", text)? {
+            rewritten = Some(text);
+        }
         let (id, o) = self.do_index(
             &index,
             target.1,
@@ -4888,9 +4968,12 @@ impl Server {
         let cas = Self::cas_param(req, "update", Some(id))?;
         let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let text = update_text(req, cas, retry)?;
-        let body = guarded_reading(|| crate::updates::read(&text))?;
+        let mut body = guarded_reading(|| crate::updates::read(&text))?;
         self.check_required(idx, Self::required(req, &J::Null))?;
         let index = self.write_target(idx).map_err(EsError::closed_is_a_block)?;
+        if let Some(text) = crate::semantic::prepare_one(self, &index, "update", &text)? {
+            body = guarded_reading(|| crate::updates::read(&text))?;
+        }
         let routing = self.write_routing(idx, req.param("routing"))?;
         let (o, got) = self.do_update(&index, id, routing.as_deref(), &body, retry, cas)?;
         self.after_write(req, std::slice::from_ref(&index))?;

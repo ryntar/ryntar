@@ -290,10 +290,11 @@ fn every_thread_that_serves_no_request_is_known() {
             .map(|l| l.matches("thread::Builder::new()").count() + l.matches("thread::spawn(").count())
             .sum::<usize>();
         // (how a thread is started, and what files of tests do)
-        const NONE: [&str; 3] = [
+        const NONE: [&str; 4] = [
             "rdb-common/src/thread.rs",
             "rdb-server/src/snaptests.rs",
             "rdb-server/src/remote_tests.rs",
+            "rdb-server/src/semantic_tests.rs",
         ];
         if n > 0 && !NONE.contains(&name) {
             found.insert(name.to_string(), n);

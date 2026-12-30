@@ -117,6 +117,7 @@ fn rows() -> Vec<Row> {
     let no_dv = || json!({"doc_values": false});
     let nulls = |v: J| json!([v, null]);
     const SERIES: &str = "for indices of time series; Elasticsearch shows nothing of it in others";
+    const SERVICE: &str = "it needs an inference service: see semantic_tests";
     const SPEED: &str = "a matter of speed";
     const WHOLE_SOURCE: &str = "the source is kept as it was given, whatever this says";
     vec![
@@ -254,6 +255,14 @@ fn rows() -> Vec<Row> {
         row("rank_feature", "positive_score_impact", json!(false), query(json!({"rank_feature": {"field": "x"}}))),
         row("rank_features", "positive_score_impact", json!(false), query(json!({"rank_feature": {"field": "x.a"}}))),
         row("sparse_vector", "index_options", json!({"prune": false}), Kept(SPEED)),
+        row("semantic_text", "inference_id search_inference_id", json!("e"), Kept(SERVICE)),
+        row("semantic_text", "copy_to", json!("y"), Kept(SERVICE)),
+        row("semantic_text", "fields", json!({"k": {"type": "keyword"}}), Kept(SERVICE)),
+        row("semantic_text", "chunking_settings", json!({"strategy": "none"}), Kept(SERVICE)),
+        row("semantic_text", "index_options", json!({"dense_vector": {"type": "flat"}}), Kept(SPEED)),
+        row("semantic_text", "model_settings",
+            json!({"task_type": "text_embedding", "dimensions": 4, "similarity": "cosine", "element_type": "float"}),
+            Kept(SERVICE)),
         row("dense_vector", "dims", json!(3), Docs),
         row("dense_vector", "element_type", json!("byte"), Docs).docs(json!([[1.5, 2.5]])),
         row("dense_vector", "index", json!(false),

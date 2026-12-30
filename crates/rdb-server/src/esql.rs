@@ -218,7 +218,7 @@ impl Ty {
             "keyword" | "constant_keyword" | "wildcard" => Ty::Keyword,
             "long" => Ty::Long,
             "integer" | "short" | "byte" | "token_count" => Ty::Integer,
-            "text" | "match_only_text" => Ty::Text,
+            "text" | "match_only_text" | crate::semantic::TYPE => Ty::Text,
             "date" => Ty::Datetime,
             "date_nanos" => Ty::DateNanos,
             "ip" => Ty::Ip,
@@ -5999,7 +5999,10 @@ fn keyword_under<'a>(
 /// document older than the field, or than what the field asks of its values, has none. What leaves no trace in the index
 /// (a text without norms, a field that is neither indexed nor has doc values, a shape) is as it was written.
 fn seen_by_index(m: &crate::mapping::Mapping, name: &str, ty: Ty) -> bool {
-    let Some(f) = m.get(name) else { return false };
+    // (an empty text has no vectors)
+    let Some(f) = m.get(name).filter(|f| !crate::semantic::is_semantic(f)) else {
+        return false;
+    };
     let is = |f: &crate::mapping::FieldDef, k: &str| f.extra.get(k).is_none_or(|v| v == &J::Bool(true) || v == "true");
     // (a text that has a keyword under it is that keyword)
     match ty {

@@ -400,6 +400,11 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
                 _ if method == "DELETE" => ("cluster:admin/xpack/enrich/delete", ENRICH),
                 _ => ("cluster:admin/xpack/enrich/put", ENRICH),
             },
+            "_inference" if get || method == "POST" => (
+                "cluster:monitor/xpack/inference",
+                "monitor_inference,manage_inference,monitor,manage,all",
+            ),
+            "_inference" => ("cluster:admin/xpack/inference/put", "manage_inference,manage,all"),
             "_scripts" if get => ("cluster:admin/script/get", MANAGE),
             "_scripts" if method == "DELETE" => ("cluster:admin/script/delete", MANAGE),
             "_scripts" => ("cluster:admin/script/put", MANAGE),

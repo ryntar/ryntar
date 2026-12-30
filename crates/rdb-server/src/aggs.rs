@@ -4719,7 +4719,9 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                 _ => return Err(EsError::unsupported("this aggregation over a [histogram] field")),
             }
         }
-        if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE)) = f.declared.as_deref() {
+        if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE | crate::semantic::TYPE)) =
+            f.declared.as_deref()
+        {
             return Err(crate::search::rank_feature_no_values(t));
         }
         // (points are counted, and have no order)

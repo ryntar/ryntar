@@ -32,6 +32,7 @@ pub(crate) const FIELDS: &[(&str, &str)] = &[
     ("rank_feature", "null_value positive_score_impact"),
     ("rank_features", "positive_score_impact"),
     ("sparse_vector", "index_options store"),
+    ("semantic_text", "chunking_settings index_options inference_id model_settings search_inference_id"),
     ("dense_vector", "dims element_type index index_options similarity"),
     ("histogram", "coerce ignore_malformed time_series_metric"),
     ("integer_range long_range float_range double_range date_range ip_range", "coerce doc_values format index locale store"),
@@ -355,6 +356,10 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
         return Ok(());
     }
     let refused = match m.get("type").and_then(J::as_str).filter(|t| !t.contains('{')) {
+        Some(crate::semantic::TYPE) => Some(EsError::illegal(format!(
+            "[{}] fields are not allowed in dynamic templates",
+            crate::semantic::TYPE
+        ))),
         Some(ty) if of_type(FIELDS, ty).is_some() || of_type(OBJECTS, ty).is_some() => parameters(name, name, m).err(),
         // (the type is that of the value: what some type knows may stand here)
         None => {
@@ -497,6 +502,7 @@ mod tests {
             "binary",
             "token_count",
             "wildcard",
+            "semantic_text",
         ] {
             assert!(of_type(FIELDS, ty).is_some(), "{ty}");
         }

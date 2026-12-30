@@ -58,7 +58,7 @@ made in Kibana (Stack Management, Security).
 | with users: tokens (`_security/oauth2/token`) | answered as by an Elasticsearch where they are turned off; signing in by SAML and the like needs them, signing in with a password does not |
 | with users: role mappings, SAML, OpenID Connect, Kerberos, service accounts, the roles `viewer` and `editor`, security by document or field | not in the server; `kibana_admin` and `superuser` are |
 | Streams | the `passthrough` type, failure stores, `normalize_for_stream`, `_streams/*/_enable` |
-| AI assistants, knowledge bases, migration of SIEM rules | the `semantic_text` type and `_inference` endpoints |
+| AI assistants, knowledge bases, migration of SIEM rules | the endpoints of `_inference` Elasticsearch brings with it, and the task `chat_completion` |
 | machine learning, Watcher, Fleet, transforms, rollups, cross-cluster replication | not in the server. What a client may ask about them is answered as by an Elasticsearch where none was made (see "Not served" in [compatibility.md](compatibility.md)); making one is refused |
 | the policies, templates and pipelines Elasticsearch brings with it (`logs`, `metrics`, `ilm-history`, ...) | there are none: the lists of Index Management start with those of Kibana |
 

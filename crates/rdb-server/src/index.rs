@@ -4065,6 +4065,9 @@ impl Index {
             names: Names::new(),
         };
         self.parse_into("".into(), root, &mut out, None, &mut state)?;
+        if !self.mapping_brief().semantic.is_empty() {
+            crate::semantic::index(self, root, &mut out)?;
+        }
         // the fields of `include_in_root` objects from deeper levels
         for (path, obj) in std::mem::take(&mut state.root_copies) {
             out.copying = true;
@@ -4264,6 +4267,9 @@ impl Index {
             for (k, v) in next.obj {
                 if std::mem::take(&mut learned) {
                     (has_disabled, has_flattened, has_nested) = has();
+                }
+                if k == crate::semantic::KEY && prefix.is_empty() && !self.mapping_brief().semantic.is_empty() {
+                    continue;
                 }
                 path_length(prefix.len() + 1 + k.len())?;
                 out.dotted |= k.contains('.');
@@ -4567,6 +4573,11 @@ impl Index {
         self.mapping.change_own(f)
     }
 
+    /// Whether this is a copy that only learns the fields of documents.
+    pub(crate) fn learns(&self) -> bool {
+        self.learns
+    }
+
     pub(crate) fn has_scripts(&self) -> bool {
         !self.mapping_brief().scripted.is_empty()
     }
@@ -4611,7 +4622,7 @@ impl Index {
     }
 
     /// Completes a parsed document or nested object (`scope`): constants, the order of multiple values.
-    fn finish_doc(&self, out: &mut ParsedDoc, scope: Option<&str>) -> EsResult<()> {
+    pub(crate) fn finish_doc(&self, out: &mut ParsedDoc, scope: Option<&str>) -> EsResult<()> {
         let m = self.mapping_brief();
         self.finish_with(&m, out, scope)
     }
@@ -4797,6 +4808,10 @@ impl Index {
                 crate::sparse::check_value(root, v)?;
                 self.has_vectors.store(true, std::sync::atomic::Ordering::Relaxed);
                 return self.index_value(root, &J::String(String::new()), out);
+            }
+            Some(crate::semantic::TYPE) => {
+                crate::semantic::check_value(root, v)?;
+                return self.index_value(root, v, out);
             }
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`

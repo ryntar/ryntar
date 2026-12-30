@@ -39,6 +39,9 @@ pub fn check_doc_values(mapping: &crate::mapping::Mapping, f: &FieldDef) -> EsRe
         }
         return Ok(());
     }
+    if crate::semantic::is_semantic(f) {
+        return Err(crate::search::rank_feature_no_values(crate::semantic::TYPE));
+    }
     crate::ip::check_doc_values(f)
 }
 

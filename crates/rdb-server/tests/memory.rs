@@ -14,8 +14,8 @@
 #![allow(clippy::disallowed_types)]
 use rdb_server::{ClusterConfig, Config, KvConfig, McpConfig, Server};
 use serde_json::{json, Map, Value};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -879,6 +879,80 @@ fn failing(t: &Target, name: &str, message: usize) {
         &format!("/_ingest/pipeline/{name}"),
         json!({ "processors": [fail] }),
     );
+}
+
+/// What a service answers to every request for embeddings.
+#[derive(Clone, Copy)]
+enum Says {
+    /// a vector of so many numbers for each text
+    Vectors(usize),
+    /// these signs again and again, a gigabyte of them
+    Same(&'static str),
+}
+
+/// An inference service on a port of its own. It has the memory of the server, so it takes little of it itself.
+fn embeddings(says: Says) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let url = format!("http://{}/v1/embeddings", l.local_addr().expect("address"));
+    let answer = move |mut to: TcpStream| -> Option<()> {
+        let mut from = BufReader::with_capacity(4096, to.try_clone().ok()?);
+        let (mut len, mut h) = (0usize, String::new());
+        while h != "\r\n" {
+            h.clear();
+            if from.read_line(&mut h).ok()? == 0 {
+                return None;
+            }
+            if let Some(n) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse().ok()?;
+            }
+        }
+        // (the texts are the strings of the only list, and have no signs that are escaped)
+        let (mut within, mut quotes, mut buf) = (false, 0, [0u8; 4096]);
+        while len > 0 {
+            let n = from.read(&mut buf[..len.min(4096)]).ok().filter(|n| *n > 0)?;
+            len -= n;
+            for b in &buf[..n] {
+                match b {
+                    b'[' => within = true,
+                    b']' => within = false,
+                    b'"' if within => quotes += 1,
+                    _ => {}
+                }
+            }
+        }
+        to.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n").ok()?;
+        match says {
+            Says::Same(what) => {
+                let some = what.repeat(4096 / what.len());
+                for _ in 0..1 << 18 {
+                    to.write_all(some.as_bytes()).ok()?;
+                }
+            }
+            Says::Vectors(dims) => {
+                to.write_all(b"{\"object\":\"list\",\"model\":\"m\",\"data\":[").ok()?;
+                // (of the length one)
+                let number = 1.0 / (dims as f64).sqrt();
+                let numbers = format!("{number},").repeat(dims - 1);
+                for i in 0..(quotes / 2).max(1) {
+                    let comma = if i == 0 { "" } else { "," };
+                    write!(
+                        to,
+                        "{comma}{{\"object\":\"embedding\",\"index\":{i},\"embedding\":[{numbers}{number}]}}"
+                    )
+                    .ok()?;
+                }
+                to.write_all(b"],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}")
+                    .ok()?;
+            }
+        }
+        Some(())
+    };
+    rdb_common::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            let _ = answer(s);
+        }
+    });
+    url
 }
 
 type Attack = (&'static str, fn(&Target));
@@ -2194,6 +2268,62 @@ const ATTACKS: &[Attack] = &[
             let read = json!({"attachment": {"field": "a", "indexed_chars": -1}});
             simulate(t, vec![read.clone(), read], json!({ "a": d }));
         }
+    }),
+    ("vectors of a service", |t| {
+        let i = t.ix();
+        let endpoint = |name: &str, answer: Says| {
+            let settings = json!({"api_key": "k", "model_id": "m", "url": embeddings(answer)});
+            let body = json!({"service": "openai", "service_settings": settings});
+            t.json("PUT", &format!("/_inference/text_embedding/{name}"), body)
+        };
+        // (a service that is none: its answers have no end, or no bottom)
+        endpoint("endless", Says::Same(" "));
+        endpoint("deep", Says::Same("["));
+        endpoint("long", Says::Same("1,"));
+        for (name, dims) in [("wide", 4096), ("small", 4)] {
+            assert_eq!(endpoint(&format!("{i}{name}"), Says::Vectors(dims)), 200);
+            let cut = json!({"strategy": "word", "max_chunk_size": 10, "overlap": 5});
+            let def = json!({"type": "semantic_text", "inference_id": format!("{i}{name}"), "chunking_settings": cut});
+            let fields = json!({"s": def, "c": {"type": "text", "copy_to": "s"}});
+            t.ok(
+                "PUT",
+                &format!("/{i}{name}"),
+                json!({"mappings": {"properties": fields}}),
+            );
+            // (three bytes a word, ten words a vector)
+            let text = "ab ".repeat(t.n(1_200_000) / 3);
+            t.json("PUT", &format!("/{i}{name}/_doc/1?refresh=true"), json!({ "s": text }));
+            let doc = json!({ "s": "ab ".repeat(t.n(300_000) / 3) }).to_string();
+            let bulk: String = (0..6)
+                .map(|k| format!("{{\"index\":{{\"_id\":\"b{k}\"}}}}\n{doc}\n"))
+                .collect();
+            t.send("POST", &format!("/{i}{name}/_bulk?refresh=true"), &bulk);
+            let half = "ab ".repeat(t.n(400_000) / 3);
+            t.json(
+                "PUT",
+                &format!("/{i}{name}/_doc/2?refresh=true"),
+                json!({"s": [half, half], "c": half}),
+            );
+            let shown = json!({"query": {"match": {"s": "ab"}}, "size": 100, "_source": {"exclude_vectors": false},
+                               "highlight": {"fields": {"s": {"number_of_fragments": 10_000, "order": "score"}}}});
+            t.json("POST", &format!("/{i}{name}/_search"), shown);
+            t.json("POST", &format!("/{i}{name}/_update/2"), json!({"doc": {"k": 1}}));
+            t.json(
+                "POST",
+                &format!("/{i}{name}/_update/2"),
+                json!({"script": "ctx._source.k = 2"}),
+            );
+        }
+        let many: Vec<Value> = (0..t.n(4_000))
+            .map(|k| json!({"match": {"s": format!("w{k}")}}))
+            .collect();
+        t.json(
+            "POST",
+            &format!("/{i}wide/_search"),
+            json!({"query": {"bool": {"should": many}}}),
+        );
+        let input = vec!["a"; t.n(500_000)];
+        t.json("POST", &format!("/_inference/{i}wide"), json!({ "input": input }));
     }),
     ("control characters as text", |t| {
         let mut p = doubled("a", doublings(t, 22));
@@ -5853,6 +5983,7 @@ fn config(dir: &std::path::Path) -> Config {
         threads: 2,
         credentials: credentials(),
         mcp: Some(McpConfig::default()),
+        inference_hosts: vec!["127.0.0.1:*".into()],
         ..Config::default()
     }
 }

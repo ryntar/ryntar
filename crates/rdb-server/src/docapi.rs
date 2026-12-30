@@ -494,6 +494,7 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
         Some("rank_feature") => return ("rank_feature", true, false),
         Some("rank_features") => return ("rank_features", true, false),
         Some("completion") => return ("completion", true, false),
+        Some(crate::semantic::TYPE) => return ("text", true, false),
         Some(crate::sparse::TYPE) => return (crate::sparse::TYPE, true, false),
         _ => {}
     }
@@ -705,6 +706,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         ("_tier", "keyword", true, true),
         ("_version", "_version", false, true),
     ];
+    let mut inference = crate::btree::BTreeSet::<String>::new();
     for i in &indices {
         let m = i.mapping();
         // (looked up once a field: an object may ask for it again)
@@ -727,6 +729,9 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 }
                 let (ty, searchable, aggregatable) = caps_of(f);
                 add(&f.path, ty, searchable, aggregatable, false, &i.name);
+                if crate::semantic::is_semantic(f) {
+                    inference.insert(f.path.clone());
+                }
                 if let Some(J::Object(meta)) = f.extra.get("meta").filter(|_| f.shingle == 0) {
                     let of = told.entry((f.path.clone(), ty)).or_default();
                     for (k, v) in meta {
@@ -765,6 +770,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                     })
                 };
                 let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
+                let parents = parents.into_iter().filter(|p| !crate::semantic::is_chunks(&m, p));
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
                     // (without the empty ones only what holds a field that is told of)
@@ -799,7 +805,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         for (ty, (searchable, aggregatable, meta, mut in_indices)) in by_type {
             let mut c = json!({
                 "type": ty, "metadata_field": meta,
-                "searchable": searchable, "aggregatable": aggregatable, "inference": false
+                "searchable": searchable, "aggregatable": aggregatable,
+                "inference": ty == "text" && inference.contains(&field),
             });
             if listed {
                 in_indices.sort();

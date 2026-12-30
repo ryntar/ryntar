@@ -130,6 +130,7 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
             })?;
         }
     }
+    crate::semantic::rewrite(srv, body, default_index)?;
     if !mentions(body) {
         return Ok(out);
     }

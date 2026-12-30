@@ -100,6 +100,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `?q=` with `df`, `default_operator`, `analyzer`, `lenient` on `_search` and `_count` (replaces the query of the body) | yes |
 | `_delete_by_query`, `_update_by_query`, `_reindex` (`max_docs`, `conflicts`, `scroll_size` / `source.size`, `slice` by `_id`, `refresh`, `?q=`, `source._source`, `dest.op_type`) | yes, with scripts (see "Painless"); any other key, `sort` among them, is refused; `wait_for_completion=false` gives a task |
 | `_reindex` from another cluster (`source.remote`: `host`, `username` and `password`, `api_key`, `headers`, `socket_timeout`, `connect_timeout`) | yes, from hosts the server was started with in `--reindex-remote-whitelist` (`reindex.remote.whitelist` of Elasticsearch, with `*`); certificates are checked against the public authorities or those of `--reindex-ssl-ca`. Tried with Elasticsearch 9.5.7, with and without security. The source is read from a point in time, so a page that got lost, or is larger than 100 MB (less where memory is small), is asked for again, in smaller pages if need be; a source without points in time (before 7.12) is read by a scroll, and then a lost page ends the copy. The mapping is not copied, as in Elasticsearch: create the index first. Refused where Elasticsearch takes them: a host with a user or a query string in it, `sort`, `runtime_mappings` |
+| `_inference`: `PUT`, `GET`, `POST` (also `/_update`), `DELETE` of an endpoint, `_services` | embeddings (`text_embedding`) of a service with the API of OpenAI (`"service": "openai"`), see "Inference and `semantic_text`" |
 | index templates: `_index_template`, `_component_template`, `_template` (PUT / GET / HEAD / DELETE, `?create`, `_simulate_index`), applied to explicit and automatic index creation | yes, including data streams (a template with `data_stream`, then `PUT _data_stream/{name}` or a first write), `allow_auto_create`, `ignore_missing_component_templates`; layers are joined and templates checked when they are put as in ES. Refused: `data_retention` and other options of `lifecycle` and `data_stream_options`, `runtime` fields of a mapping. |
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
@@ -109,7 +110,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
-| parts this server does not have, asked what there is of them: `GET _transform`, `_inference`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
+| parts this server does not have, asked what there is of them: `GET _transform`, `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
 | ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
@@ -218,8 +219,9 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `missing` aggregation is ignored where ES fails the request;
 * also accepted: `percolator` (and the `percolate` query), `join` (and `has_child` / `has_parent` /
   `parent_id`), `completion` (the `completion` suggester), `rank_feature` / `rank_features` (the
-  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `histogram`, `version`;
-* not supported — rejected at mapping time: the Cartesian `point`, `semantic_text`;
+  `rank_feature` query), `sparse_vector` (the `sparse_vector` query with `query_vector`), `semantic_text` (see "Inference and `semantic_text`"),
+  `histogram`, `version`;
+* not supported — rejected at mapping time: the Cartesian `point`;
 * dynamic mapping as in ES (string → text + keyword(256), integer → long, fractional → float), `dynamic: false/strict`,
   `dynamic: runtime` is refused, for objects too; a field keeps its type and its analyzer once it is mapped (400, as in ES);
   `dynamic_templates` (`match`, `path_match`, `match_mapping_type`), with `{name}` and `{dynamic_type}` anywhere in them;
@@ -428,7 +430,7 @@ error. Groups nest up to 256 levels.
 * `percolate` reads the document as each index maps it. `boost` of the query has no effect, as in ES.
 
 Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
-and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`; `semantic`,
+and `use_field`; `query_string` types `cross_fields`, `phrase_prefix`, `bool_prefix`;
 `text_expansion`, `shape`; `inference_id` of a `sparse_vector` query (this server runs no models).
 
 `sparse_vector` over a `sparse_vector` field: the sum of the products of the weights, as ES scores it; `prune` and
@@ -738,6 +740,35 @@ another error.
 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
 functions of the expression language are refused.
 
+## Inference and `semantic_text`
+
+The server runs no models. An endpoint of `_inference` names a service over HTTP that has the API of OpenAI for embeddings: OpenAI
+itself, or one of your own, such as Ollama, LocalAI, vLLM or `llama.cpp`:
+
+```
+PUT /_inference/text_embedding/words
+{"service": "openai", "service_settings": {"api_key": "...", "model_id": "nomic-embed-text", "url": "http://ollama:11434/v1/embeddings"}}
+```
+
+Only hosts the server was started with are called: `--inference-hosts` / `RYNTAR_INFERENCE_HOSTS` (`host:port`, comma-separated,
+`*` for any characters; `api.openai.com:443` by default, `none` for none). See [security.md](security.md).
+
+A `semantic_text` field cuts its text into pieces (`chunking_settings`: `sentence`, `word`, `recursive`, `none`), asks the endpoint for
+their vectors when a document is written, and is searched by `semantic`, `match` and `knn` queries. As in Elasticsearch: the vectors are not in `_source` unless asked for
+(`_source.exclude_vectors: false`), an update of another field does not ask again, `copy_to` into the field, the highlighter `semantic`,
+`index_options.dense_vector`, `search_inference_id`, a refusal of a change to an endpoint with another model, the type `text` in
+`_field_caps`; in ES|QL the field is read as `text` and is searched by `match` and `:`.
+
+Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
+
+* one service, `openai`, and one task, `text_embedding`: no `sparse_embedding`, `rerank`, `completion` and `chat_completion`, no stream;
+  the endpoints Elasticsearch brings with it (`.elser-2-elasticsearch` and the like) are not there, so `inference_id` has to be given;
+* `rrf` and `linear` retrievers with `query` and `fields` are refused: name the retrievers;
+* the `knn` *section* of a search is refused on such a field, as in Elasticsearch: use the `knn` query;
+* `docs.count` counts documents, without the pieces;
+* the vectors take room in the stored document beside the index of them (four bytes a number);
+* the words of some errors, and the causes beneath them.
+
 ## Ingest pipelines
 
 `PUT` / `GET` / `DELETE _ingest/pipeline/{id}` (wildcards, `if_version`, creation and modification times; a pipeline
@@ -846,10 +877,10 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
 Basic licence, have no endpoint here. making a `_transform`; the parts of `_security` not
-named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` and making an `_inference` endpoint (this server runs no models); `_synonyms`; cross-cluster search (`cluster:index` names are read as
+named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as
 ordinary index names, no remote cluster can be set); `_tasks/_cancel`. Bodies in YAML, CBOR and SMILE are
 refused: JSON only. Also not served: the `plain` and `fvh`
-highlighters, the Cartesian `point` type, the `semantic_text` and `passthrough` types, failure stores of data streams.
+highlighters, the Cartesian `point` type, the `passthrough` type, failure stores of data streams.
 Kibana 9.5.7 works in its main parts: see [kibana.md](kibana.md).
 
 ## Query rules, search applications, templates

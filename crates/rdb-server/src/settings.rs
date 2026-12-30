@@ -2,6 +2,7 @@
 //! environment for `ryntar-server`.
 use crate::auth::{self, Credential, Role};
 use crate::http::Limits;
+use crate::inference::OPENAI;
 use rdb_common::config::{parse_cli, parse_size};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -105,6 +106,9 @@ pub struct Config {
     /// PEM file with the authorities that sign the certificates of those clusters. Default: the built-in list of public
     /// ones.
     pub reindex_ssl_ca: Option<PathBuf>,
+    /// The services inference endpoints may call, each as `host:port`; `*` stands for any characters. Default:
+    /// `api.openai.com:443`; empty: none.
+    pub inference_hosts: Vec<String>,
     /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
     /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
     pub path_conf: Option<PathBuf>,
@@ -230,6 +234,7 @@ impl Default for Config {
             gcs_endpoints: Vec::new(),
             s3_endpoints: Vec::new(),
             reindex_remote_whitelist: Vec::new(),
+            inference_hosts: vec![OPENAI.into()],
             reindex_ssl_ca: None,
             path_conf: None,
             geoip_dir: None,
@@ -331,6 +336,10 @@ const FLAGS: &[(&str, &str)] = &[
     (
         "reindex-ssl-ca",
         "authorities of the certificates of those clusters (PEM)",
+    ),
+    (
+        "inference-hosts",
+        "services inference endpoints may call, host:port, comma-separated; none: no service",
     ),
     ("slowlog-ms", "requests slower than this are logged"),
     ("otlp-endpoint", "where traces go (OTLP over HTTP)"),
@@ -707,6 +716,11 @@ impl Config {
             reindex_ssl_ca: Some(get("reindex-ssl-ca", "RYNTAR_REINDEX_SSL_CA", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
+            inference_hosts: match list("inference-hosts", "RYNTAR_INFERENCE_HOSTS") {
+                l if l.is_empty() => d.inference_hosts.clone(),
+                l if l == ["none"] => Vec::new(),
+                l => l,
+            },
             path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
@@ -901,6 +915,7 @@ mod tests {
             "--s3-endpoints=http://minio:9000",
             "--reindex-remote-whitelist=es:9200, *.example.org:9200",
             "--reindex-ssl-ca=/etc/ca.pem",
+            "--inference-hosts=ollama:11434",
             "--path-conf=/etc/ryntar",
             "--geoip-dir=/var/geoip",
         ]))
@@ -913,6 +928,10 @@ mod tests {
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
         assert_eq!(c.reindex_remote_whitelist, ["es:9200", "*.example.org:9200"]);
+        assert_eq!(c.inference_hosts, ["ollama:11434"]);
+        let hosts = |a: &[&str]| Config::from_args(&args(a)).unwrap().inference_hosts;
+        assert_eq!(hosts(&[]), [OPENAI]);
+        assert!(hosts(&["--inference-hosts=none"]).is_empty());
         assert_eq!(c.reindex_ssl_ca.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
         assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
         assert_eq!(c.geoip_dir.as_deref(), Some(std::path::Path::new("/var/geoip")));

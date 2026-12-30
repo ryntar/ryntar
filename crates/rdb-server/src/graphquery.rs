@@ -599,6 +599,9 @@ impl ShardCtx<'_> {
     /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
     /// query is one of a plain row of words.
     pub(crate) fn graph_query(&self, q: &Q) -> EsResult<Option<Q>> {
+        if let Some(s) = crate::semantic::form(self, q)? {
+            return Ok(Some(s));
+        }
         if let Some(s) = crate::sparse::form(self, q) {
             return Ok(Some(s));
         }

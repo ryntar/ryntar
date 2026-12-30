@@ -308,7 +308,10 @@ impl FieldDef {
 
     /// A field whose column only marks the documents with a value: its queries read something else.
     pub fn is_opaque(&self) -> bool {
-        matches!(self.declared.as_deref(), Some("histogram" | crate::sparse::TYPE))
+        matches!(
+            self.declared.as_deref(),
+            Some("histogram" | crate::sparse::TYPE | crate::semantic::TYPE)
+        )
     }
 
     /// The analyzer a text of the field goes through when it is indexed; `None`: the field has none.
@@ -505,6 +508,9 @@ pub struct Mapping {
     /// `flattened` fields: every leaf below is a keyword
     #[serde(default)]
     pub flattened: crate::btree::BTreeSet<String>,
+    /// `semantic_text` fields (see `semantic`)
+    #[serde(default, skip_serializing_if = "no_names")]
+    pub semantic: crate::btree::BTreeSet<String>,
     /// `_meta` of the mapping
     #[serde(default)]
     pub meta: Option<J>,
@@ -542,6 +548,10 @@ pub struct Mapping {
     /// about how many bytes all this takes (see [`Mapping::weigh`])
     #[serde(skip)]
     weight: usize,
+}
+
+fn no_names(names: &crate::btree::BTreeSet<String>) -> bool {
+    names.is_empty()
 }
 
 /// Checks the `meta` of a field as Elasticsearch does.
@@ -1001,7 +1011,7 @@ impl Mapping {
             "geo_shape" | "shape" => FType::GeoShape,
             "ip" => FType::Ip,
             "version" => FType::Version,
-            "flattened" | crate::sparse::TYPE => FType::Keyword { ignore_above: None },
+            "flattened" | crate::sparse::TYPE | crate::semantic::TYPE => FType::Keyword { ignore_above: None },
             "token_count" => FType::Integer,
             "dense_vector" => FType::DenseVector(crate::vectors::parse_spec(path, v)?),
             "object" | "nested" | "binary" | "alias" => return Ok(None),
@@ -1073,6 +1083,13 @@ impl Mapping {
             self.flattened.insert(path);
         }
         self.declared.extend(declared);
+        let semantic: Vec<_> = other
+            .semantic
+            .iter()
+            .filter(|p| self.fields.contains_key(*p))
+            .cloned()
+            .collect();
+        self.semantic.extend(semantic);
     }
 
     /// Whether the field that a value at `path` would get is one that is only kept ([`Mapping::merge_quiet`]).
@@ -1601,6 +1618,9 @@ impl Mapping {
                     let null = self.fields.get(&path).and_then(|f| f.null_value.as_ref());
                     let given = Given::by(declared_type, null);
                     self.merge_subs(&path, v.get("fields"), given)?;
+                    if let (crate::semantic::TYPE, Some(o)) = (declared_type, v.as_object()) {
+                        crate::semantic::hidden_parts(self, &path, o)?;
+                    }
                 }
             }
         }
@@ -1626,6 +1646,23 @@ impl Mapping {
             if let Some(f) = self.fields.get_mut(&sp) {
                 f.given = given;
             }
+            if let (Some(crate::semantic::TYPE), Some(o)) = (sv["type"].as_str(), sv.as_object()) {
+                crate::semantic::hidden_parts(self, &sp, o)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `path` is within nested objects.
+    pub(crate) fn is_nested_at(&self, path: &str) -> bool {
+        !self.nested_chain(path).is_empty()
+    }
+
+    /// A field that is not shown, with values of its own.
+    pub(crate) fn hidden_field(&mut self, path: &str, ty: FType) -> EsResult<()> {
+        self.add_field(path, ty, path, 0)?;
+        if let Some(f) = self.fields.get_mut(path) {
+            f.hidden = true;
         }
         Ok(())
     }
@@ -1787,6 +1824,9 @@ impl Mapping {
             }
             if declared == "ip" {
                 ip_options(path, o, &mut def.extra)?;
+            }
+            if declared == crate::semantic::TYPE {
+                crate::semantic::mapping_options(path, o, &mut def.extra)?;
             }
             if declared == crate::sparse::TYPE {
                 crate::sparse::mapping_options(path, o, &mut def.extra)?;
@@ -2443,6 +2483,7 @@ impl Mapping {
                 continue;
             }
             let mut def = f.shown();
+            crate::semantic::shown(self, f, &mut def);
             let subs: Vec<&FieldDef> = self
                 .fields
                 .values()
@@ -2453,7 +2494,9 @@ impl Mapping {
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
-                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(s.shown()));
+                    let mut sub = s.shown();
+                    crate::semantic::shown(self, s, &mut sub);
+                    fs.insert(s.path[f.path.len() + 1..].to_string(), J::Object(sub));
                 }
                 def.insert("fields".into(), J::Object(fs));
             }

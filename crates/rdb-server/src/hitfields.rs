@@ -395,6 +395,9 @@ pub fn source_fields_at(
                 }
                 _ => {}
             }
+            if doc_values && crate::semantic::is_semantic(f) {
+                return Err(crate::search::rank_feature_no_values(crate::semantic::TYPE));
+            }
             if crate::sparse::is_sparse(f) {
                 if doc_values {
                     return Err(crate::search::rank_feature_no_values(crate::sparse::TYPE));
@@ -693,7 +696,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 node(score, how, details)
             }
             Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
-            Q::Match { .. } if self.graph(q)?.is_some() => match self.graph(q)? {
+            Q::Match { .. } | Q::Semantic(_) | Q::Knn(_) if self.graph(q)?.is_some() => match self.graph(q)? {
                 Some(g) => return self.explain(&g, st, row),
                 None => node(score, describe(q), vec![]),
             },
@@ -932,6 +935,7 @@ pub fn describe(q: &Q) -> String {
         Q::Positional(p, _) => format!("{}:positional", p.field),
         Q::Knn(knn) => format!("KnnVectorQuery:{}", knn.field),
         Q::Listed(l) => format!("{}:(...)", l.field.as_deref().unwrap_or("_id")),
+        Q::Semantic(_) => "semantic".into(),
         Q::KnnDocs(_) => "within top k documents".into(),
         Q::Nested(n) => format!("ToParentBlockJoinQuery ({})", describe(&n.query)),
     }

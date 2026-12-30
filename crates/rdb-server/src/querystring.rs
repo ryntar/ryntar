@@ -1252,6 +1252,7 @@ const EXISTS: &str = "_exists_";
 pub(crate) fn searchable(f: &FieldDef) -> bool {
     f.shingle == 0
         && !crate::fielddata::unsearchable(f)
+        && !crate::semantic::is_semantic(f)
         && (f.ty.is_text()
             || f.ty.is_keyword_column()
             || f.ty.is_numeric()

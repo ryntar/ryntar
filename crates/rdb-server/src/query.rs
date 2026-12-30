@@ -379,6 +379,8 @@ pub enum Q {
     /// `nested`: documents (or enclosing nested objects) one of whose nested objects matches a query
     /// (see `nested`)
     Nested(Arc<crate::nested::NestedQ>),
+    /// (see `semantic`)
+    Semantic(Arc<crate::semantic::SemanticQ>),
 }
 
 impl Q {
@@ -2980,8 +2982,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 boost,
             )
         }
+        "semantic" => crate::semantic::parse(body)?,
         "knn" => Q::Knn(Arc::new(crate::vectors::parse_knn(body, false)?.0)),
-        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "semantic" | "text_expansion" | "shape") => {
+        other @ ("has_child" | "has_parent" | "parent_id" | "percolate" | "text_expansion" | "shape") => {
             return Err(EsError::unsupported(format!("query [{other}]")))
         }
         other => return Err(unknown_query(other)),
@@ -3824,6 +3827,8 @@ impl<'a> ShardCtx<'a> {
             Q::MatchAll(b) => filt(all_rows(st), *b),
             Q::IndexName { names, pattern, boost } if self.index_named(names, pattern) => filt(all_rows(st), *boost),
             Q::Sparse(s) => crate::sparse::eval(self, st, s, need)?,
+            // (it was made into another query above)
+            Q::Semantic(_) => return self.eval(&Q::MatchNone, st, scored),
             Q::RankFeature { field, func, boost } => self.eval_rank_feature(st, field, *func, *boost, need)?,
             Q::Runtime { field, pred, boost } => {
                 let mut docs = RoaringBitmap::new();
@@ -5861,7 +5866,7 @@ impl<'a> ShardCtx<'a> {
                     _ => false,
                 };
                 let hidden = d.ty.is_text() && crate::ip::disabled(d, "index");
-                if hidden && f.contains('*') {
+                if (hidden || crate::semantic::is_semantic(d)) && f.contains('*') {
                     continue;
                 }
                 if d.shingle == 0
@@ -6085,6 +6090,9 @@ impl<'a> ShardCtx<'a> {
     }
     /// Refuses a query that no index of the field can answer.
     fn searchable(&self, f: &FieldDef, q: &Q) -> EsResult<()> {
+        if let Some(e) = crate::semantic::refused(f, q) {
+            return Err(e);
+        }
         let phrase = match q {
             Q::MatchPhrase { query, analyzer, .. } | Q::MatchPhrasePrefix { query, analyzer, .. } => {
                 Some((query, analyzer))
@@ -6146,6 +6154,9 @@ impl<'a> ShardCtx<'a> {
     pub(crate) fn own_check(&self, q: &Q, forgiven: bool) -> EsResult<()> {
         crate::util::paced(1);
         let forgiven = forgiven || matches!(q, Q::Tolerant { lenient: true, .. });
+        if matches!(q, Q::Semantic(_)) {
+            crate::semantic::form(self, q)?;
+        }
         if !forgiven {
             if let Some(f) = q.searched_field().and_then(|f| self.field(f)) {
                 self.searchable(f, q)?;

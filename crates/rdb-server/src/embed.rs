@@ -563,6 +563,7 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     objstore::configure_repo_policy(&cfg.path_repo, &cfg.gcs_endpoints, &cfg.s3_endpoints)
         .map_err(|e| Error::Config(format!("repository policy: {}", e.reason)))?;
     crate::remote::configure(&cfg.reindex_remote_whitelist, cfg.reindex_ssl_ca.as_deref()).map_err(Error::Config)?;
+    crate::inference::configure(&cfg.inference_hosts, cfg.http.max_inflight).map_err(Error::Config)?;
     crate::analysis_files::configure(cfg.path_conf.as_deref()).map_err(|e| Error::Config(e.reason))?;
     crate::iploc::configure(cfg.geoip_dir.as_deref()).map_err(|e| Error::Config(e.reason))?;
 
