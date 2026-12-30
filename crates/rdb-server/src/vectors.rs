@@ -478,12 +478,6 @@ pub fn mapping_options(path: &str, o: &Map<String, J>, def: &mut FieldDef) -> Es
     Ok(())
 }
 
-pub fn no_multifield(name: &str) -> EsError {
-    EsError::mapper_parsing(format!(
-        "Failed to parse mapping: Field [{name}] of type [dense_vector] can't be used in multifields"
-    ))
-}
-
 /// Records the dimensions the first vector of a field has.
 fn set_dims(def: &mut FieldDef, dims: u32) -> EsResult<()> {
     let FType::DenseVector(spec) = &mut def.ty else {

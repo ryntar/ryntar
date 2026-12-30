@@ -1553,24 +1553,11 @@ impl Mapping {
                     if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
                         for (sub, sv) in fs {
                             let sp = format!("{path}.{sub}");
-                            match sv.get("type").and_then(|t| t.as_str()) {
-                                _ if crate::memgov::is_acknowledged() => {}
-                                Some(t @ ("object" | "nested" | "alias")) => {
-                                    return Err(EsError::mapper_parsing(format!(
-                                        "Type [{t}] cannot be used in multi field"
-                                    )))
-                                }
-                                None => {
-                                    return Err(EsError::mapper_parsing(format!(
-                                        "no type specified for property [{sub}]"
-                                    )))
-                                }
-                                _ => {}
+                            // (what older versions took stays readable)
+                            if !crate::memgov::is_acknowledged() {
+                                within_multifield(&sp, sub, sv)?;
                             }
                             if let Some(st) = Self::parse_type(&sp, sv)? {
-                                if matches!(st, FType::DenseVector(_)) {
-                                    return Err(crate::vectors::no_multifield(sub));
-                                }
                                 if let Some(old) = self.fields.get(&sp) {
                                     let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
                                     unchanged(&sp, old, of, &st, sv)?;
@@ -2706,6 +2693,32 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
     Err(EsError::illegal(format!(
         "Mapper for [{path}] conflicts with existing mapper:{why}"
     )))
+}
+
+/// The types that no field within `fields` has.
+fn within_multifield(path: &str, name: &str, v: &J) -> EsResult<()> {
+    let why = match v.get("type").and_then(|t| t.as_str()) {
+        None => {
+            return Err(EsError::mapper_parsing(format!(
+                "no type specified for property [{name}]"
+            )))
+        }
+        Some(t @ ("object" | "nested" | "alias" | "passthrough" | "geo_shape" | "percolator")) => {
+            format!("Type [{t}] cannot be used in multi field")
+        }
+        Some(
+            t @ ("dense_vector"
+            | "sparse_vector"
+            | "rank_features"
+            | "histogram"
+            | "exponential_histogram"
+            | "tdigest"
+            | "aggregate_metric_double"),
+        ) => format!("Field [{name}] of type [{t}] can't be used in multifields"),
+        Some("join") => format!("join field [{path}] cannot be added inside an object or in a multi-field"),
+        Some(_) => return Ok(()),
+    };
+    Err(crate::mapcheck::failed(EsError::mapper_parsing(why)))
 }
 
 /// Declared again, a field keeps its type and its analyzer: what is indexed was made by them.
