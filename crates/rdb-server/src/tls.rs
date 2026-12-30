@@ -83,6 +83,18 @@ fn roots(pem: &[u8], what: &str, path: &Path) -> Result<RootCertStore, String> {
     Ok(store)
 }
 
+/// For connections to servers whose certificates one of the authorities in the PEM file `ca` has signed.
+pub(crate) fn trusting(ca: &Path) -> Result<Arc<ClientConfig>, String> {
+    let pem = std::fs::read(ca).map_err(|e| format!("TLS: cannot read the CA file [{}]: {e}", ca.display()))?;
+    let builder = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {e}"))?;
+    let conf = builder
+        .with_root_certificates(roots(&pem, "CA", ca)?)
+        .with_no_client_auth();
+    Ok(Arc::new(conf))
+}
+
 /// One DER element: its tag, its contents and what follows it.
 fn der(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, b) = b.split_first()?;

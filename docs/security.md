@@ -284,6 +284,15 @@ state. Credentials are not logged and not part of any answer; requests are signe
 itself is never sent. Bodies of `_snapshot`, `_security`, `_reindex`, `_ingest`, `_kv`, `_queue` and `_mcp` requests do
 not go into the slow log.
 
+**Other clusters** (`_reindex` with `source.remote`): a client that may write makes the server call another host, so the
+operator names them: `--reindex-remote-whitelist` / `RYNTAR_REINDEX_REMOTE_WHITELIST` (`host:port`, comma-separated, `*` for
+any characters; `Config::reindex_remote_whitelist`). None by default, and an entry that allows every address is refused at
+the start. Every node that gets such requests needs it. Redirects are not followed, the address may hold nothing but scheme,
+host, port and path, and an answer is limited in size. `--reindex-ssl-ca` / `RYNTAR_REINDEX_SSL_CA` names a PEM file with the
+authorities that signed the certificates of these clusters (`http_ca.crt` of Elasticsearch); there is no way to leave the
+check out. The credentials of the request are neither kept nor shown in tasks or errors. Over `http://` they
+go unencrypted.
+
 What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything
 is written, and every file against the CRC-32 recorded when it was copied. That finds damage, not forgery: whoever
 can write into the repository can change what a restore brings back. Files are stored as they are, without

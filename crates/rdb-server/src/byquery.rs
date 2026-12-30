@@ -29,6 +29,10 @@ struct Stats {
     batches: u64,
     version_conflicts: u64,
     retries: u64,
+    /// of requests to the source of a `_reindex` from another cluster
+    search_retries: u64,
+    /// the documents that source has found
+    found: u64,
     failures: Vec<J>,
     /// a batch was done
     written: bool,
@@ -166,7 +170,7 @@ fn response(t0: Instant, s: Stats, action: &str) -> EsResult<Response> {
         "batches": s.batches,
         "version_conflicts": s.version_conflicts,
         "noops": s.noops,
-        "retries": {"bulk": s.retries, "search": 0},
+        "retries": {"bulk": s.retries, "search": s.search_retries},
         "throttled_millis": 0,
         "requests_per_second": -1.0,
         "throttled_until_millis": 0,
@@ -336,6 +340,16 @@ pub(crate) fn scan(
     result
 }
 
+/// How far the request is, as its task shows it.
+fn progress(s: &Stats) -> J {
+    json!({
+        "total": s.total.max(s.found), "updated": s.updated, "created": s.created, "deleted": s.deleted,
+        "batches": s.batches, "version_conflicts": s.version_conflicts, "noops": s.noops,
+        "retries": {"bulk": s.retries, "search": s.search_retries}, "throttled_millis": 0,
+        "requests_per_second": -1.0, "throttled_until_millis": 0
+    })
+}
+
 /// Sends one bulk request and folds its items into the statistics. Returns `false` when the request must
 /// stop: a failure, or a version conflict without `conflicts=proceed`. The operations that found no memory are sent
 /// again for a while, as Elasticsearch does.
@@ -438,6 +452,7 @@ fn bulk_once(srv: &Server, lines: Vec<u8>, s: &mut Stats, o: &Options) -> EsResu
             }
         }
     }
+    crate::memgov::unstoppable(|| crate::tasks::progress(|| progress(s)));
     Ok((go_on, full, req.body))
 }
 
@@ -454,10 +469,11 @@ fn bulk_of(srv: &Server, hits: &[J], lines: String, s: &mut Stats, o: &Options) 
     crate::scope::with_names(names, || bulk(srv, lines, s, o))
 }
 
-/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended.
-fn tell(ended: EsResult<()>, s: &mut Stats) -> EsResult<()> {
+/// A request that ends for want of memory or time after its first batches is answered with what they did, and why it ended;
+/// `any`: also one that ends for another reason (its source, another cluster, has gone).
+fn tell(ended: EsResult<()>, s: &mut Stats, any: bool) -> EsResult<()> {
     match ended {
-        Err(e) if (e.status == 429 || e.typ == "timeout_exception") && s.written => {
+        Err(e) if (any || e.status == 429 || e.typ == "timeout_exception") && s.written => {
             s.failures.push(crate::memgov::unstoppable(|| {
                 let unread = if s.unread {
                     "; the last batch was written, but its documents are not counted here"
@@ -581,7 +597,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
     );
-    tell(ended, &mut s)?;
+    tell(ended, &mut s, false)?;
     refresh(srv, index, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "delete"))
 }
@@ -653,7 +669,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
             Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
         },
     );
-    tell(ended, &mut s)?;
+    tell(ended, &mut s, false)?;
     refresh(srv, index, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "update"))
 }
@@ -679,15 +695,13 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     };
     let source = body.get("source").ok_or_else(|| missing("source"))?;
     let dest = body.get("dest").ok_or_else(|| missing("dest"))?;
-    if source.get("remote").is_some() {
-        return Err(EsError::unsupported("reindex from a remote cluster"));
-    }
+    let remote = crate::remote::of(source)?;
     only(
         "a reindex",
         &body,
         &["source", "dest", "conflicts", "max_docs", "script"],
     )?;
-    let keys = ["index", "query", "size", "_source", "slice"];
+    let keys = ["index", "query", "size", "_source", "slice", "remote"];
     only("the [source] of a reindex", source, &keys)?;
     let keys = ["index", "op_type", "version_type", "routing", "pipeline"];
     only("the [dest] of a reindex", dest, &keys)?;
@@ -702,7 +716,7 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         .and_then(|x| x.as_str())
         .ok_or_else(|| missing("index"))?;
     // (by the indices the names stand for: a batch is written with no regard to what another client did meanwhile)
-    if let Some(into) = concrete_target(srv, to)? {
+    if let Some(into) = concrete_target(srv, to)?.filter(|_| remote.is_none()) {
         let read = crate::join::indices_of(srv, &from).unwrap_or_default();
         if read.iter().any(|i| i.name == into.name) {
             return Err(EsError::new(
@@ -760,12 +774,35 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     if let Some(filter) = source.get("_source") {
         search["_source"] = filter.clone();
     }
+    if remote.is_some() {
+        let invalid = |why: String| {
+            let why = format!("Validation Failed: 1: {why};");
+            Err(EsError::new(400, "action_request_validation_exception", why))
+        };
+        if source.get("_source") == Some(&J::Bool(false)) {
+            return invalid("_source:false is not supported in this context".into());
+        }
+        if source.get("slice").is_some() {
+            return invalid("reindex from remote sources doesn't support source.slice".into());
+        }
+        if let Some(n) = req.param("slices").filter(|n| *n != "1") {
+            return invalid(format!(
+                "reindex from remote sources doesn't support slices > 1 but was [{n}]"
+            ));
+        }
+        if source.get("query").is_some_and(|q| !q.is_object()) {
+            return Err(EsError::illegal("Expected [query] to be an object"));
+        }
+    }
     let to_json = json!(to);
     let mut s = Stats::default();
     let mut seen = 0u64;
     let takes = |h: &J| o.takes(h);
     search["size"] = json!(o.batch);
-    let ended = scan(srv, &from, &[], search, false, takes, |hits| {
+    let write = |hits: &[J]| {
+        if let Some(r) = &remote {
+            (s.found, s.search_retries) = (r.found.get(), r.retries.get());
+        }
         let n = take(hits, &o, seen);
         seen += n as u64;
         s.total += n as u64;
@@ -774,7 +811,10 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
             for h in &hits[..n] {
                 let Some(update) = &script else {
                     lines.push_str(&meta_line(action, &to_json, &h["_id"], &extra(&to_routing(h))));
-                    lines.push_str(&h["_source"].to_string());
+                    match crate::util::raw_text(&h["_source"]) {
+                        Some(text) => lines.push_str(text),
+                        None => lines.push_str(&h["_source"].to_string()),
+                    }
                     lines.push('\n');
                     continue;
                 };
@@ -828,8 +868,23 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         }
         let go_on = lines.is_empty() || bulk(srv, lines, &mut s, &o)?;
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
-    });
-    tell(ended, &mut s)?;
+    };
+    let ended = match &remote {
+        None => scan(srv, &from, &[], search, false, takes, write),
+        Some(r) => {
+            let want = crate::remote::Wanted {
+                index: &from,
+                query: source.get("query"),
+                source: source.get("_source"),
+                size: o.batch,
+                max_docs: o.max_docs,
+                as_written: script.is_none(),
+            };
+            r.scan(&want, write)
+        }
+    };
+    s.search_retries = remote.as_ref().map_or(0, |r| r.retries.get());
+    tell(ended, &mut s, remote.is_some())?;
     refresh(srv, to, &o, &s);
     crate::memgov::unstoppable(|| response(t0, s, "reindex"))
 }

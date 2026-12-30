@@ -99,6 +99,12 @@ pub struct Config {
     /// Endpoints of S3-compatible services that snapshot repositories of the type `s3` may name, besides those of
     /// Amazon. Default: none. (Credentials come from the environment: `RYNTAR_S3_CLIENT_*`.)
     pub s3_endpoints: Vec<String>,
+    /// The clusters a `_reindex` may read from (`source.remote`), each as `host:port`; `*` stands for any characters.
+    /// Default: none.
+    pub reindex_remote_whitelist: Vec<String>,
+    /// PEM file with the authorities that sign the certificates of those clusters. Default: the built-in list of public
+    /// ones.
+    pub reindex_ssl_ca: Option<PathBuf>,
     /// Directory of the word lists, synonyms and user dictionaries analysis settings name (`config/` of
     /// Elasticsearch): a path in the settings cannot lead out of it. Default: none, such settings are refused.
     pub path_conf: Option<PathBuf>,
@@ -223,6 +229,8 @@ impl Default for Config {
             path_repo: Vec::new(),
             gcs_endpoints: Vec::new(),
             s3_endpoints: Vec::new(),
+            reindex_remote_whitelist: Vec::new(),
+            reindex_ssl_ca: None,
             path_conf: None,
             geoip_dir: None,
             slowlog_ms: None,
@@ -316,6 +324,14 @@ const FLAGS: &[(&str, &str)] = &[
     ("geoip-dir", "directory of the .mmdb files for the geoip processor"),
     ("gcs-endpoints", "endpoints a gcs repository may name"),
     ("s3-endpoints", "endpoints an s3 repository may name"),
+    (
+        "reindex-remote-whitelist",
+        "clusters _reindex may read from, host:port, comma-separated",
+    ),
+    (
+        "reindex-ssl-ca",
+        "authorities of the certificates of those clusters (PEM)",
+    ),
     ("slowlog-ms", "requests slower than this are logged"),
     ("otlp-endpoint", "where traces go (OTLP over HTTP)"),
     ("trace-sample", "share of the requests traced, 0 to 1"),
@@ -687,6 +703,10 @@ impl Config {
             path_repo: list("path-repo", "RYNTAR_PATH_REPO"),
             gcs_endpoints: list("gcs-endpoints", "RYNTAR_GCS_ENDPOINTS"),
             s3_endpoints: list("s3-endpoints", "RYNTAR_S3_ENDPOINTS"),
+            reindex_remote_whitelist: list("reindex-remote-whitelist", "RYNTAR_REINDEX_REMOTE_WHITELIST"),
+            reindex_ssl_ca: Some(get("reindex-ssl-ca", "RYNTAR_REINDEX_SSL_CA", "").trim())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from),
             path_conf: Some(get("path-conf", "RYNTAR_PATH_CONF", "").trim())
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from),
@@ -879,6 +899,8 @@ mod tests {
             "--slowlog-ms=0",
             "--path-repo=/a, /b,",
             "--s3-endpoints=http://minio:9000",
+            "--reindex-remote-whitelist=es:9200, *.example.org:9200",
+            "--reindex-ssl-ca=/etc/ca.pem",
             "--path-conf=/etc/ryntar",
             "--geoip-dir=/var/geoip",
         ]))
@@ -890,6 +912,8 @@ mod tests {
         assert_eq!(c.slowlog_ms, Some(0));
         assert_eq!(c.path_repo, ["/a", "/b"]);
         assert_eq!(c.s3_endpoints, ["http://minio:9000"]);
+        assert_eq!(c.reindex_remote_whitelist, ["es:9200", "*.example.org:9200"]);
+        assert_eq!(c.reindex_ssl_ca.as_deref(), Some(std::path::Path::new("/etc/ca.pem")));
         assert_eq!(c.path_conf.as_deref(), Some(std::path::Path::new("/etc/ryntar")));
         assert_eq!(c.geoip_dir.as_deref(), Some(std::path::Path::new("/var/geoip")));
         assert!(matches!(

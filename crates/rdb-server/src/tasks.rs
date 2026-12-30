@@ -14,7 +14,8 @@ use std::time::Instant;
 const KEPT: usize = 1000;
 
 enum State {
-    Running,
+    /// with what it has done so far, if it tells ([`progress`])
+    Running(Option<J>),
     /// the response or the error of the operation, and how long it ran
     Done(Result<J, J>, u64),
 }
@@ -25,6 +26,11 @@ struct Task {
     start_ms: u64,
     started: Instant,
     state: State,
+}
+
+thread_local! {
+    /// the task this thread works for
+    static MINE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -59,13 +65,14 @@ pub fn spawn(
             description,
             start_ms: crate::util::now_ms() as u64,
             started: Instant::now(),
-            state: State::Running,
+            state: State::Running(None),
         },
     );
     // the task has the permissions of who started it
     let caller = crate::scope::current();
     let run = move || {
         let _scope = crate::scope::enter(caller);
+        MINE.set(Some(id));
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(work)))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))
@@ -95,21 +102,36 @@ pub fn spawn(
     Ok(format!("{}:{id}", srv.node_name_of_ids()))
 }
 
+/// Tells who asks for the task of this thread how far it is; nothing where the client waits for the answer.
+pub(crate) fn progress(status: impl FnOnce() -> J) {
+    let Some(id) = MINE.get() else { return };
+    let status = status();
+    if let Some(Task {
+        state: State::Running(at),
+        ..
+    }) = TASKS.lock().ok().as_mut().and_then(|t| t.get_mut(&id))
+    {
+        *at = Some(status);
+    }
+}
+
 /// Tasks still running.
 pub fn running() -> usize {
-    lock().map_or(0, |t| t.values().filter(|t| matches!(t.state, State::Running)).count())
+    lock().map_or(0, |t| {
+        t.values().filter(|t| matches!(t.state, State::Running(_))).count()
+    })
 }
 
 /// Forgets the finished tasks (a server ends in a process that may start another).
 pub fn clear() {
     if let Ok(mut t) = lock() {
-        t.retain(|_, t| matches!(t.state, State::Running));
+        t.retain(|_, t| matches!(t.state, State::Running(_)));
     }
 }
 
 fn describe(name: &str, id: u64, t: &Task) -> J {
     let nanos = match &t.state {
-        State::Running => t.started.elapsed().as_nanos() as u64,
+        State::Running(_) => t.started.elapsed().as_nanos() as u64,
         State::Done(_, nanos) => *nanos,
     };
     json!({
@@ -122,7 +144,7 @@ fn describe(name: &str, id: u64, t: &Task) -> J {
 /// What runs now and for how many seconds (without the descriptions, which may name what a query looks for).
 pub(crate) fn running_now() -> Vec<J> {
     let Ok(tasks) = lock() else { return Vec::new() };
-    let of = tasks.values().filter(|t| matches!(t.state, State::Running));
+    let of = tasks.values().filter(|t| matches!(t.state, State::Running(_)));
     of.map(|t| json!({"action": t.action, "seconds": t.started.elapsed().as_secs()}))
         .collect()
 }
@@ -165,7 +187,8 @@ pub(crate) fn get_here(id: &str, wait: std::time::Duration) -> EsResult<Response
             if done || wait.is_zero() {
                 let mut out = json!({"completed": done, "task": describe(id, number, task)});
                 match &task.state {
-                    State::Running => {}
+                    State::Running(None) => {}
+                    State::Running(Some(status)) => out["task"]["status"] = status.clone(),
                     State::Done(Ok(response), _) => {
                         // (what it did, as far as Elasticsearch shows it beside the answer)
                         if response.get("batches").is_some() {
@@ -215,9 +238,15 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
     let mut running = Map::new();
     if this_node {
         for (id, t) in lock()?.iter() {
-            if matches!(t.state, State::Running) && req.param("actions").is_none_or(|a| action_matches(a, t.action)) {
+            if matches!(t.state, State::Running(_)) && req.param("actions").is_none_or(|a| action_matches(a, t.action))
+            {
                 let name = format!("{node}:{id}");
-                let shown = describe(&name, *id, t);
+                let mut shown = describe(&name, *id, t);
+                if let State::Running(Some(status)) = &t.state {
+                    if req.flag("detailed") {
+                        shown["status"] = status.clone();
+                    }
+                }
                 running.insert(name, shown);
             }
         }

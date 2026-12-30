@@ -1944,7 +1944,11 @@ impl Server {
             ("POST", ["_reindex"]) if req.param("wait_for_completion") == Some("false") => {
                 let b = body_json(req)?;
                 let name = |v: &J| v["index"].as_str().map_or_else(|| v["index"].to_string(), String::from);
-                let what = format!("reindex from [{}] to [{}]", name(&b["source"]), name(&b["dest"]));
+                let from = match crate::remote::of(&b["source"])? {
+                    Some(r) => format!("[{}]", r.shown()),
+                    None => String::new(),
+                };
+                let what = format!("reindex from {from}[{}] to [{}]", name(&b["source"]), name(&b["dest"]));
                 self.as_task(req, "indices:data/write/reindex", what)
             }
             ("POST", [idx, "_delete_by_query"]) => crate::byquery::delete_by_query(self, req, idx),

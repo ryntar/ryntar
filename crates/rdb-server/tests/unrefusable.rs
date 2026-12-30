@@ -52,7 +52,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
          `from_lua`, lists of those by `more_room`",
     ),
     // server
-    ("rdb-server/src/byquery.rs", "unstoppable(", 5, "the numbers of an answer, a refresh, one error"),
+    ("rdb-server/src/byquery.rs", "unstoppable(", 6, "the numbers of an answer and of a task, a refresh, one error"),
     ("rdb-server/src/embed.rs", "unstoppable(", 1, "code of the program; its requests run on their own"),
     ("rdb-server/src/http.rs", "unstoppable(", 1, "a part of an answer is compressed, in a buffer of its size"),
     ("rdb-server/src/http.rs", "Firm::new(", 1, "the times of an answer"),
@@ -289,8 +289,13 @@ fn every_thread_that_serves_no_request_is_known() {
         let n = code(text)
             .map(|l| l.matches("thread::Builder::new()").count() + l.matches("thread::spawn(").count())
             .sum::<usize>();
-        // (how a thread is started, and what the tests of the snapshots do)
-        if n > 0 && !["rdb-common/src/thread.rs", "rdb-server/src/snaptests.rs"].contains(&name) {
+        // (how a thread is started, and what files of tests do)
+        const NONE: [&str; 3] = [
+            "rdb-common/src/thread.rs",
+            "rdb-server/src/snaptests.rs",
+            "rdb-server/src/remote_tests.rs",
+        ];
+        if n > 0 && !NONE.contains(&name) {
             found.insert(name.to_string(), n);
         }
     });

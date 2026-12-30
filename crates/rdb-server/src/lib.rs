@@ -213,6 +213,9 @@ mod ranges;
 mod redact;
 #[cfg(test)]
 mod regress;
+mod remote;
+#[cfg(test)]
+mod remote_tests;
 mod retrievers;
 mod rewrite;
 mod rights;

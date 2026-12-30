@@ -481,14 +481,22 @@ pub(crate) fn too_late() -> bool {
     UNTIL.with(|u| u.get()).is_some_and(|u| std::time::Instant::now() >= u)
 }
 
-/// A request with a body of `len` bytes. Within [`in_time`] it is given up at the end of that time, however slowly its bytes
-/// go; and before, when it stands still. (One limit takes the place of `step`, that of a single read or write: so it
-/// is that, and a second more for every 64 KB.)
+/// A request with a body of `len` bytes and a short answer. It is given up when it stands still, and within [`in_time`] at
+/// the end of that time, however slowly its bytes go. (The limit of the whole request takes the place of `step`, that of a
+/// single read or write, so it is that, and a second more for every 64 KB. It is needed: ureq takes the timeouts off a
+/// connection it keeps, and a storage that said nothing any more was waited for without end.)
 pub(crate) fn ending(r: ureq::Request, step: Duration, len: usize) -> ureq::Request {
-    let Some(end) = UNTIL.with(|u| u.get()) else { return r };
-    let left = end.saturating_duration_since(std::time::Instant::now());
     let enough = step.saturating_add(Duration::from_secs(len as u64 >> 16));
-    r.timeout(left.min(enough).max(Duration::from_millis(1)))
+    let left = UNTIL
+        .with(|u| u.get())
+        .map(|end| end.saturating_duration_since(std::time::Instant::now()));
+    r.timeout(left.map_or(enough, |l| l.min(enough)).max(Duration::from_millis(1)))
+}
+
+/// Whether nothing but the timeouts of a single read ends a request. They hold on a new connection only (see
+/// [`ending`]): an object, whose size nobody knows, is read over one.
+pub(crate) fn has_no_end() -> bool {
+    UNTIL.with(|u| u.get()).is_none()
 }
 
 /// The time before the end of a token in which another one is asked for.
@@ -528,6 +536,10 @@ pub struct GcsStore {
     bucket: String,
     prefix: String,
     agent: ureq::Agent,
+    /// for objects that are read, see [`has_no_end`]
+    fresh: ureq::Agent,
+    /// a storage that says nothing for so long has gone
+    step: Duration,
     token: Mutex<Option<(String, Instant)>>,
     emulator: bool,
     attempts: u32,
@@ -652,18 +664,20 @@ impl GcsStore {
         if !prefix.is_empty() {
             validate_name(prefix)?;
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(GCS_STEP)
-            .timeout_write(GCS_STEP)
-            .max_idle_connections_per_host(16)
-            .build();
+        let client = || {
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(GCS_STEP)
+                .timeout_write(GCS_STEP)
+        };
         let emulator = !ep.google;
         let s = GcsStore {
             base: ep.origin,
             bucket: bucket.to_string(),
             prefix: prefix.to_string(),
-            agent,
+            agent: client().max_idle_connections_per_host(16).build(),
+            fresh: client().max_idle_connections(0).build(),
+            step: GCS_STEP,
             token: Mutex::new(None),
             metadata: "http://metadata.google.internal".into(),
             emulator,
@@ -673,15 +687,26 @@ impl GcsStore {
         Ok(s)
     }
 
+    /// The client an object is read with.
+    fn for_objects(&self) -> &ureq::Agent {
+        if has_no_end() {
+            &self.fresh
+        } else {
+            &self.agent
+        }
+    }
+
     /// For the emulator the bucket is created explicitly and lazily (the emulator may come up later than the nodes); 409 — already exists.
     fn ensure_bucket(&self) {
         if self.bucket_ok.load(Ordering::Relaxed) {
             return;
         }
-        match self
-            .agent
-            .post(&format!("{}/storage/v1/b?project=local", self.base))
-            .send_string(&format!("{{\"name\":\"{}\"}}", self.bucket))
+        match ending(
+            self.agent.post(&format!("{}/storage/v1/b?project=local", self.base)),
+            self.step,
+            0,
+        )
+        .send_string(&format!("{{\"name\":\"{}\"}}", self.bucket))
         {
             Ok(_) | Err(ureq::Error::Status(409, _)) => self.bucket_ok.store(true, Ordering::Relaxed),
             Err(_) => {}
@@ -816,7 +841,7 @@ impl ObjectStore for GcsStore {
             enc(&self.full(name))
         );
         self.retry("put", || {
-            ending(self.auth(self.agent.post(&url))?, GCS_STEP, data.len())
+            ending(self.auth(self.agent.post(&url))?, self.step, data.len())
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(data)
                 .map_err(Fail::from)
@@ -865,18 +890,20 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        self.retry("head", || match self.auth(self.agent.get(&url))?.call() {
-            Err(ureq::Error::Status(404, _)) => Ok(None),
-            Ok(resp) => {
-                let v = json_body(resp)?;
-                let size = v["size"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| v["size"].as_u64());
-                size.map(Some)
-                    .ok_or_else(|| Fail::Fatal("object metadata without size".into()))
+        self.retry("head", || {
+            match ending(self.auth(self.agent.get(&url))?, self.step, 0).call() {
+                Err(ureq::Error::Status(404, _)) => Ok(None),
+                Ok(resp) => {
+                    let v = json_body(resp)?;
+                    let size = v["size"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .or_else(|| v["size"].as_u64());
+                    size.map(Some)
+                        .ok_or_else(|| Fail::Fatal("object metadata without size".into()))
+                }
+                Err(e) => Err(Fail::from(e)),
             }
-            Err(e) => Err(Fail::from(e)),
         })
     }
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
@@ -887,7 +914,7 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        let r = self.retry("get", || match self.auth(self.agent.get(&url))?.call() {
+        let r = self.retry("get", || match self.auth(self.for_objects().get(&url))?.call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let len = resp
@@ -914,7 +941,8 @@ impl ObjectStore for GcsStore {
         self.ensure_bucket();
         let t0 = Instant::now();
         let send = |to: ureq::Request| {
-            to.set("Content-Type", "application/octet-stream")
+            ending(to, self.step, len as usize)
+                .set("Content-Type", "application/octet-stream")
                 .set("Content-Length", &len.to_string())
                 .send(r)
                 .map_err(Fail::from)
@@ -942,7 +970,7 @@ impl ObjectStore for GcsStore {
             self.bucket,
             enc(&self.full(name))
         );
-        let r = self.retry("get", || match self.auth(self.agent.get(&url))?.call() {
+        let r = self.retry("get", || match self.auth(self.for_objects().get(&url))?.call() {
             Err(ureq::Error::Status(404, _)) => Ok(None),
             Ok(resp) => {
                 let mut b = Vec::new();
@@ -986,7 +1014,9 @@ impl ObjectStore for GcsStore {
                 Some(Page::After(last)) => url.push_str(&format!("&startOffset={}", enc(&format!("{last}\0")))),
                 None => {}
             }
-            let v: serde_json::Value = self.retry("list", || json_body(self.auth(self.agent.get(&url))?.call()?))?;
+            let v: serde_json::Value = self.retry("list", || {
+                json_body(ending(self.auth(self.agent.get(&url))?, self.step, 0).call()?)
+            })?;
             let items = v["items"].as_array().map_or(&[][..], |a| a.as_slice());
             let last = items.last().and_then(|it| it["name"].as_str()).map(String::from);
             for it in items {
@@ -1019,9 +1049,11 @@ impl ObjectStore for GcsStore {
     fn delete(&self, name: &str) -> EsResult<()> {
         validate_name(name)?;
         let url = format!("{}/storage/v1/b/{}/o/{}", self.base, self.bucket, enc(&self.full(name)));
-        self.retry("delete", || match self.auth(self.agent.delete(&url))?.call() {
-            Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
-            Err(e) => Err(Fail::from(e)),
+        self.retry("delete", || {
+            match ending(self.auth(self.agent.delete(&url))?, self.step, 0).call() {
+                Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+                Err(e) => Err(Fail::from(e)),
+            }
         })
     }
     fn describe(&self) -> String {
@@ -1529,6 +1561,83 @@ mod tests {
         std::fs::write(&f, "\n").unwrap();
         assert!(token_of(name).is_err());
         let _ = std::fs::remove_file(&f);
+    }
+
+    /// A storage that stops answering on a connection it answered on before: every request ends, and is tried again on
+    /// another one.
+    #[test]
+    fn a_storage_that_stands_still_is_not_waited_for() {
+        use std::io::{BufRead, Write};
+        // each connection answers once and then says nothing: `cut` leaves the first answers unfinished
+        let storage = |body: String, cut: usize| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let at = format!("http://{}", l.local_addr().unwrap());
+            rdb_common::thread::spawn(move || {
+                let mut open = Vec::new();
+                for (n, c) in l.incoming().enumerate() {
+                    let mut c = c.unwrap();
+                    let lines = std::io::BufReader::new(c.try_clone().unwrap()).lines();
+                    let head: Vec<String> = lines
+                        .map_while(Result::ok)
+                        .take_while(|l| !l.is_empty())
+                        .map(|l| l.to_lowercase())
+                        .collect();
+                    // (S3 goes on where an object broke off)
+                    let from = head
+                        .iter()
+                        .find_map(|l| l.strip_prefix("range: bytes=")?.strip_suffix('-'));
+                    let (status, all) = match from {
+                        Some(from) => (206, &body[from.parse::<usize>().unwrap()..]),
+                        None => (200, &body[..]),
+                    };
+                    let sent = if n < cut { &all[..all.len() / 2] } else { all };
+                    let _ = write!(c, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{sent}", all.len());
+                    open.push(c);
+                }
+            });
+            at
+        };
+        let t = Instant::now();
+        let step = Duration::from_millis(300);
+        let about = r#"{"size": "3"}"#;
+        for cut in [0, 1] {
+            let mut s = GcsStore::new("https://storage.googleapis.com", "bucket", "").unwrap();
+            (s.base, s.emulator, s.step) = (storage(about.into(), cut), true, step);
+            s.bucket_ok = AtomicBool::new(true);
+            s.fresh = ureq::AgentBuilder::new()
+                .timeout_read(step)
+                .max_idle_connections(0)
+                .build();
+            for _ in 0..3 {
+                assert_eq!(s.head("a").unwrap(), Some(3));
+                assert_eq!(s.get("a").unwrap().as_deref(), Some(about.as_bytes()));
+            }
+            crate::s3::TEST_CLIENTS.lock().unwrap().push((
+                "still".into(),
+                crate::s3::ClientConf {
+                    creds: Some(crate::s3::Creds::new("a", "b", None)),
+                    ..Default::default()
+                },
+            ));
+            let s = crate::s3::S3Store::new(crate::s3::Target {
+                origin: storage(about.into(), cut),
+                region: "r".into(),
+                bucket: "bucket".into(),
+                prefix: String::new(),
+                path_style: true,
+                client: "still".into(),
+                put_headers: vec![],
+                part: 5 << 20,
+                read_timeout: step,
+                retries: 3,
+            });
+            for _ in 0..3 {
+                assert_eq!(s.get("a").unwrap().as_deref(), Some(about.as_bytes()));
+                s.put("a", b"x").unwrap();
+                s.delete("a").unwrap();
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
     }
 
     /// A metadata server that is away for a moment ends no request, and nothing goes to the storage without a token.
