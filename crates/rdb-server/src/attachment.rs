@@ -226,7 +226,7 @@ pub fn read(field: &str, file: &[u8], name: Option<&str>, chars: i64, until: Ins
         Ok(doc) => doc,
         Err(Failed::Unsupported(t)) if !is_missed(&t) => nothing(&t),
         Err(Failed::Unsupported(t)) => {
-            let why = format!("files of type [{t}], those of Office before 2007, are not read by ryntar");
+            let why = format!("compound files of type [{t}], such as mail of Outlook, are not read by ryntar");
             return Err(failed("tika_exception", why, None));
         }
         Err(Failed::Encrypted) => {

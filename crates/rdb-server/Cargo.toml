@@ -60,7 +60,7 @@ base64 = "0.22"
 rquickjs = { version = "0.15", default-features = false }
 idna = "1"
 # text out of files, for the ingest processor `attachment`
-ryntar-extract = { git = "https://github.com/ryntar/ryntar-extract", rev = "915ab9abbbeb921ed35208f7675cabb72bb802e4" }
+ryntar-extract = { git = "https://github.com/ryntar/ryntar-extract", rev = "80b870336bd29e99c98f697059d26bef0e3d8676" }
 h3o = { version = "0.11", default-features = false }
 
 [dev-dependencies]

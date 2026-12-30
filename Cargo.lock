@@ -2282,7 +2282,7 @@ dependencies = [
 [[package]]
 name = "ryntar-extract"
 version = "0.1.0"
-source = "git+https://github.com/ryntar/ryntar-extract?rev=915ab9abbbeb921ed35208f7675cabb72bb802e4#915ab9abbbeb921ed35208f7675cabb72bb802e4"
+source = "git+https://github.com/ryntar/ryntar-extract?rev=80b870336bd29e99c98f697059d26bef0e3d8676#80b870336bd29e99c98f697059d26bef0e3d8676"
 dependencies = [
  "cfb",
  "chardetng",
