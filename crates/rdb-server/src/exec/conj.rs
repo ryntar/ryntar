@@ -115,6 +115,13 @@ pub(crate) fn compile_bool(
     if msm == 0 {
         opt.clear();
     }
+    // a clause that every row matches (a range of time around all of a segment) asks nothing of the others
+    let all_rows = |c: &dyn Clause| c.est().exact && c.est().rows == rows as u64;
+    if req.iter().any(|c| !all_rows(&**c)) {
+        req.retain(|c| !all_rows(&**c));
+    } else {
+        req.truncate(1);
+    }
     // the lead first; ties keep the request order
     req.sort_by_key(|c| c.est().rows);
     let est = {
@@ -130,11 +137,16 @@ pub(crate) fn compile_bool(
                 exact: opt.len() == 1 && opt[0].est().exact,
             }
         } else {
-            Est::exact(rows as u64)
+            // (all rows but those of the one that is prohibited)
+            let out = match &not[..] {
+                [one] if one.est().exact => one.est().rows,
+                _ => 0,
+            };
+            Est::exact((rows as u64).saturating_sub(out))
         };
         Est {
             rows: e.rows.min(rows as u64),
-            exact: e.exact && not.is_empty(),
+            exact: e.exact && (not.is_empty() || (req.is_empty() && msm == 0 && not.len() == 1 && not[0].est().exact)),
         }
     };
     Ok(Some(Box::new(BoolClause {
@@ -462,5 +474,86 @@ impl Clause for BoolClause {
 
     fn name(&self) -> &'static str {
         "bool"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::regress::{call, good};
+    use serde_json::{json, Value as J};
+
+    /// What every row matches is left out of the others, and the rows without one value are told from those that have it;
+    /// deleted rows, rows without a value and several values in one are part of it.
+    #[test]
+    fn what_all_rows_match_and_what_one_value_leaves() {
+        let s = crate::oracle::server();
+        let map = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {
+            "all": {"type": "long"}, "some": {"type": "long"}, "many": {"type": "long"}}}});
+        good(&s, "PUT /cj", &map.to_string());
+        let mut bulk = String::new();
+        for i in 0..3000 {
+            let d = match i % 10 {
+                0 => json!({"all": 1}),
+                _ => json!({"all": i % 5, "some": i % 7, "many": [i % 3, i % 4]}),
+            };
+            bulk += &format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{d}\n");
+        }
+        good(&s, "POST /cj/_bulk?refresh=true", &bulk);
+        good(&s, "POST /cj/_forcemerge?max_num_segments=1", "");
+        let mut gone: Vec<u32> = Vec::new();
+        for round in 0..2 {
+            let live = |f: &dyn Fn(u32) -> bool| (0..3000).filter(|i| !gone.contains(i) && f(*i)).count() as u64;
+            let (all, any) = (
+                json!({"range": {"all": {"gte": 0}}}),
+                json!({"range": {"many": {"gte": 0}}}),
+            );
+            let (one, two) = (json!({"term": {"some": 3}}), json!({"term": {"many": 1}}));
+            let has = |i: u32| !i.is_multiple_of(10);
+            let three = |i: u32| has(i) && i % 7 == 3;
+            let of_one = |i: u32| has(i) && (i % 3 == 1 || i % 4 == 1);
+            let cases: Vec<(J, u64)> = vec![
+                (json!({"filter": [all]}), live(&|_| true)),
+                (json!({"filter": [all, all]}), live(&|_| true)),
+                (json!({"filter": [all, any]}), live(&has)),
+                (json!({"filter": [all, one]}), live(&three)),
+                (json!({"must": [one, all, two]}), live(&|i| three(i) && of_one(i))),
+                (json!({"must_not": [all]}), 0),
+                (json!({"must_not": [one]}), live(&|i| !three(i))),
+                (json!({"must_not": [two]}), live(&|i| !of_one(i))),
+                (json!({"must_not": [any]}), live(&|i| !has(i))),
+                (json!({"must_not": [one, two]}), live(&|i| !three(i) && !of_one(i))),
+                (json!({"filter": [all], "must_not": [one]}), live(&|i| !three(i))),
+                (
+                    json!({"filter": [all], "should": [one], "minimum_should_match": 1}),
+                    live(&three),
+                ),
+                (
+                    json!({"should": [one], "must_not": [two]}),
+                    live(&|i| three(i) && !of_one(i)),
+                ),
+            ];
+            for (q, want) in cases {
+                let body = json!({"size": 0, "track_total_hits": true, "query": {"bool": q},
+                    "aggs": {"n": {"value_count": {"field": "all"}}}});
+                let (_, r) = call(&s, "POST /cj/_search", &body.to_string());
+                assert_eq!(r["hits"]["total"]["value"], json!(want), "{round} {q}");
+                assert_eq!(r["aggregations"]["n"]["value"], json!(want), "{round} {q}");
+                let (_, r) = call(&s, "POST /cj/_count", &json!({"query": {"bool": q}}).to_string());
+                assert_eq!(r["count"], json!(want), "{round} {q}");
+            }
+            // (the scores are those of all clauses)
+            let twice = json!({"constant_score": {"filter": all, "boost": 2.0}});
+            let q = json!({"size": 1, "query": {"bool": {"must": [twice, one]}}});
+            let (_, r) = call(&s, "POST /cj/_search", &q.to_string());
+            assert_eq!(r["hits"]["hits"][0]["_score"], json!(3.0));
+            if round == 0 {
+                gone = (0..3000).filter(|i: &u32| i % 11 == 3).collect();
+                let bulk: String = gone
+                    .iter()
+                    .map(|i| format!("{{\"delete\":{{\"_id\":\"{i}\"}}}}\n"))
+                    .collect();
+                good(&s, "POST /cj/_bulk?refresh=true", &bulk);
+            }
+        }
     }
 }

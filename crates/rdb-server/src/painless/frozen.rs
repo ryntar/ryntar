@@ -149,6 +149,8 @@ impl Frozen {
             }
             Frozen::Set(order, l) => {
                 let mut t = Table::new(order);
+                // (without the room it grows as it goes)
+                let _ = t.reserve(l.len());
                 for k in l {
                     t.insert(k.key(), ());
                 }

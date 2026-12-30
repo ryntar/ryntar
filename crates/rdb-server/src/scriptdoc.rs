@@ -767,6 +767,33 @@ impl Bound {
         v
     }
 
+    /// Runs the script at the first of `rows`, as many as have a short way together ([`Plan::add_all`]), and gives how many.
+    #[inline]
+    pub fn many(&mut self, rows: &[u32]) -> usize {
+        match self.plan {
+            None | Some(Some(Plan::Add(..))) => self.many_added(rows),
+            _ => 0,
+        }
+    }
+
+    fn many_added(&mut self, rows: &[u32]) -> usize {
+        #[cfg(test)]
+        if NO_PLANS.load(std::sync::atomic::Ordering::Relaxed) {
+            return 0;
+        }
+        if self.source.is_some() || self.score.is_some() {
+            return 0;
+        }
+        if self.plan.is_none() {
+            self.plan = Some(self.planned());
+        }
+        let Some(Some(plan)) = &self.plan else { return 0 };
+        let n = plan.add_all(&self.row, &self.vars, rows, |r| self.at.set(r));
+        #[cfg(test)]
+        PLANNED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
     /// (once for many rows, and apart from them)
     #[cold]
     #[inline(never)]

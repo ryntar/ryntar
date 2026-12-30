@@ -1142,13 +1142,31 @@ pub(super) fn collect_rows(
     let _wide = crate::painless::widened(crate::painless::WIDE);
     map.run(def, state, v, |map| {
         crate::api::guarded_reading(|| {
-            for (n, row) in docs.iter().enumerate() {
-                if n % 4096 == 0 {
+            let mut it = docs.iter();
+            let mut part = Vec::with_capacity(1024);
+            for n in 0.. {
+                part.clear();
+                part.extend(it.by_ref().take(1024));
+                if part.is_empty() {
+                    break;
+                }
+                if n % 4 == 0 {
                     crate::memgov::check_search("scripted_metric")?;
                 }
-                crate::util::paced(16);
-                map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
-                map.step()?;
+                let mut rows = &part[..];
+                while let Some(&row) = rows.first() {
+                    let did = map.many(rows);
+                    if did > 0 {
+                        crate::util::paced(16 * did);
+                        rows = &rows[did..];
+                        continue;
+                    }
+                    // (this one has no such way; the next may)
+                    crate::util::paced(16);
+                    map.go(row, scores.map_or(0.0, |s| s[row as usize]))?;
+                    map.step()?;
+                    rows = &rows[1..];
+                }
             }
             Ok(())
         })

@@ -445,6 +445,47 @@ pub struct Table<T> {
     came: Option<Came>,
     /// the keys of a [`Order::Sorted`] one in order, once somebody asked for them
     sorted: OnceCell<BTreeSet<Placed>>,
+    lately: Lately,
+}
+
+/// Some of the `Long`s that are in a large table: those somebody asked for last, each at a place of its own. The rows of one
+/// user mostly lie together, and to look a key up in a table of millions is a way to the memory.
+#[derive(Debug, Default)]
+struct Lately(Option<Box<[i64; Lately::LEN]>>);
+
+impl Clone for Lately {
+    /// (it comes again)
+    fn clone(&self) -> Self {
+        Lately(None)
+    }
+}
+
+impl Lately {
+    const LEN: usize = 1024;
+    /// How large a table has one. (Tests: small ones too.)
+    const LEAST: usize = if cfg!(test) { 4 } else { 8 * Lately::LEN };
+
+    #[inline]
+    fn place(n: i64) -> usize {
+        ((n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 54) as usize
+    }
+
+    #[inline]
+    fn has(&self, n: i64) -> bool {
+        self.0.as_ref().is_some_and(|l| l[Lately::place(n)] == n)
+    }
+
+    /// `n` is in the table.
+    #[inline]
+    fn put(&mut self, n: i64) {
+        let l = self.0.get_or_insert_with(|| {
+            // (what is written at a place where it does not belong is never found: 0 belongs to the first)
+            let mut l = Box::new([0; Lately::LEN]);
+            l[0] = 1;
+            l
+        });
+        l[Lately::place(n)] = n;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -481,6 +522,7 @@ impl<T> Table<T> {
             m: indexmap::IndexMap::default(),
             came: None,
             sorted: OnceCell::new(),
+            lately: Lately::default(),
         }
     }
 
@@ -509,8 +551,17 @@ impl<T> Table<T> {
         self.m.get(name)
     }
 
-    pub fn has_long(&self, n: i64) -> bool {
-        self.m.contains_key(&Long(n))
+    /// Whether the `Long` is a key. (Everything that takes keys out forgets what is known lately.)
+    #[inline]
+    pub fn has_long(&mut self, n: i64) -> bool {
+        if self.lately.has(n) {
+            return true;
+        }
+        let there = self.m.contains_key(&Long(n));
+        if there && self.m.len() >= Lately::LEAST {
+            self.lately.put(n);
+        }
+        there
     }
 
     #[inline]
@@ -595,6 +646,15 @@ impl<T> Table<T> {
         old
     }
 
+    /// Room for `n` keys that come one by one: an empty table is not made larger again and again.
+    pub fn reserve(&mut self, n: usize) -> EsResult<()> {
+        if self.is_empty() && n > 64 {
+            crate::memgov::check_room(n.saturating_mul(2 * std::mem::size_of::<(u64, Key, T)>()), "script")?;
+            self.m.reserve(n);
+        }
+        Ok(())
+    }
+
     /// Before the `n` keys of another map come: `HashMap.putAll` makes room for them at once.
     pub fn expect(&mut self, n: usize) {
         if let (Order::Hash(room), true) = (&mut self.order, n > 0) {
@@ -634,6 +694,7 @@ impl<T> Table<T> {
     pub fn remove(&mut self, k: &Key) -> Option<T> {
         let other = self.other_of(k).cloned();
         let (i, k, v) = self.m.swap_remove_full(other.as_ref().unwrap_or(k))?;
+        self.lately = Lately::default();
         if let Some(all) = self.sorted.get_mut() {
             all.remove(&Placed(k));
         }
@@ -655,6 +716,7 @@ impl<T> Table<T> {
 
     pub fn retain(&mut self, mut f: impl FnMut(&Key, &mut T) -> bool) {
         self.sorted.take();
+        self.lately = Lately::default();
         match self.came.take() {
             None => self.m.retain(f),
             Some(mut c) => {
@@ -672,6 +734,7 @@ impl<T> Table<T> {
 
     pub fn clear(&mut self) {
         self.m.clear();
+        self.lately = Lately::default();
         self.came = None;
         self.sorted.take();
     }
@@ -684,6 +747,7 @@ impl<T> Table<T> {
     pub fn drain(&mut self) -> impl Iterator<Item = (Key, T)> + '_ {
         self.came = None;
         self.sorted.take();
+        self.lately = Lately::default();
         self.m.drain(..)
     }
 
@@ -814,6 +878,36 @@ impl<T> FromIterator<(Key, T)> for Table<T> {
             m: it.into_iter().collect(),
             came: None,
             sorted: OnceCell::new(),
+            lately: Lately::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_known_lately_is_in_the_table() {
+        assert_ne!(Lately::place(1), 0);
+        let mut t: Table<()> = Table::hashed();
+        let ns = [0i64, 1, -1, i64::MIN, i64::MAX, 7, 8, 9];
+        assert!(ns.iter().all(|n| !t.has_long(*n)));
+        ns.iter().for_each(|n| assert!(t.insert(Key::Int(*n), ()).is_none()));
+        for _ in 0..2 {
+            assert!(ns.iter().all(|n| t.has_long(*n)));
+            assert!((10..5000).all(|n| !t.has_long(n)));
+        }
+        assert!(t.lately.has(7) && t.clone().has_long(7));
+        t.remove(&Key::Int(7));
+        assert!(!t.has_long(7) && t.has_long(8));
+        t.retain(|k, _| !matches!(k, Key::Int(8)));
+        assert!(!t.has_long(8) && t.has_long(0));
+        assert_eq!(t.drain().count(), 6);
+        assert!(!t.has_long(0));
+        ns.iter().for_each(|n| assert!(t.insert(Key::Int(*n), ()).is_none()));
+        assert!(t.has_long(9));
+        t.clear();
+        assert!(ns.iter().all(|n| !t.has_long(*n)));
     }
 }

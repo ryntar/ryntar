@@ -6,6 +6,7 @@
 //! is. A plan changes nothing, so it does not matter how far it came.
 use super::ir::{Conv, Op, Rel, St, Stk, Xk, N, X};
 use super::lib;
+use super::table::Table;
 use super::time::Time;
 use super::types::{Member, Prim, Ty};
 use super::{call, check_made, grown, types, Kind, Name, Program, LOOK, MADE, V};
@@ -223,6 +224,31 @@ impl Plan {
         }
     }
 
+    /// Adds what rows have in a field to a set, when that is all the script does: the set is looked for once. `go` goes to a
+    /// row. It ends at the row it has no answer for, and gives how many it did.
+    #[inline(never)]
+    pub fn add_all(&self, row: &impl Row, vars: &[(Name, V)], rows: &[u32], go: impl Fn(u32)) -> usize {
+        let Plan::Add(var, name, Node::First(field)) = self else {
+            return 0;
+        };
+        let V::Map(m) = &vars[*var].1 else { return 0 };
+        let m = m.borrow();
+        let Some(V::Set(s)) = m.get(name) else { return 0 };
+        if s.kind() != Kind::Usual {
+            return 0;
+        }
+        let Ok(mut s) = s.changing() else { return 0 };
+        let one = |r: &u32| {
+            go(*r);
+            // (a field without a value is an error of the interpreter's)
+            match row.first(*field)? {
+                P::Null => None,
+                v => put_in(&mut s, v),
+            }
+        };
+        rows.iter().map(one).take_while(Option::is_some).count()
+    }
+
     /// (apart from [`Plan::run`], which is a part of the loop over the rows)
     #[inline(never)]
     fn put<'a>(var: usize, name: &str, n: &'a Node, row: &'a impl Row, vars: &'a [(Name, V)]) -> Option<Plain<'a>> {
@@ -233,33 +259,45 @@ impl Plan {
     }
 }
 
+/// Adds a value to a set.
+#[inline]
+fn put_in(s: &mut Table<()>, v: Plain) -> Option<()> {
+    let key = match v {
+        P::Text(t) if s.get(t).is_some() => return Some(()),
+        P::Long(n) if s.has_long(n) => return Some(()),
+        v => v.value().key().ok()?,
+    };
+    // (a sorted one compares it with those there)
+    s.takes(&key, true).ok()?;
+    grown(s.len(), "set").ok()?;
+    s.insert(key, ());
+    looked()
+}
+
+/// (what a script makes is looked at now and then, as in a step of it)
+#[inline]
+fn looked() -> Option<()> {
+    let (_, all) = MADE.get();
+    if all > LOOK {
+        check_made().ok()?;
+    }
+    Some(())
+}
+
 /// Adds a value to a set or a list.
 #[inline]
 fn into<'a>(to: &V, v: Plain) -> Option<Plain<'a>> {
     match to {
         V::Set(s) if s.kind() == Kind::Usual => {
-            let mut s = s.changing().ok()?;
-            let key = match v {
-                P::Text(t) if s.get(t).is_some() => return Some(P::Null),
-                P::Long(n) if s.has_long(n) => return Some(P::Null),
-                v => v.value().key().ok()?,
-            };
-            // (a sorted one compares it with those there)
-            s.takes(&key, true).ok()?;
-            grown(s.len(), "set").ok()?;
-            s.insert(key, ());
+            put_in(&mut *s.changing().ok()?, v)?;
         }
         V::List(l) if l.kind() == Kind::Usual => {
             grown(l.borrow().len(), "list").ok()?;
             let v = v.value();
             l.putting(false, [&v]).ok()?.push(v);
+            looked()?;
         }
         _ => return None,
-    }
-    // (what a script makes is looked at now and then, as in a step of it)
-    let (_, all) = MADE.get();
-    if all > LOOK {
-        check_made().ok()?;
     }
     Some(P::Null)
 }

@@ -1626,13 +1626,14 @@ impl<'a> RunView<'a> {
         let (Some(lo), Some(hi)) = (out.min(), out.max()) else {
             return Ok(());
         };
-        if out.len() * 32 < self.len {
+        let c0 = self.find(lo >> 16);
+        let c1 = first_true(c0, self.nc, |c| self.ckey(c) > hi >> 16);
+        // (a container is put together in the time of about a hundred lookups: rows that lie close to each other are met there)
+        if out.len() * 32 < self.len && out.len() < 128 * (c1 - c0) as u64 {
             let kept = RoaringBitmap::from_sorted_iter(out.iter().filter(|&r| self.contains(r)));
             *out = kept.unwrap_or_default();
             return Ok(());
         }
-        let c0 = self.find(lo >> 16);
-        let c1 = first_true(c0, self.nc, |c| self.ckey(c) > hi >> 16);
         *out &= self.containers(c0, c1)?;
         Ok(())
     }

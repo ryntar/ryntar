@@ -1079,6 +1079,7 @@ fn on_set(run: &mut Run, this: &V, s: &Shared<Table<()>>, name: &str, a: &[V]) -
                     let o = o.borrow();
                     work_checked(o.len())?;
                     let mut s = s.changing()?;
+                    s.reserve(o.len())?;
                     for (k, _) in o.in_place_for(&s) {
                         grown(s.len(), "set")?;
                         s.takes(k, true)?;

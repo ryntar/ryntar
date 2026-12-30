@@ -1522,6 +1522,8 @@ fn scripts_at_the_edges_answer_as_elasticsearch_did() {
 /// Scripts of scores that are arithmetic over columns are computed for many rows at once, not run row by row.
 #[test]
 fn arithmetic_is_not_run_row_by_row() {
+    // (other tests switch the short ways off for a while)
+    let _alone = PLANS.lock().unwrap_or_else(|e| e.into_inner());
     let s = crate::oracle::server();
     good(
         &s,
