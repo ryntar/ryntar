@@ -2008,7 +2008,13 @@ impl Kv {
         }
         let mut c = match held.take() {
             Some(c) => c,
-            None => Ctx::new(self, self.db.lock_all(), now_ms()),
+            None => {
+                let lk = self.db.lock_all();
+                if let Some(e) = self.loading() {
+                    return (e, None);
+                }
+                Ctx::new(self, lk, now_ms())
+            }
         };
         c.client = o.client;
         c.v3 = false;

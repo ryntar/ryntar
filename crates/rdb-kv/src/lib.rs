@@ -18,6 +18,7 @@ pub mod glob;
 pub mod json;
 pub mod log;
 pub mod migrate;
+mod need;
 pub mod num;
 pub mod proxy;
 pub mod pubsub;
@@ -245,6 +246,31 @@ impl Drop for Replacing<'_> {
     }
 }
 
+thread_local! {
+    /// Whether this thread puts the keys of a snapshot in the place of those there are.
+    static RESTORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The keys of a snapshot take the place of those there are: until it is dropped nobody else has a command run, see
+/// [`Kv::loading`].
+struct Restoring<'a>(&'a Kv);
+
+impl<'a> Restoring<'a> {
+    /// There is one at a time ([`Kv::restores`]).
+    fn new(kv: &'a Kv) -> Self {
+        RESTORES.set(true);
+        kv.restoring.store(true, Ordering::SeqCst);
+        Restoring(kv)
+    }
+}
+
+impl Drop for Restoring<'_> {
+    fn drop(&mut self) {
+        self.0.restoring.store(false, Ordering::SeqCst);
+        RESTORES.set(false);
+    }
+}
+
 /// The right of a primary to take writes, given by the masters for some time.
 #[derive(Clone, Copy)]
 struct Lease {
@@ -324,6 +350,9 @@ pub struct Kv {
     pub(crate) import_at: AtomicI64,
     /// See [`Replacing`].
     replacing: AtomicBool,
+    /// See [`Restoring`]: whether there is one, and its turn.
+    restoring: AtomicBool,
+    restores: std::sync::Mutex<()>,
     /// Goes up when slots begin or end to move, or the owner of some changes.
     pub(crate) slots_gen: AtomicU64,
     /// About how many bytes the built documents of `FT.SEARCH` take.
@@ -555,6 +584,8 @@ impl Kv {
             imports: Default::default(),
             import_at: AtomicI64::new(0),
             replacing: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
+            restores: std::sync::Mutex::new(()),
             slots_gen: AtomicU64::new(0),
             ft_mem: AtomicUsize::new(0),
             sentinel_view: RwLock::new(None),
@@ -928,6 +959,9 @@ impl Kv {
             drop(lk);
             _built = None;
         };
+        if let Some(e) = self.loading().filter(|_| !o.loading) {
+            return refused(e);
+        }
         // (under the locks: a node that became a replica, or lost its lease, while the command waited for them
         // writes nothing)
         if spec.write() && !o.loading {
@@ -1053,6 +1087,14 @@ impl Kv {
         seq
     }
 
+    /// Refuses a command while the keys of a snapshot take the place of those there are, as Redis does: what it writes would
+    /// be in the way of theirs, and what it reads is neither the old keys nor the new ones. Asked under the locks: the old
+    /// keys go under all of them.
+    pub(crate) fn loading(&self) -> Option<Reply> {
+        (self.restoring.load(Ordering::SeqCst) && !RESTORES.get())
+            .then(|| Reply::err("LOADING ryntar is loading the dataset in memory"))
+    }
+
     /// Why this node takes no writes now, if it takes none.
     fn no_role(&self) -> Option<Reply> {
         self.no_writes().or_else(|| {
@@ -1082,6 +1124,10 @@ impl Kv {
         // (keys are evicted before the transaction: it holds every lock)
         let full = grows && self.make_room().is_err();
         let lk = self.db.lock_all();
+        if let Some(e) = self.loading() {
+            replies.extend((0..n).map(|_| e.clone()));
+            return (true, 0);
+        }
         let mut c = Ctx::new(self, lk, now_ms());
         c.client = o.client;
         c.v3 = o.v3;
@@ -1318,6 +1364,9 @@ impl Kv {
     /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
     /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than are attached.
     pub fn no_writes(&self) -> Option<Reply> {
+        if let Some(e) = self.loading() {
+            return Some(e);
+        }
         if let Some(e) = self.aof.as_ref().and_then(|a| a.refusal()) {
             return Some(e);
         }
@@ -1533,13 +1582,14 @@ impl Kv {
             all if all <= hot => all,
             _ => hot + n * log::COLD,
         };
-        let (mut need, mut stream) = (0usize, (Vec::new(), 0usize, 0usize));
+        let mut need = need::Need::default();
+        let (mut streams, mut stream) = (0usize, (Vec::new(), 0usize, 0usize));
         for path in paths {
             aof::records(path, &mut |r| {
                 if let [c, key, _, fields @ ..] = &r[..] {
                     if c == b"XADD" {
                         if stream.0 != *key {
-                            need += of_stream(stream.1, stream.2);
+                            streams += of_stream(stream.1, stream.2);
                             stream = (key.clone(), 0, 0);
                         }
                         stream.1 += fields.iter().map(|f| f.len() + 4).sum::<usize>();
@@ -1547,16 +1597,18 @@ impl Kv {
                         return Ok(());
                     }
                 }
-                need += heap_of(&r);
+                need.add(&r);
                 Ok(())
             })?;
         }
-        need += of_stream(stream.1, stream.2);
-        Ok(need.saturating_sub(self.used_memory()))
+        streams += of_stream(stream.1, stream.2);
+        Ok(need.all(streams).saturating_sub(self.used_memory()))
     }
 
     /// `restore` with the options of its commands (a replica loads its primary's keys as a journal is read).
     pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
+        // (a replica has its records of the primary only, one after the other)
+        let _turn = (!o.loading).then(|| self.restores.lock().unwrap_or_else(|p| p.into_inner()));
         // (whole and readable, before anything is thrown away)
         let need = match self.restore_needs(paths) {
             // (one of them is so long that it cannot be read beside the keys there are. A replica has no use for those: it
@@ -1567,13 +1619,23 @@ impl Kv {
             }
             r => r?,
         };
-        refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
+        let mut fits = refuse::fits(need);
+        if fits.is_err() && o.loading && self.used_memory() > 0 {
+            // (nor beside those that are here: what they take is more than what they count for)
+            self.give_up_copy();
+            let need = self.restore_needs(paths)?;
+            self.has_room(need);
+            fits = refuse::fits(need);
+        }
+        fits.map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))?;
         let _replacing = o.loading.then(|| Replacing::new(&self.replacing));
         if o.loading {
             // (while the keys are replaced this replica has no records of any history: should the primary go now, half of
             // them must not be taken for all of them)
             self.leave_history();
         }
+        // (the old keys are served until here)
+        let _restoring = (!o.loading).then(|| Restoring::new(self));
         let done = refuse::whole(|| refuse::accepted(|| self.replace_all(paths, o)));
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
         match &done {
@@ -2237,27 +2299,6 @@ pub fn oom() -> Reply {
 
 fn rdb_log(s: &str) {
     eprintln!("{s}");
-}
-
-/// About what the record of a dump takes as a value. (Of JSON each value has a place of its own, however short its text
-/// is.)
-fn heap_of(r: &[Bytes]) -> usize {
-    let bytes = |r: &[Bytes]| r.iter().map(Vec::len).sum::<usize>();
-    let [c, key, rest @ ..] = r else { return bytes(r) };
-    // (as `Value::mem` counts them: it is held against what the keys there are now take)
-    let values = match (c.as_slice(), rest) {
-        (b"SET", [v, ..]) => v.len(),
-        (b"RPUSH", v) => bytes(v) + 32 * v.len(),
-        (b"SADD", v) => bytes(v) + 40 * v.len(),
-        // (names and values, scores and members)
-        (b"HSET", v) => bytes(v) + 32 * v.len(),
-        (b"ZADD", v) => 2 * bytes(v) + 48 * v.len(),
-        (b"JSON.SET", [_, v]) => {
-            v.len() + 64 + 80 * v.iter().filter(|b| matches!(b, b',' | b'[' | b'{' | b':')).count()
-        }
-        (_, v) => bytes(v) + 64 * v.len(),
-    };
-    key.len() + 96 + 48 + values
 }
 
 /// Runs a command that the primary took. No limit applies to it, but there may be no memory for it here: then it is

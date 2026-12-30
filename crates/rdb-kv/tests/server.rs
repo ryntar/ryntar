@@ -2504,6 +2504,68 @@ fn a_restore_goes_on_past_the_memory_limit() {
     to.stop();
 }
 
+/// What clients write while the keys are replaced would be in the way of theirs: a group or an entry of a stream that is
+/// there already made an error, and with it all keys were lost.
+#[test]
+fn nobody_writes_while_a_snapshot_is_restored() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 0..20_000 {
+        c.send(&["XADD", "st", &format!("{}-1", i + 1), "f", "v"]);
+    }
+    (0..20_000).for_each(|_| drop(c.read()));
+    c.cmd(&["XGROUP", "CREATE", "st", "g", "0"]);
+    let d = tmpdir("restore-writes");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("dump");
+    let mut w = std::fs::File::create(&f).unwrap();
+    s.kv.dump().unwrap().write_to(&mut w).unwrap();
+    drop(w);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let refused = std::sync::atomic::AtomicUsize::new(0);
+    rdb_common::thread::scope(|t| {
+        let writes: [&[&[&str]]; 4] = [
+            &[&["XADD", "st", "*", "f", "new"]],
+            &[&["XGROUP", "CREATE", "st", "g", "0", "MKSTREAM"]],
+            &[&["EVAL", "return redis.call('XADD', KEYS[1], '*', 'f', 'new')", "1", "st"]],
+            &[&["MULTI"], &["XADD", "st", "*", "f", "new"], &["EXEC"]],
+        ];
+        for w in writes {
+            let (over, refused, addr) = (&over, &refused, s.addr);
+            t.spawn(move || {
+                let mut c = Cli::new(addr);
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    let last = w.iter().map(|x| c.cmd(x)).last();
+                    if format!("{last:?}").contains("LOADING") {
+                        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        // (two at a time: one waits for the other)
+        let all: Vec<_> = (0..2)
+            .map(|_| {
+                t.spawn(|| {
+                    (0..5)
+                        .map(|_| s.kv.restore(std::slice::from_ref(&f)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        for r in all.into_iter().flat_map(|r| r.unwrap()) {
+            assert_eq!(r.unwrap(), 1);
+        }
+    });
+    assert!(refused.into_inner() > 0);
+    // (and they write again)
+    assert!(matches!(c.cmd(&["XLEN", "st"]), V::I(n) if n >= 20_000));
+    assert_eq!(c.cmd(&["SET", "a", "1"]), V::S("OK".into()));
+    let _ = std::fs::remove_dir_all(&d);
+    s.stop();
+}
+
 /// The keys that go first may fill the queue of the indexes: the restore must not be refused for that, with the old keys
 /// gone.
 #[test]

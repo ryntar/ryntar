@@ -53,7 +53,8 @@ entries then go to disk. The files are a spill, not a record: the journal and sn
 
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
-snapshot, also when they take more than `--kv-maxmemory` (writes are then refused or keys evicted as usual). The keys
+snapshot, also when they take more than `--kv-maxmemory` (writes are then refused or keys evicted as usual). While they are replaced, commands
+of clients are answered with `-LOADING`, as Redis does while it loads: try again. The keys
 are kept under `kv/` in the repository with a checksum, which is checked before the present keys go.
 In a cluster the primary of every kv shard writes its keys when the files of the indices have been copied
 (each shard at one moment of its own). A snapshot waits up to 30 seconds for a shard without a primary and for slots

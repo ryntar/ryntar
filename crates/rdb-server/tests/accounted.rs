@@ -619,6 +619,11 @@ const REQUESTS: &[(&str, &str)] = &[
     ("PUT /_kv/k x", "PUT /_kv/_sink/s {\"stream\":\"st\",\"index\":\"i\"}"),
     ("", "PUT /_kv/_index/h {\"prefix\":\"«4000^x»\"}"),
     ("", "POST /_kv/_command [\"MSET\",«N*\"k#\",\"v\"»]"),
+    // (the keys of a snapshot in the place of those there are, beside the sinks of the cases before)
+    (
+        "POST /_kv/_command [\"ZADD\",\"z\",«N*#,\"m#\"»];POST /_kv/_command [\"HSET\",\"h\",«N*\"f#\",\"v#\"»];PUT /_snapshot/r {\"type\":\"fs\",\"settings\":{\"location\":\"REPO\"}};PUT /_snapshot/r/s?wait_for_completion=true",
+        "POST /_snapshot/r/s/_restore?wait_for_completion=true {\"include_global_state\":true}",
+    ),
     ("", "POST /_mcp [{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"code\":\"return redis('SET','a','b')\"}}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"«4000000^m»\"}]"),
 ];
 
@@ -691,6 +696,7 @@ fn run_requests(cluster: bool) {
     let server = Server::builder(Config {
         http_addr: addr,
         data_dir: dir.join("data"),
+        path_repo: vec![dir.display().to_string()],
         cluster_secret: cluster.then(|| "a secret of this test only".into()),
         cluster: cluster.then_some(alone),
         // (in a cluster nobody is there to take its shards; one server waits only for what still works)
@@ -718,7 +724,8 @@ fn run_requests(cluster: bool) {
         ask(at, "DELETE /_ingest/pipeline/p");
         ask(at, "DELETE /_enrich/policy/p");
         for r in before.split(';').filter(|r| !r.is_empty()) {
-            let (status, said) = ask(at, if r == "DOCS" { DOCS } else { r });
+            let r = r.replace("REPO", &dir.join("repo").display().to_string());
+            let (status, said) = ask(at, if r == "DOCS" { DOCS } else { &r });
             assert!(status < 300, "{r:.100}: {status} {said}");
         }
         eprintln!("CASE {request}");
