@@ -215,6 +215,27 @@ enum Bad {
 
 type Parsed<T> = Result<T, Bad>;
 
+/// A tree and how many levels it has: whoever goes over it does so by recursion. What stands in parentheses and what
+/// `and` and `or` make of a list add up, so that a bound of either alone is none.
+struct High(Tree, usize);
+
+impl High {
+    fn leaf(t: Tree) -> Parsed<High> {
+        Ok(High(t, 0))
+    }
+    /// `t` over trees of which the highest has `below` levels.
+    fn over(t: Tree, below: usize) -> Parsed<High> {
+        match below < MAX_DEPTH {
+            true => Ok(High(t, below + 1)),
+            false => Err(Bad::Deep),
+        }
+    }
+    fn join(and: bool, all: Vec<High>) -> Parsed<High> {
+        let below = all.iter().map(|t| t.1).max().unwrap_or(0);
+        High::over(Tree::Join(and, all.into_iter().map(|t| t.0).collect()), below)
+    }
+}
+
 impl Parser<'_> {
     fn peek(&self, n: usize) -> Option<&Tok> {
         self.toks.get(self.at + n).map(|t| &t.0)
@@ -248,7 +269,7 @@ impl Parser<'_> {
     }
 
     /// Conditions with `and` and `or` between them. `nested`: about a nested object, where each names its field.
-    fn query(&mut self, nested: bool) -> Parsed<Tree> {
+    fn query(&mut self, nested: bool) -> Parsed<High> {
         let mut all = vec![self.simple(nested)?];
         let mut ops = Vec::new();
         while let Some(and) = self.joins(0) {
@@ -259,7 +280,6 @@ impl Parser<'_> {
         }
         // from right to left, as few levels as there can be
         let mut right = all.pop().map_or_else(|| self.bad(), Ok)?;
-        let mut level = 0;
         while let (Some(and), Some(_)) = (ops.pop(), all.last()) {
             let mut list = vec![right];
             list.extend(all.pop());
@@ -268,19 +288,16 @@ impl Parser<'_> {
                 list.extend(all.pop());
             }
             list.reverse();
-            right = Tree::Join(and, list);
-            level += 1;
-            if level > MAX_DEPTH {
-                return Err(Bad::Deep);
-            }
+            right = High::join(and, list)?;
         }
         Ok(right)
     }
 
-    fn simple(&mut self, nested: bool) -> Parsed<Tree> {
+    fn simple(&mut self, nested: bool) -> Parsed<High> {
         if let (Some(Tok::Word(Word::Not, _)), false) = (self.peek(0), self.closes(1)) {
             self.at += 1;
-            return Ok(Tree::Not(Box::new(self.deeper(|p| p.simple(nested))?)));
+            let High(q, below) = self.deeper(|p| p.simple(nested))?;
+            return High::over(Tree::Not(Box::new(q)), below);
         }
         if self.sign('(') {
             let q = self.deeper(|p| p.query(nested))?;
@@ -314,7 +331,7 @@ impl Parser<'_> {
                     Some(Tok::Plain(_)) => self.words(None).text,
                     _ => return self.bad(),
                 };
-                Ok(Tree::Range(name, op, v))
+                High::leaf(Tree::Range(name, op, v))
             }
             (Some(name), Some(Tok::Sign(':'))) => {
                 self.at += 2;
@@ -322,21 +339,21 @@ impl Parser<'_> {
                     if name.pattern {
                         return self.bad();
                     }
-                    let q = self.deeper(|p| p.query(true))?;
+                    let High(q, below) = self.deeper(|p| p.query(true))?;
                     return match self.sign('}') {
-                        true => Ok(Tree::Nested(name.text, Box::new(q))),
+                        true => High::over(Tree::Nested(name.text, Box::new(q)), below),
                         false => self.bad(),
                     };
                 }
                 match self.value(Some(&name))? {
-                    Tree::Exists(_) if every(&name) => Ok(Tree::All),
+                    High(Tree::Exists(_), _) if every(&name) => High::leaf(Tree::All),
                     q => Ok(q),
                 }
             }
             (name, _) => match name.is_some_and(|n| every(&n)) && !matches!(self.peek(1), Some(Tok::Plain(_))) {
                 true => {
                     self.at += 1;
-                    Ok(Tree::All)
+                    High::leaf(Tree::All)
                 }
                 false if nested => self.bad(),
                 false => self.value(None),
@@ -364,7 +381,7 @@ impl Parser<'_> {
     }
 
     /// What a field is asked for, or all of them are.
-    fn value(&mut self, name: Option<&Name>) -> Parsed<Tree> {
+    fn value(&mut self, name: Option<&Name>) -> Parsed<High> {
         let is = |v: Value| match name {
             Some(n) if !v.quoted && !v.stars.is_empty() && v.stars.len() == v.text.len() => Tree::Exists(n.clone()),
             n => Tree::Is(n.cloned(), v),
@@ -377,7 +394,7 @@ impl Parser<'_> {
             Some(Tok::Quoted(s)) => {
                 let text = s.clone();
                 self.at += 1;
-                Ok(is(Value {
+                High::leaf(is(Value {
                     text,
                     quoted: true,
                     stars: vec![],
@@ -385,7 +402,8 @@ impl Parser<'_> {
             }
             Some(Tok::Word(Word::Not, _)) if !self.closes(1) => {
                 self.at += 1;
-                Ok(Tree::Not(Box::new(self.deeper(|p| p.value(name))?)))
+                let High(q, below) = self.deeper(|p| p.value(name))?;
+                High::over(Tree::Not(Box::new(q)), below)
             }
             Some(Tok::Word(w, s)) => {
                 // (a word of the language where it can join nothing is a word like others)
@@ -394,21 +412,21 @@ impl Parser<'_> {
                 if w != Word::Not {
                     if let Some(Tok::Plain(_)) = self.peek(0) {
                         let v = self.words(Some(text));
-                        return Ok(is(self.trailing(v)));
+                        return High::leaf(is(self.trailing(v)));
                     }
                     if matches!(self.peek(0), Some(Tok::Word(..))) && self.closes(1) {
                         text = format!("{text} {}", word(self.peek(0)));
                         self.at += 1;
                     }
                 }
-                Ok(is(Value {
+                High::leaf(is(Value {
                     text,
                     ..Value::default()
                 }))
             }
             Some(Tok::Plain(_)) => {
                 let v = self.words(None);
-                Ok(is(self.trailing(v)))
+                High::leaf(is(self.trailing(v)))
             }
             Some(Tok::Sign('(')) if name.is_some() => {
                 self.at += 1;
@@ -437,26 +455,20 @@ impl Parser<'_> {
     }
 
     /// The values in the parentheses of a field.
-    fn values(&mut self, name: Option<&Name>) -> Parsed<Tree> {
+    fn values(&mut self, name: Option<&Name>) -> Parsed<High> {
         let mut left = self.value(name)?;
         let mut last = None;
-        let mut level = 0;
         while let Some(and) = self.joins(0) {
             crate::util::paced(1);
             self.at += 1;
             let right = self.value(name)?;
             left = match left {
-                Tree::Join(_, mut list) if last == Some(and) => {
-                    list.push(right);
-                    Tree::Join(and, list)
+                High(Tree::Join(_, mut list), levels) if last == Some(and) => {
+                    let below = right.1.max(levels - 1);
+                    list.push(right.0);
+                    High::over(Tree::Join(and, list), below)?
                 }
-                left => {
-                    level += 1;
-                    if level > MAX_DEPTH {
-                        return Err(Bad::Deep);
-                    }
-                    Tree::Join(and, vec![left, right])
-                }
+                left => High::join(and, vec![left, right])?,
             };
             last = Some(and);
         }
@@ -500,7 +512,7 @@ fn tree_of(text: &str) -> EsResult<Tree> {
         end: text.len(),
     };
     let all = p.query(false).and_then(|q| match p.at == toks.len() {
-        true => Ok(q),
+        true => Ok(q.0),
         false => p.bad(),
     });
     all.map_err(|e| match e {
@@ -888,6 +900,10 @@ mod tests {
             "a:{".repeat(100_000),
             "a:b and c:d or ".repeat(100_000) + "a:b",
             "a:(".to_string() + &"b and c or ".repeat(100_000) + "d)",
+            // (each bracket, and each run of `and` and `or`, is within the bound)
+            format!("({}", "* and * or ".repeat(60)).repeat(120) + "*" + &")".repeat(120),
+            "a:".to_string() + &format!("({}", "b and c or ".repeat(60)).repeat(120) + "d" + &")".repeat(120),
+            format!("n:{{{}", "a:b and c:d or ".repeat(60)).repeat(120) + "a:b" + &"}".repeat(120),
         ] {
             assert!(tree_of(&deep).unwrap_err().reason.contains("nested depth"));
         }
