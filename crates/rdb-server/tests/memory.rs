@@ -6238,8 +6238,12 @@ fn attacked(name: &str, nodes: usize) {
     let dir = std::env::temp_dir().join(format!("ryntar-memory-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("store")).expect("a directory");
-    let free = [0; 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"));
-    let ports = free.map(|l| l.local_addr().expect("address").port());
+    // (not from the range out of which the system numbers outgoing connections: such a port may be taken by
+    // any connection between this check and the start of the node)
+    let mut free = (0..22_528u32)
+        .map(|n| (10_240 + std::process::id().wrapping_mul(97).wrapping_add(n) % 22_528) as u16)
+        .filter(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok());
+    let ports = [0; 2].map(|_| free.next().expect("a free port"));
     little_memory();
     let start = || {
         let config = match nodes {

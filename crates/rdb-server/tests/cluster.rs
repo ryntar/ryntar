@@ -49,20 +49,19 @@ impl Drop for Cluster {
 /// Ports nobody listens on. A port that was given to a test is not given to another one: the system may name it again
 /// before the node that is to have it has started.
 fn free_ports(n: usize) -> Vec<u16> {
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
-    // (all are bound at once, so that they differ)
-    let (mut held, mut ports) = (Vec::new(), Vec::new());
-    while ports.len() < n {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let port = l.local_addr().expect("address").port();
-        held.push(l);
-        if !given.contains(&port) {
-            given.push(port);
-            ports.push(port);
-        }
-    }
-    ports
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    // (not from the range out of which the system numbers outgoing connections: such a port may be taken
+    // by any connection between this check and the start of the node)
+    const FIRST: u32 = 10_240;
+    const PORTS: u32 = 32_768 - FIRST;
+    let first = std::process::id().wrapping_mul(97);
+    let free = |port: &u16| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok();
+    (0..PORTS)
+        .map(|_| (FIRST + first.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS) as u16)
+        .filter(free)
+        .take(n)
+        .collect()
 }
 
 impl Cluster {
