@@ -3,7 +3,7 @@ name: release
 # A merge into main is a release: develop and pull requests have ci.yml, which releases nothing.
 #
 #   1. plan     the version of Cargo.toml. When its tag is there already, nothing else runs.
-#   2. tests    format, clippy and all tests; beside them the image and the programs are built, for both processors.
+#   2. tests    format, clippy, all tests and the attacks on the memory; beside them the image and the programs are built, for both processors.
 #   3. publish  only when all of it passed: Docker Hub (:X.Y.Z, :X.Y, :latest), then the tag and the GitHub release.
 #
 # Before the merge: set the version in Cargo.toml and in the Helm chart, and write docs/releases/X.Y.Z.md.
@@ -75,10 +75,15 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           CARGO_BUILD_JOBS: 1
-      # (the attacks on the memory take hours here: the whole set runs before a release, see docs/memory.md)
+      # (the attacks on the memory are the job after this one)
       - run: cargo test --locked --workspace --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: 1
+
+  memory:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    uses: ./.github/workflows/memory.yml
 
   build:
     needs: plan
@@ -136,7 +141,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [plan, test, build]
+    needs: [plan, test, memory, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write # the tag and the release

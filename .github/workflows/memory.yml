@@ -2,7 +2,7 @@ name: memory
 
 # The attacks on the memory (crates/rdb-server/tests/memory.rs), all of them, in twelve parts at the same time: a server, a node and
 # a cluster of two, each in four parts on machines of their own. On one machine they take two and a half hours.
-# By hand (`gh workflow run memory --ref BRANCH`), before a release, and once a week from ci.yml.
+# A release needs them (release.yml); also once a week from ci.yml, and by hand (`gh workflow run memory --ref BRANCH`).
 on:
   workflow_dispatch:
   workflow_call:
