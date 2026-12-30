@@ -299,3 +299,27 @@ fn the_best_documents_are_found_whatever_the_options() {
         }
     }
 }
+
+/// The first segment of an index has no such objects: the score of the others is told of nevertheless.
+#[test]
+fn nested_objects_have_their_score_beside_segments_without_any() {
+    let s = server();
+    let of = json!({"mappings": {"properties": {"a": {"type": "nested"}, "t": {"type": "text"}}}});
+    good(&s, "PUT /p", &of.to_string());
+    for (i, d) in [json!({"t": "x"}), json!({"a": [{"n": 1}]}), json!({"a": {"n": 2}})]
+        .iter()
+        .enumerate()
+    {
+        good(&s, &format!("PUT /p/_doc/{i}?refresh=true"), &d.to_string());
+    }
+    let nested = |q: J| json!({"nested": {"path": "a", "query": q}});
+    let every = nested(json!({"match_all": {}}));
+    scored(&s, every.clone(), &[("1", 1.0), ("2", 1.0)]);
+    scored(
+        &s,
+        nested(json!({"range": {"a.n": {"gt": 1, "boost": 3}}})),
+        &[("2", 3.0)],
+    );
+    let both = json!({"bool": {"must": [every, {"match_all": {}}]}});
+    scored(&s, both, &[("1", 2.0), ("2", 2.0)]);
+}
