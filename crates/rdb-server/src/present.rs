@@ -2,7 +2,7 @@
 //! of the field.
 
 use crate::error::{EsError, EsResult};
-use crate::mapping::{FType, FieldDef, Mapping};
+use crate::mapping::{FType, FieldDef, Given, Mapping};
 use serde_json::{json, Map, Value as J};
 
 /// What the values of a document are read with.
@@ -264,7 +264,12 @@ pub fn of_raw<'v>(
         return at.into_iter().map(text).collect();
     }
     if matches!(f.ty, FType::GeoPoint) {
-        let points = raw.into_iter().flat_map(|v| points_of(f, v));
+        // (the point a null stands for is in the index only)
+        let given = raw.into_iter().flat_map(|v| match v {
+            J::Array(a) if a.iter().any(J::is_null) => a.iter().filter(|x| !x.is_null()).collect(),
+            v => vec![v],
+        });
+        let points = given.flat_map(|v| points_of(f, v));
         let shape = |(lat, lon): (f64, f64)| json!({"coordinates": [lon, lat], "type": "Point"});
         return points.filter_map(|p| printed(&shape(p), format)).collect();
     }
@@ -330,6 +335,10 @@ fn numbers(vals: Vec<J>, format: Option<&str>) -> Vec<J> {
 /// A value of `_source` as the type of the field presents it; none for one that does not parse (it was ignored, as a
 /// malformed value is).
 pub fn value(f: &FieldDef, v: &J, format: Option<&str>, doc_values: bool) -> Option<J> {
+    if v.is_object() && f.given != Given::Value && (f.ty.is_text() || matches!(f.ty, FType::Keyword { .. })) {
+        // (the field above takes objects; what this one has of it is shown as Java prints it)
+        return value(f, &J::String(crate::mapcheck::java(v)), format, doc_values);
+    }
     Some(match &f.ty {
         FType::Keyword { .. } => {
             let s = match v {
@@ -818,6 +827,36 @@ fn flattened_shown(f: &FieldDef, v: &J) -> Option<J> {
     (!shown.is_empty()).then_some(J::Object(shown))
 }
 
+/// The values of a flattened field of a nested object, or of a key of it, whose objects are `raw`.
+pub(crate) fn flattened_values(root: &FieldDef, f: &FieldDef, raw: Vec<&J>) -> Vec<J> {
+    if !f.hidden {
+        return raw.into_iter().filter_map(|v| flattened_shown(root, v)).collect();
+    }
+    let key = f
+        .path
+        .strip_prefix(root.path.as_str())
+        .and_then(|k| k.strip_prefix('.'));
+    let mut found = Vec::new();
+    if let Some(key) = key {
+        raw.into_iter()
+            .for_each(|v| crate::hitfields::source_values(v, key, &mut found));
+    }
+    found.into_iter().filter(|v| !v.is_null()).cloned().collect()
+}
+
+/// The `binary` fields inside nested objects, whose `fields` are grouped with the others there.
+pub(crate) fn nested_binaries(mapping: &Mapping) -> Vec<FieldDef> {
+    let paths = mapping.declared.keys().filter(|p| mapping.is_binary(p));
+    let made = paths.filter_map(|p| {
+        let nested = mapping.nested_chain(p).last()?.to_string();
+        let ty = FType::Keyword { ignore_above: None };
+        let mut f = FieldDef::computed(p.clone(), ty, 0);
+        f.nested = Some(nested);
+        Some(f)
+    });
+    made.collect()
+}
+
 /// The values of the fields that are no fields of the index (`binary`, `flattened`) at a requested name.
 pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &mut Map<String, J>) -> EsResult<()> {
     fn leaves(v: &J, out: &mut Vec<String>) {
@@ -831,10 +870,14 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
     }
     let by_pattern = pattern.contains('*');
     let typ = |path: &String| mapping.declared.get(path)?.get("type")?.as_str();
-    let binary = mapping.declared.keys().filter(|p| typ(p) == Some("binary"));
+    let grouped = |p: &str| !doc_values && !mapping.nested_chain(p).is_empty();
+    let binary = mapping
+        .declared
+        .keys()
+        .filter(|p| typ(p) == Some("binary") && !grouped(p));
     let flattened = mapping.flattened.iter().filter(|p| {
         let known = mapping.get(p).is_some_and(|f| flattened_root(mapping, f).is_some());
-        !known && typ(p).is_none_or(|t| t == "flattened")
+        !known && typ(p).is_none_or(|t| t == "flattened") && !grouped(p)
     });
     for path in mapping.flattened.iter() {
         let Some(f) = mapping.get(path).filter(|f| flattened_root(mapping, f).is_some()) else {
@@ -845,6 +888,9 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
             .and_then(|k| k.strip_prefix('.'))
             .filter(|_| !by_pattern);
         if key.is_none() && path != pattern && !(by_pattern && crate::util::named(pattern, path)) {
+            continue;
+        }
+        if grouped(path) {
             continue;
         }
         if doc_values && crate::ip::disabled(f, "doc_values") {

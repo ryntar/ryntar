@@ -1478,11 +1478,15 @@ pub(crate) fn check_sorts(ctx: &ShardCtx<'_>, specs: &[SortSpec]) -> EsResult<()
                 _ if f.ty.is_text() && !crate::fielddata::enabled(f) => return Err(crate::fielddata::disabled(f, ctx)),
                 FType::Range(_) => return Err(crate::ranges::no_sort(name)),
                 FType::DenseVector(_) => return Err(crate::vectors::no_sort(name)),
-                FType::GeoShape => {
+                FType::GeoShape | FType::GeoPoint => {
                     crate::fielddata::check_doc_values(ctx.mapping, f)?;
-                    return Err(EsError::illegal(
-                        "can't sort on geo_shape field without using specific sorting feature, like geo_distance",
-                    ));
+                    let what = match f.ty {
+                        FType::GeoPoint => "geo_point or point",
+                        _ => "geo_shape",
+                    };
+                    return Err(EsError::illegal(format!(
+                        "can't sort on {what} field without using specific sorting feature, like geo_distance"
+                    )));
                 }
                 _ => crate::fielddata::check_doc_values(ctx.mapping, f)?,
             }

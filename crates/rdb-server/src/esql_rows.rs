@@ -189,9 +189,19 @@ fn plain_of(m: &Mapping, name: &str, ty: Ty, segs: &ShardSnapshot) -> From {
     let written = From::Written(
         ty,
         (seen_by_index(m, name, ty) && !(ty == Ty::Flattened && f.longest() < usize::MAX)).then(|| {
-            Box::new(Q::Exists {
-                field: name.to_string(),
+            let exists = |field: &str| Q::Exists {
+                field: field.to_string(),
                 boost: 1.0,
+            };
+            // (a keyword under a text has the value that stands for a null, too)
+            let under = keyword_under(m, f).filter(|_| ty == Ty::Text);
+            Box::new(match under {
+                Some((k, _)) => Q::DisMax {
+                    queries: vec![exists(name), exists(&k.path)],
+                    tie: 0.0,
+                    boost: 1.0,
+                },
+                None => exists(name),
             })
         }),
     );

@@ -155,11 +155,14 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   `index: false` finds nothing where ES fails the request;
 * an object given to a field that takes none is refused as in ES (up to 1.5.2 `date_nanos`, `token_count`, `rank_feature`
   and `version` fields got fields below them), and so is an object or a point given as an array to a field with `copy_to`.
-  Refused where ES takes them: `properties` of a `flattened` field, `store`, `doc_values`, `copy_to` and `fields` of a `binary`
-  one, `fields` of `geo_point`, `geo_shape`, `shape`, `histogram`, `rank_features`, `sparse_vector` and `dense_vector`, `copy_to`
+  Refused where ES takes them: `properties` of a `flattened` field, `store`, `doc_values` and `copy_to` of a `binary`
+  one, `fields` of `rank_features`, `copy_to`
   of vectors, `doc_values: true` of `match_only_text`, the types `point`, `counted_keyword`, `aggregate_metric_double` and
   `passthrough`, a `locale` other than of English words with a format that writes words, and an
   `unsigned_long` above 9223372036854775807;
+* the fields within a `geo_point` get its geohash of 12 letters, those within a `binary` field its text, and those within
+  shapes, vectors and histograms nothing, as in ES. Points and shapes are neither sorted nor the key of a bucket (up to 1.5.2
+  a sort and aggregations took their latitude), and `exists` of a field does not look at the fields within it;
 * stored with the precision of a wider type: `unsigned_long` (as a signed 64-bit integer) and `date_nanos` (as
   milliseconds: two dates of one millisecond are equal in a sort). Sort values are printed in nanoseconds, and
   `search_after` takes them back;
@@ -572,7 +575,7 @@ Differences from Elasticsearch:
 * **cluster mode**: the `knn` section of a search works (each clause finds its `k` nearest documents over all
   shards first); only `profile` with it is refused; the dimensions a first document gives a field without `dims` are recorded per node and not
   published in the cluster mapping;
-* not supported (refused): `element_type: bfloat16`, `fields` and `copy_to` on a vector field,
+* not supported (refused): `element_type: bfloat16`, `copy_to` on a vector field,
   `query_vector_builder`, the retrievers `linear`, `pinned`, `rule`,
   `diversify` and `text_similarity_reranker` (the last needs a model), `inner_hits` of a `knn` section in cluster mode, loops over `vectorValue` and the other methods of
   `doc['f']` in scripts, a change of `index_options` by a mapping update (ES allows some), `profile` has no
@@ -1054,8 +1057,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
 
 * `_sql`: a chain of more than 1,000 operators, `MIN` / `MAX` of a text or keyword and `SELECT` without `FROM` are
   refused; there are no cursors (`fetch_size` above the rows there are is taken); `date_nanos` have milliseconds.
-* `fields`: values that `copy_to` brings from several fields may come in another order; geometries and ranges inside
-  nested objects are not presented; `docvalue_fields: ["*"]` leaves out the fields without doc values.
+* `fields`: values that `copy_to` brings from several fields may come in another order; `docvalue_fields: ["*"]` leaves out the fields without doc values.
 * `_termvectors`: text fields only; `filter` and `per_field_analyzer` are refused; the statistics are those of the
   index (Elasticsearch: of one shard) and left out for an alias with a filter.
 * `_validate/query`: errors are given as `type: reason`; `all_shards` is not looked at.

@@ -1119,3 +1119,176 @@ fn old_templates_can_be_put_right_one_by_one() {
     assert!(old.check(Kind::Component, "c", &c).is_err());
     assert!(old.check(Kind::Index, "t", &t).is_err());
 }
+
+/// The fields within a `binary` field have its text, those within a `geo_point` the geohash, and those within shapes, vectors
+/// and histograms nothing, as in Elasticsearch (asked of 9.5.7).
+#[test]
+fn fields_within_points_binaries_and_shapes() {
+    let s = S::new();
+    let subs = json!({"k": {"type": "keyword"}, "t": {"type": "text"}});
+    let of = |ty: &str| json!({"type": ty, "fields": subs});
+    let mut g = of("geo_point");
+    g["null_value"] = json!("5,6");
+    g["fields"]["p"] = json!({"type": "geo_point"});
+    let mut v = of("dense_vector");
+    v["dims"] = json!(2);
+    let fields = json!({"b": of("binary"), "g": g, "s": of("geo_shape"), "h": of("histogram"), "sp": of("sparse_vector"), "v": v,
+        "fl": {"type": "flattened"}, "r": {"type": "integer_range"}});
+    let mut properties = fields.clone();
+    properties["n"] = json!({"type": "nested", "properties": fields});
+    let made = json!({"mappings": {"dynamic_templates": [{"d": {"match": "d*", "mapping": of("binary")}}], "properties": properties}});
+    s.ok("PUT", "/t", made);
+    let doc = json!({"b": "c29tZQ==", "g": [[2, 1], null], "s": "POINT(1 2)", "h": {"values": [1], "counts": [2]}, "sp": {"a": 1},
+        "v": [1, 2], "fl": {"a": "x"}, "r": {"gte": 1, "lt": 5}, "d1": "YQ=="});
+    let mut whole = doc.clone();
+    whole["n"] = json!([doc.clone(), {"g": {"lat": 12.5, "lon": 30.25}}]);
+    whole["n"][0].as_object_mut().unwrap().remove("d1");
+    s.ok("PUT", "/t/_doc/1?refresh=true", whole);
+    s.ok(
+        "PUT",
+        "/t/_doc/2?refresh=true",
+        json!({"g": null, "b": ["YQ==", "Yg=="]}),
+    );
+
+    let shown = s.ok("GET", "/t/_mapping", json!({}));
+    let shown = &shown["t"]["mappings"]["properties"];
+    assert_eq!(shown["b"], of("binary"));
+    assert_eq!(shown["d1"], of("binary"));
+    assert_eq!(shown["n"]["properties"]["s"]["fields"], subs);
+
+    let ids = |q: J| -> Vec<String> {
+        let r = s.ok("POST", "/t/_search", json!({"query": q, "sort": "_doc"}));
+        let hits = r["hits"]["hits"].as_array().unwrap().iter();
+        hits.map(|h| h["_id"].as_str().unwrap().to_string()).collect()
+    };
+    let nested = |q: J| json!({"nested": {"path": "n", "query": q}});
+    // (from the documents as they came, and from the segment that is made of both)
+    for merged in [false, true] {
+        if merged {
+            s.ok("POST", "/t/_forcemerge?max_num_segments=1", json!({}));
+        }
+        for (field, word, want) in [
+            ("b.k", "c29tZQ==", vec!["1"]),
+            ("b.t", "yg", vec!["2"]),
+            ("d1.k", "YQ==", vec!["1"]),
+            ("g.k", "s01mtw037ms0", vec!["1"]),
+            ("g.k", "s02equ04ven0", vec![]),
+            ("g.t", "s01mtw037ms0", vec!["1"]),
+        ] {
+            assert_eq!(ids(json!({"match": {field: word}})), want, "{field} {word} {merged}");
+        }
+        assert_eq!(ids(json!({"exists": {"field": "g.t"}})), ["1", "2"], "{merged}");
+        assert_eq!(ids(json!({"exists": {"field": "g.k"}})), ["1", "2"], "{merged}");
+        // (a field that has nothing in the index is not there because of the fields within it)
+        assert_eq!(ids(json!({"exists": {"field": "b"}})), [""; 0], "{merged}");
+        assert_eq!(
+            ids(json!({"geo_distance": {"distance": "1m", "g.p": "5,6"}})),
+            ["1", "2"],
+            "{merged}"
+        );
+        for f in ["s", "h", "sp", "v"] {
+            for sub in ["k", "t"] {
+                let there = json!({"exists": {"field": format!("{f}.{sub}")}});
+                assert_eq!(ids(there), [""; 0], "{f}.{sub} {merged}");
+            }
+        }
+        for (field, word) in [
+            ("n.b.k", "c29tZQ=="),
+            ("n.g.k", "sdjx07e3u0fu"),
+            ("n.g.t", "sdjx07e3u0fu"),
+        ] {
+            assert_eq!(ids(nested(json!({"match": {field: word}}))), ["1"], "{field} {merged}");
+        }
+    }
+
+    let fields = |f: J| {
+        let r = s.ok(
+            "POST",
+            "/t/_search",
+            json!({"_source": false, "sort": "_doc", "fields": f}),
+        );
+        r["hits"]["hits"][0]["fields"].clone()
+    };
+    let point = |lon: f64, lat: f64| json!([{"coordinates": [lon, lat], "type": "Point"}]);
+    assert_eq!(fields(json!(["g"])), json!({"g": point(2.0, 1.0)}));
+    let of_nested = json!({"n": [
+        {"b": ["c29tZQ=="], "b.k": ["c29tZQ=="], "g": point(2.0, 1.0), "g.k": ["2", "1"], "s": point(1.0, 2.0),
+            "r": [{"gte": 1, "lt": 5}], "fl": [{"a": "x"}]},
+        {"g": point(30.25, 12.5), "g.k": ["{lat=12.5, lon=30.25}"]}]});
+    let asked = json!(["n.b", "n.b.k", "n.g", "n.g.k", "n.s", "n.r", "n.fl"]);
+    assert_eq!(fields(asked), of_nested);
+    assert_eq!(fields(json!(["n.fl.a"])), json!({"n": [{"fl.a": ["x"]}]}));
+}
+
+/// Points and shapes have no order and are the key of nothing: up to 1.5.2 their latitudes were taken.
+#[test]
+fn points_are_neither_sorted_nor_keys() {
+    let s = S::new();
+    let fields = json!({"g": {"type": "geo_point"}, "s": {"type": "geo_shape"}});
+    s.ok("PUT", "/t", json!({"mappings": {"properties": fields}}));
+    s.ok("PUT", "/t/_doc/1?refresh=true", json!({"g": "1,2", "s": "POINT(1 2)"}));
+    for (f, ty) in [("g", "geo_point"), ("s", "geo_shape")] {
+        let source = json!([{"x": {"terms": {"field": f}}}]);
+        for (name, agg) in [
+            ("terms", json!({"terms": {"field": f}})),
+            ("max", json!({"max": {"field": f}})),
+            ("stats", json!({"stats": {"field": f}})),
+            ("boxplot", json!({"boxplot": {"field": f}})),
+            ("histogram", json!({"histogram": {"field": f, "interval": 1}})),
+            ("terms", json!({"composite": {"sources": source}})),
+            (
+                "multi_terms",
+                json!({"multi_terms": {"terms": [{"field": f}, {"field": f}]}}),
+            ),
+        ] {
+            let body = json!({"size": 0, "aggs": {"x": agg}}).to_string();
+            let (status, answer) = s.call("POST", "/t/_search", &body);
+            let why = format!("Field [{f}] of type [{ty}] is not supported for aggregation [{name}]");
+            assert!(status == 400 && answer.to_string().contains(&why), "{body}: {answer}");
+        }
+        let (status, answer) = s.call("POST", "/t/_search", &json!({"sort": [f]}).to_string());
+        assert!(
+            status == 400 && answer.to_string().contains("can't sort on geo_"),
+            "{answer}"
+        );
+    }
+    let counts = json!({"size": 0, "aggs": {"c": {"value_count": {"field": "g"}}, "d": {"cardinality": {"field": "g"}},
+        "m": {"missing": {"field": "g"}}}});
+    let r = s.ok("POST", "/t/_search", counts);
+    let r = &r["aggregations"];
+    assert_eq!([&r["c"]["value"], &r["d"]["value"], &r["m"]["doc_count"]], [1, 1, 0]);
+}
+
+/// Documents that bring the same new field at the same time are all taken: up to 1.5.2 one that saw the `keyword` within a text
+/// before the text itself took the field for an object, and was refused.
+#[test]
+fn a_new_field_that_comes_from_all_sides() {
+    let s = S::new();
+    let words = [json!("some words"), json!(["one", null, "two"])];
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    rdb_common::thread::scope(|scope| {
+        for t in 0..4 {
+            let (s, words, next) = (&s, &words, &next);
+            scope.spawn(move || {
+                let mut round = 0;
+                while round < 400 {
+                    // (all of them come to the next index together)
+                    next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    while next.load(std::sync::atomic::Ordering::SeqCst) < 4 * (round + 1) {
+                        std::hint::spin_loop();
+                    }
+                    let mut doc = serde_json::Map::new();
+                    for f in 0..6 {
+                        doc.insert(format!("f{f}"), words[(t + f) % 2].clone());
+                    }
+                    let path = format!("/n{}/_doc/{round}-{t}", round / 20);
+                    let mut doc = json!({ format!("r{round}"): doc });
+                    doc["same"] = json!(t);
+                    let (status, r) = s.call("PUT", &path, &doc.to_string());
+                    assert_eq!(status, 201, "{r}");
+                    round += 1;
+                }
+            });
+        }
+    });
+}

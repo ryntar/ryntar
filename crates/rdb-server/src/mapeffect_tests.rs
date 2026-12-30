@@ -129,8 +129,9 @@ fn rows() -> Vec<Row> {
         row("flattened", "copy_to", json!("y"), Never),
         row("flattened", "fields", json!({"k": {"type": "keyword"}}), Never),
         row("binary sparse_vector dense_vector", "copy_to", json!("y"), Refused),
-        row("binary geo_point geo_shape shape histogram rank_features sparse_vector dense_vector", "fields",
-            json!({"k": {"type": "keyword"}}), Refused),
+        row("rank_features", "fields", json!({"k": {"type": "keyword"}}), Refused),
+        row("geo_shape shape histogram sparse_vector dense_vector", "fields", json!({"k": {"type": "keyword"}}),
+            Kept("they stay empty, as in Elasticsearch")),
         // numbers, dates and the like
         row(COERCED, "coerce", json!(false), Docs).docs(json!(["1"])),
         row("geo_shape shape", "coerce", json!(true), Docs)

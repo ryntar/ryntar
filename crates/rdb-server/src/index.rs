@@ -8,7 +8,7 @@ use crate::analysis::Registry;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
 use crate::ixopts::IndicesOptions;
-use crate::mapping::{FType, FieldDef, IndexSort, Mapping, Settings};
+use crate::mapping::{FType, FieldDef, Given, IndexSort, Mapping, Settings};
 use crate::text::TextField;
 use crate::util;
 use crate::vectors::{VecCol, VecDir};
@@ -184,11 +184,25 @@ pub(crate) fn no_copy(f: &FieldDef, v: &J) -> EsError {
 
 /// The values of a field in a document, with its nulls (a point of two numbers is one value).
 fn values_of<'v>(f: &FieldDef, v: &'v J) -> Vec<&'v J> {
+    if matches!(f.ty, FType::GeoPoint) {
+        points_of(v)
+    } else {
+        each_of(v)
+    }
+}
+
+/// The points at a value: two numbers are one.
+fn points_of(v: &J) -> Vec<&J> {
     match v {
-        J::Array(a) if matches!(f.ty, FType::GeoPoint) && a.first().is_none_or(|x| !x.is_number()) => {
-            a.iter().collect()
-        }
-        J::Array(a) if !matches!(f.ty, FType::GeoPoint) => {
+        J::Array(a) if a.first().is_none_or(|x| !x.is_number()) => a.iter().collect(),
+        x => vec![x],
+    }
+}
+
+/// A value, or those in an array.
+fn each_of(v: &J) -> Vec<&J> {
+    match v {
+        J::Array(a) => {
             let mut out = Vec::with_capacity(a.len());
             // (arrays in arrays are the values in them)
             fn each<'v>(a: &'v [J], out: &mut Vec<&'v J>) {
@@ -4129,7 +4143,7 @@ impl Index {
                     return Ok(false);
                 }
                 if has_disabled && m.disabled.contains(path) {
-                    if (v.is_object() || v.is_array()) && m.is_binary(path) {
+                    if m.is_binary(path) && (v.is_object() || v.is_array() || m.subs(path).next().is_some()) {
                         return Ok(false);
                     }
                     continue;
@@ -4279,6 +4293,7 @@ impl Index {
                             return Err(EsError::illegal(why));
                         }
                     }
+                    self.index_binary(&path, v, out, scope)?;
                     continue;
                 }
                 if has_flattened && self.mapping_brief().flattened.contains(&path) {
@@ -4292,8 +4307,10 @@ impl Index {
                         continue;
                     }
                     if let J::Object(o) = v {
-                        let (mut as_field, mut as_nested) = (false, false);
-                        if self.new_object(&path) {
+                        // (another document may have brought the field in the meantime)
+                        let mut as_field = self.mapping_brief().get(&path).is_some();
+                        let mut as_nested = false;
+                        if !as_field && self.new_object(&path) {
                             self.add_dynamic(&path, v)?;
                             learned = true;
                             let m = self.mapping_brief();
@@ -4348,7 +4365,9 @@ impl Index {
                         // An array of objects (type `object`, not `nested`) is flattened, as in Elasticsearch:
                         // every leaf field collects its values from all the objects.
                         if self.new_object(&path) {
-                            self.add_dynamic(&path, probe)?;
+                            if self.mapping_brief().get(&path).is_none() {
+                                self.add_dynamic(&path, probe)?;
+                            }
                             learned = true;
                             let (as_field, as_nested) = {
                                 let m = self.mapping_brief();
@@ -4384,6 +4403,10 @@ impl Index {
                         continue; // dynamic: false
                     }
                     learned = true;
+                    if self.mapping_brief().is_binary(&path) {
+                        self.index_binary(&path, v, out, scope)?;
+                        continue;
+                    }
                     if self.mapping_brief().flattened.contains(&path) {
                         self.index_flattened(&path, v, out)?;
                         continue;
@@ -4550,10 +4573,7 @@ impl Index {
 
     /// Whether `path` is an object the mapping has to be told of.
     fn new_object(&self, path: &str) -> bool {
-        let m = self.mapping_brief();
-        let below = format!("{path}.");
-        let known = |f: (&String, &FieldDef)| f.0.starts_with(&below);
-        !m.objects.contains(path) && !m.fields.range(below.clone()..).next().is_some_and(known)
+        self.mapping_brief().new_object(path)
     }
 
     /// Adds the field of a new value to the mapping, unless there would be more than
@@ -5008,6 +5028,17 @@ impl Index {
         m.flattened_key(key, root)
     }
 
+    /// A `binary` field has nothing in the index, the fields within it have its text.
+    fn index_binary(&self, path: &str, v: &J, out: &mut ParsedDoc, scope: Option<&str>) -> EsResult<()> {
+        let mapping = self.mapping();
+        if !mapping.is_binary(path) {
+            return Ok(());
+        }
+        let copying = out.copying;
+        let subs = mapping.subs(path).filter(|s| !copying || s.in_scope(scope));
+        self.index_defs(subs, &each_of(v), out)
+    }
+
     fn index_value(&self, path: &str, v: &J, out: &mut ParsedDoc) -> EsResult<()> {
         self.index_value_from(path, v, out, true)
     }
@@ -5168,15 +5199,31 @@ impl Index {
             .sum();
         // an explicit null is the `null_value` of a field, and every multi-field has its own or none
         let nulls = values.iter().any(|v| v.is_null());
+        let mut hashes: Option<Vec<J>> = None;
         for def in defs {
             let own: Vec<&J>;
-            let values = match nulls {
-                true => {
+            let values = match def.given {
+                Given::Nothing => continue,
+                // (made once for all of them; a point that is none was refused or left out by the field itself)
+                Given::Geohash { null } => {
+                    const HASH: usize = 48;
+                    if hashes.is_none() {
+                        out.hold(values.len() * (HASH + std::mem::size_of::<J>()))?;
+                    }
+                    let made = hashes.get_or_insert_with(|| {
+                        let all = values.iter().filter_map(|v| geohash_of(v, null));
+                        all.map(J::String).collect()
+                    });
+                    out.hold(made.len() * HASH)?;
+                    own = made.iter().collect();
+                    &own[..]
+                }
+                Given::Value if nulls => {
                     let of = |v: &&'d J| if v.is_null() { def.null_value.as_ref() } else { Some(*v) };
                     own = values.iter().filter_map(of).collect();
                     &own[..]
                 }
-                false => values,
+                Given::Value => values,
             };
             if values.is_empty() {
                 continue;
@@ -8931,13 +8978,51 @@ pub(crate) fn text_values_in(child: Option<&ChildOf>, f: &FieldDef, v: &J) -> Op
         collect_path(v, &parts, &mut out);
         (!out.is_empty()).then(|| out.into_iter().map(Arc::from).collect())
     };
-    let mut values = get(&f.source_path);
+    let mut values = match f.given {
+        Given::Value => get(&f.source_path),
+        Given::Nothing => None,
+        Given::Geohash { null } => {
+            let path = match child {
+                None => Some(f.source_path.as_str()),
+                Some(c) => f
+                    .source_path
+                    .strip_prefix(c.path.as_str())
+                    .and_then(|p| p.strip_prefix('.')),
+            };
+            let mut found = Vec::new();
+            if let Some(path) = path {
+                crate::hitfields::source_holders_or(v, path, &NULL_POINT, &mut found);
+            }
+            let points = found.into_iter().flat_map(points_of);
+            let hash = |v: &J| match std::ptr::eq(v, &NULL_POINT) {
+                true => geohash_of(&J::Null, null),
+                false => geohash_of(v, null),
+            };
+            let all: Vec<Arc<str>> = points.filter_map(hash).map(Arc::from).collect();
+            (!all.is_empty()).then_some(all)
+        }
+    };
     for source in &f.copy_from {
         if let Some(more) = get(source) {
             values.get_or_insert_with(Vec::new).extend(more);
         }
     }
     values
+}
+
+/// Stands for a null while the points of a source are gathered.
+static NULL_POINT: J = J::Bool(false);
+
+/// The geohash of a point, which the fields within a `geo_point` get; `null`: the point a null stands for.
+fn geohash_of(v: &J, null: Option<(f64, f64)>) -> Option<String> {
+    let (lat, lon) = if v.is_null() {
+        null?
+    } else {
+        crate::geo::parse_point(v)?
+    };
+    let (lat, lon) = crate::geo::normalize_point(lat, lon, true);
+    let cell = crate::geo::geohash_cell(lat, lon, 12);
+    Some(crate::geo::geohash_text(cell, 12))
 }
 
 fn collect_path(v: &J, parts: &[&str], out: &mut Vec<String>) {

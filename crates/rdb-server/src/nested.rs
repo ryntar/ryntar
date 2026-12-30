@@ -1448,6 +1448,10 @@ pub(crate) fn group_fields(
                 }
                 let mut raw = Vec::new();
                 match &f.null_value {
+                    // (a point or a shape is one value even when it is written as an array)
+                    _ if matches!(f.ty, crate::mapping::FType::GeoPoint | crate::mapping::FType::GeoShape) => {
+                        crate::hitfields::source_holders(o, rel, &mut raw)
+                    }
                     Some(null) => crate::hitfields::source_values_or(o, rel, null, &mut raw),
                     None => crate::hitfields::source_values(o, rel, &mut raw),
                 }

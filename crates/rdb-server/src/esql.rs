@@ -6351,10 +6351,23 @@ fn scrolled(srv: &Server, p: &Plan, mut search: J, ex: &mut Exec) -> EsResult<(u
             cat.iter().any(|i| of(&i.mapping()))
         })
         .collect();
-    let asked: Vec<J> = (0..plain)
-        .filter(|&i| seen[i])
-        .map(|i| json!({"exists": {"field": fields[i].0, "_name": named(i)}}))
-        .collect();
+    let there = |i: usize| {
+        let name = &fields[i].0;
+        let mut all = vec![json!({"exists": {"field": name}})];
+        // (a keyword under a text has the value that stands for a null, too)
+        for index in &cat {
+            let m = index.mapping();
+            let text = m.get(name).filter(|f| f.ty.is_text());
+            if let Some((k, _)) = text.and_then(|f| keyword_under(&m, f)) {
+                let k = json!({"exists": {"field": k.path}});
+                if !all.contains(&k) {
+                    all.push(k);
+                }
+            }
+        }
+        json!({"bool": {"should": all, "_name": named(i)}})
+    };
+    let asked: Vec<J> = (0..plain).filter(|&i| seen[i]).map(there).collect();
     if !asked.is_empty() {
         let groups: Vec<J> = asked
             .chunks(500)

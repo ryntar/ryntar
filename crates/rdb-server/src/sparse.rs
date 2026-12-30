@@ -208,7 +208,8 @@ pub fn mapping_options(path: &str, o: &Map<String, J>, extra: &mut crate::btree:
     for (k, v) in o {
         match k.as_str() {
             "type" | "meta" | "synthetic_source_keep" => {}
-            "fields" | "copy_to" => return Err(EsError::unsupported(format!("[{k}] of the {TYPE} field [{path}]"))),
+            "fields" => {}
+            "copy_to" => return Err(EsError::unsupported(format!("[{k}] of the {TYPE} field [{path}]"))),
             // (values are read back from `_source`, stored or not; the option is not printed)
             "store" => {
                 boolean(v).ok_or_else(|| {

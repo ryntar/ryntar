@@ -46,6 +46,25 @@ impl Drop for Cluster {
     }
 }
 
+/// Ports nobody listens on. A port that was given to a test is not given to another one: the system may name it again
+/// before the node that is to have it has started.
+fn free_ports(n: usize) -> Vec<u16> {
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    // (all are bound at once, so that they differ)
+    let (mut held, mut ports) = (Vec::new(), Vec::new());
+    while ports.len() < n {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = l.local_addr().expect("address").port();
+        held.push(l);
+        if !given.contains(&port) {
+            given.push(port);
+            ports.push(port);
+        }
+    }
+    ports
+}
+
 impl Cluster {
     fn start(name: &str) -> Cluster {
         Cluster::start_with(name, false)
@@ -62,12 +81,7 @@ impl Cluster {
     fn start_as(name: &str, kv: bool, kv_args: &[&str], auth: Option<&'static str>) -> Cluster {
         let dir = std::env::temp_dir().join(format!("ryntar-cluster-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("store")).expect("directory");
-        // (all three are bound at once, so that they differ)
-        let free: Vec<_> = (0..if kv { 6 } else { 3 })
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
-            .collect();
-        let ports: Vec<u16> = free.iter().map(|l| l.local_addr().expect("address").port()).collect();
-        drop(free);
+        let ports = free_ports(if kv { 6 } else { 3 });
         let (ports, kv) = (ports[..3].to_vec(), ports[3..].to_vec());
         let mut c = Cluster {
             nodes: Vec::new(),
@@ -3305,12 +3319,7 @@ fn a_data_node_does_not_stay_with_a_master_that_stands_still() {
             });
         }
     });
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    c.ports.push(port);
+    c.ports.extend(free_ports(1));
     let node = c.spawn_data_node(3, at);
     c.nodes.push(node);
     let end = Instant::now() + Duration::from_secs(40);

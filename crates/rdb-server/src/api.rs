@@ -7873,7 +7873,7 @@ mod server_tests {
             200
         );
         let (st, r) = call(&s, "POST", "/_bulk", &bulk_body("a", 50));
-        assert_eq!((st, r["errors"].clone()), (200, J::Bool(false)));
+        assert_eq!((st, r["errors"].clone()), (200, J::Bool(false)), "{r}");
         assert_eq!(
             call(&s, "POST", "/a/_count", "").1["count"],
             json!(0),

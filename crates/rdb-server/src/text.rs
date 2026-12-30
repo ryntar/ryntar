@@ -755,6 +755,10 @@ pub(crate) struct TextPicker {
 
 impl TextPicker {
     pub(crate) fn new(child: Option<&crate::index::ChildOf>, fields: &[FieldDef]) -> Option<TextPicker> {
+        // (what is not the value itself is made by `text_values_in`)
+        if fields.iter().any(|f| f.given != crate::mapping::Given::Value) {
+            return None;
+        }
         let mut wanted: Vec<String> = Vec::new();
         let mut per_field = Vec::with_capacity(fields.len());
         for f in fields {

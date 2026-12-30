@@ -615,8 +615,10 @@ fn a_replica_knows_what_it_has_before_it_is_on_disk() {
         let mut c = Cli::new(r.addr);
         assert!(matches!(c.cmd(&["SET", "k1", "x"]), V::E(e) if e.starts_with("MISCONF")));
         well();
-        // (by itself it tries again after ten seconds)
-        r.kv.rewrite(true).unwrap();
+        // (by itself it tries again after ten seconds, which may be now)
+        if let Err(e) = r.kv.rewrite(true) {
+            assert!(e.to_string().contains("already in progress"), "{e}");
+        }
         wait_for("a primary that takes writes", 20, || {
             Cli::new(r.addr).cmd(&["SET", "k1", "after"]) == V::S("OK".into())
         });

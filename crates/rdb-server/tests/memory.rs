@@ -1059,10 +1059,12 @@ const ATTACKS: &[Attack] = &[
             json!({"o": vec![json!({"n": 1}); 9000]}),
         );
     }),
-    ("a shape in many sub-fields", |t| {
+    ("a shape copied into many fields", |t| {
         let i = t.ix();
-        let subs = map(t.n(500), |i| (format!("s{i}"), json!({"type": "geo_shape"})));
-        let props = json!({"g": {"type": "keyword", "ignore_above": 1, "fields": subs}});
+        let n = t.n(500);
+        let mut props = map(n, |i| (format!("s{i}"), json!({"type": "geo_shape"})));
+        let to: Vec<String> = (0..n).map(|i| format!("s{i}")).collect();
+        props["g"] = json!({"type": "keyword", "ignore_above": 1, "copy_to": to});
         t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
         let ring: Vec<String> = (0..200_000).map(|i| format!("{}.5 {}", i % 170, i % 80)).collect();
         t.json(
@@ -1070,6 +1072,18 @@ const ATTACKS: &[Attack] = &[
             &format!("/{i}/_doc/1?refresh=true"),
             json!({"g": format!("LINESTRING({})", ring.join(","))}),
         );
+        t.send("DELETE", &format!("/{i}"), "");
+    }),
+    ("points with many fields in them", |t| {
+        let i = t.ix();
+        let subs = map(t.n(500), |i| {
+            let ty = ["keyword", "text", "geo_point"][i % 3];
+            (format!("s{i}"), json!({"type": ty}))
+        });
+        let props = json!({"g": {"type": "geo_point", "fields": subs}});
+        t.json("PUT", &format!("/{i}"), json!({"mappings": {"properties": props}}));
+        let points: Vec<Value> = (0..100_000).map(|i| json!([i % 170, i % 80])).collect();
+        t.json("PUT", &format!("/{i}/_doc/1?refresh=true"), json!({"g": points}));
         t.send("DELETE", &format!("/{i}"), "");
     }),
     ("ignored fields of many documents", |t| {

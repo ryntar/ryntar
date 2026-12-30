@@ -340,8 +340,16 @@ pub fn source_fields_at(
 ) -> EsResult<()> {
     let mapping = reader.mapping;
     let has_nested = !mapping.nested.is_empty();
+    // (a `binary` field has no definition among the others)
+    let binaries = match has_nested && !doc_values {
+        true => crate::present::nested_binaries(mapping),
+        false => Vec::new(),
+    };
     let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
     for r in reqs {
+        for f in binaries.iter().filter(|f| crate::util::named(&r.pattern, &f.path)) {
+            grouped.push((f, None));
+        }
         for f in mapping.matching(&r.pattern) {
             // internal subfields of search_as_you_type are not fields of the document
             // (nor has a nested object what a script makes of the document)
@@ -352,6 +360,8 @@ pub fn source_fields_at(
             if scope.is_none() && f.alias_of.is_none() && crate::present::flattened_root(mapping, f).is_some() {
                 if doc_values {
                     crate::present::check(reader, f, r.format.as_deref(), true, r.pattern.contains('*'))?;
+                } else if f.nested.is_some() {
+                    grouped.push((f, None));
                 }
                 continue;
             }
@@ -360,13 +370,6 @@ pub fn source_fields_at(
                     continue;
                 }
                 if !doc_values && f.nested.is_some() {
-                    if matches!(f.ty, FType::Range(_) | FType::GeoPoint | FType::GeoShape) {
-                        return Err(EsError::illegal(format!(
-                            "not supported by this server: [fields] of field [{}] of type [{}] inside a nested object",
-                            f.path,
-                            f.type_name()
-                        )));
-                    }
                     crate::present::check(reader, f, r.format.as_deref(), false, false)?;
                     grouped.push((f, r.format.as_deref()));
                     continue;
@@ -412,7 +415,10 @@ pub fn source_fields_at(
     }
     if !grouped.is_empty() {
         let present = |f: &FieldDef, raw: Vec<&J>, format: Option<&str>| -> Vec<J> {
-            crate::present::of_raw(reader, f, raw, format, false)
+            match crate::present::flattened_root(mapping, f) {
+                Some(root) => crate::present::flattened_values(root, f, raw),
+                None => crate::present::of_raw(reader, f, raw, format, false),
+            }
         };
         crate::nested::group_fields(mapping, src, &grouped, &present, out);
     }

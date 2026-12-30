@@ -326,15 +326,8 @@ fn parameters(name: &str, path: &str, o: &Map<String, J>) -> EsResult<()> {
         if ty == "flattened" && matches!(k.as_str(), "copy_to" | "fields") {
             return Err(illegal(format!("flattened field [{path}] does not support [{k}]")));
         }
-        // (Elasticsearch gives them the text of a `binary` and of a CIDR block, the geohash of a point, and no
-        // others)
-        if k == "fields"
-            && matches!(
-                ty,
-                "binary" | "geo_point" | "geo_shape" | "shape" | "histogram" | "rank_features"
-            )
-            || k == "copy_to" && ty == "binary"
-        {
+        // (a feature may have the name of such a field, which Elasticsearch leaves empty)
+        if k == "fields" && ty == "rank_features" || k == "copy_to" && ty == "binary" {
             return Err(EsError::mapper_parsing(format!(
                 "not supported by this server: [{k}] of the {ty} field [{path}]"
             )));

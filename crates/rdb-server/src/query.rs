@@ -3766,7 +3766,10 @@ impl<'a> ShardCtx<'a> {
             let stored = f.extra.get("store") == Some(&J::Bool(true)) && !f.ty.is_text();
             stored || !crate::fielddata::unsearchable(f)
         };
+        // (a field is there or not whatever the fields within it have; an object is there with any of its fields)
+        let one = mapping.fields.contains_key(field) || mapping.is_binary(field);
         let below = mapping.matching(&format!("{field}.*"));
+        let below = below.into_iter().filter(|s| !one || s.hidden || s.source_path != field);
         mapping
             .matching(field)
             .into_iter()

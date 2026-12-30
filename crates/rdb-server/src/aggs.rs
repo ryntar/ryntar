@@ -4606,6 +4606,15 @@ fn check_values(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
                 crate::fielddata::check_doc_values(ctx.mapping, f)?;
             }
         }
+        // (points and shapes have no order, and are the key of nothing)
+        if let Kind::MultiTerms { sources, .. } | Kind::Composite { sources, .. } = &d.kind {
+            for s in sources.iter().filter(|s| ctx.runtime_field(&s.field).is_none()) {
+                let Some(f) = ctx.mapping.get(&s.field) else { continue };
+                if matches!(f.ty, FType::GeoPoint | FType::GeoShape) {
+                    return Err(crate::ranges::no_such_agg(f, source_name(d, s)));
+                }
+            }
+        }
         check_values(&d.subs, ctx)?;
     }
     Ok(())
@@ -4713,11 +4722,22 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
         if let Some(t @ ("rank_feature" | "rank_features" | crate::sparse::TYPE)) = f.declared.as_deref() {
             return Err(crate::search::rank_feature_no_values(t));
         }
-        if matches!(f.ty, FType::GeoShape) && agg_name(d) != "this" {
+        // (points are counted, and have no order)
+        let counts = matches!(
+            d.kind,
+            Kind::Cardinality { .. }
+                | Kind::Missing { .. }
+                | Kind::Metric {
+                    kind: MetricKind::ValueCount,
+                    ..
+                }
+        );
+        if (matches!(f.ty, FType::GeoShape) || matches!(f.ty, FType::GeoPoint) && !counts) && agg_name(d) != "this" {
             return Err(EsError::illegal(format!(
-                "Field [{}] of type [geo_shape] is not supported for aggregation [{}]",
+                "Field [{}] of type [{}] is not supported for aggregation [{}]",
                 f.path,
-                agg_name(d)
+                f.type_name(),
+                of_numbers(d).unwrap_or(agg_name(d))
             )));
         }
         if matches!(f.ty, FType::Ip) {
@@ -4934,13 +4954,7 @@ fn prep<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState) -> EsResult<Prep<'a>>
                     return Err(crate::vectors::no_agg(&f.path, "composite", &d.name));
                 }
                 Some(f) if matches!(f.ty, FType::Range(_)) => {
-                    let agg = match (&d.kind, &s.kind) {
-                        (Kind::MultiTerms { .. }, _) => "multi_terms",
-                        (_, CompKind::Terms) => "terms",
-                        (_, CompKind::Histogram { .. }) => "histogram",
-                        _ => "date_histogram",
-                    };
-                    return Err(crate::ranges::no_such_agg(f, agg));
+                    return Err(crate::ranges::no_such_agg(f, source_name(d, s)));
                 }
                 Some(f) if matches!(f.ty, FType::Ip) && !matches!(s.kind, CompKind::Terms) => {
                     let agg = if matches!(s.kind, CompKind::Histogram { .. }) {
@@ -6271,6 +6285,16 @@ fn vector_field_error(d: &AggDef, f: &FieldDef) -> EsError {
 }
 
 /// The type of an aggregation as its errors name it.
+/// The aggregation a source of a `composite` or `multi_terms` stands for.
+fn source_name(d: &AggDef, s: &CompSource) -> &'static str {
+    match (&d.kind, &s.kind) {
+        (Kind::MultiTerms { .. }, _) => "multi_terms",
+        (_, CompKind::Terms) => "terms",
+        (_, CompKind::Histogram { .. }) => "histogram",
+        _ => "date_histogram",
+    }
+}
+
 fn agg_name(d: &AggDef) -> &'static str {
     match &d.kind {
         Kind::Metric { kind, .. } => match kind {

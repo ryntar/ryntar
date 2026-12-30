@@ -410,11 +410,11 @@ fn printed(path: &str, spec: &VecSpec, o: &Map<String, J>) -> EsResult<crate::bt
     let mut extra = crate::btree::BTreeMap::new();
     for (k, x) in o {
         match k.as_str() {
-            "type" | "dims" | "element_type" | "index" | "similarity" | "index_options" => {}
+            "type" | "dims" | "element_type" | "index" | "similarity" | "index_options" | "fields" => {}
             "meta" | "synthetic_source_keep" => {
                 extra.insert(k.clone(), x.clone());
             }
-            "fields" | "copy_to" => {
+            "copy_to" => {
                 return Err(EsError::mapper_parsing(format!(
                     "not supported by this server: parameter [{k}] on mapper [{path}] of type [dense_vector]"
                 )))

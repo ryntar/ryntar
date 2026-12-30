@@ -159,6 +159,38 @@ pub struct FieldDef {
     /// `index.mapping.ignore_above`, for a field without one of its own
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<usize>,
+    /// For a multi-field: what its parent gives it
+    #[serde(default, skip_serializing_if = "Given::is_value")]
+    pub given: Given,
+}
+
+/// What a field gives the fields within it.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum Given {
+    /// its value
+    #[default]
+    Value,
+    /// the geohash of the point; the point (lat, lon) that stands for a null
+    Geohash { null: Option<(f64, f64)> },
+    /// nothing: shapes, vectors and histograms (Elasticsearch takes the fields and leaves them empty)
+    Nothing,
+}
+
+impl Given {
+    fn is_value(&self) -> bool {
+        *self == Given::Value
+    }
+
+    /// What a field of the type `declared` gives; `null`: its `null_value`.
+    fn by(declared: &str, null: Option<&J>) -> Given {
+        match declared {
+            "geo_point" => Given::Geohash {
+                null: null.and_then(crate::geo::parse_point),
+            },
+            "geo_shape" | "shape" | "dense_vector" | "histogram" | crate::sparse::TYPE => Given::Nothing,
+            _ => Given::Value,
+        }
+    }
 }
 
 /// What the settings of an index say of the fields that say nothing themselves.
@@ -241,6 +273,7 @@ impl FieldDef {
             alias_of: None,
             strict: false,
             above: None,
+            given: Given::Value,
             hidden: true,
             nested: None,
             also: Vec::new(),
@@ -853,6 +886,15 @@ impl Mapping {
                 .is_some_and(|(k, _)| k.starts_with(&below))
     }
 
+    /// Whether nothing is known of an object at `path`. A field there is none, whatever is within it: looked at in one
+    /// read, for a document that comes at the same time may just have brought a text with its `keyword`.
+    pub(crate) fn new_object(&self, path: &str) -> bool {
+        let below = format!("{path}.");
+        let known = |f: (&String, &FieldDef)| f.0.starts_with(&below);
+        self.fields.contains_key(path)
+            || !self.objects.contains(path) && !self.fields.range(below.clone()..).next().is_some_and(known)
+    }
+
     /// A `binary` field has no column: it is only in the definitions.
     pub(crate) fn is_binary(&self, path: &str) -> bool {
         self.declared
@@ -1133,6 +1175,7 @@ impl Mapping {
                 also,
                 strict: false,
                 above: None,
+                given: Given::Value,
             },
         );
         if let Some(f) = self.fields.get_mut(path) {
@@ -1462,7 +1505,12 @@ impl Mapping {
                         self.disabled.insert(path.clone());
                     }
                     if declared_type == "binary" {
+                        let subs = opts.remove("fields");
+                        if opts.get("store").is_some_and(|s| json_word(s) == "false") {
+                            opts.remove("store");
+                        }
                         self.declared.insert(path.clone(), J::Object(opts));
+                        self.merge_subs(&path, subs.as_ref(), Given::Value)?;
                     } else {
                         if opts.keys().any(|k| k != "type") || declared_type != "object" {
                             self.declared.insert(path.clone(), J::Object(opts));
@@ -1550,28 +1598,46 @@ impl Mapping {
                         }
                     }
                     self.inner_options(&path);
-                    if let Some(fs) = v.get("fields").and_then(|f| f.as_object()) {
-                        for (sub, sv) in fs {
-                            let sp = format!("{path}.{sub}");
-                            // (what older versions took stays readable)
-                            if !crate::memgov::is_acknowledged() {
-                                within_multifield(&sp, sub, sv)?;
-                            }
-                            if let Some(st) = Self::parse_type(&sp, sv)? {
-                                if let Some(old) = self.fields.get(&sp) {
-                                    let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
-                                    unchanged(&sp, old, of, &st, sv)?;
-                                    self.forget_options(&sp, sv);
-                                }
-                                self.add_field(&sp, st, &path, 0)?;
-                                self.apply_options(&sp, sv)?;
-                            }
-                        }
-                    }
+                    let null = self.fields.get(&path).and_then(|f| f.null_value.as_ref());
+                    let given = Given::by(declared_type, null);
+                    self.merge_subs(&path, v.get("fields"), given)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Takes up the `fields` of the field `path`, which gives them `given`.
+    fn merge_subs(&mut self, path: &str, fields: Option<&J>, given: Given) -> EsResult<()> {
+        for (sub, sv) in fields.and_then(|f| f.as_object()).into_iter().flatten() {
+            let sp = format!("{path}.{sub}");
+            // (what older versions took stays readable)
+            if !crate::memgov::is_acknowledged() {
+                within_multifield(&sp, sub, sv)?;
+            }
+            let Some(st) = Self::parse_type(&sp, sv)? else { continue };
+            if let Some(old) = self.fields.get(&sp) {
+                let of = sv.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+                unchanged(&sp, old, of, &st, sv)?;
+                self.forget_options(&sp, sv);
+            }
+            self.add_field(&sp, st, path, 0)?;
+            self.apply_options(&sp, sv)?;
+            if let Some(f) = self.fields.get_mut(&sp) {
+                f.given = given;
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields within the field `path`.
+    pub(crate) fn subs<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a FieldDef> {
+        let below = format!("{path}.");
+        self.fields
+            .range(below.clone()..)
+            .take_while(move |(k, _)| k.starts_with(&below))
+            .map(|(_, s)| s)
+            .filter(move |s| s.source_path == path && !s.hidden && s.alias_of.is_none())
     }
 
     /// A definition stands for the whole field: of what it had and may lose, only what `v` names stays.
@@ -2395,7 +2461,15 @@ impl Mapping {
         }
         // objects with options and the declarations that hold no indexed field
         for (path, opts) in &self.declared {
-            merge_declared(&mut root, path, opts);
+            let mut subs = self.subs(path).filter(|_| self.is_binary(path)).peekable();
+            if subs.peek().is_none() {
+                merge_declared(&mut root, path, opts);
+                continue;
+            }
+            let shown = subs.map(|s| (s.path[path.len() + 1..].to_string(), J::Object(s.shown())));
+            let mut opts = opts.clone();
+            opts["fields"] = J::Object(shown.collect());
+            merge_declared(&mut root, path, &opts);
         }
         // objects without fields
         for path in &self.objects {
@@ -3100,6 +3174,16 @@ mod dynamic_tests {
         }
         let same = json!({"settings": {"index": {"number_of_replicas": 2, "refresh_interval": null}}});
         assert_eq!(sent(same.clone()), same);
+    }
+
+    /// A text is no object because of the `keyword` within it.
+    #[test]
+    fn a_field_with_fields_is_no_object() {
+        let mut m = Mapping::default();
+        m.dynamic_field("e", &json!("some words")).unwrap();
+        m.dynamic_field("o.k", &json!("some words")).unwrap();
+        assert!(m.get("e.keyword").is_some());
+        assert!(m.new_object("e") && !m.new_object("o") && m.new_object("other"));
     }
 
     #[test]
