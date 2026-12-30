@@ -35,11 +35,14 @@ const TASKS: [&str; 6] = [
 
 /// Texts in a request to the service, and their bytes together.
 const TEXTS: usize = 256;
+/// Texts in the first request to a service whose speed is not known, and how long a request should take ([`Portion`]).
+const FIRST: usize = 16;
+const AIM: Duration = Duration::from_millis(TIMEOUT.as_millis() as u64 / 6);
 const BYTES: usize = 400 << 10;
 /// The largest number of dimensions of a vector, as for `dense_vector`.
 const MOST_DIMS: usize = 4096;
 /// How long a service may take for a request with all that is tried again.
-const TIMEOUT: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 30 });
 const CONNECT: Duration = Duration::from_secs(10);
 
 // ------------------------------------------------------------------ what the operator allows
@@ -738,23 +741,82 @@ pub(crate) fn embed(
     }
 }
 
+/// How many texts the services take in a request, by endpoint, as their speed has shown: a service that is rented makes
+/// hundreds of vectors in a second, a model on a processor at home perhaps one.
+static PORTIONS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+struct Portion<'e>(&'e str);
+
+impl Portion<'_> {
+    fn get(&self) -> usize {
+        let all = PORTIONS.lock().unwrap_or_else(|p| p.into_inner());
+        all.as_ref().and_then(|a| a.get(self.0)).copied().unwrap_or(FIRST)
+    }
+
+    fn set(&self, n: usize) {
+        let mut all = PORTIONS.lock().unwrap_or_else(|p| p.into_inner());
+        let all = all.get_or_insert_with(HashMap::new);
+        // (those of endpoints that are gone are not worth a list of their own)
+        if all.len() >= 10_000 {
+            all.clear();
+        }
+        all.insert(self.0.to_string(), n.clamp(1, TEXTS));
+    }
+
+    /// `n` texts took `time`: as many as fit into [`AIM`] come next, but not many times more at once.
+    fn took(&self, n: usize, time: Duration) {
+        let fit = AIM.as_secs_f64() / time.as_secs_f64().max(1e-3) * n as f64;
+        let now = self.get();
+        // (a quick request of few texts says little of how many more would do: most of its time is the way there)
+        if time > AIM || n >= now {
+            self.set((fit as usize).min(n * 4));
+        }
+    }
+}
+
+/// `time`: for all of them together; without it each request has [`TIMEOUT`].
 fn vectors(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Option<Duration>) -> EsResult<Vec<Vec<f32>>> {
     let _place = Place::take()?;
-    let time = time.unwrap_or(TIMEOUT).min(Duration::from_secs(600));
+    let end = time.map(|t| Instant::now() + t.min(Duration::from_secs(600)));
+    let portion = Portion(&e.id);
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
     let mut rest = texts;
     while !rest.is_empty() {
+        crate::search::check_time("the inference service was still to be asked")?;
         let mut bytes = 0;
-        let fits = rest.iter().take(TEXTS).take_while(|t| {
+        let fits = rest.iter().take(portion.get()).take_while(|t| {
             bytes += t.len();
             bytes <= BYTES
         });
         let (now, later) = rest.split_at(fits.count().max(1));
-        rest = later;
         let part: Vec<&str> = now.iter().map(|t| shortened(e, t)).collect();
-        out.extend(ask(e, &part, user, time)?);
+        let begun = Instant::now();
+        let left = end.map_or(TIMEOUT, |end| end.saturating_duration_since(begun));
+        match ask(e, &part, user, left) {
+            Ok(made) => {
+                portion.took(now.len(), begun.elapsed());
+                out.extend(made);
+                rest = later;
+            }
+            // (too much for the time: less of it may do)
+            Err(Unmade::Late(_)) if now.len() > 1 && end.is_none() => portion.set(now.len() / 4),
+            Err(Unmade::Late(why) | Unmade::Failed(why)) => return Err(why),
+        }
     }
     Ok(out)
+}
+
+/// Why there are no vectors.
+enum Unmade {
+    /// The service had not answered when the time was over.
+    Late(EsError),
+    Failed(EsError),
+}
+
+impl From<EsError> for Unmade {
+    fn from(e: EsError) -> Unmade {
+        Unmade::Failed(e)
+    }
 }
 
 /// The size of the vectors the service makes: whether it can be reached, and takes the key, is told by that, too.
@@ -769,7 +831,7 @@ fn stranger(e: &Endpoint, what: &str) -> EsError {
 }
 
 /// One request to the service, sent again where it may have more luck.
-fn ask(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Duration) -> EsResult<Vec<Vec<f32>>> {
+fn ask(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Duration) -> Result<Vec<Vec<f32>>, Unmade> {
     let url = e.settings()["url"].as_str().unwrap_or(OPENAI_URL);
     let url = whole(url).ok_or_else(|| bad(format!("Invalid url [{url}]")))?;
     let at = crate::remote::address(&url).map_or("", |a| a.1).to_ascii_lowercase();
@@ -777,7 +839,8 @@ fn ask(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Duration) -> EsRe
     if !allowed.iter().any(|h| crate::util::stars(h, &at)) {
         return Err(EsError::illegal(format!(
             "[{at}] is not a service this server may call: it has to be started with it in --inference-hosts"
-        )));
+        ))
+        .into());
     }
     drop(allowed);
     let mut body = json!({"input": texts, "model": e.settings()["model_id"], "encoding_format": "base64"});
@@ -802,14 +865,20 @@ fn ask(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Duration) -> EsRe
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(100));
         let agent = crate::remote::agent(CONNECT.min(left), left, None);
+        let sent = Instant::now();
         let failed = match crate::remote::exchange(&agent, "POST", &url, &headers, Some(&body), limit, "<inference>") {
             Ok(b) => break b,
             Err(f) => f,
         };
         // (to make the vectors twice harms nobody)
         let again = failed.may_pass(true) || matches!(failed, Failed::Status(500, _));
+        // (it was given the whole time, not what was left after others had failed)
+        let late = matches!(failed, Failed::Lost { sent: true, .. }) && sent.elapsed() * 10 >= time * 9;
+        if late {
+            return Err(Unmade::Late(refused(e, failed)));
+        }
         if !again || Instant::now() + wait >= end {
-            return Err(refused(e, failed));
+            return Err(refused(e, failed).into());
         }
         pause(wait)?;
         wait *= 2;
@@ -820,7 +889,7 @@ fn ask(e: &Endpoint, texts: &[&str], user: Option<&str>, time: Duration) -> EsRe
     })?;
     if made.data.len() != texts.len() {
         let what = format!("[{}] vectors for [{}] texts", made.data.len(), texts.len());
-        return Err(stranger(e, &what));
+        return Err(stranger(e, &what).into());
     }
     let mut out: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
     for (i, v) in made.data.into_iter().enumerate() {
@@ -867,4 +936,31 @@ fn refused(e: &Endpoint, f: Failed) -> EsError {
         why.push_str(&format!(". Error message: [{short}]"));
     }
     EsError::new(if status < 400 { 502 } else { status }, "status_exception", why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portions_follow_the_speed_of_a_service() {
+        let p = Portion("portions-of-a-test");
+        assert_eq!(p.get(), FIRST);
+        // (fast: more each time, up to the most)
+        let mut seen = vec![p.get()];
+        for _ in 0..3 {
+            p.took(p.get(), AIM / 50);
+            seen.push(p.get());
+        }
+        assert_eq!(seen, [16, 64, 256, 256]);
+        // (a single text that was quick says nothing, one that was slow does)
+        p.took(1, AIM / 25);
+        assert_eq!(p.get(), 256);
+        p.took(256, AIM * 4);
+        assert_eq!(p.get(), 64);
+        p.took(1, AIM * 2);
+        assert_eq!(p.get(), 1);
+        p.took(1, AIM / 5);
+        assert_eq!(p.get(), 4);
+    }
 }

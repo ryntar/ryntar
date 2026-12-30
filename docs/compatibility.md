@@ -764,6 +764,10 @@ their vectors when a document is written, and is searched by `semantic`, `match`
 `index_options.dense_vector`, `search_inference_id`, a refusal of a change to an endpoint with another model, the type `text` in
 `_field_caps`; in ES|QL the field is read as `text` and is searched by `match` and `:`.
 
+How many texts go into a request follows from how fast the service has answered: 16 at first, up to 256, fewer for a model that runs on a
+processor at home. A service that has not answered a request within 30 s gets fewer texts at a time; one that takes longer for a single text fails
+the document. Tried with Ollama 0.40 (`all-minilm`, `nomic-embed-text`, on a processor) on 2026-12-31.
+
 Compared with Elasticsearch 9.5.7 with 361 requests on 2026-12-30. What differs:
 
 * one service, `openai`, and one task, `text_embedding`: no `sparse_embedding`, `rerank`, `completion` and `chat_completion`, no stream;

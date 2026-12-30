@@ -7,7 +7,8 @@ use std::net::{TcpListener, TcpStream};
 
 type Asked = Arc<Mutex<Vec<String>>>;
 
-/// A service on a port of its own: the texts it was asked for are written down; it refuses those with "bad" in them.
+/// A service on a port of its own: the texts it was asked for are written down; it refuses those with "bad" in them, and
+/// takes 0.3 s for each with "slow".
 fn service() -> (String, Asked) {
     crate::inference::configure(&["127.0.0.1:*".to_string()], 100).unwrap();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -53,6 +54,8 @@ fn serve(mut to: TcpStream, log: &Asked) -> Option<()> {
                 n => has.iter().map(|x| x / n).collect(),
             }
         };
+        let slow = texts.iter().filter(|t| t.contains("slow")).count();
+        std::thread::sleep(std::time::Duration::from_millis(300) * slow as u32);
         let (status, answer) = match texts.iter().any(|t| t.contains("bad")) {
             true => (400, json!({"error": {"message": "a bad text"}})),
             false => {
@@ -306,4 +309,17 @@ fn a_field_is_cut_and_asked_as_its_mapping_says() {
     ] {
         assert_eq!(call(&s, "POST /cut/_count", json!({ "query": q }))["count"], 1, "{q}");
     }
+}
+
+#[test]
+fn a_slow_service_gets_fewer_texts_at_a_time() {
+    let (s, _) = ready();
+    // (all of them in a request would take longer than a service is waited for)
+    let docs: String = (0..16)
+        .map(|n| format!("{{\"index\": {{\"_id\": \"{n}\"}}}}\n{{\"s\": \"slow dog {n}\"}}\n"))
+        .collect();
+    let r = call(&s, "POST /docs/_bulk?refresh=true", J::String(docs));
+    assert_eq!(r["errors"], false, "{r}");
+    let found = call(&s, "POST /docs/_count", json!({"query": {"exists": {"field": "s"}}}));
+    assert_eq!(found["count"], 16, "{found}");
 }
