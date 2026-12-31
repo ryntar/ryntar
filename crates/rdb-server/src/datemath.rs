@@ -528,8 +528,15 @@ fn parse_pattern_before(pattern: &str, s: &str) -> Option<Parsed> {
     })
 }
 
-/// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`.
+/// Dynamic mapping's `date_detection`: the first of `formats` (each may be `a||b`) that parses `s`. A number is no date:
+/// "2015" may be a year and as well a code, and the next document has "AB12".
 pub fn detect_date_format<'a>(formats: &'a [String], s: &str) -> Option<&'a str> {
+    // (Java takes the letters of its types behind a number)
+    let number = s.trim();
+    let number = number.strip_suffix(['d', 'f', 'D', 'F']).unwrap_or(number);
+    if number.parse::<f64>().is_ok() {
+        return None;
+    }
     formats
         .iter()
         .map(String::as_str)

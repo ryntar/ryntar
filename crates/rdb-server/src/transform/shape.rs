@@ -513,6 +513,9 @@ fn output_names(doc: &Map<String, J>) -> Vec<&str> {
     names.flat_map(|o| o.keys()).map(String::as_str).collect()
 }
 
+/// How many levels the name of a field may have, as the fields of a document.
+const MAX_LEVELS: usize = crate::util::MAX_KEPT_DEPTH;
+
 /// What can be said against a definition without looking at the indices.
 fn check_request(id: &str, doc: &Map<String, J>, preview: bool) -> EsResult<()> {
     let mut why: Vec<String> = Vec::new();
@@ -523,6 +526,10 @@ fn check_request(id: &str, doc: &Map<String, J>, preview: bool) -> EsResult<()> 
             why.push(format!("field [{n}] must not start with '.'"));
         } else if n.ends_with('.') {
             why.push(format!("field [{n}] must not end with '.'"));
+        } else if n.matches('.').count() >= MAX_LEVELS {
+            // (each is an object in the one before: no index has a field so deep)
+            let shown: String = n.chars().take(100).collect();
+            why.push(format!("field [{shown}...] has more than [{MAX_LEVELS}] levels"));
         }
         if !seen.insert(*n) {
             why.push(format!("duplicate field [{n}] detected"));

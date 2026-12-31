@@ -742,6 +742,7 @@ fn levenshtein(target: &str, other: &str) -> f32 {
     let mut p: Vec<usize> = (0..=n).collect();
     let mut d = vec![0usize; n + 1];
     for (j, &tj) in ob.iter().enumerate() {
+        crate::util::paced(n);
         d[0] = j + 1;
         for i in 1..=n {
             let cost = usize::from(sa[i - 1] != tj);
@@ -2901,6 +2902,10 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
             ),
         },
         Fun::StIsEmpty => V::B(false),
+        // (a line would be cut at its own end for ever)
+        Fun::StSimplify if a[1].f64().is_some_and(|t| t < 0.0) => {
+            crate::memgov::raise(EsError::illegal("tolerance must not be negative"))
+        }
         Fun::StSimplify => match (&a[0], a[1].f64()) {
             (V::P(..), Some(_)) => a[0].clone(),
             (V::Shape(s), Some(tol)) => match &**s {
@@ -2963,7 +2968,8 @@ fn douglas_peucker(pts: &[(f64, f64)], tol: f64) -> Vec<(f64, f64)> {
                 best = (d, k);
             }
         }
-        if best.0 > tol {
+        // (`best` is a point between the two)
+        if best.0 > tol && best.1 > i {
             keep[best.1] = true;
             stack.push((i, best.1));
             stack.push((best.1, j));

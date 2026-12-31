@@ -1822,6 +1822,12 @@ impl<'a> Parser<'a> {
     }
 
     fn options(&mut self) -> EsResult<Node> {
+        self.enter()?;
+        let r = self.options_inner();
+        self.depth -= 1;
+        r
+    }
+    fn options_inner(&mut self) -> EsResult<Node> {
         let at = self.peek().at;
         self.expect_sym("{")?;
         let mut all: Vec<(String, Node)> = Vec::new();

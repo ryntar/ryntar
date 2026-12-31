@@ -74,12 +74,29 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ),
     ("rdb-server/src/pools.rs", "unstoppable(", 1, "threads are started"),
     ("rdb-server/src/analysis.rs", "acknowledged(", 1, "a text of a stored document, one at a time in the process"),
-    ("rdb-server/src/api.rs", "acknowledged(", 1, "the catalog at the start"),
+    (
+        "rdb-server/src/api.rs",
+        "acknowledged(",
+        2,
+        "the catalog at the start, and each index of it",
+    ),
+    (
+        "rdb-server/src/snaprestore.rs",
+        "acknowledged(",
+        1,
+        "the mapping of an index that a snapshot has, read before",
+    ),
+    (
+        "rdb-server/src/edge_tests.rs",
+        "acknowledged(",
+        1,
+        "a test: a mapping that an older version took",
+    ),
     (
         "rdb-server/src/cluster.rs",
         "acknowledged(",
-        4,
-        "indices of the cluster state, the journal at the start, an operation that is done",
+        5,
+        "indices of the cluster state and their mappings, the journal at the start, an operation that is done",
     ),
     (
         "rdb-server/src/cluster.rs",

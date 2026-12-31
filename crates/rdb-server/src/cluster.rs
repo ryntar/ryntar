@@ -2172,7 +2172,7 @@ impl Node {
                             let mut new = im.mapping.clone();
                             new.take_dims(&i.mapping());
                             // (the masters keep it as it was declared: what the settings make of it is made here)
-                            let made = settings_for(im).and_then(|s| new.resolve(&s));
+                            let made = settings_for(im).and_then(|s| crate::memgov::acknowledged(|| new.resolve(&s)));
                             if let Err(e) = made {
                                 failed.get_or_insert(e);
                             }
@@ -4984,6 +4984,9 @@ fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<Index
     let analyzers =
         crate::analysis::Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
     crate::index::check_analyzers(&mapping, &analyzers)?;
+    crate::index::check_templates(mapping.dynamic_templates.iter(), &analyzers, &settings)?;
+    // (the nodes make the index after the masters have taken it: what they would refuse is refused here)
+    mapping.clone().resolve(&settings)?;
     crate::index::check_similarities(&mapping, None, &settings)?;
     let mut body = b.clone();
     if let Some(o) = body.as_object_mut() {
@@ -6416,7 +6419,17 @@ impl NewFields {
     /// Whether the index may have what was learned. (That looks at the whole mapping: only if anything was.)
     fn check(&self) -> EsResult<()> {
         match self.has_learned() {
-            true => self.probe.mapping().check_learned(&self.known),
+            true => {
+                let learned = self.probe.mapping();
+                learned.check_learned(&self.known)?;
+                let settings = self.probe.settings.read().map_err(|_| EsError::illegal("settings"))?;
+                // (the names in the new fields were looked up as they were added; where they may copy to is seen on the whole
+                // mapping alone, and few have such fields: the others are spared the copy)
+                match learned.fields.values().any(|f| !f.copy_to.is_empty()) {
+                    true => crate::api::guarded_reading(|| (*learned).clone().resolve(&settings)),
+                    false => Ok(()),
+                }
+            }
             false => Ok(()),
         }
     }

@@ -630,6 +630,46 @@ fn template_patterns(v: Option<&J>) -> Option<Vec<String>> {
     }
 }
 
+/// Gives a field the steps of the normalizer it names.
+fn normalize_with(f: &mut FieldDef, analysis: &J, version: u32) -> EsResult<()> {
+    let Some(name) = &f.normalizer else { return Ok(()) };
+    let def = analysis.get("normalizer").and_then(|n| n.get(name));
+    f.norm_lucene = version > 1;
+    f.norm_ops = match (name.as_str(), def) {
+        ("lowercase", None) => vec![NormOp::Lowercase],
+        (_, Some(d)) => {
+            let mut ops = Vec::new();
+            for filter in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
+                ops.push(match filter.as_str() {
+                    Some("lowercase") => NormOp::Lowercase,
+                    Some("uppercase") => NormOp::Uppercase,
+                    Some("asciifolding") => NormOp::AsciiFolding,
+                    Some("trim") => NormOp::Trim,
+                    other => {
+                        return Err(EsError::illegal(format!(
+                            "Custom normalizer [{name}] may not use filter [{}]",
+                            other.unwrap_or("?")
+                        )))
+                    }
+                });
+            }
+            ops
+        }
+        (_, None) => {
+            return Err(EsError::mapper_parsing(format!(
+                "normalizer [{name}] not found for field [{}]",
+                f.path.rsplit('.').next().unwrap_or(&f.path)
+            )))
+        }
+    };
+    Ok(())
+}
+
+/// Tells that a field of an index that is there goes without what an older version let it have.
+fn mended(field: &str, what: &str, name: &str) {
+    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a field names what is not there or not allowed: it goes without"; field = field, parameter = what, value = name);
+}
+
 /// Checks a dynamic template the way ES does when the mapping is put.
 fn check_dynamic_template(name: &str, t: &J) -> EsResult<()> {
     let bad = |msg: String| EsError::new(400, "mapper_parsing_exception", msg);
@@ -1910,6 +1950,7 @@ impl Mapping {
         // (a source is written down at each of its targets: long names by many targets are more than the request)
         let mut known: HashMap<&str, HashSet<String>> = HashMap::new();
         let mut bytes = 0;
+        let mut illegal: Vec<(String, String)> = Vec::new();
         for (source, target) in sources.iter().flat_map(|(s, ts)| ts.iter().map(move |t| (s, t))) {
             // a value may be copied to the nested object it is in or to an enclosing level, nowhere else
             if !self.nested.is_empty() {
@@ -1919,6 +1960,11 @@ impl Mapping {
                     inner == outer || inner.strip_prefix(outer).is_some_and(|r| r.starts_with('.'))
                 };
                 if let Some(to) = to {
+                    if !from.is_some_and(|f| inside(f, to)) && crate::memgov::is_acknowledged() {
+                        mended(source, "copy_to", target);
+                        illegal.push((source.clone(), target.clone()));
+                        continue;
+                    }
                     if !from.is_some_and(|f| inside(f, to)) {
                         return Err(EsError::illegal(format!(
                             "Illegal combination of [copy_to] and [nested] mappings: [copy_to] may only copy data to the current nested document or any of its parents, however one [copy_to] directive is trying to copy data from nested object [{}] to [{to}]",
@@ -1938,13 +1984,18 @@ impl Mapping {
                 if seen.insert(source.clone()) {
                     bytes += source.len();
                     let most = most_path_bytes();
-                    if bytes > most {
+                    if bytes > most && !crate::memgov::is_acknowledged() {
                         return Err(EsError::illegal(format!(
                             "Limit of [{most}] bytes of field names in [copy_to] has been exceeded"
                         )));
                     }
                     t.copy_from.push(source.clone());
                 }
+            }
+        }
+        for (source, target) in illegal {
+            if let Some(f) = self.fields.get_mut(&source) {
+                f.copy_to.retain(|t| *t != target);
             }
         }
         self.sync_aliases();
@@ -1958,36 +2009,38 @@ impl Mapping {
             .filter_map(|f| f.constant.clone().map(|c| (f.path.clone(), f.col, c)))
             .collect();
         for f in self.fields.values_mut() {
-            let Some(name) = &f.normalizer else { continue };
-            let def = analysis.get("normalizer").and_then(|n| n.get(name));
-            f.norm_lucene = version > 1;
-            f.norm_ops = match (name.as_str(), def) {
-                ("lowercase", None) => vec![NormOp::Lowercase],
-                (_, Some(d)) => {
-                    let mut ops = Vec::new();
-                    for filter in d.get("filter").and_then(|x| x.as_array()).into_iter().flatten() {
-                        ops.push(match filter.as_str() {
-                            Some("lowercase") => NormOp::Lowercase,
-                            Some("uppercase") => NormOp::Uppercase,
-                            Some("asciifolding") => NormOp::AsciiFolding,
-                            Some("trim") => NormOp::Trim,
-                            other => {
-                                return Err(EsError::illegal(format!(
-                                    "Custom normalizer [{name}] may not use filter [{}]",
-                                    other.unwrap_or("?")
-                                )))
-                            }
-                        });
-                    }
-                    ops
+            match normalize_with(f, analysis, version) {
+                // (an index that is there has to open: documents were written to it, as they are where the name of the
+                // normalizer came from a dynamic template and nobody looked for it)
+                Err(_) if crate::memgov::is_acknowledged() => {
+                    mended(&f.path, "normalizer", f.normalizer.as_deref().unwrap_or_default());
+                    f.normalizer = None;
                 }
-                (_, None) => {
-                    return Err(EsError::mapper_parsing(format!(
-                        "normalizer [{name}] of field [{}] not found",
-                        f.path
-                    )))
-                }
-            };
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the field that a document has just added at `path`, with its sub-fields, as [`Mapping::resolve`] does
+    /// with those of a request: what a dynamic template names has to be there.
+    pub fn resolve_added(
+        &mut self,
+        path: &str,
+        settings: &Settings,
+        analyzers: &crate::analysis::Registry,
+    ) -> EsResult<()> {
+        let below = format!("{path}.");
+        let added = self.fields.range_mut(path.to_string()..);
+        for (_, f) in added.take_while(|(p, _)| *p == path || p.starts_with(path)) {
+            if f.path != path && !f.path.starts_with(&below) {
+                continue;
+            }
+            normalize_with(f, &settings.analysis, settings.analysis_version)?;
+            if let FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } = &f.ty {
+                analyzers.get(analyzer)?;
+                analyzers.get(f.search_analyzer().unwrap_or(analyzer))?;
+            }
         }
         Ok(())
     }

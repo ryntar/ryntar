@@ -302,6 +302,10 @@ pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsErr
     let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
     crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
     crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
+    let given = own["mappings"]["dynamic_templates"].as_array();
+    let given = |name: &str| given.is_some_and(|g| g.iter().any(|t| t.get(name).is_some()));
+    let templates = mapping.dynamic_templates.iter().filter(|t| given(&t.0));
+    crate::index::check_templates(templates, &analyzers, &settings).map_err(of_mapping)?;
     crate::index::check_similarities(&mapping, None, &settings).map_err(of_mapping)?;
     for (alias, def) in body["aliases"].as_object().into_iter().flatten() {
         if let Some(f) = def.get("filter") {
@@ -1776,7 +1780,9 @@ impl Server {
             .map_err(|e| EsError::new(500, "corrupt_state_exception", e.to_string()))?;
         let known = (generation, mapping);
         let (generation, mapping) = Index::later_mapping(&*self.storage, &settings.uuid, known)?;
-        let idx = Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone())?
+        // (an older version let it have what it refuses now)
+        let open = || Index::new(&n, settings, mapping, self.storage.clone(), self.cache.clone());
+        let idx = crate::memgov::acknowledged(open)?
             .with_generation(generation)
             .into_shared();
         // (an index that cannot be opened answers so itself, and the others are there)
@@ -2975,6 +2981,10 @@ impl Server {
             }
             let idx = Index::new(name, settings, mapping, self.storage.clone(), self.cache.clone())?.into_shared();
             crate::index::check_analyzers(&idx.mapping(), &idx.analyzers)?;
+            if !of_another {
+                let settings = idx.settings.read().map_err(|_| EsError::illegal("settings"))?.clone();
+                crate::index::check_templates(idx.mapping().dynamic_templates.iter(), &idx.analyzers, &settings)?;
+            }
             self.open_index(&idx)?;
             for (an, f) in aliases
                 .into_iter()

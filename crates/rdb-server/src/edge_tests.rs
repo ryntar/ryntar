@@ -723,3 +723,167 @@ fn index_patterns_have_the_length_of_a_name() {
     assert_eq!(put("a".repeat(255)).0, 200);
     assert_eq!(put("a".repeat(256)).0, 400);
 }
+
+fn found(s: &crate::api::Server, index: &str, q: J) -> (J, J) {
+    let hits = good(s, &format!("POST /{index}/_search"), json!({"query": q.clone()}));
+    let count = good(s, &format!("POST /{index}/_count"), json!({ "query": q }));
+    (hits["hits"]["total"]["value"].clone(), count["count"].clone())
+}
+
+#[test]
+fn a_text_without_words_is_found_nowhere() {
+    let s = server();
+    let text = json!({"type": "text", "analyzer": "english"});
+    good(
+        &s,
+        "PUT /w",
+        json!({"mappings": {"properties": {"t": text.clone(), "u": text, "s": {"type": "text"}}}}),
+    );
+    for i in 1..4 {
+        let d = json!({"t": "red fox", "u": "green dog", "s": "the red fox"});
+        good(&s, &format!("PUT /w/_doc/{i}?refresh=true"), d);
+    }
+    let none = (json!(0), json!(0));
+    let all = (json!(3), json!(3));
+    for q in ["the", "!!!", ""] {
+        for op in ["or", "and"] {
+            for zero in ["none", "all"] {
+                let want = if zero == "all" { &all } else { &none };
+                let o = json!({"query": q, "fields": ["t", "u"], "operator": op, "zero_terms_query": zero});
+                assert_eq!(found(&s, "w", json!({ "combined_fields": o.clone() })), *want, "{o}");
+                for ty in ["cross_fields", "best_fields", "most_fields", "bool_prefix"] {
+                    let mut o = o.clone();
+                    o["type"] = ty.into();
+                    assert_eq!(found(&s, "w", json!({ "multi_match": o.clone() })), *want, "{o}");
+                }
+            }
+        }
+    }
+    let q = json!({"query": {"combined_fields": {"query": "the", "fields": ["t", "u"]}}});
+    assert_eq!(
+        good(&s, "POST /w/_delete_by_query?refresh=true", q)["deleted"],
+        json!(0)
+    );
+    // more words than there are, also as a part of another query
+    let many = json!({"match": {"s": {"query": "red fox", "minimum_should_match": 3}}});
+    let prefix = json!({"match_bool_prefix": {"s": {"query": "red fox d", "minimum_should_match": 4}}});
+    for q in [many, prefix] {
+        for b in [
+            json!({"must": [q.clone()]}),
+            json!({"should": [q.clone()]}),
+            json!({"filter": [q.clone()]}),
+            json!({"must": [q.clone(), {"match": {"s": "red"}}]}),
+            json!({"must": [{"dis_max": {"queries": [q.clone()]}}]}),
+        ] {
+            assert_eq!(found(&s, "w", json!({ "bool": b.clone() })), none, "{b}");
+        }
+        let not = json!({"bool": {"must_not": [q.clone()], "should": [{"match": {"s": "red"}}]}});
+        assert_eq!(found(&s, "w", not), all, "{q}");
+    }
+}
+
+#[test]
+fn a_number_in_a_string_is_no_date() {
+    let s = server();
+    let doc = json!({"a": "1234", "b": "2015", "c": " 2015 ", "d": "2015-01-01", "e": "12.5", "f": "20150101",
+        "g": "2015-01", "h": "-2015", "i": "+2015", "j": "2015f"});
+    good(&s, "PUT /n/_doc/1", doc);
+    let m = good(&s, "GET /n/_mapping", J::Null);
+    for (k, f) in m["n"]["mappings"]["properties"].as_object().unwrap() {
+        let want = if ["d", "g"].contains(&k.as_str()) {
+            "date"
+        } else {
+            "text"
+        };
+        assert_eq!(f["type"], json!(want), "{k}");
+    }
+    good(&s, "PUT /n/_doc/2", json!({"a": "AB12"}));
+}
+
+#[test]
+fn what_a_dynamic_template_names_is_there() {
+    let s = server();
+    let of = |mapping: J| json!({"mappings": {"dynamic_templates": [{"x": {"match_mapping_type": "string", "mapping": mapping}}]}});
+    for m in [
+        json!({"type": "keyword", "normalizer": "nope"}),
+        json!({"type": "text", "analyzer": "nope"}),
+        json!({"type": "text", "search_analyzer": "nope"}),
+        json!({"type": "text", "fields": {"raw": {"type": "keyword", "normalizer": "nope"}}}),
+    ] {
+        let (st, why) = bad(&s, "PUT /tpl", of(m.clone()));
+        assert!(
+            st == 400 && why.contains("dynamic template [x] has invalid content"),
+            "{m}: {st} {why}"
+        );
+        let t = json!({"index_patterns": ["tt*"], "template": of(m.clone())});
+        assert_eq!(bad(&s, "PUT /_index_template/tt", t).0, 400, "{m}");
+    }
+    // the name comes with the field: the document is refused, and the index goes on without it
+    good(&s, "PUT /tpl", of(json!({"type": "keyword", "normalizer": "{name}"})));
+    let (st, why) = bad(&s, "PUT /tpl/_doc/1", json!({"nope": "X"}));
+    assert!(
+        st == 400 && why.contains("normalizer [nope] not found for field [nope]"),
+        "{why}"
+    );
+    good(&s, "PUT /tpl/_doc/1?refresh=true", json!({"lowercase": "ABC"}));
+    let m = good(&s, "GET /tpl/_mapping", J::Null);
+    let names: Vec<&String> = m["tpl"]["mappings"]["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(names, ["lowercase"]);
+    // and the normalizer does its work from the first document on
+    let q = json!({"term": {"lowercase": "abc"}});
+    assert_eq!(found(&s, "tpl", q), (json!(1), json!(1)));
+}
+
+#[test]
+fn an_index_that_names_a_normalizer_nobody_has_opens() {
+    use crate::mapping::{Mapping, Settings};
+    let settings = Settings::parse(&J::Null, "u".into(), 0).unwrap();
+    let of = json!({"properties": {"k": {"type": "keyword", "normalizer": "nope"},
+        "c": {"type": "keyword", "copy_to": "n.v"}, "n": {"type": "nested", "properties": {"v": {"type": "keyword"}}}}});
+    let mut m = Mapping::from_json(&of).unwrap();
+    assert!(m.resolve(&settings).is_err());
+    crate::memgov::acknowledged(|| m.resolve(&settings)).unwrap();
+    assert!(m.get("k").unwrap().normalizer.is_none() && m.get("c").unwrap().copy_to.is_empty());
+    m.resolve(&settings).unwrap();
+}
+
+#[test]
+fn names_and_maps_as_deep_as_anyone_likes_are_refused() {
+    let s = server();
+    good(&s, "PUT /d/_doc/1?refresh=true", json!({"n": 1}));
+    let of = |n: usize| {
+        let name = vec!["a"; n].join(".");
+        json!({"source": {"index": "d"}, "pivot": {"group_by": {name: {"terms": {"field": "n"}}},
+            "aggregations": {"m": {"max": {"field": "n"}}}}})
+    };
+    good(&s, "POST /_transform/_preview", of(20));
+    let (st, why) = bad(&s, "POST /_transform/_preview", of(200_000));
+    assert!(st == 400 && why.contains("levels") && why.len() < 1000, "{st}");
+    let map = |n: usize| {
+        let q = format!("ROW x = 1 | EVAL y = f(x, {}1{})", r#"{"a":"#.repeat(n), "}".repeat(n));
+        bad(&s, "POST /_query", json!({ "query": q }))
+    };
+    assert!(map(150).1.contains("Unknown function [f]"));
+    assert!(map(150_000).0 == 400);
+}
+
+#[test]
+fn a_shape_is_simplified_by_a_tolerance_that_is_one() {
+    let s = server();
+    let q = |tol: &str| {
+        let q =
+            format!(r#"ROW g = TO_GEOSHAPE("LINESTRING(0 0, 1 1, 2 0)") | EVAL s = ST_SIMPLIFY(g, {tol}) | KEEP s"#);
+        call(&s, "POST /_query", json!({ "query": q }))
+    };
+    for tol in ["-1", "-1.0"] {
+        let (st, v) = q(tol);
+        assert!(
+            st == 400 && v["error"]["reason"] == json!("tolerance must not be negative"),
+            "{v}"
+        );
+    }
+    assert_eq!(
+        q("0.0").1["values"][0][0],
+        json!("LINESTRING (0.0 0.0, 1.0 1.0, 2.0 0.0)")
+    );
+}

@@ -4190,6 +4190,10 @@ impl<'a> ShardCtx<'a> {
                         Some(f) => self.search_analyzer(f, more.analyzer.as_deref())?.terms(query),
                         None => vec![query.clone()],
                     };
+                    // (a text without words, "the" or "!!!", is found nowhere: a `bool` without clauses would be found everywhere)
+                    if terms.is_empty() {
+                        return Ok(filt(RoaringBitmap::new(), 0.0));
+                    }
                     // (a clause for every word in every field)
                     limits::check_clauses(terms.len())?;
                     if words_least(more.msm.as_ref(), *and, terms.len())? > terms.len() as i64 {

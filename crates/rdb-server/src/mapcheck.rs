@@ -372,12 +372,16 @@ fn dynamic_template(name: &str, t: &J) -> EsResult<()> {
         }
         Some(_) => None,
     };
-    let Some(cause) = refused else { return Ok(()) };
+    refused.map_or(Ok(()), |cause| Err(invalid_template(name, t, cause)))
+}
+
+/// The error of a dynamic template that could make no field.
+pub(crate) fn invalid_template(name: &str, t: &J, cause: EsError) -> EsError {
     let mut e = EsError::mapper_parsing(format!(
         "Failed to parse mapping: dynamic template [{name}] has invalid content [{t}]"
     ));
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
-    Err(e)
+    e
 }
 
 /// Settings of an index that would be taken and not carried out. `flat`: by their full names.

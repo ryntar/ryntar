@@ -858,8 +858,10 @@ impl ShardCtx<'_> {
             }
             Q::Match { boost, .. } => match self.match_clauses(q)?.map(checked).transpose()? {
                 Some((terms, _)) if terms.len() > 1 && *boost != 1.0 => None,
+                // (more words than there are: nothing is found, which is no part)
+                Some((terms, min)) if min > terms.len() as i64 => None,
                 Some((terms, min)) if min <= 1 || terms.len() == 1 => Some(Parts::Any(terms)),
-                Some((terms, min)) if min >= terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
+                Some((terms, min)) if min == terms.len() as i64 => Some(Parts::All(terms, vec![], vec![])),
                 _ => None,
             },
             Q::BoolPrefix {

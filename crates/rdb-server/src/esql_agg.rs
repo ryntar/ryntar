@@ -319,6 +319,7 @@ impl Agg {
         };
         st.n += 1;
         for v in v.each() {
+            crate::util::paced(outs.len());
             for o in outs {
                 // (from `most` on those before are in order: the last of them is what a value has to be better than)
                 if all.len() >= most {

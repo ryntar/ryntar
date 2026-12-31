@@ -1173,14 +1173,9 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job]) -
             };
             crate::index::write_json(&**storage, &format!("{}/{sh}/manifest.json", p.meta.uuid), &manifest)?;
         }
-        let index = Index::new(
-            &p.target,
-            settings_for(&p.meta)?,
-            std::mem::take(&mut p.meta.mapping),
-            storage.clone(),
-            srv.cache.clone(),
-        )?
-        .into_shared();
+        let (settings, mapping) = (settings_for(&p.meta)?, std::mem::take(&mut p.meta.mapping));
+        let made = || Index::new(&p.target, settings, mapping, storage.clone(), srv.cache.clone());
+        let index = crate::memgov::acknowledged(made)?.into_shared();
         srv.open_index(&index).map_err(|e| {
             restore_err(format!(
                 "{} index [{}] cannot be opened: {}",

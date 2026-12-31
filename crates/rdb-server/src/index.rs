@@ -3245,6 +3245,43 @@ pub fn check_analyzers(mapping: &Mapping, analyzers: &Registry) -> EsResult<()> 
     Ok(())
 }
 
+/// What dynamic templates name has to be there when they are given: a document that brings a field finds out else.
+pub fn check_templates<'a>(
+    templates: impl Iterator<Item = &'a (String, J)>,
+    analyzers: &Registry,
+    settings: &Settings,
+) -> EsResult<()> {
+    fn missing(field: &str, m: &J, analyzers: &Registry, settings: &Settings) -> Option<EsError> {
+        for (k, name) in m.as_object()?.iter().filter_map(|(k, v)| Some((k, v.as_str()?))) {
+            // (`{name}`: every field has another)
+            if name.contains('{') {
+                continue;
+            }
+            match k.as_str() {
+                "normalizer" if name != "lowercase" && settings.analysis["normalizer"].get(name).is_none() => {
+                    let why = format!("normalizer [{name}] not found for field [{field}]");
+                    return Some(EsError::mapper_parsing(why));
+                }
+                "analyzer" | "search_analyzer" | "search_quote_analyzer" => {
+                    if let Err(e) = analyzers.get(name) {
+                        return Some(e);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let below = m.get("fields").and_then(J::as_object).into_iter().flatten();
+        below.into_iter().find_map(|(k, m)| missing(k, m, analyzers, settings))
+    }
+    for (name, t) in templates {
+        crate::util::in_time();
+        if let Some(cause) = missing(name, &t["mapping"], analyzers, settings) {
+            return Err(crate::mapcheck::invalid_template(name, t, cause));
+        }
+    }
+    Ok(())
+}
+
 /// A batch taken from a shard's buffer to be written out without the lock (see `Index::flush_unlocked`).
 struct Batch {
     /// the number of its first document
@@ -3789,6 +3826,12 @@ impl Index {
             copy.update(body)?;
             copy.resolve(&settings)?;
             check_analyzers(&copy, &self.analyzers)?;
+            let new = |t: &(String, J)| !now.dynamic_templates.contains(t);
+            check_templates(
+                copy.dynamic_templates.iter().filter(|t| new(t)),
+                &self.analyzers,
+                &settings,
+            )?;
             check_similarities(&copy, Some(now), &settings)?;
             crate::nested::check_fields_limit(&copy, &settings)?;
             Ok(copy)
@@ -4004,7 +4047,9 @@ impl Index {
                 return Ok(doc);
             }
             learned.check_learned(&known)?;
-            let learned = Arc::try_unwrap(learned).unwrap_or_else(|m| (*m).clone());
+            let mut learned = Arc::try_unwrap(learned).unwrap_or_else(|m| (*m).clone());
+            // (as a request that brings these fields: what is refused there would be a mapping that nobody can read)
+            learned.resolve(&*self.settings.read().map_err(|_| EsError::illegal("settings"))?)?;
             drop(known);
             // (the fields stay whatever becomes of the document)
             if crate::memgov::apart(|| self.adopt(generation, learned))? {
@@ -4720,6 +4765,15 @@ impl Index {
             let count = |m: &Mapping| (m.fields.len(), m.objects.len(), m.disabled.len());
             let before = count(m);
             let added = m.dynamic_field(path, probe)?;
+            if added.is_some() && !probe.is_object() {
+                let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
+                m.resolve_added(path, &settings, &self.analyzers).map_err(|e| {
+                    let why = format!("failed to parse: {}", e.reason);
+                    let mut outer = EsError::new(400, "document_parsing_exception", why);
+                    outer.extra.push(("caused_by".into(), J::Object(e.cause())));
+                    outer
+                })?;
+            }
             // (an index over the limit already, which was lowered, still takes documents without new fields)
             if count(m) != before && m.is_over(limit) {
                 return Err(EsError::illegal(format!(
