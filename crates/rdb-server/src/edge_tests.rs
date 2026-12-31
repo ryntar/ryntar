@@ -1426,3 +1426,90 @@ fn scripts_in_nested_in_nested() {
     assert_eq!(hits[0]["fields"]["d"], json!([5]), "{v}");
     assert_eq!(hits[1]["fields"]["d"], json!([4]));
 }
+
+/// A pattern that finds the alias of a hidden index deletes what it names, not that index.
+#[test]
+fn a_pattern_does_not_delete_a_hidden_index_by_its_alias() {
+    let s = server();
+    let m = json!({"settings": {"index.hidden": true}, "aliases": {"logs-a": {}}});
+    good(&s, "PUT /logs-secret", m);
+    good(&s, "PUT /logs-1", J::Null);
+    let found = |e: &str| -> Vec<String> {
+        let all = s.cat().resolve_own(e, true).unwrap();
+        all.iter().map(|i| i.name.clone()).collect()
+    };
+    assert_eq!(found("logs-*"), ["logs-1"]);
+    assert_eq!(found("logs-secret"), ["logs-secret"]);
+}
+
+/// The inner hits of a join go through the alias the search was asked of.
+#[test]
+fn inner_hits_of_a_join_keep_the_filter_of_the_alias() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"j": {"type": "join", "relations": {"p": "c"}},
+        "open": {"type": "boolean"}}},
+        "aliases": {"seen": {"filter": {"term": {"open": true}}}}});
+    good(&s, "PUT /jf", m);
+    good(&s, "PUT /jf/_doc/1", json!({"j": "p", "open": true}));
+    for (id, open) in [(2, true), (3, false)] {
+        good(
+            &s,
+            &format!("PUT /jf/_doc/{id}?routing=1&refresh=true"),
+            json!({"j": {"name": "c", "parent": 1}, "open": open}),
+        );
+    }
+    let q = json!({"query": {"has_child": {"type": "c", "query": {"match_all": {}}, "inner_hits": {}}}});
+    let count = |of: &str| {
+        let v = good(&s, &format!("POST /{of}/_search"), q.clone());
+        v["hits"]["hits"][0]["inner_hits"]["c"]["hits"]["total"]["value"].clone()
+    };
+    assert_eq!((count("seen"), count("jf")), (json!(1), json!(2)));
+    // (nothing is no name of a parent)
+    let d = json!({"j": {"name": "c", "parent": null}});
+    assert_eq!(call(&s, "PUT /jf/_doc/4?routing=1", d).0, 400);
+}
+
+/// The bounds of a range over a runtime field are values of its type.
+#[test]
+fn bounds_of_runtime_ranges_are_read() {
+    let s = server();
+    for n in [1, 2, 3] {
+        good(&s, &format!("PUT /rr/_doc/{n}?refresh=true"), json!({ "n": n }));
+    }
+    let ask = |r: J| json!({"runtime_mappings": {"v": {"type": "long", "script": "emit(doc['n'].value)"}}, "query": {"range": {"v": r}}});
+    let count = |r: J| good(&s, "POST /rr/_search", ask(r))["hits"]["total"]["value"].clone();
+    assert_eq!(count(json!({"gte": 1.5})), 2);
+    assert_eq!(count(json!({"gt": "1.5", "lt": 2.5})), 1);
+    assert_eq!(call(&s, "POST /rr/_search", ask(json!({"gte": "abc"}))).0, 400);
+}
+
+/// All indices are copied only when that is said.
+#[test]
+fn a_reindex_of_nothing_is_refused() {
+    let s = server();
+    for of in [json!([]), json!(""), json!([5])] {
+        let b = json!({"source": {"index": of}, "dest": {"index": "d"}});
+        assert_eq!(call(&s, "POST /_reindex", b).0, 400);
+    }
+}
+
+/// A row without the column it is sorted by is a row all the same.
+#[test]
+fn sql_sorts_indices_without_the_field() {
+    let s = server();
+    good(&s, "PUT /sa/_doc/1?refresh=true", json!({"a": 1, "v": 7}));
+    good(&s, "PUT /sb/_doc/1?refresh=true", json!({"a": 2}));
+    let v = good(&s, "POST /_sql", json!({"query": "SELECT a, v FROM \"s*\" ORDER BY v"}));
+    assert_eq!(v["rows"], json!([[1, 7], [2, null]]));
+}
+
+/// The destination of a transform is no index its source will find once it is made.
+#[test]
+fn a_transform_does_not_read_what_it_writes() {
+    let s = server();
+    good(&s, "PUT /tt-1/_doc/1?refresh=true", json!({"k": "a", "n": 1}));
+    let t = json!({"source": {"index": "tt-*"}, "dest": {"index": "tt-out"}, "pivot": {
+        "group_by": {"k": {"terms": {"field": "k.keyword"}}}, "aggregations": {"n": {"sum": {"field": "n"}}}}});
+    let (st, why) = bad(&s, "PUT /_transform/own", t);
+    assert!(st == 400 && why.contains("is included in source expression"), "{why}");
+}

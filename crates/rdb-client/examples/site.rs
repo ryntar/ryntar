@@ -82,6 +82,10 @@ fn only_allowed_countries(call: &Call<'_>, body: &mut serde_json::Value) -> Resu
         .get::<User>()
         .ok_or_else(|| Error::Rejected("a search without a user".into()))?;
     if let Some(countries) = user.countries {
+        // (these look past the query, and so past the filter)
+        if let Some(part) = rdb_client::beside_query(body) {
+            return Err(Error::Rejected(format!("[{part}] is not open to users")));
+        }
         let query = body.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}));
         body["query"] = json!({"bool": {"must": [query], "filter": [{"terms": {"country": countries}}]}});
     }

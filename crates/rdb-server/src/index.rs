@@ -4905,7 +4905,7 @@ impl Index {
                 }
             };
             state.count += 1;
-            if state.count > limit {
+            if state.count > limit && !crate::memgov::is_acknowledged() {
                 return Err(EsError::document_parsing(format!(
                     "[1:1] The number of nested documents has exceeded the allowed limit of [{limit}]. This limit can be set by changing the [index.mapping.nested_objects.limit] index level setting."
                 )));
@@ -9196,11 +9196,16 @@ impl Catalog {
                 .map(|(n, _)| n)
                 .collect()
         };
+        let o = crate::ixopts::now();
         Ok(list
             .into_iter()
             .filter(|i| {
                 let of = |n: &str| names.contains(&n) || wild.iter().any(|w| util::named(w, n));
-                of(&i.name) || stream_of(&i.name).into_iter().any(|n| of(n))
+                // (a pattern that finds an alias of a hidden index does not stand for that index)
+                let left = |w: &&str| util::named(w, &i.name) && !o.leaves_out(w, &i.name, i.is_hidden());
+                names.contains(&i.name.as_str())
+                    || wild.iter().any(left)
+                    || stream_of(&i.name).into_iter().any(|n| of(n))
             })
             .collect())
     }

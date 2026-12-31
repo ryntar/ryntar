@@ -991,6 +991,8 @@ thread_local! {
 }
 
 fn checked(node: &Node, doc: u32) -> EsResult<Vec<Interval>> {
+    // (that of a request which was ended before it was looked at)
+    FAILED.take();
     let list = node.intervals(doc);
     FAILED.take().map_or(Ok(list), Err)
 }

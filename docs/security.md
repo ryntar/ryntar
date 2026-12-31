@@ -307,7 +307,8 @@ the requests the server works on may wait for services (the others get 429).
 
 The `api_key` of an endpoint is never shown again. It is kept **in plain text** in the metadata of the server or the cluster, so
 protect the data directory and the store; it is not in snapshots. Making, changing and asking an endpoint needs the role `admin`;
-who may write to an index with a `semantic_text` field uses its endpoint without a right of their own.
+who may write to an index with a `semantic_text` field uses its endpoint without a right of their own, and so does who
+searches with a `query_vector_builder`, as in Elasticsearch.
 
 ## Resource limits that double as protection
 

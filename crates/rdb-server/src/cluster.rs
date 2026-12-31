@@ -5241,6 +5241,7 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
         ));
     }
     crate::esql::view::name_taken(&n.sm.get().meta, name)?;
+    n.server.check_no_stream(name)?;
     let r = create_index_cmd(n, name, &b, Making::default())?;
     if !created(name, &r)? {
         return Err(EsError::exists(name, r["uuid"].as_str().unwrap_or("")));
@@ -5325,7 +5326,7 @@ pub(crate) fn delete_this_index(n: &Node, i: &Index) -> EsResult<()> {
 }
 
 /// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
-fn drop_objects(n: &Node, uuid: &str) {
+pub(crate) fn drop_objects(n: &Node, uuid: &str) {
     let (store, uuid, i_uuid) = (n.store.clone(), uuid.to_string(), uuid.to_string());
     let work = move || {
         if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
@@ -6842,6 +6843,10 @@ fn parse_bulk(
         if id.as_deref() == Some("") {
             early.get_or_insert_with(|| EsError::illegal("if _id is specified it must not be empty"));
         }
+        // (before anything is told of the alias or index)
+        if early.is_none() {
+            early = crate::scope::check_write(&n.server, &idx).err();
+        }
         if early.is_none() {
             let asked = crate::api::Server::required(req, m);
             early = n.server.check_required(&idx, asked).err();
@@ -7394,7 +7399,7 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
             Some((shards, _)) => shards.iter().map(|s| s.clone_rs()).collect(),
             None => n.rshards(idx.copied().unwrap_or("_all"), req)?,
         };
-        knn_by_id(n, req, shards, keep, &mut b)?;
+        knn_by_id(n, shards, keep, &mut b)?;
     }
     let had_knn = had_knn && with_query;
     let pit = b.get("pit").cloned();
@@ -7435,6 +7440,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         false => e,
     })?;
     let scroll = req.param("scroll").map(util::parse_keep_alive).transpose()?;
+    if scroll.is_some() {
+        crate::api::check_scroll(&sreq)?;
+    }
     let mut searched: Vec<Arc<Index>> = Vec::new();
     {
         let cat = n.server.cat();
@@ -7677,7 +7685,7 @@ fn cluster_stats(n: &Node, req: &Request, idx: Option<&&str>, metric: Option<&&s
 /// `POST <alias>/_rollover[/<new>]` in a cluster: the conditions are judged on the numbers of all nodes,
 /// the new index is created and the alias moved through the cluster state.
 fn rollover(n: &Node, req: &Request, target: &str, new: Option<&&str>) -> EsResult<Response> {
-    let body = crate::api::body_json(req)?;
+    let body = crate::ixsettings::of_index(crate::api::body_json(req)?)?;
     let conditions = crate::datastream::parse_conditions(&body)?;
     if crate::datastream::get(&n.server, target).is_some() {
         if new.is_some() {
@@ -7764,7 +7772,7 @@ fn with_suggestions(
 /// clause first finds its `k` nearest documents over all shards (as a `knn` query, whose shards each return
 /// their own nearest `k`), and the section becomes a query that matches these documents by index and id,
 /// each scored with its similarity (`constant_score` keeps the f32 score exactly), added to `query`.
-fn knn_by_id(n: &Node, req: &Request, shards: Vec<RShard>, keep: Option<u64>, b: &mut J) -> EsResult<()> {
+fn knn_by_id(n: &Node, shards: Vec<RShard>, keep: Option<u64>, b: &mut J) -> EsResult<()> {
     if b.get("profile") == Some(&J::Bool(true)) {
         return Err(EsError::unsupported(
             "[profile] of a search with a [knn] section in cluster mode",
@@ -7779,7 +7787,8 @@ fn knn_by_id(n: &Node, req: &Request, shards: Vec<RShard>, keep: Option<u64>, b:
         Some(one) => vec![one],
         None => vec![],
     };
-    let params: Vec<(String, String)> = req.query.iter().filter(|(k, _)| k != "scroll").cloned().collect();
+    // (the parameters are about the whole search: its page is not that of the nearest ones)
+    let params: Vec<(String, String)> = Vec::new();
     let mut should = Vec::new();
     for mut c in clauses {
         let name = c.as_object_mut().and_then(|o| o.remove("_name"));
@@ -7789,7 +7798,10 @@ fn knn_by_id(n: &Node, req: &Request, shards: Vec<RShard>, keep: Option<u64>, b:
             return Err(EsError::unsupported("[inner_hits] of a [knn] section in cluster mode"));
         }
         c[crate::vectors::SECTION] = json!(true);
-        let sub = json!({"size": k, "_source": false, "track_total_hits": false, "query": {"knn": c}});
+        let mut sub = json!({"size": k, "_source": false, "track_total_hits": false, "query": {"knn": c}});
+        if let Some(boosts) = b.get("indices_boost") {
+            sub["indices_boost"] = boosts.clone();
+        }
         let sreq = SearchReq::parse(&sub, &params)?;
         let exec = Remote {
             node: n,

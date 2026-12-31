@@ -3270,7 +3270,7 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// FLUSHALL and FLUSHDB of database 0 drop every index, as in RediSearch.
 pub fn drop_all(c: &mut Ctx) {
-    if c.db != 0 || !c.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
+    if !c.kv.ft_on.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let names: Vec<String> =

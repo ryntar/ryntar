@@ -782,7 +782,11 @@ pub fn leaves_to_chance(body: &str) -> bool {
         body.match_indices("Date").any(|(i, _)| before(i))
     };
     // (`script`, `map_script`, `minimum_should_match_script`)
-    let asked = body.contains("script\"") && (["andom", "shuffle"].iter().any(|w| body.contains(w)) || date());
+    let asked = body.contains("script\"")
+        && (["andom", "shuffle", "currentTimeMillis", "nanoTime"]
+            .iter()
+            .any(|w| body.contains(w))
+            || date());
     asked || body.contains("\"random_score\"")
 }
 
@@ -805,6 +809,7 @@ mod tests {
             "new Random().nextInt()",
             "UUID.randomUUID()",
             "new Date()",
+            "System.currentTimeMillis()",
             "new\nDate()",
             "Collections.shuffle(l)",
         ] {

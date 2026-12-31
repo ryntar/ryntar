@@ -200,7 +200,10 @@ pub fn flushdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
         c.kv.db.epoch.fetch_add(1, Ordering::Relaxed);
         c.fx.wake = true;
         c.fx.flushed = true;
-        crate::cmd::search::drop_all(c);
+        // (the indexes are over the keys of database 0)
+        if c.db == 0 {
+            crate::cmd::search::drop_all(c);
+        }
         return Reply::Ok;
     }
     c.fx.flushed = true;

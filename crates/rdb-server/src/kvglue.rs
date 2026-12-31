@@ -824,7 +824,8 @@ fn indexer(core: Weak<Core>, kv: Arc<rdb_kv::Kv>, p: Arc<Pending>, stop: Arc<Ato
                 index_hashes(&core, &kv, gone).keep(&kv, &p);
             };
             let whole = || Ok(stale_docs(&core, &kv, &over, &mut each));
-            if !crate::api::guarded_reading(whole).unwrap_or(false) && !over() {
+            // (one that was broken off has not seen all, and must not pass for done at the end)
+            if !crate::api::guarded_reading(whole).unwrap_or(false) || over() {
                 look.push(std::time::Instant::now() + Duration::from_secs(10));
             }
         }
@@ -2700,6 +2701,16 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         kv.has_caught_up.store(true, Ordering::Relaxed);
     }
     let stop = Arc::new(AtomicBool::new(false));
+    /// Ends the threads when the module does not start after all: nobody else would.
+    struct Unless(Option<Arc<AtomicBool>>);
+    impl Drop for Unless {
+        fn drop(&mut self) {
+            if let Some(stop) = &self.0 {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let mut unless = Unless(Some(stop.clone()));
     let pending = Arc::new(Pending::default());
     let told = pending.clone();
     kv.set_hooks(Arc::new(Indexer(pending.clone(), Arc::downgrade(&kv))));
@@ -2757,6 +2768,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
     }
     let _ = core.set_kv(kv);
     rdb_common::log!(Module::Core, Level::Info, "kv listening (Redis protocol)"; addr = server.addr.to_string().as_str(), maxmemory = k.maxmemory.unwrap_or(0) as u64, persist = k.persist);
+    unless.0 = None;
     Ok(Running {
         server: Some(server),
         stop,
@@ -2913,10 +2925,10 @@ fn shared_api(
 
 /// The role that a request below `/_kv` or `/_queue` needs.
 pub(crate) fn required_role(m: &str, parts: &[&str]) -> Role {
-    match (m, parts.get(1)) {
-        (_, Some(&("_index" | "_sink" | "_shards"))) if m != "GET" => Role::Admin,
+    match (m, parts) {
+        (_, ["_kv", "_index" | "_sink" | "_shards", ..]) if !matches!(m, "GET" | "HEAD") => Role::Admin,
         // (a writing command needs Write: checked with the command)
-        ("POST", Some(&"_command")) => Role::Read,
+        ("POST", ["_kv", "_command"]) => Role::Read,
         ("GET" | "HEAD", _) => Role::Read,
         _ => Role::Write,
     }

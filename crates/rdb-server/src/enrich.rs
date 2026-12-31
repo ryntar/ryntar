@@ -241,7 +241,14 @@ fn sources(srv: &Server, policy: &J, closed_too: bool) -> EsResult<Vec<Source>> 
         ..crate::ixopts::IndicesOptions::STRICT
     };
     let mut out: BTreeMap<String, Source> = BTreeMap::new();
+    let mut wild = false;
     for expr in texts(policy, "indices") {
+        // (after a pattern a name with a minus takes away what was found)
+        if let Some(not) = expr.strip_prefix('-').filter(|_| wild) {
+            out.retain(|name, _| !crate::util::named(not, name));
+            continue;
+        }
+        wild |= expr.contains('*');
         let seen = crate::scope::narrow(srv, "POST", "_search", Some(expr))?;
         let there = match expr {
             // (each is one name or one pattern: a comma is a part of it, which no index has)

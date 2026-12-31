@@ -1391,6 +1391,10 @@ fn run_cluster(
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {
+                // (nothing names the files of the index it took the place of)
+                if let Some(old) = &p.instead {
+                    crate::cluster::drop_objects(n, old);
+                }
                 continue;
             }
             if let Some(why) = r["error"].as_str() {

@@ -452,7 +452,7 @@ fn wants(srv: &Server, i: usize, d: &mut Text) -> EsResult<Vec<(String, Piece)>>
                 _ => None,
             };
             if let Some((from, c)) = kept {
-                has = from.and_then(|e| e.get(MODEL)).cloned();
+                has = from.and_then(|e| e.get(MODEL)).cloned().or(has);
                 chunks.insert(p.to_string(), c.clone());
                 continue;
             }

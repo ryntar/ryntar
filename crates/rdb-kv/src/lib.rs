@@ -1216,7 +1216,8 @@ impl Kv {
             let r = apply(&mut c, spec, &argv);
             let held = rdb_common::sync::Firm::new();
             if spec.flags & cmd::WRITE == 0 && self.ctl.tracks() && !r.is_err() {
-                self.ctl.read(o.client, spec.keys(&argv).map(|i| &argv[i]), false);
+                // (`CLIENT CACHING` is for all of the transaction)
+                self.ctl.read(o.client, spec.keys(&argv).map(|i| &argv[i]), true);
             }
             c.owe(0);
             recs.append(&mut c.fx.journal);

@@ -622,6 +622,8 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             Some(x) => return plan_with(ctx, &x, scored),
             None => return Ok(None),
         },
+        // (a script runs only where the other clauses match, which the usual way sees to)
+        Q::Bool { .. } | Q::DisMax { .. } if q.has_script() => return Ok(None),
         Q::DisMax { queries, tie, boost } => {
             if queries.is_empty() || queries.len() > MAX_PARTS {
                 return Ok(None);

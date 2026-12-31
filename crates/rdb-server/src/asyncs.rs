@@ -450,6 +450,11 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     }
     let done = job.wait(asked.wait);
     let Some(d) = done else {
+        // (nobody learns its id)
+        if rdb_common::holders::is_over() {
+            job.cancelled.store(true, Ordering::Relaxed);
+            jobs().remove(&id);
+        }
         return job.answer(Some(&id), None);
     };
     // (a request that is wrong was never a search)

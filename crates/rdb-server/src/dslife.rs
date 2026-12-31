@@ -240,14 +240,16 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
     let mut all = indices_of(ds);
     let now = crate::util::now_ms() as u64;
     let write = all.pop().and_then(|w| srv.cat().indices.get(&w).cloned());
+    let mut done = Ok(());
     if write.is_some_and(|w| !has_policy(&w)) {
         let conditions = datastream::parse_conditions(&json!({"conditions": {
             "max_age": format!("{}ms", max_age(kept).0), "max_primary_shard_docs": MOST_DOCS,
             "max_primary_shard_size": "50gb", "min_docs": 1
         }}))?;
-        datastream::rollover(srv, name, false, &conditions)?;
+        // (what is too old goes also when there can be no new index, all the more then)
+        done = datastream::rollover(srv, name, false, &conditions).map(drop);
     }
-    let Some(kept) = kept else { return Ok(()) };
+    let Some(kept) = kept else { return done };
     for index in all {
         let Some(i) = srv.cat().indices.get(&index).cloned() else {
             continue;
@@ -257,9 +259,10 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
             // (the stream may have got another lifecycle meanwhile)
             let now = datastream::get(srv, name);
             if now.is_some_and(|d| d["lifecycle"] == ds["lifecycle"]) {
-                srv.delete_this_index(&i)?;
+                // (one that cannot be deleted now does not keep the others)
+                done = done.and(srv.delete_this_index(&i).map(drop));
             }
         }
     }
-    Ok(())
+    done
 }

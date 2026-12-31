@@ -353,6 +353,25 @@ impl RuntimeField {
         Ok((Arc::new(dv), Arc::new(MultiCol::from_parts(&mrows, &offs, &data))))
     }
 
+    /// The bound of a range; `up`: one between two whole numbers stands for the greater of them.
+    fn bound(&self, v: &J, up: bool) -> EsResult<J> {
+        let bad = || {
+            let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+            let why = format!("failed to create query: For input string: \"{text}\"");
+            EsError::new(400, "query_shard_exception", why)
+        };
+        if self.typ == "long" {
+            let text = v.as_str().map(str::trim);
+            if let Some(n) = v.as_i64().or_else(|| text.and_then(|t| t.parse().ok())) {
+                return Ok(json!(n));
+            }
+            let n: Option<f64> = v.as_f64().or_else(|| text.and_then(|t| t.parse().ok()));
+            let n = n.filter(|n| !n.is_nan()).ok_or_else(bad)?;
+            return Ok(json!(if up { n.ceil() } else { n.floor() } as i64));
+        }
+        self.convert(v).map_err(|_| bad())
+    }
+
     fn convert(&self, v: &J) -> EsResult<J> {
         let bad = || {
             EsError::illegal(format!(
@@ -661,7 +680,8 @@ impl Pred {
                     Some(v) if date => rf
                         .instant(v, matches!(k, "gt" | "lte"), text("format"), text("time_zone"))
                         .map(Some),
-                    v => Ok(v.cloned()),
+                    Some(v) => rf.bound(v, matches!(k, "gte" | "lt")).map(Some),
+                    None => Ok(None),
                 };
                 (
                     Pred::Range(Box::new([get("gt")?, get("gte")?, get("lt")?, get("lte")?])),

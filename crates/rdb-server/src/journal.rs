@@ -605,7 +605,13 @@ impl Journal {
         if close {
             // (what the next file says of this one must be so)
             if let Some(o) = files.open.as_mut().filter(|o| o.synced < o.len) {
-                o.file.sync()?;
+                // (what is not on disk now may never be, though the next sync says so: only a new file is sure)
+                if let Err(e) = o.file.sync() {
+                    let e = EsError::from(e);
+                    *lock(&self.why) = e.reason.clone();
+                    self.failed.store(true, Ordering::SeqCst);
+                    return Err(refused(&e.reason));
+                }
                 o.synced = o.len;
             }
             self.close(&mut files);

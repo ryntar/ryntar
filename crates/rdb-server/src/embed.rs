@@ -118,8 +118,20 @@ impl Core {
                 http::error_body(503, "node_closed_exception", "the server has shut down"),
             );
         }
+        if let Err(r) = self.joined(req) {
+            return r;
+        }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sound(|| self.api.handle(req))))
             .unwrap_or_else(http::panicked)
+    }
+
+    /// Waits until the node has the state of the cluster; what this is and how it does is told at any time.
+    fn joined(&self, req: &http::Request) -> Result<(), http::Response> {
+        let early = matches!(req.path.as_str(), "/" | "/_prometheus/metrics") || crate::dashboard::is_early(&req.path);
+        match self.api.node.get().filter(|_| !early) {
+            Some(n) => n.wait_joined().map_err(|e| http::refusal(&e)),
+            None => Ok(()),
+        }
     }
 
     /// Runs a request. If a mapped file could not be read meanwhile, by this request or another, its answer may be
@@ -153,13 +165,8 @@ impl Core {
         if req.path.starts_with("/_internal") {
             return self.sound(|| self.answer(req));
         }
-        // (what this is and how it does is told at any time)
-        if let Some(n) = self.api.node.get().filter(|_| {
-            !matches!(req.path.as_str(), "/" | "/_prometheus/metrics") && !crate::dashboard::is_early(&req.path)
-        }) {
-            if let Err(e) = n.wait_joined() {
-                return http::refusal(&e);
-            }
+        if let Err(r) = self.joined(req) {
+            return r;
         }
         // whatever a client asks for may end at any allocation, until it changes something: also what is done around
         // the handler, and endpoints that have never heard of it

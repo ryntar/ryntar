@@ -1617,6 +1617,10 @@ pub fn xsetid(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     st.last = id;
+    // (the nodes stay in the order of their last ids: the ids of deleted entries may come again)
+    if let Some(n) = st.nodes.back_mut() {
+        n.last = n.last.min(id);
+    }
     if let Some(n) = added {
         st.added = n;
     }

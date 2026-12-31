@@ -1448,7 +1448,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
 
     if groups.len() > crate::aggs::MOST_SOURCES {
         return Err(EsError::illegal(format!(
-            "GROUP BY has [{}] columns: the most on this server is [{}]",
+            "GROUP BY has [{}] columns, more than the limit of [{}]",
             groups.len(),
             crate::aggs::MOST_SOURCES
         )));
@@ -1619,7 +1619,12 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                     }
                     let order = if *desc { "desc" } else { "asc" };
                     let missing = if *desc { "_first" } else { "_last" };
-                    sort.push(json!({name: {"order": order, "missing": missing}}));
+                    let mut by = json!({"order": order, "missing": missing});
+                    // (an index without the field has rows, too)
+                    if let Some(f) = schema.fields.get(&name) {
+                        by["unmapped_type"] = if f.0 == "datetime" { "date" } else { f.0 }.into();
+                    }
+                    sort.push(json!({name: by}));
                 }
                 Expr::Func(f, ..) if f == "SCORE" && !sorted_by.insert("_score".into()) => {}
                 Expr::Func(f, ..) if f == "SCORE" => {

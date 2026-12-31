@@ -1343,7 +1343,10 @@ impl Raft {
             };
         }
         let last_new = prev + entries.len() as u64;
-        i.has_all = req.commit <= last_new;
+        // (a sign of life says nothing of the log)
+        if prev > 0 || !entries.is_empty() {
+            i.has_all = req.commit <= last_new;
+        }
         for (k, e) in entries.into_iter().enumerate() {
             let idx = prev + 1 + k as u64;
             if idx <= i.p.snap_index {

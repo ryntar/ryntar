@@ -573,9 +573,39 @@ impl Scan<'_> {
     }
 }
 
+/// The part of a search that a filter in its `query` does not reach, if it has one: `knn`, `retriever`, `suggest`, a
+/// `global` aggregation, and `runtime_mappings`, which may give the field of the filter other values. A function
+/// [`before`](Client::before) the search that adds such a filter as an access rule has to refuse these.
+pub fn beside_query(body: &serde_json::Value) -> Option<&'static str> {
+    const PARTS: [&str; 4] = ["knn", "retriever", "suggest", "runtime_mappings"];
+    let there = |k: &&str| body.get(k).is_some_and(|v| !v.is_null());
+    if let Some(part) = PARTS.into_iter().find(there) {
+        return Some(part);
+    }
+    // (it stands at the top only)
+    let mut aggs = ["aggs", "aggregations"]
+        .iter()
+        .filter_map(|k| body.get(k)?.as_object())
+        .flat_map(|a| a.values());
+    aggs.any(|a| a.get("global").is_some()).then_some("global")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_beside_the_query_are_told() {
+        let of = |b: serde_json::Value| beside_query(&b);
+        assert_eq!(of(serde_json::json!({"query": {"match_all": {}}, "size": 1})), None);
+        assert_eq!(of(serde_json::json!({"knn": {}})), Some("knn"));
+        assert_eq!(of(serde_json::json!({"suggest": {}})), Some("suggest"));
+        assert_eq!(of(serde_json::json!({"aggs": {"a": {"terms": {"field": "f"}}}})), None);
+        assert_eq!(
+            of(serde_json::json!({"aggregations": {"a": {"global": {}}}})),
+            Some("global")
+        );
+    }
 
     #[derive(Deserialize, Debug)]
     struct City<'a> {

@@ -735,9 +735,21 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     let pipeline = dest.get("pipeline").and_then(|x| x.as_str()).map(String::from);
     let from = match source.get("index") {
         Some(J::String(s)) => s.clone(),
-        Some(J::Array(a)) => a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(","),
+        Some(J::Array(a)) => {
+            let names: Option<Vec<&str>> = a.iter().map(J::as_str).collect();
+            names
+                .ok_or_else(|| EsError::illegal("[index] of [source] must be a name or a list of names"))?
+                .join(",")
+        }
         _ => return Err(missing("index")),
     };
+    if from.split(',').all(|n| n.trim().is_empty()) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: use _all if you really want to copy from all existing indexes;",
+        ));
+    }
     let to = dest
         .get("index")
         .and_then(|x| x.as_str())

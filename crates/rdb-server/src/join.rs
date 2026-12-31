@@ -92,10 +92,19 @@ pub fn values(def: &FieldDef, v: &J) -> EsResult<(String, Option<(String, String
                 .and_then(|n| n.as_str())
                 .map(String::from)
                 .unwrap_or_default();
-            let parent = o.get("parent").map(|p| match p {
-                J::String(s) => s.clone(),
-                other => other.to_string(),
-            });
+            let parent = match o.get("parent") {
+                Some(J::String(s)) => Some(s.clone()),
+                Some(J::Number(n)) => Some(n.to_string()),
+                Some(p @ (J::Object(_) | J::Array(_))) => {
+                    return Err(doc_error(
+                        format!("[parent] of join field [{field}] must be a string or a number"),
+                        field,
+                        p,
+                    ))
+                }
+                // (as if it was not there)
+                Some(J::Null | J::Bool(_)) | None => None,
+            };
             (name, parent)
         }
         _ => {
@@ -825,9 +834,7 @@ impl InnerSpec {
 
 /// A search of one index of `target`, at the same point in time.
 fn search_of(srv: &Server, target: &str, index: &str, mut req: J) -> EsResult<J> {
-    if !target.starts_with(PIT) {
-        return search_wide(srv, index, req);
-    }
+    // (by the name that was asked for: an alias may have a filter, and be all the caller may read)
     if let Some(J::Array(f)) = req.pointer_mut("/query/bool/filter") {
         f.push(json!({"term": {"_index": index}}));
     }

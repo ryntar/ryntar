@@ -5831,7 +5831,8 @@ impl<'a> ShardCtx<'a> {
         if texts.len() + usize::from(!values.is_empty()) < 2 && values.is_empty() {
             return Ok(None);
         }
-        self.expand_once(Arc::as_ptr(more) as usize, || {
+        // (kept with the boost 1: one clause may be asked for with several, by itself and in a `bool` with a boost)
+        let one = self.expand_once(Arc::as_ptr(more) as usize, || {
             let mut queries: Vec<Q> = texts
                 .into_iter()
                 .map(|(_, fields)| Q::MultiMatch {
@@ -5856,10 +5857,17 @@ impl<'a> ShardCtx<'a> {
             Ok(Q::DisMax {
                 queries,
                 tie: *tie,
-                boost: *boost,
+                boost: 1.0,
             })
-        })
-        .map(Some)
+        })?;
+        Ok(Some(match &*one {
+            Q::DisMax { queries, tie, .. } if *boost != 1.0 => Arc::new(Q::DisMax {
+                queries: queries.clone(),
+                tie: *tie,
+                boost: *boost,
+            }),
+            _ => one,
+        }))
     }
 
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.

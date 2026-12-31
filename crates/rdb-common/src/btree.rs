@@ -235,6 +235,16 @@ impl<T: Ord> BTreeSet<T> {
         one_more();
         firm(|| self.0.insert(t))
     }
+
+    /// Moves all of `other` here.
+    pub fn append(&mut self, other: &mut Self) {
+        if self.0.is_empty() {
+            std::mem::swap(&mut self.0, &mut other.0);
+        }
+        while let Some(t) = other.0.pop_first() {
+            self.insert(t);
+        }
+    }
 }
 
 impl<T> Deref for BTreeSet<T> {

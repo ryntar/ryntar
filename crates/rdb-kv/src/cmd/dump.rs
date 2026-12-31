@@ -298,7 +298,10 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
     }
     if !ok || short.is_some() || !c.exists(key) {
-        c.del(key);
+        if c.del(key) && more {
+            // (its first parts are written down, and with the replicas)
+            c.journal(vec![b"DEL".to_vec(), key.to_vec()]);
+        }
         if let Some(e) = old {
             c.put_entry(key, e);
         }

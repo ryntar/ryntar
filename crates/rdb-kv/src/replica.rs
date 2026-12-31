@@ -212,6 +212,11 @@ impl Kv {
                 if self.aof.as_ref().is_some_and(|a| a.owed()) {
                     self.settle_keys((id, o), &over)?;
                 }
+                // (what the connection before this one applied is acknowledged by the first sign of life)
+                let had = self.aof.as_ref().map_or(0, |a| a.seq());
+                if !self.wait_durable(had) {
+                    return Err("the journal cannot be written".into());
+                }
                 o
             }
             ["+FULL", id, o] => {

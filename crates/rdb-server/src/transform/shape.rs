@@ -1378,7 +1378,16 @@ pub(super) fn check(srv: &Server, doc: &J, source: bool) -> EsResult<()> {
                     .get(d)
                     .is_some_and(|a| a.keys().any(|i| names.contains(i)))
             };
-            if names.contains(dest) || behind(dest) {
+            // (also one that is not there yet: once it is made, it would be read)
+            let mut later = false;
+            let of = texts(&doc["source"]["index"]);
+            for one in of.iter().flat_map(|e| e.split(',')) {
+                later = match one.strip_prefix('-') {
+                    Some(not) => later && !crate::util::named(not, dest),
+                    None => later || one == "_all" || one.contains('*') && crate::util::named(one, dest),
+                };
+            }
+            if names.contains(dest) || behind(dest) || later {
                 why.push(format!(
                     "Destination index [{dest}] is included in source expression [{}]",
                     texts(&doc["source"]["index"]).join(",")

@@ -251,10 +251,10 @@ impl Records {
             return Ok(Next::End);
         }
         let Some(args) = self.line.strip_prefix(b"*") else {
-            return match resp::split_args(&self.line) {
-                Some(a) if a.is_empty() => Ok(Next::Empty),
-                Some(a) => Ok(Next::Rec(a)),
-                None => Err(what("unbalanced quotes")),
+            // (`#`: the notes of Redis in its files. A command in words is never written: it is damage)
+            return match self.line.is_empty() || self.line.starts_with(b"#") {
+                true => Ok(Next::Empty),
+                false => Err(what("no record")),
             };
         };
         let args = count(args)
@@ -726,6 +726,11 @@ impl Aof {
     pub fn owed(&self) -> bool {
         let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
         st.outdated || st.apart
+    }
+
+    /// The number of the last record that was given to it.
+    pub fn seq(&self) -> u64 {
+        self.st.lock().unwrap_or_else(|p| p.into_inner()).seq
     }
 
     /// Whether a sync failed since the last snapshot, or the files are [`Aof::outdated`].

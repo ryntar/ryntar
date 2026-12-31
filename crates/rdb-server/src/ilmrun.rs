@@ -783,7 +783,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         let names: HashSet<String> = list.iter().map(|i| i.name.clone()).collect();
         for i in list {
             // (the steps of those before may have taken long, and another may lead by now)
-            if !srv.runs_cluster_work() {
+            if !srv.runs_cluster_work() || mode(&srv) != "RUNNING" {
                 break;
             }
             if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
@@ -804,7 +804,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 checked.insert(i.name.clone(), (Instant::now(), asked));
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
-                while !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && more.as_ref().is_ok_and(|m| *m) {
+                let goes_on = || !stop.load(Ordering::Relaxed) && srv.runs_cluster_work() && mode(&srv) == "RUNNING";
+                while more.as_ref().is_ok_and(|m| *m) && goes_on() {
                     more = go();
                 }
                 if let Err(e) = more {

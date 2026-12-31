@@ -441,7 +441,9 @@ impl Repl {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut st = lock(&self.st);
         loop {
-            let have = st.replicas.values().filter(|r| r.1 >= off).count();
+            // (one that still loads the keys has none of them)
+            let has = |(c, r): &(&u64, &(String, u64))| r.1 >= off && !st.loading.contains_key(c);
+            let have = st.replicas.iter().filter(has).count();
             if have >= n {
                 return have;
             }

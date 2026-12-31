@@ -3864,6 +3864,32 @@ fn a_client_that_has_not_subscribed_is_told_of_no_keys() {
     s.stop();
 }
 
+/// The ids of deleted entries are given again: the nodes of the stream stay in order, and a trim takes the oldest.
+#[test]
+fn a_stream_set_back_is_trimmed_from_its_start() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    for i in 1..=100 {
+        c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
+    }
+    for i in 51..=100 {
+        c.cmd(&["XDEL", "s", &format!("1-{i}")]);
+    }
+    let ok = V::S("OK".into());
+    assert_eq!(c.cmd(&["XSETID", "s", "1-50", "MAXDELETEDID", "0-0"]), ok);
+    for i in 51..=60 {
+        c.cmd(&["XADD", "s", &format!("1-{i}"), "a", "b"]);
+    }
+    assert_eq!(c.cmd(&["XTRIM", "s", "MAXLEN", "40"]), V::I(20));
+    assert_eq!(c.cmd(&["XLEN", "s"]), V::I(40));
+    let V::A(first) = c.cmd(&["XRANGE", "s", "-", "+", "COUNT", "1"]) else {
+        panic!()
+    };
+    let V::A(first) = &first[0] else { panic!() };
+    assert_eq!(first[0], b("1-21"));
+    s.stop();
+}
+
 /// What one more made of the greatest numbers was refused when the records were read: the server did not have its keys.
 #[test]
 fn counters_of_streams_stay_what_can_be_read_again() {

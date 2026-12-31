@@ -28,6 +28,8 @@ struct Pit {
     owner: Option<Arc<str>>,
     /// the alias filters of the opening expression, applied to every search through this PIT
     alias_filter: Option<J>,
+    /// how long it stays after each use
+    keep: std::time::Duration,
     expires: Instant,
 }
 
@@ -103,6 +105,8 @@ struct Scroll {
     cursor: Option<search::Cursor>,
     /// about what the request takes
     held: usize,
+    /// how long it stays after each use
+    keep: std::time::Duration,
     expires: Instant,
 }
 
@@ -976,6 +980,17 @@ fn source_of_url(req: &Request) -> Option<J> {
         true => J::Bool(true),
         false => json!({"includes": shown, "excludes": hidden}),
     })
+}
+
+/// What a scroll cannot be made of.
+pub(crate) fn check_scroll(req: &SearchReq) -> EsResult<()> {
+    if req.collapse.is_some() {
+        return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
+    }
+    if !req.rescore.is_empty() {
+        return Err(EsError::illegal("cannot use `rescore` in a scroll context"));
+    }
+    Ok(())
 }
 
 /// The window rule: `from + size` for a plain or `search_after` request, the batch size for a scroll
@@ -3086,15 +3101,21 @@ impl Server {
         Ok(idx)
     }
 
-    fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
-        let body = body_json(req)?;
-        check_create_body(&body)?;
-        let body = crate::ixsettings::of_index(body)?;
+    /// Refuses an index of a name that a template keeps for data streams.
+    pub(crate) fn check_no_stream(&self, name: &str) -> EsResult<()> {
         if let Some(t) = self.with_templates(|t| t.data_stream_template(name)) {
             return Err(EsError::illegal(format!(
                 "cannot create index with name [{name}], because it matches with template [{t}] that creates data streams only, use create data stream api instead"
             )));
         }
+        Ok(())
+    }
+
+    fn create_index(&self, req: &Request, name: &str) -> EsResult<Response> {
+        let body = body_json(req)?;
+        check_create_body(&body)?;
+        let body = crate::ixsettings::of_index(body)?;
+        self.check_no_stream(name)?;
         self.create_index_inner(name, &body)?;
         ok(json!({"acknowledged": true, "shards_acknowledged": true, "index": name}))
     }
@@ -4384,6 +4405,10 @@ impl Server {
             if id.as_deref() == Some("") {
                 early.get_or_insert_with(|| EsError::illegal("if _id is specified it must not be empty"));
             }
+            // (before anything is told of the alias or index)
+            if early.is_none() {
+                early = crate::scope::check_write(self, &idx).err();
+            }
             if early.is_none() {
                 early = self.check_required(&idx, Self::required(req, m)).err();
             }
@@ -5299,8 +5324,10 @@ impl Server {
                     )
                 })?;
                 if let Some(ka) = p.get("keep_alive").and_then(|x| x.as_str()) {
-                    entry.expires = Instant::now() + parse_keep_alive(ka)?;
+                    entry.keep = parse_keep_alive(ka)?;
+                    entry.expires = Instant::now() + entry.keep;
                 }
+                entry.expires = entry.expires.max(Instant::now() + entry.keep);
                 entry.targets.clone()
             }
             None => self.targets(idx.copied().unwrap_or("_all"), req)?,
@@ -5321,11 +5348,8 @@ impl Server {
             Some(other) => return Err(EsError::illegal(format!("No search type for [{other}]"))),
         }
         let scroll = req.param("scroll").map(parse_keep_alive).transpose()?;
-        if scroll.is_some() && sreq.collapse.is_some() {
-            return Err(EsError::illegal("cannot use `collapse` in a scroll context"));
-        }
-        if scroll.is_some() && !sreq.rescore.is_empty() {
-            return Err(EsError::illegal("cannot use `rescore` in a scroll context"));
+        if scroll.is_some() {
+            check_scroll(&sreq)?;
         }
         check_result_window(&targets, &sreq, scroll.is_some())
             .map_err(|e| window_error(e, targets.first().map_or("", |t| t.index.name.as_str())))?;
@@ -5344,6 +5368,8 @@ impl Server {
             // (a `knn` section runs two shard phases under one request text)
             && sreq.knn.is_none()
             && sreq.rank.is_none()
+            // (the scores of a shard depend on the documents of the others)
+            && sreq.dfs.is_none()
             // (`children` and `parent` left the request: `joins` has what they ask)
             && joins.is_empty();
         let cache_key = cache_on.then(|| {
@@ -5499,6 +5525,7 @@ impl Server {
                     }),
                     cursor: page.last().map(search::Cursor::of),
                     held,
+                    keep: ka,
                     expires: Instant::now() + ka,
                 },
             );
@@ -5572,8 +5599,10 @@ impl Server {
                 )
             })?;
             if let Some(k) = &ka {
-                s.expires = Instant::now() + parse_keep_alive(k)?;
+                s.keep = parse_keep_alive(k)?;
+                s.expires = Instant::now() + s.keep;
             }
+            s.expires = s.expires.max(Instant::now() + s.keep);
             (s.targets.clone(), s.req.clone(), s.cursor.clone())
         };
         let mut sreq = SearchReq::clone(&sreq);
@@ -5656,6 +5685,7 @@ impl Server {
                 targets,
                 owner: crate::scope::owner(),
                 alias_filter,
+                keep: keep_alive,
                 expires: Instant::now() + keep_alive,
             },
         );

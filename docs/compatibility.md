@@ -878,7 +878,8 @@ What differs:
 * The mapping of the destination follows the documents: a `missing` with aggregations below it is an object (`long` in Elasticsearch,
   which refuses its own documents then), a range with a `key` has the name of the key, and a group by a `scaled_float` is a `double`.
 * `use_point_in_time` is taken and has no effect: a pass reads what is there when each page is asked for.
-* An endpoint asks for the role `admin`; `manage_transform` and `monitor_transform` alone do not open it.
+* An endpoint that changes something, and `_preview`, ask for the role `admin`; `manage_transform` and `monitor_transform`
+  alone do not open them. Whoever may read may see the transforms there are.
 * `_schedule_now`, `_stop` and a change take effect within half a second. The counters of a pass that runs are written down every 10 seconds
   and at its end; those of `trigger_count` at the end of a checkpoint.
 * In errors, the positions of the outer parts of a definition can differ by a few characters; a `_preview` gives them in the text that

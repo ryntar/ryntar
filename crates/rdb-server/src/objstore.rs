@@ -524,6 +524,11 @@ impl From<ureq::Error> for Fail {
     }
 }
 
+/// Whether the store did not take who asks.
+fn refused(why: &str) -> bool {
+    why.starts_with("HTTP 401") || why.starts_with("HTTP 403")
+}
+
 fn json_body(r: ureq::Response) -> Result<serde_json::Value, Fail> {
     let s = r.into_string().map_err(|e| Fail::Retry(e.to_string()))?;
     crate::jsonin::from_str(&s).map_err(|e| Fail::Retry(e.to_string()))
@@ -798,6 +803,10 @@ impl GcsStore {
                     last = m;
                 }
                 Err(Fail::Fatal(m) | Fail::Token(m)) => {
+                    // (a key that is no longer good stands in the way of everything; other refusals are about one object)
+                    if refused(&m) {
+                        STATS.healthy.store(false, Ordering::Relaxed);
+                    }
                     STATS.errors.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_ops_total", &[("op", what), ("result", "error")], 1);
                     return Err(unavailable(format!("{what}: {m}")));
@@ -957,7 +966,11 @@ impl ObjectStore for GcsStore {
             }
             Err(e) => {
                 crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "error")], 1);
+                let gone = matches!(e, Fail::Retry(_));
                 let (Fail::Retry(e) | Fail::Fatal(e) | Fail::Token(e)) = e;
+                if gone || refused(&e) {
+                    STATS.healthy.store(false, Ordering::Relaxed);
+                }
                 Err(unavailable(format!("put {name}: {e}")))
             }
         }

@@ -720,7 +720,10 @@ pub(crate) fn check_doc(
                 "size": 1, "_source": false, "seq_no_primary_term": true,
                 "query": {"bool": {"filter": [{"ids": {"values": [id]}}], "should": [through.filter]}},
             });
-            let (_, found) = srv.call("POST", &format!("/{own}/_search"), vec![], &find);
+            // (on the shard of this document only: others may have one of the same id)
+            let shard = routing.clone().unwrap_or_else(|| id.to_string());
+            let on = vec![("routing".to_string(), shard)];
+            let (_, found) = srv.call("POST", &format!("/{own}/_search"), on, &find);
             let hit = &found["hits"]["hits"][0];
             let now = hit["_seq_no"].is_u64() && hit["_seq_no"] == doc["_seq_no"];
             let shown = || hit["matched_queries"][0] == SHOWN && through.routes(id, hit["_routing"].as_str());
@@ -822,6 +825,10 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
     };
     if parts.last() == Some(&"_bulk") && !cred.grants(Role::Write) {
         return Err(denied(cred, ("indices:data/write/bulk", act.1), &[]));
+    }
+    // (before it reads anything, another cluster above all)
+    if parts.as_slice() == ["_reindex"] && !cred.grants(Role::Write) {
+        return Err(denied(cred, act, &[]));
     }
     // (whatever it names, and also when that is nothing)
     if method == "POST" && matches!(parts.as_slice(), ["_query"] | ["_query", "async"]) && !cred.grants(Role::Read) {
@@ -1907,6 +1914,8 @@ mod tests {
         Write GET /_flush
         Admin GET /_ingest/pipeline/_simulate
         Admin GET /_ingest/pipeline/x/_simulate
+        Admin GET /_transform/_preview
+        Admin GET /_transform/x/_preview
         Write GET /_refresh
         Admin GET /_security
         Admin GET /_security/_query/role

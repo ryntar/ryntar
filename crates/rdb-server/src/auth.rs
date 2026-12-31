@@ -534,6 +534,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
         return Role::Admin;
     }
+    // (the same: the pipeline of its destination)
+    if endpoint == "_transform" && parts.last() == Some(&"_preview") {
+        return Role::Admin;
+    }
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
         return if endpoint == "_reload_search_analyzers" {
@@ -802,6 +806,15 @@ mod tests {
     #[test]
     fn roles_by_endpoint() {
         assert_eq!(required_role("GET", &["i", "_search"]), Role::Read);
+        for m in ["GET", "POST"] {
+            assert_eq!(required_role(m, &["_transform", "_preview"]), Role::Admin);
+            assert_eq!(required_role(m, &["_transform", "t", "_preview"]), Role::Admin);
+        }
+        let kv = crate::kvglue::required_role;
+        assert_eq!(kv("POST", &["_kv", "_command"]), Role::Read);
+        assert_eq!(kv("PUT", &["_kv", "_index", "i"]), Role::Admin);
+        assert_eq!(kv("POST", &["_queue", "_command"]), Role::Write);
+        assert_eq!(kv("POST", &["_queue", "_command", "_pop"]), Role::Write);
         assert_eq!(required_role("POST", &["i", "_search"]), Role::Read);
         assert_eq!(required_role("POST", &["_search", "scroll"]), Role::Read);
         assert_eq!(required_role("DELETE", &["_search", "scroll"]), Role::Read);

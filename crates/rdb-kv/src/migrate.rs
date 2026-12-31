@@ -401,8 +401,10 @@ const PART_BYTES: usize = 4 << 20;
 /// The value of a key as it is now, shared with it; None when it is gone meanwhile (expired).
 fn entry(kv: &Arc<Kv>, k: &Bytes) -> Option<crate::db::Entry> {
     let now = crate::now_ms();
-    let mut c = crate::ctx::Ctx::new(kv, kv.db.lock(std::iter::once(k.as_slice())), now);
-    c.peek(k).filter(|e| e.exp == 0 || e.exp > now).cloned()
+    // (only looked at: an expired one is deleted, and that written down, by who comes across it in a command)
+    let mut lk = kv.db.lock(std::iter::once(k.as_slice()));
+    let h = kv.db.hash(k);
+    lk.shard(h).get(h, k).filter(|e| !e.expired(now)).cloned()
 }
 
 /// Deletes the keys of slots while they are `useless` here, which is looked at again before each step whenever the slots

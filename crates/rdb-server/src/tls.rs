@@ -215,7 +215,13 @@ fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     let mut server = builder.with_single_cert(chain.clone(), key.clone_key()).map_err(fail)?;
     server.alpn_protocols = vec![b"http/1.1".to_vec(), b"http/1.0".to_vec()];
     // sessions are resumed by tickets: clients that connect for every request skip most of the handshake
-    server.ticketer = rustls::crypto::ring::Ticketer::new().map_err(fail)?;
+    if f.client_ca.is_none() {
+        server.ticketer = rustls::crypto::ring::Ticketer::new().map_err(fail)?;
+    } else {
+        // (but the certificate of a client is looked at in a whole handshake only: it may have expired since)
+        server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        server.send_tls13_tickets = 0;
+    }
     let client = match (&f.ca, &conf.ca) {
         (Some(pem), Some(path)) => Some(Arc::new(
             ClientConfig::builder_with_provider(provider())
