@@ -1017,6 +1017,7 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
             }
         }
         "contains" | "indexOf" | "lastIndexOf" | "subList" | "listIterator" => {
+            copied(d.len())?;
             let l = Shared::new(d.list());
             return on_list(run, &V::List(l.clone()), &l, name, a, false);
         }
@@ -1492,7 +1493,9 @@ fn on_map(run: &mut Run, this: &V, m: &Shared<Table<V>>, name: &str, a: &[V], va
         }
         ("replace", [k, v]) => {
             let k = asked(m, k)?;
-            match m.borrow().at(&k).is_some() {
+            // (looked at before: it is changed next)
+            let there = m.borrow().at(&k).is_some();
+            match there {
                 true => store(run, k, v.clone())?,
                 false => V::Null,
             }

@@ -895,8 +895,7 @@ fn source_value<'a>(v: &'a J, path: &str) -> Option<&'a J> {
             if let Some(x) = o.get(path) {
                 return Some(x);
             }
-            path.match_indices('.')
-                .find_map(|(i, _)| source_value(o.get(&path[..i])?, &path[i + 1..]))
+            crate::util::dots(path, o).find_map(|i| source_value(o.get(&path[..i])?, &path[i + 1..]))
         }
         J::Array(a) => a.iter().find_map(|x| source_value(x, path)),
         _ => None,
@@ -956,7 +955,7 @@ fn edit_source(v: &mut J, path: &str, edit: &mut dyn FnMut(&mut Map<String, J>, 
                 edit(o, path);
                 return;
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(inner) = o.get_mut(&path[..i]) {
                     edit_source(inner, &path[i + 1..], edit);
                 }

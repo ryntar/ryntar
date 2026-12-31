@@ -84,6 +84,21 @@ impl Run {
     }
 }
 
+/// How many values the JSON text has, about; what is in its strings is none.
+fn values_in(text: &[u8]) -> usize {
+    let (mut n, mut quoted, mut i) = (0, false, 0);
+    while let Some(b) = text.get(i) {
+        match b {
+            b'"' => quoted = !quoted,
+            b'\\' if quoted => i += 1,
+            b',' | b'[' | b'{' | b':' if !quoted => n += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    n
+}
+
 impl Need {
     pub fn add(&mut self, r: &[Bytes]) {
         let [command, key, rest @ ..] = r else {
@@ -99,8 +114,7 @@ impl Need {
         self.run.bytes += rest.iter().map(Vec::len).sum::<usize>();
         // (each value of JSON has a place of its own, however short its text is)
         if let (b"JSON.SET", [_, v]) = (command.as_slice(), rest) {
-            let values = v.iter().filter(|b| matches!(b, b',' | b'[' | b'{' | b':')).count();
-            self.all += 64 + 80 * values;
+            self.all += 160 + 80 * values_in(v);
         }
     }
 

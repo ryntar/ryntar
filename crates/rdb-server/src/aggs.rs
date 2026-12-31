@@ -1634,14 +1634,15 @@ fn date_offset(v: &J) -> EsResult<f64> {
         })
 }
 
+/// The sources a `composite` may have: every document makes a key of all of them.
+pub(crate) const MOST_SOURCES: usize = 1000;
+
 fn parse_composite(name: &str, v: &J) -> EsResult<Kind> {
     let list = v
         .get("sources")
         .and_then(|s| s.as_array())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| EsError::illegal(format!("Composite [sources] cannot be null or empty in [{name}]")))?;
-    // (every document makes a key of all of them)
-    const MOST_SOURCES: usize = 1000;
     if list.len() > MOST_SOURCES {
         return Err(EsError::illegal(format!(
             "[{name}] has [{}] sources: the most a [composite] may have on this server is [{MOST_SOURCES}]",
@@ -2669,9 +2670,8 @@ fn each_criterion<T, K: std::hash::Hash + Eq>(list: Vec<T>, by: impl Fn(&T) -> K
 }
 
 /// The `order` of every bucket aggregation names sub-aggregations that can order buckets; checked where the
-/// aggregations are built on a shard, as Elasticsearch does. (Paths through single-bucket aggregations are
-/// not looked into.)
-fn check_orders(defs: &[AggDef]) -> EsResult<()> {
+/// aggregations are built on a shard, as Elasticsearch does.
+fn check_orders(defs: &[AggDef], index: &str) -> EsResult<()> {
     for d in defs {
         let order: &[(OrderKey, bool)] = match &d.kind {
             Kind::Terms { order, .. } | Kind::MultiTerms { order, .. } => order,
@@ -2680,71 +2680,168 @@ fn check_orders(defs: &[AggDef]) -> EsResult<()> {
         };
         for (k, _) in order {
             if let OrderKey::Path(path) = k {
-                check_order_path(&d.subs, path)?;
+                check_order_path(&d.subs, path, index)?;
             }
         }
-        check_orders(&d.subs)?;
+        check_orders(&d.subs, index)?;
     }
     Ok(())
 }
 
-fn check_order_path(subs: &[AggDef], path: &str) -> EsResult<()> {
-    if path.contains('>') {
-        return Ok(());
-    }
+/// Whether buckets can be ordered by `path`, a way through aggregations of one bucket to one of those or to a metric:
+/// the refusals of Elasticsearch, those it makes on a shard and those it makes when it brings the shards together.
+fn check_order_path(subs: &[AggDef], path: &str, index: &str) -> EsResult<()> {
     let bad = |why: String| {
-        let mut e = EsError::new(
-            400,
-            "invalid_path",
-            format!("Invalid aggregation order path [{path}]. {why}"),
-        );
+        let mut e = EsError::illegal(format!("Invalid aggregation order path [{path}]. {why}"));
         e.extra = vec![(
             "caused_by".into(),
             json!({"type": "illegal_argument_exception", "reason": why}),
         )];
-        e
+        Err(EsError::reduce_failure(e))
     };
-    let (name, metric) = match path.find(['.', '[']) {
-        Some(i) => (&path[..i], Some(path[i + 1..].trim_end_matches(']'))),
-        None => (path, None),
-    };
-    let Some(sub) = subs.iter().find(|s| s.name == name && !is_pipeline(&s.kind)) else {
-        return Err(bad(format!(
-            "The provided aggregation [{name}] either does not exist, or is a pipeline aggregation and cannot be \
-             used to sort the buckets."
-        )));
-    };
-    let known: &[&str] = match &sub.kind {
-        Kind::Metric {
-            kind: MetricKind::Stats,
-            ..
-        } => &["count", "min", "max", "avg", "sum"],
-        Kind::ExtStats { .. } => &[
-            "count",
-            "min",
-            "max",
-            "avg",
-            "sum",
-            "sum_of_squares",
-            "variance",
-            "variance_population",
-            "variance_sampling",
-            "std_deviation",
-            "std_deviation_population",
-            "std_deviation_sampling",
-            "std_upper",
-            "std_lower",
-        ],
-        _ => return Ok(()),
-    };
-    match metric {
-        None => Err(bad(
-            "When ordering on a multi-value metrics aggregation a metric name must be specified.".into(),
-        )),
-        Some(m) if !known.contains(&m) => Err(bad(format!(
-            "Unknown metric name [{m}] on multi-value metrics aggregation [{name}]"
-        ))),
-        Some(_) => Ok(()),
+    let mut subs = subs;
+    let mut steps = path.split('>').peekable();
+    while let Some(step) = steps.next() {
+        let (name, key) = order_step(step);
+        let Some(sub) = subs.iter().find(|s| s.name == name && !is_pipeline(&s.kind)) else {
+            return bad(format!("Cannot find aggregation named [{name}]"));
+        };
+        if let Some(next) = steps.peek() {
+            if single_bucket(&sub.kind).is_none() {
+                let (next, _) = order_step(next);
+                return bad(format!(
+                    "Can't sort by a descendant of a [{}] aggregation [{next}]",
+                    order_name(sub)
+                ));
+            }
+            subs = &sub.subs;
+            continue;
+        }
+        if single_bucket(&sub.kind).is_some() {
+            return match key {
+                None | Some("doc_count") => Ok(()),
+                Some(k) => bad(format!(
+                    "Unknown value key [{k}] for single-bucket aggregation [{name}]. Either use [doc_count] as key or \
+                     drop the key all together."
+                )),
+            };
+        }
+        let missing = || bad("Missing value key in [null] which refers to a multi-value metric aggregation".into());
+        let one_of = |known: &[&str], class: &str| match key {
+            None => missing(),
+            Some(k) if known.contains(&k) => Ok(()),
+            Some(k) => bad(format!("No enum constant org.elasticsearch.{class}.{k}")),
+        };
+        return match &sub.kind {
+            Kind::Metric {
+                kind: MetricKind::Stats,
+                ..
+            } => one_of(
+                &["count", "min", "max", "avg", "sum"],
+                "search.aggregations.metrics.InternalStats.Metrics",
+            ),
+            Kind::ExtStats { .. } => one_of(
+                &[
+                    "count",
+                    "min",
+                    "max",
+                    "avg",
+                    "sum",
+                    "sum_of_squares",
+                    "variance",
+                    "variance_population",
+                    "variance_sampling",
+                    "std_deviation",
+                    "std_deviation_population",
+                    "std_deviation_sampling",
+                    "std_upper",
+                    "std_lower",
+                ],
+                "search.aggregations.metrics.InternalExtendedStats.Metrics",
+            ),
+            Kind::Percentiles {
+                shape: PctShape::Boxplot,
+                ..
+            } => match key {
+                None => missing(),
+                Some(k) if BOXPLOT.contains(&k.to_lowercase().as_str()) => Ok(()),
+                Some(k) => bad(format!(
+                    "No enum constant org.elasticsearch.xpack.analytics.boxplot.InternalBoxplot.Metrics.{}",
+                    k.to_uppercase()
+                )),
+            },
+            Kind::Percentiles {
+                shape: PctShape::Percentiles,
+                ..
+            } => match key {
+                None => missing(),
+                Some(k) if k.parse::<f64>().is_ok() => Ok(()),
+                Some(k) => {
+                    let why = format!("For input string: \"{k}\"");
+                    let mut e = EsError::illegal(format!("Invalid aggregation order path [{path}]. {why}"));
+                    e.extra = vec![(
+                        "caused_by".into(),
+                        json!({"type": "number_format_exception", "reason": why}),
+                    )];
+                    Err(EsError::reduce_failure(e))
+                }
+            },
+            Kind::X(x) if matches!(&**x, ext::XDef::TopMetrics { .. }) => match &**x {
+                ext::XDef::TopMetrics { metrics, .. } if metrics.iter().any(|m| Some(m.as_str()) == key) => Ok(()),
+                _ => bad(format!("unknown metric [{}]", key.unwrap_or("null"))),
+            },
+            kind if ordered_by_one(kind) => match key {
+                None | Some("value") => Ok(()),
+                Some(k) => bad(format!(
+                    "Unknown value key [{k}] for single-value metric aggregation [{name}]. Either use [value] as key or \
+                     drop the key all together"
+                )),
+            },
+            kind if matches!(kind, Kind::TopHits { .. }) || agg_name(sub) == "scripted_metric" => {
+                let e = EsError::new(
+                    400,
+                    "invalid_path",
+                    format!(
+                        "Invalid aggregation order path [{path}]. Buckets can only be sorted on a sub-aggregator path \
+                         that is built out of zero or more single-bucket aggregations within the path and a final \
+                         single-bucket or a metrics aggregation at the path end."
+                    ),
+                );
+                Err(EsError::shard_failure(e, index))
+            }
+            _ => bad(format!("Can't sort a [{}] aggregation [{name}]", order_name(sub))),
+        };
+    }
+    Ok(())
+}
+
+/// What a `boxplot` can be ordered by.
+const BOXPLOT: [&str; 7] = ["min", "max", "q1", "q2", "q3", "lower", "upper"];
+
+/// A step of a path to order by: the name of an aggregation and the key of its value (`name.key`, `name[key]`).
+fn order_step(step: &str) -> (&str, Option<&str>) {
+    match step.find(['.', '[']) {
+        Some(i) => (&step[..i], Some(step[i + 1..].trim_end_matches(']'))),
+        None => (step, None),
+    }
+}
+
+/// The metrics of one value.
+fn ordered_by_one(kind: &Kind) -> bool {
+    match kind {
+        Kind::Metric { .. } | Kind::Cardinality { .. } => true,
+        Kind::Percentiles { shape, .. } => matches!(shape, PctShape::Mad),
+        Kind::Nums { op, .. } => matches!(op, NumsOp::WeightedAvg | NumsOp::TTest(..)),
+        Kind::X(x) => x.type_name() == "rate",
+        _ => false,
+    }
+}
+
+/// The name of an aggregation in the refusals of an order. (Those of terms are named by their values.)
+fn order_name(d: &AggDef) -> &'static str {
+    match &d.kind {
+        Kind::Terms { .. } => "sterms",
+        _ => rsampler::sampling_type(d).0,
     }
 }
 
@@ -4074,6 +4171,26 @@ fn new_state(d: &AggDef) -> St {
 /// The parameter of `global` that carries the filters of the aliases the search goes through
 /// (`index::filter_search`).
 pub(crate) const SEEN_THROUGH: &str = "\u{1}alias_filter";
+
+/// Whether some documents of its buckets may be others than those the query found.
+fn beyond(d: &AggDef) -> bool {
+    let more = match &d.kind {
+        Kind::Global(_) => true,
+        Kind::X(x) => matches!(x.as_ref(), ext::XDef::SigTerms(_)),
+        _ => false,
+    };
+    more || d.subs.iter().any(beyond)
+}
+
+/// Whether a script chooses the documents of a bucket.
+fn filters_by_script(d: &AggDef) -> bool {
+    let own = match &d.kind {
+        Kind::Filter(q) => q.has_script(),
+        Kind::Filters { named, .. } => named.iter().any(|(_, q)| q.has_script()),
+        _ => false,
+    };
+    own || d.subs.iter().any(filters_by_script)
+}
 
 /// The rows `global` collects.
 fn global_rows(d: &AggDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<RoaringBitmap> {
@@ -7102,7 +7219,7 @@ impl ShardAggs {
     pub fn new(spec: &J, ctx: &ShardCtx<'_>) -> EsResult<ShardAggs> {
         let mut defs = parse(spec)?;
         ext::mark_many(&mut defs, false);
-        check_orders(&defs).map_err(|e| EsError::shard_failure(e, &ctx.index.name))?;
+        check_orders(&defs, &ctx.index.name)?;
         bind_ip(&mut defs, &|f| field_type(ctx, f)).map_err(|e| {
             // a value that is not an address fails the shard, as in Elasticsearch
             if matches!(
@@ -7226,15 +7343,6 @@ impl ShardAggs {
             // (documents remembered for later are of no use when there is no later)
             return self.collect(ctx, st, docs, scores, kr).map(|()| true);
         }
-        // (every document of a bucket is one the query found, but for what goes beyond it)
-        fn beyond(d: &AggDef) -> bool {
-            let more = match &d.kind {
-                Kind::Global(_) => true,
-                Kind::X(x) => matches!(x.as_ref(), ext::XDef::SigTerms(_)),
-                _ => false,
-            };
-            more || d.subs.iter().any(beyond)
-        }
         let mut collect = || match self.defs.iter().any(beyond) {
             true => self.collect(ctx, st, docs, scores, kr),
             false => crate::scorefn::among(st, docs, || self.collect(ctx, st, docs, scores, kr)),
@@ -7255,7 +7363,9 @@ impl ShardAggs {
         scores: Option<&[f32]>,
         kr: Option<crate::exec::KeyRange>,
     ) -> EsResult<()> {
-        if ctx.mapping.computed.is_none() {
+        // (one that goes beyond what was found does not take the others with it: their scripts see only what was found)
+        let mixed = self.defs.iter().any(beyond) && self.defs.iter().any(filters_by_script);
+        if ctx.mapping.computed.is_none() && !mixed {
             let wide = ctx.new_exec && !self.deferred && !self.wants_zero && scores.is_none();
             if self.later.is_none() {
                 self.later = Some(match wide {
@@ -7275,19 +7385,47 @@ impl ShardAggs {
         scripts::with_scores(ctx, scores, || {
             let (defs, states) = (std::mem::take(&mut self.defs), std::mem::take(&mut self.states));
             let mut out = Ok(());
+            let mut ended = None;
             let mut done = Vec::with_capacity(states.len());
             let mut kept = Vec::with_capacity(defs.len());
             for (d, s) in defs.into_iter().zip(states) {
-                let rows = scripts::window(&d, st.seg.rows);
-                (self.defs, self.states) = (vec![d], vec![s]);
-                out = out.and_then(|()| match rows {
-                    Some(n) => self.collect_windows(ctx, st, docs, scores, n),
-                    None => self.collect_all(ctx, st, docs, scores, kr),
-                });
-                kept.append(&mut self.defs);
-                done.append(&mut self.states);
+                if out.is_ok() && ended.is_none() {
+                    let rows = scripts::window(&d, st.seg.rows);
+                    let own;
+                    let within = match &d.kind {
+                        _ if !mixed || !filters_by_script(&d) => None,
+                        // (its documents are others than those found, and all it has)
+                        Kind::Global(_) if !d.subs.iter().any(beyond) => {
+                            own = global_rows(&d, ctx, st)?;
+                            Some(&own)
+                        }
+                        _ => (!beyond(&d)).then_some(docs),
+                    };
+                    (self.defs, self.states) = (vec![d], vec![s]);
+                    // (when the time is over, what there is goes out: every state under its own definition)
+                    let mut all = || match rows {
+                        Some(n) => self.collect_windows(ctx, st, docs, scores, n),
+                        None => self.collect_all(ctx, st, docs, scores, kr),
+                    };
+                    let one = std::panic::AssertUnwindSafe(|| match within {
+                        Some(rows) => crate::scorefn::among(st, rows, all),
+                        None => all(),
+                    });
+                    match std::panic::catch_unwind(one) {
+                        Ok(r) => out = r,
+                        Err(e) => ended = Some(e),
+                    }
+                    kept.append(&mut self.defs);
+                    done.append(&mut self.states);
+                } else {
+                    kept.push(d);
+                    done.push(s);
+                }
             }
             (self.defs, self.states) = (kept, done);
+            if let Some(e) = ended {
+                std::panic::resume_unwind(e);
+            }
             out
         })
     }
@@ -7739,8 +7877,9 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
             match k {
                 MetricKind::Sum => Some(m.sum.value),
                 MetricKind::ValueCount => Some(m.count as f64),
-                MetricKind::Min => (m.count > 0).then_some(m.min),
-                MetricKind::Max => (m.count > 0).then_some(m.max),
+                // (of no values it is infinite in Elasticsearch, not NaN as the others)
+                MetricKind::Min => Some(if m.count > 0 { m.min } else { f64::INFINITY }),
+                MetricKind::Max => Some(if m.count > 0 { m.max } else { f64::NEG_INFINITY }),
                 MetricKind::Avg | MetricKind::Stats => (m.count > 0).then(|| m.sum.value / m.count as f64),
             }
         }
@@ -7750,8 +7889,8 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
             match sub.unwrap_or("avg") {
                 "count" => Some(m.count as f64),
                 "sum" => Some(m.sum.value),
-                "min" => (m.count > 0).then_some(m.min),
-                "max" => (m.count > 0).then_some(m.max),
+                "min" => Some(if m.count > 0 { m.min } else { f64::INFINITY }),
+                "max" => Some(if m.count > 0 { m.max } else { f64::NEG_INFINITY }),
                 "avg" => m.avg(),
                 "sum_of_squares" => (m.count > 0).then_some(m.sum_sq.value),
                 "variance" | "variance_population" => m.variance(),
@@ -7764,6 +7903,46 @@ fn metric_value(d: &AggDef, s: &St, sub: Option<&str>) -> Option<f64> {
             }
         }
         (Kind::X(x), St::X(s)) => ext::metric_value(x, s, sub),
+        (Kind::Nums { op, .. }, St::Nums(acc)) => match op {
+            NumsOp::WeightedAvg => (acc[1] != 0.0).then(|| acc[0] / acc[1]),
+            NumsOp::TTest(k, tails) => t_test_value(*k, *tails, acc).as_f64(),
+            _ => None,
+        },
+        (
+            Kind::Percentiles {
+                shape: PctShape::Mad, ..
+            },
+            St::Pct(dg),
+        ) => dg.clone().mad(),
+        (
+            Kind::Percentiles {
+                shape: PctShape::Boxplot,
+                ..
+            },
+            St::Pct(dg),
+        ) => {
+            let mut dg = dg.clone();
+            let property = sub?.to_lowercase();
+            let (Some(q1), Some(q3)) = (dg.quantile(0.25), dg.quantile(0.75)) else {
+                // (the extremes of an empty set)
+                return match property.as_str() {
+                    "min" => Some(f64::INFINITY),
+                    "max" | "upper" => Some(f64::NEG_INFINITY),
+                    _ => None,
+                };
+            };
+            let fence = 1.5 * (q3 - q1);
+            match property.as_str() {
+                "min" => Some(dg.bounds().0),
+                "max" => Some(dg.bounds().1),
+                "q1" => Some(q1),
+                "q2" => dg.quantile(0.5),
+                "q3" => Some(q3),
+                "lower" => Some(dg.whiskers(q1 - fence, q3 + fence).0),
+                "upper" => Some(dg.whiskers(q1 - fence, q3 + fence).1),
+                _ => None,
+            }
+        }
         (Kind::Percentiles { points, ranks, .. }, St::Pct(dg)) => {
             // `agg.50`, `agg[50]`; without a point — the first one requested
             let point = match sub {
@@ -7785,17 +7964,31 @@ fn bucket_path_value(subs: &[AggDef], b: &Bucket, path: &str) -> Option<f64> {
     if path == "_count" {
         return Some(b.count as f64);
     }
-    // `metric.property`, `percentiles[99.9]`
-    let (name, sub) = match (path.split_once('['), path.split_once('.')) {
-        (Some((n, s)), _) => (n, Some(s)),
-        (None, Some((n, s))) => (n, Some(s)),
-        (None, None) => match path.split_once('>') {
-            Some(_) => return None,
-            None => (path, None),
-        },
+    let (step, rest) = match path.split_once('>') {
+        Some((step, rest)) => (step, Some(rest)),
+        None => (path, None),
     };
+    // `metric.property`, `percentiles[99.9]`
+    let (name, sub) = order_step(step);
     let i = subs.iter().position(|s| s.name == name)?;
-    metric_value(&subs[i], &b.subs[i], sub)
+    match (only_bucket(&b.subs[i]), rest) {
+        (Some(one), Some(rest)) => bucket_path_value(&subs[i].subs, one, rest),
+        (Some(one), None) if single_bucket(&subs[i].kind).is_some() => Some(one.count as f64),
+        (_, Some(_)) => None,
+        _ => metric_value(&subs[i], &b.subs[i], sub),
+    }
+}
+
+/// The bucket of an aggregation that has one.
+fn only_bucket(s: &St) -> Option<&Bucket> {
+    match s {
+        St::One(b) | St::Rev(b, _) => Some(b),
+        St::X(x) => match &**x {
+            ext::XSt::Sampler { bucket, .. } | ext::XSt::Random(bucket) => Some(bucket),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn cmp_key(a: &TKey, b: &TKey) -> std::cmp::Ordering {
@@ -7946,12 +8139,14 @@ fn path_keys(subs: &[AggDef], b: &Bucket, order: &[(OrderKey, bool)]) -> Vec<Opt
         .collect()
 }
 
-/// Two buckets by their precomputed sub-aggregation values, in the direction given: a bucket without a
-/// value comes last either way (`Comparators.compareDiscardNaN` of Elasticsearch).
+/// Two buckets by their precomputed sub-aggregation values, in the direction given: no value is more than any (it is NaN
+/// for Elasticsearch, and since 9 that stands first in a descending order).
 fn cmp_opt(x: Option<f64>, y: Option<f64>, desc: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     match (x, y) {
         (None, None) => Equal,
+        (None, Some(_)) if desc => Less,
+        (Some(_), None) if desc => Greater,
         (None, Some(_)) => Greater,
         (Some(_), None) => Less,
         (Some(x), Some(y)) if desc => y.total_cmp(&x),
@@ -8964,9 +9159,10 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 (Some(q1), Some(q2), Some(q3)) => {
                     let iqr = q3 - q1;
                     let (lower, upper) = dg.whiskers(q1 - 1.5 * iqr, q3 + 1.5 * iqr);
+                    let lower = if lower.is_nan() { json!("NaN") } else { num_json(lower) };
                     json!({
                         "min": num_json(min), "max": num_json(max), "q1": num_json(q1), "q2": num_json(q2),
-                        "q3": num_json(q3), "lower": num_json(lower), "upper": num_json(upper)
+                        "q3": num_json(q3), "lower": lower, "upper": num_json(upper)
                     })
                 }
                 // no values: the extremes of an empty set and undefined quartiles, as Elasticsearch prints them

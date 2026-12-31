@@ -666,7 +666,7 @@ fn normalize_with(f: &mut FieldDef, analysis: &J, version: u32) -> EsResult<()> 
 }
 
 /// Tells that a field of an index that is there goes without what an older version let it have.
-fn mended(field: &str, what: &str, name: &str) {
+pub(crate) fn mended(field: &str, what: &str, name: &str) {
     rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "a field names what is not there or not allowed: it goes without"; field = field, parameter = what, value = name);
 }
 

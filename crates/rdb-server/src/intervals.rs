@@ -386,9 +386,13 @@ const MAX_PARTS: usize = 1 << 18;
 /// Before `n` copies of `s` are made.
 fn check_copies(n: usize, s: &Source) -> EsResult<()> {
     if n > 1 && n.saturating_mul(s.parts()) > MAX_PARTS {
-        return Err(EsError::illegal("Too many disjunctions to expand"));
+        return Err(too_many());
     }
     Ok(())
+}
+
+fn too_many() -> EsError {
+    EsError::illegal("Too many disjunctions to expand")
 }
 
 fn relate(a: Source, b: Source, rel: Rel, negate: bool) -> EsResult<Source> {
@@ -505,8 +509,14 @@ impl Source {
         }
     }
 
+    /// The source in a segment. The terms of a prefix or a pattern are listed in each copy of it, so they count together
+    /// as the parts do ([`MAX_PARTS`]).
     fn bind<'a>(&self, tf: &'a TextField) -> EsResult<Node<'a>> {
-        let all = |v: &[Source]| -> EsResult<Vec<Node<'a>>> { v.iter().map(|s| s.bind(tf)).collect() };
+        self.bound(tf, &std::cell::Cell::new(MAX_PARTS))
+    }
+
+    fn bound<'a>(&self, tf: &'a TextField, left: &std::cell::Cell<usize>) -> EsResult<Node<'a>> {
+        let all = |v: &[Source]| -> EsResult<Vec<Node<'a>>> { v.iter().map(|s| s.bound(tf, left)).collect() };
         // (a part that is nowhere in the segment leaves nothing)
         let every = |v: &[Source], of: fn(Vec<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
             let parts = all(v)?;
@@ -517,7 +527,7 @@ impl Source {
             })
         };
         let one = |s: &Source, of: &dyn Fn(Box<Node<'a>>) -> Node<'a>| -> EsResult<Node<'a>> {
-            Ok(match s.bind(tf)? {
+            Ok(match s.bound(tf, left)? {
                 Node::Empty => Node::Empty,
                 n => of(Box::new(n)),
             })
@@ -529,6 +539,10 @@ impl Source {
                 let mut lists = Vec::new();
                 for i in tf.terms()?.matching(m) {
                     limits::check_clauses(lists.len() + 1)?;
+                    let more = left.get().checked_sub(1).ok_or_else(too_many)?;
+                    left.set(more);
+                    crate::util::paced(1);
+                    crate::memgov::try_made(256, "intervals")?;
                     lists.push(Node::Term(tf.try_posting(i as usize)?));
                 }
                 Node::Or(lists)
@@ -542,7 +556,7 @@ impl Source {
             Source::Extended(s, b, a) => one(s, &|s| Node::Extended(s, *b, *a))?,
             Source::Beside(s, before) => one(s, &|s| Node::Beside(s, *before))?,
             Source::Script(s, code) => one(s, &|s| Node::Script(s, code.clone()))?,
-            Source::Related { a, b, rel, negate } => match (a.bind(tf)?, b.bind(tf)?) {
+            Source::Related { a, b, rel, negate } => match (a.bound(tf, left)?, b.bound(tf, left)?) {
                 (Node::Empty, _) => Node::Empty,
                 (a, Node::Empty) if *negate => a,
                 (_, Node::Empty) => Node::Empty,
@@ -637,14 +651,20 @@ enum Node<'a> {
 impl Node<'_> {
     /// Documents that can have an interval.
     fn candidates(&self) -> RoaringBitmap {
+        crate::util::in_time();
         match self {
             Node::Empty => RoaringBitmap::new(),
             Node::Term(p) => postings_docs(p),
             Node::Or(v) => v.iter().fold(RoaringBitmap::new(), |all, n| all | n.candidates()),
             Node::Block(v) | Node::Ordered(v) | Node::Unordered(v) => {
-                let mut it = v.iter().map(Node::candidates);
-                let first = it.next().unwrap_or_default();
-                it.fold(first, |all, n| all & n)
+                let mut all = v.first().map(Node::candidates).unwrap_or_default();
+                for n in v.iter().skip(1) {
+                    if all.is_empty() {
+                        break;
+                    }
+                    all &= n.candidates();
+                }
+                all
             }
             Node::Repeated(s, _)
             | Node::MaxGaps(s, _)

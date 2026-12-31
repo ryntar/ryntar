@@ -38,6 +38,35 @@ struct Done {
     at: u64,
 }
 
+impl Done {
+    fn bytes(&self) -> usize {
+        self.text.len() + self.error.as_ref().map_or(0, crate::util::json_heap)
+    }
+
+    /// An error that is as long as what the client sent stays for days: its beginning is enough then.
+    fn shorten(&mut self) {
+        const LONG: usize = 16 << 10;
+        if self.error.is_none() || self.bytes() <= LONG {
+            return;
+        }
+        let of = |k: &str| {
+            let v = self.error.as_ref().and_then(|e| e[k].as_str()).unwrap_or("exception");
+            crate::util::shortened(v).into_owned()
+        };
+        let e = EsError::new(self.status, &of("type"), of("reason"));
+        let mut v = e.to_json();
+        v["status"] = json!(e.status);
+        self.text = v.to_string();
+        self.error = Some(J::Object(e.cause()));
+    }
+}
+
+/// What these take together: each has a place of its own, too.
+fn kept_by(all: &HashMap<String, Arc<Job>>) -> usize {
+    let one = |j: &Arc<Job>| 512 + j.done().map_or(0, |d| d.bytes());
+    all.values().map(one).sum()
+}
+
 struct Job {
     kind: Kind,
     /// who sent it ([`crate::scope::caller`]): to another one it is not there
@@ -120,7 +149,8 @@ impl Job {
     fn finish_within(&self, mut done: Done, most: usize) {
         // (one at a time: each counts those before it)
         let all = jobs();
-        let kept: usize = all.values().filter_map(|j| j.done()).map(|d| d.text.len()).sum();
+        let kept = kept_by(&all);
+        done.shorten();
         if done.error.is_none() && kept.saturating_add(done.text.len()) > most {
             let e = EsError::new(
                 429,
@@ -379,7 +409,21 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
             format!("rejected execution of an async search: {MOST_RUNNING} are running"),
         ));
     };
-    jobs().insert(id.clone(), job.clone());
+    {
+        let mut all = jobs();
+        let (kept, most) = (kept_by(&all), most_kept());
+        if kept > most {
+            return Err(EsError::new(
+                429,
+                "circuit_breaking_exception",
+                format!(
+                    "[async_search] the answers kept on this node take [{kept}] bytes, more than the limit of [{most}]: \
+                     delete those that are not needed, or keep them for a shorter time"
+                ),
+            ));
+        }
+        all.insert(id.clone(), job.clone());
+    }
     let caller = crate::scope::current();
     let j = job.clone();
     let run = move || {
@@ -421,7 +465,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
 }
 
 /// What the answers kept on this node may take together (as the results cache).
-fn most_kept() -> usize {
+pub(crate) fn most_kept() -> usize {
     crate::memgov::sizes().pending.clamp(16 << 20, 1 << 30)
 }
 
@@ -639,6 +683,24 @@ mod tests {
         j.finish_within(done(BIG), most);
         assert_eq!(j.done().unwrap().status, 200);
         jobs().retain(|id, _| !id.starts_with("pile-"));
+    }
+
+    /// An error may be as long as the request.
+    #[test]
+    fn long_errors_are_kept_short() {
+        let j = job("long-error");
+        let e = EsError::illegal("x".repeat(1 << 20));
+        let req = Request {
+            method: "POST".into(),
+            path: "/_search".into(),
+            query: Default::default(),
+            headers: vec![],
+            body: vec![],
+        };
+        j.finish_within(outcome(Kind::Search, &req, Err(e)), usize::MAX);
+        let d = j.done().unwrap();
+        assert!(d.status == 400 && d.bytes() < 4096, "{}", d.bytes());
+        jobs().remove("long-error");
     }
 
     #[test]

@@ -81,6 +81,10 @@ few milliseconds behind, and a failover may lose those. `WAIT numreplicas timeou
 Redis, over HTTP too. A write that reached no replica in time in `always` mode is answered with `NOREPLICAS the write
 reached no replica in time: it may be lost`.
 
+A primary in `always` mode that has no replica goes on alone, and tells the cluster so: its writes are on its own disk
+only. If it is gone then, a replica that is behind it does not take its place for 10 minutes: the shard waits for the
+primary to come back, as the replica does not have what was acknowledged.
+
 With one shard (the default) all keys are on the primary: kv in a cluster gives failover, not more memory
 or more writes than one node. Clients that find the primary through Sentinels (redis-py `Sentinel`, Jedis
 `JedisSentinelPool`, Lettuce `RedisURI.sentinel`) can be given any nodes as Sentinels: every node answers

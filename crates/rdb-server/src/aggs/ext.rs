@@ -1895,9 +1895,14 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
             None => {
                 let (dv, multi) = column_of(ctx, st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
+                    crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                for row in &counted {
+                for (n, row) in counted.iter().enumerate() {
+                    if n % 1024 == 0 {
+                        crate::util::paced(1024);
+                        crate::memgov::check_search("<agg>")?;
+                    }
                     let mut keys = row_terms(&dv, multi.as_deref(), row);
                     keys.dedup();
                     for k in keys {
@@ -1911,9 +1916,14 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                 };
                 let (dv, multi) = column_of(ctx, &level.st, f, &mut None)?;
                 if let (0, Dv::K { dict, .. }) = (def.min_doc_count, dv.whole()) {
+                    crate::memgov::check_room(dict.len() * std::mem::size_of::<TKey>(), "<agg>")?;
                     bg.terms.extend(dict.iter().map(|t| TKey::S(t.clone())));
                 }
-                for row in &counted {
+                for (n, row) in counted.iter().enumerate() {
+                    if n % 1024 == 0 {
+                        crate::util::paced(1024);
+                        crate::memgov::check_search("<agg>")?;
+                    }
                     let mut keys = Vec::new();
                     for object in crate::nested::children(&level.join, row) {
                         keys.extend(row_terms(&dv, multi.as_deref(), object as u32));
@@ -2287,8 +2297,10 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
 
 /// The value a path through a `top_metrics` names: the metric of its first row.
 pub(super) fn metric_value(x: &XDef, s: &XSt, sub: Option<&str>) -> Option<f64> {
-    let (XDef::TopMetrics { metrics, .. }, XSt::TopM { rows, .. }) = (x, s) else {
-        return None;
+    let (metrics, rows) = match (x, s) {
+        (XDef::TopMetrics { metrics, .. }, XSt::TopM { rows, .. }) => (metrics, rows),
+        (XDef::Stats(def), XSt::Stats(st)) => return xstats::rate_value(def, st),
+        _ => return None,
     };
     let at = metrics.iter().position(|m| Some(m.as_str()) == sub)?;
     match rows.first()?.vals.get(at)? {

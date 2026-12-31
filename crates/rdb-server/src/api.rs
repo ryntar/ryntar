@@ -188,6 +188,15 @@ pub struct Server {
     pub(crate) me: rdb_common::sync::OnceLock<rdb_common::sync::Weak<Server>>,
 }
 
+/// However a server ends, by [`Server::close_data`] or by an error after its data was opened: what the catalog has stays on
+/// the disk. (A dropped segment takes its files with it, as one that was merged away.)
+impl Drop for Server {
+    fn drop(&mut self) {
+        let cat = self.catalog.get_mut().unwrap_or_else(|p| p.into_inner());
+        cat.indices.values().for_each(|i| i.keep_files());
+    }
+}
+
 /// Consecutive parts of a bulk request of about `max` bytes of documents and `most` operations each (one at least): the documents of a
 /// part are parsed and applied before the next one is parsed. Parsed documents take several times the memory of
 /// their JSON; with normal memory the request is one part.
@@ -301,6 +310,7 @@ pub(crate) fn check_index_body(body: &J, own: &J) -> Result<(), (bool, Box<EsErr
     crate::mapcheck::check(&own["mappings"]).map_err(of_mapping)?;
     let mapping = Mapping::from_json(&body["mappings"]).map_err(of_mapping)?;
     crate::nested::check_fields_limit(&mapping, &settings).map_err(of_mapping)?;
+    mapping.clone().resolve(&settings).map_err(of_mapping)?;
     crate::index::check_analyzers(&mapping, &analyzers).map_err(of_mapping)?;
     let given = own["mappings"]["dynamic_templates"].as_array();
     let given = |name: &str| given.is_some_and(|g| g.iter().any(|t| t.get(name).is_some()));
@@ -773,7 +783,7 @@ fn ends_with_its_client(req: &Request) -> bool {
     let segments = req.segments();
     let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
     let parts = match &parts[..] {
-        [first, rest @ ..] if !first.starts_with('_') => rest,
+        [first, rest @ ..] if crate::util::names_indices(first) => rest,
         all => all,
     };
     match parts {
@@ -992,6 +1002,16 @@ pub(crate) fn enforce_result_window(max: usize, req: &SearchReq, scroll: bool) -
 
 /// Shards a single node may hold (ES `cluster.max_shards_per_node`).
 pub(crate) const MAX_SHARDS: u64 = 1000;
+
+/// The indices whose aliases a request changes: by their own names, and those of data streams. Through an alias it would
+/// reach what the filter of that alias hides.
+fn own_indices(cat: &Catalog, expr: &str) -> EsResult<Vec<Arc<Index>>> {
+    let list = cat.resolve_own(expr, false)?;
+    match list.is_empty() {
+        true => Err(EsError::index_not_found(expr)),
+        false => Ok(list),
+    }
+}
 
 pub(crate) fn alias_name_taken(name: &str) -> EsError {
     EsError::new(
@@ -1459,14 +1479,42 @@ impl Server {
         Ok(v)
     }
 
+    /// Whether a mapped file could not be read since there were `before` such pages, or since anybody looked: threads of
+    /// the server's own read too, and whoever comes after them finds zeros. The indices of the files are closed.
+    pub(crate) fn has_unread(&self, before: u64) -> bool {
+        use std::sync::atomic::{
+            AtomicU64,
+            Ordering::{AcqRel, Acquire},
+        };
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        let now = rdb_format::faults::count();
+        if now == before && now == SEEN.load(Acquire) {
+            return false;
+        }
+        let list: Vec<Arc<Index>> = self.cat().indices.values().cloned().collect();
+        for f in &rdb_format::faults::files() {
+            let of = |i: &&Arc<Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
+            if let Some(i) = list.iter().find(of) {
+                i.damaged(&f.to_string_lossy());
+            }
+        }
+        SEEN.fetch_max(now, AcqRel);
+        true
+    }
+
     /// A request of the server to itself: one that only reads may end alone, whatever the request it belongs to has
     /// changed already.
     pub(crate) fn route_own(&self, req: &Request) -> EsResult<Response> {
         let segments = req.segments();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match crate::auth::required_role(&req.method, &parts) {
+        let unread = rdb_format::faults::count();
+        let r = match crate::auth::required_role(&req.method, &parts) {
             crate::auth::Role::Read => guarded_reading(|| self.route(req)),
             _ => crate::memgov::guarded(|| self.route(req)),
+        };
+        match self.has_unread(unread) {
+            true => Err(crate::index::unreadable()),
+            false => r,
         }
     }
 
@@ -1524,9 +1572,10 @@ impl Server {
         }
         let segments = req.segments();
         let parts: Vec<&str> = segments.iter().map(String::as_str).collect();
-        if parts.first() != Some(&"_internal")
-            && crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
-        {
+        // (the keys of a user are kept there too, whoever makes them)
+        let kept = crate::auth::required_role(&req.method, &parts) >= crate::auth::Role::Admin
+            || crate::apikeys::is_path(&parts);
+        if parts.first() != Some(&"_internal") && kept {
             if util::deeper_than(&req.body, util::MAX_KEPT_DEPTH) {
                 return Err(EsError::x_content(format!(
                     "[1:1] the request body is nested deeper than [{}] levels",
@@ -1750,7 +1799,9 @@ impl Server {
         }
         read.map_err(bad)?;
         let n = cat.indices.len();
+        let all: Vec<_> = cat.indices.values().cloned().collect();
         cat.put();
+        all.iter().for_each(|i| i.opened());
         Ok(n)
     }
 
@@ -2710,7 +2761,7 @@ impl Server {
             for e in &idx_exprs {
                 let list = match kind.as_str() {
                     "remove_index" => cat.resolve_own(e, false)?,
-                    _ => cat.resolve(e, false)?,
+                    _ => own_indices(cat, e)?,
                 };
                 util::try_name_steps(8 + list.len())?;
                 for i in list {
@@ -2814,6 +2865,7 @@ impl Server {
             if !gone.is_empty() {
                 self.keep_catalog();
             }
+            gone.iter().for_each(|i| i.give_up());
             drop(gone);
             return Ok(());
         };
@@ -2836,7 +2888,7 @@ impl Server {
         }
         self.change_aliases(|cat| {
             let mut aliases = cat.aliases.clone();
-            let members = cat.resolve(idx, false)?;
+            let members = own_indices(cat, idx)?;
             check_alias_name(cat, name)?;
             for i in members {
                 aliases
@@ -2851,7 +2903,7 @@ impl Server {
 
     fn delete_alias(&self, idx: &str, name: &str) -> EsResult<Response> {
         self.change_aliases(|cat| {
-            let targets = cat.resolve(idx, false)?;
+            let targets = own_indices(cat, idx)?;
             let mut aliases = cat.aliases.clone();
             let mut any = false;
             for (a, m) in aliases.iter_mut() {
@@ -2986,6 +3038,8 @@ impl Server {
                 crate::index::check_templates(idx.mapping().dynamic_templates.iter(), &idx.analyzers, &settings)?;
             }
             self.open_index(&idx)?;
+            // (there was nothing of it before)
+            idx.opened();
             for (an, f) in aliases
                 .into_iter()
                 .flatten()
@@ -3237,6 +3291,7 @@ impl Server {
         cat.put();
         // (first the catalog, then the files, which go with the last user of `list`)
         self.keep_catalog();
+        list.iter().for_each(|i| i.give_up());
         drop(list);
         ok(json!({"acknowledged": true}))
     }
@@ -4177,7 +4232,11 @@ impl Server {
                 cur
             }
             (None, Some(d)) if doc_as_upsert => d.clone(),
-            (None, _) if upsert.is_some() => upsert.cloned().unwrap_or(J::Null),
+            (None, _) if upsert.is_some() => {
+                // (the vectors that came with `doc` are not those of this document)
+                given = None;
+                upsert.cloned().unwrap_or(J::Null)
+            }
             (None, _) => {
                 let mut e = EsError::new(404, "document_missing_exception", format!("[{id}]: document missing"));
                 let sh = index.shard_of(id, routing);
@@ -4327,9 +4386,9 @@ impl Server {
             if action == "update" {
                 op_sources.extend(source_of_line(req, m, ops.len() + 1)?.map(|s| (ops.len(), s)));
             }
-            let given = m
-                .get("routing")
-                .or(m.get("_routing"))
+            let given = ["routing", "_routing"]
+                .iter()
+                .find_map(|k| m.get(*k).filter(|r| !r.is_null()))
                 .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
                 .or_else(|| req.param("routing").map(String::from));
             // (the routing of an alias comes from the catalog; other targets take the given one)
@@ -5176,6 +5235,7 @@ impl Server {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, i, sg, false)?;
             }
+            crate::scope::check_aggs(self, i, &body, false)?;
             self.cat().apply_alias_filters(i, &mut body);
         } else if let Some(pid) = body.get("pit").and_then(|p| p.get("id")).and_then(|x| x.as_str()) {
             let filter = self
@@ -5186,6 +5246,7 @@ impl Server {
             if let Some(sg) = &suggest {
                 crate::scope::check_suggest(self, crate::join::PIT, sg, filter.is_some())?;
             }
+            crate::scope::check_aggs(self, crate::join::PIT, &body, filter.is_some())?;
             if let Some(f) = filter {
                 crate::index::filter_search(&mut body, &f);
             }
@@ -5405,7 +5466,7 @@ impl Server {
                 return Err(util::too_many_contexts("scroll", util::MAX_OPEN_SCROLLS));
             }
             // (they are kept for up to a day: long requests would leave no memory for any other)
-            let held = 8 * req.body.len();
+            let held = (8 * req.body.len()).max(2 * util::json_heap(&body));
             let most = match crate::memgov::GOV.ceiling() {
                 0 => usize::MAX,
                 c => c / 10,
@@ -9608,8 +9669,8 @@ mod server_tests {
         };
         let (status, v) = fail(json!({"terms": {"field": "k", "order": {"nope": "asc"}}}));
         assert_eq!(
-            (status, &v["error"]["root_cause"][0]["type"]),
-            (400, &json!("invalid_path"))
+            (status, &v["error"]["caused_by"]["type"]),
+            (400, &json!("illegal_argument_exception"))
         );
         let (status, v) = fail(json!({"geo_line": {"point": {"field": "k"}, "sort": {"field": "k"}}}));
         assert_eq!((status, &v["error"]["type"]), (403, &json!("security_exception")));

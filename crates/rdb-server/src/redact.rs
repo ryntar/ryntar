@@ -113,6 +113,19 @@ mod tests {
                 "<client> GET /index.html 15824 0.043",
             ),
             ("a@b.com and c.d@e.org, 10.0.0.1", "<EMAIL> and <EMAIL>, <client>"),
+            (
+                "from fe80::1ff:fe23:4567:890a, 2001:db8::1:2",
+                "from <client>, <client>",
+            ),
+            ("2001:db8:85a3::8a2e:370:7334 ::1 a::", "<client> <client> <client>"),
+            (
+                "64:ff9b::1.2.3.4 ::ffff:1.2.3.4 1:2:3:4:5:6:7:8",
+                "<client> <client> <client>",
+            ),
+            (
+                "1:2:3:4:5:6:7::, 1:2:3:4:5:6::8, 1:2:3:4:5:6:1.2.3.4",
+                "<client>, <client>, <client>",
+            ),
             ("nothing", "nothing"),
             ("", ""),
             ("Ж 10.0.0.1 Ж", "Ж <client> Ж"),

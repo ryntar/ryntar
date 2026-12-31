@@ -161,6 +161,10 @@ pub(crate) fn compile_nested(
         }
     }
     let scored = need && n.mode != ScoreMode::None;
+    // (scripts: `eval_nested` tells them which objects count)
+    if n.query.has_script() {
+        return Ok(Box::new(LegacyClause::new(ctx, q, st, need, None)?));
+    }
     if scored && !nested_const(ctx, n) {
         return Ok(Box::new(LegacyClause::new(ctx, q, st, true, None)?));
     }

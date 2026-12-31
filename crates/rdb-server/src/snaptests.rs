@@ -38,7 +38,7 @@ fn server_with(dir: &Path, ingest: usize) -> Arc<Server> {
     server_on(Arc::new(fs), ingest)
 }
 
-fn server_on(fs: Arc<dyn rdb_format::Storage>, ingest: usize) -> Arc<Server> {
+pub(crate) fn server_on(fs: Arc<dyn rdb_format::Storage>, ingest: usize) -> Arc<Server> {
     let budget = rdb_common::mem::MemoryBudget::new(1 << 30, 256 << 20, 256 << 20, ingest);
     let cache = rdb_format::BlockCache::new(64 << 20, budget.clone());
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
@@ -1370,6 +1370,28 @@ fn a_shard_that_cannot_be_read_makes_the_snapshot_partial() {
     );
     assert_eq!(r["snapshot"]["shards"]["failed"], 1);
     assert!(contents(&s, "ra").is_empty());
+}
+
+#[test]
+fn an_index_that_cannot_be_opened_is_not_a_good_snapshot() {
+    let (d, rd) = (Dir::new("shut"), Dir::new("repo"));
+    let reg = Reg::new(fs(&rd.0));
+    let uuid = {
+        let s = server(&d.0);
+        good(&s, "PUT", "/_snapshot/r", reg.def());
+        bulk(&s, "a", 0..50, "one");
+        good(&s, "POST", "/_flush", J::Null);
+        let uuid = s.cat().indices["a"].uuid.clone();
+        uuid
+    };
+    std::fs::write(d.0.join(format!("{uuid}/0/manifest.json")), "{").unwrap();
+    let s = server(&d.0);
+    let whole = call(&s, "PUT", "/_snapshot/r/s?wait_for_completion=true", J::Null);
+    assert_eq!(whole.0, 500, "{}", whole.1);
+    let part = json!({"partial": true});
+    let r = good(&s, "PUT", "/_snapshot/r/s2?wait_for_completion=true", part)["snapshot"].clone();
+    assert_ne!(r["state"], "SUCCESS", "{r}");
+    assert_eq!(r["shards"]["successful"], 0, "{r}");
 }
 
 // ------------------------------------------------------------------ several servers, versions, memory

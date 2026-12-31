@@ -402,7 +402,10 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                 json!({"error": "exists", "uuid": other.uuid})
             } else if moved {
                 json!({"error": "moved"})
-            } else if let Some(what) = taken.flatten() {
+            } else if let Some(what) = taken
+                .flatten()
+                .or_else(|| second_writer(s, &c["aliases"], &J::Null, &name, c["writers"] == true))
+            {
                 what
             } else {
                 let goes = old.map_or(0, |i| copies_of(i));
@@ -534,6 +537,9 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
             // (`unique`: from masters that all look at it)
             if let Some(a) = (c["unique"] == true).then(|| alias_taken(s, &c, &gone)).flatten() {
                 return json!({"error": "taken", "alias": a});
+            }
+            if let Some(e) = second_writer(s, &c, &gone, "", c["writers"] == true) {
+                return e;
             }
             change_aliases_in(s, c);
             for i in gone.as_array().into_iter().flatten() {
@@ -1429,7 +1435,12 @@ impl Node {
             let n = node.clone();
             rdb_common::thread::Builder::new()
                 .name(name.into())
-                .spawn(move || f(n))
+                .spawn(move || {
+                    let ended = |why: &str| {
+                        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "a background thread failed, it is begun again"; thread = name, error = why);
+                    };
+                    rdb_common::thread::kept(|| f(n.clone()), ended);
+                })
                 .map_err(err500)?;
         }
         Ok(node)
@@ -2155,8 +2166,13 @@ impl Node {
             let mut in_place = self.in_place.lock().unwrap_or_else(|p| p.into_inner());
             let there: HashSet<&str> = s.indices.values().map(|i| i.uuid.as_str()).collect();
             in_place.retain(|uuid, _| there.contains(uuid.as_str()));
-            cat.indices
-                .retain(|n, i| s.indices.get(n).is_some_and(|m| m.uuid == i.uuid) || crate::percolate::is_live(n));
+            cat.indices.retain(|n, i| {
+                let stays = s.indices.get(n).is_some_and(|m| m.uuid == i.uuid) || crate::percolate::is_live(n);
+                if !stays {
+                    i.give_up();
+                }
+                stays
+            });
             for (name, im) in &s.indices {
                 match cat.indices.get(name) {
                     Some(i) => {
@@ -2348,31 +2364,39 @@ impl Node {
         }
         for (name, uuid, shard, primary, alloc) in start_recovery {
             let n = self.clone();
-            rdb_common::thread::spawn(move || {
-                let mut delay = 200;
-                let t_rec = Instant::now();
-                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
-                let done = |n: &Node| {
-                    if let Ok(mut c) = n.copies.lock() {
-                        if let Some(x) = c.get_mut(&(uuid.clone(), shard)).filter(|x| x.alloc == alloc) {
+            // (however it ends, and also where no thread is to be had: the next look at the state begins it again)
+            struct Recovering(Arc<Node>, (String, u32), u64);
+            impl Drop for Recovering {
+                fn drop(&mut self) {
+                    if let Ok(mut c) = self.0.copies.lock() {
+                        if let Some(x) = c.get_mut(&self.1).filter(|x| x.alloc == self.2) {
                             x.recovering = false;
                         }
                     }
-                };
+                }
+            }
+            let recovering = Recovering(self.clone(), (uuid.clone(), shard), alloc);
+            let work = move || {
+                let _recovering = recovering;
+                let mut delay = 200;
+                let t_rec = Instant::now();
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "shard recovery started"; index = name.as_str(), shard = shard as u64, primary = primary);
                 loop {
-                    match n.recover(&name, &uuid, shard, primary, alloc) {
+                    // (a panic is one more reason to try again)
+                    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        n.recover(&name, &uuid, shard, primary, alloc)
+                    }));
+                    match made.unwrap_or_else(|p| Err(ended(p, "the recovery panicked"))) {
                         Ok(()) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "ok")], 1);
                             crate::obs::observe("shard_recovery_seconds", &[], t_rec.elapsed());
                             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "shard recovery done"; index = name.as_str(), shard = shard as u64);
-                            done(&n);
                             break;
                         }
                         Err(e) => {
                             crate::obs::count("shard_recoveries_total", &[("result", "retry")], 1);
                             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "shard recovery failed, retrying"; index = name.as_str(), shard = shard as u64, error = e.reason.as_str());
                             if !n.allocated(&uuid, shard, alloc) || n.stop.load(Ordering::Relaxed) {
-                                done(&n);
                                 break;
                             }
                             std::thread::sleep(Duration::from_millis(delay));
@@ -2380,7 +2404,10 @@ impl Node {
                         }
                     }
                 }
-            });
+            };
+            if let Err(e) = rdb_common::thread::Builder::new().spawn(work) {
+                failed.get_or_insert(err500(format!("cannot start a thread: {e}")));
+            }
         }
         failed.map_or(Ok(()), Err)
     }
@@ -2417,11 +2444,20 @@ impl Node {
         }
         if !primary {
             let s = self.sm.get();
-            if let Some(p) = s
+            let p = s
                 .indices
                 .get(name)
                 .and_then(|im| im.routing.get(shard as usize))
-                .and_then(|r| r.primary.clone())
+                .and_then(|r| r.primary.clone());
+            // (what was published is not all there is: the journal after it is read by a primary, which gives it to its
+            // replicas. A copy without it must not pass for one that has every operation)
+            let Some(p) = p else {
+                return Err(EsError::new(
+                    503,
+                    "shard_recovery_exception",
+                    format!("[{name}][{shard}] has no primary to recover from"),
+                ));
+            };
             {
                 if let Some(addr) = s.nodes.get(&p).map(|n| n.addr.clone()) {
                     let v = self.applied.load(Ordering::SeqCst);
@@ -2434,14 +2470,20 @@ impl Node {
                 }
             }
         }
+        if primary {
+            // (before anything is read there: what a former primary writes after this it does not acknowledge)
+            let s = self.sm.get();
+            let r = s.indices.get(name).and_then(|im| im.routing.get(shard as usize));
+            self.end_terms(uuid, shard, r.map_or(0, |r| r.term))?;
+        }
         match self.latest_manifest_named(uuid, shard)? {
             Some((mname, m)) => {
                 self.install_newer(&index, shard, Some(&mname), &m, Some(alloc))?;
                 if primary {
-                    self.replay_wal(&index, shard, m.below())?;
+                    self.replay_wal(&index, shard, m.below(), m.term.unwrap_or(0))?;
                 }
             }
-            None if primary && self.replay_wal(&index, shard, 0)? > 0 => {}
+            None if primary && self.replay_wal(&index, shard, 0, 0)? > 0 => {}
             None => {
                 let published = self
                     .sm
@@ -2489,6 +2531,45 @@ impl Node {
         }
         self.propose(json!({"op": "shard_started", "name": name, "uuid": uuid, "shard": shard, "node": self.conf.id, "alloc": alloc}))?;
         Ok(())
+    }
+
+    /// Says in the store that the terms of a shard before `term` are over. A primary that is cut off from the masters, but
+    /// not from the store, does not hear that another took its place: it looks for this after each write to the store
+    /// that no other copy has, before it acknowledges it ([`Self::check_term`]). So either the next primary finds the
+    /// write, or it is not acknowledged.
+    fn end_terms(&self, uuid: &str, shard: u32, term: u64) -> EsResult<()> {
+        if term <= 1 {
+            return Ok(());
+        }
+        let names = self.store.list(&format!("idx/{uuid}/{shard}/over/"))?;
+        let last = names
+            .iter()
+            .filter_map(|n| n.rsplit('/').next()?.parse::<u64>().ok())
+            .max();
+        // (without any the shard is of an older version, whose primaries do not look)
+        for t in last.map_or(term.saturating_sub(16).max(1), |l| l + 1)..term {
+            self.store.put(&over(uuid, shard, t), b"over")?;
+        }
+        Ok(())
+    }
+
+    /// Whether what the primary of `term` has just written to the store is read by the primary after it.
+    fn check_term(&self, index: &Index, shard: u32, term: u64) -> EsResult<()> {
+        let stale = |why: String| {
+            EsError::new(
+                503,
+                "shard_not_in_primary_mode_exception",
+                format!(
+                    "[{}][{shard}] primary term {term} on [{}]: {why}",
+                    index.name, self.conf.id
+                ),
+            )
+        };
+        match self.store.head(&over(&index.uuid, shard, term)) {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => Err(stale("another copy took its place".into())),
+            Err(e) => Err(stale(format!("it is not known whether it is over: {}", e.reason))),
+        }
     }
 
     fn latest_manifest_named(&self, uuid: &str, shard: u32) -> EsResult<Option<(String, Manifest)>> {
@@ -2728,7 +2809,10 @@ impl Node {
 
     /// Replay journal objects with operations from the number `below` on (those the installed manifest does not have) into the shard buffer.
     /// Returns the number of operations applied. Journals of all terms are applied in (term, seq) order.
-    fn replay_wal(&self, index: &Arc<Index>, shard: u32, below: u64) -> EsResult<usize> {
+    /// `term`: that of the manifest. What a term before it has acknowledged is in it. A journal of such a term that goes on
+    /// after it is of a primary that did not know that its term was over: its numbers are those of other operations now,
+    /// which would lose against them.
+    fn replay_wal(&self, index: &Arc<Index>, shard: u32, below: u64, term: u64) -> EsResult<usize> {
         let names = self.store.list(&format!("idx/{}/{shard}/wal/", index.uuid))?;
         let mut parsed: Vec<(u64, u64, u64, String)> = names
             .into_iter()
@@ -2742,7 +2826,7 @@ impl Node {
                 );
                 Some((t, lo, hi, n))
             })
-            .filter(|x| x.2 >= below)
+            .filter(|x| x.2 >= below && x.0 >= term)
             .collect();
         parsed.sort();
         let mut applied = 0;
@@ -2961,6 +3045,7 @@ impl Node {
         };
         let name = format!("idx/{}/{shard}/manifest-{term:010}-{gen:016}.json", index.uuid);
         self.store.put(&name, &serde_json::to_vec(&manifest).map_err(err500)?)?;
+        self.check_term(index, shard, term)?;
         index.stored(shard, manifest.below());
         self.set_base(&index.uuid, shard, Some(name.clone()));
         // old manifests: keep the last 3 (snapshots reference their own manifest copies)
@@ -2999,13 +3084,14 @@ impl Node {
             .map_err(err500)?;
             let reps: Vec<String> = r.replicas.clone();
             rdb_common::thread::scope(|sc| {
+                let mut all = Vec::new();
                 for rep in &reps {
                     let Some(addr) = s.nodes.get(rep).map(|n| n.addr.clone()) else {
                         continue;
                     };
                     let (body, moved) = (&body, &moved);
                     let name = index.name.clone();
-                    sc.spawn(move || {
+                    let h = sc.spawn(move || {
                         let there = || self.is_replica(index, shard, rep, term);
                         if let Err(e) =
                             self.post_patiently(&addr, "/_internal/shard/apply_manifest", body, &there)
@@ -3026,6 +3112,13 @@ impl Node {
                             }
                         }
                     });
+                    all.push(h);
+                }
+                // (one that ended without an answer: nobody knows whether the copy has them)
+                for h in all {
+                    if h.join().is_err() {
+                        moved.store(true, Ordering::SeqCst);
+                    }
                 }
             });
         }
@@ -3274,8 +3367,9 @@ const WIRE: u64 = 2;
 /// together with an index, and changes that expect a state (1.3). 2: the limit of shards on changes of settings, new
 /// fields without a column, one more index for a stream as it is by then. 3: mappings that expect the one they were made
 /// of (1.3.2). 4: changes of mappings and settings that name the index by its uuid, too, changes of aliases that look
-/// for an index of the name, and a new index that expects the write index of an alias (1.4).
-const STATE_FORM: u64 = 4;
+/// for an index of the name, and a new index that expects the write index of an alias (1.4). 5: changes of aliases that
+/// leave an alias one index to write to (1.5.3).
+const STATE_FORM: u64 = 5;
 
 /// The form from which on a node knows what a closed index is.
 const CLOSING: u64 = 4;
@@ -4243,8 +4337,8 @@ impl Node {
             b["k"].as_u64().unwrap_or(10) as usize,
             after.as_ref(),
         )?;
-        // no hits asked (size 0, aggregations only): no fetch phase follows, nothing to pin
-        if b["k"].as_u64() == Some(0) {
+        // no hits asked (size 0, aggregations only), or the statistics alone: no fetch phase follows, nothing to pin
+        if b["k"].as_u64() == Some(0) || req.dfs_collect.is_some() {
             return Ok((r, String::new()));
         }
         let tok = util::new_id();
@@ -4330,7 +4424,19 @@ impl Node {
             .shards
             .get(sh as usize)
             .ok_or_else(|| EsError::illegal(format!("[{}] has no shard [{sh}]", i.name)))?;
-        let sn = shard.snapshot();
+        // (a copy that is being made has nothing yet, or not all: another one is asked)
+        let started = |n: &Node| {
+            let key = (i.uuid.clone(), sh);
+            n.copies.lock().is_ok_and(|c| c.get(&key).is_some_and(|c| c.started))
+        };
+        let sn = started(self).then(|| shard.snapshot()).filter(|_| started(self));
+        let sn = sn.ok_or_else(|| {
+            EsError::new(
+                503,
+                "shard_not_available_exception",
+                format!("[{}][{sh}] copy not started on [{}]", i.name, self.conf.id),
+            )
+        })?;
         self.ctxs
             .lock()
             .map_err(err500)?
@@ -4492,8 +4598,10 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         },
         ("GET", ["_stats"]) => cluster_stats(n, req, None, None),
         ("GET", ["_stats", metric]) => cluster_stats(n, req, None, Some(metric)),
-        ("GET", [idx, "_stats"]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), None),
-        ("GET", [idx, "_stats", metric]) if !idx.starts_with('_') => cluster_stats(n, req, Some(idx), Some(metric)),
+        ("GET", [idx, "_stats"]) if crate::util::names_indices(idx) => cluster_stats(n, req, Some(idx), None),
+        ("GET", [idx, "_stats", metric]) if crate::util::names_indices(idx) => {
+            cluster_stats(n, req, Some(idx), Some(metric))
+        }
         ("GET", ["_internal", "node", "info"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Info)),
         ("GET", ["_internal", "node", "dashboard"]) => ok(crate::dashboard::tell(&n.server, req)),
         ("GET", ["_internal", "node", "stats"]) => ok(crate::layout::tell(&n.server, crate::layout::Ask::Stats)),
@@ -4712,12 +4820,12 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
         ("GET", ["_cat", "segments"]) => cat_segments(n, req, None),
         ("GET", ["_cat", "segments", idx]) => cat_segments(n, req, Some(idx)),
         ("GET", ["_segments"]) => segments_api(n, None),
-        ("GET", [idx, "_segments"]) if !idx.starts_with('_') => segments_api(n, Some(idx)),
+        ("GET", [idx, "_segments"]) if crate::util::names_indices(idx) => segments_api(n, Some(idx)),
         ("GET", ["_cluster", "stats"] | ["_cluster", "stats", "nodes", _]) => cluster_wide_stats(n),
         ("GET", ["_cat", "indices"]) => cat_indices(n, req, None),
         ("GET", ["_cat", "indices", idx]) => cat_indices(n, req, Some(idx)),
         ("POST" | "GET", ["_search"]) => search(n, req, None),
-        ("POST" | "GET", [idx, "_search"]) if !idx.starts_with('_') => search(n, req, Some(idx)),
+        ("POST" | "GET", [idx, "_search"]) if crate::util::names_indices(idx) => search(n, req, Some(idx)),
         ("POST" | "GET", ["_count"]) => count(n, req, "_all"),
         ("POST" | "GET", [idx, "_count"]) => count(n, req, idx),
         ("GET" | "HEAD", [idx, "_source", id]) => get_source(n, req, idx, id),
@@ -4737,9 +4845,23 @@ pub fn route(n: &Arc<Node>, req: &Request, parts: &[&str]) -> Option<EsResult<Re
 /// The cluster state without the texts of the analysis files: those are shown nowhere.
 fn shown_state(s: &CState) -> J {
     let mut v = serde_json::to_value(s).unwrap_or(J::Null);
-    // (users with the hashes of their passwords, and roles: only `_security` shows them, to administrators)
+    // (what is not listed may hold a secret: users with the hashes of their passwords, roles, API keys, the keys of
+    // inference services)
+    const SHOWN: [&str; 11] = [
+        "cluster_settings",
+        "data_streams",
+        "enrich_policies",
+        "esql_views",
+        "ilm_phases",
+        "ilm_policies",
+        "ilm_state",
+        "ilm_status",
+        "pipelines",
+        "rollovers",
+        "scripts",
+    ];
     if let Some(m) = v["meta"].as_object_mut() {
-        m.retain(|section, _| !section.starts_with("security_"));
+        m.retain(|section, _| SHOWN.contains(&section.as_str()));
     }
     for im in v["indices"].as_object_mut().into_iter().flat_map(|m| m.values_mut()) {
         if let Some(im) = im.as_object_mut() {
@@ -4890,6 +5012,57 @@ fn alias_taken(s: &CState, changes: &J, gone: &J) -> Option<String> {
     taken.next().map(String::from)
 }
 
+/// The refusal of `changes` (as in `alias_changes`) that would give an alias a second index to write to. `gone`: the
+/// indices that go with the same command, `made`: the one that it makes; `asked`: masters of an older version do not look
+/// at it, and their states have to stay the same as this one.
+fn second_writer(s: &CState, changes: &J, gone: &J, made: &str, asked: bool) -> Option<J> {
+    let list = |k: &str| changes[k].as_array().into_iter().flatten();
+    let mut after: HashMap<&str, crate::btree::BTreeSet<&str>> = HashMap::new();
+    for x in list("set").filter(|_| asked) {
+        let (Some(a), Some(i)) = (x[0].as_str(), x[1].as_str()) else {
+            continue;
+        };
+        let writes = x[2]["is_write"] == true;
+        if i != made && !s.indices.contains_key(i) {
+            continue;
+        }
+        let now = after.entry(a).or_insert_with(|| {
+            let mut now: crate::btree::BTreeSet<&str> = s
+                .aliases
+                .get(a)
+                .map(crate::index::writers)
+                .into_iter()
+                .flatten()
+                .collect();
+            for x in list("remove").filter(|x| x[0] == a) {
+                now.remove(x[1].as_str().unwrap_or(""));
+            }
+            for i in gone.as_array().into_iter().flatten() {
+                now.remove(i[0].as_str().unwrap_or(""));
+            }
+            // (one that a restore takes the place of)
+            now.remove(made);
+            now
+        });
+        match writes {
+            true => now.insert(i),
+            false => now.remove(i),
+        };
+    }
+    let two = |a: &str, now: &crate::btree::BTreeSet<&str>| {
+        let before = s.aliases.get(a).map(crate::index::writers);
+        now.len() > 1 && before.is_none_or(|b| !b.iter().copied().eq(now.iter().copied()))
+    };
+    let (alias, now) = after.iter().filter(|(a, now)| two(a, now)).min_by_key(|(a, _)| **a)?;
+    Some(json!({"error": "writers", "alias": alias, "indices": now}))
+}
+
+/// The error for the answer of [`second_writer`].
+fn refused_writers(r: &J) -> Option<EsError> {
+    let of: Vec<&str> = r["indices"].as_array()?.iter().filter_map(J::as_str).collect();
+    (r["error"] == "writers").then(|| crate::index::two_writers(r["alias"].as_str().unwrap_or(""), &of))
+}
+
 /// How an index is made beside its body.
 #[derive(Default)]
 pub(crate) struct Making {
@@ -4918,7 +5091,13 @@ fn create_index_cmd(n: &Node, name: &str, b: &J, how: Making) -> EsResult<J> {
             c["rolls"] = json!(r);
         }
     }
+    if n.masters_know(5) {
+        c["writers"] = true.into();
+    }
     let r = n.propose_sync(c)?;
+    if let Some(e) = refused_writers(&r) {
+        return Err(e);
+    }
     Ok(if is_own(&r, &meta.uuid) { J::Bool(true) } else { r })
 }
 
@@ -5068,14 +5247,35 @@ fn create_index(n: &Node, name: &str, req: &Request) -> EsResult<Response> {
 
 pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
     util::check_destructive(expr)?;
-    let list = n.server.cat().resolve_own(expr, true)?;
-    if list.is_empty() && !util::may_name_nothing(expr) {
+    // (one that the masters took and no node could make, or that this node has not heard of yet)
+    let unmade: Vec<(String, String)> = {
+        let (cat, state) = (n.server.cat(), n.sm.get());
+        let names = expr.split(',').map(str::trim);
+        let names = names.filter(|p| !cat.indices.contains_key(*p) && !cat.aliases.contains_key(*p));
+        names
+            .filter_map(|p| Some((p.to_string(), state.indices.get(p)?.uuid.clone())))
+            .collect()
+    };
+    let rest: Vec<&str> = expr
+        .split(',')
+        .filter(|p| !unmade.iter().any(|(u, _)| u == p.trim()))
+        .collect();
+    let rest = rest.join(",");
+    let list = match unmade.is_empty() || !rest.is_empty() {
+        true => n.server.cat().resolve_own(&rest, true)?,
+        false => Vec::new(),
+    };
+    if list.is_empty() && unmade.is_empty() && !util::may_name_nothing(expr) {
         return Err(EsError::index_not_found(expr));
     }
     for i in &list {
         i.check_delete_block()?;
     }
     crate::snapshot::check_not_in_snapshot(&n.server, &list)?;
+    for (name, uuid) in &unmade {
+        n.propose_sync(json!({"op": "delete_index", "name": name, "uuid": uuid}))?;
+        drop_objects(n, uuid);
+    }
     delete_these(n, list.iter().map(|i| &**i))?;
     ok(json!({"acknowledged": true}))
 }
@@ -5115,14 +5315,17 @@ pub(crate) fn delete_this_index(n: &Node, i: &Index) -> EsResult<()> {
 
 /// Deletes the objects of a deleted index in the object store, in the background (snapshots keep their own copies).
 fn drop_objects(n: &Node, uuid: &str) {
-    let (store, uuid) = (n.store.clone(), uuid.to_string());
-    rdb_common::thread::spawn(move || {
+    let (store, uuid, i_uuid) = (n.store.clone(), uuid.to_string(), uuid.to_string());
+    let work = move || {
         if let Ok(names) = store.list(&format!("idx/{uuid}/")) {
             for x in names {
                 let _ = store.delete(&x);
             }
         }
-    });
+    };
+    if let Err(e) = rdb_common::thread::Builder::new().spawn(work) {
+        rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "the objects of a deleted index stay"; index = i_uuid.as_str(), error = e.to_string().as_str());
+    }
 }
 
 fn put_mapping(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
@@ -5411,6 +5614,9 @@ fn reload_analyzers(n: &Node, expr: &str) -> EsResult<Response> {
 
 /// A change of the state that the leader did not make is an error.
 fn applied(r: &J) -> EsResult<()> {
+    if let Some(e) = refused_writers(r) {
+        return Err(e);
+    }
     match r["error"].as_str() {
         // (an index that was deleted meanwhile, or made anew)
         Some("no index") => Err(EsError::index_not_found(r["index"].as_str().unwrap_or("_unknown"))),
@@ -5460,6 +5666,9 @@ pub(crate) fn change_aliases(
     if n.masters_know(4) {
         c["unique"] = true.into();
         c["views"] = true.into();
+    }
+    if n.masters_know(5) {
+        c["writers"] = true.into();
     }
     applied(&n.propose_sync(c)?)?;
     for i in gone {
@@ -6178,6 +6387,11 @@ fn shard_bulk_on(n: &Node, b: &ShardBulk, at: &mut Unfinished) -> EsResult<J> {
 /// So many bytes of documents go to the replicas at once.
 const JOURNAL_PART: usize = 4 << 20;
 
+/// The object that says that a term of a shard is over.
+fn over(uuid: &str, shard: u32, term: u64) -> String {
+    format!("idx/{uuid}/{shard}/over/{term:010}")
+}
+
 /// The way of the operations of one request to the other copies of the shard, in parts.
 struct Replicas<'a> {
     index: &'a Index,
@@ -6260,7 +6474,11 @@ impl Replicas<'_> {
                     })
                 })
                 .collect();
-            hs.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+            // (a copy whose thread ended without an answer did not say that it has them)
+            hs.into_iter()
+                .zip(&to)
+                .filter_map(|(h, &rep)| h.join().unwrap_or_else(|_| Some((rep.clone(), false))))
+                .collect()
         });
         // the replica did not accept the journal — before acknowledging the client it must be removed via the master
         // (otherwise it could be promoted without these operations); on failure — the client gets an error (ADR-0032)
@@ -6328,6 +6546,9 @@ impl Replicas<'_> {
                 )
             })?;
             crate::obs::count("wal_writes_total", &[("index", &index.name)], 1);
+            if started_acked == 0 {
+                n.check_term(index, sh, r.term)?;
+            }
         } else if started_acked == 0 {
             at.publish = true;
         }
@@ -6614,9 +6835,9 @@ fn parse_bulk(
             let asked = crate::api::Server::required(req, m);
             early = n.server.check_required(&idx, asked).err();
         }
-        let given = m
-            .get("routing")
-            .or(m.get("_routing"))
+        let given = ["routing", "_routing"]
+            .iter()
+            .find_map(|k| m.get(*k).filter(|r| !r.is_null()))
             .map(|r| r.as_str().map(String::from).unwrap_or_else(|| r.to_string()))
             .or_else(|| req.param("routing").map(String::from));
         let routing = n.server.write_routing(&idx, given.as_deref()).unwrap_or_else(|e| {
@@ -7118,6 +7339,15 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         crate::join::with_inner(|| crate::rewrite::rewrite(&n.server, &mut b, Some(within.as_str())));
     let rewritten = rewritten?;
     let joins = crate::joinagg::rewrite(&n.server, &mut b, &within)?;
+    // (before the filter of an alias: the fields of the request are none of its)
+    if let Err(e) = crate::runtime::rewrite(&mut b) {
+        if e.typ != "mapper_parsing_exception" {
+            return Err(e);
+        }
+        // (read on the shards in Elasticsearch: its errors are shard failures)
+        let list = n.server.cat().resolve(&within, true)?;
+        return Err(EsError::shard_failure(e, list.first().map_or("", |i| i.name.as_str())));
+    }
     let pit_context = match b.get("pit") {
         Some(p) if idx.is_none() => Some(decode_pit(p["id"].as_str().unwrap_or(""))?),
         _ => None,
@@ -7127,9 +7357,11 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         (None, Some((_, f))) => f.clone(),
         _ => None,
     };
+    let hidden = pit_context.is_some() && seen.is_some();
     if let Some(sg) = b.get("suggest") {
-        crate::scope::check_suggest(&n.server, &within, sg, pit_context.is_some() && seen.is_some())?;
+        crate::scope::check_suggest(&n.server, &within, sg, hidden)?;
     }
+    crate::scope::check_aggs(&n.server, &within, &b, hidden)?;
     if let Some(f) = seen {
         crate::index::filter_search(&mut b, &f);
     }
@@ -7139,14 +7371,6 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if let Some(o) = b.as_object_mut() {
             o.insert("query".into(), json!({"match_none": {}}));
         }
-    }
-    if let Err(e) = crate::runtime::rewrite(&mut b) {
-        if e.typ != "mapper_parsing_exception" {
-            return Err(e);
-        }
-        // (read on the shards in Elasticsearch: its errors are shard failures)
-        let list = n.server.cat().resolve(&within, true)?;
-        return Err(EsError::shard_failure(e, list.first().map_or("", |i| i.name.as_str())));
     }
     let had_knn = b.get("knn").is_some_and(|k| !k.is_null());
     let with_query = b.get("query").is_some();
@@ -8399,6 +8623,39 @@ mod tests {
             serde_json::to_string(&c).unwrap(),
             serde_json::to_string(&next).unwrap()
         );
+    }
+
+    /// Two changes at the same time do not give an alias two indices to write to.
+    #[test]
+    fn an_alias_writes_to_one_index() {
+        let mut s = state_with_shard();
+        let mut other = IndexMeta::clone(&s.indices["x"]);
+        other.uuid = "w".into();
+        s.indices.insert("y".into(), Arc::new(other));
+        let set = |i: &str, w: bool| json!(["a", i, {"is_write": w, "filter": null}]);
+        let c = |set: J| json!({"op": "alias_changes", "writers": true, "set": set, "remove": [], "delete": []});
+        assert_eq!(apply_cmd(&mut s, &c(json!([set("x", true)]))), json!(true));
+        let two = json!({"error": "writers", "alias": "a", "indices": ["x", "y"]});
+        assert_eq!(apply_cmd(&mut s, &c(json!([set("y", true)]))), two);
+        assert_eq!(s.aliases["a"].len(), 1);
+        assert_eq!(
+            apply_cmd(&mut s, &c(json!([set("y", true), set("x", false)]))),
+            json!(true)
+        );
+        assert_eq!(crate::index::writers(&s.aliases["a"]), ["y"]);
+    }
+
+    /// The state that is shown has no secrets.
+    #[test]
+    fn the_keys_of_services_are_not_shown() {
+        let mut s = CState::default();
+        for section in ["inference_endpoints", "security_users", "transforms", "scripts"] {
+            let of = s.meta.entry(section.into()).or_default();
+            of.insert("n".into(), Arc::new(json!({"secret": {"api_key": "K"}})));
+        }
+        let v = shown_state(&s);
+        let shown: Vec<&String> = v["meta"].as_object().unwrap().keys().collect();
+        assert_eq!(shown, ["scripts"]);
     }
 
     /// An alias does not get the name of an index that came between the look at the catalog and the command.

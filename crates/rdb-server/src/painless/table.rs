@@ -626,6 +626,10 @@ impl<T> Table<T> {
         if let Some(there) = self.other_of(&k) {
             k = there.clone();
         }
+        if self.m.is_empty() {
+            // (the first one brings the room for some)
+            super::made(4 * std::mem::size_of::<(u64, Key, T)>() + 64);
+        }
         let placed = self.sorted.get().is_some().then(|| Placed(k.clone()));
         let old = self.m.insert(k, v);
         if old.is_none() {

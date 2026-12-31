@@ -347,16 +347,31 @@ impl Gate {
     /// Whether a request has to wait its turn. Probes do not (a busy server is not a dead one), nor do the requests of
     /// other nodes: a client request there holds a place while it waits for this one, and two nodes full of client
     /// requests would wait for each other. The places of the clients bound them.
-    /// A request that waits for the health of the cluster does nothing meanwhile: 64 of them would shut out all others.
+    /// A request that waits for the health of the cluster, or for a task, does nothing meanwhile: 64 of them would shut out
+    /// all others.
     fn counts(req: &Request) -> bool {
         // (as the routes see it: `//_cluster/health` is the same request)
         let path = req.segments();
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
         match path[..] {
-            ["_cluster", "health", ..] => !req.query.iter().any(|(k, _)| k == "wait_for_status"),
             ["_internal", ..] | ["_health", "live" | "ready"] => false,
-            _ => true,
+            _ => !Gate::idles(&path, req),
         }
+    }
+    /// Whether a request may do nothing but wait: for a status of the cluster, for an index that is not there yet (with no
+    /// parameter that says so), for the end of a task.
+    fn idles(path: &[&str], req: &Request) -> bool {
+        let has = |name: &str| req.query.iter().any(|(k, _)| k == name);
+        match path {
+            ["_cluster", "health"] => has("wait_for_status"),
+            ["_cluster", "health", ..] => true,
+            ["_tasks", _] => req.method == "GET" && has("wait_for_completion"),
+            _ => false,
+        }
+    }
+    fn waits(req: &Request) -> bool {
+        let path = req.segments();
+        Gate::idles(&path.iter().map(String::as_str).collect::<Vec<_>>(), req)
     }
     /// A place among the requests that wait for the health of the cluster.
     fn wait(&self) -> Option<Waiting<'_>> {
@@ -1771,7 +1786,7 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             linger(&mut r);
             return;
         }
-        let waits = !counted && req.query.iter().any(|(k, _)| k == "wait_for_status") && !Gate::vital(&req);
+        let waits = !counted && Gate::waits(&req) && !Gate::vital(&req);
         let place = waits.then(|| gate.wait());
         let refused = gate.slow_door.get().filter(|_| counted).and_then(|door| door(&req));
         let admit = match counted {
@@ -2132,6 +2147,9 @@ mod tests {
         for p in ["/_cluster/health/i", "//_cluster/health", "/_cluster//health/"] {
             assert!(!counts(p, &[("wait_for_status", "green")]), "{p}");
         }
+        // (one of an index waits for the index to be made)
+        assert!(!counts("/_cluster/health/i", &[]) && !counts("/_tasks/n:1", &[("wait_for_completion", "true")]));
+        assert!(counts("/_tasks/n:1", &[]) && counts("/_tasks", &[("wait_for_completion", "true")]));
     }
 
     /// Starts one connection handler on a loopback socket and returns the client end.

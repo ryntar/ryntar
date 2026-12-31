@@ -343,10 +343,6 @@ fn one_more<T>(out: &mut Vec<T>) -> bool {
 }
 
 fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
-    // (a table that holds itself: Redis stops where its Lua stack ends)
-    if depth >= 200 {
-        return Reply::err("ERR reached lua stack limit");
-    }
     let size = match v {
         Value::String(x) => 32 + x.as_bytes().len(),
         // (what it takes, and for the time: a script holds every key)
@@ -357,6 +353,11 @@ fn from_lua_at(v: &Value, v3: bool, depth: usize) -> Reply {
     LEFT.set(left);
     if left == 0 {
         return Reply::Nil;
+    }
+    // (a table that holds itself: Redis stops where its Lua stack ends. What says so takes its place, too)
+    if depth >= 200 {
+        LEFT.set(left.saturating_sub(64));
+        return Reply::err("ERR reached lua stack limit");
     }
     // (the strings in tables that stand for a reply)
     let fits = |bytes: usize| {
@@ -1027,7 +1028,8 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
 /// The hook that stops a script SCRIPT KILL killed: every `n` instructions, and once killed on every one, so
 /// that a `pcall` of the script cannot keep it going.
 fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
-    lua.set_hook(mlua::HookTriggers::new().every_nth_instruction(n), |lua, _| {
+    // (of all threads: a coroutine takes the hook of the one that makes it)
+    lua.set_global_hook(mlua::HookTriggers::new().every_nth_instruction(n), |lua, _| {
         if LOAD_UNTIL
             .with(|d| d.get())
             .is_some_and(|t| std::time::Instant::now() > t)
@@ -1045,6 +1047,11 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
             // SAFETY: CUR points at the Run of the script this thread runs; only an atomic of the Kv is read
             let run = unsafe { &*(p as *const RefCell<Run<'static, 'static>>) };
             if let Ok(r) = run.try_borrow() {
+                // (it holds every key, and the server that stops waits for those)
+                if r.kv.stop.load(Ordering::Relaxed) {
+                    let _ = install_hook(lua, 1);
+                    return Err(lerr("ERR the server stops"));
+                }
                 if r.kv.script_kill.load(Ordering::Relaxed) {
                     let _ = install_hook(lua, 1);
                     return Err(lerr("ERR Script killed by user with SCRIPT KILL..."));
@@ -2164,9 +2171,9 @@ impl Kv {
             return None;
         }
         Some(Reply::err(if self.script_fn.load(Ordering::Relaxed) {
-            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or stop the server."
         } else {
-            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or stop the server."
         }))
     }
 
@@ -2183,7 +2190,7 @@ impl Kv {
             return Reply::err(if function {
                 "UNKILLABLE The busy script was sent by a master instance in the context of replication and cannot be killed."
             } else {
-                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command."
+                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or stop the server, which ends it."
             });
         }
         self.script_kill.store(true, Ordering::Relaxed);
@@ -2770,6 +2777,9 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
             "wait" if argv.len() == 3 => Reply::Int(0),
             "waitaof" if argv.len() == 4 => Reply::Array(vec![Reply::Int(0), Reply::Int(0)]),
             // (the database of the script only: the client keeps its own)
+            "select" if argv.len() == 2 && argv[1] != b"0" && r.kv.cluster().is_some() => {
+                Reply::err("ERR SELECT is not allowed in cluster mode")
+            }
             "select" if argv.len() == 2 => match crate::dbs::index(&argv[1]) {
                 Ok(n) => {
                     r.c.db = n;

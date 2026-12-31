@@ -1023,23 +1023,31 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
         return Ok(());
     }
     let n = cx.rows as usize;
-    // values of a field by row, in chunks of `CHUNK` rows behind a lock each; the build takes each value once (no
-    // copy of the text), so it is released as the rows are analysed
+    // the values of a field with their rows, only of the rows that have some (small documents may be many, and so may
+    // the fields), in chunks of `CHUNK` behind a lock each; the build takes each value once (no copy of the text), so it
+    // is released as the rows are analysed
     const CHUNK: usize = 64;
-    type Chunk = rdb_common::sync::Mutex<Vec<Option<Vec<Arc<str>>>>>;
+    type Vals = Vec<Arc<str>>;
+    type Chunk = (u32, rdb_common::sync::Mutex<Vec<(u32, Vals)>>);
+    let there = |vals: Vec<Option<Vals>>| -> Vec<(u32, Vals)> {
+        let n = vals.iter().flatten().count();
+        let mut out = Vec::with_capacity(n);
+        out.extend(vals.into_iter().zip(0u32..).filter_map(|(v, k)| Some((k, v?))));
+        out
+    };
     let picker = TextPicker::new(cx.child, &fields);
-    let rows: Vec<Vec<Option<Vec<Arc<str>>>>> = (0..n)
+    let rows: Vec<Vec<(u32, Vals)>> = (0..n)
         .into_par_iter()
         .with_min_len(256)
-        .map(|r| -> EsResult<Vec<Option<Vec<Arc<str>>>>> {
+        .map(|r| -> EsResult<Vec<(u32, Vals)>> {
             let src = &cx.docs[cx.order[r]].source;
             if let Some(vals) = picker.as_ref().and_then(|p| p.pick(src)) {
-                return Ok(vals);
+                return Ok(there(vals));
             }
             let v: serde_json::Value = crate::jsonin::from_slice(src)
                 .map_err(|e| crate::error::EsError::new(500, "exception", e.to_string()))?;
             let mut one: HashMap<Arc<str>, ()> = HashMap::new();
-            Ok(fields
+            let vals = fields
                 .iter()
                 .map(|f| {
                     let mut values = crate::index::text_values_in(cx.child, f, &v);
@@ -1053,17 +1061,20 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
                     }
                     values
                 })
-                .collect())
+                .collect();
+            Ok(there(vals))
         })
         .collect::<EsResult<_>>()?;
-    let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::with_capacity(n.div_ceil(CHUNK))).collect();
-    for (i, row) in rows.into_iter().enumerate() {
-        for (k, v) in row.into_iter().enumerate() {
-            if i % CHUNK == 0 {
-                values[k].push(Chunk::new(Vec::with_capacity(CHUNK)));
+    let mut values: Vec<Vec<Chunk>> = fields.iter().map(|_| Vec::new()).collect();
+    for (row, r) in rows.into_iter().zip(0u32..) {
+        for (k, v) in row {
+            let of = &mut values[k as usize];
+            let full = |c: &mut Chunk| c.1.get_mut().unwrap_or_else(|p| p.into_inner()).len() == CHUNK;
+            if of.last_mut().is_none_or(full) {
+                of.push((r, Default::default()));
             }
-            if let Some(c) = values[k].last_mut() {
-                c.get_mut().unwrap_or_else(|p| p.into_inner()).push(v);
+            if let Some((_, c)) = of.last_mut() {
+                c.get_mut().unwrap_or_else(|p| p.into_inner()).push((r, v));
             }
         }
     }
@@ -1075,11 +1086,13 @@ pub(crate) fn build_at_flush(cx: &crate::segparts::BuildCx<'_>) -> EsResult<()> 
             let path = cx.file(&format!("tx{}c", f.col));
             // (`build_to` asks for every row once)
             let get = |r: u32| -> EsResult<Option<Vec<Arc<str>>>> {
-                let r = r as usize;
-                Ok(values[k][r / CHUNK]
-                    .lock()
-                    .map(|mut c| c[r % CHUNK].take())
-                    .unwrap_or_default())
+                let at = values[k].partition_point(|c| c.0 <= r);
+                let Some((_, chunk)) = at.checked_sub(1).map(|i| &values[k][i]) else {
+                    return Ok(None);
+                };
+                let mut c = chunk.lock().unwrap_or_else(|p| p.into_inner());
+                let i = c.binary_search_by_key(&r, |v| v.0).ok();
+                Ok(i.map(|i| std::mem::take(&mut c[i].1)))
             };
             TextField::build_to(f, &cx.index.analyzers, cx.rows, &get, cx.storage, &path)
         })

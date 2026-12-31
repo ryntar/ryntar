@@ -385,24 +385,23 @@ impl<'w> Near<'w> {
 
 /// Edit distance with transpositions (optimal string alignment), as Lucene's fuzzy automata count it.
 pub fn edits(a: &[char], b: &[char]) -> usize {
-    let (n, m) = (a.len(), b.len());
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
+    let m = b.len();
+    // (the row being made and the two before it)
+    let (mut far, mut last, mut row) = (vec![0usize; m + 1], (0..=m).collect::<Vec<_>>(), vec![0usize; m + 1]);
+    for i in 1..=a.len() {
+        crate::util::paced(1 + m / 8);
         row[0] = i;
-    }
-    for j in 0..=m {
-        d[0][j] = j;
-    }
-    for i in 1..=n {
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            row[j] = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+                row[j] = row[j].min(far[j - 2] + 1);
             }
         }
+        std::mem::swap(&mut far, &mut last);
+        std::mem::swap(&mut last, &mut row);
     }
-    d[n][m]
+    last[m]
 }
 
 /// The `term` suggester: for every term of the analyzed text, the terms of the field's dictionary within a
@@ -494,7 +493,12 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     }
     // live documents of a term over all segments
     let live_freq = |i: usize, st: &crate::index::SegState, tf: &crate::text::TextField| -> EsResult<u64> {
-        Ok(tf.try_posting(i)?.docs.iter().filter(|d| st.live(**d)).count() as u64)
+        let docs = &tf.try_posting(i)?.docs;
+        if st.live_count() == st.seg.rows as u64 {
+            return Ok(docs.len() as u64);
+        }
+        crate::util::paced(docs.len());
+        Ok(docs.iter().filter(|d| st.live(**d)).count() as u64)
     };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
     let Some(analyzer) = analyzer else { return Ok(vec![]) };
@@ -514,6 +518,7 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     for tok in analyzer.analyze(text) {
         // (the text of the request may serve any number of suggestions)
         crate::memgov::check_search("suggest")?;
+        crate::util::paced(16 * (1 + segs.len()));
         let word: Vec<char> = tok.term.chars().collect();
         let mut own = 0u64;
         for (st, tf) in &segs {

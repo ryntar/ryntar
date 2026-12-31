@@ -3339,7 +3339,7 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
 }
 
 /// A date of a query as the field reads it, unless the query has a `format` of its own; `up`: the end of what it names.
-fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -> EsResult<i64> {
+pub(crate) fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::DateOpts) -> EsResult<i64> {
     let own;
     let opts = match &f.ty {
         FType::Date { format } if date.format.is_none() && format != "strict_date_optional_time||epoch_millis" => {
@@ -3785,6 +3785,8 @@ impl<'a> ShardCtx<'a> {
     pub fn eval(&self, q: &Q, st: &SegState, scored: bool) -> EsResult<Res> {
         let need = scored && self.scores;
         let rows = st.seg.rows;
+        // (each clause may go over all of them)
+        crate::util::paced(rows as usize);
         let filt = |docs: RoaringBitmap, boost: f32| -> Res {
             let scores = need.then(|| const_scores(&docs, rows, boost));
             Res { docs, scores }
@@ -4263,6 +4265,9 @@ impl<'a> ShardCtx<'a> {
                         FType::GeoPoint => {
                             let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if st.live(r)
                                     && pts.any(r, |lat, lon| {
                                         crate::geo::point_in_box(lat, lon, *top, *left, *bottom, *right)
@@ -4276,6 +4281,9 @@ impl<'a> ShardCtx<'a> {
                             let shapes = st.seg.shapes.get(&f.path).cloned();
                             if let Some(sh) = shapes {
                                 for r in 0..rows {
+                                    if r % 1024 == 0 {
+                                        crate::util::paced(1024);
+                                    }
                                     if st.live(r) {
                                         if let Some(Some(rings)) = sh.get(r as usize) {
                                             if crate::geo::shape_intersects_box(rings, *top, *left, *bottom, *right) {
@@ -4365,6 +4373,9 @@ impl<'a> ShardCtx<'a> {
                             d <= *meters
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if st.live(r) && pts.any(r, near) {
                                 docs.insert(r);
                             }
@@ -4407,6 +4418,9 @@ impl<'a> ShardCtx<'a> {
                             docs = crate::geo::hex_docs(*h, &pts, rows, |r| st.live(r));
                         } else {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if st.live(r) && pts.any(r, |lat, lon| crate::geo::GridCell::holds(&rect, lat, lon)) {
                                     docs.insert(r);
                                 }
@@ -4426,6 +4440,9 @@ impl<'a> ShardCtx<'a> {
                         let qb = crate::geo::bbox(&cell_rings);
                         if let Some(sh) = st.seg.shapes.get(&f.path) {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if let (true, Some(Some(x))) = (st.live(r), sh.get(r as usize)) {
                                     if crate::geo::shapes_intersect(x, &cell_rings, qb) {
                                         docs.insert(r);
@@ -4463,6 +4480,9 @@ impl<'a> ShardCtx<'a> {
                             (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
@@ -4522,6 +4542,9 @@ impl<'a> ShardCtx<'a> {
                             outline.holds(lat, lon)
                         };
                         for r in 0..rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
                             if !st.live(r) || pts.first(r).is_none() {
                                 continue;
                             }
@@ -4540,6 +4563,9 @@ impl<'a> ShardCtx<'a> {
                     FType::GeoShape => {
                         if let Some(sh) = st.seg.shapes.get(&f.path) {
                             for r in 0..rows {
+                                if r % 1024 == 0 {
+                                    crate::util::paced(1024);
+                                }
                                 if !st.live(r) {
                                     continue;
                                 }
@@ -5255,6 +5281,7 @@ impl<'a> ShardCtx<'a> {
                 let mut docs = RoaringBitmap::new();
                 let mut sc = need.then(|| vec![0f64; rows as usize]);
                 for a in alts {
+                    crate::util::paced(rows as usize);
                     let r = if a.len() == 1 {
                         self.term_res(st, &tf, f, &a[0], boost, dc, ttf, need)?
                     } else {
@@ -6609,6 +6636,7 @@ impl<'a> ShardCtx<'a> {
         let mut sc = need.then(|| vec![0f64; rows as usize]);
         for (term, b) in &exp.terms {
             if let Some(p) = tf.term(term) {
+                crate::util::paced(p.docs.len() + 1);
                 let sim = self.bm25(f, boost * b, idf(exp.df, dc), dc, ttf);
                 for (i, &d) in p.docs.iter().enumerate() {
                     if st.live(d) {
@@ -6873,6 +6901,9 @@ impl<'a> ShardCtx<'a> {
         let mut docs = RoaringBitmap::new();
         let mut scores = need.then(|| vec![0f32; rows as usize]);
         for r in 0..rows {
+            if r % 1024 == 0 {
+                crate::util::paced(1024);
+            }
             if !st.live(r) {
                 continue;
             }

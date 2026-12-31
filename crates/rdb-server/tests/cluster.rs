@@ -422,6 +422,9 @@ fn every_node_sees_the_documents_of_all() {
         for path in ["/_cat/count?format=json", "/_cat/count/r?format=json"] {
             assert_eq!(c.call(n, "GET", path, "")[0]["count"], json!("12"), "{path}");
         }
+        assert_eq!(ids(&c.call(n, "GET", "/_all/_search?size=50", "")).len(), 12);
+        let r = c.call(n, "GET", "/_all/_stats/docs", "");
+        assert_eq!(r["_all"]["primaries"]["docs"]["count"], json!(12), "{r}");
     }
 }
 
@@ -2281,6 +2284,51 @@ fn a_kv_primary_that_leaves_ahead_of_its_replicas_is_waited_for() {
     assert_eq!(last, "yes", "n{p} led, n{q} leads");
 }
 
+/// In `always` a primary goes on when its only replica is gone. That one, back alone, lacks what was acknowledged
+/// meanwhile: it does not take the place of the primary, which is waited for.
+#[test]
+fn a_kv_replica_that_is_behind_does_not_lead() {
+    let mut c = Cluster::start_with("kvalone", true);
+    // (the third node is there for the majority of the masters)
+    c.nodes[2].kill().unwrap();
+    let _ = c.nodes[2].wait();
+    let without = c.kv.split_off(2);
+    c.nodes[2] = c.spawn(2);
+    let p = wait_primary(&c, &[0, 1], "with two kv nodes");
+    let q = 1 - p;
+    let t0 = Instant::now();
+    while redis(c.kv[q], &["GET", "probe"]).unwrap_or_default() != "1" {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the replica does not follow");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // (the history of the primary gets into the state)
+    std::thread::sleep(Duration::from_secs(4));
+    c.nodes[q].kill().unwrap();
+    let _ = c.nodes[q].wait();
+    let mut done = 0;
+    let t0 = Instant::now();
+    while done < 50 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the primary does not go on alone"
+        );
+        let r = redis(c.kv[p], &["SET", &format!("alone{done}"), "1"]);
+        done += usize::from(r.as_deref() == Ok("+OK"));
+    }
+    c.nodes[p].kill().unwrap();
+    let _ = c.nodes[p].wait();
+    c.nodes[q] = c.spawn(q);
+    std::thread::sleep(Duration::from_secs(15));
+    assert_ne!(redis(c.kv[q], &["SET", "x", "1"]).as_deref(), Ok("+OK"), "it leads");
+    c.nodes[p] = c.spawn(p);
+    let n = wait_primary(&c, &[0, 1], "after both are back");
+    for i in 0..done {
+        let got = redis(c.kv[n], &["GET", &format!("alone{i}")]);
+        assert_eq!(got.as_deref(), Ok("1"), "write {i} is lost");
+    }
+    drop(without);
+}
+
 /// A node that starts says that it is ready only once it has the keys: a roll-out replaces the next one then.
 #[test]
 fn a_node_is_ready_once_it_has_the_keys() {
@@ -2368,6 +2416,66 @@ fn a_kv_primary_that_was_frozen_acknowledges_no_lost_writes() {
             panic!("it does not become a replica: {said:?}");
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The same for the documents of a shard without replicas: a primary that wakes up after another node took its place finds
+/// that in the store.
+#[cfg(unix)]
+#[test]
+fn a_primary_without_replicas_that_was_frozen_acknowledges_no_lost_writes() {
+    let c = Cluster::start("frozenshard");
+    let settings = r#"{"settings":{"number_of_shards":1,"number_of_replicas":0}}"#;
+    c.call(0, "PUT", "/f", settings);
+    c.call(0, "PUT", "/f/_doc/first?refresh=true", r#"{"a":1}"#);
+    let primary = |ask: usize| -> Option<usize> {
+        // (what the node knows itself: `_cat/shards` asks the frozen one)
+        let (_, r) = c.try_call(ask, "GET", "/_cluster/state/routing_table/f", "")?;
+        let r = r["routing_table"]["indices"]["f"]["shards"]["0"].as_array()?.iter();
+        let r = r
+            .into_iter()
+            .find(|x| x["state"] == "STARTED" && x["primary"] == true)?;
+        r["node"].as_str()?[1..].parse().ok()
+    };
+    let p = primary(0).expect("a primary");
+    let signal = |s: &str| {
+        let ok = Command::new("sh")
+            .args(["-c", &format!("kill {s} {}", c.nodes[p].id())])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(ok, "kill {s}");
+    };
+    signal("-STOP");
+    let acked: Vec<usize> = rdb_common::thread::scope(|sc| {
+        let queued: Vec<_> = (0..8)
+            .map(|i| {
+                let c = &c;
+                sc.spawn(move || {
+                    let r = c.try_call(p, "PUT", &format!("/f/_doc/old{i}"), r#"{"a":2}"#);
+                    r.is_some_and(|r| r.0 < 300).then_some(i)
+                })
+            })
+            .collect();
+        let end = Instant::now() + Duration::from_secs(40);
+        while primary((p + 1) % 3).is_none_or(|q| q == p) {
+            if Instant::now() > end {
+                signal("-CONT");
+                let state = c.try_call((p + 1) % 3, "GET", "/_cat/shards/f?format=json", "");
+                for i in 0..3 {
+                    let log = std::fs::read_to_string(c.dir.join(format!("n{i}.log"))).unwrap_or_default();
+                    eprintln!("--- n{i} (frozen: n{p})\n{log}");
+                }
+                panic!("no other node takes the shard: {state:?}");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        signal("-CONT");
+        queued.into_iter().filter_map(|h| h.join().unwrap()).collect()
+    });
+    let ask = (p + 1) % 3;
+    c.call(ask, "GET", "/f/_doc/first", "");
+    for i in acked {
+        c.call(ask, "GET", &format!("/f/_doc/old{i}"), "");
     }
 }
 

@@ -1148,11 +1148,15 @@ impl Nfa {
                         }
                     }
                 }
-                (0..*min).try_fold(at, |at, _| {
-                    // (a repeated empty text is no state, and yet a turn)
-                    crate::util::paced(1);
-                    self.add(n, at)
-                })
+                for _ in 0..*min {
+                    let (was, states) = (at, self.states.len());
+                    at = self.add(n, at)?;
+                    // (an empty text is no state: another one of it changes nothing, and repeats of repeats multiply)
+                    if at == was && self.states.len() == states {
+                        break;
+                    }
+                }
+                Some(at)
             }
         }
     }

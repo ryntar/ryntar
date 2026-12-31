@@ -1105,10 +1105,12 @@ pub fn eval_script_score(
 }
 
 thread_local! {
-    /// The rows of a segment (told by its address) outside which nobody asks what a script says, for each call of
-    /// [`among`] this thread is in. (Not a copy of the rows: they are megabytes, and most requests have no script.)
-    static AMONG: std::cell::RefCell<Vec<(usize, *const RoaringBitmap)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The rows of a segment outside which nobody asks what a script says, for each call of [`among`] this thread is
+    /// in. (Not a copy of the rows: they are megabytes, and most requests have no script.)
+    static AMONG: std::cell::RefCell<Vec<Counted>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+type Counted = (Arc<crate::index::Seg>, *const RoaringBitmap);
 
 /// Runs `f`, of whose results only the rows `docs` of `st` count: a script need not run on the others, and must not: it
 /// may read what only the documents have that the other conditions leave.
@@ -1119,7 +1121,7 @@ pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T
             AMONG.with_borrow_mut(|a| a.pop());
         }
     }
-    AMONG.with_borrow_mut(|a| a.push((st as *const SegState as usize, docs)));
+    AMONG.with_borrow_mut(|a| a.push((st.seg.clone(), docs)));
     let _back = Back;
     f()
 }
@@ -1127,7 +1129,7 @@ pub fn among<T>(st: &SegState, docs: &RoaringBitmap, f: impl FnOnce() -> T) -> T
 /// Runs `f`, a part of some work, knowing no rows of [`among`]: a thread that waits for its own parts may be given one of
 /// another request, for the same segment and with other rows.
 pub fn apart<T>(f: impl FnOnce() -> T) -> T {
-    struct Back(Vec<(usize, *const RoaringBitmap)>);
+    struct Back(Vec<Counted>);
     impl Drop for Back {
         fn drop(&mut self) {
             AMONG.with_borrow_mut(|a| *a = std::mem::take(&mut self.0));
@@ -1137,15 +1139,21 @@ pub fn apart<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Those of the rows `all` of a segment whose results count ([`among`]).
+/// Those of the rows `all` of a segment whose results count ([`among`]). Of a table of nested objects: those that belong
+/// to a document that counts.
 pub fn only_among(st: &SegState, mut all: RoaringBitmap) -> RoaringBitmap {
     AMONG.with_borrow(|a| {
-        // (what counts within what counts: up to the last call for another segment)
-        let of = st as *const SegState as usize;
-        for (_, docs) in a.iter().rev().take_while(|a| a.0 == of) {
+        // (what counts within what counts)
+        for (seg, docs) in a.iter().rev() {
             // SAFETY: the call of `among` that put the pointer here has not returned (its guard takes it away, also when
             // it unwinds), and it borrows the rows until then; the list belongs to this thread alone.
-            all &= unsafe { &**docs };
+            let docs = unsafe { &**docs };
+            if Arc::ptr_eq(seg, &st.seg) {
+                all &= docs;
+            } else if let Some(t) = seg.nested.iter().find(|t| Arc::ptr_eq(&t.seg, &st.seg)) {
+                let of = |o: &u32| t.dir.root.get(*o as usize).is_some_and(|row| docs.contains(*row));
+                all = RoaringBitmap::from_sorted_iter(all.iter().filter(of)).unwrap_or_default();
+            }
         }
     });
     all

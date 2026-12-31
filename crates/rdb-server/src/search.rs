@@ -1854,6 +1854,22 @@ impl<'a> Rank<'a> {
     }
 }
 
+/// As [`key_sources`] before the rows that match are known: a sort by nested objects may choose them by a script, which
+/// is to run for the objects of those rows only.
+fn key_sources_of(
+    specs: &[SortSpec],
+    ctx: &ShardCtx<'_>,
+    st: &SegState,
+    c: &dyn exec::Clause,
+    pf: Option<&dyn exec::Clause>,
+) -> EsResult<Vec<KeySrc>> {
+    if !specs.iter().any(|s| matches!(s.field, SortField::Nested(_))) {
+        return key_sources(specs, ctx, st);
+    }
+    let docs = exec::window::Matches::new(std::iter::once(c).chain(pf).collect(), st)?.all()?;
+    crate::scorefn::among(st, &docs, || key_sources(specs, ctx, st))
+}
+
 pub(crate) fn key_sources(specs: &[SortSpec], ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Vec<KeySrc>> {
     let mut out = Vec::new();
     for s in specs {
@@ -3055,7 +3071,7 @@ fn search_shard(
                         None => None,
                     };
                     if k > 0 {
-                        key_errors(&key_sources(specs, &ctx, st)?)?;
+                        key_errors(&key_sources_of(specs, &ctx, st, &*c, pf.as_deref())?)?;
                     }
                     if count == Count::Skip {
                         return Ok(0);
@@ -3103,7 +3119,7 @@ fn search_shard(
                 None => None,
             };
             let srcs = if k > 0 {
-                Some(key_sources(specs, &ctx, st)?)
+                Some(key_sources_of(specs, &ctx, st, &*c, pf.as_deref())?)
             } else {
                 None
             };
@@ -3393,7 +3409,7 @@ fn search_shard(
         let kept = req.end().map(|_| cands.clone());
         let ranked = crate::util::cut_short(|| -> EsResult<()> {
             if let (Some(col), true) = (&req.collapse, k > 0) {
-                let srcs = key_sources(specs, &ctx, st)?;
+                let srcs = crate::scorefn::among(st, &docs, || key_sources(specs, &ctx, st))?;
                 let group_src = collapse_source(col, &ctx, st)?;
                 let multi = st.seg.multi.get(&collapse_field(col, ctx.mapping)?.col);
                 let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
@@ -3556,7 +3572,7 @@ fn legacy_rank(
     max_score: &mut f32,
 ) -> EsResult<()> {
     let (req, specs, k, after, shard_idx) = (lr.req, lr.specs, lr.k, lr.after, lr.shard_idx);
-    let srcs = key_sources(specs, ctx, st)?;
+    let srcs = crate::scorefn::among(st, docs, || key_sources(specs, ctx, st))?;
     let after_seg = after.map(|a| after_for_segment(specs, a, &srcs)).transpose()?;
     let mut taken = 0usize;
     // segment order follows the column (the smallest value); a descending sort over a multi-valued
@@ -4427,9 +4443,11 @@ impl ShardExec for Local<'_> {
         let Some(base) = &self.1 else {
             return run_shard(t, i, req, specs, k, after);
         };
-        // (a cached shard total is reused by later requests: the shard counts on its own)
+        // (what is cached is reused by later requests: the shard counts on its own, and leaves out nothing for what others found)
         let run_shard = |t, i, req, specs, k, after| {
-            crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
+            crate::exec::topk::with_bound(None, || {
+                crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
+            })
         };
         let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
         let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
@@ -5143,7 +5161,11 @@ fn collapse_inner_hits(
             true => vec![req.query.clone()],
             false => vec![],
         },
-        filter: vec![query::parse(&group)?],
+        // (without a query of its own the search may still have one: what the filter of an alias leaves)
+        filter: match col.scored {
+            true => vec![query::parse(&group)?],
+            false => vec![req.query.clone(), query::parse(&group)?],
+        },
         should: vec![],
         must_not: vec![],
         msm: None,
@@ -5432,7 +5454,7 @@ fn fetch_part(
                 let mut done = Default::default();
                 let mut ex = crate::hitfields::Explainer::new(ctx, &mut done);
                 let rows = hits.iter().map(|i| page[*i].row).collect();
-                crate::scorefn::among(st, &rows, || {
+                crate::nested::among(ctx, st, &rows, || {
                     for i in hits {
                         explained[*i] = ex.explain(&req.query, st, page[*i].row)?;
                     }
@@ -5448,6 +5470,7 @@ fn fetch_part(
             }
         }
     }
+    let mut shown_rows: std::collections::HashMap<(usize, usize), RoaringBitmap> = Default::default();
     for (hi, c) in page.iter().enumerate() {
         let t = &targets[c.shard_idx];
         let st = &t.snap.segs[c.seg];
@@ -5606,7 +5629,19 @@ fn fetch_part(
             let mapping = t.index.mapping();
             let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
             ctx.runtime = req.runtime.clone();
-            crate::runtime::show(&req.runtime_fields, &ctx, st, c.row, &mut out, &req.runtime_spent)?;
+            // (another runtime field that one of these reads is computed for the hits only, and for all of them at once)
+            let hits = shown_rows.entry((c.shard_idx, c.seg)).or_insert_with(|| {
+                let here = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
+                here.map(|o| o.row).collect()
+            });
+            crate::runtime::show(
+                &req.runtime_fields,
+                &ctx,
+                st,
+                (c.row, hits),
+                &mut out,
+                &req.runtime_spent,
+            )?;
         }
         if extras || !req.script_fields.is_empty() || req.collapse.is_some() || req.explain {
             let mapping = t.index.mapping();
@@ -5655,7 +5690,7 @@ fn fetch_part(
                         .collect(),
                 };
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
-                    crate::scorefn::among(st, &hits, || {
+                    crate::nested::among(ctx, st, &hits, || {
                         for (name, sc) in &req.script_fields {
                             let key = (c.shard_idx, c.seg, name.as_str());
                             out.scripted(name, &sc.0, sc.1, |s| {
@@ -5696,7 +5731,7 @@ fn fetch_part(
                             // (asked of the hits only)
                             let hits = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
                             let hits = hits.map(|o| o.row).collect();
-                            e.insert(crate::scorefn::among(st, &hits, || ctx.eval(q, st, false))?.docs)
+                            e.insert(crate::nested::among(ctx, st, &hits, || ctx.eval(q, st, false))?.docs)
                         }
                     };
                     if rows.contains(c.row) {
@@ -6077,7 +6112,7 @@ pub(crate) fn nested_page(
     cache: &crate::nested::InnerCache,
 ) -> EsResult<J> {
     let specs = effective_specs(req);
-    let srcs = key_sources(&specs, &t.ctx, &t.st)?;
+    let srcs = crate::nested::among(&t.ctx, &t.st, rows, || key_sources(&specs, &t.ctx, &t.st))?;
     let mut max_score = f32::NEG_INFINITY;
     let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
     for row in rows {

@@ -82,7 +82,10 @@ impl RowScript {
         }
         let (prog, params) = painless::parsed_for(&def, context)?;
         Ok(RowScript {
-            names: Names::of_program(&prog, &[&params]),
+            names: Names {
+                own: def.get(painless::OWN).is_some(),
+                ..Names::of_program(&prog, &[&params])
+            },
             scores: prog.name("_score").is_some(),
             old: small().ok(),
             lang: match def.get(painless::STORED).is_some() {

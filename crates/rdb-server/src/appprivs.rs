@@ -189,34 +189,45 @@ fn pack(doc: J) -> EsResult<J> {
     Ok(json!({"packed": base64::engine::general_purpose::STANDARD.encode(z.finish().map_err(failed)?)}))
 }
 
-fn unpack(doc: Arc<J>) -> Option<Arc<J>> {
+/// What [`pack`] made. (One that cannot be read is an error: taken for none, a change would put what it has in its place.)
+fn unpack(doc: Arc<J>) -> EsResult<Arc<J>> {
     use base64::Engine;
     let Some(packed) = doc.get("packed").and_then(J::as_str) else {
-        return Some(doc);
+        return Ok(doc);
+    };
+    let bad = |e: String| {
+        EsError::new(
+            500,
+            "exception",
+            format!("the application privileges cannot be read: {e}"),
+        )
     };
     // (the one asked for last: Kibana asks with every request of a user)
     static LAST: Mutex<Option<(String, Arc<J>)>> = Mutex::new(None);
     let lock = || LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, d)) = lock().as_ref().filter(|(p, _)| p == packed) {
-        return Some(d.clone());
+        return Ok(d.clone());
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(packed).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(packed)
+        .map_err(|e| bad(e.to_string()))?;
     let mut text = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&bytes[..]), &mut text).ok()?;
-    let read: Arc<J> = Arc::new(crate::jsonin::from_slice(&text).ok()?);
+    std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&bytes[..]), &mut text)
+        .map_err(|e| bad(e.to_string()))?;
+    let read: Arc<J> = Arc::new(crate::jsonin::from_slice(&text).map_err(|e| bad(e.to_string()))?);
     *lock() = Some((packed.to_string(), read.clone()));
-    Some(read)
+    Ok(read)
 }
 
 /// What is stored of an application.
-pub(crate) fn stored(srv: &Server, app: &str) -> Option<Arc<J>> {
-    unpack(srv.meta_doc(SECTION, app)?)
+pub(crate) fn stored(srv: &Server, app: &str) -> EsResult<Option<Arc<J>>> {
+    srv.meta_doc(SECTION, app).map(unpack).transpose()
 }
 
 /// Puts what `f` makes of the privileges of an application.
 fn change(srv: &Server, app: &str, mut f: impl FnMut(&mut Map<String, J>)) -> EsResult<()> {
     crate::rights::changed(srv, SECTION, app, |old| {
-        let old = old.and_then(|o| unpack(Arc::new(o.clone())));
+        let old = old.map(|o| unpack(Arc::new(o.clone()))).transpose()?;
         let mut doc = old.as_ref().and_then(|o| o.as_object()).cloned().unwrap_or_default();
         f(&mut doc);
         (!doc.is_empty()).then(|| pack(doc.into())).transpose()
@@ -291,7 +302,7 @@ impl<'a> Judge<'a> {
 }
 
 /// `GET _security/privilege/{application}/{name,name}`.
-pub(crate) fn get(srv: &Server, app: Option<&str>, names: Option<&str>) -> (u16, J) {
+pub(crate) fn get(srv: &Server, app: Option<&str>, names: Option<&str>) -> EsResult<(u16, J)> {
     let docs = srv.meta(SECTION);
     let mut out = Map::new();
     for (a, doc) in docs
@@ -299,7 +310,7 @@ pub(crate) fn get(srv: &Server, app: Option<&str>, names: Option<&str>) -> (u16,
         .filter(|(a, _)| app.is_none_or(|p| crate::util::wildcard(p, a)))
     {
         let mut of = Map::new();
-        let Some(doc) = unpack(doc.clone()) else { continue };
+        let doc = unpack(doc.clone())?;
         for (n, p) in doc.as_object().into_iter().flatten() {
             if names.is_none_or(|l| l.split(',').any(|x| x == n)) {
                 let shown = json!({"application": a, "name": n, "actions": p["actions"], "metadata": p["metadata"]});
@@ -310,7 +321,7 @@ pub(crate) fn get(srv: &Server, app: Option<&str>, names: Option<&str>) -> (u16,
             out.insert(a.to_string(), of.into());
         }
     }
-    (if out.is_empty() && names.is_some() { 404 } else { 200 }, out.into())
+    Ok((if out.is_empty() && names.is_some() { 404 } else { 200 }, out.into()))
 }
 
 /// `PUT _security/privilege`: `{application: {name: {actions, metadata}}}`.
@@ -436,7 +447,7 @@ mod tests {
         }});
         assert_eq!(put(&s, &body).unwrap()["myapp"]["read"], json!({"created": true}));
         assert_eq!(put(&s, &body).unwrap()["myapp"]["read"], json!({"created": false}));
-        let known = stored(&s, "myapp");
+        let known = stored(&s, "myapp").unwrap();
         let has = |app: &str, privileges: J, resources: J, asked: &str, on: &str| {
             let role = json!([{"application": app, "privileges": privileges, "resources": resources}]);
             let roles = [json!({"applications": of_role(Some(&role)).unwrap()})];
@@ -478,11 +489,17 @@ mod tests {
         put(&s, &json!({"myapp": {"large": {"actions": many}}})).unwrap();
         let kept = s.meta_doc(SECTION, "myapp").unwrap();
         assert!(kept["packed"].as_str().unwrap().len() < 60_000);
-        assert_eq!(stored(&s, "myapp").unwrap()["large"]["actions"], json!(many));
+        assert_eq!(stored(&s, "myapp").unwrap().unwrap()["large"]["actions"], json!(many));
         assert_eq!(delete(&s, "myapp", "large").unwrap().0, 200);
         assert_eq!(delete(&s, "myapp", "read,nope").unwrap().0, 200);
         assert_eq!(delete(&s, "myapp", "read").unwrap().0, 404);
-        assert_eq!(get(&s, Some("my*"), None).1["myapp"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            get(&s, Some("my*"), None).unwrap().1["myapp"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[test]

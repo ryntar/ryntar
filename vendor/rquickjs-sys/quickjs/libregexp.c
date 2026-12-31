@@ -372,6 +372,9 @@ static int re_string_list_op(REStringList *a, REStringList *b, int op)
 static int re_string_list_canonicalize(REParseState *s1,
                                        REStringList *s, bool is_unicode)
 {
+    /* ryntar: a class takes long, and there may be a million of them */
+    if (lre_check_timeout(s1->opaque))
+        return -1;
     if (cr_regexp_canonicalize(&s->cr, is_unicode))
         return -1;
     if (s->n_strings != 0) {
@@ -1451,6 +1454,11 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
     for(;;) {
         if (*p == ']')
             break;
+        /* ryntar: a member costs as much as the class has ranges */
+        if (lre_check_timeout(s->opaque)) {
+            re_parse_error(s, "timeout");
+            goto fail;
+        }
         if (*p == '[' && s->unicode_sets) {
             if (re_parse_nested_class(s, cr1, &p))
                 goto fail;
@@ -2433,6 +2441,9 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
             break;
         if (*p == '|' || *p == ')')
             break;
+        /* ryntar: a term may cost as much as all there were before it */
+        if (lre_check_timeout(s->opaque))
+            return re_parse_error(s, "timeout");
         term_start = s->byte_code.size;
         ret = re_parse_term(s, is_backward_dir);
         if (ret)

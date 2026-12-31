@@ -162,7 +162,9 @@ pub fn polygon(mut p: Rings, left: bool) -> Vec<Rings> {
 /// The parts of a polygon that goes beyond the range of longitudes, from `west` to `east`, each brought into it.
 fn around(p: Rings, west: f64, east: f64) -> Vec<Rings> {
     let turn = |x: f64| ((x + 180.0) / 360.0).floor();
-    if !west.is_finite() || !east.is_finite() || east - west > 360.0 {
+    // (so far out that the turns are no whole numbers any more: nothing can be brought back from there)
+    let far = |x: f64| x.abs() > 1e9 || !x.is_finite();
+    if far(west) || far(east) || east - west > 360.0 {
         return vec![p];
     }
     let mut all = Vec::new();

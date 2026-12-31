@@ -12,8 +12,14 @@ mod english;
 pub use among::Among;
 pub use env::SnowballEnv;
 
-/// Stems one English word.
+/// The longest word that is stemmed, in bytes, as in rdb-server: some steps write the whole word anew for each letter.
+const MAX_WORD: usize = 4096;
+
+/// Stems one English word. A longer one than [`MAX_WORD`] stays as it is.
 pub fn stem(word: &str) -> String {
+    if word.len() > MAX_WORD {
+        return word.to_string();
+    }
     let mut env = SnowballEnv::create(word);
     english::stem(&mut env);
     env.get_current().into_owned()

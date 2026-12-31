@@ -32,6 +32,18 @@
  }
  
  
+--- a/lua-5.1.5/ldebug.c
++++ b/lua-5.1.5/ldebug.c
+@@ -616,7 +616,8 @@
+ 
+ 
+ void luaG_errormsg (lua_State *L) {
+-  if (L->errfunc != 0) {  /* is there an error handling function? */
++  /* ryntar: not for the error of a hook: no hook is called in the handler, which could run for ever */
++  if (L->errfunc != 0 && L->allowhook) {  /* is there an error handling function? */
+     StkId errfunc = restorestack(L, L->errfunc);
+     if (!ttisfunction(errfunc)) luaD_throw(L, LUA_ERRERR);
+     setobjs2s(L, L->top, L->top - 1);  /* move argument */
 --- a/lua-5.1.5/ldo.c
 +++ b/lua-5.1.5/ldo.c
 @@ -205,6 +205,16 @@

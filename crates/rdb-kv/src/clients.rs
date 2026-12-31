@@ -567,6 +567,8 @@ impl Ctl {
         let m = match (c.v3(), t.redirect) {
             (true, _) => &n[1],
             (false, 0) => return,
+            // (any client may name any other here: one that has not subscribed would take it for an answer)
+            _ if !c.subscribed.load(Ordering::Relaxed) => return,
             _ => &n[0],
         };
         if !t.busy || target != id {

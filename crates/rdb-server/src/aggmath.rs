@@ -241,14 +241,18 @@ impl Digest {
         dev.quantile(0.5)
     }
 
-    /// The outermost values inside the fences `[lo, hi]` (the whiskers of a box plot). An approximate
-    /// sketch answers with the means of its outermost centroids inside the fences.
+    /// The whiskers of a box plot as Elasticsearch finds them: the least value above the fence `lo` (whatever `hi` is),
+    /// and the largest up to `hi`; NaN and negative infinity where there is none. An approximate sketch answers with the
+    /// means of its centroids.
     pub fn whiskers(&self, lo: f64, hi: f64) -> (f64, f64) {
-        let mut out = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut out = (f64::NAN, f64::NEG_INFINITY);
         let points = self.vals.iter().copied().chain(self.centroids.iter().map(|c| c.0));
         for v in points.chain([self.min, self.max]) {
-            if v >= lo && v <= hi {
-                out = (lower(out.0, v), higher(out.1, v));
+            if v > lo && !(out.0 <= v) {
+                out.0 = v;
+            }
+            if v <= hi {
+                out.1 = higher(out.1, v);
             }
         }
         out

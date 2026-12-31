@@ -1446,6 +1446,13 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
     }
 
+    if groups.len() > crate::aggs::MOST_SOURCES {
+        return Err(EsError::illegal(format!(
+            "GROUP BY has [{}] columns: the most on this server is [{}]",
+            groups.len(),
+            crate::aggs::MOST_SOURCES
+        )));
+    }
     let not_grouped = |c: &str| {
         crate::memgov::made(3 * groups.iter().map(|g| g.0.len() + 32).sum::<usize>(), "<sql>");
         let names: Vec<&str> = groups.iter().map(|g| g.0.as_str()).collect();
@@ -1472,6 +1479,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             return None;
         }
         let plain = unplaced(e);
+        crate::util::paced(1 + hidden.borrow().len());
         if let Some(h) = hidden.borrow().iter().find(|h| h.0 == plain) {
             return Some(Ok(h.3));
         }
@@ -1495,6 +1503,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
         }
         crate::memgov::made(std::mem::size_of::<Column>() + 2 * item.text.len() + 64, "<sql>");
         crate::memgov::grow(&columns, 1, "<sql>");
+        crate::util::paced(1 + groups.len());
         match &item.expr {
             Expr::Star if !grouped => {
                 for c in schema.star() {
@@ -1582,7 +1591,10 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
             return Err(EsError::unsupported("HAVING without grouping"));
         }
         let mut sort = Vec::new();
+        // (by a column a second time changes nothing)
+        let mut sorted_by = std::collections::HashSet::new();
         for (e, desc) in &sel.order {
+            crate::util::paced(1 + columns.len());
             match e {
                 Expr::Col(c, at) => {
                     let mut name = schema.col(c, *at).map(|_| c.clone()).or_else(|e| {
@@ -1602,10 +1614,14 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             verification(vec![(*at, what)])
                         })?;
                     }
+                    if !sorted_by.insert(name.clone()) {
+                        continue;
+                    }
                     let order = if *desc { "desc" } else { "asc" };
                     let missing = if *desc { "_first" } else { "_last" };
                     sort.push(json!({name: {"order": order, "missing": missing}}));
                 }
+                Expr::Func(f, ..) if f == "SCORE" && !sorted_by.insert("_score".into()) => {}
                 Expr::Func(f, ..) if f == "SCORE" => {
                     sort.push(json!({"_score": {"order": if *desc {"desc"} else {"asc"}}}))
                 }
@@ -1780,6 +1796,7 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                             _ => {
                                 let plain = unplaced(x);
                                 let hid = hidden.borrow();
+                                crate::util::paced(1 + hid.len());
                                 let Some(j) = hid.iter().position(|h| h.0 == plain) else {
                                     return J::Null;
                                 };
@@ -1817,13 +1834,18 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
     // ordering: by output column (name, alias or the aggregate as written)
     if !sel.order.is_empty() {
         let mut keys = Vec::new();
+        let mut known = vec![false; columns.len()];
         for (e, desc) in &sel.order {
             let i = column_index(e, &columns, &written)
                 .ok_or_else(|| EsError::unsupported("ORDER BY a value that is not a column of the result"))?;
-            keys.push((i, *desc));
+            // (a column a second time decides nothing)
+            if !std::mem::replace(&mut known[i], true) {
+                keys.push((i, *desc));
+            }
         }
         rows.sort_by(|a, b| {
             for (i, desc) in &keys {
+                crate::util::paced(1);
                 let (a, b) = (&a[*i], &b[*i]);
                 // (a group without a key sorts before the others, one without a value of the aggregate always last)
                 let last = !matches!(columns[*i].kind, Kind::Group(_)) && a.is_null() != b.is_null();
@@ -1862,6 +1884,7 @@ fn unplaced(e: &Expr) -> Expr {
 
 /// The result column an expression of ORDER BY / HAVING stands for; `written`: the select items, [`unplaced`].
 fn column_index(e: &Expr, columns: &[Column], written: &[Expr]) -> Option<usize> {
+    crate::util::paced(1 + columns.len());
     if let Expr::Col(c, _) = e {
         if let Some(i) = columns.iter().position(|x| &x.name == c) {
             return Some(i);
@@ -1940,6 +1963,7 @@ impl<'a> Having<'a> {
 
     /// `None`: a comparison with a missing value, which is neither true nor false, and so is its opposite.
     fn holds(&self, row: &[J]) -> EsResult<Option<bool>> {
+        crate::util::paced(1);
         // (`least`: the value that decides whatever the other side is)
         let both = |a: &Having, b: &Having, least: bool| -> EsResult<Option<bool>> {
             let a = a.holds(row)?;
@@ -1960,6 +1984,7 @@ impl<'a> Having<'a> {
                 let a = a.of(row)?;
                 let mut is = (!a.is_null()).then_some(false);
                 for x in list {
+                    crate::util::paced(1);
                     match x.of(row)? {
                         _ if a.is_null() => {}
                         x if x.is_null() => is = None,

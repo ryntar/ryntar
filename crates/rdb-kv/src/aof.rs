@@ -170,6 +170,9 @@ pub struct Aof {
     /// A sync failed: what was written before it may be gone whatever a later sync says. No write is acknowledged
     /// until a snapshot has every key ([`Aof::whole_again`]).
     lost: AtomicBool,
+    /// The last record of a server that stops ([`Aof::close`]), else the greatest number: what comes after it is not
+    /// written and not acknowledged.
+    last: AtomicU64,
 }
 
 fn journal_path(dir: &Path, gen: u64) -> PathBuf {
@@ -485,6 +488,7 @@ impl Aof {
             last_save: AtomicU64::new(now_secs()),
             failed: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            last: AtomicU64::new(u64::MAX),
         });
         let replay = Replay {
             aof: aof.clone(),
@@ -577,6 +581,9 @@ impl Aof {
 
     /// Waits until record `seq` is on disk (only `always` waits); `false`: it could not be written.
     pub fn wait(&self, seq: u64) -> bool {
+        if seq > self.last.load(Ordering::SeqCst) {
+            return false;
+        }
         if seq == 0 || self.fsync() != Fsync::Always {
             return true;
         }
@@ -591,9 +598,29 @@ impl Aof {
 
     /// Why no more is written: the last write of the journal failed (`MISCONF`, as Redis answers).
     pub fn refusal(&self) -> Option<Reply> {
+        if self.last.load(Ordering::Relaxed) != u64::MAX {
+            return Some(Reply::err("ERR the server is being shut down, it takes no more writes"));
+        }
         self.failed.load(Ordering::Relaxed).then(|| {
             Reply::err("MISCONF Errors writing to the AOF file: the journal of this server cannot be written now")
         })
+    }
+
+    /// Writes out what there is and ends the journal: connections, and the server around this one, go on for a while, and
+    /// what they still write must not be acknowledged.
+    pub fn close(&self) -> io::Result<()> {
+        {
+            let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
+            self.last.store(st.seq, Ordering::SeqCst);
+        }
+        let r = self.flush(true);
+        if r.is_err() {
+            // (nobody tries again)
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        let _synced = self.synced.lock().unwrap_or_else(|p| p.into_inner());
+        self.done.notify_all();
+        r
     }
 
     /// The writer thread: runs until `stop`, then writes what is left.
@@ -771,6 +798,8 @@ impl Aof {
     /// Writes a snapshot of `entries` (the state when journal `gen` started) and drops the journals before `gen`.
     pub(crate) fn write_snapshot(&self, gen: u64, entries: &Capture, meta: Vec<crate::MetaRec>) -> io::Result<()> {
         let tmp = self.dir.join("snapshot.tmp");
+        // (what did not fit has taken the rest of the disk, and the journal needs that)
+        let _tmp = crate::replica::Removed(tmp.clone());
         let mut f = io::BufWriter::new(File::create(&tmp)?);
         let mut buf = Vec::new();
         resp::encode_cmd(&mut buf, &[b"RYNTAR.SNAPSHOT".to_vec(), gen.to_string().into_bytes()]);
@@ -1342,6 +1371,41 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(1) && !t.is_finished());
         drop(disk);
         t.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A write after the last look at the journal was acknowledged and gone, or waited for ever.
+    #[test]
+    fn a_closed_journal_acknowledges_nothing_more() {
+        for fsync in [Fsync::Always, Fsync::EverySec] {
+            let d = temp("closed");
+            let (a, _) = Aof::open(&d, fsync).unwrap();
+            let before = a.append(&[rec("SET a 1")]);
+            a.close().unwrap();
+            assert!(a.wait(before) && a.refusal().is_some());
+            let after = a.append(&[rec("SET a 2")]);
+            assert!(!a.wait(after) && a.wait(before));
+            drop(a);
+            assert_eq!(all(&d), ["SET a 1"]);
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The part of a snapshot that did not fit kept the disk full, and the journal could not be written any more.
+    #[test]
+    fn a_snapshot_that_fails_leaves_nothing_behind() {
+        let d = temp("part");
+        let kv = crate::Kv::open(crate::Config {
+            dir: Some(d.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        kv.call(rec("SET a 1"));
+        // (nothing can take the place of a folder with something in it)
+        fs::create_dir_all(d.join("snapshot.resp").join("x")).unwrap();
+        assert!(kv.rewrite(true).is_err());
+        assert!(!d.join("snapshot.tmp").exists());
+        assert!(matches!(kv.call(rec("APPEND a 2")), Reply::Int(2)));
         let _ = fs::remove_dir_all(&d);
     }
 }

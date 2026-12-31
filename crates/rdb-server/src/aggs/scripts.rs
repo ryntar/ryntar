@@ -540,7 +540,7 @@ impl<'s> Run<'s> {
             Some(name) => {
                 let one = Names {
                     fields: vec![name.clone()],
-                    others: false,
+                    ..Names::default()
                 };
                 Some(SegDoc::bind(&one, ctx, st, bound.cursor(), false)?)
             }

@@ -996,6 +996,7 @@ fn no_setter(v: &V, name: &str) -> EsError {
 
 /// `new int[2][3]`
 pub fn array(ty: Ty, sizes: &[V]) -> EsResult<V> {
+    super::stack()?;
     let n = sizes.first().and_then(num::int).unwrap_or(0);
     if n < 0 {
         return Err(thrown("negative_array_size_exception", n.to_string()));

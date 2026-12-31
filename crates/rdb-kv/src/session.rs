@@ -139,7 +139,7 @@ struct Session {
     subs: BTreeSet<Bytes>,
     psubs: BTreeSet<Bytes>,
     /// Subscriptions of a transaction, which begin after its reply: whether to a pattern, and the name.
-    queued_subs: Vec<(bool, Bytes)>,
+    queued_subs: rdb_common::btree::BTreeSet<(bool, Bytes)>,
     /// The bytes of `subs` and `psubs`.
     sub_bytes: usize,
     /// What it is about to be told of the keys it read.
@@ -277,7 +277,7 @@ impl Session {
             watch_bytes: 0,
             subs: BTreeSet::new(),
             psubs: BTreeSet::new(),
-            queued_subs: Vec::new(),
+            queued_subs: Default::default(),
             sub_bytes: 0,
             told: 0,
             names: 0,
@@ -354,9 +354,7 @@ impl Session {
             let safe = self.seq == 0 || self.kv.wait_durable(self.seq);
             self.seq = 0;
             // (writes wait for replicas too, as many as asked of those there are)
-            let want = self.kv.cfg.min_replicas.min(self.kv.repl.ready());
-            let taken =
-                want == 0 || fed == 0 || self.kv.repl.wait(fed, want, Some(self.kv.cfg.replica_timeout)) >= want;
+            let taken = fed == 0 || self.kv.taken(fed);
             if !safe || !taken {
                 // (what the replies say did not happen: the client gets an error and has to look again)
                 let e = if safe {
@@ -2028,17 +2026,19 @@ impl Session {
             (true, false) => self.subs.iter().cloned().collect(),
         };
         let mut told = Vec::with_capacity(names.len().max(1));
-        for t in names {
+        for mut t in names {
             let mine = if pattern { &mut self.psubs } else { &mut self.subs };
             let size = NAME + t.len();
             if !unsub {
                 if mine.insert(t.clone()) {
                     self.sub_bytes += size;
-                    self.queued_subs.push((pattern, t.clone()));
+                    self.queued_subs.insert((pattern, t.clone()));
                 }
             } else if mine.remove(&t) {
                 self.sub_bytes = self.sub_bytes.saturating_sub(size);
-                self.queued_subs.retain(|(p, x)| *p != pattern || *x != t);
+                let queued = (pattern, t);
+                self.queued_subs.remove(&queued);
+                t = queued.1;
                 match pattern {
                     true => self.kv.ps.punsubscribe(&t, self.id),
                     false => self.kv.ps.unsubscribe(&t, self.id),
@@ -2083,6 +2083,7 @@ impl Session {
     /// Whether this client has subscriptions, as others see it.
     fn note_pubsub(&self) {
         let any = !self.subs.is_empty() || !self.psubs.is_empty();
+        self.conn.subscribed.store(any, Ordering::Relaxed);
         let mut clients = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(c) = clients.get_mut(&self.id) {
             c.pubsub = any;

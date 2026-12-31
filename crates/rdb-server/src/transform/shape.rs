@@ -516,20 +516,52 @@ fn output_names(doc: &Map<String, J>) -> Vec<&str> {
 /// How many levels the name of a field may have, as the fields of a document.
 const MAX_LEVELS: usize = crate::util::MAX_KEPT_DEPTH;
 
+/// Every name below the aggregations `v` that becomes a field of a document: those of the aggregations in them, and the
+/// fields `top_metrics` reads.
+fn inner_names<'a>(v: &'a J, out: &mut Vec<&'a str>) {
+    for a in aggs_of(v) {
+        fn below<'a>(a: &Agg<'a>, out: &mut Vec<&'a str>) {
+            if a.kind == "top_metrics" {
+                let metrics = &a.body["metrics"];
+                let one = std::slice::from_ref(metrics);
+                let all = metrics.as_array().map_or(one, |l| l);
+                out.extend(all.iter().filter_map(|m| m["field"].as_str()));
+            }
+            for s in &a.subs {
+                out.push(s.name);
+                below(s, out);
+            }
+        }
+        below(&a, out);
+    }
+}
+
 /// What can be said against a definition without looking at the indices.
 fn check_request(id: &str, doc: &Map<String, J>, preview: bool) -> EsResult<()> {
     let mut why: Vec<String> = Vec::new();
     let names = output_names(doc);
     let mut seen = BTreeSet::new();
+    let too_deep = |n: &str| {
+        // (each is an object in the one before: no index has a field so deep)
+        (n.matches('.').count() >= MAX_LEVELS).then(|| {
+            let shown: String = n.chars().take(100).collect();
+            format!("field [{shown}...] has more than [{MAX_LEVELS}] levels")
+        })
+    };
+    let mut deeper = Vec::new();
+    if let Some(p) = doc.get("pivot") {
+        ["aggregations", "aggs"]
+            .iter()
+            .for_each(|k| inner_names(&p[*k], &mut deeper));
+    }
+    why.extend(deeper.into_iter().filter_map(too_deep));
     for n in &names {
         if n.starts_with('.') {
             why.push(format!("field [{n}] must not start with '.'"));
         } else if n.ends_with('.') {
             why.push(format!("field [{n}] must not end with '.'"));
-        } else if n.matches('.').count() >= MAX_LEVELS {
-            // (each is an object in the one before: no index has a field so deep)
-            let shown: String = n.chars().take(100).collect();
-            why.push(format!("field [{shown}...] has more than [{MAX_LEVELS}] levels"));
+        } else if let Some(w) = too_deep(n) {
+            why.push(w);
         }
         if !seen.insert(*n) {
             why.push(format!("duplicate field [{n}] detected"));
@@ -928,18 +960,13 @@ fn value(a: &Agg<'_>, r: &J, types: &Types) -> Option<J> {
 }
 
 /// Puts a value under a name whose dots are levels.
-fn put(o: &mut Map<String, J>, name: &str, v: J) {
-    match name.split_once('.') {
-        None => {
-            o.insert(name.into(), v);
-        }
-        Some((first, rest)) => {
-            let below = o.entry(first.to_string()).or_insert_with(|| json!({}));
-            if let Some(below) = below.as_object_mut() {
-                put(below, rest, v);
-            }
-        }
+fn put(mut o: &mut Map<String, J>, mut name: &str, v: J) {
+    while let Some((first, rest)) = name.split_once('.') {
+        let below = o.entry(first.to_string()).or_insert_with(|| json!({}));
+        let Some(below) = below.as_object_mut() else { return };
+        (o, name) = (below, rest);
     }
+    o.insert(name.into(), v);
 }
 
 fn typed(out: &mut Map<String, J>, name: String, t: &str) {

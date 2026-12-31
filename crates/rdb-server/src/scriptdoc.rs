@@ -115,7 +115,7 @@ impl SegCols {
     pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegCols> {
         let mut fields = Vec::with_capacity(names.fields.len());
         for name in &names.fields {
-            let (col, of) = SegCols::col(name, ctx, st)?;
+            let (col, of) = SegCols::col(name, names.own, ctx, st)?;
             fields.push((name.as_str().into(), col, of));
         }
         // (what makes the numbers of `randomScore` others in every shard)
@@ -132,7 +132,7 @@ impl SegCols {
         })
     }
 
-    fn col(name: &str, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
+    fn col(name: &str, own: bool, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
         let keyword = FType::Keyword { ignore_above: None };
         let refused = |e| Ok((Col::Refused(e), classes(&keyword)));
         if name == "_index" {
@@ -144,7 +144,7 @@ impl SegCols {
         if name == "_id" {
             return refused(crate::search::id_fielddata());
         }
-        if let Some(rf) = ctx.runtime_field(name) {
+        if let Some(rf) = ctx.runtime_field(name).filter(|_| !own) {
             // (an error of the script that reads it)
             if let Some(e) = crate::runtime::refused(name) {
                 return refused(e);
@@ -857,6 +857,8 @@ pub struct Names {
     pub fields: Vec<String>,
     /// some name is made while the script runs: it is one of the texts of the script or its parameters, or refused
     pub others: bool,
+    /// only of the fields of the index, see [`painless::OWN`]
+    pub own: bool,
 }
 
 impl Names {
@@ -889,6 +891,7 @@ impl Names {
         Names {
             fields,
             others: reads.others,
+            own: false,
         }
     }
 }

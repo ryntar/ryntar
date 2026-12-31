@@ -455,8 +455,52 @@ pub fn with_inner<T>(f: impl FnOnce() -> T) -> (T, Vec<InnerSpec>) {
     (r, kept.end().unwrap_or_default())
 }
 
+/// `query` without the inner hits of the joins in it, once they are looked at. A search that only finds documents shows
+/// none, and one that makes them for its own hits runs the joins below it again: twice as many searches at each level.
+fn without_inner(query: &J) -> EsResult<J> {
+    fn drop_them(v: &mut J) -> EsResult<()> {
+        match v {
+            J::Array(a) => a.iter_mut().try_for_each(drop_them),
+            J::Object(o) => o.iter_mut().try_for_each(|(k, v)| {
+                if matches!(k.as_str(), "has_child" | "has_parent") && v.get("query").is_some_and(J::is_object) {
+                    if let Some(o) = v.as_object_mut() {
+                        let typ = ["type", "parent_type"].iter().find_map(|k| o.get(*k)?.as_str());
+                        inner_options(o, typ.unwrap_or_default())?;
+                        o.shift_remove("inner_hits");
+                    }
+                }
+                drop_them(v)
+            }),
+            _ => Ok(()),
+        }
+    }
+    let mut query = query.clone();
+    drop_them(&mut query)?;
+    Ok(query)
+}
+
 fn want_inner(o: &Map<String, J>, children: bool, of: &Joined, typ: &str, parent: &str, query: &J) -> EsResult<()> {
-    let Some(ih) = o.get("inner_hits") else { return Ok(()) };
+    let Some((name, opts)) = inner_options(o, typ)? else {
+        return Ok(());
+    };
+    INNER.with(|v| {
+        v.borrow_mut().push(InnerSpec {
+            name,
+            indices: of.indices.clone(),
+            children,
+            field: of.field.clone(),
+            typ: typ.to_string(),
+            parent: parent.to_string(),
+            query: query.clone(),
+            opts,
+        })
+    });
+    Ok(())
+}
+
+/// The name and the options of the `inner_hits` of a join.
+fn inner_options(o: &Map<String, J>, typ: &str) -> EsResult<Option<(String, Map<String, J>)>> {
+    let Some(ih) = o.get("inner_hits") else { return Ok(None) };
     let opts = ih
         .as_object()
         .cloned()
@@ -484,18 +528,28 @@ fn want_inner(o: &Map<String, J>, children: bool, of: &Joined, typ: &str, parent
             "Inner result window is too large, the inner hit definition's [{name}]'s from + size must be less than or equal to: [{most}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting."
         )));
     }
-    INNER.with(|v| {
-        v.borrow_mut().push(InnerSpec {
-            name,
-            indices: of.indices.clone(),
-            children,
-            field: of.field.clone(),
-            typ: typ.to_string(),
-            parent: parent.to_string(),
-            query: query.clone(),
-            opts,
-        })
-    });
+    Ok(Some((name, opts)))
+}
+
+/// So many searches the inner hits of one request may take: with joins in joins each level has them for every hit of the
+/// one above.
+const MAX_INNER_SEARCHES: usize = 10_000;
+
+thread_local! {
+    /// How deep the thread is in [`fill_inner_hits`], and how many searches that took.
+    static SEARCHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Counts one search more for the inner hits of the request under way.
+fn one_more() -> EsResult<()> {
+    let (deep, n) = SEARCHES.get();
+    SEARCHES.set((deep, n + 1));
+    if n >= MAX_INNER_SEARCHES {
+        return Err(EsError::illegal(format!(
+            "[inner_hits] of the join queries take more than [{MAX_INNER_SEARCHES}] searches: ask for fewer hits, or for \
+             fewer of them in each other"
+        )));
+    }
     Ok(())
 }
 
@@ -511,6 +565,16 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
     let Some(hits) = out.pointer_mut("/hits/hits").and_then(|h| h.as_array_mut()) else {
         return Ok(());
     };
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let (deep, n) = SEARCHES.get();
+            SEARCHES.set((deep - 1, if deep == 1 { 0 } else { n }));
+        }
+    }
+    let (deep, n) = SEARCHES.get();
+    SEARCHES.set((deep + 1, n));
+    let _back = Back;
     let mut by_index: indexmap::IndexMap<String, Vec<&mut J>> = Default::default();
     for h in hits {
         let index = h["_index"].as_str().unwrap_or(target).to_string();
@@ -608,6 +672,7 @@ impl InnerSpec {
         let (from, size) = self.page_bounds();
         req["from"] = from.into();
         req["size"] = size.into();
+        one_more()?;
         Ok(search_of(srv, target, index, req)?["hits"].take())
     }
 
@@ -635,6 +700,7 @@ impl InnerSpec {
             true => {
                 let mut count = req.clone();
                 count["size"] = 0.into();
+                count["query"] = without_inner(&count["query"])?;
                 count
                     .as_object_mut()
                     .map(|o| (o.remove("sort"), o.remove("docvalue_fields")));
@@ -646,6 +712,11 @@ impl InnerSpec {
             return Ok(None);
         }
         req["size"] = n.max(1).into();
+        one_more()?;
+        // (the joins in this one have their hits looked up for what is shown of it, see below)
+        let whole = req["query"].clone();
+        req["query"] = without_inner(&whole)?;
+        let nested = req["query"] != whole;
         let mut res = search_of(srv, target, index, req)?;
         let all = res["hits"]["hits"]
             .as_array_mut()
@@ -681,7 +752,45 @@ impl InnerSpec {
             let hits: Vec<J> = hits.into_iter().skip(from).take(size).collect();
             json!({"total": {"value": total, "relation": "eq"}, "max_score": best, "hits": hits})
         };
-        Ok(Some(by.into_iter().map(|(id, hits)| (id, page(hits))).collect()))
+        let mut found: std::collections::HashMap<String, J> =
+            by.into_iter().map(|(id, hits)| (id, page(hits))).collect();
+        if nested {
+            let hits = found.values_mut().filter_map(|p| p["hits"].as_array_mut()).flatten();
+            self.fill_shown(srv, target, index, hits.collect())?;
+        }
+        Ok(Some(found))
+    }
+
+    /// The inner hits of the joins within this one, for the `hits` of it that are shown.
+    fn fill_shown(&self, srv: &Server, target: &str, index: &str, mut hits: Vec<&mut J>) -> EsResult<()> {
+        let key = |h: &J| {
+            let of = |k: &str| h[k].as_str().unwrap_or_default().to_string();
+            (of("_id"), of("_routing"))
+        };
+        for some in hits.chunks_mut(TOGETHER_FOUND) {
+            let ids: Vec<String> = some.iter().map(|h| key(h).0).collect();
+            // (documents of one id may be on several shards)
+            let req = json!({
+                "query": {"bool": {
+                    "must": [self.query],
+                    "filter": [{"term": {self.field.clone(): self.typ}}, {"ids": {"values": ids}}],
+                }},
+                "size": MAX_MATCHES, "_source": false, "sort": ["_doc"],
+            });
+            one_more()?;
+            let mut res = search_of(srv, target, index, req)?;
+            let mut by: std::collections::HashMap<(String, String), J> = Default::default();
+            for h in res["hits"]["hits"].as_array_mut().into_iter().flatten() {
+                let inner = h["inner_hits"].take();
+                by.insert(key(h), inner);
+            }
+            for h in some {
+                if let Some(inner) = by.get(&key(h)).filter(|i| !i.is_null()) {
+                    h["inner_hits"] = inner.clone();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The parents of children.
@@ -820,8 +929,9 @@ pub fn has_child(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     for j in &fields {
         let parent = j.parent_of(typ).unwrap_or_default();
         want_inner(o, true, j, typ, parent, &inner)?;
+        let bare = without_inner(&inner)?;
         let link = format!("{}#{parent}", j.field);
-        let found = matches(srv, target, j.inner(typ, &inner, n), mode != "none", Some(&link))?;
+        let found = matches(srv, target, j.inner(typ, &bare, n), mode != "none", Some(&link))?;
         // per parent: the scores of its children
         let mut per: indexmap::IndexMap<(String, String), Vec<f64>> = Default::default();
         for m in found {
@@ -875,8 +985,9 @@ pub fn has_parent(srv: &Server, target: &str, body: &J) -> EsResult<J> {
         let children = j.relations.iter().filter(|(p, _)| p == typ);
         let children: Vec<&String> = children.map(|(_, c)| c).collect();
         want_inner(o, false, j, typ, "", &inner)?;
+        let bare = without_inner(&inner)?;
         let mut ids: indexmap::IndexMap<String, Vec<(String, f64)>> = Default::default();
-        for m in matches(srv, target, j.inner(typ, &inner, n), score, None)? {
+        for m in matches(srv, target, j.inner(typ, &bare, n), score, None)? {
             ids.entry(m.index).or_default().push((m.id, m.score));
         }
         let link = format!("{}#{typ}", j.field);

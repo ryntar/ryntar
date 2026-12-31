@@ -391,7 +391,7 @@ fn at_path<'v>(v: &'v J, path: &str, out: &mut Vec<&'v J>) {
                     x => out.push(x),
                 }
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     at_path(x, &path[i + 1..], out);
                 }

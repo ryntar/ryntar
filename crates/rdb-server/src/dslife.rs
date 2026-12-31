@@ -111,6 +111,17 @@ fn has_policy(i: &Index) -> bool {
     })
 }
 
+/// Whether the lifecycle of its data stream manages the index, whatever policy it has.
+pub(crate) fn manages(srv: &Server, i: &Index) -> bool {
+    let prefers = |s: &crate::mapping::Settings| prefers_ilm(s.raw.get("index.lifecycle.prefer_ilm"));
+    if i.settings.read().is_ok_and(|s| prefers(&s)) {
+        return false;
+    }
+    let streams = srv.meta(SECTION);
+    let mut lively = streams.values().filter(|ds| enabled(ds).is_some());
+    lively.any(|ds| indices_of(ds).contains(&i.name))
+}
+
 pub(crate) fn prefers_ilm(v: Option<&J>) -> bool {
     v.is_none_or(|v| crate::mapping::json_word(v) != "false")
 }

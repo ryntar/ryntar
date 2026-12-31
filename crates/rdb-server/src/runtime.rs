@@ -268,6 +268,8 @@ impl RuntimeField {
     ) -> EsResult<Column> {
         use crate::index::{Dv, MultiCol, MvData};
         let rows = st.seg.rows as usize;
+        // (a list and a number for each row, kept while the request runs)
+        crate::memgov::made(rows * (std::mem::size_of::<Vec<J>>() + 8), "runtime field");
         let mut per: Vec<Vec<J>> = vec![Vec::new(); rows];
         let mut run = self.rows(ctx, st)?;
         for (n, row) in asked.iter().enumerate() {
@@ -835,21 +837,19 @@ pub fn shown_fields(v: Option<&J>) -> EsResult<Shown> {
 /// Statements the runtime fields of the hits that are read together may take: some seconds of them.
 const MAX_STATEMENTS: u64 = 100_000_000;
 
-/// Gives `out` the runtime fields of a hit; `spent`: the statements their scripts took so far.
+/// Gives `out` the runtime fields of a hit, one of the rows `hits` of its segment; `spent`: the statements their scripts took so far.
 pub fn show(
     fields: &Shown,
     ctx: &ShardCtx<'_>,
     st: &crate::index::SegState,
-    row: u32,
+    (row, hits): (u32, &roaring::RoaringBitmap),
     out: &mut crate::hitfields::HitFields,
     spent: &std::sync::atomic::AtomicU64,
 ) -> EsResult<()> {
     crate::util::in_time();
     for (rf, format) in fields {
         let before = crate::painless::statements();
-        // (another runtime field that the script reads is computed for this row alone)
-        let one = [row].into_iter().collect();
-        let vals = crate::scorefn::among(st, &one, || rf.rows(ctx, st)?.shown(row, format.as_deref()))?;
+        let vals = crate::scorefn::among(st, hits, || rf.rows(ctx, st)?.shown(row, format.as_deref()))?;
         let took = crate::painless::statements() - before;
         if spent.fetch_add(took, std::sync::atomic::Ordering::Relaxed) + took > MAX_STATEMENTS {
             return Err(EsError::illegal(format!(

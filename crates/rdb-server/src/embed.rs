@@ -127,16 +127,8 @@ impl Core {
     fn sound(&self, f: impl FnOnce() -> http::Response) -> http::Response {
         let unread = rdb_format::faults::count();
         let r = f();
-        if rdb_format::faults::count() == unread {
+        if !self.api.has_unread(unread) {
             return r;
-        }
-        let files = rdb_format::faults::files();
-        let list: Vec<Arc<index::Index>> = self.api.cat().indices.values().cloned().collect();
-        for f in &files {
-            let of = |i: &&Arc<index::Index>| f.components().any(|c| c.as_os_str() == i.uuid.as_str());
-            if let Some(i) = list.iter().find(of) {
-                i.damaged(&f.to_string_lossy());
-            }
         }
         http::refusal(&index::unreadable())
     }
@@ -825,6 +817,13 @@ impl Server {
                 // cluster mode: replication buffers and recoveries need headroom — the structure cache gets 30% of
                 // the limit
                 index::STRUCTS.cap.store(memory_limit * 30 / 100, Ordering::Relaxed);
+                if c.store.is_none() && c.masters.iter().any(|(name, _)| *name != c.node_id) {
+                    return Err(Error::Config(
+                        "a cluster of several nodes needs --store (RYNTAR_STORE), an object store that all of them reach: \
+                         gcs://bucket/prefix, or file:///a/shared/folder. Shards that lose their nodes are read from there"
+                            .into(),
+                    ));
+                }
                 let port = cfg.http_addr.rsplit(':').next().unwrap_or("9200").to_string();
                 obs::set_node_id(c.node_id.clone());
                 let conf = cluster::NodeConf {

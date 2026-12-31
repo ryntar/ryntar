@@ -126,7 +126,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
         "the journal of a single node at the start: batch by batch, and the buffers are written out as they fill",
     ),
     ("rdb-server/src/journal.rs", "step(", 1, "a sync of what is in the queue of the journal"),
-    ("rdb-server/src/index.rs", "Firm::new(", 5, "a segment that is there, or one that failed: the names of its files"),
+    ("rdb-server/src/index.rs", "Firm::new(", 6, "a segment that is there, one that failed or an index given up: the names of its files"),
     ("rdb-server/src/util.rs", "firm(", 3, "the tables of one regular expression, which has a limit"),
     ("rdb-server/src/snapshot.rs", "step(", 4, "a marker or a description whose text was made and asked for before"),
     ("rdb-server/src/snaprepo.rs", "step(", 4, "a marker is written or removed"),

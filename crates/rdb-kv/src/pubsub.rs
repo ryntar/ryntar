@@ -22,6 +22,8 @@ pub struct Conn {
     /// The bytes of `q`, for those that do not lock it.
     waits: AtomicUsize,
     pub v3: AtomicBool,
+    /// It has subscribed to something, and expects messages that answer nothing.
+    pub subscribed: AtomicBool,
     dead: AtomicBool,
 }
 
@@ -78,6 +80,7 @@ impl Conn {
             q: Mutex::default(),
             waits: AtomicUsize::new(0),
             v3: AtomicBool::new(false),
+            subscribed: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
     }

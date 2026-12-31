@@ -403,7 +403,7 @@ impl Options {
 
 /// The parts of speech to drop as a table over the dictionary's list; `None` — the default tags of the
 /// `kuromoji` analyzer.
-pub fn stop_tags(tags: Option<&[String]>) -> rdb_common::sync::Arc<[bool]> {
+pub fn stop_tags(tags: Option<&std::collections::HashSet<String>>) -> rdb_common::sync::Arc<[bool]> {
     static DEFAULT: rdb_common::sync::LazyLock<rdb_common::sync::Arc<[bool]>> = rdb_common::sync::LazyLock::new(|| {
         let tags: std::collections::HashSet<&str> = STOP_TAGS
             .lines()
@@ -414,7 +414,7 @@ pub fn stop_tags(tags: Option<&[String]>) -> rdb_common::sync::Arc<[bool]> {
     });
     match tags {
         None => DEFAULT.clone(),
-        Some(tags) => POS.lines().map(|p| tags.iter().any(|t| t == p)).collect(),
+        Some(tags) => POS.lines().map(|p| tags.contains(p)).collect(),
     }
 }
 
@@ -426,10 +426,10 @@ fn symbol_pos() -> u16 {
 }
 
 /// Whether a part of speech of a user dictionary is one of `tags` (`None` — the default list).
-pub fn is_stop_tag(tags: Option<&[String]>, pos: &str) -> bool {
+pub fn is_stop_tag(tags: Option<&std::collections::HashSet<String>>, pos: &str) -> bool {
     match tags {
         None => STOP_TAGS.lines().any(|t| t.trim() == pos && !pos.starts_with('#')),
-        Some(tags) => tags.iter().any(|t| t == pos),
+        Some(tags) => tags.contains(pos),
     }
 }
 

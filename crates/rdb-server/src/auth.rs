@@ -67,6 +67,37 @@ pub struct IndexRole {
     pub role: Role,
     /// names, with `*` for any characters and `?` for one
     pub patterns: Vec<String>,
+    /// also on [`is_restricted`] names
+    pub restricted: bool,
+}
+
+/// The names of the indices that a product keeps its own data in: a role made by a request reaches them only with
+/// `allow_restricted_indices`, whatever its patterns match.
+pub(crate) fn is_restricted(name: &str) -> bool {
+    const BEGUN: [&str; 21] = [
+        ".apm-agent-configuration",
+        ".apm-custom-link",
+        ".apm-source-map",
+        ".async-search",
+        ".enrich-",
+        ".fleet-",
+        ".geoip_databases",
+        ".inference",
+        ".secrets-inference",
+        ".kibana",
+        ".logstash",
+        ".ml-",
+        ".reporting-",
+        ".security",
+        ".snapshot-blob-cache",
+        ".synonyms",
+        ".tasks",
+        ".transform-internal-",
+        ".triggered_watches",
+        ".watches",
+        ".workflows",
+    ];
+    name.starts_with('.') && BEGUN.iter().any(|b| name.starts_with(b))
 }
 
 /// A client that may use the server, by `Authorization: Basic` or `ApiKey` with `base64(name:secret)`.
@@ -105,6 +136,7 @@ impl Credential {
         self.indices.push(IndexRole {
             role,
             patterns: patterns.into_iter().map(Into::into).collect(),
+            restricted: true,
         });
         self
     }
@@ -116,8 +148,10 @@ impl Credential {
 
     /// What it may do on an index, alias or data stream, by the patterns.
     pub(crate) fn role_on(&self, name: &str) -> Role {
+        let own = is_restricted(name);
         self.indices
             .iter()
+            .filter(|i| i.restricted || !own)
             .filter(|i| i.patterns.iter().any(|p| crate::util::wildcard(p, name)))
             .map(|i| i.role)
             .fold(self.role, Role::max)
@@ -263,7 +297,11 @@ fn parse_roles(text: &str) -> Result<(Role, Vec<IndexRole>), String> {
         }) {
             return Err(format!("[{p}] is not an index pattern"));
         }
-        indices.push(IndexRole { role, patterns });
+        indices.push(IndexRole {
+            role,
+            patterns,
+            restricted: true,
+        });
     }
     Ok((everywhere.unwrap_or(Role::None), indices))
 }

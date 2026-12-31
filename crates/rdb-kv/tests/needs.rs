@@ -79,13 +79,17 @@ fn the_keys_of_a_dump_take_what_was_said() {
     for n in [57_000, 58_000, 110_000] {
         for len in [4, 100] {
             let x = f(len);
-            let kinds: [(&str, Made); 7] = [
+            let kinds: [(&str, Made); 8] = [
                 ("zset", Box::new(|i| format!("ZADD k {i} {i}{x}"))),
                 ("hash", Box::new(|i| format!("HSET k {i} {i}{x}"))),
                 ("set", Box::new(|i| format!("SADD k {i}{x}"))),
                 ("list", Box::new(|i| format!("RPUSH k {i}{x}"))),
                 ("strings", Box::new(|i| format!("SET k{i} {x}"))),
                 ("small hashes", Box::new(|i| format!("HSET k{} {} {x}", i / 5, i % 5))),
+                (
+                    "json texts",
+                    Box::new(|i| format!(r#"JSON.SET k{i} $ "[\"{}\"]""#, ",".repeat(len))),
+                ),
                 ("small zsets", Box::new(|i| format!("ZADD k{} {i} {i}{x}", i / 5))),
             ];
             for (kind, command) in kinds {

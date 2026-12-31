@@ -178,13 +178,20 @@ fn no_index(part: &str, path: &str) -> EsError {
 
 /// Adds a value to the list a field has; one value that is there becomes the first of a list.
 fn append(doc: &mut J, path: &str, value: J) -> EsResult<()> {
-    let there = match get(doc, path) {
-        None => return set(doc, path, value),
-        Some(v) => crate::util::json_heap(v),
-    };
+    if get(doc, path).is_none() {
+        return set(doc, path, value);
+    }
+    if let Some(J::Array(a)) = get_mut(doc, path) {
+        // (there may be thousands of values for one name: the list is not made anew for each)
+        if a.len() == a.capacity() {
+            crate::memgov::made(a.len() * std::mem::size_of::<J>(), "<ingest>");
+        }
+        a.push(value);
+        return Ok(());
+    }
+    let there = get(doc, path).map_or(0, crate::util::json_heap);
     crate::memgov::made(there, "<ingest>");
     let list = match get(doc, path) {
-        Some(J::Array(a)) => a.iter().cloned().chain([value]).collect(),
         Some(v) => vec![v.clone(), value],
         None => vec![value],
     };
@@ -1530,6 +1537,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                         o.insert("_key".into(), J::String(k));
                     }
                 }
+                // (what a condition saw of the item before)
+                cx.run.seen.take();
                 done = run_processors(std::slice::from_ref(inner), doc, cx);
                 if let Some(o) = doc["_ingest"].as_object_mut() {
                     // (what is there of a `foreach` around this one is back)
@@ -1541,6 +1550,8 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     break;
                 }
             }
+            // (and what one saw of the last item)
+            cx.run.seen.take();
             match done {
                 Ok(Step::Next) => {}
                 // the field keeps its items
@@ -1623,7 +1634,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             };
             let (trim_key, trim_value) = (trim("trim_key")?, trim("trim_value")?);
             let strip = flag(cfg, "strip_brackets", false);
-            for pair in java_split(&fs, &s, 0) {
+            for (i, pair) in java_split(&fs, &s, 0).into_iter().enumerate() {
+                if i % 64 == 0 {
+                    on_time(cx.run.until)?;
+                }
                 let parts = java_split(&vs, pair, 2);
                 let [k, mut val] = parts[..] else {
                     return Err(failed(format!(
@@ -1833,10 +1847,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             if flag(cfg, "keep_original", true) {
                 parts.insert("original".into(), J::String(original));
             }
-            set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
+            // (before the target is there: one path may lie in the other)
             if flag(cfg, "remove_if_successful", false) {
                 remove(doc, field);
             }
+            set(doc, opt_str(cfg, "target_field").unwrap_or("url"), J::Object(parts))?;
         }
         "registered_domain" => {
             let field = need_str(kind, cfg, "field")?;

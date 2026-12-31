@@ -642,7 +642,7 @@ impl Classic {
             let mods = if self.word("NOT") {
                 Mods::Not
             } else {
-                match self.peek() {
+                match self.peek().filter(|_| !self.lone_sign()) {
                     Some('+') => {
                         self.at += 1;
                         Mods::Req
@@ -659,7 +659,15 @@ impl Classic {
                 return Err("an operator or modifier without a clause".into());
             }
             let before = self.clauses;
-            let (node, bare) = self.clause(field)?;
+            let (node, bare) = match self.lone_sign() {
+                true => {
+                    let text = self.s[self.at].to_string();
+                    self.at += 1;
+                    let field = field.cloned();
+                    (self.boost(Node::Text { field, text })?, false)
+                }
+                false => self.clause(field)?,
+            };
             // Adjacent words with no operator between them are one piece of text for the analyzer
             // (the classic parser with split_on_whitespace = false).
             let plain = conj == Conj::None && mods == Mods::None;
@@ -699,6 +707,11 @@ impl Classic {
             1 if clauses[0].1 == Mods::None => clauses.remove(0).2,
             _ => Node::Group(clauses),
         })
+    }
+
+    /// A sign with a space behind it: a word like others, not an operator (`a - b`).
+    fn lone_sign(&self) -> bool {
+        matches!(self.peek(), Some('+' | '-' | '!')) && self.s.get(self.at + 1).is_some_and(|c| c.is_whitespace())
     }
 
     fn two(&mut self, op: &str) -> bool {
@@ -1398,7 +1411,7 @@ impl<'a> Expander<'a> {
     /// Whether a word can be a value of the field (numbers, dates and booleans are picky).
     fn fits(&self, f: &FieldDef, v: &str) -> bool {
         match &f.ty {
-            FType::Date { .. } => crate::datemath::resolve(&json!(v), false, &self.opts.date).is_ok(),
+            FType::Date { .. } => crate::query::date_value(f, &json!(v), false, &self.opts.date).is_ok(),
             FType::Boolean => matches!(v, "true" | "false"),
             FType::Ip => crate::ip::parse(v).is_some() || (v.contains('/') && crate::ip::cidr(v).is_ok()),
             FType::Range(kind) => crate::ranges::fits(f, kind, v, &self.opts.date),

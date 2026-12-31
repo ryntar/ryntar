@@ -3,7 +3,7 @@
 //! the reply is that item, or an error when there is none.
 use crate::cmd::{self, eq};
 use crate::ctx::Ctx;
-use crate::json::{self, at, at_mut, Fmt, Path, Step, J};
+use crate::json::{self, at, at_mut, Doc, Fmt, Path, Step, J};
 use crate::resp::Reply;
 use crate::types::{Bytes, Value};
 
@@ -46,7 +46,7 @@ fn doc<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c J>, Reply> {
     }
 }
 
-fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut J>, Reply> {
+fn doc_mut<'c>(c: &'c mut Ctx, key: &[u8]) -> Result<Option<&'c mut Doc>, Reply> {
     match c.peek(key).map(|e| matches!(&*e.val, Value::Json(_))) {
         None => return Ok(None),
         Some(false) => return Err(wrong_key()),
@@ -181,6 +181,16 @@ fn read_any(c: &mut Ctx, a: &[Bytes], nil_if_absent: bool, bad: Bad, f: impl Fn(
     )
 }
 
+thread_local! {
+    /// By how much the change of one array or object that [`write_all`] runs made it larger ([`J::below`]).
+    static BY: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// What these take as items of an array.
+fn items_take(vs: &[J]) -> isize {
+    vs.iter().map(|v| J::PLACE + v.below()).sum::<usize>() as isize
+}
+
 /// A change of every value the path selects; the items (None: the value has another type) and whether the
 /// path is legacy. The error of a legacy path comes back as the only item.
 fn write_each(
@@ -237,11 +247,25 @@ fn write_all(
     let Some(root) = doc_mut(c, key)? else {
         return Err(no_key());
     };
-    for q in &found {
-        if let Some(v) = at_mut(root, q) {
-            out.push(stays(v).unwrap_or_else(|| f(v)));
+    root.change(|root| {
+        let mut by = 0isize;
+        for q in &found {
+            if let Some(v) = at_mut(root, q) {
+                out.push(stays(v).unwrap_or_else(|| {
+                    // (of an array or an object the change itself tells)
+                    let before = v.alone();
+                    BY.set(0);
+                    let r = f(v);
+                    by += match (before, v.alone()) {
+                        (Some(b), Some(a)) => a as isize - b as isize,
+                        _ => BY.get(),
+                    };
+                    r
+                }));
+            }
         }
-    }
+        ((), by)
+    });
     Ok(out)
 }
 
@@ -311,7 +335,7 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
         if xx {
             return Ok(false);
         }
-        c.put(key, Value::Json(Box::new(v)), 0);
+        c.put(key, Value::Json(Box::new(Doc::new(v))), 0);
         return Ok(true);
     }
     if p.is_root() {
@@ -319,7 +343,7 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
             return Ok(false);
         }
         let Some(root) = doc_mut(c, key)? else { return Ok(false) };
-        *root = v;
+        *root = Doc::new(v);
         return Ok(true);
     }
     // (find before taking the value for writing: a SET that sets nothing leaves the key untouched)
@@ -358,25 +382,40 @@ fn set_at(c: &mut Ctx, key: &[u8], p: &Path, v: J, nx: bool, xx: bool) -> Result
     if !found.is_empty() {
         let Some(root) = doc_mut(c, key)? else { return Ok(false) };
         // (the last of them gets the value itself)
+        let new = v.below() as isize;
         let mut v = Some(v);
-        for (i, q) in found.iter().enumerate() {
-            let one = if i + 1 == found.len() { v.take() } else { v.clone() };
-            if let (Some(x), Some(one)) = (at_mut(root, q), one) {
-                *x = one;
+        root.change(|root| {
+            let mut by = 0;
+            for (i, q) in found.iter().enumerate() {
+                let one = if i + 1 == found.len() { v.take() } else { v.clone() };
+                if let (Some(x), Some(one)) = (at_mut(root, q), one) {
+                    by += new - x.below() as isize;
+                    *x = one;
+                }
             }
-        }
+            ((), by)
+        });
         return Ok(true);
     }
     let more = doc(c, key)?.map_or(0, |r| grown(r, &parents));
     crate::refuse::room(more);
     let Some(root) = doc_mut(c, key)? else { return Ok(false) };
+    let (new, place) = (v.below() as isize, (J::PLACE + J::NAME + name.len()) as isize);
     let mut v = Some(v);
-    for (i, q) in parents.iter().enumerate() {
-        let one = if i + 1 == parents.len() { v.take() } else { v.clone() };
-        if let (Some(J::Obj(m)), Some(one)) = (at_mut(root, q), one) {
-            m.insert(name.clone(), one);
+    root.change(|root| {
+        let mut by = 0;
+        for (i, q) in parents.iter().enumerate() {
+            let one = if i + 1 == parents.len() { v.take() } else { v.clone() };
+            if let (Some(J::Obj(m)), Some(one)) = (at_mut(root, q), one) {
+                // (one parent may be selected twice)
+                by += match m.insert(name.clone(), one) {
+                    Some(old) => new - old.below() as isize,
+                    None => new + place,
+                };
+            }
         }
-    }
+        ((), by)
+    });
     Ok(true)
 }
 
@@ -561,9 +600,9 @@ pub fn mget(c: &mut Ctx, a: &[Bytes]) -> Reply {
     Reply::Array(out)
 }
 
-/// Removes the values at these places; how many went.
-fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
-    let mut n = 0;
+/// Removes the values at these places; how many went, and by how much [`J::below`] of the document changed.
+fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> (i64, isize) {
+    let (mut n, mut by) = (0, 0);
     // (the last elements of an array first: removing one does not move those still to remove; and nothing under a
     // value that goes itself, as RedisJSON does)
     found.sort_by(|x, y| {
@@ -590,7 +629,10 @@ fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
                 for k in lasts {
                     // (as RedisJSON removes a key: the last key takes its place)
                     if let Step::Key(k) = k {
-                        n += i64::from(m.swap_remove(k).is_some());
+                        if let Some(old) = m.swap_remove(k) {
+                            n += 1;
+                            by -= (J::NAME + k.len()) as isize + items_take(std::slice::from_ref(&old));
+                        }
                     }
                 }
             }
@@ -604,9 +646,10 @@ fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
                     .collect();
                 n += out.len() as i64;
                 let mut i = 0;
-                v.retain(|_| {
+                v.retain(|x| {
                     let goes = out.last() == Some(&i);
                     if goes {
+                        by -= items_take(std::slice::from_ref(x));
                         out.pop();
                     }
                     i += 1;
@@ -616,7 +659,7 @@ fn take_out(root: &mut J, mut found: Vec<Vec<Step>>) -> i64 {
             _ => {}
         }
     }
-    n
+    (n, by)
 }
 
 pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -651,7 +694,7 @@ pub fn del(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Int(0);
     };
-    Reply::Int(take_out(root, found))
+    Reply::Int(root.change(|root| take_out(root, found)))
 }
 
 pub fn type_(c: &mut Ctx, a: &[Bytes]) -> Reply {
@@ -859,6 +902,7 @@ pub fn arrappend(c: &mut Ctx, a: &[Bytes]) -> Reply {
     match write_each_or(c, &a[1], &p, Some((true, "an array")), stays, |v| match v {
         J::Arr(x) => {
             x.extend(vs.iter().cloned());
+            BY.set(items_take(&vs));
             Ok(Reply::Int(x.len() as i64))
         }
         _ => Err(String::new()),
@@ -919,6 +963,7 @@ pub fn arrinsert(c: &mut Ctx, a: &[Bytes]) -> Reply {
         J::Arr(x) => {
             if let Some(i) = place(x) {
                 x.splice(i..i, vs.iter().cloned());
+                BY.set(items_take(&vs));
             }
             Ok(Reply::Int(x.len() as i64))
         }
@@ -973,7 +1018,11 @@ pub fn arrpop(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => Some(Err(String::new())),
     };
     match write_each_told(c, &a[1], &p, Some((false, "an array")), told, stays, |v| match v {
-        J::Arr(x) => Ok(text(&x.remove(place(x.len())))),
+        J::Arr(x) => {
+            let v = x.remove(place(x.len()));
+            BY.set(-items_take(std::slice::from_ref(&v)));
+            Ok(text(&v))
+        }
         _ => Err(String::new()),
     }) {
         Ok(items) => shaped(&p, items),
@@ -995,10 +1044,14 @@ pub fn arrtrim(c: &mut Ctx, a: &[Bytes]) -> Reply {
         J::Arr(x) => {
             match cmd::range(s, e, x.len()) {
                 Some((s, e)) => {
+                    BY.set(-items_take(&x[e + 1..]) - items_take(&x[..s]));
                     x.truncate(e + 1);
                     x.drain(..s);
                 }
-                None => x.clear(),
+                None => {
+                    BY.set(-items_take(x));
+                    x.clear()
+                }
             }
             Ok(Reply::Int(x.len() as i64))
         }
@@ -1053,11 +1106,13 @@ pub fn clear(c: &mut Ctx, a: &[Bytes]) -> Reply {
         (!some).then_some(Ok(Reply::Nil))
     };
     let r = write_each(c, &a[1], &p, stays, |v| {
+        let before = v.below() as isize;
         match v {
             J::Arr(x) => x.clear(),
             J::Obj(m) => m.clear(),
             _ => *v = J::Int(0),
         }
+        BY.set(v.below() as isize - before);
         n += 1;
         Ok(Reply::Nil)
     });
@@ -1087,7 +1142,7 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let mut v = J::Null;
         json::merge(&mut v, &patch);
-        c.put(&a[1], Value::Json(Box::new(v)), 0);
+        c.put(&a[1], Value::Json(Box::new(Doc::new(v))), 0);
         return Reply::Ok;
     }
     let found = match doc(c, &a[1]) {
@@ -1121,11 +1176,15 @@ pub fn merge(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let Ok(Some(root)) = doc_mut(c, &a[1]) else {
         return Reply::Ok;
     };
-    for q in &found {
-        if let Some(x) = at_mut(root, q) {
-            json::merge(x, &patch);
+    root.change(|root| {
+        let mut by = 0;
+        for q in &found {
+            if let Some(x) = at_mut(root, q) {
+                by += json::merge(x, &patch);
+            }
         }
-    }
+        ((), by)
+    });
     Reply::Ok
 }
 
@@ -1234,7 +1293,9 @@ mod tests {
             let mut n = 0;
             let want = without(&root, &mut Vec::new(), &found, &mut n).unwrap();
             let mut got = root.clone();
-            assert_eq!(take_out(&mut got, found), n, "{p}");
+            let before = got.below() as isize;
+            let (gone, by) = take_out(&mut got, found);
+            assert_eq!((gone, before + by), (n, got.below() as isize), "{p}");
             // (the order of names is the one RedisJSON leaves)
             assert!(got == want, "{p}: {} {}", got.to_text(), want.to_text());
         }

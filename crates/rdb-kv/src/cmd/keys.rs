@@ -185,6 +185,7 @@ pub fn copy(c: &mut Ctx, a: &[Bytes]) -> Reply {
             replace = true;
         } else if eq(&a[i], "db") && i + 1 < a.len() {
             match crate::dbs::index(&a[i + 1]) {
+                Ok(n) if n != 0 && c.kv.cluster().is_some() => return one_database("COPY"),
                 Ok(n) => to_db = Some(n),
                 Err(e) => return e,
             }
@@ -257,8 +258,16 @@ pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
     }
 }
 
+/// With shards there is only database 0: the slot of a key of another one would be that of the name it is stored under.
+fn one_database(what: &str) -> Reply {
+    Reply::err(format!("ERR {what} to another database is not allowed in cluster mode"))
+}
+
 /// MOVE key db: the key goes to another database unless one is there already.
 pub fn move_(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if c.kv.cluster().is_some() {
+        return one_database("MOVE");
+    }
     let to = match crate::dbs::index(&a[2]) {
         Ok(n) => n,
         Err(e) => return e,
@@ -283,6 +292,9 @@ pub fn move_(c: &mut Ctx, a: &[Bytes]) -> Reply {
 
 /// SWAPDB a b: every key of one database goes to the other.
 pub fn swapdb(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if c.kv.cluster().is_some() {
+        return Reply::err("ERR SWAPDB is not allowed in cluster mode");
+    }
     let Some(x) = crate::num::parse_i64(&a[1]) else {
         return Reply::err("ERR invalid first DB index");
     };

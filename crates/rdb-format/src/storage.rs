@@ -27,6 +27,10 @@ pub trait Mapped: Send + Sync {
     fn bytes(&self) -> &[u8];
     /// Hint that bytes `off..off + len` will be read soon (a mapping starts reading them in); a no-op by default.
     fn will_need(&self, _off: usize, _len: usize) {}
+    /// Whether a part of it could not be read and came as zeros: see [`crate::faults`].
+    fn failed(&self) -> bool {
+        false
+    }
 }
 impl Mapped for Vec<u8> {
     fn bytes(&self) -> &[u8] {
@@ -92,6 +96,8 @@ pub trait Storage: Send + Sync + 'static {
     fn delete(&self, path: &str) -> Result<()>;
     /// All files under a directory prefix (recursively), paths relative to the storage root.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
+    /// Removes `dir` with the directories in it, as far as no file is left there.
+    fn remove_empty(&self, _dir: &str) {}
     /// Reads the members of packs as files (`pack::PackFs`): segments may be written packed.
     fn packs(&self) -> bool {
         false
@@ -172,6 +178,9 @@ impl Mapping {
     }
 }
 impl Mapped for Mapping {
+    fn failed(&self) -> bool {
+        self.slot.is_some_and(|s| s.failed())
+    }
     fn bytes(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
@@ -430,7 +439,7 @@ impl LocalFile {
                     return Err(Error::corrupt(format!("{path}: read past end ({offset}+{len})")));
                 };
                 buf.copy_from_slice(&m.bytes()[offset as usize..end]);
-                if m.slot.is_some_and(|s| s.failed()) {
+                if m.failed() {
                     return Err(Error::corrupt(format!(
                         "{path}: a part of it cannot be read from the disk"
                     )));
@@ -548,6 +557,22 @@ impl Storage for LocalFs {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(format!("delete {}", full.display()), e)),
+        }
+    }
+    fn remove_empty(&self, dir: &str) {
+        fn all(dir: &Path) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    all(&e.path());
+                }
+            }
+            // (one that has something in it stays)
+            let _ = std::fs::remove_dir(dir);
+        }
+        if let Some(full) = self.full(dir).ok().filter(|_| !dir.is_empty()) {
+            // (not while one of them is being made: see `make_dir_of`)
+            let _one = self.dirs.lock().unwrap_or_else(|p| p.into_inner());
+            all(&full);
         }
     }
     fn lock_exclusive(&self, path: &str) -> Result<Box<dyn std::any::Any + Send + Sync>> {
@@ -985,6 +1010,9 @@ impl Storage for FaultyStorage {
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
+    }
+    fn remove_empty(&self, dir: &str) {
+        self.inner.remove_empty(dir)
     }
 }
 

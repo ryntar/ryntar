@@ -15,6 +15,7 @@ storage:
   # token lives about an hour: something has to renew the Secret; the pods read it again every few minutes
   tokenSecret: ""
 
+# chosen when the release is installed: a cluster cannot change its voters, so an upgrade with another number is refused
 master:
   replicas: 3
   resources:

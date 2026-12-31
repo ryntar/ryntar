@@ -240,7 +240,7 @@ pub fn source_values<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
             if let Some(x) = o.get(path) {
                 leaves(x, out);
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     source_values(x, &path[i + 1..], out);
                 }
@@ -265,7 +265,7 @@ pub(crate) fn source_values_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut 
             if let Some(x) = o.get(path) {
                 leaves_or(x, null, out);
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     source_values_or(x, &path[i + 1..], null, out);
                 }
@@ -574,7 +574,7 @@ pub(crate) fn source_holders_or<'a>(v: &'a J, path: &str, null: &'a J, out: &mut
                     out.push(x);
                 }
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     source_holders_or(x, &path[i + 1..], null, out);
                 }

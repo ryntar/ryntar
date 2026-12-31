@@ -32,7 +32,7 @@ impl Kv {
     }
 }
 
-struct Removed(std::path::PathBuf);
+pub(crate) struct Removed(pub(crate) std::path::PathBuf);
 
 impl Drop for Removed {
     fn drop(&mut self) {
@@ -485,6 +485,29 @@ fn nearly_full(f: &std::fs::File) -> bool {
     free < all / 10 && free.saturating_mul(unit) < 1 << 30
 }
 
+/// A file for a replica on the disk that the journal of the primary is on: it ends before that is full.
+struct Sparing {
+    f: std::fs::File,
+    since: usize,
+}
+
+impl Write for Sparing {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.since >= 16 << 20 {
+            self.since = 0;
+            if nearly_full(&self.f) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+        }
+        let n = self.f.write(b)?;
+        self.since += n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.f.flush()
+    }
+}
+
 impl Spool {
     fn start(mut keeper: Keeper) -> std::io::Result<Spool> {
         let file = Removed(keeper.kv.temp_path("records"));
@@ -635,7 +658,11 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             };
             let tmp = Removed(kv.temp_path("dump"));
             let write = || -> std::io::Result<u64> {
-                let mut f = std::io::BufWriter::new(std::fs::File::create_new(&tmp.0)?);
+                let mut f = std::io::BufWriter::new(Sparing {
+                    f: std::fs::File::create_new(&tmp.0)?,
+                    // (looked at before the first)
+                    since: usize::MAX,
+                });
                 let n = dump.write_to(&mut f)?;
                 f.flush()?;
                 Ok(n)
@@ -658,6 +685,12 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
                 Ok(n) => n,
                 Err(e) => {
                     crate::rdb_log(&format!("kv: a new replica gets no copy of the keys now: {e}"));
+                    let _ = send(
+                        kv,
+                        &mut w,
+                        b"-ERR the primary has no disk space for a copy of the keys\r\n",
+                        PATIENCE,
+                    );
                     return;
                 }
             };

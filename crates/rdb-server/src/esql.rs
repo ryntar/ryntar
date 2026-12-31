@@ -774,8 +774,14 @@ fn function_error(src: &str, at: usize, name: &str) -> EsError {
 
 /// The names at least half similar to `name`, the most similar first, ties in the order they are given.
 fn similar<'n>(name: &str, names: &[&'n str]) -> Vec<&'n str> {
+    // (a name that long is no slip of the pen)
+    if name.len() > 100 {
+        return Vec::new();
+    }
     let mut scored: Vec<(f32, &str)> = names
         .iter()
+        .filter(|n| n.len() <= 200)
+        .take(10_000)
         .map(|f| (levenshtein(name, f), *f))
         .filter(|(d, _)| *d >= 0.5)
         .collect();
@@ -2771,6 +2777,7 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
             // (of several points the nearest two)
             let mut least: Option<f64> = None;
             for x in a[0].each() {
+                crate::util::paced(1 + a[1].each().len());
                 for y in a[1].each() {
                     let (V::P(la1, lo1), V::P(la2, lo2)) = (x, y) else {
                         continue;
@@ -2792,17 +2799,20 @@ fn shaped_one(f: Fun, a: &[V]) -> fun::R {
                     V::M(all) if matches!(all[0], V::Cell(_)) => (&a[0], &a[1]),
                     _ => (&a[1], &a[0]),
                 };
-                let hit = points
-                    .each()
-                    .iter()
-                    .any(|p| cells.each().iter().any(|c| in_cell(ty, c, p)));
+                let hit = points.each().iter().any(|p| {
+                    crate::util::paced(1 + cells.each().len());
+                    cells.each().iter().any(|c| in_cell(ty, c, p))
+                });
                 return Ok(V::B(hit == (rel == Rel::Intersects)));
             }
             if !matches!(a[0], V::M(_)) && !matches!(a[1], V::M(_)) {
                 return Ok(relate(rel, &a[0], &a[1]).map_or(V::Null, V::B));
             }
             let (x, y) = (shapes(&a[0]), shapes(&a[1]));
-            let any = |rel: Rel, x: &Shape, y: &Shape| related(rel, x, y);
+            let any = |rel: Rel, x: &Shape, y: &Shape| {
+                crate::util::paced(1);
+                related(rel, x, y)
+            };
             V::B(match rel {
                 Rel::Intersects => x.iter().any(|x| y.iter().any(|y| any(rel, x, y))),
                 Rel::Disjoint => !x.iter().any(|x| y.iter().any(|y| any(Rel::Intersects, x, y))),
@@ -2993,9 +3003,12 @@ fn relate(rel: Rel, a: &V, b: &V) -> Option<bool> {
 /// Whether all of `inner` lies in what the shapes of `outer` cover together.
 fn together(rel: Rel, inner: &[Shape], outer: &[Shape]) -> bool {
     let point = |s: &&Shape| matches!(s, Shape::Point(..));
-    let within = |x: &Shape, y: &Shape| match rel {
-        Rel::Contains => related(rel, y, x),
-        _ => related(rel, x, y),
+    let within = |x: &Shape, y: &Shape| {
+        crate::util::paced(1);
+        match rel {
+            Rel::Contains => related(rel, y, x),
+            _ => related(rel, x, y),
+        }
     };
     let each = |x: &Shape| outer.iter().any(|y| within(x, y));
     let areas = |all: &[Shape]| {
@@ -3574,6 +3587,11 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 _ => return None,
             };
             if *rel == Rel::Contains {
+                // (an area may contain more: of that the index says only what it meets)
+                let point = |e: &E| typed(e).is_some_and(|(_, t, _)| matches!(t, Ty::GeoPoint));
+                if !point(&a[0]) {
+                    return None;
+                }
                 // a point contains a shape only when every vertex of the shape is that point
                 return native::never_contained(&s).then(|| json!({"match_none": {}}));
             }
@@ -6334,7 +6352,9 @@ pub(crate) fn handle_within(
     req: &crate::http::Request,
     most: std::time::Duration,
 ) -> EsResult<crate::http::Response> {
-    crate::util::finished_by(std::time::Instant::now() + most, || answer(srv, req)).unwrap_or_else(|| {
+    let end = std::time::Instant::now() + most;
+    let done = crate::util::finished_by(end, || crate::search::until(end, || answer(srv, req)));
+    done.filter(|_| std::time::Instant::now() < end).unwrap_or_else(|| {
         let reason = format!("the query took longer than [{}s]", most.as_secs());
         Err(EsError::new(429, "timeout_exception", reason))
     })

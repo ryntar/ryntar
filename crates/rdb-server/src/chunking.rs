@@ -232,7 +232,7 @@ impl Chunking {
     }
 }
 
-/// Offsets in UTF-16 units, as Elasticsearch counts them, of offsets in bytes that never go down.
+/// Offsets in UTF-16 units, as Elasticsearch counts them, of offsets in bytes, counted from the last one asked for.
 pub(crate) struct Utf16<'t> {
     text: &'t str,
     byte: usize,
@@ -249,7 +249,12 @@ impl<'t> Utf16<'t> {
     }
 
     pub(crate) fn at(&mut self, byte: usize) -> usize {
-        self.units += self.text[self.byte..byte].encode_utf16().count();
+        // (a piece may begin before the one in front of it does: that is how they overlap)
+        if byte < self.byte {
+            self.units -= self.text[byte..self.byte].encode_utf16().count();
+        } else {
+            self.units += self.text[self.byte..byte].encode_utf16().count();
+        }
         self.byte = byte;
         self.units
     }
@@ -444,6 +449,21 @@ mod tests {
         }
         others.sort_unstable();
         assert_eq!(others, ["abbr/r12_c", "emoji/r12_c", "hyph/s20_1", "zh/r12_c"]);
+    }
+
+    /// The last piece of a long sentence begins after the words that the next sentence takes from it.
+    #[test]
+    fn long_sentences_overlap() {
+        let say = |n: usize| (0..n).map(|i| format!("слово{i}")).collect::<Vec<_>>().join(" ") + ". ";
+        let text = say(251) + &say(240) + &say(500) + &say(260);
+        let how =
+            Chunking::parse(&json!({"strategy": "sentence", "max_chunk_size": 250, "sentence_overlap": 1})).unwrap();
+        let (mut from, mut to) = (Utf16::new(&text), Utf16::new(&text));
+        let units: Vec<u16> = text.encode_utf16().collect();
+        for (a, b) in how.cut(&text) {
+            let of = &units[from.at(a)..to.at(b)];
+            assert_eq!(String::from_utf16(of).unwrap(), text[a..b]);
+        }
     }
 
     /// Whatever the text is, every word of it is in a piece, and none is empty.

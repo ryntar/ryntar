@@ -135,6 +135,39 @@ fn change(node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str, to
         .unwrap_or(false)
 }
 
+/// In `always` a write is acknowledged once a replica has it. A primary without one goes on alone, but the state says so
+/// first (`alone`): a replica that comes back, or was still taking the keys, is behind then, and does not take its place
+/// before it was waited for ([`COME_BACK`]). Else what was acknowledged meanwhile would be gone.
+fn tell_alone(kv: &rdb_kv::Kv, node: &crate::cluster::Node, s: &crate::cluster::CState, key: &str) {
+    if kv.cfg.min_replicas == 0 || kv.is_leaving() {
+        return;
+    }
+    let Some(entry) = s.meta.get("kv").and_then(|m| m.get(key)) else {
+        return;
+    };
+    let mut e = (**entry).clone();
+    let said = e["alone"] == json!(true);
+    if kv.repl.ready() == 0 {
+        // (said or not: the state of this node may be an old one, the masters have the word)
+        if !kv.alone.load(Ordering::SeqCst) {
+            e["alone"] = json!(true);
+            if change(node, s, key, Some(e)) {
+                kv.alone.store(true, Ordering::SeqCst);
+                rdb_common::log!(Module::Core, Level::Warn, "kv: this primary has no replica: no other node takes its place before it was waited for"; seconds = COME_BACK.as_secs());
+            }
+        }
+    } else if said {
+        // (from here on a write waits for a replica. Those acknowledged before this are all up to the end)
+        kv.alone.store(false, Ordering::SeqCst);
+        if kv.repl.wait(kv.repl.end(), 1, Some(Duration::from_secs(1))) > 0 {
+            if let Some(o) = e.as_object_mut() {
+                o.remove("alone");
+            }
+            change(node, s, key, Some(e));
+        }
+    }
+}
+
 /// Before this node leaves the cluster: it takes no more writes, and waits until a replica has the last of them. The
 /// state then says that its shard may go to another node at once. A node that just left could still take writes for
 /// the rest of its lease, while the next primary took others. A replica that is still taking the keys is waited for until
@@ -186,6 +219,10 @@ pub(crate) fn leave(kv: &rdb_kv::Kv, node: &crate::cluster::Node, end: Instant) 
     if let Some(mut e) = entry.filter(|e| e["node"] == json!(node.conf.id)) {
         // (a node behind this takes the shard only when this one does not come back)
         e["off"] = json!(end);
+        if let Some(o) = e.as_object_mut() {
+            // (the offset says it better)
+            o.remove("alone");
+        }
         if followed {
             e["left"] = json!(true);
         }
@@ -2228,7 +2265,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                             && r.before.as_ref().is_some_and(|b| *b != history)
                             && others_off(&s, Some(shard), p, &history, auth.as_ref()).is_some();
                         if !lost {
-                            change(&node, &s, &key, Some(json!({"node": p, "history": r.id})));
+                            let mut e = json!({"node": p, "history": r.id});
+                            if stored.is_some_and(|v| v["alone"] == json!(true)) {
+                                e["alone"] = json!(true);
+                            }
+                            change(&node, &s, &key, Some(e));
                         }
                     }
                 }
@@ -2281,7 +2322,11 @@ pub(crate) fn elect(node: Arc<crate::cluster::Node>) {
                     || count == 1 && !s.nodes.get(p).is_some_and(|n| n.alive && !n.kv.is_empty())
             });
             // (the primary said how far its records went when it left: one that has fewer lacks acknowledged writes)
-            let end = stored.and_then(|e| e["off"].as_u64()).unwrap_or(0);
+            // (or that it goes on alone: no other has them all, see `tell_alone`)
+            let end = match stored {
+                Some(e) if e["alone"] == json!(true) => u64::MAX,
+                e => e.and_then(|e| e["off"].as_u64()).unwrap_or(0),
+            };
             let whole = best.as_ref().is_some_and(|b| b.0 && (b.1 >= end || back));
             if !whole && !history.is_empty() && (may_return || lost) {
                 let first = !away_since.contains_key(&shard);
@@ -2450,7 +2495,6 @@ fn cluster(
             .addr
             .rsplit_once(':')
             .map_or(node.conf.addr.as_str(), |(h, _)| h);
-        let _ = node.kv_addr.set(format!("{host}:{port}"));
         let me = node.conf.id.clone();
         // (a node that has not heard of the cluster yet knows nothing of its shards)
         if node.sm.version() == 0 {
@@ -2458,13 +2502,17 @@ fn cluster(
         }
         let s = node.sm.get();
         let (count, members) = layout(&s);
-        if want_shards > 1 && s.meta.get("kv").and_then(|m| m.get("shards")).is_none() {
+        // (a cluster of one shard never wrote a number: that it has a primary tells)
+        let kv_of = |k: &str| s.meta.get("kv").is_some_and(|m| m.contains_key(k));
+        if want_shards > 1 && !kv_of("shards") && !kv_of("primary") {
             // (the first kv node with shards in its settings writes their number; never over what is there: the
             // state of this node may be an old one)
             let new = json!({"count": want_shards, "members": {}});
             let _ = node.server.meta_replace("kv", "shards", None, Some(new));
             continue;
         }
+        // (only now can it be chosen as a primary: a cluster that has one keeps the number of shards it has)
+        let _ = node.kv_addr.set(format!("{host}:{port}"));
         if count != want_shards && !warned {
             warned = true;
             rdb_common::log!(Module::Core, Level::Warn, "kv shards of the cluster differ from this node's settings; the cluster's count is used"; cluster = count as u64, settings = want_shards as u64);
@@ -2519,6 +2567,7 @@ fn cluster(
                 let entry = s.meta.get("kv").and_then(|m| m.get(&key));
                 if entry.is_some_and(|e| leads_again(e, kv.repl.replica.load(Ordering::Relaxed), &kv.repl.id())) {
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.alone.store(false, Ordering::SeqCst);
                     kv.promote();
                     rdb_common::log!(Module::Core, Level::Info, "kv primary on this node again"; offset = kv.repl.end());
                 }
@@ -2566,9 +2615,11 @@ fn cluster(
                     end(&mut follow);
                     // (what was left of an earlier lease is not for the history that begins)
                     kv.grant(std::time::Instant::now(), crate::util::now_ms() as u64, Duration::ZERO);
+                    kv.alone.store(false, Ordering::SeqCst);
                     kv.promote();
                     rdb_common::log!(Module::Core, Level::Info, "kv primary on this node"; offset = kv.repl.end());
                 }
+                tell_alone(&kv, &node, &s, &key);
             }
             Some(p) => {
                 (behind, told) = (None, false);
@@ -3164,7 +3215,7 @@ fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
             return err(
                 400,
                 "illegal_argument_exception",
-                "one kv shard keeps all keys on every node: start the cluster with --kv-shards 2 or more to reshard",
+                "one kv shard keeps all keys on every node, and cannot be divided: only a new cluster takes its number of shards from --kv-shards",
             );
         }
         if let Err(e) = node.server.meta_put("kv", "want_shards", json!({"count": want})) {

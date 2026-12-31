@@ -25,6 +25,8 @@ pub const ISO_DAY: char = '\u{e002}';
 
 /// The parts of a pattern, or why it is none.
 pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
+    // (it is gone through for every value)
+    crate::datemath::format_length(pattern)?;
     let p: Vec<char> = pattern.chars().collect();
     let mut out: Vec<Item> = Vec::new();
     let text = |out: &mut Vec<Item>, c: char| match out.last_mut() {
@@ -105,7 +107,7 @@ pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
 fn check(c: char, n: usize) -> Result<(), String> {
     let most = match c {
         'S' if n > 9 => return Err(format!("Minimum width must be from 0 to 9 inclusive but was {n}")),
-        'y' | 'u' | 'n' | 'N' | 'A' | 'g' if n > 19 => {
+        'y' | 'u' | 'n' | 'N' | 'A' | 'g' | 'Y' if n > 19 => {
             return Err(format!("The minimum width must be from 1 to 19 inclusive but was {n}"))
         }
         'V' if n != 2 => return Err("Pattern letter count must be 2: V".into()),
@@ -632,6 +634,7 @@ pub fn parse(items: &[Item], s: &str, how: Widths, year: i64) -> Option<Moment> 
     // the optional parts it is in: where each ends, and what was read before
     let mut open: Vec<(usize, Read)> = Vec::new();
     let mut i = 0;
+    crate::util::paced(1 + items.len() / 16);
     while i < items.len() {
         match &items[i] {
             Item::Open(end) => open.push((*end, r.clone())),
@@ -641,7 +644,11 @@ pub fn parse(items: &[Item], s: &str, how: Widths, year: i64) -> Option<Moment> 
                     Item::Field(c, n, 0) => width(*c, *n, how).filter(|w| w.least == w.most).map(|w| w.most),
                     _ => None,
                 };
-                let after = items[i + 1..].iter().map_while(fixed).sum();
+                // (what has a width of its own does not ask: each run of such parts is looked at once)
+                let after = match fixed(item) {
+                    None if matches!(item, Item::Field(..)) => items[i + 1..].iter().map_while(fixed).sum(),
+                    _ => 0,
+                };
                 if read_item(item, after, s, &mut r, how).is_none() {
                     // (a part that is not there is left out)
                     (i, r) = open.pop()?;
@@ -795,6 +802,17 @@ mod tests {
     use super::*;
 
     /// Printed by Elasticsearch 9.5.7.
+    #[test]
+    fn a_pattern_is_no_longer_than_a_format() {
+        assert!(items(&"Y".repeat(19)).is_ok());
+        assert!(items(&"Y".repeat(20)).unwrap_err().contains("from 1 to 19"));
+        assert!(items(&"HHmm".repeat(1000)).is_ok());
+        assert!(items(&"HHmm".repeat(1100)).unwrap_err().contains("longer"));
+        // (a number of any width leaves the digits of those behind it)
+        let p = parts("yyyyMMdd").unwrap();
+        assert!(parse(&p, "20240506", Widths::Exact, 1970).is_some());
+    }
+
     #[test]
     fn letters_print_as_in_java() {
         let at = [

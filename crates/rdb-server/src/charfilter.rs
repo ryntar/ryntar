@@ -26,6 +26,14 @@ pub struct Filtered {
 }
 
 impl CharFilter {
+    /// How many rules it has.
+    pub fn rules(&self) -> usize {
+        match self {
+            CharFilter::Mapping(m) => m.rules.len(),
+            CharFilter::IterationMark { .. } => 0,
+        }
+    }
+
     /// The most units a rule puts in the place of one.
     pub fn growth(&self) -> usize {
         match self {

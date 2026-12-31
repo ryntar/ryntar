@@ -338,6 +338,9 @@ pub struct Kv {
     lease: Mutex<Option<Lease>>,
     /// Bytes that values are growing by in the commands under way ([`ctx::Ctx::grow`]).
     growing: AtomicUsize,
+    /// The primary may acknowledge writes that no replica has, though replicas are asked for: there is none, and its
+    /// cluster knows that no other node has all of its writes. (Always, without a cluster.)
+    pub alone: AtomicBool,
     /// The node is leaving its cluster: the lease is over and none is taken any more.
     leaving: AtomicBool,
     /// Slot ranges being copied to another shard: writes to them answer TRYAGAIN (`migrate.rs`).
@@ -578,6 +581,7 @@ impl Kv {
             proxy: AtomicBool::new(false),
             lease: Mutex::new(None),
             growing: AtomicUsize::new(0),
+            alone: AtomicBool::new(true),
             leaving: AtomicBool::new(false),
             moving: RwLock::new(Vec::new()),
             has_caught_up: AtomicBool::new(false),
@@ -976,6 +980,7 @@ impl Kv {
         c.loading = o.loading;
         c.leaves = o.leaves;
         c.fed = rec.is_some();
+        c.restores = o.over_limit;
         c.no_block = !o.may_block;
         c.alone = rec.is_none() && !o.loading;
         c.client = o.client;
@@ -1573,6 +1578,11 @@ impl Kv {
 
     /// What the keys of these dumps take beyond those there are now, which go first.
     pub fn restore_needs(&self, paths: &[std::path::PathBuf]) -> io::Result<usize> {
+        self.needs(paths, self.cluster().as_deref())
+    }
+
+    /// [`Kv::restore_needs`]; `view`: only the keys of this shard are taken.
+    fn needs(&self, paths: &[std::path::PathBuf], view: Option<&cluster::View>) -> io::Result<usize> {
         // (of a stream only so much is in memory, and the places of the rest)
         let hot = match self.cfg.dir {
             Some(_) if self.cfg.stream_memory > 0 => self.cfg.stream_memory,
@@ -1586,6 +1596,9 @@ impl Kv {
         let (mut streams, mut stream) = (0usize, (Vec::new(), 0usize, 0usize));
         for path in paths {
             aof::records(path, &mut |r| {
+                if foreign(view, &r) {
+                    return Ok(());
+                }
                 if let [c, key, _, fields @ ..] = &r[..] {
                     if c == b"XADD" {
                         if stream.0 != *key {
@@ -1609,13 +1622,14 @@ impl Kv {
     pub(crate) fn restore_as(self: &Arc<Self>, paths: &[std::path::PathBuf], o: &Opts) -> io::Result<usize> {
         // (a replica has its records of the primary only, one after the other)
         let _turn = (!o.loading).then(|| self.restores.lock().unwrap_or_else(|p| p.into_inner()));
+        let view = self.cluster().filter(|_| !o.loading);
         // (whole and readable, before anything is thrown away)
-        let need = match self.restore_needs(paths) {
+        let need = match self.needs(paths, view.as_deref()) {
             // (one of them is so long that it cannot be read beside the keys there are. A replica has no use for those: it
             // asked for new ones)
             Err(e) if o.loading && e.kind() == io::ErrorKind::OutOfMemory => {
                 self.give_up_copy();
-                self.restore_needs(paths)?
+                self.needs(paths, view.as_deref())?
             }
             r => r?,
         };
@@ -1623,7 +1637,7 @@ impl Kv {
         if fits.is_err() && o.loading && self.used_memory() > 0 {
             // (nor beside those that are here: what they take is more than what they count for)
             self.give_up_copy();
-            let need = self.restore_needs(paths)?;
+            let need = self.needs(paths, view.as_deref())?;
             self.has_room(need);
             fits = refuse::fits(need);
         }
@@ -1685,14 +1699,7 @@ impl Kv {
         // (the old keys are gone: half of the new ones, because they do not fit, would be the worst of all. As in Redis
         // the limit holds for what comes after)
         let o = &Opts { over_limit: true, ..*o };
-        let foreign = |r: &[Bytes]| {
-            let (Some(v), Some(spec)) = (&view, cmd::lookup(&r[0])) else {
-                return false;
-            };
-            spec.keys(r)
-                .map(|i| cluster::slot(&r[i]))
-                .any(|s| !matches!(v.route(&[s], true, false), cluster::Route::Here))
-        };
+        let foreign = |r: &[Bytes]| foreign(view.as_deref(), r);
         if let Reply::Err(e) = self.run(&[b"FLUSHALL".to_vec()], o).reply {
             return Err(io::Error::other(format!("kv restore: {e}")));
         }
@@ -2091,11 +2098,39 @@ impl Kv {
         let _ = repl::Repl::take_fed();
         let r = self.call_as(argv, &o);
         let fed = repl::Repl::take_fed();
-        let want = self.cfg.min_replicas.min(self.repl.ready());
-        if want > 0 && fed > 0 && self.repl.wait(fed, want, Some(self.cfg.replica_timeout)) < want {
+        if fed > 0 && !self.taken(fed) {
             return Reply::err("NOREPLICAS the write reached no replica in time: it may be lost");
         }
         r
+    }
+
+    /// Waits until as many replicas as are asked for, of those there are, have the writes up to `fed`. Without any the
+    /// cluster has to know first that this node is alone with them ([`Self::alone`]).
+    pub(crate) fn taken(&self, fed: u64) -> bool {
+        if self.cfg.min_replicas == 0 {
+            return true;
+        }
+        let end = std::time::Instant::now() + self.cfg.replica_timeout;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            let want = self.cfg.min_replicas.min(self.repl.ready());
+            if want > 0 {
+                return self.repl.wait(fed, want, Some(left)) >= want;
+            }
+            if self.alone.load(Ordering::SeqCst) {
+                return true;
+            }
+            if left.is_zero() {
+                return false;
+            }
+            // (or until one comes)
+            self.repl
+                .wait(fed, 1, Some(left.min(std::time::Duration::from_millis(10))));
+        }
+    }
+
+    pub fn is_leaving(&self) -> bool {
+        self.leaving.load(Ordering::SeqCst)
     }
 
     /// The slots this node's shard has, as this node knows it; None: no shards.
@@ -2236,6 +2271,16 @@ impl Kv {
         });
         out
     }
+}
+
+/// Whether a record of a dump is of keys that another shard has.
+fn foreign(view: Option<&cluster::View>, r: &[Bytes]) -> bool {
+    let (Some(v), Some(spec)) = (view, r.first().and_then(|c| cmd::lookup(c))) else {
+        return false;
+    };
+    spec.keys(r)
+        .map(|i| cluster::slot(&r[i]))
+        .any(|s| !matches!(v.route(&[s], true, false), cluster::Route::Here))
 }
 
 impl Dump {
@@ -2452,7 +2497,7 @@ impl Server {
             let _ = t.join();
         }
         if let Some(a) = &self.kv.aof {
-            if let Err(e) = a.flush(true) {
+            if let Err(e) = a.close() {
                 eprintln!("kv: journal flush on stop failed: {e}");
             }
         }

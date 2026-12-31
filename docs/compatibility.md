@@ -1257,7 +1257,9 @@ time, error rate, store size and segment count are real.
    unless the field is `nested`.
 4. **`reason` texts** in errors match in meaning and type, but not always verbatim (for example, the position `[1:17]`
    in a field parse error).
-5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A single
+5. **Cluster mode** (`--masters`) places replicas and survives the loss of a data node (ADR-0032). A cluster of
+   several nodes needs an object store that all of them reach: `--store` (`RYNTAR_STORE`) with
+   `gcs://bucket/prefix`, or `file:///a/shared/folder`. A shard whose nodes are all lost is read from there. A single
    node keeps `number_of_replicas` > 0 unassigned and reports `yellow`, as single-node ES does. Cross-cluster
    features are absent in both modes. In a cluster `_stats` takes the numbers of every shard from the node of its
    primary; `percolate` queries, `suggest` (term and phrase suggestions of every shard reduced as Elasticsearch

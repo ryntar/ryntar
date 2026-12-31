@@ -15,6 +15,8 @@ struct Parser {
     depth: usize,
     /// operators of chains in the statement so far
     chained: usize,
+    /// the most any statement of the block of a lambda had: the block is a part of the expression around it
+    high: usize,
     /// also what this node took before it read scripts as Elasticsearch does
     free: bool,
 }
@@ -28,6 +30,7 @@ pub fn parse(src: &str, free: bool) -> R<Script> {
         i: 0,
         depth: 0,
         chained: 0,
+        high: 0,
         free,
     };
     let mut functions = Vec::new();
@@ -408,6 +411,7 @@ impl Parser {
         self.deeper()?;
         let before = self.chained;
         let s = self.statement_inner();
+        self.high = self.high.max(self.chained);
         self.chained = before;
         self.depth -= 1;
         s
@@ -887,6 +891,8 @@ impl Parser {
             let at = self.at();
             if let Some(params) = self.parameters()? {
                 let short = !self.is("{");
+                self.chained = before;
+                let around = std::mem::replace(&mut self.high, before);
                 let body = match short {
                     true => {
                         let e = self.expr()?;
@@ -900,6 +906,8 @@ impl Parser {
                     }
                     false => self.block()?,
                 };
+                top = top.max(self.chained).max(self.high);
+                (self.chained, self.high) = (top, around);
                 let k = Ek::Lambda(Rc::new(Lambda { params, body, short }));
                 args.push(E { at, k });
             } else if let Some(k) = self.reference() {

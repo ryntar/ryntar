@@ -48,7 +48,7 @@ pub(crate) fn sorted_shard(
         }
         let docs = Matches::new(cs, st)?.all()?;
         // (prepared on every segment, as the legacy ranking does: the same errors)
-        let nk = crate::nested::sort_prepare(ctx, st, spec0, ns)?;
+        let nk = crate::scorefn::among(st, &docs, || crate::nested::sort_prepare(ctx, st, spec0, ns))?;
         // (only the best are kept, as rows come)
         let most = k.saturating_mul(2).saturating_add(64);
         let cut = |sel: &mut Vec<(SK, u32)>| {

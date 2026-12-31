@@ -887,3 +887,532 @@ fn a_shape_is_simplified_by_a_tolerance_that_is_one() {
         json!("LINESTRING (0.0 0.0, 1.0 1.0, 2.0 0.0)")
     );
 }
+
+#[test]
+fn an_alias_is_of_indices_and_writes_to_one() {
+    let s = server();
+    for i in ["ia", "ib"] {
+        good(&s, &format!("PUT /{i}"), J::Null);
+    }
+    good(&s, "PUT /ia/_alias/w", json!({"is_write_index": true}));
+    let more = "alias [w] has more than one write index [ia,ib]";
+    let add = json!({"actions": [{"add": {"index": "ib", "alias": "w", "is_write_index": true}}]});
+    for (line, body) in [
+        ("PUT /ib/_alias/w", json!({"is_write_index": true})),
+        ("POST /_aliases", add),
+    ] {
+        let (st, why) = bad(&s, line, body);
+        assert!(st == 500 && why.contains(more), "{why}");
+    }
+    assert_eq!(
+        bad(&s, "PUT /ic", json!({"aliases": {"w": {"is_write_index": true}}})).0,
+        500
+    );
+    assert_eq!(call(&s, "GET /ic", J::Null).0, 404);
+    let moved = json!({"actions": [{"add": {"index": "ib", "alias": "w", "is_write_index": true}},
+        {"add": {"index": "ia", "alias": "w", "is_write_index": false}}]});
+    good(&s, "POST /_aliases", moved);
+    let (st, why) = bad(&s, "PUT /w/_alias/v", J::Null);
+    assert!(st == 400 && why.contains("[w] matches an alias"), "{why}");
+    assert_eq!(bad(&s, "PUT /w*/_alias/v", J::Null).0, 404);
+}
+
+/// As Elasticsearch 9.5.7 answers.
+#[test]
+fn buckets_are_ordered_by_any_metric_below_them() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"k": {"type": "keyword"}, "n": {"type": "double"},
+        "w": {"type": "double"}, "t": {"type": "keyword"}}}});
+    good(&s, "PUT /o", m);
+    let rows = [
+        ("a", 1, 1),
+        ("a", 5, 3),
+        ("b", 9, 1),
+        ("b", 7, 1),
+        ("c", 3, 2),
+        ("c", 4, 9),
+        ("c", 100, 1),
+        ("d", 2, 1),
+    ];
+    for (i, (k, n, w)) in rows.into_iter().enumerate() {
+        let d = json!({"k": k, "n": n, "w": w, "t": if n > 3 { "x" } else { "y" }});
+        good(&s, &format!("PUT /o/_doc/{i}?refresh=true"), d);
+    }
+    let below = json!({
+        "f": {"filter": {"range": {"n": {"gt": 3}}}, "aggs": {"m": {"max": {"field": "n"}}, "s": {"stats": {"field": "n"}},
+            "tt": {"terms": {"field": "t"}}}},
+        "wa": {"weighted_avg": {"value": {"field": "n"}, "weight": {"field": "w"}}},
+        "tt": {"t_test": {"a": {"field": "n"}, "b": {"field": "w"}, "type": "heteroscedastic"}},
+        "mad": {"median_absolute_deviation": {"field": "n"}}, "box": {"boxplot": {"field": "n"}},
+        "ss": {"string_stats": {"field": "t"}}, "p": {"percentiles": {"field": "n"}},
+        "tm": {"top_metrics": {"metrics": [{"field": "n"}, {"field": "w"}], "sort": {"n": "desc"}}},
+        "th": {"top_hits": {"size": 1}}, "mx": {"max": {"field": "n"}}, "mi": {"missing": {"field": "t"}},
+        "smp": {"sampler": {"shard_size": 2}, "aggs": {"m": {"max": {"field": "n"}}}},
+    });
+    let by = |path: &str| {
+        let aggs = json!({"k": {"terms": {"field": "k", "order": {path: "desc"}}, "aggs": below}});
+        call(&s, "POST /o/_search?size=0", json!({ "aggs": aggs }))
+    };
+    for (path, want) in [
+        ("f>m", "cbad"),
+        ("f>m.value", "cbad"),
+        ("f>s.avg", "dcba"),
+        ("f", "bcad"),
+        ("f.doc_count", "bcad"),
+        ("wa", "cbad"),
+        ("tt", "dacb"),
+        ("mad.value", "abcd"),
+        ("box.q3", "cbad"),
+        ("box.lower", "dbca"),
+        ("p[50]", "bcad"),
+        ("tm[w]", "abcd"),
+        ("mi", "abcd"),
+        ("smp>m", "bacd"),
+    ] {
+        let (st, v) = by(path);
+        let keys = v["aggregations"]["k"]["buckets"].as_array().into_iter().flatten();
+        let keys: String = keys.filter_map(|b| b["key"].as_str()).collect();
+        assert_eq!((st, keys.as_str()), (200, want), "{path}: {}", v["error"]);
+    }
+    for (path, why) in [
+        (
+            "f>s",
+            "Missing value key in [null] which refers to a multi-value metric aggregation",
+        ),
+        ("f>nope", "Cannot find aggregation named [nope]"),
+        ("f>tt", "Can't sort a [sterms] aggregation [tt]"),
+        ("f>tt>x", "Can't sort by a descendant of a [sterms] aggregation [x]"),
+        ("f>m.x", "Unknown value key [x] for single-value metric aggregation [m]"),
+        (
+            "f._count",
+            "Unknown value key [_count] for single-bucket aggregation [f]",
+        ),
+        ("box.nope", "InternalBoxplot.Metrics.NOPE"),
+        ("ss.count", "Can't sort a [string_stats] aggregation [ss]"),
+        ("p.x", "For input string: \\\"x\\\""),
+        ("tm", "unknown metric [null]"),
+        ("th", "Buckets can only be sorted on a sub-aggregator path"),
+    ] {
+        let (st, v) = by(path);
+        assert!(st == 400 && v["error"].to_string().contains(why), "{path}: {st} {v}");
+    }
+}
+
+/// Work that a short request multiplies: each of these went on for minutes, or for ever.
+#[test]
+fn short_requests_make_no_endless_work() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"k": {"type": "keyword", "split_queries_on_whitespace": true},
+        "t": {"type": "text"}, "j": {"type": "join", "relations": {"p": "c"}}}}});
+    good(&s, "PUT /w", m);
+    good(
+        &s,
+        "PUT /w/_doc/1?refresh=true",
+        json!({"k": "a", "t": "a b", "j": "p"}),
+    );
+    let child = json!({"k": "b", "j": {"name": "c", "parent": "1"}});
+    good(&s, "PUT /w/_doc/2?routing=1&refresh=true", child);
+    let found = |q: J| good(&s, "POST /w/_search", json!({ "query": q }));
+    // repeats of repeats of nothing
+    let v = found(json!({"regexp": {"k": "a(){1000}{1000}{1000}{1000}{1000}{1000}"}}));
+    assert_eq!(v["hits"]["total"]["value"], 1);
+    // joins in joins, each with inner hits
+    let mut q = json!({"match_all": {}});
+    for i in 0..12 {
+        q = json!({"has_child": {"type": "c", "query": q, "inner_hits": {"name": format!("c{i}")}}});
+        q = json!({"has_parent": {"parent_type": "p", "query": q, "inner_hits": {"name": format!("p{i}")}}});
+    }
+    let v = found(q);
+    let mut hit = &v["hits"]["hits"][0];
+    for i in (0..12).rev() {
+        assert_eq!(hit["_id"], "2");
+        hit = &hit["inner_hits"][format!("p{i}")]["hits"]["hits"][0];
+        assert_eq!(hit["_id"], "1");
+        hit = &hit["inner_hits"][format!("c{i}")]["hits"]["hits"][0];
+    }
+    let wrong = json!({"has_child": {"type": "c", "query": {"match_none": {}}, "inner_hits": {"explain": true}}});
+    let wrong = json!({"query": {"has_parent": {"parent_type": "p", "query": wrong}}});
+    assert_eq!(bad(&s, "POST /w/_search", wrong).0, 400);
+    // as many clauses as there are words
+    let v = found(json!({"match": {"k": "x a y"}}));
+    assert_eq!(v["hits"]["total"]["value"], 1);
+    let (st, why) = bad(
+        &s,
+        "POST /w/_search",
+        json!({"query": {"match": {"k": "x ".repeat(5000)}}}),
+    );
+    assert!(st == 400 && why.contains("maxClauseCount"), "{why}");
+    // a name of a class as often as one likes
+    let chars = "xy".repeat(100_000);
+    let tok = json!({"type": "edge_ngram", "token_chars": vec!["custom"; 1000], "custom_token_chars": chars,
+        "min_gram": 1, "max_gram": 1});
+    let v = good(
+        &s,
+        "POST /_analyze",
+        json!({"tokenizer": tok, "text": "z".repeat(100_000) + "y"}),
+    );
+    assert_eq!(v["tokens"].as_array().map(Vec::len), Some(1));
+    // a path of many dots in an object with long names
+    let path = "a.".repeat(100_000) + "a";
+    good(
+        &s,
+        "POST /w/_search",
+        json!({"fields": [path], "query": {"match_all": {}}}),
+    );
+}
+
+/// As Elasticsearch 9.5.7 answers: the lower whisker is the least value above the fence, wherever that is.
+#[test]
+fn whiskers_are_those_of_elasticsearch() {
+    let s = server();
+    good(
+        &s,
+        "PUT /bx",
+        json!({"mappings": {"properties": {"n": {"type": "double"}}}}),
+    );
+    for (vals, lower, upper) in [
+        (vec![3, 3, 3, 3], json!("NaN"), 3.0),
+        (vec![1, 2], json!(1.0), 2.0),
+        (vec![1, 1, 1, 1, 9], json!(9.0), 1.0),
+        (vec![-9, 1, 1, 1, 1, 1], json!("NaN"), 1.0),
+        (vec![1, 2, 3, 4, 100], json!(1.0), 4.0),
+        (vec![1, 5, 5, 5, 5, 5, 9], json!(9.0), 5.0),
+    ] {
+        good(&s, "PUT /bx/_doc/1?refresh=true", json!({ "n": vals }));
+        let v = good(
+            &s,
+            "POST /bx/_search?size=0",
+            json!({"aggs": {"x": {"boxplot": {"field": "n"}}}}),
+        );
+        let x = &v["aggregations"]["x"];
+        assert_eq!((&x["lower"], &x["upper"]), (&lower, &json!(upper)), "{vals:?}");
+    }
+}
+
+/// Each of these ended the process, or the thread for hours: a script as tall, or as long, as its text allows.
+#[test]
+fn scripts_do_not_use_up_the_stack() {
+    let s = server();
+    good(&s, "PUT /p/_doc/1?refresh=true", json!({"n": 1}));
+    let run = |src: String| {
+        assert!(src.len() <= 65_535, "{}", src.len());
+        let b = json!({"query": {"script": {"script": src}}});
+        call(&s, "POST /p/_search", b)
+    };
+    let many = |what: &str, n: usize| what.repeat(n);
+    assert_eq!(run(format!("new int{} != null", many("[1]", 21_000))).0, 400);
+    assert_eq!(run(format!("new int{} != null", many("[1]", 255))).0, 200);
+    let names: Vec<String> = (0..10_000).map(|i| format!("a{i:x}")).collect();
+    let (st, v) = run(format!("int {}; true", names.join(",")));
+    assert!(st < 500, "{v}");
+    let (st, v) = run(format!(
+        "{} true",
+        many("if(1<2){int a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t}", 1100)
+    ));
+    assert!(st < 500, "{v}");
+    // chains around the block of a lambda in a chain around the block of a lambda
+    for short in [false, true] {
+        let mut e = "1".to_string();
+        for i in 0..45 {
+            let plus = many("+1", 150);
+            e = match short {
+                false => format!("l.any(a{i} -> {{ return {e}{plus} }}){plus}"),
+                true => format!("f(a{i} -> {e}{plus}, 1){plus}"),
+            };
+        }
+        let (st, v) = run(format!("def l = [1]; return {e}"));
+        assert_eq!(st, 400, "{v}");
+    }
+    let nest =
+        "Stream nest(int i) { return i == 0 ? [1].stream() : [1].stream().flatMap(x -> nest(i - 1)).map(y -> y) }";
+    assert_eq!(
+        run(format!("{nest} def i = nest(8000).iterator(); return i.next() == 1")).0,
+        400
+    );
+    let (st, v) = run(format!("{nest} def i = nest(100).iterator(); return i.next() == 1"));
+    assert!(st == 200 && v["hits"]["total"]["value"] == 1, "{v}");
+    // one long text a million times as a key
+    let long = "String s = 'x'; for (int i = 0; i < 20; i++) { s += s }";
+    let begun = std::time::Instant::now();
+    for key in [
+        "new HashSet([Collections.nCopies(1000000, s)])",
+        "new HashSet(Collections.nCopies(1000000, s))",
+    ] {
+        assert_eq!(run(format!("{long} return {key}.size() == 1")).0, 400, "{key}");
+    }
+    assert!(begun.elapsed().as_secs() < 60);
+}
+
+/// As the classic parser of Lucene reads them: a sign with a space behind it is a word, a date is one of its field.
+#[test]
+fn signs_and_dates_in_query_string() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"t": {"type": "text"}, "y": {"type": "date", "format": "yyyy"},
+        "d": {"type": "date"}}}});
+    good(&s, "PUT /qs", m);
+    good(
+        &s,
+        "PUT /qs/_doc/1?refresh=true",
+        json!({"t": "red blue", "y": "2026", "d": "2026-01-01"}),
+    );
+    let n = |q: &str, f: J| {
+        let b = json!({"query": {"query_string": {"query": q, "fields": f}}});
+        good(&s, "POST /qs/_count", b)["count"].as_i64()
+    };
+    for (q, want) in [
+        ("red - blue", 1),
+        ("red ! blue", 1),
+        ("red -blue", 0),
+        ("green + red", 1),
+        ("green +red", 1),
+        ("green +black red", 0),
+        ("green + black red", 1),
+        ("NOT - red", 1),
+    ] {
+        assert_eq!(n(q, json!(["t"])), Some(want), "{q}");
+    }
+    assert_eq!(n("2026", json!(["t", "y"])), Some(1));
+    assert_eq!(n("2026", json!(["y"])), Some(1));
+    assert_eq!(n("2026-01-01", json!(["d"])), Some(1));
+}
+
+/// `Map.replace` ended with an error whenever the key was there.
+#[test]
+fn a_map_replaces_the_value_of_a_key() {
+    let s = server();
+    let src =
+        "Map m = new HashMap(); m.put('a', 1); def r = [m.replace('a', 2), m.replace('b', 3), m.replace('a', 2, 5)]; \
+               r.add(m.a); r.add(m.size()); return r.toString()";
+    let v = good(
+        &s,
+        "POST /_scripts/painless/_execute",
+        json!({"script": {"source": src}}),
+    );
+    assert_eq!(v["result"], "[1, null, true, 5, 1]");
+    // containers without an entry count too
+    let src = "def l = []; for (int i = 0; i < 100000000; i++) { l.add(new ArrayList()) } return 1";
+    let v = bad(
+        &s,
+        "POST /_scripts/painless/_execute",
+        json!({"script": {"source": src}}),
+    );
+    assert_eq!(v.0, 400);
+}
+
+/// The script of an alias' filter read a runtime field of the caller in the place of the field of the index.
+#[test]
+fn the_filter_of_an_alias_reads_the_index() {
+    let s = server();
+    good(
+        &s,
+        "PUT /ow",
+        json!({"mappings": {"properties": {"who": {"type": "keyword"}}}}),
+    );
+    good(&s, "PUT /ow/_doc/1", json!({"who": "me"}));
+    good(&s, "PUT /ow/_doc/2?refresh=true", json!({"who": "other"}));
+    let script = json!({"script": {"script": {"source": "doc['who'].value == 'me'"}}});
+    let score = json!({"script_score": {"query": {"match_all": {}}, "min_score": 1,
+        "script": {"source": "doc['who'].value == 'me' ? 1 : 0"}}});
+    let score = json!({"bool": {"filter": [score]}});
+    for (name, f) in [("mine", script), ("scored", score)] {
+        let add = json!({"actions": [{"add": {"index": "ow", "alias": name, "filter": f}}]});
+        good(&s, "POST /_aliases", add);
+        for mapped in [json!({}), json!({"who": {"type": "keyword", "script": "emit('me')"}})] {
+            let v = good(
+                &s,
+                &format!("POST /{name}/_search"),
+                json!({"runtime_mappings": mapped, "query": {"match_all": {}}}),
+            );
+            assert_eq!(v["hits"]["total"]["value"], 1, "{name}");
+            assert_eq!(v["hits"]["hits"][0]["_id"], "1", "{name}");
+        }
+    }
+    // (nobody says so of a script of their own)
+    let q = json!({"query": {"script": {"script": {"source": "true", "__own": true}}}});
+    assert_eq!(bad(&s, "POST /ow/_search", q).0, 400);
+}
+
+/// The object of a dynamic template brought fields that name what is not there: the next start was refused.
+#[test]
+fn an_object_of_a_dynamic_template_is_checked() {
+    let s = server();
+    let with = |of: &str| {
+        json!({"mappings": {"dynamic_templates": [{"o": {"match": "o*", "mapping": {"type": "object",
+            "properties": {"k": {"type": "keyword", "normalizer": of}}}}}]}})
+    };
+    assert_eq!(bad(&s, "PUT /bad", with("nope")).0, 400);
+    good(&s, "PUT /named", with("{name}"));
+    assert_eq!(bad(&s, "PUT /named/_doc/1", json!({"ox": {"k": "A"}})).0, 400);
+    good(&s, "PUT /fine", with("lowercase"));
+    good(&s, "PUT /fine/_doc/1?refresh=true", json!({"ox": {"k": "A"}}));
+    let v = good(&s, "POST /fine/_search", json!({"query": {"term": {"ox.k": "a"}}}));
+    assert_eq!(v["hits"]["total"]["value"], 1);
+}
+
+/// The source of `uri_parts` was taken away after the target was written, with what was in it.
+#[test]
+fn uri_parts_keep_their_target() {
+    let s = server();
+    for (field, doc) in [
+        ("url", json!({"url": "http://a.b/c"})),
+        ("_source.url", json!({"url": "http://a.b/c"})),
+        ("url.original", json!({"url": {"original": "http://a.b/c"}})),
+    ] {
+        let v = good(
+            &s,
+            "POST /_ingest/pipeline/_simulate",
+            json!({"pipeline": {"processors": [{"uri_parts": {"field": field, "remove_if_successful": true}}]},
+                "docs": [{"_source": doc}]}),
+        );
+        let url = &v["docs"][0]["doc"]["_source"]["url"];
+        assert!(url["original"] == "http://a.b/c" && url["path"] == "/c", "{field}: {v}");
+    }
+}
+
+/// Names deep in the aggregations of a transform ended the server as those at the top would.
+#[test]
+fn a_transform_looks_at_all_names() {
+    let s = server();
+    good(&s, "PUT /src/_doc/1?refresh=true", json!({"k": "a", "n": 1}));
+    let deep = vec!["a"; 100_000].join(".");
+    let filter = |name: &str| {
+        json!({"f": {"filter": {"match_all": {}},
+        "aggs": {name: {"max": {"field": "n"}}}}})
+    };
+    let top = json!({"t": {"top_metrics": {"metrics": {"field": deep}, "sort": {"n": "asc"}}}});
+    for aggs in [filter(&deep), top] {
+        let body = json!({"source": {"index": "src"}, "pivot": {
+            "group_by": {"k": {"terms": {"field": "k.keyword"}}}, "aggs": aggs}});
+        let (st, why) = bad(&s, "POST /_transform/_preview", body);
+        assert!(
+            st == 400 && why.contains("levels"),
+            "{st} {}",
+            &why[..why.len().min(300)]
+        );
+    }
+    let body = json!({"source": {"index": "src"}, "pivot": {
+        "group_by": {"k": {"terms": {"field": "k.keyword"}}}, "aggs": filter("m")}});
+    let v = good(&s, "POST /_transform/_preview", body);
+    assert_eq!(v["preview"][0]["f"]["m"], 1.0);
+}
+
+/// An index of a data stream whose own lifecycle goes first was rolled over and deleted by its old policy too.
+#[test]
+fn one_lifecycle_manages_an_index() {
+    let s = server();
+    good(
+        &s,
+        "PUT /_ilm/policy/p",
+        json!({"policy": {"phases": {"hot": {"actions": {}}}}}),
+    );
+    let template = |prefer: bool| {
+        json!({"index_patterns": [format!("ds-{prefer}")], "data_stream": {}, "template": {
+            "lifecycle": {"enabled": true}, "settings": {
+            "index.lifecycle.name": "p", "index.lifecycle.prefer_ilm": prefer}}})
+    };
+    for prefer in [true, false] {
+        good(&s, &format!("PUT /_index_template/t{prefer}"), template(prefer));
+        good(&s, &format!("PUT /_data_stream/ds-{prefer}"), J::Null);
+        let v = good(&s, &format!("GET /ds-{prefer}/_ilm/explain"), J::Null);
+        let of = v["indices"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(of["managed"], prefer, "{v}");
+    }
+}
+
+/// A list of thousands of repeated keys to sort or group by.
+#[test]
+fn sql_with_long_lists() {
+    let s = server();
+    good(&s, "PUT /q/_doc/1", json!({"n": 1, "m": 2}));
+    good(&s, "PUT /q/_doc/2?refresh=true", json!({"n": 1, "m": 1}));
+    let ask = |sql: String| call(&s, "POST /_sql", json!({ "query": sql }));
+    let (st, v) = ask(format!(
+        "SELECT m FROM q ORDER BY {}, m DESC",
+        vec!["n"; 3000].join(", ")
+    ));
+    assert_eq!((st, &v["rows"]), (200, &json!([[2], [1]])), "{v}");
+    let (st, _) = ask(format!(
+        "SELECT COUNT(*) FROM q GROUP BY {}",
+        vec!["n"; 3000].join(", ")
+    ));
+    assert_eq!(st, 400);
+}
+
+/// The inner hits in the inner hits are looked up for those that are shown.
+#[test]
+fn joins_in_joins_show_their_hits() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"j": {"type": "join", "relations": {"p": "c", "c": "g"}}}}});
+    good(&s, "PUT /jj", m);
+    good(&s, "PUT /jj/_doc/p?routing=1", json!({"j": "p"}));
+    for i in 0..30 {
+        let c = json!({"n": i, "j": {"name": "c", "parent": "p"}});
+        good(&s, &format!("PUT /jj/_doc/c{i}?routing=1"), c);
+        for k in 0..2 {
+            let g = json!({"k": k, "j": {"name": "g", "parent": format!("c{i}")}});
+            good(&s, &format!("PUT /jj/_doc/g{i}-{k}?routing=1"), g);
+        }
+    }
+    good(&s, "POST /jj/_refresh", J::Null);
+    let q = json!({"has_child": {"type": "c", "inner_hits": {"size": 2, "from": 1, "sort": [{"n": "desc"}]}, "query":
+        {"has_child": {"type": "g", "query": {"term": {"k": 1}}, "inner_hits": {}}}}});
+    let v = good(&s, "POST /jj/_search", json!({ "query": q }));
+    let inner = &v["hits"]["hits"][0]["inner_hits"]["c"]["hits"];
+    assert_eq!(inner["total"]["value"], 30);
+    for (at, i) in [(0, 28), (1, 27)] {
+        let h = &inner["hits"][at];
+        assert_eq!(h["_id"], format!("c{i}"));
+        let g = &h["inner_hits"]["g"]["hits"];
+        assert_eq!(g["total"]["value"], 1);
+        assert_eq!(g["hits"][0]["_id"], format!("g{i}-1"));
+    }
+}
+
+/// An index with a field whose analyzer is gone still opens, and so do the others.
+#[test]
+fn an_unknown_analyzer_does_not_stop_the_start() {
+    use rdb_format::storage::{MemStorage, Storage};
+    let files: rdb_common::sync::Arc<dyn Storage> = rdb_common::sync::Arc::new(MemStorage::default());
+    let s = crate::oracle::server_on(files.clone());
+    let m = json!({"settings": {"analysis": {"analyzer": {"mine": {"type": "whitespace"}}}},
+        "mappings": {"properties": {"t": {"type": "text", "search_analyzer": "mine"}}}});
+    good(&s, "PUT /a", m);
+    good(&s, "PUT /a/_doc/1?refresh=true", json!({"t": "x"}));
+    good(&s, "POST /a/_flush", J::Null);
+    s.save_catalog().unwrap();
+    s.close_data();
+    drop(s);
+    let text = String::from_utf8(files.read_all("catalog.json").unwrap()).unwrap();
+    let broken = text.replace(r#""search_analyzer":"mine""#, r#""search_analyzer":"gone""#);
+    assert_ne!(text, broken);
+    let mut w = files.create("catalog.json").unwrap();
+    w.write_all(broken.as_bytes()).unwrap();
+    w.finish().unwrap();
+    let s = crate::oracle::server_on(files);
+    s.load_catalog().unwrap();
+    let v = good(&s, "POST /a/_search", json!({"query": {"match": {"t": "x"}}}));
+    assert_eq!(v["hits"]["total"]["value"], 1);
+}
+
+/// The scripts of inner hits two levels down see the objects of the document alone.
+#[test]
+fn scripts_in_nested_in_nested() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"a": {"type": "nested", "properties": {
+        "b": {"type": "nested", "properties": {"n": {"type": "long"}}}}}}}});
+    good(&s, "PUT /nn", m);
+    good(&s, "PUT /nn/_doc/1", json!({"a": [{"b": [{"n": 0}]}]}));
+    good(
+        &s,
+        "PUT /nn/_doc/2?refresh=true",
+        json!({"a": [{"b": [{"n": 5}, {"n": 4}]}]}),
+    );
+    let q = json!({"nested": {"path": "a", "inner_hits": {}, "query": {"nested": {"path": "a.b", "query":
+        {"range": {"a.b.n": {"gt": 0}}}, "inner_hits": {
+            "script_fields": {"d": {"script": "20 / (int) doc['a.b.n'].value"}},
+            "sort": [{"_script": {"type": "number", "script": "20 / (int) doc['a.b.n'].value", "order": "desc"}}]}}}}});
+    let v = good(&s, "POST /nn/_search", json!({ "query": q }));
+    let hits = &v["hits"]["hits"][0]["inner_hits"]["a"]["hits"]["hits"][0]["inner_hits"]["a.b"]["hits"]["hits"];
+    assert_eq!(hits[0]["fields"]["d"], json!([5]), "{v}");
+    assert_eq!(hits[1]["fields"]["d"], json!([4]));
+}

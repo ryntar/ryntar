@@ -973,31 +973,31 @@ static int unicode_get_cc(uint32_t c)
     }
 }
 
-static void sort_cc(int *buf, int len)
+/* ryntar: a stable sort by the class that takes a time proportional to the length: the marks behind one letter may be
+   millions. 'tmp' has room for 'len' */
+static void sort_cc(int *buf, int len, int *tmp)
 {
-    int i, j, k, cc, cc1, start, ch1;
+    int i, j, k, n, start;
+    int at[257];
 
     for(i = 0; i < len; i++) {
-        cc = unicode_get_cc(buf[i]);
-        if (cc != 0) {
-            start = i;
-            j = i + 1;
-            while (j < len) {
-                ch1 = buf[j];
-                cc1 = unicode_get_cc(ch1);
-                if (cc1 == 0)
-                    break;
-                k = j - 1;
-                while (k >= start) {
-                    if (unicode_get_cc(buf[k]) <= cc1)
-                        break;
-                    buf[k + 1] = buf[k];
-                    k--;
-                }
-                buf[k + 1] = ch1;
-                j++;
-            }
-            i = j;
+        if (unicode_get_cc(buf[i]) == 0)
+            continue;
+        start = i;
+        memset(at, 0, sizeof(at));
+        for(; i < len; i++) {
+            k = unicode_get_cc(buf[i]);
+            if (k == 0)
+                break;
+            at[k + 1]++;
+        }
+        n = i - start;
+        if (n > 1) {
+            for(j = 1; j <= 256; j++)
+                at[j] += at[j - 1];
+            for(j = 0; j < n; j++)
+                tmp[at[unicode_get_cc(buf[start + j])]++] = buf[start + j];
+            memcpy(buf + start, tmp, n * sizeof(int));
         }
     }
 }
@@ -1087,7 +1087,15 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    sort_cc(buf, buf_len);
+    if (buf_len > 1) {
+        int *tmp = realloc_func(opaque, NULL, buf_len * sizeof(int));
+        if (!tmp) {
+            dbuf_free(dbuf);
+            goto fail;
+        }
+        sort_cc(buf, buf_len, tmp);
+        realloc_func(opaque, tmp, 0);
+    }
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */
@@ -1095,30 +1103,22 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
         return buf_len;
     }
 
-    i = 1;
+    /* ryntar: the last starter is remembered, not looked for */
+    starter_pos = unicode_get_cc(buf[0]) == 0 ? 0 : -1;
+    last_cc = unicode_get_cc(buf[0]);
     out_len = 1;
-    while (i < buf_len) {
-        /* find the starter character and test if it is blocked from
-           the character at 'i' */
-        last_cc = unicode_get_cc(buf[i]);
-        starter_pos = out_len - 1;
-        while (starter_pos >= 0) {
-            cc = unicode_get_cc(buf[starter_pos]);
-            if (cc == 0)
-                break;
-            if (cc >= last_cc)
-                goto next;
-            last_cc = 256;
-            starter_pos--;
-        }
-        if (starter_pos >= 0 &&
+    for(i = 1; i < buf_len; i++) {
+        cc = unicode_get_cc(buf[i]);
+        /* a character is blocked from the starter by one of its class or of a higher one before it */
+        if (starter_pos >= 0 && (starter_pos == out_len - 1 || last_cc < cc) &&
             (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
             buf[starter_pos] = p;
-            i++;
-        } else {
-        next:
-            buf[out_len++] = buf[i++];
+            continue;
         }
+        if (cc == 0)
+            starter_pos = out_len;
+        last_cc = cc;
+        buf[out_len++] = buf[i];
     }
     *pdst = (uint32_t *)buf;
     return out_len;

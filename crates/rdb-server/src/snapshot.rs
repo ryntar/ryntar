@@ -1344,7 +1344,19 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
                 }
             }
             _ => {
+                // (what an index that could not be opened has in memory is not what it holds)
+                let whole = i.check_whole();
                 for sh in 0..i.shard_count() {
+                    if let Err(e) = &whole {
+                        if !run.partial {
+                            return Err(snap_exc(&run.repo, &run.snap, &run.uuid, e.reason.clone()));
+                        }
+                        shards.push(ShardCopy {
+                            seq: 0,
+                            src: Source::Missing(e.reason.clone()),
+                        });
+                        continue;
+                    }
                     let (segs, seq) = i.capture_shard(sh)?;
                     shards.push(ShardCopy {
                         seq,

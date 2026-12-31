@@ -512,24 +512,15 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
         out["expiration"] = key["expiration"].clone();
     }
     let size = sized(&mut key)?;
-    let (all, old) = srv.with_meta(SECTION, |m| {
-        let keys = || m.into_iter().flat_map(|m| m.iter());
-        let all: usize = keys().map(|(_, k)| k["size"].as_u64().unwrap_or(0) as usize).sum();
-        let old = keys().filter(|(_, k)| is_old(k, made)).take(20);
-        (all, old.map(|(id, k)| (id.to_string(), k.clone())).collect::<Vec<_>>())
+    let old = srv.with_meta(SECTION, |m| {
+        let keys = m.into_iter().flat_map(|m| m.iter());
+        let old = keys.filter(|(_, k)| is_old(k, made)).take(20);
+        old.map(|(id, k)| (id.to_string(), k.clone())).collect::<Vec<_>>()
     });
     for (id, k) in old {
         srv.meta_replace(SECTION, &id, Some(&k), None)?;
     }
-    let most = match crate::memgov::GOV.ceiling() {
-        0 => MOST_OF_ALL,
-        c => MOST_OF_ALL.min(c / 10),
-    };
-    if all + size > most {
-        return Err(EsError::illegal(format!(
-            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used (they are removed a week later)"
-        )));
-    }
+    has_room(srv, size)?;
     srv.meta_put(SECTION, &id, key)?;
     out["encoded"] = auth::base64_encode(format!("{id}:{secret}").as_bytes()).into();
     out["api_key"] = secret.into();
@@ -538,14 +529,35 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
 
 /// Writes into the record how many bytes it takes.
 fn sized(key: &mut J) -> EsResult<usize> {
-    let size = crate::util_fmt::to_vec(key).len();
-    if size > MOST {
+    let text = crate::util_fmt::to_vec(key).len();
+    // (many small values take many times their text)
+    let tree = crate::util::json_heap(key);
+    let size = text.max(tree);
+    if text > MOST || tree > 8 * MOST {
         return Err(EsError::illegal(format!(
             "the API key takes [{size}] bytes, the limit is [{MOST}]"
         )));
     }
     key["size"] = size.into();
     Ok(size)
+}
+
+/// Whether the keys may take `more` bytes than they do.
+fn has_room(srv: &Server, more: usize) -> EsResult<()> {
+    let most = match crate::memgov::GOV.ceiling() {
+        0 => MOST_OF_ALL,
+        c => MOST_OF_ALL.min(c / 10),
+    };
+    let all: usize = srv.with_meta(SECTION, |m| {
+        let keys = m.into_iter().flat_map(|m| m.iter());
+        keys.map(|(_, k)| k["size"].as_u64().unwrap_or(0) as usize).sum()
+    });
+    if all + more > most {
+        return Err(EsError::illegal(format!(
+            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used (they are removed a week later)"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether nobody has to know the key any more.
@@ -755,7 +767,11 @@ fn update(srv: &Server, me: &Me, id: &str, asked: &Asked) -> EsResult<bool> {
         updated.set(key != *old);
         if updated.get() {
             key["stamp"] = crate::util::uuid().into();
-            sized(&mut key)?;
+            let size = sized(&mut key)?;
+            let had = old["size"].as_u64().unwrap_or(0) as usize;
+            if size > had {
+                has_room(srv, size - had)?;
+            }
         }
         Ok(Some(key))
     })?;

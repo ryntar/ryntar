@@ -518,7 +518,7 @@ fn caps_of(f: &crate::mapping::FieldDef) -> (&'static str, bool, bool) {
 /// unknown key: the place of its opening quote.
 fn key_position(body: &[u8], key: &str) -> (usize, usize) {
     let quoted = format!("\"{key}\"");
-    let Some(at) = body.windows(quoted.len()).position(|w| w == quoted.as_bytes()) else {
+    let Some(at) = memchr::memmem::find(body, quoted.as_bytes()) else {
         return (1, 1);
     };
     let before = &body[..at];

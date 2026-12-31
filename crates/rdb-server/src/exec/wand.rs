@@ -1630,6 +1630,11 @@ impl<'a> ConjScorer<'a> {
             if row == NO_MORE {
                 return NO_MORE;
             }
+            // (what follows is known of the range only)
+            if self.thr.is_some() && self.end.is_some_and(|e| row > e) {
+                target = row;
+                continue;
+            }
             if self.needs_opt {
                 let at = self.opt.iter_mut().map(|p| p.advance(row)).min().unwrap_or(NO_MORE);
                 if at != row {
@@ -1640,10 +1645,6 @@ impl<'a> ConjScorer<'a> {
             }
             let mut known = 0f64;
             if let Some(thr) = self.thr {
-                if self.end.is_some_and(|e| row > e) {
-                    target = row;
-                    continue;
-                }
                 known = self.lead_score.unwrap_or_else(|| self.ps[lead].bound_here()) as f64;
                 if loose(known + self.rest[1] + self.extra) <= thr {
                     target = row + 1;

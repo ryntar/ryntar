@@ -149,6 +149,9 @@ struct Slice {
 }
 
 impl Mapped for Slice {
+    fn failed(&self) -> bool {
+        self.m.failed()
+    }
     fn bytes(&self) -> &[u8] {
         &self.m.bytes()[self.off..self.off + self.len]
     }
@@ -293,7 +296,11 @@ impl<S: Storage> Storage for PackFs<S> {
                     return Err(corrupt(path, "read past the end"));
                 }
                 let a = (off + offset) as usize;
-                return Ok(m.bytes()[a..a + len].to_vec());
+                let out = m.bytes()[a..a + len].to_vec();
+                if m.failed() {
+                    return Err(corrupt(path, "a part of it cannot be read from the disk"));
+                }
+                return Ok(out);
             }
         }
         self.inner.read_at(path, offset, len)
@@ -345,6 +352,9 @@ impl<S: Storage> Storage for PackFs<S> {
     }
     fn list(&self, dir: &str) -> Result<Vec<String>> {
         self.inner.list(dir)
+    }
+    fn remove_empty(&self, dir: &str) {
+        self.inner.remove_empty(dir)
     }
     fn packs(&self) -> bool {
         true

@@ -1748,10 +1748,10 @@ impl Drop for Seg {
 }
 
 impl Seg {
-    fn keep_files(&self) {
-        self.keep.store(true, Ordering::SeqCst);
+    fn keep_files(&self, keep: bool) {
+        self.keep.store(keep, Ordering::SeqCst);
         for t in &self.nested {
-            t.seg.keep_files();
+            t.seg.keep_files(keep);
         }
     }
 
@@ -3109,6 +3109,11 @@ pub struct Index {
     waking: rdb_common::sync::Turn,
     /// why the index cannot be used: see `load_local`
     broken: rdb_common::sync::OnceLock<String>,
+    /// Its files are being opened, and nobody has said yet that all went well ([`Self::opened`]): what is dropped
+    /// meanwhile leaves its files on the disk.
+    opening: std::sync::atomic::AtomicBool,
+    /// It is deleted: its folder goes with it ([`Self::give_up`]).
+    given_up: std::sync::atomic::AtomicBool,
     /// The index has, or has had, a `dense_vector` field with values: `_source` is then looked at for
     /// vectors before it is returned (see `vectors::hit_source`). Never reset.
     pub has_vectors: Arc<std::sync::atomic::AtomicBool>,
@@ -3270,8 +3275,9 @@ pub fn check_templates<'a>(
                 _ => {}
             }
         }
-        let below = m.get("fields").and_then(J::as_object).into_iter().flatten();
-        below.into_iter().find_map(|(k, m)| missing(k, m, analyzers, settings))
+        let part = |k: &str| m.get(k).and_then(J::as_object).into_iter().flatten();
+        let mut below = part("fields").chain(part("properties"));
+        below.find_map(|(k, m)| missing(k, m, analyzers, settings))
     }
     for (name, t) in templates {
         crate::util::in_time();
@@ -3917,15 +3923,31 @@ impl Index {
         let analyzers = Registry::new(&settings.analysis, settings.analysis_version, &settings.analysis_files)?;
         let series = name.to_string();
         // all mapping analyzers must exist
-        for f in mapping.fields.values() {
+        for f in mapping.fields.values_mut() {
             if let FType::Text {
                 analyzer,
                 search_analyzer,
-            } = &f.ty
+            } = &mut f.ty
             {
-                analyzers.get(analyzer)?;
-                if let Some(s) = search_analyzer {
-                    analyzers.get(s)?;
+                // (an index that is there has to open: a version before took the name from a dynamic template unseen)
+                let there = crate::memgov::is_acknowledged();
+                match analyzers.get(analyzer) {
+                    Err(e) if e.status < 500 && there => {
+                        crate::mapping::mended(&f.path, "analyzer", analyzer);
+                        *analyzer = "standard".into();
+                    }
+                    r => drop(r?),
+                }
+                match search_analyzer.as_ref().map(|s| analyzers.get(s)) {
+                    Some(Err(e)) if e.status < 500 && there => {
+                        crate::mapping::mended(
+                            &f.path,
+                            "search_analyzer",
+                            search_analyzer.as_deref().unwrap_or_default(),
+                        );
+                        *search_analyzer = None;
+                    }
+                    r => drop(r.transpose()?),
                 }
             }
         }
@@ -3983,6 +4005,8 @@ impl Index {
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             waking: Default::default(),
             broken: Default::default(),
+            opening: Default::default(),
+            given_up: Default::default(),
             has_vectors: Arc::new(std::sync::atomic::AtomicBool::new(has_vectors)),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
@@ -4013,6 +4037,8 @@ impl Index {
             last_search: AtomicU64::new(0),
             waking: Default::default(),
             broken: Default::default(),
+            opening: Default::default(),
+            given_up: Default::default(),
             has_vectors: self.has_vectors.clone(),
             names: Default::default(),
             mapping_kept: Mutex::new(None),
@@ -4765,7 +4791,8 @@ impl Index {
             let count = |m: &Mapping| (m.fields.len(), m.objects.len(), m.disabled.len());
             let before = count(m);
             let added = m.dynamic_field(path, probe)?;
-            if added.is_some() && !probe.is_object() {
+            // (an object of a template brings fields of its own)
+            if added.is_some() {
                 let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
                 m.resolve_added(path, &settings, &self.analyzers).map_err(|e| {
                     let why = format!("failed to parse: {}", e.reason);
@@ -5999,7 +6026,8 @@ impl Index {
             *seen = (if sync { now } else { seen.0 }, if look { now } else { seen.1 });
             (sync, look)
         };
-        if sync {
+        // (one that has failed refuses that until it is begun anew, below)
+        if sync && !j.has_failed() {
             j.commit(true, &|| self.keep_mapping())?;
         }
         if !look {
@@ -6060,6 +6088,7 @@ impl Index {
             })
         })?;
         from.iter().enumerate().for_each(|(s, n)| j.settle(s as u32, *n));
+        j.keep_files(self.opening.load(Ordering::SeqCst));
         let _ = self.journal.set(j);
         if again > 0 {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "writes of the journal were done again"; index = self.name.as_str(), operations = again);
@@ -6538,14 +6567,34 @@ impl Index {
     /// opened again later. (A dropped segment deletes its files otherwise: it was merged away, or its index was
     /// deleted.) Nothing may change the index any more.
     pub fn keep_files(&self) {
+        self.files_stay(true);
+    }
+
+    fn files_stay(&self, keep: bool) {
         for s in &self.shards {
             for g in &s.snapshot().segs {
-                g.seg.keep_files();
+                g.seg.keep_files(keep);
             }
         }
         if let Some(j) = self.journal.get() {
-            j.keep_files();
+            j.keep_files(keep);
         }
+    }
+
+    /// What was opened from the disk ([`Self::load_local`]) is in the catalog now: from here on a segment that is merged
+    /// away, or a journal that is over, takes its files with it. Until this is said a start that fails half way (a full
+    /// disk, a damaged file of this index or of another) leaves everything where it is.
+    pub fn opened(&self) {
+        if self.broken().is_none() {
+            self.opening.store(false, Ordering::SeqCst);
+            self.files_stay(false);
+        }
+    }
+
+    /// The index is deleted, and the catalog without it is on the disk: its files go with its last user.
+    pub fn give_up(&self) {
+        self.given_up.store(true, Ordering::SeqCst);
+        self.files_stay(false);
     }
 
     /// Publish buffered changes of all shards (refresh).
@@ -8126,8 +8175,10 @@ impl Index {
         let mut files = self.unfinished(shard, seg_id);
         let unread = rdb_format::faults::count();
         let seg = self.write_merge(shard, seg_id, sources)?;
-        if rdb_format::faults::count() != unread {
-            // (what could not be read came as zeros)
+        // (what could not be read came as zeros: now, or when somebody read it before)
+        let count = rdb_format::faults::count();
+        let of = |f: &std::path::PathBuf| f.components().any(|c| c.as_os_str() == self.uuid.as_str());
+        if count != unread || count > 0 && rdb_format::faults::files().iter().any(of) {
             return Err(unreadable());
         }
         files.done = seg.is_some();
@@ -8619,6 +8670,21 @@ pub struct AliasMeta {
     pub is_hidden: Option<bool>,
 }
 
+/// The indices of an alias that it says it writes to.
+pub(crate) fn writers(members: &BTreeMap<String, AliasMeta>) -> Vec<&str> {
+    let all = members.iter().filter(|(_, m)| m.is_write == Some(true));
+    all.map(|(i, _)| i.as_str()).collect()
+}
+
+/// The refusal of a change that gives an alias more than one index to write to.
+pub(crate) fn two_writers(alias: &str, indices: &[&str]) -> EsError {
+    EsError::new(
+        500,
+        "illegal_state_exception",
+        format!("alias [{alias}] has more than one write index [{}]", indices.join(",")),
+    )
+}
+
 /// The longest term of Lucene, in bytes.
 const MAX_TERM: usize = 32_766;
 
@@ -8795,6 +8861,13 @@ impl Catalog {
     /// Whether the aliases may be `new`. They stay in memory, and are written, sent to the other nodes and read as a
     /// whole: there every index of an alias has a filter of its own, which this server may have only once.
     pub fn check_aliases(&self, new: &crate::api::Aliases) -> EsResult<()> {
+        for (a, members) in new {
+            let now = writers(members);
+            // (one that was so before, as older versions let it be, does not stand in the way of other changes)
+            if now.len() > 1 && self.aliases.get(a).map(writers).as_ref() != Some(&now) {
+                return Err(two_writers(a, &now));
+            }
+        }
         let most = match crate::memgov::GOV.ceiling() {
             0 => 256 << 20,
             c => (c / 8).min(256 << 20),
@@ -9158,6 +9231,17 @@ pub(crate) fn filter_search(body: &mut J, f: &J) {
         *body = serde_json::json!({});
     }
     let Some(o) = body.as_object_mut() else { return };
+    let own;
+    let f = match ["runtime_mappings", "__runtime_cols", "__runtime_fields"]
+        .iter()
+        .any(|k| o.contains_key(*k))
+    {
+        true => {
+            own = crate::painless::of_the_index(f);
+            &own
+        }
+        false => f,
+    };
     let narrow = |s: &mut serde_json::Map<String, J>| {
         let mut all = match s.remove("filter") {
             None | Some(J::Null) => vec![],
@@ -10439,7 +10523,7 @@ impl Index {
             nested,
             child: child.map(Box::new),
             vix_cache: Default::default(),
-            keep: Default::default(),
+            keep: self.opening.load(Ordering::SeqCst).into(),
             store_bytes: Default::default(),
             storage: self.storage.clone(),
             cache: self.cache.clone(),
@@ -10572,6 +10656,18 @@ impl Index {
         below: u64,
         next: u64,
     ) -> EsResult<()> {
+        self.install(shard, segs, below, next, true)
+    }
+
+    /// `write`: the manifest on the disk is not the one of `segs`.
+    fn install(
+        &self,
+        shard: u32,
+        segs: Vec<(Arc<Seg>, Option<RoaringBitmap>)>,
+        below: u64,
+        next: u64,
+        write: bool,
+    ) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut states = Vec::new();
         // the documents of the installed segments are found there: the map starts empty
@@ -10613,13 +10709,22 @@ impl Index {
             .map(|(k, e)| (k.clone(), *e))
             .collect();
         // (first the manifest: if it cannot be written, this copy stays as it is, with its buffer and its segments)
-        self.write_local_manifest(shard, &states, below.saturating_sub(1), next)?;
+        if write {
+            self.write_local_manifest(shard, &states, below.saturating_sub(1), next)?;
+        }
         w.settled = next;
         // (nothing fails from here on)
         // buffer operations newer than the manifest remain (the promoted copy will replay them)
+        // (the last of a document alone: what was written over, or deleted since, must not come back)
+        let base = w.base as usize;
         let keep: Vec<PendingDoc> = std::mem::take(&mut w.pending)
             .into_iter()
-            .filter(|p| p.seq_no >= below)
+            .enumerate()
+            .filter(|(i, p)| {
+                let last = matches!(w.ids.get(p.id.as_str()), Some(IdEntry { loc: Some(Loc::Pending(j)), .. }) if *j as usize == base + i);
+                last && p.seq_no >= below
+            })
+            .map(|(_, p)| p)
             .collect();
         revived.sort_by_key(|p| p.seq_no);
         revived.extend(keep);
@@ -10863,6 +10968,7 @@ impl Index {
     /// A shard that cannot be opened makes the index unavailable, and nothing is written over what is there of it: the
     /// others open.
     pub fn load_local(&self) -> EsResult<()> {
+        self.opening.store(true, Ordering::SeqCst);
         for sh in 0..self.shard_count() {
             self.load_shard(sh).inspect_err(|e| {
                 let _ = self.broken.set(format!("shard [{sh}]: {}", e.reason));
@@ -10953,9 +11059,34 @@ impl Index {
                 segs.push((Arc::new(self.open_segment(f.id, &f.base)?), del));
             }
             self.sweep(sh, &segs);
-            self.install_shared_segments(sh, segs, below, m.next.unwrap_or(below))?;
+            // (the manifest is there already: a start needs no room on the disk for it. One of an older version does not
+            // say what the journal is about)
+            self.install(sh, segs, below, m.next.unwrap_or(below), m.next.is_none())?;
         }
         Ok(())
+    }
+}
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        if !*self.given_up.get_mut() {
+            return;
+        }
+        let _firm = rdb_common::sync::Firm::new();
+        let (shards, broken) = (self.shard_count(), self.broken.get().is_some());
+        // (the segments, which a pinned search may still hold, and the journal take their own files with them)
+        drop(std::mem::take(&mut self.shards));
+        drop(self.journal.take());
+        if broken {
+            for f in self.storage.list(&self.uuid).unwrap_or_default() {
+                let _ = self.storage.delete(&f);
+            }
+        }
+        for sh in 0..shards {
+            let _ = self.storage.delete(&format!("{}/{sh}/manifest.json", self.uuid));
+        }
+        let _ = self.storage.delete(&format!("{}/mapping.json", self.uuid));
+        self.storage.remove_empty(&self.uuid);
     }
 }
 

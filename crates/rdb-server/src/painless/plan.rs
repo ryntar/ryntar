@@ -499,6 +499,8 @@ impl<'a> Maker<'a> {
     }
 
     fn block(&mut self, l: &'a [St], after: &[&'a [St]]) -> Option<Node> {
+        // (a call for each variable, and for each end of a branch)
+        self.left = self.left.checked_sub(1)?;
         let Some((s, rest)) = l.split_first() else {
             let (next, after) = after.split_last()?;
             return self.block(next, after);

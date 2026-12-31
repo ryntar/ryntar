@@ -911,6 +911,21 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
             ));
         }
     }
+    // (an alias writes to one index: of those that are there and those that come)
+    let mut writers: crate::btree::BTreeMap<&str, Vec<&str>> = Default::default();
+    for p in &plan.indices {
+        for (a, _) in p.aliases.iter().filter(|(_, m)| m.is_write == Some(true)) {
+            let of = writers.entry(a.as_str()).or_insert_with(|| {
+                let mut now = cat.aliases.get(a).map(crate::index::writers).unwrap_or_default();
+                now.retain(|i| !targets.contains(i));
+                now
+            });
+            of.push(p.target.as_str());
+        }
+    }
+    if let Some((a, of)) = writers.iter().find(|(_, of)| of.len() > 1) {
+        return Err(crate::index::two_writers(a, of));
+    }
     for (n, _) in &plan.streams {
         if crate::esql::view::is_in(&cat.meta, n) {
             return Err(crate::datastream::is_a_view(n));
@@ -1198,6 +1213,7 @@ fn register_local(
 ) -> EsResult<()> {
     // (the closed indices these take the place of: their files go when nobody holds them any more)
     let (mut before, mut aliases_before) = (Vec::new(), Vec::new());
+    let restored = open.clone();
     {
         let mut cat = srv.cat_mut();
         check_conflicts(srv, plan, &cat)?;
@@ -1264,6 +1280,12 @@ fn register_local(
         cat.put();
         staged.done = false;
         return Err(e);
+    }
+    for i in &restored {
+        i.opened();
+    }
+    for old in &before {
+        old.give_up();
     }
     for u in &staged.uuids {
         let _ = srv.storage.delete(&format!("{NOTES}/{u}"));

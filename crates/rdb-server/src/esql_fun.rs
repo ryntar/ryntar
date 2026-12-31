@@ -2292,6 +2292,8 @@ fn replace(c: &Call, a: &[V]) -> R {
     let mut last = 0;
     for m in re.captures_iter(s) {
         let whole = m.get(0).map_or(0..0, |m| m.range());
+        // (a search may look to the end of the text to find a short match)
+        crate::util::paced(1 + (s.len() - last + by.len()) / 64);
         out.push_str(&s[last..whole.start]);
         expand(by, &m, re, &mut out)?;
         last = whole.end;

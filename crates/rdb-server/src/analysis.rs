@@ -480,7 +480,7 @@ pub enum DictionaryStep {
     /// `kuromoji_baseform`
     JapaneseBaseForm,
     /// `kuromoji_part_of_speech`: the tags to drop (`None` — the default list)
-    JapaneseStopTags(Option<Vec<String>>),
+    JapaneseStopTags(Option<Arc<std::collections::HashSet<String>>>),
     /// `nori_part_of_speech`: the tags to drop, as a mask
     KoreanStopTags(u64),
     /// `nori_readingform`
@@ -1669,8 +1669,9 @@ impl Analyzer {
 
     /// Whether the text may make so much that a limit is needed ([`within`] of the caller goes first).
     fn may_grow(&self, text: &str) -> bool {
-        // (what makes no more than the text is of its size, and the memory of the process decides: see `look`)
-        let much = self.growth > 1 && text.len().saturating_mul(self.growth) > unchecked()
+        // (also of a chain that makes no more than the text: a long text of short words takes a multiple of its size as
+        // tokens, and once a document is accepted nothing of it can be refused)
+        let much = text.len().saturating_mul(self.growth) > unchecked()
             || text.len().saturating_mul(self.steps) > most_steps(text.len());
         much && LEFT.get() == usize::MAX
     }
@@ -1895,6 +1896,8 @@ fn std_analyzer(name: &str, filters: Vec<Filter>) -> Analyzer {
 pub fn builtin(name: &str) -> Option<Analyzer> {
     let mut a = builtin_chain(name)?;
     a.graph = a.makes_graphs();
+    a.growth = growth(&a);
+    a.steps = steps(&a);
     Some(a)
 }
 
@@ -2469,14 +2472,23 @@ impl Cx<'_> {
             return Ok(self.words(d, "stopwords")?.map(|w| w.into_iter().collect()));
         };
         let mut out = std::collections::HashSet::new();
+        // (a list is made of the text of a file: once for a name, however often that comes)
+        let mut seen = std::collections::HashSet::new();
         for w in words {
+            if !seen.insert(w.clone()) {
+                continue;
+            }
             // (Elasticsearch has no list of this name: it is a word like others)
             let list = match w.as_str() {
                 "_cjk_" if self.version > 0 => None,
                 name => named(name),
             };
             match list {
-                Some(list) => out.extend(list),
+                Some(list) => {
+                    work(64 * list.len());
+                    crate::util::in_time();
+                    out.extend(list)
+                }
                 None => {
                     out.insert(w);
                 }
@@ -2599,6 +2611,17 @@ struct Before<'a> {
 impl Before<'_> {
     /// The analyzer the rules of a synonym filter are read with.
     fn for_synonyms(&self) -> EsResult<Analyzer> {
+        // (a chain of its own for each filter of synonyms: with many of them that is a square)
+        let rules = |f: &Filter| match f {
+            Filter::Synonyms(s) => s.groups.len(),
+            Filter::StemOverride(stems) => stems.len(),
+            _ => 0,
+        };
+        let filters = self.steps.iter().flat_map(|s| &s.filters);
+        let chars = self.char_filters.iter().map(CharFilter::rules);
+        let all: usize = filters.map(|f| 1 + rules(f)).chain(chars.map(|n| 1 + n)).sum();
+        work(16 * (all + self.steps.len()));
+        crate::util::in_time();
         let mut filters = Vec::new();
         for s in self.steps {
             match &s.synonyms {
@@ -2908,7 +2931,9 @@ fn filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Step> {
             synonyms = ForSynonyms::Instead(Filter::AsciiFolding);
             Filter::AsciiFoldingBoth
         }
-        "kuromoji_part_of_speech" => Filter::Dictionary(DictionaryStep::JapaneseStopTags(cx.words(d, "stoptags")?)),
+        "kuromoji_part_of_speech" => Filter::Dictionary(DictionaryStep::JapaneseStopTags(
+            cx.words(d, "stoptags")?.map(|t| Arc::new(t.into_iter().collect())),
+        )),
         "nori_part_of_speech" => Filter::Dictionary(DictionaryStep::KoreanStopTags(korean_stop_tags(d, cx)?)),
         "kuromoji_readingform" => Filter::JapaneseReading(flag(d, "use_romaji", false)),
         "kuromoji_number" => Filter::Numbers(&crate::cjkfilters::JAPANESE),
@@ -3361,9 +3386,9 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
             }
         }
         "kuromoji_baseform" => vec![Filter::Dictionary(DictionaryStep::JapaneseBaseForm)],
-        "kuromoji_part_of_speech" => vec![Filter::Dictionary(DictionaryStep::JapaneseStopTags(string_list(
-            d, "stoptags",
-        )))],
+        "kuromoji_part_of_speech" => vec![Filter::Dictionary(DictionaryStep::JapaneseStopTags(
+            string_list(d, "stoptags").map(|t| Arc::new(t.into_iter().collect())),
+        ))],
         "kuromoji_stemmer" => vec![Filter::KatakanaStem(
             d.get("minimum_length").and_then(|x| x.as_u64()).unwrap_or(4) as usize,
         )],

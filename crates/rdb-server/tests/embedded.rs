@@ -1258,6 +1258,13 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         "const a = 'a'.repeat(5e6), l = []; for (let i = 0; i < 1e5; i++) l.push(i % 2 ? a : a + 'b'); l.sort()".into(),
         "const n = (1n << 1000000n) - 1n; let x = 0n; for (;;) x = n * n % 7n".into(),
         "const n = (1n << 1000000n) - 1n; for (;;) String(n)".into(),
+        "const t = new Uint8Array(1); Object.defineProperty(t, 'length', {value: 2**53-1}); t.fill(0); return 1".into(),
+        "return ('\\u0301'.repeat(1e6) + '\\u0316'.repeat(1e6)).normalize('NFD').length".into(),
+        "return ('a' + '\\u0316'.repeat(1e6) + '\\u0301'.repeat(1e6)).normalize('NFC').length".into(),
+        "return new RegExp('[^a]'.repeat(1e6), 'iu').test('b')".into(),
+        "let s = ''; for (let i = 0; i < 4e5; i++) s += String.fromCodePoint(0x10000 + 2 * i); \
+         return new RegExp('[' + s + ']', 'u').test('b')"
+            .into(),
     ];
     for i in 0..45 {
         for of in [
@@ -1273,6 +1280,27 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         let (_, text) = mcp_run(&server, root, &code);
         let took = t.elapsed();
         assert!(took < Duration::from_secs(4), "{code}: {took:?}: {text}");
+    }
+    // (the marks of a letter in their order, those of one class as they came; what is blocked is not composed)
+    for (code, want) in [
+        (
+            "'a\\u0301\\u0316\\u0302\\u0317'.normalize('NFD') === 'a\\u0316\\u0317\\u0301\\u0302'",
+            "true",
+        ),
+        (
+            "'a\\u0316\\u0301b\\u0301'.normalize() === '\\u00e1\\u0316b\\u0301'",
+            "true",
+        ),
+        ("'a\\u0302\\u0301\\u0327'.normalize() === '\\u1ea5\\u0327'", "true"),
+        ("'a\\u0305\\u0301'.normalize() === 'a\\u0305\\u0301'", "true"),
+        ("'\\u0301a\\u0301'.normalize() === '\\u0301\\u00e1'", "true"),
+        ("'\\u1112\\u1161\\u11ab'.normalize() === '\\ud55c'", "true"),
+        ("'\\u09c7\\u09be'.normalize() === '\\u09cb'", "true"),
+        ("[0, 1, 2].fill(7, 1)", "[0,7,7]"),
+        ("/[^a-c\\u00e9]/iu.test('\\u00c9')", "false"),
+    ] {
+        let (err, text) = mcp_run(&server, root, &format!("return {code}"));
+        assert_eq!((err, text.as_str()), (false, want), "{code}");
     }
     let (err, text) = mcp_run(&server, root, "return 1 + 1");
     assert_eq!((err, text.as_str()), (false, "2"));

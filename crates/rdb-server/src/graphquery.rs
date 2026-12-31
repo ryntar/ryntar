@@ -533,7 +533,7 @@ fn or(mut ways: Vec<SpanQ>) -> SpanQ {
 
 impl ShardCtx<'_> {
     /// `split_queries_on_whitespace` of a keyword: a `match` with several words is one of each of them.
-    fn words_of_keyword(&self, f: &FieldDef, q: &Q) -> Option<Q> {
+    fn words_of_keyword(&self, f: &FieldDef, q: &Q) -> EsResult<Option<Q>> {
         let root = f
             .hidden
             .then(|| self.mapping.get(&f.source_path))
@@ -550,50 +550,58 @@ impl ShardCtx<'_> {
                 ..
             } => (query, and, msm, boost),
             Q::BoolPrefix { query, boost, more, .. } if more.analyzer.is_none() => (query, &more.and, &more.msm, boost),
-            _ => return None,
+            _ => return Ok(None),
         };
         // (Elasticsearch splits no text for a field with a normalizer)
         let split = split && root.normalizer.is_none();
         if !split || !query.contains(char::is_whitespace) {
-            return None;
+            return Ok(None);
+        }
+        let list: Vec<&str> = query
+            .split_whitespace()
+            .take(crate::query::limits::MAX_CLAUSE_COUNT + 1)
+            .collect();
+        crate::query::limits::check_clauses(list.len())?;
+        // (without the text: it is as long as all words together)
+        let mut form = match q {
+            Q::Match { .. } | Q::BoolPrefix { .. } => q.clone(),
+            _ => return Ok(None),
+        };
+        match &mut form {
+            Q::Match { query, msm, boost, .. } => (*query, *msm, *boost) = (String::new(), None, 1.0),
+            Q::BoolPrefix { query, boost, .. } => (*query, *boost) = (String::new(), 1.0),
+            _ => {}
         }
         let one = |word: &str| {
-            let mut one = q.clone();
-            match &mut one {
-                Q::Match { query, msm, boost, .. } => (*query, *msm, *boost) = (word.to_string(), None, 1.0),
-                Q::BoolPrefix { query, boost, .. } => (*query, *boost) = (word.to_string(), 1.0),
-                _ => {}
+            let mut one = form.clone();
+            if let Q::Match { query, .. } | Q::BoolPrefix { query, .. } = &mut one {
+                *query = word.to_string();
             }
             one
         };
-        let mut words: Vec<Q> = query.split_whitespace().map(one).collect();
-        if let Q::BoolPrefix { field, query, .. } = q {
-            let list: Vec<&str> = query.split_whitespace().collect();
-            let whole = |w: &&str| Q::Term {
-                field: field.clone(),
-                value: serde_json::Value::String(w.to_string()),
-                boost: 1.0,
-            };
-            let start = words.pop();
-            words = list
-                .iter()
-                .take(list.len().saturating_sub(1))
-                .map(whole)
-                .chain(start)
-                .collect();
-        }
+        let words: Vec<Q> = match (q, list.split_last()) {
+            (Q::BoolPrefix { field, .. }, Some((last, before))) => {
+                let whole = |w: &&str| Q::Term {
+                    field: field.clone(),
+                    value: serde_json::Value::String(w.to_string()),
+                    boost: 1.0,
+                };
+                before.iter().map(whole).chain(std::iter::once(one(last))).collect()
+            }
+            _ => list.iter().map(|w| one(w)).collect(),
+        };
         if words.is_empty() {
-            return Some(Q::MatchNone);
+            return Ok(Some(Q::MatchNone));
         }
         let (must, should) = if *and { (words, vec![]) } else { (vec![], words) };
-        Some(Q::Bool {
+        Ok(Some(Q::Bool {
             must,
             filter: vec![],
             should,
             must_not: vec![],
             msm: msm.clone(),
             boost: *boost,
-        })
+        }))
     }
 
     /// What a query on a `sparse_vector` field stands for, and a full-text query when its text gives a token graph; `None` when it does not, and the
@@ -639,7 +647,7 @@ impl ShardCtx<'_> {
             return Ok(None);
         };
         if !f.ty.is_text() {
-            return Ok(self.words_of_keyword(f, q));
+            return self.words_of_keyword(f, q);
         }
         let an = match q {
             Q::MatchPhrase { .. } | Q::MatchPhrasePrefix { .. } => self.phrase_analyzer(f, analyzer)?,

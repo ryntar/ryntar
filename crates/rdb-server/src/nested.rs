@@ -725,7 +725,21 @@ impl<'a> ShardCtx<'a> {
             return Ok(out);
         };
         let scored = need && n.mode != ScoreMode::None;
-        let res = t.ctx.eval(&n.query, &t.st, scored)?;
+        let res = match n.query.has_script() {
+            // (a script runs on the objects of the documents that count, not on those of others or of deleted ones)
+            true => {
+                let mut all = RoaringBitmap::new();
+                all.insert_range(0..st.seg.rows);
+                if let Some(gone) = &st.deletes {
+                    all -= &**gone;
+                }
+                let all = crate::scorefn::only_among(st, all);
+                let objs = t.join.iter().enumerate().filter(|(_, row)| all.contains(**row));
+                let objs = RoaringBitmap::from_sorted_iter(objs.map(|(i, _)| i as u32)).unwrap_or_default();
+                crate::scorefn::among(&t.st, &objs, || t.ctx.eval(&n.query, &t.st, scored))?
+            }
+            false => t.ctx.eval(&n.query, &t.st, scored)?,
+        };
         let child_scores = res.scores.as_deref().filter(|_| scored);
         // objects arrive in row order, those of one parent together
         let mut it = res.docs.iter().peekable();
@@ -945,6 +959,21 @@ pub(crate) fn identity(ctx: &ShardCtx<'_>, st: &SegState, row: u32) -> EsResult<
     Ok((id, nested))
 }
 
+/// [`crate::scorefn::among`] at any level: of nested objects also the documents they are in count, so that a script on
+/// objects further down sees none of other documents.
+pub(crate) fn among<T>(ctx: &ShardCtx<'_>, st: &SegState, rows: &RoaringBitmap, f: impl FnOnce() -> T) -> T {
+    let root = ctx.scope_path().and_then(|_| ctx.root_seg(st));
+    let table = root.and_then(|r| Some((r, r.seg.nested.iter().find(|t| Arc::ptr_eq(&t.seg, &st.seg))?)));
+    let Some((root, t)) = table else {
+        return crate::scorefn::among(st, rows, f);
+    };
+    let docs: RoaringBitmap = rows
+        .iter()
+        .filter_map(|o| t.dir.root.get(o as usize).copied())
+        .collect();
+    crate::scorefn::among(root, &docs, || crate::scorefn::among(st, rows, f))
+}
+
 /// `inner_hits` of a hit — row `row` of a segment of `ctx`: for every nested query with a definition, the
 /// objects of the hit that match its inner query.
 #[cold]
@@ -970,7 +999,9 @@ pub(crate) fn inner_hits(
             continue;
         };
         let key = (Arc::as_ptr(n) as usize, Arc::as_ptr(&t.st.seg) as usize);
-        let cached = cache.borrow().get(&key).cloned();
+        // (a script runs on the objects of this hit: the others may be of documents that are not to be seen)
+        let scripted = ih.req.query.has_script();
+        let cached = cache.borrow().get(&key).filter(|_| !scripted).cloned();
         let inner = match cached {
             Some(r) => r,
             None => {
@@ -978,7 +1009,7 @@ pub(crate) fn inner_hits(
                 crate::memgov::check_room(t.st.seg.rows as usize * 5, "<inner_hits>")?;
                 // a constant-score inner query on the clause executor: only the objects of the hits are read
                 let mut r = None;
-                if t.ctx.new_exec && crate::exec::scope_const(&t.ctx, &ih.req.query) {
+                if t.ctx.new_exec && !scripted && crate::exec::scope_const(&t.ctx, &ih.req.query) {
                     let c = crate::exec::compile(&t.ctx, &ih.req.query, &t.st, true)?;
                     if c.const_score().is_some() {
                         #[cfg(test)]
@@ -988,10 +1019,17 @@ pub(crate) fn inner_hits(
                 }
                 let r = match r {
                     Some(r) => r,
+                    None if scripted => {
+                        let one = RoaringBitmap::from_iter([row]);
+                        let found = || t.ctx.eval(&ih.req.query, &t.st, true);
+                        Inner::Res(among(ctx, st, &one, found)?)
+                    }
                     None => Inner::Res(t.ctx.eval(&ih.req.query, &t.st, true)?),
                 };
                 let r = Arc::new(r);
-                cache.borrow_mut().insert(key, r.clone());
+                if !scripted {
+                    cache.borrow_mut().insert(key, r.clone());
+                }
                 r
             }
         };
@@ -1490,7 +1528,7 @@ pub(crate) fn group_fields(
                 if let Some(x) = o.get(path) {
                     out.push(x);
                 }
-                for (i, _) in path.match_indices('.') {
+                for i in crate::util::dots(path, o) {
                     if let Some(x) = o.get(&path[..i]) {
                         holders_at(x, &path[i + 1..], out);
                     }

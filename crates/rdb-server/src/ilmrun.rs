@@ -178,6 +178,13 @@ fn setting_str(i: &Index, key: &str) -> Option<String> {
     })
 }
 
+/// The policy an index is under: none where the lifecycle of its data stream goes before it (`prefer_ilm: false`).
+/// Everything that acts by a policy or tells of it asks here.
+fn policy_of(srv: &Server, i: &Index) -> Option<String> {
+    let policy = setting_str(i, "index.lifecycle.name")?;
+    (!crate::dslife::manages(srv, i)).then_some(policy)
+}
+
 fn flag(i: &Index, key: &str) -> bool {
     setting_str(i, key).as_deref() == Some("true")
 }
@@ -592,7 +599,7 @@ fn keep(srv: &Server, i: &Index, seen: Option<&J>, st: Map<String, J>) -> EsResu
 /// Moves one index on until a step has changed something: `true` then, and it goes on from the state kept. What a step
 /// takes for itself, such as the definition of the next phase, may be refused until then ([`crate::memgov::job`]).
 fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
-    let Some(policy) = setting_str(i, "index.lifecycle.name") else {
+    let Some(policy) = policy_of(srv, i) else {
         return Ok(false);
     };
     let seen = srv.meta_doc(STATE, &i.name);
@@ -782,7 +789,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             if srv.cat().indices.get(&i.name).is_none_or(|now| now.uuid != i.uuid) {
                 continue;
             }
-            let Some(policy) = setting_str(&i, "index.lifecycle.name") else {
+            let Some(policy) = policy_of(&srv, &i) else {
                 continue;
             };
             let fresh = states.get(&i.name).is_none_or(|s| {
@@ -834,7 +841,7 @@ pub fn explain(srv: &Server, target: &str, only_managed: bool, only_errors: bool
     let states = srv.meta(STATE);
     let mut out = Map::new();
     for i in indices {
-        let Some(policy) = setting_str(&i, "index.lifecycle.name") else {
+        let Some(policy) = policy_of(srv, &i) else {
             if !only_managed && !only_errors {
                 out.insert(i.name.clone(), json!({"index": i.name, "managed": false}));
             }

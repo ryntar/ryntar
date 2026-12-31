@@ -301,7 +301,7 @@ fn visit<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) -> bool {
                 out.push(x);
                 said = true;
             }
-            for (i, _) in path.match_indices('.') {
+            for i in crate::util::dots(path, o) {
                 if let Some(x) = o.get(&path[..i]) {
                     said |= visit(x, &path[i + 1..], out);
                 }

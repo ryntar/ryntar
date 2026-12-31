@@ -1372,7 +1372,10 @@ impl Pipe {
 pub fn in_time(srv: &Server, target: &str, body: &J) -> EsResult<J> {
     /// As long as the default `request_timeout` of `_sql`.
     const MOST: std::time::Duration = std::time::Duration::from_secs(90);
-    crate::util::finished_by(std::time::Instant::now() + MOST, || search(srv, target, body)).unwrap_or_else(|| {
+    let end = std::time::Instant::now() + MOST;
+    // (its searches have the same end: a shard whose request has none looks at no clock)
+    let done = crate::util::finished_by(end, || crate::search::until(end, || search(srv, target, body)));
+    done.filter(|_| std::time::Instant::now() < end).unwrap_or_else(|| {
         let reason = format!("the functions of the query took longer than [{}s]", MOST.as_secs());
         Err(EsError::new(429, "timeout_exception", reason))
     })

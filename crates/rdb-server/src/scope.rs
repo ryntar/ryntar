@@ -127,6 +127,8 @@ pub(crate) enum Names {
     One,
     /// Indices only (their deletion).
     Indices,
+    /// Indices and data streams by their own names (their aliases are changed).
+    Own,
     Aliases,
     Streams,
 }
@@ -250,8 +252,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
-        [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Any), (2, Aliases)]),
-        [_, "_alias" | "_aliases", _] => Path(&[(0, Any), (2, One)]),
+        [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Own), (2, Aliases)]),
+        [_, "_alias" | "_aliases", _] => Path(&[(0, Own), (2, One)]),
         _ => return None,
     })
 }
@@ -520,7 +522,7 @@ fn expand(
             }
             continue;
         }
-        if matches!(names, Names::Any | Names::Listed | Names::Indices) {
+        if matches!(names, Names::Any | Names::Listed | Names::Indices | Names::Own) {
             for n in cat.indices_like(part, &o).filter(|n| ok(n)) {
                 add(n, &mut out);
             }
@@ -530,7 +532,7 @@ fn expand(
                 add(n, &mut out);
             }
         }
-        if matches!(names, Names::Any | Names::Listed | Names::Streams) {
+        if matches!(names, Names::Any | Names::Listed | Names::Streams | Names::Own) {
             for (n, _) in cat.streams_like(part, &o).filter(|(n, _)| ok(n)) {
                 add(n, &mut out);
             }
@@ -624,10 +626,43 @@ fn hidden_behind(srv: &Server, cred: &Caller, need: Role, name: &str) -> Vec<Str
 /// filter of an alias: they would show the words of the documents it hides. `filtered`: the filter of a point in time.
 /// (The completion suggester finds documents and obeys the filter.)
 pub(crate) fn check_suggest(srv: &Server, target: &str, suggest: &J, filtered: bool) -> EsResult<()> {
-    let Some(cred) = limited() else { return Ok(()) };
-    if crate::suggest::split_by_shard(suggest).0.is_none() {
+    match limited() {
+        Some(_) if crate::suggest::split_by_shard(suggest).0.is_some() => behind_a_filter(srv, target, filtered),
+        _ => Ok(()),
+    }
+}
+
+/// The same for the aggregations that show or count the terms of documents which the search does not find: `terms` with
+/// buckets of no document, and `significant_terms` with its background.
+pub(crate) fn check_aggs(srv: &Server, target: &str, body: &J, filtered: bool) -> EsResult<()> {
+    fn looks_past(aggs: &J, depth: usize) -> bool {
+        // (one that is deeper is refused where it is read)
+        let Some(named) = aggs.as_object().filter(|_| depth < 200) else {
+            return false;
+        };
+        named
+            .values()
+            .filter_map(J::as_object)
+            .flatten()
+            .any(|(kind, x)| match kind.as_str() {
+                "aggs" | "aggregations" => looks_past(x, depth + 1),
+                "significant_terms" | "significant_text" => true,
+                "terms" | "multi_terms" => x.get("min_doc_count").is_some_and(|n| match n {
+                    J::String(n) => n.trim().parse::<f64>().is_ok_and(|n| n < 1.0),
+                    n => n.as_f64().is_some_and(|n| n < 1.0),
+                }),
+                _ => false,
+            })
+    }
+    if limited().is_none() || !["aggs", "aggregations"].iter().any(|k| looks_past(&body[*k], 0)) {
         return Ok(());
     }
+    behind_a_filter(srv, target, filtered)
+}
+
+/// Refuses a caller who reaches an index of `target` only through a filter.
+fn behind_a_filter(srv: &Server, target: &str, filtered: bool) -> EsResult<()> {
+    let Some(cred) = limited() else { return Ok(()) };
     let asked: Vec<&str> = target.split(',').collect();
     let named = |a: &str| asked.iter().any(|p| matches!(*p, "" | "_all") || util::named(p, a));
     let aliases: Vec<String> = srv.cat().aliases.keys().filter(|a| named(a)).cloned().collect();
@@ -916,13 +951,13 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
                     let mut of: Vec<String> = Vec::new();
                     for e in ["index", "indices"].iter().filter_map(|k| p.get(*k)).flat_map(strings) {
                         let cat = srv.cat();
-                        let e = expand(&cat, cred, need, act, &e, Names::Any, false)?;
+                        let e = expand(&cat, cred, need, act, &e, Names::Own, false)?;
                         of.extend(cat.resolve(&e, true).into_iter().flatten().map(|i| i.name.clone()));
                     }
                     for (k, v) in p.as_object_mut().into_iter().flatten() {
                         let names = match k.as_str() {
                             "index" | "indices" if kind == "remove_index" => Names::Indices,
-                            "index" | "indices" => Names::Any,
+                            "index" | "indices" => Names::Own,
                             "alias" | "aliases" if adds => Names::One,
                             "alias" | "aliases" => Names::Aliases,
                             _ => continue,
@@ -1238,6 +1273,70 @@ mod tests {
             3,
             "{i}"
         );
+    }
+
+    /// What an alias hides is reached neither by another alias over it nor by the terms of the index behind it.
+    #[test]
+    fn a_filtered_alias_is_no_way_to_what_it_hides() {
+        let s = seeded();
+        let m = cred(Credential::new("m", "x", Role::None).on(Role::Admin, ["open*"]));
+        let act = r#"{"actions":[{"add":{"index":"openalias","alias":"openall"}}]}"#;
+        for (line, body) in [
+            ("PUT /openalias/_alias/openall", ""),
+            ("DELETE /openalias/_alias/openalias", ""),
+            ("POST /_aliases", act),
+        ] {
+            assert_eq!(call(&s, m, line, body).0, 400, "{line}");
+        }
+        let r = reader();
+        for a in [
+            r#"{"terms":{"field":"k","min_doc_count":0}}"#,
+            r#"{"terms":{"field":"k","min_doc_count":"0"}}"#,
+            r#"{"significant_terms":{"field":"k"}}"#,
+        ] {
+            refused(&s, r, "POST /openalias/_search", &format!(r#"{{"aggs":{{"a":{a}}}}}"#));
+            let below = format!(r#"{{"aggs":{{"f":{{"filter":{{"match_all":{{}}}},"aggs":{{"a":{a}}}}}}}}}"#);
+            refused(&s, r, "POST /openalias/_search", &below);
+            good(&s, r, "POST /open1/_search", &format!(r#"{{"aggs":{{"a":{a}}}}}"#));
+        }
+        let terms = r#"{"aggs":{"a":{"terms":{"field":"k"}}}}"#;
+        good(&s, r, "POST /openalias/_search", terms);
+    }
+
+    /// A script that ends with an error at what the alias hides tells whether it ran there.
+    #[test]
+    fn scripts_on_nested_objects_see_only_what_an_alias_shows() {
+        let (s, r) = (seeded(), reader());
+        let m = r#"{"settings":{"number_of_shards":1},"mappings":{"properties":{"k":{"type":"keyword"},"o":{"type":"nested","properties":{"v":{"type":"long"}}}}}}"#;
+        good(&s, None, "PUT /objs", m);
+        for (i, k, v) in [(1, "hidden", 77), (2, "shown", 1), (3, "gone", 77)] {
+            let doc = format!(r#"{{"k":"{k}","o":[{{"v":{v}}},{{"v":2}}]}}"#);
+            good(&s, None, &format!("PUT /objs/_doc/{i}?refresh=true"), &doc);
+        }
+        good(&s, None, "DELETE /objs/_doc/3?refresh=true", "");
+        let a = r#"{"actions":[{"add":{"index":"objs","alias":"openobjs","filter":{"term":{"k":"shown"}}}}]}"#;
+        good(&s, None, "POST /_aliases", a);
+        let q = r#"{"script":{"script":"if (doc['o.v'].value == 77) { throw new Exception('seen') } return true"}}"#;
+        let sort = format!(r#""sort":[{{"o.v":{{"nested":{{"path":"o","filter":{q}}}}}}}]"#);
+        let below = format!(r#""n":{{"nested":{{"path":"o"}},"aggs":{{"f":{{"filter":{q}}}}}}}"#);
+        for body in [
+            format!(r#"{{"query":{{"nested":{{"path":"o","query":{q}}}}}}}"#),
+            format!(r#"{{"query":{{"nested":{{"path":"o","query":{q},"inner_hits":{{}}}}}}}}"#),
+            format!("{{{sort}}}"),
+            format!(r#"{{{sort},"track_scores":true,"collapse":{{"field":"k"}}}}"#),
+            format!(r#"{{"aggs":{{{below}}}}}"#),
+            format!(r#"{{"aggs":{{{below},"g":{{"global":{{}}}}}}}}"#),
+            format!(r#"{{"aggs":{{"g":{{"global":{{}},"aggs":{{{below}}}}}}}}}"#),
+        ] {
+            let (st, v) = call(&s, r, "POST /openobjs/_search", &body);
+            assert_eq!(st, 200, "{body}");
+            assert_eq!(v["hits"]["total"]["value"], 1, "{body}");
+            for n in ["/aggregations/n/f/doc_count", "/aggregations/g/n/f/doc_count"] {
+                assert!(v.pointer(n).is_none_or(|n| *n == 2), "{body}: {v}");
+            }
+        }
+        let found = format!(r#"{{"query":{{"nested":{{"path":"o","query":{q}}}}}}}"#);
+        assert_eq!(call(&s, None, "POST /objs/_search", &found).0, 400);
     }
 
     /// Nothing of `secret` that the alias does not show is in any answer to a reader of `open*`, whatever way it asks.

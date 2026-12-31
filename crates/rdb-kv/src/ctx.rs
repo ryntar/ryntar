@@ -124,6 +124,9 @@ pub struct Ctx<'a> {
     pub loading: bool,
     /// The keys it removes are in another shard now, see [`crate::Opts::leaves`].
     pub leaves: bool,
+    /// The keys of a snapshot are put in place of all others, see [`crate::Opts::over_limit`]: they may be of an older
+    /// version.
+    pub restores: bool,
     /// A record of the primary is applied, see `fed`.
     pub fed: bool,
     /// Inside `EXEC`, or not allowed to wait: blocking commands answer at once.
@@ -175,6 +178,7 @@ impl<'a> Ctx<'a> {
             now,
             loading: false,
             fed: false,
+            restores: false,
             no_block: true,
             would_block: false,
             client: 0,

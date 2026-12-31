@@ -1,4 +1,11 @@
 {{- include "ryntar.alone" . }}
+{{- with lookup "apps/v1" "StatefulSet" .Release.Namespace (printf "%s-master" .Release.Name) }}
+{{- $now := int .spec.replicas }}
+{{- $new := int $.Values.master.replicas }}
+{{- if and (gt $now 0) (ne $now $new) }}
+{{- fail (printf "master.replicas: this release has %d masters; the voters of a cluster cannot be changed to %d while it runs, two halves of them could lead at once." $now $new) }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-master, labels: {app: ryntar, role: master}}

@@ -129,17 +129,30 @@ impl<T> std::ops::Deref for Trimmed<T> {
     }
 }
 
-impl<T> Trimmed<T> {
+impl<T: Copy> Trimmed<T> {
     fn remove(&mut self, k: usize) {
-        if k > 0 {
+        // (what is fewer moves: those behind it, or those before it)
+        if k > self.len() / 2 {
             self.v.remove(self.from + k);
             return;
         }
+        self.v.copy_within(self.from..self.from + k, self.from + 1);
         self.from += 1;
         if self.from > self.v.len() / 2 {
             self.v.drain(..self.from);
             self.from = 0;
         }
+    }
+
+    /// Takes those at `out` out, which are in order.
+    fn remove_all(&mut self, out: &[usize]) {
+        let (from, mut i, mut next) = (self.from, 0, out.iter().peekable());
+        self.v.retain(|_| {
+            let at = i;
+            i += 1;
+            at >= from && next.next_if(|k| from + **k == at).is_none()
+        });
+        self.from = 0;
     }
 
     /// Takes the first `n` out.
@@ -597,6 +610,47 @@ impl Log {
         true
     }
 
+    /// Removes these entries, which are in order; `each` is told of those that were there. Those in one file go at once: to
+    /// take one out moves the places of the others.
+    pub fn remove_all(&mut self, ids: &[Sid], mut each: impl FnMut(Sid)) {
+        let mut at = 0;
+        while let Some(id) = ids.get(at) {
+            let Some((s, k)) = self.seg_of(id) else {
+                if self.remove(id) {
+                    each(*id);
+                }
+                at += 1;
+                continue;
+            };
+            let mut out = vec![k];
+            each(*id);
+            at += 1;
+            let of = &self.cold[s].ids;
+            let last = of.last().copied();
+            while let Some(id) = ids.get(at).filter(|i| last.is_some_and(|l| **i <= l)) {
+                if let Ok(k) = of.binary_search(id) {
+                    out.push(k);
+                    each(*id);
+                }
+                at += 1;
+            }
+            let seg = Arc::make_mut(&mut self.cold[s]);
+            if let [k] = out[..] {
+                seg.ids.remove(k);
+                seg.at.remove(k);
+                seg.len.remove(k);
+            } else {
+                seg.ids.remove_all(&out);
+                seg.at.remove_all(&out);
+                seg.len.remove_all(&out);
+            }
+            if seg.ids.is_empty() {
+                self.cold.remove(s);
+            }
+            self.cold_len -= out.len();
+        }
+    }
+
     /// Removes every entry up to `last`: whole files and blocks at once.
     pub fn cut(&mut self, last: Sid) {
         let done = |ids: &[Sid]| ids.last().is_some_and(|l| *l <= last);
@@ -844,6 +898,43 @@ mod tests {
             let want: usize = l.hot.iter().rev().skip(1).map(|b| b.mem()).sum();
             assert_eq!(l.hot_mem, want, "{i}");
         }
+    }
+
+    /// Entries taken out together, of files and of memory, are those that are gone.
+    #[test]
+    fn many_go_at_once() {
+        let dir = std::env::temp_dir().join(format!("kv-many-{}", std::process::id()));
+        let sp = Spill::new(Some(dir.clone()), 60_000).unwrap();
+        let mut l = Log::default();
+        for i in 1..=20_000u64 {
+            l.insert(Sid::new(i, 0), f(i));
+            if i <= 12_000 {
+                l.spill(&sp);
+            }
+        }
+        let mut left: rdb_common::btree::BTreeSet<u64> = (1..=20_000).collect();
+        for step in [7, 2, 3, 5000, 1] {
+            let ids: Vec<Sid> = (1..=20_100).step_by(step).map(|i| Sid::new(i, 0)).collect();
+            let mut told = Vec::new();
+            l.remove_all(&ids, |i| told.push(i));
+            let gone: Vec<Sid> = ids.iter().copied().filter(|i| left.remove(&i.ms)).collect();
+            assert_eq!(told, gone, "{step}");
+            assert!(l.ids(..).map(|i| i.ms).eq(left.iter().copied()), "{step}");
+            assert_eq!(l.len(), left.len());
+            for i in left.iter().step_by(997) {
+                assert_eq!(l.get(&Sid::new(*i, 0)).unwrap(), &*f(*i).into_raw(), "{step}: {i}");
+            }
+        }
+        // (one by one, from either end)
+        let mut t = Trimmed::from((0..100).collect::<Vec<u32>>());
+        let mut want: Vec<u32> = (0..100).collect();
+        for k in [3, 0, 90, 1, 40, 60, 2, 0, 0, 90] {
+            t.remove(k);
+            want.remove(k);
+            assert_eq!(*t, *want);
+        }
+        drop(l);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

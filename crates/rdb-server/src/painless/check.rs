@@ -973,6 +973,9 @@ impl Checker<'_> {
 
     fn any(&mut self, e: &E, want: Want) -> R<Got> {
         let at = e.at;
+        if super::stack_low() {
+            return Err(Fault::illegal("the script is nested too deeply", at));
+        }
         let t = self.t;
         let int = t.of_prim(Prim::Int);
         let bool = t.of_prim(Prim::Bool);
@@ -1060,7 +1063,11 @@ impl Checker<'_> {
                 let ty = self
                     .named_type(name)
                     .ok_or_else(|| Fault::illegal(format!("Not a type [{name}]."), at))?;
-                let ty = Ty(ty.0, ty.1 + sizes.len().min(200) as u8);
+                // (as many as Java has)
+                if sizes.len() + ty.1 as usize > u8::MAX as usize {
+                    return Err(Fault::illegal("an array has at most [255] dimensions", at));
+                }
+                let ty = Ty(ty.0, ty.1 + sizes.len() as u8);
                 let sizes = sizes
                     .iter()
                     .map(|e| {

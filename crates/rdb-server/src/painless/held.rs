@@ -79,6 +79,8 @@ impl<T: Holds> Shared<T> {
     pub fn new(of: T) -> Self {
         #[cfg(test)]
         ALIVE.set(ALIVE.get() + 1);
+        // (here for all there are, whoever makes one: an empty one takes as much. The next look at the limit sees it)
+        super::made(std::mem::size_of::<Held<T>>());
         Shared(Rc::new(Held {
             cell: RefCell::new(of),
             kind: Cell::default(),

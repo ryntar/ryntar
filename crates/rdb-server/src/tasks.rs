@@ -1,6 +1,6 @@
 //! The tasks API: `GET /_tasks`, `GET /_tasks/{id}`, for the operations this server runs in the background
 //! (`_forcemerge?wait_for_completion=false`). A task belongs to the node that started it; the results of
-//! finished tasks are kept in memory (the last [`KEPT`]) and do not survive a restart.
+//! finished tasks are kept in memory (the last [`KEPT`], and no more than fit into the room of kept answers) and do not survive a restart.
 use crate::api::{ok, Server};
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
@@ -56,6 +56,8 @@ pub fn spawn(
             format!("rejected execution of [{action}]: {MOST} tasks are running"),
         ));
     }
+    // (kept with the task, and names of indices come from the request)
+    let description = crate::util::shortened_to(&description, 4096).into_owned();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     crate::memgov::commit();
     lock()?.insert(
@@ -81,14 +83,7 @@ pub fn spawn(
             if let Some(t) = tasks.get_mut(&id) {
                 t.state = State::Done(result, t.started.elapsed().as_nanos() as u64);
             }
-            let finished: Vec<u64> = tasks
-                .iter()
-                .filter(|(_, t)| matches!(t.state, State::Done(..)))
-                .map(|(id, _)| *id)
-                .collect();
-            for old in finished.iter().take(finished.len().saturating_sub(KEPT)) {
-                tasks.remove(old);
-            }
+            forget_old(&mut tasks, KEPT, crate::asyncs::most_kept());
         }
     };
     if let Err(e) = rdb_common::thread::Builder::new().name(format!("task-{id}")).spawn(run) {
@@ -100,6 +95,23 @@ pub fn spawn(
         ));
     }
     Ok(format!("{}:{id}", srv.node_name_of_ids()))
+}
+
+/// Keeps the newest finished tasks: `count` of them at most, with `bytes` of answers; the last one stays in any case.
+fn forget_old(tasks: &mut BTreeMap<u64, Task>, count: usize, bytes: usize) {
+    let (mut n, mut size, mut old) = (0, 0usize, Vec::new());
+    for (id, t) in tasks.iter().rev() {
+        if let State::Done(Ok(v) | Err(v), _) = &t.state {
+            n += 1;
+            size = size.saturating_add(t.description.len() + crate::util::json_heap(v));
+            if n > 1 && (n > count || size > bytes) {
+                old.push(*id);
+            }
+        }
+    }
+    for id in old {
+        tasks.remove(&id);
+    }
 }
 
 /// Tells who asks for the task of this thread how far it is; nothing where the client waits for the answer.
@@ -265,6 +277,28 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_answers_go_when_they_take_too_much_room() {
+        let task = |state| Task {
+            action: "a",
+            description: String::new(),
+            start_ms: 0,
+            started: Instant::now(),
+            state,
+        };
+        let done = || task(State::Done(Ok(json!("x".repeat(1000))), 1));
+        let mut t = BTreeMap::new();
+        t.insert(0, task(State::Running(None)));
+        (1..=5).for_each(|i| drop(t.insert(i, done())));
+        let left = |t: &BTreeMap<u64, Task>| t.keys().copied().collect::<Vec<_>>();
+        forget_old(&mut t, 4, usize::MAX);
+        assert_eq!(left(&t), [0, 2, 3, 4, 5]);
+        forget_old(&mut t, 4, 2500);
+        assert_eq!(left(&t), [0, 4, 5]);
+        forget_old(&mut t, 4, 10);
+        assert_eq!(left(&t), [0, 5]);
+    }
 
     #[test]
     fn a_task_runs_and_keeps_its_result() {

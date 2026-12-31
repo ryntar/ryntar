@@ -265,7 +265,7 @@ pub fn shard_random_seed(ctx: &ShardCtx<'_>) -> i32 {
 
 /// The type of an aggregation as Elasticsearch names it in its messages, and whether it can be sampled
 /// (`AggregationBuilder.supportsSampling`).
-fn sampling_type(d: &AggDef) -> (&'static str, bool) {
+pub(super) fn sampling_type(d: &AggDef) -> (&'static str, bool) {
     match &d.kind {
         Kind::Metric { .. }
         | Kind::Terms { .. }

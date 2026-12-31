@@ -667,7 +667,11 @@ impl V {
             V::F32(x) => Key::F32(if x.is_nan() { f32::NAN } else { *x }.to_bits()),
             V::Big(u) => Key::Big(*u),
             V::Num(x) => Key::Num(if x.is_nan() { f64::NAN } else { *x }.to_bits()),
-            V::Str(s) => Key::Str(s.clone()),
+            V::Str(s) => {
+                // (its hash is of the whole text, and one text may be in a list a million times)
+                work_checked(1 + s.len() / PIECE)?;
+                Key::Str(s.clone())
+            }
             V::Time(t) => Key::Time(t.clone()),
             V::List(l) => all(&l.borrow())?,
             V::Vals(d) => all(&d.list())?,
@@ -1840,6 +1844,46 @@ impl Updates {
 /// client has no such word: see [`from_client`].)
 pub const STORED: &str = "__stored";
 
+/// In a script of the filter of an alias: it reads the fields of the index, not what the request calls by their names
+/// (`runtime_mappings`), which would let whoever searches say what the filter sees.
+pub const OWN: &str = "__own";
+
+/// `filter`, that of an alias, with [`OWN`] in its scripts.
+pub fn of_the_index(filter: &J) -> J {
+    fn mark(def: &mut J) {
+        if let J::String(s) = def {
+            *def = serde_json::json!({ "source": std::mem::take(s) });
+        }
+        if let Some(o) = def.as_object_mut() {
+            o.insert(OWN.into(), true.into());
+        }
+    }
+    fn walk(v: &mut J) {
+        match v {
+            J::Array(a) => a.iter_mut().for_each(walk),
+            J::Object(o) => {
+                for (k, v) in o {
+                    // (a field may be called `script`: a query of this name has a script of this name in it)
+                    match k.as_str() {
+                        "minimum_should_match_script" => mark(v),
+                        "script" | "script_score" if v.get("script").is_some() => {
+                            mark(&mut v["script"]);
+                            if let Some(q) = v.get_mut("query") {
+                                walk(q);
+                            }
+                        }
+                        _ => walk(v),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut filter = filter.clone();
+    walk(&mut filter);
+    filter
+}
+
 /// Refuses what only [`crate::api::Server::script_def`] says of a script, wherever in the part `v` of a request of a client
 /// one is. (What is a script otherwise is looked at where it is read.)
 pub fn from_client(v: &J) -> EsResult<()> {
@@ -1849,7 +1893,7 @@ pub fn from_client(v: &J) -> EsResult<()> {
                 return Ok(());
             }
             let script = k == "script" || k.ends_with("_script");
-            if script && v.get(STORED).is_some() {
+            if script && (v.get(STORED).is_some() || v.get(OWN).is_some()) {
                 shape(v)?;
             }
             from_client(v)
@@ -1931,7 +1975,7 @@ pub fn shape(def: &J) -> EsResult<()> {
 pub fn shape_in_map(def: &J) -> EsResult<()> {
     const KNOWN: [&str; 7] = ["source", "inline", "id", "stored", "lang", "params", "options"];
     let mut keys = def.as_object().into_iter().flat_map(|o| o.keys());
-    match keys.find(|k| !KNOWN.contains(&k.as_str()) && *k != STORED) {
+    match keys.find(|k| !KNOWN.contains(&k.as_str()) && *k != STORED && *k != OWN) {
         Some(k) => Err(EsError::new(400, "parse_exception", format!("Unsupported field [{k}]"))),
         None => Ok(()),
     }

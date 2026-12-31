@@ -3,7 +3,7 @@
 //! process on a thread that does a part of the same request. `clippy.toml` forbids the functions of the standard library.
 #![allow(clippy::disallowed_methods)]
 use std::thread as t;
-pub use std::thread::{JoinHandle, ScopedJoinHandle};
+pub use std::thread::JoinHandle;
 
 /// The stack of a thread. Only what is used of it takes memory.
 pub const STACK: usize = 8 << 20;
@@ -82,7 +82,7 @@ impl Builder {
         self,
         scope: &'scope t::Scope<'scope, '_>,
         f: impl FnOnce() -> T + Send + 'scope,
-    ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
+    ) -> std::io::Result<t::ScopedJoinHandle<'scope, T>> {
         self.0.spawn_scoped(scope, || {
             let _last = Last::new();
             f()
@@ -90,7 +90,21 @@ impl Builder {
     }
 }
 
-/// `std::thread::spawn` with [`STACK`].
+/// Runs `step`, the work of a thread that has to be there as long as the process, until it returns: after a panic it is
+/// begun again. `ended` is told what the panic said.
+pub fn kept(step: impl Fn(), ended: impl Fn(&str)) {
+    while let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&step)) {
+        let said = p.downcast_ref::<String>().map(String::as_str);
+        ended(
+            said.or_else(|| p.downcast_ref::<&str>().copied())
+                .unwrap_or("no message"),
+        );
+        t::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+/// `std::thread::spawn` with [`STACK`]. It panics where no thread is to be had: work that must not be lost goes through
+/// [`Builder::spawn`].
 pub fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
     Builder::new().spawn(f).expect("failed to spawn thread")
 }
@@ -100,8 +114,33 @@ pub fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinH
 pub struct Scope<'scope, 'env: 'scope>(&'scope t::Scope<'scope, 'env>);
 
 impl<'scope, 'env> Scope<'scope, 'env> {
+    /// Runs `f` on a thread, or where none is to be had, here and now: `f` must not wait for what the caller does next
+    /// (see [`Scope::try_spawn`]).
     pub fn spawn<T: Send + 'scope>(&self, f: impl FnOnce() -> T + Send + 'scope) -> ScopedJoinHandle<'scope, T> {
-        self.spawn_as(Builder::new(), f)
+        let job = std::sync::Arc::new(crate::sync::Mutex::new(Some(f)));
+        let take = |j: &crate::sync::Mutex<Option<_>>| j.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let there = job.clone();
+        let work = move || {
+            let f = take(&there);
+            drop(there);
+            f.map(|f| f())
+        };
+        match Builder::new().spawn_scoped(self.0, work) {
+            Ok(h) => ScopedJoinHandle(At::Thread(h)),
+            Err(_) => {
+                let here = std::panic::AssertUnwindSafe(|| take(&job).map(|f| f()));
+                ScopedJoinHandle(At::Here(std::panic::catch_unwind(here)))
+            }
+        }
+    }
+
+    /// `spawn` that tells where no thread is to be had.
+    pub fn try_spawn<T: Send + 'scope>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'scope,
+    ) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
+        let h = Builder::new().spawn_scoped(self.0, || Some(f()))?;
+        Ok(ScopedJoinHandle(At::Thread(h)))
     }
 
     /// `spawn` of a thread with a name.
@@ -110,7 +149,35 @@ impl<'scope, 'env> Scope<'scope, 'env> {
         b: Builder,
         f: impl FnOnce() -> T + Send + 'scope,
     ) -> ScopedJoinHandle<'scope, T> {
-        b.spawn_scoped(self.0, f).expect("failed to spawn thread")
+        let h = b.spawn_scoped(self.0, || Some(f())).expect("failed to spawn thread");
+        ScopedJoinHandle(At::Thread(h))
+    }
+}
+
+/// Where a job of a scope runs, or ran; `None`: it had been taken.
+enum At<'scope, T> {
+    Thread(t::ScopedJoinHandle<'scope, Option<T>>),
+    Here(t::Result<Option<T>>),
+}
+
+/// `std::thread::ScopedJoinHandle` of a thread, or the result of what ran without one.
+pub struct ScopedJoinHandle<'scope, T>(At<'scope, T>);
+
+impl<T> ScopedJoinHandle<'_, T> {
+    pub fn join(self) -> t::Result<T> {
+        let r = match self.0 {
+            At::Thread(h) => h.join(),
+            At::Here(r) => r,
+        };
+        // (each was there to be taken once)
+        r.and_then(|x| x.ok_or_else(|| Box::new("the job was gone") as _))
+    }
+
+    pub fn is_finished(&self) -> bool {
+        match &self.0 {
+            At::Thread(h) => h.is_finished(),
+            At::Here(_) => true,
+        }
     }
 }
 
@@ -138,15 +205,11 @@ pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T +
             let _ = self.0.send(());
         }
     }
-    enum At<'scope, T> {
-        Thread(ScopedJoinHandle<'scope, T>),
-        Here(t::Result<T>),
-    }
     let jobs: Vec<crate::sync::Mutex<Option<I>>> = jobs.into_iter().map(|j| crate::sync::Mutex::new(Some(j))).collect();
     let take = |i: usize| jobs[i].lock().unwrap_or_else(|p| p.into_inner()).take();
     let run = |i: usize| take(i).map(&f);
     let (tx, over) = crate::sync::mpsc::channel();
-    let results: Vec<t::Result<Option<T>>> = scope(|s| {
+    scope(|s| {
         let mut running = 0;
         let mut all = Vec::with_capacity(jobs.len());
         for i in 0..jobs.len() {
@@ -159,14 +222,14 @@ pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T +
                     };
                     if let Ok(h) = Builder::new().spawn_scoped(s.0, work) {
                         running += 1;
-                        all.push(At::Thread(h));
+                        all.push(ScopedJoinHandle(At::Thread(h)));
                         break;
                     }
                     // (the work that was not begun has said that it is over)
                     let _ = over.recv();
                     if running == 0 {
                         let here = std::panic::AssertUnwindSafe(|| run(i));
-                        all.push(At::Here(std::panic::catch_unwind(here)));
+                        all.push(ScopedJoinHandle(At::Here(std::panic::catch_unwind(here))));
                         break;
                     }
                 }
@@ -174,15 +237,8 @@ pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T +
                 running -= 1;
             }
         }
-        let end = |a: At<'_, _>| match a {
-            At::Thread(h) => h.join(),
-            At::Here(r) => r,
-        };
-        all.into_iter().map(end).collect()
-    });
-    // (each was there to be taken once)
-    let whole = |r: t::Result<Option<T>>| r.and_then(|x| x.ok_or_else(|| Box::new("the job was gone") as _));
-    results.into_iter().map(whole).collect()
+        all.into_iter().map(ScopedJoinHandle::join).collect()
+    })
 }
 
 thread_local! {
@@ -347,6 +403,22 @@ mod tests {
             assert!(out.into_iter().map(|r| r.unwrap()).eq(0..12));
             assert!((1..=n.max(1)).contains(&most_of.load(SeqCst)), "{n}");
         }
+    }
+
+    #[test]
+    fn a_thread_that_is_kept_begins_again() {
+        let (n, said) = (AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()));
+        let step = || {
+            let i = n.fetch_add(1, SeqCst);
+            if i < 2 {
+                std::panic::resume_unwind(Box::new(format!("no {i}")));
+            }
+        };
+        kept(step, |why| said.lock().unwrap().push(why.to_string()));
+        assert_eq!(
+            (n.into_inner(), said.into_inner().unwrap()),
+            (3, vec!["no 0".into(), "no 1".into()])
+        );
     }
 
     #[test]

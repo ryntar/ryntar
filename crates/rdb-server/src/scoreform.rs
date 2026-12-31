@@ -837,6 +837,11 @@ impl ShardCtx<'_> {
                         msm,
                         boost,
                     } if !boosted(q) && *boost == 1.0 => {
+                        // (more clauses than there are: nothing is found, which is no part)
+                        let required = !must.is_empty() || !filter.is_empty();
+                        if least(msm.as_ref(), should.len(), required)? > should.len() as i64 {
+                            return Ok(None);
+                        }
                         let bare = filter.is_empty() && must_not.is_empty();
                         if must.is_empty() && bare && !should.is_empty() {
                             match should.as_slice() {
