@@ -715,7 +715,7 @@ fn merge_col(cx: &MergeCx<'_>, col: u32, kind: VxKind) -> EsResult<()> {
         srcs.push(s);
     }
     let mono = map.monotone();
-    let mut w = VxWriter::new(cx.storage, &path, kind)?;
+    let mut w = VxWriter::of_segment(cx.storage, &path, kind)?;
     let mut group = Group::default();
     // (key, source) in (key, source) order: a source keeps the lead while its next key is still the smallest,
     // so runs of keys from one source cost no heap operation, and otherwise one sift (`peek_mut`)
@@ -807,7 +807,7 @@ impl VixPart {
                 pairs_from_col(&c, cx.multi.get(&col).map(|m| &**m), kind, &mut s)?;
             }
         }
-        let mut w = VxWriter::new(cx.storage, &path, kind)?;
+        let mut w = VxWriter::of_segment(cx.storage, &path, kind)?;
         s.finish(&mut w)?;
         w.finish()
     }

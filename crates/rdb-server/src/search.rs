@@ -4438,6 +4438,41 @@ impl std::io::Write for AtMost {
     }
 }
 
+/// [`run_shard`] through the cache of requests. `base`: what the result depends on besides the shard and its version.
+pub fn cached(
+    t: &Target,
+    i: usize,
+    base: &str,
+    (req, specs, k, after): (&SearchReq, &[SortSpec], usize, Option<&Vec<SK>>),
+) -> EsResult<ShardResult> {
+    // (what is cached is reused by later requests: the shard counts on its own, and leaves out nothing for what others found)
+    let run_shard = |t, i, req, specs, k, after| {
+        crate::exec::topk::with_bound(None, || {
+            crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
+        })
+    };
+    let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
+    let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
+    if let Some(b) = hit {
+        if let Ok(mut r) = bincode::deserialize::<ShardResult>(&b) {
+            if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
+                a.attach_defs(spec)?;
+            }
+            return Ok(r);
+        }
+    }
+    let r = run_shard(t, i, req, specs, k, after)?;
+    // (a result too large for the cache is not serialized to its end)
+    let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
+    let mut b = AtMost(Vec::new(), largest);
+    if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
+        if let Ok(mut c) = REQ_CACHE.lock() {
+            c.put(key, b.0);
+        }
+    }
+    Ok(r)
+}
+
 impl ShardExec for Local<'_> {
     fn shards(&self) -> usize {
         self.0.len()
@@ -4451,35 +4486,10 @@ impl ShardExec for Local<'_> {
         after: Option<&Vec<SK>>,
     ) -> EsResult<ShardResult> {
         let t = &self.0[i];
-        let Some(base) = &self.1 else {
-            return run_shard(t, i, req, specs, k, after);
-        };
-        // (what is cached is reused by later requests: the shard counts on its own, and leaves out nothing for what others found)
-        let run_shard = |t, i, req, specs, k, after| {
-            crate::exec::topk::with_bound(None, || {
-                crate::exec::window::with_total(None, || run_shard(t, i, req, specs, k, after))
-            })
-        };
-        let key = format!("{}/{}/{}/{i}/{k}/{base}", t.index.uuid, t.shard, t.snap.version);
-        let hit = REQ_CACHE.lock().ok().and_then(|mut c| c.get(&key));
-        if let Some(b) = hit {
-            if let Ok(mut r) = bincode::deserialize::<ShardResult>(&b) {
-                if let (Some(a), Some(spec)) = (r.aggs.as_mut(), req.aggs.as_ref()) {
-                    a.attach_defs(spec)?;
-                }
-                return Ok(r);
-            }
+        match &self.1 {
+            Some(base) => cached(t, i, base, (req, specs, k, after)),
+            None => run_shard(t, i, req, specs, k, after),
         }
-        let r = run_shard(t, i, req, specs, k, after)?;
-        // (a result too large for the cache is not serialized to its end)
-        let largest = REQ_CACHE.lock().map_or(0, |c| c.largest());
-        let mut b = AtMost(Vec::new(), largest);
-        if !r.timed_out && bincode::serialize_into(&mut b, &r).is_ok() {
-            if let Ok(mut c) = REQ_CACHE.lock() {
-                c.put(key, b.0);
-            }
-        }
-        Ok(r)
     }
     fn fetch(&self, page: &[Cand], req: &SearchReq, specs: &[SortSpec]) -> EsResult<Vec<J>> {
         fetch(self.0, page, req, specs)
@@ -5188,6 +5198,8 @@ fn collapse_inner_hits(
     inner.has_nested = req.has_nested;
     inner.post_filter = req.post_filter.clone();
     inner.runtime = req.runtime.clone();
+    inner.dfs = req.dfs.clone();
+    inner.dfs_stats = req.dfs_stats.clone();
     inner.deadline = req.deadline;
     inner.until = req.until;
     inner.names = req.names.clone();
@@ -5475,10 +5487,18 @@ fn fetch_part(
             };
             match nest {
                 Some(level) => at(level.ctx)?,
-                None => at(&ShardCtx::new(t.index, t.snap, &mapping, true)
-                    .with_names(&found[c.shard_idx])
-                    .with_runtime(&req.runtime)
-                    .with_expanded(&likes[c.shard_idx]))?,
+                None => {
+                    let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true)
+                        .with_names(&found[c.shard_idx])
+                        .with_runtime(&req.runtime)
+                        .with_expanded(&likes[c.shard_idx]);
+                    // (the score is explained by the statistics it was made with)
+                    if let Some(dfs) = &req.dfs {
+                        ctx.stat_segs = dfs.0.get(&t.index.uuid).cloned();
+                    }
+                    ctx.dfs_stats = req.dfs_stats.clone();
+                    at(&ctx)?
+                }
             }
         }
     }

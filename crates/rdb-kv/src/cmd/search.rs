@@ -29,6 +29,8 @@ const MAX_FIELDS: usize = 1024;
 const MAX_TEXT_FIELDS: usize = 128;
 /// Each key that is written is compared with all of them.
 const MAX_PREFIXES: usize = 1024;
+/// The indexes there may be: a key that is written is compared with the prefixes of each.
+const MAX_INDEXES: usize = 1024;
 const MAX_STOPWORDS: usize = 1 << 16;
 /// The `FILTER`s of one `FT.SEARCH`: each goes through what the ones before it left.
 const MAX_FILTERS: usize = 1024;
@@ -3171,6 +3173,11 @@ pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
         .contains_key(&name)
     {
         return Reply::err("Index already exists");
+    }
+    // (what was taken before is taken again when it is read from the disk or from the primary)
+    let there = c.kv.ft.lock().unwrap_or_else(|p| p.into_inner()).idx.len();
+    if there >= MAX_INDEXES && !c.loading {
+        return Reply::err(format!("There may be no more than {MAX_INDEXES} indexes"));
     }
     let ix = match parse_create(&name, &a[2..]) {
         Ok(i) if i.prefixes.len() > MAX_PREFIXES => {

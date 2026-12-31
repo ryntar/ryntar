@@ -427,6 +427,18 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
     };
     {
         let mut all = jobs();
+        /// The most that are kept at once, however small they are: each that ends looks at all of them.
+        const MOST: usize = 20_000;
+        if all.len() >= MOST {
+            return Err(EsError::new(
+                429,
+                "circuit_breaking_exception",
+                format!(
+                    "[async_search] {MOST} searches are kept on this node, no more may be: delete those that are not \
+                     needed, or keep them for a shorter time"
+                ),
+            ));
+        }
         let (kept, most) = (kept_by(&all), most_kept());
         if kept > most {
             return Err(EsError::new(

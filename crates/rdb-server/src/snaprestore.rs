@@ -1596,14 +1596,19 @@ fn restore_kv(srv: &Server, st: &Store, g: &J, keys: &[crate::snapshot::TempFile
 }
 
 /// Loads the keys of these objects into a kv module, in the place of its own.
-/// The CRC-32 of each, where it is known, is that of what was read here.
+/// The CRC-32 of each, where it is known, is that of what was read here. `only_look`: nothing is loaded, only whether all
+/// could be.
 pub(crate) fn load_kv(
     st: &Store,
     kv: &rdb_common::sync::Arc<rdb_kv::Kv>,
     names: &[(&str, Option<u32>)],
+    only_look: bool,
 ) -> EsResult<()> {
     let names: Vec<(&str, Option<u64>, Option<u32>)> = names.iter().map(|(n, crc)| (*n, None, *crc)).collect();
     let files = fetch_kv(st, kv, &names)?;
+    if only_look {
+        return crate::memgov::apart(|| kv.may_restore(&paths_of(&files))).map_err(keys_unread);
+    }
     crate::memgov::apart(|| kv.restore(&paths_of(&files))).map_err(keys_unread)?;
     Ok(())
 }

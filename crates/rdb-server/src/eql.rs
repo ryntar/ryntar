@@ -767,6 +767,8 @@ impl Ex {
 struct Field {
     /// the field its exact values are read from; none for a text without a keyword of its own
     exact: Option<String>,
+    /// the indices do not agree on its type, or on where its exact values are
+    mixed: bool,
     ty: Ty,
     date: bool,
 }
@@ -806,11 +808,22 @@ fn fields_of(srv: &Server, target: &str) -> EsResult<crate::btree::BTreeMap<Stri
             match out.get_mut(name) {
                 None => {
                     let date = matches!(f.ty, FType::Date { .. });
-                    out.insert(name.clone(), Field { exact, ty, date });
+                    let mixed = false;
+                    out.insert(name.clone(), Field { exact, mixed, ty, date });
                 }
                 // (a text in one index and a keyword in another)
-                Some(Field { exact: e @ None, .. }) => *e = exact,
-                Some(_) => {}
+                Some(there) => {
+                    let numbers = |t: &Ty| matches!(t, Ty::Int | Ty::Dec);
+                    let one_type = there.ty == ty || numbers(&there.ty) && numbers(&ty);
+                    let one_place = there.exact.is_none() || exact.is_none() || there.exact == exact;
+                    there.mixed |= !one_type || !one_place;
+                    if there.ty != ty && one_type {
+                        there.ty = Ty::Dec;
+                    }
+                    if there.exact.is_none() {
+                        there.exact = exact;
+                    }
+                }
             }
         }
     }
@@ -936,6 +949,10 @@ impl Parser {
         let Some(f) = self.fields.get(name) else {
             return Err(self.wrong(at, format!("Unknown column [{name}]")));
         };
+        if f.mixed {
+            let why = format!("Cannot use field [{name}] due to ambiguities being mapped as incompatible types");
+            return Err(self.wrong(at, why));
+        }
         match &f.exact {
             Some(e) => Ok(Ex::Field(e.clone(), 0)),
             None => Err(self.wrong(

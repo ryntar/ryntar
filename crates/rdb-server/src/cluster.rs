@@ -1231,6 +1231,8 @@ pub struct Node {
     /// See [`Node::wait_joined`].
     joined: AtomicBool,
     gc_at: Mutex<HashMap<(String, u32), Instant>>,
+    /// The shards that are published by the clock: since when they wait for it, and whether a thread is at it.
+    refreshed: Mutex<HashMap<(String, u32), (Instant, bool)>>,
     rr: AtomicU64,
     incarnation: String,
 }
@@ -1447,6 +1449,7 @@ impl Node {
             masterless: Mutex::new(None),
             unreferenced: Mutex::default(),
             gc_at: Mutex::new(HashMap::new()),
+            refreshed: Mutex::new(HashMap::new()),
             ctxs: Mutex::new(CtxTable::new()),
             bulk_dedupe: Mutex::new(BulkDedupe::default()),
             unfinished: Mutex::default(),
@@ -1462,7 +1465,11 @@ impl Node {
             ("state-sync", Node::sync_loop as fn(Arc<Node>)),
             ("join", Node::join_loop),
             ("leader", Node::leader_loop),
+            // (a shard whose replica or store is slow does not hold up the others)
             ("refresher", Node::refresh_loop),
+            ("refresher-2", Node::refresh_loop),
+            ("refresher-3", Node::refresh_loop),
+            ("refresher-4", Node::refresh_loop),
             ("merger", Node::merge_loop),
             ("kv-elect", Node::kv_elect_loop),
         ] {
@@ -2122,7 +2129,26 @@ impl Node {
     }
 
     fn refresh_loop(self: Arc<Self>) {
-        let mut last: HashMap<String, Instant> = HashMap::new();
+        /// A shard that one of the threads is at.
+        struct Taken<'a>(&'a Node, (String, u32));
+        impl Drop for Taken<'_> {
+            fn drop(&mut self) {
+                let mut m = self.0.refreshed.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(e) = m.get_mut(&self.1) {
+                    e.1 = false;
+                }
+            }
+        }
+        let take = |i: &Index, sh: u32, every: Duration| -> Option<Taken<'_>> {
+            let key = (i.uuid.clone(), sh);
+            let mut m = self.refreshed.lock().unwrap_or_else(|p| p.into_inner());
+            let e = m.entry(key.clone()).or_insert_with(|| (Instant::now(), false));
+            if e.1 || e.0.elapsed() < every {
+                return None;
+            }
+            *e = (Instant::now(), true);
+            Some(Taken(&self, key))
+        };
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
             // expired search contexts release their pinned segments even when no search touches the table
@@ -2133,12 +2159,8 @@ impl Node {
             for i in &list {
                 let iv = i.settings.read().ok().and_then(|s| s.refresh_every());
                 let Some(iv) = iv else { continue };
-                let t = last.entry(i.uuid.clone()).or_insert_with(Instant::now);
-                if t.elapsed() < iv {
-                    continue;
-                }
-                *t = Instant::now();
                 for sh in self.local_primaries(&i.uuid) {
+                    let Some(_taken) = take(i, sh, iv) else { continue };
                     // (a panic must not end the thread: nothing would become searchable any more)
                     if let Err(e) = crate::embed::unpanicked(|| self.publish(i, sh).map(|_| ())) {
                         if e.reason.starts_with("panic: ") {
@@ -2146,11 +2168,6 @@ impl Node {
                         }
                     }
                 }
-            }
-            // (deleted indices leave the map)
-            if last.len() > list.len() {
-                let live: std::collections::HashSet<&str> = list.iter().map(|i| i.uuid.as_str()).collect();
-                last.retain(|uuid, _| live.contains(uuid.as_str()));
             }
         }
     }
@@ -2385,6 +2402,9 @@ impl Node {
             m.retain(|(u, _), _| there.contains(u.as_str()));
         }
         if let Ok(mut m) = self.gc_at.lock() {
+            m.retain(|(u, _), _| there.contains(u.as_str()));
+        }
+        if let Ok(mut m) = self.refreshed.lock() {
             m.retain(|(u, _), _| there.contains(u.as_str()));
         }
         if let Ok(mut m) = self.unreferenced.lock() {
@@ -2930,6 +2950,13 @@ impl Node {
             if g.get(&k)
                 .is_some_and(|t: &Instant| t.elapsed() < Duration::from_secs(60))
             {
+                // (a round that comes too early is made up for: there is something to look for)
+                if let Ok(mut u) = self.unreferenced.lock() {
+                    let left = u.entry(k).or_default();
+                    if left.is_empty() {
+                        left.insert(String::new());
+                    }
+                }
                 return;
             }
             g.insert(k, Instant::now());
@@ -3053,6 +3080,12 @@ impl Node {
         // (writes do not wait for that: a store deletes one object after the other)
         if self.base_of(&index.uuid, shard) != before {
             self.clean_store(index, shard);
+        } else if self.unreferenced.lock().is_ok_and(|u| {
+            let left = u.get(&(index.uuid.clone(), shard));
+            left.is_some_and(|l| !l.is_empty())
+        }) {
+            // (what was found unused goes with the second look, also when nothing is written any more)
+            self.gc_segments(index, shard);
         }
         r
     }
@@ -4467,14 +4500,14 @@ impl Node {
             shard,
             snap: snap.clone(),
         };
-        let r = search::run_shard(
-            &t,
+        let (i, k) = (
             b["idx"].as_u64().unwrap_or(0) as usize,
-            &req,
-            &specs,
             b["k"].as_u64().unwrap_or(10) as usize,
-            after.as_ref(),
-        )?;
+        );
+        let r = match self.cache_key(b, &req, &params, &t) {
+            Some(base) if k == 0 => search::cached(&t, i, &base, (&req, &specs, k, after.as_ref()))?,
+            _ => search::run_shard(&t, i, &req, &specs, k, after.as_ref())?,
+        };
         // no hits asked (size 0, aggregations only), or the statistics alone: no fetch phase follows, nothing to pin
         if b["k"].as_u64() == Some(0) || req.dfs_collect.is_some() {
             return Ok((r, String::new()));
@@ -4491,6 +4524,43 @@ impl Node {
             Holder::Search,
         )?;
         Ok((r, tok))
+    }
+
+    /// What the result of this shard is kept under in the cache of requests, with the version of the shard; `None` where it
+    /// is not to be kept. The rules are those of a single node.
+    fn cache_key(&self, b: &J, req: &SearchReq, params: &[(String, String)], t: &Target) -> Option<String> {
+        let own = !b["ctx"].is_string() && b["cursor"].is_null() && b["dfs"].is_null() && req.dfs_collect.is_none();
+        let asked = params
+            .iter()
+            .find(|(k, _)| k == "request_cache")
+            .map(|(_, v)| v.as_str());
+        let on = match asked {
+            Some("true") => true,
+            Some("false") => false,
+            _ => t.index.settings.read().map(|s| s.request_cache).unwrap_or(true),
+        };
+        if !own || !on || req.knn.is_some() || req.rank.is_some() || !req.runtime.is_empty() {
+            return None;
+        }
+        let text = b["body"].to_string();
+        if crate::datemath::mentions_now(&text) || crate::datemath::leaves_to_chance(&text) {
+            return None;
+        }
+        let term = self.copies.lock().ok()?.get(&(t.index.uuid.clone(), t.shard))?.term;
+        // (a copy that went to another node and came back counts its versions anew: its segments tell)
+        let segs = t
+            .snap
+            .segs
+            .iter()
+            .map(|s| s.seg.base.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let names = match text.contains("_index") {
+            true => t.index.names().join(","),
+            false => String::new(),
+        };
+        let (reloads, mapped) = (t.index.analyzers.generation(), t.index.mapping.generation());
+        Some(format!("{text}?{params:?}#{reloads}~{mapped}~{term}~{names}~{segs}"))
     }
 
     /// The next rows of a shard for ES|QL, from the snapshot of its context.

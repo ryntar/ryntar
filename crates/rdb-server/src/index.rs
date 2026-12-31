@@ -2325,7 +2325,8 @@ impl Seg {
                     .and_then(|p| p.strip_prefix('.')),
             };
             let col = match path {
-                Some(p) => off_pool(|| crate::sparse::SparseCol::build(self, p))?,
+                // (kept for all requests: one that ran out of time would leave the next one to begin anew, and none would end)
+                Some(p) => crate::util::without_end(|| off_pool(|| crate::sparse::SparseCol::build(self, p)))?,
                 None => crate::sparse::SparseCol::default(),
             };
             let w = col.bytes();
@@ -8228,7 +8229,11 @@ impl Index {
             }
             // the merge runs without the shard lock (writes and realtime GETs go on); the lock is taken only to
             // publish it. A background merge that replaced a source meanwhile makes the commit fail: start over.
-            let _merging = shard.merging.wait();
+            // (a client that does not wait any more, or whose time is over, does not hold a place of a request)
+            let _merging = shard.merging.wait_while(|| {
+                crate::util::in_time();
+                Ok::<(), EsError>(())
+            })?;
             // the segments it is about: those there are now, and what is made of them. Those that writers add meanwhile
             // are not: there would be no end to them.
             let ids = || {

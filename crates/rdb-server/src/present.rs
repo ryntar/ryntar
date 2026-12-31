@@ -880,6 +880,8 @@ pub fn kept(mapping: &Mapping, src: &J, pattern: &str, doc_values: bool, out: &m
             v => out.push(v.to_string()),
         }
     }
+    // (for each hit, and there may be many patterns)
+    crate::util::paced(1 + (mapping.declared.len() + mapping.flattened.len()) / 16);
     let by_pattern = pattern.contains('*');
     let typ = |path: &String| mapping.declared.get(path)?.get("type")?.as_str();
     let grouped = |p: &str| !doc_values && !mapping.nested_chain(p).is_empty();

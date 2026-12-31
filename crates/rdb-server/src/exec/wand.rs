@@ -288,6 +288,8 @@ fn keyword_field<'c>(ctx: &'c ShardCtx, field: &str) -> Option<&'c FieldDef> {
 }
 
 fn term_node(ctx: &ShardCtx, f: &FieldDef, term: String, boost: f32, scored: bool) -> EsResult<Node> {
+    // (each word is looked up in every segment)
+    crate::util::paced(16);
     let mut pre = Vec::new();
     let sim = if scored {
         let (dc, ttf) = ctx.field_stats(f)?;
@@ -708,6 +710,8 @@ pub(crate) enum Bound {
         sim: Arc<Bm25>,
     },
     Phrase {
+        /// see [`PhraseScorer::with_words`]
+        twice: bool,
         terms: Option<Vec<TermDocs>>,
         offs: Vec<u32>,
         slop: u32,
@@ -788,7 +792,10 @@ pub(crate) fn bind(ctx: &ShardCtx, st: &SegState, n: &Node) -> EsResult<Option<B
                     None => break,
                 }
             }
+            let twice =
+                crate::text::analyzer_of(f, &ctx.index.analyzers).map_or(true, |a| crate::analysis::multiplies(&a));
             Bound::Phrase {
+                twice,
                 terms: (ts.len() == terms.len()).then_some(ts),
                 offs: offs.clone(),
                 slop: *slop,
@@ -988,11 +995,12 @@ fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
             Box::new(DisMaxScorer::new(ps, *tie, *boost, from))
         }
         Bound::Phrase {
+            twice,
             terms: Some(ts),
             offs,
             slop,
             sim,
-        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.start(from)),
+        } => Box::new(PhraseScorer::new(ts, offs, *slop, sim)?.with_words(*twice).start(from)),
         Bound::PhrasePrefix {
             terms: Some((lead, last)),
             offs,
@@ -2592,6 +2600,7 @@ impl<'a> Words<'a> {
                 offs,
                 slop,
                 sim,
+                ..
             } => Some(Words::Phrase(Box::new(PhraseScorer::new(ts, offs, *slop, sim)?))),
             Bound::PhrasePrefix {
                 terms: Some((lead, last)),

@@ -140,6 +140,9 @@ fn plain(f: &FieldDef) -> FieldDef {
 thread_local! {
     /// The fields being made, each for the script of the one before it.
     static MAKING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// What the fields of the document that is being made gave, and how many scripts ran for it: fields that read one another
+    /// are each made once, not once for every way that leads to them.
+    static MADE: RefCell<(usize, std::collections::HashMap<String, Vec<J>>)> = RefCell::default();
 }
 
 /// The values the script `def` of the field gives for a document, in its order: milliseconds for a date, `{lat, lon}` for a
@@ -148,11 +151,32 @@ pub fn run(f: &FieldDef, def: &J, source: &J, mapping: &Mapping, index: &str, ne
     struct Out;
     impl Drop for Out {
         fn drop(&mut self) {
-            MAKING.with_borrow_mut(Vec::pop);
+            let last = MAKING.with_borrow_mut(|m| {
+                m.pop();
+                m.is_empty()
+            });
+            if last {
+                MADE.take();
+            }
         }
     }
     /// The most fields that read one another.
     const MOST: usize = 20;
+    /// The most scripts that one field makes run. (Those that end in an error are tried again for each that reads them.)
+    const RUNS: usize = 1000;
+    if let Some(made) = MADE.with_borrow(|m| m.1.get(&f.path).cloned()) {
+        return Ok(made);
+    }
+    let runs = MADE.with_borrow_mut(|m| {
+        m.0 += 1;
+        m.0
+    });
+    if runs > RUNS {
+        return Err(EsError::illegal(format!(
+            "the scripts of the fields that [{}] reads lead to one another in more than {RUNS} ways",
+            f.path
+        )));
+    }
     MAKING.with_borrow_mut(|m| {
         if m.contains(&f.path) || m.len() >= MOST {
             let why = "Loop in field resolution detected";
@@ -175,6 +199,10 @@ pub fn run(f: &FieldDef, def: &J, source: &J, mapping: &Mapping, index: &str, ne
             "date_nanos" => json!(v.as_i64().unwrap_or(0).div_euclid(1_000_000)),
             _ => v,
         });
+    }
+    // (the last of them takes what was made with it)
+    if MAKING.with_borrow(|m| m.len() > 1) {
+        MADE.with_borrow_mut(|m| m.1.insert(f.path.clone(), out.clone()));
     }
     Ok(out)
 }

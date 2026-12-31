@@ -1976,8 +1976,27 @@ pub(crate) fn restore_shards(node: &crate::cluster::Node, st: &Store, blobs: &[(
         way.1.push(name.clone());
         crate::snapshot::copy_all(&|| st.open(b)?.ok_or_else(missing), &node.store, &name)?;
     }
-    for addr in &nodes {
-        node.post_long(addr, "/_internal/kv/restore", &json!({ "names": way.1, "crc32": crcs }))?;
+    // (all are asked first whether they can: each throws away the keys it has. A node of an earlier version does not know
+    // the question, and loads them twice)
+    for (at, addr) in nodes.iter().enumerate() {
+        let b = json!({ "names": way.1, "crc32": crcs, "only_look": true });
+        node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
+            e.reason = format!("the keys of kv shard [{at}] cannot be restored: {}", e.reason);
+            e
+        })?;
+    }
+    for (at, addr) in nodes.iter().enumerate() {
+        let b = json!({ "names": way.1, "crc32": crcs });
+        node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
+            if at > 0 {
+                e.reason = format!(
+                    "kv shards [0] to [{}] have the keys of the snapshot, [{at}] does not: {}",
+                    at - 1,
+                    e.reason
+                );
+            }
+            e
+        })?;
     }
     Ok(())
 }
@@ -2028,7 +2047,7 @@ pub(crate) fn shard_snapshot(node: &crate::cluster::Node, what: &str, b: &J) -> 
         .enumerate()
         .filter_map(|(i, n)| Some((n.as_str()?, crc(i))))
         .collect();
-    crate::snaprestore::load_kv(&node.store, kv, &names)?;
+    crate::snaprestore::load_kv(&node.store, kv, &names, b["only_look"] == true)?;
     Ok(json!({"acknowledged": true}))
 }
 

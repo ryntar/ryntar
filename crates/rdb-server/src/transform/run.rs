@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 /// How many are worked on at the same time.
 const AT_ONCE: usize = 4;
+/// The threads there may be, with those that only wait.
+const MOST: usize = 64;
 /// How often a pass that goes on writes down how far it is.
 const KEEP: Duration = Duration::from_secs(10);
 /// The smallest page that is tried when a larger one is too much.
@@ -36,6 +38,8 @@ const BULK: usize = 4 << 20;
 pub(super) struct Live {
     /// a thread is at it
     running: bool,
+    /// that thread only waits, for `docs_per_second`
+    resting: bool,
     /// how often it was looked at since the last checkpoint
     pub triggers: u64,
     /// when it searched last
@@ -77,7 +81,11 @@ pub(crate) fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             continue;
         }
         let ids = unpanicked(|| due(&srv)).unwrap_or_default();
-        for id in ids.into_iter().take(AT_ONCE.saturating_sub(threads.len())) {
+        // (those that only wait take nobody's place, but there is an end of threads)
+        let resting = srv.transforms.lock().values().filter(|l| l.resting).count();
+        let busy = threads.len().saturating_sub(resting);
+        let free = AT_ONCE.saturating_sub(busy).min(MOST.saturating_sub(threads.len()));
+        for id in ids.into_iter().take(free) {
             let (server, end, name) = (srv.clone(), stop.clone(), id.clone());
             srv.transforms.lock().entry(id.clone()).or_default().running = true;
             let work = move || {
@@ -102,6 +110,7 @@ pub(crate) fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
 fn rested(srv: &Server, id: &str) {
     if let Some(l) = srv.transforms.lock().get_mut(id) {
         l.running = false;
+        l.resting = false;
         l.last = Some(Instant::now());
     }
 }
@@ -576,11 +585,19 @@ impl Pass<'_> {
             return Ok(());
         };
         let end = Instant::now() + Duration::from_secs_f64((seen as f64 / rate).min(3600.0));
-        while Instant::now() < end {
-            self.wanted()?;
+        let rest = |on: bool| {
+            if let Some(l) = self.srv.transforms.lock().get_mut(self.id) {
+                l.resting = on;
+            }
+        };
+        rest(true);
+        let mut r = Ok(());
+        while r.is_ok() && Instant::now() < end {
+            r = self.wanted();
             std::thread::sleep(Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())));
         }
-        Ok(())
+        rest(false);
+        r
     }
 
     /// Writes documents; those there was no memory for once more after a while.

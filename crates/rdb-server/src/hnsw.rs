@@ -550,6 +550,7 @@ fn random_levels(n: usize, m: usize) -> Vec<u8> {
 
 /// Builds the graph of a field. `threads` — insertion threads (small graphs are built by one).
 pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
+    let wanted = WANTED.with_borrow(|w| w.clone());
     let n = space.len();
     let levels = random_levels(n, params.m);
     let mut up_at = vec![u32::MAX; n];
@@ -584,6 +585,13 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
                 let start = next.fetch_add(64, AtomicOrdering::Relaxed);
                 if start >= n {
                     break;
+                }
+                if wanted.as_ref().is_some_and(|w| !w()) {
+                    crate::memgov::raise(crate::error::EsError::new(
+                        404,
+                        "index_not_found_exception",
+                        "the segment of the graph is gone",
+                    ));
                 }
                 for node in start..(start + 64).min(n) {
                     if node != entry {
@@ -627,6 +635,25 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     }
     b.connect(space);
     b.freeze()
+}
+
+type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+thread_local! {
+    /// Whether anybody still wants the graph that is built, see [`while_wanted`].
+    static WANTED: std::cell::RefCell<Option<Wanted>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, in which [`build`] ends with an error as soon as `wanted` says no.
+pub fn while_wanted<R>(wanted: Wanted, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<Wanted>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WANTED.set(self.0.take());
+        }
+    }
+    let _back = Back(WANTED.replace(Some(wanted)));
+    f()
 }
 
 /// Lowers the calling thread to the `utility` QoS class (macOS; elsewhere nothing): the scheduler then

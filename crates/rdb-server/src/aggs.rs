@@ -3989,9 +3989,73 @@ pub struct Bucket {
 }
 
 /// Terms buckets: insertion order is stable (bucket indices can be cached by ordinals).
-pub type BMap = indexmap::IndexMap<TKey, Bucket, rustc_hash::FxBuildHasher>;
+pub type BMap = indexmap::IndexMap<TKey, Bucket, TermHash>;
 /// Composite buckets by key (one optional value per source).
-pub type CompMap = HashMap<Vec<Option<TKey>>, Bucket, rustc_hash::FxBuildHasher>;
+pub type CompMap = HashMap<Vec<Option<TKey>>, Bucket, TermHash>;
+
+/// The hash of the keys of buckets. The one of `rustc_hash` is quick, but anyone can find numbers that have the same place
+/// in a table, and a table full of those is searched from its beginning for each: a last step with a secret of this process
+/// spreads them.
+#[derive(Clone, Copy)]
+pub struct TermHash(u64, u64);
+
+impl Default for TermHash {
+    fn default() -> TermHash {
+        static SECRET: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+        let (a, b) = *SECRET.get_or_init(|| {
+            use std::hash::BuildHasher;
+            let s = std::collections::hash_map::RandomState::new();
+            (s.hash_one(1), s.hash_one(2) | 1)
+        });
+        TermHash(a, b)
+    }
+}
+
+impl std::hash::BuildHasher for TermHash {
+    type Hasher = TermHasher;
+    #[inline]
+    fn build_hasher(&self) -> TermHasher {
+        TermHasher(rustc_hash::FxHasher::default(), *self)
+    }
+}
+
+pub struct TermHasher(rustc_hash::FxHasher, TermHash);
+
+impl std::hash::Hasher for TermHasher {
+    #[inline]
+    fn write(&mut self, b: &[u8]) {
+        self.0.write(b)
+    }
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.0.write_u8(n)
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.0.write_u32(n)
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0.write_u64(n)
+    }
+    #[inline]
+    fn write_i64(&mut self, n: i64) {
+        self.0.write_i64(n)
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.0.write_usize(n)
+    }
+    #[inline]
+    fn write_isize(&mut self, n: isize) {
+        self.0.write_isize(n)
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        let m = u128::from(self.0.finish() ^ self.1 .0) * u128::from(self.1 .1);
+        (m as u64) ^ (m >> 64) as u64
+    }
+}
 
 /// A `composite` shard state that grew past [`comp_prune_at`] keeps only the buckets that can be on the page,
 /// as Elasticsearch's queue of `size` keys does: those after `after`, the first `size`. `key` is the last of
@@ -9904,6 +9968,9 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     match it.peek() {
                         Some((x, _)) if (*x - k).abs() < half => filled.extend(it.next()),
                         _ => {
+                            // (each brings the buckets below it that are always there)
+                            crate::util::in_time();
+                            crate::memgov::check_search("<agg>")?;
                             let mut gap = Bucket {
                                 count: 0,
                                 subs: d.subs.iter().map(new_state).collect(),

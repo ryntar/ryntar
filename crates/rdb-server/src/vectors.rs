@@ -1722,15 +1722,20 @@ static GRAPH_JOBS: rdb_common::sync::LazyLock<Mutex<rdb_common::sync::mpsc::Send
                     // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
                     hnsw::set_utility_qos(searched_lately());
                     let work = || {
+                        // (a graph may take minutes: not once its segment was merged or its index deleted)
+                        let (storage, vec) = (job.storage.clone(), format!("{}vec", job.base));
+                        let wanted = move || storage.exists(&vec).unwrap_or(true);
+                        let build = || hnsw::while_wanted(std::sync::Arc::new(wanted), || build_later(&job));
                         crate::memgov::job(|| {
-                            build_later(&job);
+                            build();
                             Ok(())
                         })
                     };
                     // (one segment that cannot be built does not keep the others from it)
                     let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                         .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the build of the graph panicked")));
-                    match built {
+                    let gone = !job.storage.exists(&format!("{}vec", job.base)).unwrap_or(true);
+                    match built.or_else(|e| if gone { Ok(()) } else { Err(e) }) {
                         // (without the memory for it the segment is scanned meanwhile)
                         Err(e) => {
                             let _ = job.storage.delete(&format!("{}vgr.tmp", job.base));
@@ -3807,34 +3812,40 @@ fn nearest_objects(
             true => None,
             false => st.seg.vector_graph(f.col)?,
         };
+        // (where one parent has many objects near the vector, more of them are asked for before all are scored)
+        let most = MAX_CANDIDATES.min(st.seg.rows as usize / 8);
+        let widths = std::iter::successors(Some(ef), |ef| Some(ef * 4).filter(|e| *e <= most));
         let walked = graph.is_some_and(|g| {
-            let mut cands = Vec::new();
-            let done = graph_scores(
-                &col,
-                &g,
-                spec,
-                sim,
-                &qv,
-                ef,
-                allowed.as_ref(),
-                None,
-                0,
-                &mut cands,
-                |row, score| found.push((row, score)),
-            );
-            let Some((_, quantized)) = done else { return false };
-            if quantized {
-                let exact = exact_scores(&col, spec, sim, &qv, &cands);
-                found = cands
-                    .iter()
-                    .zip(exact)
-                    .map(|(c, x)| (col.row(c.1 as usize), x))
-                    .collect();
-            }
-            found.sort_unstable_by_key(|c| c.0);
-            let mut distinct: Vec<u32> = found.iter().map(|c| parents[c.0 as usize]).collect();
-            distinct.dedup();
-            distinct.len() >= k
+            widths.into_iter().any(|ef| {
+                found.clear();
+                let mut cands = Vec::new();
+                let done = graph_scores(
+                    &col,
+                    &g,
+                    spec,
+                    sim,
+                    &qv,
+                    ef,
+                    allowed.as_ref(),
+                    None,
+                    0,
+                    &mut cands,
+                    |row, score| found.push((row, score)),
+                );
+                let Some((_, quantized)) = done else { return false };
+                if quantized {
+                    let exact = exact_scores(&col, spec, sim, &qv, &cands);
+                    found = cands
+                        .iter()
+                        .zip(exact)
+                        .map(|(c, x)| (col.row(c.1 as usize), x))
+                        .collect();
+                }
+                found.sort_unstable_by_key(|c| c.0);
+                let mut distinct: Vec<u32> = found.iter().map(|c| parents[c.0 as usize]).collect();
+                distinct.dedup();
+                distinct.len() >= k
+            })
         });
         // rows come in order, the objects of one parent together
         let mut best: Option<(u32, u32, f32)> = None;

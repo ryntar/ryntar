@@ -37,7 +37,9 @@ const MAX_RESULT: usize = 4 << 20;
 const MAX_ERROR: usize = 64 << 10;
 const MAX_BATCH: usize = 100;
 /// Bytes of a program.
-const MAX_CODE: usize = 1 << 20;
+/// The compiler of the interpreter looks at no clock, and some of its passes go over all names for each use of one: what is
+/// this long is compiled within a moment, whatever is in it.
+const MAX_CODE: usize = 64 << 10;
 /// Bytes of the id of a message: each answer has a copy of it.
 const MAX_ID: usize = 1024;
 /// The bytes of all log lines together; what is past them is cut.
@@ -230,6 +232,8 @@ fn tools(cfg: &McpConfig) -> J {
     - index(index, doc, id?) -> writes a document\n\
     - redis(cmd, ...args) -> reply of a Redis command\n\
     - console.log(...) -> lines returned with the result\n\
+    Numbers are doubles: whole ones beyond 2^53 lose their last digits, so keep such ids as strings. Programs are at \
+    most 64 KB long.\n\
     Limits per call: {} ms, {} MB of interpreter memory, {} operations. The caller's permissions apply to every \
     operation. Example: const r = search('logs', {{size: 0, aggs: {{t: {{terms: {{field: 'status'}}}}}}}}); \
     redis('SET', 'last', JSON.stringify(r.aggregations)); return r.aggregations.t.buckets;",

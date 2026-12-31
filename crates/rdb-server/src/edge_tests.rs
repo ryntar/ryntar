@@ -2817,3 +2817,198 @@ fn a_forced_merge_ends_with_one_segment() {
         "{p}"
     );
 }
+
+/// Fields whose scripts read one another are made once for a document, not once for every way between them.
+#[test]
+fn fields_that_read_one_another_are_made_once() {
+    let s = server();
+    let mut p = json!({"n": {"type": "long"}, "f0": {"type": "long", "script": "emit(doc['n'].value + 1)"}});
+    for i in 1..18 {
+        let all: Vec<String> = (0..i).map(|j| format!("doc['f{j}'].value")).collect();
+        p[format!("f{i}")] = json!({"type": "long", "script": format!("emit({})", all.join(" + "))});
+    }
+    good(&s, "PUT /ways", json!({"mappings": {"properties": p}}));
+    let t = std::time::Instant::now();
+    good(&s, "PUT /ways/_doc/1?refresh=true", json!({"n": 0}));
+    let r = good(&s, "POST /ways/_search", json!({"query": {"term": {"f17": 1 << 16}}}));
+    assert_eq!(r["hits"]["total"]["value"], 1, "{r}");
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+}
+
+/// The formats of ISO 8601 show the offset of a value that has one, and are read by their own form.
+#[test]
+fn formats_of_iso_8601_in_scripts() {
+    let s = server();
+    good(&s, "PUT /iso/_doc/1?refresh=true", json!({"a": 1}));
+    let run = |source: &str| {
+        let b = json!({"script_fields": {"x": {"script": {"source": source}}}});
+        good(&s, "POST /iso/_search", b)["hits"]["hits"][0]["fields"]["x"][0].clone()
+    };
+    let zoned = "ZonedDateTime.parse('2026-01-02T03:04:05+02:00')";
+    for (value, format, shown) in [
+        ("LocalDate.of(2026, 1, 2)", "ISO_DATE", "2026-01-02"),
+        (zoned, "ISO_DATE", "2026-01-02+02:00"),
+        (zoned, "ISO_OFFSET_DATE", "2026-01-02+02:00"),
+        (zoned, "ISO_LOCAL_DATE", "2026-01-02"),
+        ("LocalDate.of(2026, 2, 1)", "ISO_ORDINAL_DATE", "2026-032"),
+        (zoned, "ISO_WEEK_DATE", "2026-W01-5+02:00"),
+        ("LocalDate.of(2026, 1, 2)", "BASIC_ISO_DATE", "20260102"),
+        (zoned, "BASIC_ISO_DATE", "20260102+0200"),
+        (zoned, "ISO_TIME", "03:04:05+02:00"),
+        (zoned, "ISO_OFFSET_TIME", "03:04:05+02:00"),
+        ("LocalTime.of(3, 4, 5)", "ISO_TIME", "03:04:05"),
+    ] {
+        assert_eq!(
+            run(&format!("{value}.format(DateTimeFormatter.{format})")),
+            shown,
+            "{value} {format}"
+        );
+    }
+    for (class, format, text, shown) in [
+        ("LocalDate", "ISO_LOCAL_DATE", "2026-01-02", "2026-01-02"),
+        ("LocalDate", "BASIC_ISO_DATE", "20260102", "2026-01-02"),
+        ("LocalDate", "ISO_ORDINAL_DATE", "2026-032", "2026-02-01"),
+        (
+            "LocalDateTime",
+            "ISO_LOCAL_DATE_TIME",
+            "2026-01-02T03:04",
+            "2026-01-02T03:04",
+        ),
+        (
+            "LocalDateTime",
+            "ofPattern('uuuu/MM/dd HH:mm')",
+            "2026/01/02 03:04",
+            "2026-01-02T03:04",
+        ),
+        ("LocalTime", "ofPattern('HH:mm')", "03:04", "03:04"),
+        (
+            "ZonedDateTime",
+            "ISO_INSTANT",
+            "2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05Z",
+        ),
+    ] {
+        let source = format!("{class}.from(DateTimeFormatter.{format}.parse('{text}')).toString()");
+        assert_eq!(run(&source), shown, "{class} {format}");
+    }
+}
+
+/// A shape of parts far from each other is counted in the cells of its parts, not in those of the box around all of them.
+#[test]
+fn grids_count_the_cells_of_each_part_of_a_shape() {
+    let s = server();
+    good(
+        &s,
+        "PUT /gs",
+        json!({"mappings": {"properties": {"g": {"type": "geo_shape"}}}}),
+    );
+    let g = "MULTIPOLYGON (((-179.9 -10, -179.8 -10, -179.8 -9.9, -179.9 -10)), ((179.8 10, 179.9 10, 179.9 10.1, 179.8 10)))";
+    good(&s, "PUT /gs/_doc/1?refresh=true", json!({"g": g}));
+    let a = json!({"t": {"geotile_grid": {"field": "g", "precision": 12}}, "h": {"geohash_grid": {"field": "g", "precision": 4}}});
+    let r = good(&s, "POST /gs/_search", json!({"size": 0, "aggs": a}));
+    for (name, most) in [("t", 20), ("h", 8)] {
+        let n = r["aggregations"][name]["buckets"].as_array().unwrap().len();
+        assert!((2..=most).contains(&n), "{name}: {n}");
+    }
+}
+
+/// What cannot be answered rightly is refused, and not answered wrongly.
+#[test]
+fn paths_through_joins_and_fields_of_two_types_are_refused() {
+    let s = server();
+    good(
+        &s,
+        "PUT /jj",
+        json!({"mappings": {"properties": {"j": {"type": "join", "relations": {"p": "c"}}, "n": {"type": "long"}}}}),
+    );
+    let kids = json!({"children": {"type": "c"}, "aggs": {"m": {"max": {"field": "n"}}}});
+    let by =
+        |order: J| json!({"size": 0, "aggs": {"t": {"terms": {"field": "n", "order": order}, "aggs": {"kids": kids}}}});
+    good(&s, "POST /jj/_search", by(json!({"_count": "desc"})));
+    let (status, r) = s.call("POST", "/jj/_search", vec![], &by(json!({"kids>m": "desc"})));
+    assert_eq!(status, 400, "{r}");
+    for (i, t, v) in [("e1", "long", json!(1)), ("e2", "keyword", json!("a"))] {
+        let m = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}, "x": {"type": t}, "k": {"type": "keyword"}}}});
+        good(&s, &format!("PUT /{i}"), m);
+        good(
+            &s,
+            &format!("PUT /{i}/_doc/1?refresh=true"),
+            json!({"@timestamp": 1, "x": v, "k": "z"}),
+        );
+    }
+    good(&s, "POST /e1,e2/_eql/search", json!({"query": "any where k == \"z\""}));
+    let (status, r) = s.call(
+        "POST",
+        "/e1,e2/_eql/search",
+        vec![],
+        &json!({"query": "any where x == 1"}),
+    );
+    assert!(status == 400 && r.to_string().contains("ambiguities"), "{r}");
+}
+
+/// The name of a runtime field in the text of a `query_string` is not taken for one that no document has.
+#[test]
+fn a_runtime_field_in_the_text_of_a_query_is_seen() {
+    let s = server();
+    good(&s, "PUT /rq/_doc/1?refresh=true", json!({"n": 5}));
+    let of = |q: J| {
+        let rt = json!({"rt": {"type": "long", "script": {"source": "emit(doc['n'].value)"}}});
+        s.call(
+            "POST",
+            "/rq/_search",
+            vec![],
+            &json!({"runtime_mappings": rt, "query": q}),
+        )
+    };
+    assert_eq!(of(json!({"query_string": {"query": "n:5 AND rt:5"}})).0, 400);
+    assert_eq!(of(json!({"query_string": {"query": "n:5"}})).0, 200);
+    assert_eq!(of(json!({"query_string": {"query": "5", "fields": ["r*"]}})).0, 400);
+}
+
+/// A text as a parameter of an expression is an error only where the expression reads it.
+#[test]
+fn expressions_read_numbers_only() {
+    let s = server();
+    good(&s, "PUT /xe/_doc/1?refresh=true", json!({"n": 5}));
+    let ask = |src: &str| {
+        let script = json!({"lang": "expression", "source": src, "params": {"t": "text", "x": 2}});
+        let q = json!({"script_score": {"query": {"match_all": {}}, "script": script}});
+        s.call("POST", "/xe/_search", vec![], &json!({"query": q})).0
+    };
+    assert_eq!(ask("doc['n'].value * params.x"), 200);
+    assert_eq!(ask("doc['n'].value * params.t"), 400);
+}
+
+/// A phrase that begins where its first word stands twice counts twice: the best document is not passed over for the
+/// bound its other words would give.
+#[test]
+fn a_phrase_with_a_word_twice_at_one_place_is_among_the_best() {
+    let s = server();
+    // (the synonym becomes the word itself again)
+    let syn = json!({"type": "synonym", "synonyms": ["one, uno"]});
+    let back = json!({"type": "stemmer_override", "rules": ["uno => one"]});
+    let a = json!({"a": {"tokenizer": "standard", "filter": ["syn", "back"]}});
+    let a = json!({"analysis": {"filter": {"syn": syn, "back": back}, "analyzer": a}});
+    let m = json!({"properties": {"t": {"type": "text", "analyzer": "a", "search_analyzer": "standard"}}});
+    good(&s, "PUT /pt", json!({"settings": a, "mappings": m}));
+    let mut lines = String::new();
+    for i in 0..3000 {
+        let t = match i {
+            // (`two` is there twice: as often as the phrase counts in the other documents, where `one` is twice at once)
+            2900 => "one two one two x y".to_string(),
+            _ => format!("one two w{i} x y z"),
+        };
+        lines.push_str(&format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{}\n", json!({"t": t})));
+    }
+    assert_eq!(http(&s, "POST", "/pt/_bulk?refresh=true", lines.as_bytes()).0, 200);
+    let q = |total: J| {
+        let q = json!({"size": 1, "track_total_hits": total, "query": {"match_phrase": {"t": "one two"}}});
+        let r = good(&s, "POST /pt/_search", q);
+        (
+            r["hits"]["hits"][0]["_id"].clone(),
+            r["hits"]["hits"][0]["_score"].clone(),
+        )
+    };
+    assert_eq!(q(json!(false)), q(json!(true)));
+    assert_eq!(q(json!(false)).0, json!("2900"));
+}

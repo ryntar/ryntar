@@ -1604,6 +1604,12 @@ impl Kv {
         self.needs(paths, self.cluster().as_deref())
     }
 
+    /// Whether these files are whole and there is memory for the keys of this shard in them; nothing is changed.
+    pub fn may_restore(&self, paths: &[std::path::PathBuf]) -> io::Result<()> {
+        let need = self.restore_needs(paths)?;
+        refuse::fits(need).map_err(|e| io::Error::other(format!("there is no memory for these keys: {e}")))
+    }
+
     /// [`Kv::restore_needs`]; `view`: only the keys of this shard are taken.
     fn needs(&self, paths: &[std::path::PathBuf], view: Option<&cluster::View>) -> io::Result<usize> {
         // (of a stream only so much is in memory, and the places of the rest)

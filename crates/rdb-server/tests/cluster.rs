@@ -4923,3 +4923,44 @@ fn state_and_stats_tell_of_all_nodes() {
         c.call(n, "GET", "/_tasks?detailed=true", "");
     }
 }
+
+/// The results of shards are kept for the next request, and never served once the documents or the question are others.
+#[test]
+fn kept_results_of_shards_are_never_stale() {
+    let c = Cluster::start("kept-results");
+    c.call(
+        0,
+        "PUT",
+        "/kr",
+        r#"{"settings":{"number_of_shards":3,"number_of_replicas":1},"mappings":{"properties":{"n":{"type":"long"},"k":{"type":"keyword"}}},"aliases":{"odd":{"filter":{"term":{"k":"1"}}}}}"#,
+    );
+    let q = r#"{"size":0,"aggs":{"s":{"sum":{"field":"n"}}}}"#;
+    let sums = |of: &str, want: i64| {
+        // (twice of each node: from the copies, and from what they kept)
+        for n in [0, 1, 2, 0, 1, 2] {
+            let r = c.call(n, "POST", &format!("/{of}/_search"), q);
+            assert_eq!(r["aggregations"]["s"]["value"].as_f64(), Some(want as f64), "{of}: {r}");
+        }
+    };
+    let docs: String = (0..30)
+        .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":1,\"k\":\"{}\"}}\n", i % 2))
+        .collect();
+    c.call(1, "POST", "/kr/_bulk?refresh=true", &docs);
+    sums("kr", 30);
+    sums("odd", 15);
+    for round in 1..=3 {
+        c.call(
+            2,
+            "PUT",
+            "/kr/_doc/1?refresh=true",
+            &format!(r#"{{"n":{},"k":"1"}}"#, 1 + round),
+        );
+        sums("kr", 30 + round);
+        sums("odd", 15 + round);
+    }
+    c.call(0, "DELETE", "/kr/_doc/1?refresh=true", "");
+    sums("kr", 29);
+    sums("odd", 14);
+    c.call(0, "POST", "/kr/_forcemerge?max_num_segments=1", "");
+    sums("kr", 29);
+}

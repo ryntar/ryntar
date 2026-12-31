@@ -105,17 +105,32 @@ const FIELD: &str = "java.time.temporal.ChronoField";
 const STYLE: &str = "java.time.format.TextStyle";
 const LOCALE: &str = "java.util.Locale";
 /// The formats of `DateTimeFormatter` that print more than a pattern can say: by their names here (see `Time::format`).
-const ISO: [(&str, &str); 9] = [
+const ISO: [(&str, &str); 12] = [
     ("ISO_LOCAL_TIME", "\u{1}local_time"),
-    ("ISO_TIME", "\u{1}local_time"),
+    ("ISO_TIME", "\u{1}time"),
+    ("ISO_OFFSET_TIME", "\u{1}offset_time"),
     ("ISO_LOCAL_DATE_TIME", "\u{1}local_date_time"),
     ("ISO_OFFSET_DATE_TIME", "\u{1}offset_date_time"),
     ("ISO_ZONED_DATE_TIME", "\u{1}zoned_date_time"),
     ("ISO_DATE_TIME", "\u{1}zoned_date_time"),
-    ("ISO_OFFSET_DATE", "uuuu-MM-ddXXX"),
-    ("ISO_ORDINAL_DATE", "uuuu-DDDXXX"),
+    ("ISO_DATE", "\u{1}date"),
+    ("BASIC_ISO_DATE", "\u{1}basic_date"),
+    ("ISO_OFFSET_DATE", "\u{1}offset_date"),
+    ("ISO_ORDINAL_DATE", "\u{1}ordinal_date"),
     ("ISO_WEEK_DATE", "\u{1}week_date"),
 ];
+
+/// The pattern by which a text in one of the formats of [`ISO`] is read, if it is not the form the classes have themselves.
+fn read_by(name: &str) -> Option<&str> {
+    match name.strip_prefix('\u{1}') {
+        None => Some(name),
+        Some("date") => Some("uuuu-MM-dd[XXX]"),
+        Some("offset_date") => Some("uuuu-MM-ddXXX"),
+        Some("basic_date") => Some("uuuuMMdd[XX]"),
+        Some("ordinal_date") => Some("uuuu-DDD[XXX]"),
+        Some(_) => None,
+    }
+}
 
 /// Units of `ChronoUnit` of a fixed length, in seconds, and those of months (negative: the months).
 const UNITS: [(&str, i64); 17] = [
@@ -938,8 +953,6 @@ impl Time {
                 let f = match name {
                     "ISO_INSTANT" => None,
                     "ISO_LOCAL_DATE" => Some("uuuu-MM-dd"),
-                    "ISO_DATE" => Some("uuuu-MM-ddXXX"),
-                    "BASIC_ISO_DATE" => Some("uuuuMMdd"),
                     n => Some(ISO.iter().find(|i| i.0 == n)?.1),
                 };
                 Some(V::time(Time::Format(f.map(Rc::from))))
@@ -1104,8 +1117,7 @@ impl Time {
             (_, "parse", [V::Str(s), rest @ ..]) => {
                 let format = match rest {
                     [V::Time(f)] => match &**f {
-                        Time::Format(Some(p)) if !p.starts_with('\u{1}') => Some(p.clone()),
-                        Time::Format(_) => None,
+                        Time::Format(p) => p.as_deref().and_then(read_by).map(Rc::<str>::from),
                         _ => return Ok(None),
                     },
                     _ => None,
@@ -1562,7 +1574,13 @@ impl Time {
             )
         };
         let w = match self {
-            Time::Instant(..) => return Err(without(if name == "local_time" { "HourOfDay" } else { "Year" })),
+            Time::Instant(..) => {
+                return Err(without(if name.ends_with("_time") && name != "local_date_time" {
+                    "HourOfDay"
+                } else {
+                    "Year"
+                }))
+            }
             t => t.wall().ok_or_else(|| without("Year"))?,
         };
         let seconds = |w: Wall| {
@@ -1575,18 +1593,25 @@ impl Time {
                 plain_fraction(w.1)
             )
         };
+        // (each of these with the offset of a value that has one)
+        let offset = match self {
+            Time::Zoned(s, _, z, _) => z.offset_text(s.saturating_mul(1000)),
+            Time::Offset(_, _, o) => Zone::Fixed(*o).offset_text(0),
+            _ if matches!(name, "offset_time" | "offset_date") => return Err(without("OffsetSeconds")),
+            _ => String::new(),
+        };
+        let of = |f: &str| w.field(f).unwrap_or(0);
         Ok(match (name, self) {
-            ("local_time", Time::Date(_)) => return Err(without("HourOfDay")),
+            ("local_time" | "time" | "offset_time", Time::Date(_)) => return Err(without("HourOfDay")),
             ("local_time", _) => seconds(w),
+            ("time" | "offset_time", _) => seconds(w) + &offset,
             (_, Time::Clock(_)) => return Err(without("Year")),
+            ("date" | "offset_date", _) => w.date_text() + &offset,
+            ("basic_date", _) => w.date_text().replace('-', "") + &offset.replace(':', ""),
+            ("ordinal_date", _) => format!("{:04}-{:03}{offset}", w.civil().0, of("DAY_OF_YEAR")),
             ("week_date", _) => {
-                let of = |f: &str| w.field(f).unwrap_or(0);
-                format!(
-                    "{:04}-W{:02}-{}",
-                    of("WEEK_BASED_YEAR"),
-                    of("WEEK_OF_WEEK_BASED_YEAR"),
-                    of("DAY_OF_WEEK")
-                )
+                let week = (of("WEEK_BASED_YEAR"), of("WEEK_OF_WEEK_BASED_YEAR"));
+                format!("{:04}-W{:02}-{}{offset}", week.0, week.1, of("DAY_OF_WEEK"))
             }
             (_, Time::Date(_)) => return Err(without("HourOfDay")),
             _ => {
@@ -2465,8 +2490,31 @@ impl Time {
             (Time::Weekday(_) | Time::Date(_) | Time::Clock(_), "adjustInto", [V::Time(t)]) => {
                 t.call("with", &[V::Time(self.clone())])
             }
-            (Time::Format(Some(p)), "parse", [V::Str(s)]) => {
-                read("ZonedDateTime", s, Some(p)).map(|t| Some(V::time(t)))
+            // (as much as the text says, for the `from` of the class that is wanted)
+            (Time::Format(p), "parse", [V::Str(s)]) => {
+                let by = p.as_deref().and_then(read_by);
+                let classes: &[&str] = match by {
+                    // (which of them is seen from the letters: each could be made of any text with a day)
+                    Some(p) => {
+                        let letters: String = p.split('\'').step_by(2).collect();
+                        let has = |l: &str| letters.contains(|c| l.contains(c));
+                        match (has("uyYDdMLgwW"), has("HhKkANmsSn"), has("XxZzVvO")) {
+                            (true, true, true) => &["ZonedDateTime", "LocalDateTime"],
+                            (true, true, false) => &["LocalDateTime"],
+                            (false, ..) => &["LocalTime"],
+                            _ => &["LocalDate"],
+                        }
+                    }
+                    None => &["ZonedDateTime", "LocalDateTime", "LocalDate", "LocalTime"],
+                };
+                let mut last = Ok(None);
+                for class in classes {
+                    last = read(class, s, by).map(|t| Some(V::time(t)));
+                    if last.is_ok() {
+                        break;
+                    }
+                }
+                last
             }
             (Time::Format(_), "withLocale" | "withZone", _) => match name {
                 "withLocale" => Ok(Some(V::Time(self.clone()))),

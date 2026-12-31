@@ -369,6 +369,13 @@ impl GridDef {
         Some((cell << 4 | self.precision as u64) as i64)
     }
 
+    fn too_many() -> crate::error::EsError {
+        crate::error::EsError::illegal(format!(
+            "a [geo_shape] polygon covers more than {MAX_SHAPE_CELLS} cells of the grid; this server counts polygons in \
+             at most that many cells"
+        ))
+    }
+
     /// The cells a `geo_shape` value is counted in: the cell of a point, every cell a polygon intersects.
     pub fn shape_cells(&self, shape: &[Vec<Vec<(f64, f64)>>]) -> EsResult<Vec<i64>> {
         if let [poly] = shape {
@@ -386,15 +393,9 @@ impl GridDef {
             crate::util::paced(64);
             geo::shapes_intersect_of(cell, shape, &bounds, &outline)
         };
-        let too_many = || {
-            crate::error::EsError::illegal(format!(
-                "a [geo_shape] polygon covers more than {MAX_SHAPE_CELLS} cells of the grid; this server counts \
-                 polygons in at most that many cells"
-            ))
-        };
         if self.hex {
             // from the cells of the vertices, the neighbours a polygon reaches (its parts are connected)
-            let res = h3o::Resolution::try_from(self.precision as u8).map_err(|_| too_many())?;
+            let res = h3o::Resolution::try_from(self.precision as u8).map_err(|_| Self::too_many())?;
             let mut seen = std::collections::HashSet::new();
             let mut todo: Vec<h3o::CellIndex> = shape
                 .iter()
@@ -408,7 +409,7 @@ impl GridDef {
                     continue;
                 }
                 if seen.len() as u64 > MAX_SHAPE_CELLS {
-                    return Err(too_many());
+                    return Err(Self::too_many());
                 }
                 if !meets(&geo::hex_rings(c)) {
                     continue;
@@ -423,7 +424,33 @@ impl GridDef {
             out.dedup();
             return Ok(out);
         }
-        let (mut min_lat, mut max_lat, mut min_lon, mut max_lon) = geo::bbox(shape);
+        // (each part by its own bounds: those of all may take in half of the world, as for a shape over the date line)
+        let mut out = Vec::new();
+        let mut looked = 0;
+        for part in shape {
+            self.cells_around(geo::bbox(std::slice::from_ref(part)), &meets, &mut looked, &mut out)?;
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The cells within these bounds (south, north, west, east) that `meets` takes. `looked`: how many were looked at for
+    /// the shape so far.
+    fn cells_around(
+        &self,
+        (mut min_lat, mut max_lat, mut min_lon, mut max_lon): (f64, f64, f64, f64),
+        meets: &dyn Fn(&[Vec<Vec<(f64, f64)>>]) -> bool,
+        looked: &mut u64,
+        out: &mut Vec<i64>,
+    ) -> EsResult<()> {
+        let mut look = |n: u64| {
+            *looked = looked.saturating_add(n);
+            match *looked > MAX_SHAPE_CELLS {
+                true => Err(Self::too_many()),
+                false => Ok(()),
+            }
+        };
         // only the cells the bounds take in (a box across the date line is left whole)
         if let Some([top, left, bottom, right]) = self.bounds {
             min_lat = min_lat.max(bottom);
@@ -433,11 +460,10 @@ impl GridDef {
                 max_lon = max_lon.min(right);
             }
             if min_lat > max_lat || min_lon > max_lon {
-                return Ok(Vec::new());
+                return Ok(());
             }
         }
         let rect = |s: f64, n: f64, w: f64, e: f64| vec![vec![vec![(w, n), (e, n), (e, s), (w, s), (w, n)]]];
-        let mut out = Vec::new();
         // (cells are tested by their centres: the cell keeps its bounds filter)
         let take = |s: f64, n: f64, w: f64, e: f64, out: &mut Vec<i64>| {
             let r = rect(s, n, w, e);
@@ -451,13 +477,11 @@ impl GridDef {
             let n = 1u32 << self.precision;
             let (x0, x1) = (geo::tile_x(min_lon, n), geo::tile_x(max_lon, n));
             let (y0, y1) = (geo::tile_y(max_lat, n), geo::tile_y(min_lat, n));
-            if (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 > MAX_SHAPE_CELLS {
-                return Err(too_many());
-            }
+            look((x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64)?;
             for x in x0..=x1 {
                 for y in y0..=y1 {
                     let (north, west, south, east) = geo::tile_rect(self.precision, x, y);
-                    take(south, north, west, east, &mut out);
+                    take(south, north, west, east, out);
                 }
             }
         } else {
@@ -470,9 +494,7 @@ impl GridDef {
                 ((max_lon - min_lon) / w).floor() as u64 + 2,
                 ((max_lat - min_lat) / h).floor() as u64 + 2,
             );
-            if nx * ny > MAX_SHAPE_CELLS {
-                return Err(too_many());
-            }
+            look(nx.saturating_mul(ny))?;
             let col0 = ((min_lon + 180.0) / w).floor();
             let row0 = ((min_lat + 90.0) / h).floor();
             for i in 0..nx {
@@ -482,13 +504,11 @@ impl GridDef {
                     if west >= 180.0 || south >= 90.0 {
                         continue;
                     }
-                    take(south, south + h, west, west + w, &mut out);
+                    take(south, south + h, west, west + w, out);
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        Ok(out)
+        Ok(())
     }
 
     /// The key of a cell as the response prints it.

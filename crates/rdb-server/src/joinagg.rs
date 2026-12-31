@@ -35,11 +35,61 @@ fn mentions(v: &J) -> bool {
     }
 }
 
+/// The names of the `children` and `parent` aggregations in `aggs`.
+fn names_of<'a>(aggs: &'a J, out: &mut Vec<&'a str>) {
+    for (name, def) in aggs.as_object().into_iter().flatten() {
+        if def.get("children").is_some() || def.get("parent").is_some() {
+            out.push(name);
+        }
+        for key in ["aggs", "aggregations"] {
+            if let Some(a) = def.get(key) {
+                names_of(a, out);
+            }
+        }
+    }
+}
+
+/// An error where a pipeline or the order of buckets asks for what is in one of these aggregations: its documents are
+/// counted when all buckets are there already.
+fn goes_through(aggs: &J, joins: &[&str]) -> EsResult<()> {
+    let refuse = |path: &str| match path.split(['>', '.']).any(|p| joins.contains(&p.trim())) {
+        true => Err(EsError::unsupported(format!(
+            "the path [{path}] through a [children] or [parent] aggregation"
+        ))),
+        false => Ok(()),
+    };
+    for def in aggs.as_object().into_iter().flatten().map(|(_, d)| d) {
+        for (kind, body) in def.as_object().into_iter().flatten() {
+            if matches!(kind.as_str(), "aggs" | "aggregations") {
+                goes_through(body, joins)?;
+                continue;
+            }
+            match &body["buckets_path"] {
+                J::String(p) => refuse(p)?,
+                J::Array(a) => a.iter().filter_map(|p| p.as_str()).try_for_each(refuse)?,
+                J::Object(o) => o.values().filter_map(|p| p.as_str()).try_for_each(refuse)?,
+                _ => {}
+            }
+            let orders = match &body["order"] {
+                J::Array(a) => &a[..],
+                o => std::slice::from_ref(o),
+            };
+            for (path, _) in orders.iter().filter_map(|o| o.as_object()).flatten() {
+                refuse(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn rewrite(srv: &Server, body: &mut J, target: &str) -> EsResult<Vec<JoinAgg>> {
     let mut out = Vec::new();
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             if mentions(a) {
+                let mut joins = Vec::new();
+                names_of(a, &mut joins);
+                goes_through(a, &joins)?;
                 walk(srv, a, target, &mut out, 0)?;
             }
         }

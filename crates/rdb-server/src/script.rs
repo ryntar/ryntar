@@ -1366,6 +1366,12 @@ fn last_place(e: &E) -> Option<usize> {
     }
 }
 
+/// Whether the word `name` is in `src`.
+fn names(src: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    src.split(|c| !part(c)).any(|w| w == name)
+}
+
 fn parse_source(v: &J) -> EsResult<Source> {
     let mut expression = false;
     let src = match v {
@@ -1398,6 +1404,11 @@ fn parse_source(v: &J) -> EsResult<Source> {
                     .as_i64()
                     .map_or_else(|| Val::Num(n.as_f64().unwrap_or(f64::NAN)), Val::long),
                 J::Bool(b) => Val::Bool(*b),
+                // (one the expression does not name is of no matter)
+                J::String(_) if expression && names(src, k) => {
+                    let why = format!("Parameter [{k}] must be a numeric type");
+                    return Err(EsError::illegal(why));
+                }
                 J::String(s) => Val::Str(s.clone()),
                 J::Null => Val::Null,
                 // a list of numbers is a query vector

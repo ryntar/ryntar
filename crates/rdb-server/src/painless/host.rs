@@ -27,6 +27,15 @@ pub enum Extractor {
     Dissect(String, String),
 }
 
+/// The steps of a script that making a pattern of grok counts for.
+const COMPILED: usize = 1 << 16;
+
+/// Those of reading a pattern of dissect, whose keys are compared with one another.
+fn keys_work(p: &str) -> usize {
+    let keys = p.matches("%{").count();
+    p.len() / 16 + keys * keys / 16
+}
+
 impl std::fmt::Debug for Extractor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NamedGroupExtractor")
@@ -65,11 +74,14 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
         }
         "grok" => {
             let p = text::seq(a, 0)?;
+            // (what it is made into is much more than its text)
+            super::work(COMPILED + p.len());
             let g = crate::grok::Grok::compile(&p, &Default::default()).map_err(wrong)?;
             V::obj(Obj::Extractor(Rc::new(Extractor::Grok(g))))
         }
         "dissect" => {
             let p = text::seq(a, 0)?;
+            super::work(keys_work(&p));
             crate::dissect::Dissect::parse(&p).map_err(wrong)?;
             let sep = if a.len() > 1 { a[1].text()? } else { String::new() };
             V::obj(Obj::Extractor(Rc::new(Extractor::Dissect(p.to_string(), sep))))
@@ -514,6 +526,7 @@ pub fn extract(e: &Extractor, s: &V) -> EsResult<V> {
             }
         }
         Extractor::Dissect(p, sep) => {
+            super::work(keys_work(p));
             let d = crate::dissect::Dissect::parse(p).map_err(wrong)?;
             let Ok(found) = d.fields(&s, sep) else {
                 return Ok(V::Null);

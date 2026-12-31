@@ -38,6 +38,9 @@ The program is the body of a function: `return` gives the result, which must be 
 | `redis(cmd, ...args)` | a Redis command (needs `--kv-addr`); returns the reply as `/_kv/_command` gives it |
 | `console.log(...)` | lines returned after the result (`--- log`), at most 100 |
 
+A program is at most 64 KB long. Its numbers are those of JavaScript: a whole number beyond 2^53 loses its last digits when
+it is read or written, so ids of that size should be strings.
+
 ```js
 const r = search("logs-*", {size: 0, query: {range: {"@timestamp": {gte: "now-1h"}}},
                             aggs: {s: {terms: {field: "status"}}}});

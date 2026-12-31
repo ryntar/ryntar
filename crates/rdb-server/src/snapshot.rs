@@ -2935,9 +2935,28 @@ fn status_of(rname: &str, snap: &J, uuid: &J, state: &str, global: &J, shards: &
 }
 
 /// The counters of a snapshot from its description.
-fn stats_of_doc(doc: &Doc) -> Vec<ShardStat> {
+fn stats_of_doc(srv: &Server, doc: &Doc) -> Vec<ShardStat> {
     let v = &doc.head;
     let mut out = Vec::new();
+    // (how far another node is with one is not known here, but what it is about is)
+    if in_progress(v) {
+        let cat = srv.cat();
+        let names = v["indices"].as_array().into_iter().flatten().filter_map(|i| i.as_str());
+        for i in names.filter_map(|n| cat.indices.get(n)) {
+            out.extend((0..i.shard_count()).map(|shard| ShardStat {
+                index: i.name.clone(),
+                shard,
+                stage: Stage::Started,
+                files: 0,
+                bytes: 0,
+                inc_files: 0,
+                inc_bytes: 0,
+                start: v["start_time_in_millis"].as_u64().unwrap_or(0),
+                end: 0,
+            }));
+        }
+        return out;
+    }
     for (name, i) in doc.indices() {
         for (sh, s) in Doc::shards(i).unwrap_or_default().iter().enumerate() {
             let (files, bytes) = s.size();
@@ -2983,7 +3002,7 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
                     &v["uuid"],
                     state,
                     &v["include_global_state"],
-                    &stats_of_doc(&doc),
+                    &stats_of_doc(srv, &doc),
                 )
             })
         };
@@ -2996,6 +3015,17 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
             // it is named, or other nodes may be making some
             None if rexpr.is_none() && srv.node.get().is_none() => {
                 out.extend(running.iter().filter(|x| x.repo == r).filter_map(|x| live(&r, &x.snap)))
+            }
+            // (without its name only what is known to run in it: a repository may hold thousands of others)
+            None if rexpr.is_none() => {
+                out.extend(running.iter().filter(|x| x.repo == r).filter_map(|x| live(&r, &x.snap)));
+                let others = running_elsewhere(srv);
+                let of = others.iter().filter(|x| x["repository"] == r.as_str());
+                let names: Vec<&str> = of.filter_map(|x| x["snapshot"].as_str()).collect();
+                if !names.is_empty() {
+                    let (st, _) = open(srv, &r)?;
+                    out.extend(find(&*st, &r, &names.join(","), true, of_doc)?);
+                }
             }
             None => {
                 let (st, _) = open(srv, &r)?;

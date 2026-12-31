@@ -340,8 +340,20 @@ pub struct VxWriter {
 impl VxWriter {
     /// Starts writing `path` (through a temporary file renamed by `finish`).
     pub fn new(storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
+        VxWriter::to(storage.create(&format!("{path}.tmp"))?, storage, path, kind)
+    }
+
+    /// [`VxWriter::new`] of a new segment, whose files go into its pack before it is published: that is what is made
+    /// durable, not each of them.
+    pub fn of_segment(storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
+        match storage.packs() {
+            true => VxWriter::to(storage.create_scratch(&format!("{path}.tmp"))?, storage, path, kind),
+            false => VxWriter::new(storage, path, kind),
+        }
+    }
+
+    fn to(out: Box<dyn StorageWrite>, storage: &Arc<dyn Storage>, path: &str, kind: VxKind) -> EsResult<VxWriter> {
         let tmp = format!("{path}.tmp");
-        let out = storage.create(&tmp)?;
         let mut sink = Sink {
             out: Some(out),
             written: 0,

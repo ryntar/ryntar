@@ -623,7 +623,7 @@ fn growth(a: &Analyzer) -> usize {
 
 /// Whether the analyzer makes more tokens of a text than it has words. The others that may grow write a character with
 /// several: few characters are of that kind.
-fn multiplies(a: &Analyzer) -> bool {
+pub(crate) fn multiplies(a: &Analyzer) -> bool {
     let widens = |f: &Filter| {
         matches!(
             f,
@@ -2396,6 +2396,7 @@ struct Cx<'a> {
 struct Parts {
     char_filters: std::cell::RefCell<HashMap<String, CharFilter>>,
     tokenizers: std::cell::RefCell<HashMap<String, Tokenizer>>,
+    filters: std::cell::RefCell<HashMap<String, Step>>,
 }
 
 /// What `read` makes of the definition called `name`: the one made before, if there is one.
@@ -2599,6 +2600,7 @@ fn stop_filter(words: std::collections::HashSet<String>, ignore_case: bool) -> F
 }
 
 /// How a synonym filter reads its rules through a filter that stands before it.
+#[derive(Clone)]
 enum ForSynonyms {
     /// through the filter itself
     Same,
@@ -2609,6 +2611,7 @@ enum ForSynonyms {
 }
 
 /// A token filter of a chain.
+#[derive(Clone)]
 struct Step {
     name: String,
     filters: Vec<Filter>,
@@ -2780,6 +2783,22 @@ fn int(d: &J, name: &str, default: usize) -> EsResult<usize> {
 
 /// A token filter of an analyzer of version 1 or later, given as [`parse_filter`] takes it.
 fn filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Step> {
+    let read = || read_filter_step(spec, defs, cx, before);
+    match spec {
+        // (synonyms are read with what stands before them, all others are the same in every chain)
+        J::String(name)
+            if defs
+                .get(name)
+                .and_then(|d| d["type"].as_str())
+                .is_some_and(|t| !matches!(t, "synonym" | "synonym_graph")) =>
+        {
+            once(&cx.parts.filters, name, read)
+        }
+        _ => read(),
+    }
+}
+
+fn read_filter_step(spec: &J, defs: &J, cx: Cx, before: &Before) -> EsResult<Step> {
     let empty = J::Object(Default::default());
     let (name, t, d) = match spec {
         J::String(name) => match defs.get(name) {

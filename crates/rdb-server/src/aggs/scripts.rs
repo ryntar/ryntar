@@ -436,6 +436,8 @@ impl Computed {
         }
         let mut out = Mapping::clone(mapping);
         for (i, s) in self.scripts.iter().enumerate() {
+            // (a long one is read anew for each shard)
+            crate::util::in_time();
             s.program().map_err(|e| s.explain(e))?;
             if let Some(f) = s.field(i, mapping)? {
                 out.fields.insert(format!("{MARK}{i}"), f);

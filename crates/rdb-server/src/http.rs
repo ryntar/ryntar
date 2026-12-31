@@ -366,6 +366,7 @@ impl Gate {
             ["_cluster", "health"] => has("wait_for_status"),
             ["_cluster", "health", ..] => true,
             ["_tasks", _] => req.method == "GET" && has("wait_for_completion"),
+            ["_async_search", _] => req.method == "GET" && has("wait_for_completion_timeout"),
             _ => false,
         }
     }

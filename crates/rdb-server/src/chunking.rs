@@ -241,17 +241,17 @@ impl Chunking {
     }
 
     /// The pieces of a text, in their order; those next to each other may share words.
-    pub(crate) fn cut(&self, t: &str) -> Vec<Piece> {
-        match self {
+    pub(crate) fn cut(&self, t: &str) -> EsResult<Vec<Piece>> {
+        Ok(match self {
             Chunking::None => vec![(0, t.len())],
             Chunking::Word { max, overlap } => by_words(t, *max, *overlap),
             Chunking::Sentence { max, overlap } => by_sentences(t, *max, *overlap),
             Chunking::Recursive { max, separators } => {
                 let mut out = Vec::new();
-                split(t, 0..t.len(), *max, separators, &mut out);
+                split(t, 0..t.len(), *max, separators, &mut out)?;
                 out
             }
-        }
+        })
     }
 }
 
@@ -416,12 +416,29 @@ fn last_words(s: &Sentence, n: usize) -> usize {
     starts[starts.len().saturating_sub(n)]
 }
 
-fn split(t: &str, part: std::ops::Range<usize>, max: usize, by: &[(String, regex::Regex)], out: &mut Vec<Piece>) {
+fn split(
+    t: &str,
+    part: std::ops::Range<usize>,
+    max: usize,
+    by: &[(String, regex::Regex)],
+    out: &mut Vec<Piece>,
+) -> EsResult<()> {
+    let on_time = || crate::search::check_time("the texts were still to be cut");
+    on_time()?;
     let outer = |a: usize, b: usize| a == 0 || b == t.len();
     let here = &t[part.clone()];
     if count(&segments(here), outer(part.start, part.end)) <= max {
         out.push((part.start, part.end));
-        return;
+        return Ok(());
+    }
+    // (a separator that is not in it changes nothing, and its words were counted)
+    let mut by = by;
+    while let Some(((_, first), rest)) = by.split_first() {
+        on_time()?;
+        if first.find_iter(here).any(|m| m.start() > 0) {
+            break;
+        }
+        by = rest;
     }
     let Some(((_, separator), rest)) = by.split_first() else {
         out.extend(
@@ -429,12 +446,15 @@ fn split(t: &str, part: std::ops::Range<usize>, max: usize, by: &[(String, regex
                 .into_iter()
                 .map(|p| (p.0 + part.start, p.1 + part.start)),
         );
-        return;
+        return Ok(());
     };
     let cuts = separator.find_iter(here).map(|m| part.start + m.start());
     let mut pieces: Vec<(usize, usize, usize)> = Vec::new();
     let mut from = part.start;
-    for cut in cuts.filter(|c| *c > part.start).chain([part.end]) {
+    for (n, cut) in cuts.filter(|c| *c > part.start).chain([part.end]).enumerate() {
+        if n % 64 == 0 {
+            on_time()?;
+        }
         let size = count(&segments(&t[from..cut]), outer(from, cut));
         match pieces.last_mut() {
             Some(p) if p.2 + size <= max || p.2 == 0 && rest.is_empty() => {
@@ -446,8 +466,9 @@ fn split(t: &str, part: std::ops::Range<usize>, max: usize, by: &[(String, regex
         from = cut;
     }
     for (a, b, _) in pieces {
-        split(t, a..b, max, rest, out);
+        split(t, a..b, max, rest, out)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -463,7 +484,7 @@ mod tests {
         for (k, want) in d["chunks"].as_object().unwrap() {
             let (text, how) = k.split_once('/').unwrap();
             let text = d["texts"][text].as_str().unwrap();
-            let pieces = Chunking::parse(&d["settings"][how]).unwrap().cut(text);
+            let pieces = Chunking::parse(&d["settings"][how]).unwrap().cut(text).unwrap();
             let (mut from, mut to) = (Utf16::new(text), Utf16::new(text));
             let got: Vec<J> = pieces.iter().map(|p| json!([from.at(p.0), to.at(p.1)])).collect();
             if J::Array(got) != *want {
@@ -483,7 +504,7 @@ mod tests {
             Chunking::parse(&json!({"strategy": "sentence", "max_chunk_size": 250, "sentence_overlap": 1})).unwrap();
         let (mut from, mut to) = (Utf16::new(&text), Utf16::new(&text));
         let units: Vec<u16> = text.encode_utf16().collect();
-        for (a, b) in how.cut(&text) {
+        for (a, b) in how.cut(&text).unwrap() {
             let of = &units[from.at(a)..to.at(b)];
             assert_eq!(String::from_utf16(of).unwrap(), text[a..b]);
         }
@@ -513,7 +534,7 @@ mod tests {
                 json!({"strategy": "recursive", "max_chunk_size": 10, "separator_group": "markdown"}),
             ] {
                 let mut covered = 0;
-                for (a, b) in Chunking::parse(&how).unwrap().cut(t) {
+                for (a, b) in Chunking::parse(&how).unwrap().cut(t).unwrap() {
                     assert!(a <= covered && (b > a || t.is_empty()), "{how} {t:?}");
                     covered = covered.max(b);
                 }

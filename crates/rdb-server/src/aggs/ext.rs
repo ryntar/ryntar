@@ -1732,7 +1732,7 @@ pub(super) struct Walk<'d> {
     /// some enclosing aggregation has several buckets
     many: bool,
     /// the background statistics of the `significant_terms` of the shard, by the address of the definition
-    backgrounds: HashMap<usize, Arc<Background>>,
+    backgrounds: HashMap<(usize, bool), Arc<Background>>,
 }
 
 /// After the last segment of a shard: every aggregation that waited for the whole shard finishes its
@@ -1862,7 +1862,7 @@ struct Background {
     /// the documents of the background
     superset: u64,
     /// per term, the documents of the background that have it
-    freq: HashMap<TKey, u64, rustc_hash::FxBuildHasher>,
+    freq: HashMap<TKey, u64, TermHash>,
     /// `min_doc_count: 0` over terms: every term of the shard, ascending
     terms: Vec<TKey>,
     /// for a text: the documents of the background in each segment, where they are not all of them
@@ -1893,7 +1893,8 @@ impl Background {
 /// index with nested fields is always filtered, to leave the nested objects out), and in the frequency of a
 /// term where that is read from the terms dictionary (keyword and boolean fields, no filter). A term of a
 /// nested field is counted in the documents that have it in some object.
-fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
+/// `terms`: whether the documents of each term are wanted, not only how many documents there are.
+fn background(def: &SigDef, ctx: &ShardCtx<'_>, terms: bool) -> EsResult<Background> {
     let mut bg = Background {
         superset: 0,
         freq: HashMap::default(),
@@ -1920,7 +1921,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         };
         crate::util::in_time();
         bg.superset += if filtered { counted.len() } else { st.seg.rows as u64 };
-        let Some(f) = field else { continue };
+        let Some(f) = field.filter(|_| terms) else { continue };
         if def.text.is_some() {
             // (the frequencies of a text are those of its index, asked for the terms a shard sends)
             if filtered {
@@ -2034,11 +2035,14 @@ fn text_terms(analyzer: &crate::analysis::Analyzer, paths: &[String], raw: &[u8]
 /// What a shard sends for a `significant_terms`: its `shard_size` best terms by the score they have on the
 /// shard, taken through the same queue, in the same order, as Elasticsearch takes them.
 fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_>, w: &mut Walk<'d>) -> EsResult<()> {
-    let bg = match w.backgrounds.get(&(d as *const AggDef as usize)) {
+    // (a bucket without a term compares nothing: the values of the whole shard are not read for it)
+    let terms = !sig.map.is_empty() || def.min_doc_count == 0;
+    let of = (d as *const AggDef as usize, terms);
+    let bg = match w.backgrounds.get(&of) {
         Some(bg) => bg.clone(),
         None => {
-            let bg = Arc::new(background(def, ctx)?);
-            w.backgrounds.insert(d as *const AggDef as usize, bg.clone());
+            let bg = Arc::new(background(def, ctx, terms)?);
+            w.backgrounds.insert(of, bg.clone());
             bg
         }
     };

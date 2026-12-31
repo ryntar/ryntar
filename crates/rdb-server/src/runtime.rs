@@ -1015,6 +1015,29 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
                 match x {
                     // (what a script is given)
                     _ if k == "params" => {}
+                    // (the names of fields inside its text)
+                    J::Object(q) if queries && matches!(k.as_str(), "query_string" | "simple_query_string") => {
+                        let text = q.get("query").and_then(|t| t.as_str()).unwrap_or("");
+                        for (at, _) in text.match_indices(':').filter(|_| k == "query_string") {
+                            let part = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '+' | '-' | '!' | '"');
+                            let name = text[..at].rsplit(part).next().unwrap_or("");
+                            if let Some(n) = names.get(name) {
+                                found(n);
+                            }
+                        }
+                        let of = q.get("fields").or_else(|| q.get("default_field"));
+                        let of = match of {
+                            Some(J::Array(a)) => &a[..],
+                            Some(one) => std::slice::from_ref(one),
+                            None => &[],
+                        };
+                        for f in of.iter().filter_map(|f| f.as_str()) {
+                            let f = f.split('^').next().unwrap_or(f);
+                            for n in names.iter().filter(|n| f != "*" && crate::util::wildcard(f, n)) {
+                                found(n);
+                            }
+                        }
+                    }
                     J::Object(by_field) if queries && OF_ONE_FIELD.contains(&k.as_str()) => {
                         for (f, options) in by_field {
                             if let Some(n) = names.get(f.as_str()) {

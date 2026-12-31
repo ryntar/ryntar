@@ -2219,6 +2219,17 @@ impl Mapping {
                     }
                 }
             }
+            // (each new field of a document is compared with the names of all)
+            let names = |t: &J| -> usize {
+                let of = ["match", "unmatch", "path_match", "path_unmatch", "match_mapping_type"];
+                of.iter().map(|k| t[*k].as_array().map_or(1, |a| a.len())).sum()
+            };
+            let all: usize = list.iter().map(|(_, t)| names(t)).sum();
+            if all > MAX_TEMPLATE_NAMES && !crate::memgov::is_acknowledged() {
+                return Err(EsError::illegal(format!(
+                    "[dynamic_templates] have {all} patterns, more than the limit of {MAX_TEMPLATE_NAMES}"
+                )));
+            }
             self.dynamic_templates = list;
         }
         for (key, slot) in [
@@ -2736,6 +2747,8 @@ pub(crate) const PAIRS: &str = "._index_phrase";
 
 /// The levels a mapping may have, whatever `index.mapping.depth.limit` says.
 pub const MAX_LEVELS: usize = 100;
+/// The patterns of all dynamic templates of an index.
+const MAX_TEMPLATE_NAMES: usize = 10_000;
 
 /// Refuses objects nested deeper than `index.mapping.depth.limit`; `path`: a field.
 pub fn check_levels(path: &str, limit: usize) -> EsResult<()> {

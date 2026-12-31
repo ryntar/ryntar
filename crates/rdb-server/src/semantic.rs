@@ -495,7 +495,7 @@ fn wants(srv: &Server, i: usize, d: &mut Text) -> EsResult<Vec<(String, Piece)>>
                 crate::search::check_time("the texts were still to be cut")?;
                 let (mut from, mut to) = (Utf16::new(t), Utf16::new(t));
                 if !t.trim().is_empty() {
-                    for (a, b) in cut.cut(t) {
+                    for (a, b) in cut.cut(t)? {
                         out.push((
                             id.to_string(),
                             Piece {
@@ -1215,6 +1215,8 @@ fn vector(srv: &Server, id: &str, text: &str, made: &mut Known) -> EsResult<J> {
         return Ok(v.clone());
     }
     crate::query::limits::check_clauses(made.len())?;
+    // (each may take the service half a minute: the client may have gone, or the time of the search be over)
+    crate::util::in_time();
     let e = Endpoint::get(srv, id)?;
     let v = inference::embed(&e, &[text], None, None)?;
     let v: J = v.into_iter().flatten().map(crate::vectors::f32_json).collect();

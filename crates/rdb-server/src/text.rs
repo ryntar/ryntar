@@ -166,7 +166,7 @@ struct Part {
     sum_ttf: u64,
 }
 
-fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<rdb_common::sync::Arc<crate::analysis::Analyzer>> {
+pub(crate) fn analyzer_of(f: &FieldDef, reg: &Registry) -> EsResult<rdb_common::sync::Arc<crate::analysis::Analyzer>> {
     match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => reg.get(analyzer),
         _ => reg.get("keyword"),

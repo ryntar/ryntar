@@ -84,7 +84,8 @@ fn parse_dir(path: &str, b: &[u8]) -> Result<Dir> {
 const PIECE: u64 = 4 << 20;
 
 /// Writes `{base}.pack` from the files `{base}.{suffix}` of `suffixes` that exist, then deletes them; the
-/// number of files packed. Through a temporary file and a rename: a pack is whole or absent.
+/// number of files packed. Through a temporary file and a rename: a pack is whole or absent. The files may be written
+/// without making them durable ([`Storage::create_scratch`]): a file that stays alone is written anew.
 pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<usize> {
     let mut members: Vec<(&String, u64)> = Vec::new();
     for s in suffixes {
@@ -92,6 +93,30 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         if st.exists(&p)? {
             members.push((s, st.size(&p)?));
         }
+    }
+    // (piece by piece: a member may be larger than the memory there is)
+    // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
+    let copy = |p: &str, len: u64, w: &mut dyn StorageWrite| -> Result<()> {
+        let own = st.open_read(p)?;
+        let mut off = 0;
+        while off < len {
+            let n = (len - off).min(PIECE);
+            let piece = match &own {
+                Some(f) => f.read_at(off, n as usize)?,
+                None => st.read_at(p, off, n as usize)?,
+            };
+            w.write_all(&piece)?;
+            off += n;
+        }
+        Ok(())
+    };
+    if let [(s, len)] = members[..] {
+        let path = format!("{base}.{s}");
+        let tmp = format!("{path}.tmp");
+        let mut w = st.create(&tmp)?;
+        copy(&path, len, &mut *w)?;
+        w.finish()?;
+        st.rename_unsynced(&tmp, &path)?;
     }
     if members.len() < 2 {
         return Ok(0);
@@ -107,20 +132,7 @@ pub fn write_pack(st: &dyn Storage, base: &str, suffixes: &[String]) -> Result<u
         let pad = (ALIGN - at % ALIGN) % ALIGN;
         w.write_all(&zeros[..pad as usize])?;
         at += pad;
-        // (piece by piece: a member may be larger than the memory there is)
-        // (opened for this alone: a storage keeps the files open it is asked to read from, and there may be thousands)
-        let p = format!("{base}.{s}");
-        let own = st.open_read(&p)?;
-        let mut off = 0;
-        while off < *len {
-            let n = (len - off).min(PIECE);
-            let piece = match &own {
-                Some(f) => f.read_at(off, n as usize)?,
-                None => st.read_at(&p, off, n as usize)?,
-            };
-            w.write_all(&piece)?;
-            off += n;
-        }
+        copy(&format!("{base}.{s}"), *len, &mut *w)?;
         dir.extend_from_slice(&(s.len() as u16).to_le_bytes());
         dir.extend_from_slice(s.as_bytes());
         dir.extend_from_slice(&at.to_le_bytes());
