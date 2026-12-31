@@ -979,6 +979,8 @@ fn typed(out: &mut Map<String, J>, name: String, t: &str) {
         let above = name[..i].to_string();
         out.entry(above).or_insert_with(|| json!({"type": "object"}));
     }
+    // (the factor of a scaled one is not known)
+    let t = if t == "scaled_float" { "float" } else { t };
     out.insert(name, json!({ "type": t }));
 }
 
@@ -1333,6 +1335,15 @@ pub(super) fn make_dest(srv: &Server, doc: &J) -> EsResult<()> {
         Err(e) if e.typ == "resource_already_exists_exception" => return Ok(()),
         r => r?,
     };
+    let done = make_aliases(srv, doc, dest);
+    if done.is_err() {
+        // (it is empty yet: with it the next try would take the aliases for made)
+        let _ = crate::memgov::apart(|| srv.dispatch("DELETE", &path, vec![], &J::Null));
+    }
+    done
+}
+
+fn make_aliases(srv: &Server, doc: &J, dest: &str) -> EsResult<()> {
     let mut actions = Vec::new();
     for a in doc["dest"]["aliases"].as_array().into_iter().flatten() {
         let name = a["alias"].as_str().unwrap_or_default();
@@ -1419,7 +1430,24 @@ pub(super) fn check(srv: &Server, doc: &J, source: bool) -> EsResult<()> {
 /// The indices of the source; a name that is none is told in `why`.
 fn resolved(srv: &Server, doc: &J, why: &mut Vec<String>) -> EsResult<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for one in texts(&doc["source"]["index"]).iter().flat_map(|e| e.split(',')) {
+    let asked = texts(&doc["source"]["index"]);
+    let all: Vec<&str> = asked.iter().flat_map(|e| e.split(',')).collect();
+    // (what is left out is left out of what came before it: only the whole says that)
+    if all.iter().skip(1).any(|one| one.starts_with('-')) {
+        for one in all.iter().filter(|one| !one.starts_with('-') && !one.contains('*')) {
+            if srv.cat().resolve(one, false).is_err() {
+                why.push(format!("no such index [{one}]"));
+            }
+        }
+        if why.is_empty() {
+            let whole = all.join(",");
+            let seen = crate::scope::narrow(srv, "POST", "_search", Some(&whole))?;
+            let found = srv.cat().resolve(seen.as_deref().unwrap_or(&whole), false)?;
+            out.extend(found.iter().map(|i| i.name.clone()));
+        }
+        return Ok(out);
+    }
+    for one in all {
         let seen = crate::scope::narrow(srv, "POST", "_search", Some(one))?;
         match srv.cat().resolve(seen.as_deref().unwrap_or(one), false) {
             Ok(all) => out.extend(all.iter().map(|i| i.name.clone())),

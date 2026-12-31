@@ -795,7 +795,7 @@ fn processors_give_what_they_gave_piece_by_piece() {
             .clone()
     };
     assert_eq!(gsub("x", "yy", "axbxc"), "ayybyyc");
-    assert_eq!(gsub("x*", "-", "axb"), "-a-b-");
+    assert_eq!(gsub("x*", "-", "axb"), "-a--b-");
     assert_eq!(gsub("(b)(c)?", "[$1$2]", "abcb"), "a[bc][b]");
     assert_eq!(gsub("q", "$1", "abc"), "abc");
     assert_eq!(gsub("é", "e", "éaé"), "eae");

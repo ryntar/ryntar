@@ -117,6 +117,7 @@ pub(crate) fn payloads(
     let mut e = e.clone();
     e.exp = 0;
     let (mut recs, mut bytes, mut failed) = (Vec::new(), 0, None);
+    crate::log::read_failed();
     let _ = crate::aof::each_record_of(&e, &mut |r| {
         if bytes >= most {
             if let Err(e) = f(payload(&std::mem::take(&mut recs)), false) {
@@ -133,6 +134,7 @@ pub(crate) fn payloads(
     });
     match failed {
         Some(e) => Err(e),
+        None if crate::log::read_failed() => Err(Reply::err("ERR an entry of the stream cannot be read from its file")),
         None => f(payload(&recs), true),
     }
 }

@@ -569,6 +569,13 @@ pub(super) fn part(name: &str) -> Result<usize, String> {
 
 /// How many times the part `p` lies between two instants (nanoseconds), or what overflows.
 pub(super) fn difference(p: usize, from: i128, to: i128, zone: &Zone) -> Result<i64, String> {
+    let n = between(p, from, to, zone);
+    i32::try_from(n)
+        .map(i64::from)
+        .map_err(|_| format!("[{n}] out of [integer] range"))
+}
+
+fn between(p: usize, from: i128, to: i128, zone: &Zone) -> i128 {
     let ms = |n: i128| n.div_euclid(1_000_000) as i64;
     let time = |unit: i128| (to - from) / unit;
     // whole months between the two, as java.time counts them
@@ -590,7 +597,7 @@ pub(super) fn difference(p: usize, from: i128, to: i128, zone: &Zone) -> Result<
         let local = |n: i128| n + i128::from(zone.offset_at(ms(n))) * 1_000_000;
         (local(to) - local(from)) / (i128::from(DAY) * 1_000_000)
     };
-    let n: i128 = match PARTS[p].0 {
+    match PARTS[p].0 {
         "YEAR" => i128::from(months() / 12),
         "QUARTER" => i128::from(months() / 3),
         "MONTH" => i128::from(months()),
@@ -602,10 +609,7 @@ pub(super) fn difference(p: usize, from: i128, to: i128, zone: &Zone) -> Result<
         "MILLISECOND" => time(1_000_000),
         "MICROSECOND" => time(1_000),
         _ => time(1),
-    };
-    i32::try_from(n)
-        .map(i64::from)
-        .map_err(|_| format!("[{n}] out of [integer] range"))
+    }
 }
 
 /// How many of the part `of` fit into the part `into` an instant is in: `DATE_UNIT_COUNT`.
@@ -640,5 +644,5 @@ pub(super) fn fitting(of: usize, into: usize, ms: i64, zone: &Zone) -> Result<i6
     let start = unit.floor(ms, zone);
     let end = shifted(start, next, 1, zone).map_err(|_| "long overflow")?;
     let ns = |ms: i64| i128::from(ms) * 1_000_000;
-    difference(of, ns(start), ns(end), zone)
+    i64::try_from(between(of, ns(start), ns(end), zone)).map_err(|_| "long overflow".into())
 }

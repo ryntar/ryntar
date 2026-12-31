@@ -254,7 +254,7 @@ pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
         "idletime" if lfu => Reply::err("ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."),
         "idletime" => Reply::Int(now_s.saturating_sub(e.lru) as i64),
         "freq" if !lfu => Reply::err("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust."),
-        _ => Reply::Int(e.freq as i64),
+        _ => Reply::Int(e.freq_at(now_s / 60) as i64),
     }
 }
 

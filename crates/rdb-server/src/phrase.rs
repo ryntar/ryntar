@@ -31,8 +31,9 @@ impl Dict {
         /// (a snapshot is not kept alive for it)
         type ShardRef = rdb_common::sync::Weak<crate::index::ShardSnapshot>;
         static KEPT: rdb_common::sync::Mutex<Vec<Kept>> = rdb_common::sync::Mutex::new(Vec::new());
-        /// Terms of all dictionaries kept.
-        const MOST: usize = 1 << 20;
+        /// Bytes of all dictionaries kept.
+        const MOST: usize = 64 << 20;
+        let bytes = |d: &Dict| -> usize { d.terms.keys().map(|t| t.len() + 64).sum() };
         let same = |k: &Kept| {
             k.0 == field
                 && k.1.len() == targets.len()
@@ -50,12 +51,13 @@ impl Dict {
             return Ok(None);
         };
         let d = Arc::new(d);
+        let takes = bytes(&d);
         let mut kept = lock();
         kept.retain(|k| k.1.iter().all(|w| w.strong_count() > 0) && !same(k));
-        while !kept.is_empty() && kept.iter().map(|k| k.2.terms.len()).sum::<usize>() + d.terms.len() > MOST {
+        while !kept.is_empty() && kept.iter().map(|k| bytes(&k.2)).sum::<usize>() + takes > MOST {
             kept.remove(0);
         }
-        if d.terms.len() <= MOST {
+        if takes <= MOST {
             let snaps = targets.iter().map(|t| Arc::downgrade(&t.snap)).collect();
             kept.push((field.to_string(), snaps, d.clone()));
         }

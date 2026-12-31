@@ -25,7 +25,9 @@ pub trait StateMachine: Send + Sync {
     fn write_snapshot(&self, w: &mut dyn std::io::Write) -> serde_json::Result<()> {
         serde_json::to_writer(w, &self.snapshot())
     }
-    fn restore(&self, snap: &str);
+    /// Reads a state. What is given back puts it in the place of the one there is: one that cannot be read changes
+    /// nothing.
+    fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>>;
 }
 
 /// A command in the log. It is a text there, shared by all who send, write or apply it: as a tree it takes many times
@@ -255,6 +257,8 @@ struct Inner {
     journal: Option<Journal>,
     /// the node stops: the state is in its file alone, which the versions before read too
     closed: bool,
+    /// the log was not compacted: when it is tried again
+    compact_after: Option<std::time::Instant>,
     role: Role,
     leader: Option<String>,
     /// a follower: it has all that its leader said was decided, in the last message of the leader
@@ -487,7 +491,8 @@ impl Raft {
             Err(e) => return Err(fail(e.to_string())),
         };
         if p.snap_index > 0 {
-            sm.restore(p.snap.get());
+            sm.restore(p.snap.get())
+                .map_err(|e| fail(format!("its snapshot cannot be read: {}", e.reason)))?();
         }
         let applied = p.snap_index;
         let agent = crate::tls::peer_agent(ureq::AgentBuilder::new())
@@ -503,6 +508,7 @@ impl Raft {
                 dirty: false,
                 journal: None,
                 closed: false,
+                compact_after: None,
                 role: Role::Follower,
                 leader: None,
                 has_all: false,
@@ -591,10 +597,21 @@ impl Raft {
             std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
             Ok(())
         };
+        // (a file that nothing names yet goes again if this fails: on a full disk one would be left by each try)
+        struct Unnamed(Option<PathBuf>);
+        impl Drop for Unnamed {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut unnamed = [Unnamed(None), Unnamed(Some(self.path.with_extension("tmp")))];
         let journal = if closed {
             None
         } else {
             let number = self.journals.fetch_add(1, Ordering::Relaxed) + 1;
+            unnamed[0].0 = Some(Self::journal_path(dir, number));
             let file = std::fs::File::create(Self::journal_path(dir, number)).map_err(io)?;
             file.sync_all().map_err(io)?;
             // (it is there before the state file names it)
@@ -628,6 +645,7 @@ impl Raft {
         f.sync_all().map_err(io)?;
         drop(f);
         std::fs::rename(&tmp, &self.path).map_err(io)?;
+        unnamed.iter_mut().for_each(|u| u.0 = None);
         sync_dir()?;
         // (those of the files before; one that stays is deleted the next time)
         let own = journal.as_ref().map(|j| Self::journal_path(dir, j.number));
@@ -1134,7 +1152,12 @@ impl Raft {
         }
         // log compaction by snapshot
         let bytes = || i.p.log.iter().map(|e| e.cmd.get().len()).sum::<usize>();
-        if i.applied > i.p.snap_index && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES) {
+        // (one that failed is not tried again at once: each try writes the whole state, and the disk may be full)
+        let now = std::time::Instant::now();
+        if i.applied > i.p.snap_index
+            && i.compact_after.is_none_or(|t| now >= t)
+            && (i.p.log.len() > COMPACT_EVERY || bytes() > COMPACT_BYTES)
+        {
             let upto = i.applied;
             let np = Persist {
                 term: i.p.term,
@@ -1147,9 +1170,16 @@ impl Raft {
             // swap only after the compacted state is durable; on error keep the longer log and retry later
             // (the state goes into the file as it is, and its text is made when the one before is gone: this thread cannot
             // be refused, and has the tree and one text at the most. The lock is held, nothing changes it meanwhile)
-            if let Ok(journal) = self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
-                i.replace(np, journal);
-                i.p.snap = self.sm.snapshot().into();
+            match self.write_with(&np, i.closed, &|w| self.sm.write_snapshot(w)) {
+                Ok(journal) => {
+                    i.replace(np, journal);
+                    i.p.snap = self.sm.snapshot().into();
+                    i.compact_after = None;
+                }
+                Err(e) => {
+                    rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "raft: the log was not compacted"; err = e.as_str());
+                    i.compact_after = Some(std::time::Instant::now() + Duration::from_secs(10));
+                }
             }
         }
         self.cv.notify_all();
@@ -1311,12 +1341,22 @@ impl Raft {
                         Vec::new()
                     },
                 };
+                let restored = match !keep || i.applied < si {
+                    true => match self.sm.restore(np.snap.get()) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "raft: the state of the master cannot be read"; error = e.reason.as_str());
+                            return retry(&i);
+                        }
+                    },
+                    false => None,
+                };
                 match self.write(&np, i.closed) {
                     Ok(journal) => i.replace(np, journal),
                     Err(_) => return retry(&i),
                 }
-                if !keep || i.applied < si {
-                    self.sm.restore(i.p.snap.get());
+                if let Some(f) = restored {
+                    f();
                     i.applied = si;
                 }
                 // (that may have taken longer than the leader has to be heard: nobody could tell of it meanwhile)
@@ -1519,8 +1559,9 @@ mod tests {
         fn snapshot(&self) -> Box<RawValue> {
             text_of(&*self.0.lock().unwrap())
         }
-        fn restore(&self, snap: &str) {
-            *self.0.lock().unwrap() = crate::jsonin::from_str(snap).unwrap();
+        fn restore(&self, snap: &str) -> EsResult<Box<dyn FnOnce() + '_>> {
+            let of = crate::jsonin::from_str(snap).map_err(|e| EsError::illegal(e.to_string()))?;
+            Ok(Box::new(move || *self.0.lock().unwrap() = of))
         }
     }
 

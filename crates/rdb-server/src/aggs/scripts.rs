@@ -555,6 +555,11 @@ impl<'s> Run<'s> {
                 "[_score] in the script of an aggregation that collects its documents after the others",
             ));
         }
+        if bound.wants_score() && st.seg.child.is_some() {
+            return Err(EsError::unsupported(
+                "[_score] in the script of an aggregation of nested objects",
+            ));
+        }
         Ok(Run {
             ip: matches!(f.ty, FType::Ip),
             number: s.field.is_some() && !matches!(f.ty, FType::Keyword { .. } | FType::Ip),

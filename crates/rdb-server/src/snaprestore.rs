@@ -570,6 +570,8 @@ struct RestoreIndex {
     failed: usize,
     /// the closed index it takes the place of
     instead: Option<String>,
+    /// it has the aliases of that index, whatever they are by then
+    keeps: bool,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -669,6 +671,7 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
         sources,
         failed,
         instead: None,
+        keeps: false,
     })
 }
 
@@ -743,6 +746,11 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     let mut picked = select(&have, pats.as_deref(), ignore)?;
     let rename = Rename::parse(b)?;
     let renamed = |n: &str| rename.as_ref().map_or_else(|| Ok(n.to_string()), |r| r.apply(n));
+    // (an index of a data stream stays one by its name)
+    let renamed_index = |n: &str| match n.strip_prefix(".ds-").filter(|_| in_streams.contains(n)) {
+        Some(rest) => renamed(rest).map(|n| format!(".ds-{n}")),
+        None => renamed(n),
+    };
     let mut streams = Vec::new();
     for s in &stream_names {
         if !picked.remove(*s) {
@@ -757,7 +765,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         new["indices"] = json!(backing
             .iter()
             .filter(|i| payload.contains_key(i.as_str()))
-            .map(|i| renamed(i))
+            .map(|i| renamed_index(i))
             .collect::<EsResult<Vec<_>>>()?);
         if crate::datastream::all(srv).contains_key(&name) {
             return Err(err(format!(
@@ -780,7 +788,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
     let mut failed_shards = 0;
     let mut order = crate::jmap::JavaMap::default();
     for name in doc.indices().map(|x| x.0).filter(|n| picked.contains(*n)) {
-        let target = renamed(name)?;
+        let target = renamed_index(name)?;
         order.put(&target);
         if let Some(prev) = from.insert(target.clone(), name) {
             return Err(restore_err(format!(
@@ -823,6 +831,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
                     )));
                 }
                 p.instead = Some(old.uuid.clone());
+                p.keeps = !include_aliases;
                 if !include_aliases {
                     let of = cat
                         .aliases
@@ -1249,7 +1258,14 @@ fn register_local(
         }
         cat.aliases.retain(|_, m| !m.is_empty());
         for (p, i) in plan.indices.iter().zip(open) {
-            for (a, m) in &p.aliases {
+            // (they may have changed while the files were copied)
+            for (a, _, m) in aliases_before.iter().filter(|x| p.keeps && x.1 == p.target) {
+                cat.aliases
+                    .entry(a.clone())
+                    .or_default()
+                    .insert(p.target.clone(), m.clone());
+            }
+            for (a, m) in p.aliases.iter().filter(|_| !p.keeps) {
                 cat.aliases
                     .entry(a.clone())
                     .or_default()
@@ -1349,10 +1365,17 @@ fn run_cluster(
         /// (the closed index whose place it takes)
         #[serde(skip_serializing_if = "Option::is_none")]
         instead: Option<&'a str>,
+        /// (it is closed still, or nothing happens)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        closed: Option<bool>,
+        /// (with the aliases it has then)
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keeps: Option<bool>,
     }
     let whole = n.masters_know(1);
     let unique = n.masters_know(3).then_some(true);
     let views = n.masters_know(4).then_some(true);
+    let fifth = n.masters_know(5).then_some(true);
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let mut created: Vec<&RestoreIndex> = Vec::new();
     let res = crate::memgov::guarded(|| {
@@ -1390,12 +1413,15 @@ fn run_cluster(
                 name: &p.target,
                 meta: &p.meta,
                 aliases: match whole {
+                    true if p.keeps && fifth.is_some() => json!({}),
                     true => json!({"set": p.aliases.iter().map(|(a, m)| json!([a, p.target, m])).collect::<Vec<_>>()}),
                     false => J::Null,
                 },
                 unique,
                 views,
                 instead: p.instead.as_deref(),
+                closed: fifth,
+                keeps: fifth.filter(|_| p.keeps),
             };
             let r = crate::memgov::apart(|| n.propose_sync(create))?;
             if crate::cluster::is_own(&r, &p.meta.uuid) {

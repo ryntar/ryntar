@@ -43,6 +43,7 @@ type Rings = Vec<Vec<(f64, f64)>>;
 mod agg;
 #[path = "esql_fun.rs"]
 mod fun;
+pub(crate) use fun::java_f64;
 #[path = "esql_exec.rs"]
 pub(crate) mod native;
 #[path = "esql_parse.rs"]
@@ -258,13 +259,8 @@ impl Shape {
                     false => crate::geo::polygon(p.clone(), false),
                 })
                 .collect(),
-            Shape::BBox(minx, maxx, maxy, miny) => vec![vec![vec![
-                (minx, maxy),
-                (maxx, maxy),
-                (maxx, miny),
-                (minx, miny),
-                (minx, maxy),
-            ]]],
+            // (two of them, if it goes over the date line)
+            Shape::BBox(minx, maxx, maxy, miny) => crate::geo::envelope(minx, maxy, maxx, miny),
         }
     }
     fn geojson(&self) -> J {
@@ -463,7 +459,13 @@ fn cell_rect(ty: Ty, c: u64) -> Option<(f64, f64, f64, f64)> {
 
 /// A WKT `POINT`, `POLYGON`, `MULTIPOLYGON` or `BBOX` as GeoJSON (`envelope` for a box).
 pub fn wkt_geojson(s: &str) -> Option<J> {
-    parse_wkt(s).map(|sh| sh.geojson())
+    let mut words = Wkt {
+        s,
+        i: 0,
+        refused: false,
+        over: true,
+    };
+    words.shape().ok().map(|sh| sh.geojson())
 }
 
 /// The shape a text in the well-known form stands for, or what is wrong with it as Elasticsearch says it. The shapes
@@ -473,6 +475,7 @@ fn read_wkt(s: &str) -> Result<Shape, String> {
         s,
         i: 0,
         refused: false,
+        over: false,
     };
     let shape = words.shape();
     match shape {
@@ -488,6 +491,7 @@ fn parse_wkt(s: &str) -> Option<Shape> {
         s,
         i: 0,
         refused: false,
+        over: false,
     }
     .shape()
     .ok()
@@ -499,6 +503,8 @@ struct Wkt<'a> {
     i: usize,
     /// the error is that this server has no such shape
     refused: bool,
+    /// coordinates past the date line and the poles are taken, as a field of shapes takes them
+    over: bool,
 }
 
 impl<'a> Wkt<'a> {
@@ -616,6 +622,10 @@ impl<'a> Wkt<'a> {
             if let Some(w) = self.ahead().filter(|w| !matches!(*w, "," | ")")) {
                 return Err(format!("expected ) but found: {w}"));
             }
+            // (a field of shapes leaves the height out, or refuses it itself: see `geo::altitude`)
+            if self.over {
+                return Ok((x, y));
+            }
             return Err(self.not_here("a position with a height"));
         }
         Ok((x, y))
@@ -710,7 +720,11 @@ impl<'a> Wkt<'a> {
             }
             kind => return Err(self.not_here(format!("a shape of type [{kind}]"))),
         };
+        let over = self.over;
         let sides = |x: f64, y: f64| -> Result<(), String> {
+            if over {
+                return Ok(());
+            }
             if !(-180.0..=180.0).contains(&x) {
                 return Err(format!("invalid longitude {}; must be between -180.0 and 180.0", jd(x)));
             }
@@ -1238,6 +1252,11 @@ impl<'a> Ctx<'a> {
     }
 
     fn compile(&self, n: &Node, cols: &[Col]) -> EsResult<(E, Ty)> {
+        // (looked for among the keys and the columns)
+        crate::util::paced(match self.place {
+            Place::Aggregates(made) => 1 + made.keys.len() + cols.len() / 8,
+            _ => 1 + cols.len() / 8,
+        });
         // (a key that is made of a grouping function may be named by an aggregate too)
         if let (Place::Argument(_, made), Ast::Call(name, _)) = (self.place, &n.ast) {
             if ["bucket", "bin", "tbucket"]
@@ -1297,7 +1316,7 @@ impl<'a> Ctx<'a> {
             Ast::Bin("or", ..) => self.either(n, cols)?,
             Ast::Bin(op, l, r) => {
                 let (a, b) = (self.compile(l, cols)?, self.compile(r, cols)?);
-                self.binary(n, op, (a.0, a.1, (**l).clone()), (b.0, b.1, (**r).clone()))?
+                self.binary(n, op, (a.0, a.1, &**l), (b.0, b.1, &**r))?
             }
             Ast::In(e, all) => self.within(n, e, all, cols)?,
             Ast::Like(e, patterns, regex) => self.like(n, e, patterns, *regex, cols)?,
@@ -1438,7 +1457,7 @@ impl<'a> Ctx<'a> {
                 Ok(())
             }
             Err(why) => Err(self.err(
-                &a.2,
+                a.2,
                 format!(
                     "Cannot convert string [{s}] to [{}], error [{why}]",
                     to.name().to_uppercase()
@@ -1447,11 +1466,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn binary(&self, n: &Node, op: &'static str, mut l: fun::Arg, mut r: fun::Arg) -> EsResult<(E, Ty)> {
+    fn binary<'n>(&self, n: &Node, op: &'static str, mut l: fun::Arg<'n>, mut r: fun::Arg<'n>) -> EsResult<(E, Ty)> {
         let at = Src::of(n);
         if matches!(op, "and" | "or") {
-            self.want_bool(n, "first ", &l.2, l.1)?;
-            self.want_bool(n, "second ", &r.2, r.1)?;
+            self.want_bool(n, "first ", l.2, l.1)?;
+            self.want_bool(n, "second ", r.2, r.1)?;
             let (a, b) = (Box::new(l.0), Box::new(r.0));
             let e = if op == "and" { E::And(a, b) } else { E::Or(a, b) };
             return Ok((e, Ty::Boolean));
@@ -1478,7 +1497,7 @@ impl<'a> Ctx<'a> {
         let fits = |t: Ty| t == Ty::Null || t.number() || sum && (t.instant() || t.span());
         for (which, a) in [("first ", &l), ("second ", &r)] {
             if !fits(a.1) {
-                return Err(self.type_err(n, which, &a.2, a.1, wanted));
+                return Err(self.type_err(n, which, a.2, a.1, wanted));
             }
         }
         let incompatible = || {
@@ -1509,9 +1528,9 @@ impl<'a> Ctx<'a> {
                         format!(
                             "[-] arguments are in unsupported order: cannot subtract a [{}] value [{}] from a [{}] amount [{}]",
                             b.name().to_uppercase(),
-                            self.text(&r.2),
+                            self.text(r.2),
                             a.name().to_uppercase(),
-                            self.text(&l.2)
+                            self.text(l.2)
                         ),
                     ))
                 }
@@ -1714,7 +1733,7 @@ impl<'a> Ctx<'a> {
         let mut args = Vec::with_capacity(all.len());
         for a in all {
             let (y, u) = self.compile(a, cols)?;
-            let mut arg = (y, u, a.clone());
+            let mut arg = (y, u, a);
             if matches!(t, Ty::Datetime | Ty::DateNanos | Ty::Ip | Ty::Version | Ty::Boolean) {
                 self.cast_text(&mut arg, t)?;
             }
@@ -1722,7 +1741,7 @@ impl<'a> Ctx<'a> {
         }
         if args.len() == 1 {
             if let Some(one) = args.pop() {
-                return self.binary(n, "==", (x, t, e.clone()), one);
+                return self.binary(n, "==", (x, t, e), one);
             }
         }
         if args.iter().all(|a| a.1 == Ty::Null) {
@@ -1854,7 +1873,7 @@ impl<'a> Ctx<'a> {
             _ => return Err(parsing(self.src, n.at, format!("Unknown data type named [{to}]"))),
         };
         let (x, t) = self.compile(e, cols)?;
-        self.applied(n, name, vec![(x, t, e.clone())])
+        self.applied(n, name, vec![(x, t, e)])
     }
 
     fn called(&self, n: &Node, name: &str, args: &[Node], cols: &[Col]) -> EsResult<(E, Ty)> {
@@ -1911,14 +1930,14 @@ impl<'a> Ctx<'a> {
                 ..n.clone()
             };
             let (e, ty) = self.compile(&at, cols)?;
-            typed.push((e, ty, n.clone()));
+            typed.push((e, ty, n));
         }
         for a in args {
             match a.ast {
-                Ast::Options(_) => typed.push((E::Lit(V::Null), Ty::Unsupported, a.clone())),
+                Ast::Options(_) => typed.push((E::Lit(V::Null), Ty::Unsupported, a)),
                 _ => {
                     let (x, t) = self.compile(a, cols)?;
-                    typed.push((x, t, a.clone()));
+                    typed.push((x, t, a));
                 }
             }
         }
@@ -1937,7 +1956,7 @@ impl<'a> Ctx<'a> {
         let star = name == "count" && matches!(args, [Node { ast: Ast::Star, .. }]);
         for a in args.iter().filter(|_| !star) {
             let (x, t) = inner.compile(a, made.cols)?;
-            typed.push((x, t, a.clone()));
+            typed.push((x, t, a));
         }
         let mut agg = self.aggregate(n, name, typed, made.cols)?;
         agg.filter = made.filter.borrow().clone();
@@ -2046,7 +2065,7 @@ impl<'a> Ctx<'a> {
             ),
         };
         if !(fits || text) {
-            return Err(self.type_err(n, "", &a, t, wanted));
+            return Err(self.type_err(n, "", a, t, wanted));
         }
         if t == ty {
             return Ok((x, ty));
@@ -2081,7 +2100,7 @@ impl<'a> Ctx<'a> {
         let shape = |t: Ty| t.spatial() || t == Ty::Null;
         let check = |i: usize, which: &str, ok: bool, wanted: &str| match ok {
             true => Ok(()),
-            false => Err(self.type_err(n, which, &args[i].2, args[i].1, wanted)),
+            false => Err(self.type_err(n, which, args[i].2, args[i].1, wanted)),
         };
         let (f, ty) = match name {
             "st_distance" => {
@@ -2138,7 +2157,7 @@ impl<'a> Ctx<'a> {
                 for (i, what) in [(1, "precision"), (2, "bounds")] {
                     if args
                         .get(i)
-                        .is_some_and(|a| !matches!(a.0, E::Lit(_)) && !fun::written_constant(&a.2))
+                        .is_some_and(|a| !matches!(a.0, E::Lit(_)) && !fun::written_constant(a.2))
                     {
                         return Err(EsError::illegal(format!("{what} must be foldable")));
                     }
@@ -2160,7 +2179,7 @@ impl<'a> Ctx<'a> {
                 if args.iter().any(|a| a.1 == Ty::Null) {
                     return Ok((E::Lit(V::Null), Ty::Null));
                 }
-                if !matches!(args[1].0, E::Lit(_)) && !fun::written_constant(&args[1].2) {
+                if !matches!(args[1].0, E::Lit(_)) && !fun::written_constant(args[1].2) {
                     return Err(EsError::illegal("tolerance must be foldable"));
                 }
                 (Fun::StSimplify, args[0].1)
@@ -2615,7 +2634,11 @@ fn around(v: &V) -> Option<(f64, f64, f64, f64)> {
                 let (lat, lon) = quantized(*lat, *lon);
                 Some((lat, lat, lon, lon))
             }
-            V::Shape(s) => Some(crate::geo::bbox(&s.rings())),
+            // (one over the date line keeps its sides)
+            V::Shape(s) => Some(match **s {
+                Shape::BBox(minx, maxx, maxy, miny) => (miny, maxy, minx, maxx),
+                _ => crate::geo::bbox(&s.rings()),
+            }),
             _ => None,
         })
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.min(b.2), a.3.max(b.3)))
@@ -3507,8 +3530,16 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
             (a, b) => a.or(b),
         },
         E::Or(a, b) => {
-            let (a, b) = (push(a, origins)?, push(b, origins)?);
-            Some(json!({"bool": {"should": [a, b], "minimum_should_match": 1}}))
+            // (a long chain is one list, not as many levels)
+            let mut all = vec![push(b, origins)?];
+            let mut first = &**a;
+            while let E::Or(a, b) = first {
+                all.push(push(b, origins)?);
+                first = a;
+            }
+            all.push(push(first, origins)?);
+            all.reverse();
+            Some(json!({"bool": {"should": all, "minimum_should_match": 1}}))
         }
         E::In(x, all, _) => {
             let (f, ty, _) = typed(match &**x {
@@ -3662,7 +3693,8 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 _ => None,
             }
         }
-        E::IsNull(x, true) => field(x).map(|f| json!({"exists": {"field": f}})),
+        // (of a field that is not searched, and of what is no field, the rows tell)
+        E::IsNull(x, true) => typed(x).map(|(f, ..)| json!({"exists": {"field": f}})),
         E::Asked(q, _) => Some((**q).clone()),
         E::Quiet(x) => push(x, origins),
         E::Lit(V::B(false)) | E::Lit(V::Null) => Some(json!({"match_none": {}})),
@@ -4241,6 +4273,7 @@ fn grouped(cx: &Ctx, cols: &[Col], aggs: &[Field], by: &[Field]) -> EsResult<Gro
     let mut keys = Vec::with_capacity(by.len());
     let mut key_cols: Vec<Col> = Vec::with_capacity(by.len());
     for g in by {
+        crate::util::paced(1 + key_cols.len());
         let (e, t) = cx.at(Place::Key).compile(&g.expr, cols)?;
         if t.span() {
             return Err(verification(
@@ -5009,6 +5042,7 @@ fn planned(
             let mut w = Warnings::default();
             let calls = search::calls(&Cmd::Row(fields.clone()));
             for f in fields {
+                crate::util::paced(1 + s.cols.len());
                 let (e, t) = cx.compile(&f.expr, &s.cols)?;
                 if t.span() {
                     return Err(cx.err(
@@ -5286,6 +5320,7 @@ fn planned(
             Cmd::Rename(pairs) => {
                 let mut gone: HashMap<String, String> = HashMap::new();
                 for ((old, at), (new, _)) in pairs {
+                    crate::util::paced(1 + 3 * s.cols.len());
                     let Some(i) = s.cols.iter().position(|c| c.name == old) else {
                         return Err(verification(
                             src,
@@ -6067,8 +6102,9 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
     }
     if ty.spatial() {
         let mut raw = Vec::new();
+        let null = f.null_value.as_ref().unwrap_or(&J::Null);
         for path in crate::present::paths(r.mapping, f) {
-            crate::hitfields::source_holders(src, path, &mut raw);
+            crate::hitfields::source_holders_or(src, path, null, &mut raw);
         }
         let made = crate::fieldscript::of(f)
             .map(|def| crate::fieldscript::run(f, def, r.whole.unwrap_or(src), r.mapping, r.index, false));
@@ -6076,10 +6112,7 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         raw.extend(&made);
         let mut out = Vec::new();
         for v in raw {
-            spatial_values(v, name, ty, &mut out)?;
-        }
-        if let ([], Some(v)) = (&out[..], &f.null_value) {
-            spatial_values(v, name, ty, &mut out)?;
+            spatial_values(v, f, ty, &mut out)?;
         }
         return Ok(V::many(out));
     }
@@ -6121,13 +6154,22 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
     if ty == Ty::DateNanos {
         // (the columns keep milliseconds: what is past them is in the text)
         let texts = written();
-        let exact: Option<Vec<V>> = (texts.iter())
-            .map(|v| time::nanos(v.as_str()?, &crate::tz::Zone::UTC).ok().map(V::I))
-            .collect();
-        if let Some(mut exact) = exact.filter(|e| !e.is_empty()) {
-            exact.sort_by(cmp_v);
-            out = exact;
+        let null = f.null_value.as_ref();
+        let read = |v: &J| {
+            let s = v.as_str()?;
+            let nanos = |s: &str| time::nanos(s, &crate::tz::Zone::UTC).ok();
+            nanos(s).or_else(|| nanos(&s.replacen(' ', "T", 1)))
+        };
+        let mut exact: Vec<i64> = texts.iter().copied().chain(null).filter_map(read).collect();
+        // (each value the index has is told more of by the text that is of the same millisecond)
+        for v in &mut out {
+            let V::I(kept) = v else { continue };
+            let same = |n: &i64| n.div_euclid(1_000_000) == kept.div_euclid(1_000_000);
+            if let Some(i) = exact.iter().position(same) {
+                *kept = exact.swap_remove(i);
+            }
         }
+        out.sort_by(cmp_v);
     }
     Ok(V::many(out))
 }
@@ -6190,22 +6232,30 @@ fn flattened(r: &crate::present::Reader<'_>, f: &crate::mapping::FieldDef, src: 
 }
 
 /// The points or shapes a value of `_source` stands for.
-fn spatial_values(v: &J, name: &str, ty: Ty, out: &mut Vec<V>) -> EsResult<()> {
+fn spatial_values(v: &J, f: &crate::mapping::FieldDef, ty: Ty, out: &mut Vec<V>) -> EsResult<()> {
     match v {
         J::Null => {}
         // (a point may be written as two numbers)
         J::Array(a) if ty == Ty::GeoShape || a.first().is_some_and(|x| !x.is_number()) => {
             for v in a {
-                spatial_values(v, name, ty, out)?;
+                spatial_values(v, f, ty, out)?;
             }
         }
-        v if ty == Ty::GeoPoint => out.extend(crate::geo::parse_point(v).map(|(lat, lon)| V::P(lat, lon))),
+        v if ty == Ty::GeoPoint && crate::present::passed_over(f, v) => {}
+        v if ty == Ty::GeoPoint => out.extend(
+            crate::present::points_of(f, v)
+                .into_iter()
+                .map(|(lat, lon)| V::P(lat, lon)),
+        ),
         v => match shape_of_source(v) {
             Some(sh) => out.push(V::Shape(Box::new(sh))),
+            // (it was ignored when the document came)
+            None if f.ignore_malformed && crate::index::parse_shape(v, false, false).is_none() => {}
             None => {
+                let name = &f.path;
                 return Err(unsupported(format!(
                     "the geo_shape value of [{name}] is not supported in ES|QL by this server (only points, polygons, multipolygons and envelopes)"
-                )))
+                )));
             }
         },
     }

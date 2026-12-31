@@ -640,8 +640,7 @@ impl<'a> Expander<'a> {
             })?,
             Tree::Is(Some(name), v) => self.each(name, within, true, |f| {
                 if f.name == "_id" && !v.stars.is_empty() {
-                    let why = "Can only use prefix queries on keyword, text and wildcard fields - not on [_id] which is of type [_id]";
-                    return Err(EsError::new(400, "query_shard_exception", why));
+                    return Err(crate::query::no_id_prefix());
                 }
                 Ok(self.is(f, v, false))
             })?,
@@ -733,7 +732,9 @@ impl<'a> Expander<'a> {
                 let pattern = pattern_of(v);
                 return json!({"wildcard": {field: {"value": pattern, "case_insensitive": keyword && self.of.any_case}}});
             }
-            return json!({"query_string": {"query": escaped(v), "fields": [field]}});
+            // (one that takes letters of both cases is refused for a field of numbers, as in Elasticsearch)
+            let lenient = lenient && !self.of.any_case;
+            return json!({"query_string": {"query": escaped(v), "fields": [field], "lenient": lenient}});
         }
         if keyword && self.of.any_case {
             return json!({"term": {field: {"value": v.text, "case_insensitive": true}}});

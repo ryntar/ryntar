@@ -1279,6 +1279,7 @@ impl Parser {
 
     /// `[<category>] where <condition>`: its query.
     fn event(&mut self, cat_field: &str) -> EsResult<J> {
+        let at = self.pos;
         let category = match self.bump() {
             Tok::Word(w) => w,
             Tok::Str(s) => s,
@@ -1298,7 +1299,15 @@ impl Parser {
         }
         let mut filter = vec![cond.query()];
         if category != "any" {
-            filter.push(json!({"term": {cat_field: {"value": category}}}));
+            // (a text is compared by its keyword, as in the conditions)
+            let field = match self.fields.contains_key(cat_field).then(|| self.field(cat_field, at)) {
+                Some(f) => match f? {
+                    Ex::Field(f, _) => f.to_string(),
+                    _ => cat_field.to_string(),
+                },
+                None => cat_field.to_string(),
+            };
+            filter.push(json!({"term": {field: {"value": category}}}));
         }
         Ok(json!({"bool": {"filter": filter}}))
     }
@@ -1566,7 +1575,7 @@ const MAX_STAGE_EVENTS: usize = 10_000;
 struct Event {
     time: i64,
     /// its place in the answer of its first stage
-    place: usize,
+    place: u64,
     /// the values of the keys
     fields: J,
     /// the event as it is given
@@ -1688,7 +1697,8 @@ fn sequence(
         let req = json!({
             "size": MAX_STAGE_EVENTS,
             "query": {"bool": {"filter": filter}},
-            "sort": [{ts: {"order": "asc", "format": "epoch_millis"}}],
+            // (the second: the same order of events of one time in every stage)
+            "sort": [{ts: {"order": "asc", "format": "epoch_millis"}}, "_shard_doc"],
             "fields": read,
             "track_total_hits": MAX_STAGE_EVENTS + 1
         });
@@ -1702,7 +1712,7 @@ fn sequence(
             continue;
         };
         let mut set = std::collections::HashSet::new();
-        for (place, mut h) in found.into_iter().enumerate() {
+        for mut h in found {
             let key = (
                 h["_index"].as_str().unwrap_or_default().to_string(),
                 h["_id"].as_str().unwrap_or_default().to_string(),
@@ -1710,6 +1720,7 @@ fn sequence(
             set.insert(key.clone());
             events.entry(key).or_insert_with(|| {
                 let shown = event_of(&h);
+                let place = h["sort"][1].as_u64().unwrap_or(0);
                 Event {
                     time: match &h["sort"][0] {
                         J::String(ms) => ms.parse().unwrap_or(i64::MIN),

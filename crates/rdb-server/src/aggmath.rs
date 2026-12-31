@@ -373,12 +373,22 @@ impl Digest {
         if x < self.min {
             return Some(0.0);
         }
-        if x >= self.max {
+        if x > self.max {
             return Some(1.0);
         }
         // cumulative weight at the centre of each centroid, interpolated linearly between centres
         let c = &self.centroids;
         let total: f64 = c.iter().map(|w| w.1).sum();
+        if x == self.min || x == self.max {
+            // (those equal to it count half; one there is at least)
+            let of = |there: &dyn Fn(f64) -> bool| c.iter().filter(|w| there(w.0)).map(|w| w.1).sum::<f64>();
+            let equal = of(&|mean| mean == x).max(1.0);
+            let part = match x == self.min {
+                true => equal / 2.0,
+                false => total - equal / 2.0,
+            };
+            return Some(part / total);
+        }
         let (mut prev_x, mut prev_w) = (self.min, 0.0);
         let mut so_far = 0.0;
         for &(mean, w) in c {

@@ -813,8 +813,9 @@ pub fn compile(src: &str) -> EsResult<Program> {
 
 /// Compiles a painless script, or one in the `expression` language.
 pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
+    let e = expression_of(src, expression, Marks::None)?;
     let mut out = Program {
-        e: expression_of(src, expression, Marks::None)?,
+        e: if expression { numeric(e) } else { e },
         // (the `expression` language computes in doubles only)
         open: !expression,
         typed: lex(src)?.3,
@@ -822,6 +823,35 @@ pub fn compile_lang(src: &str, expression: bool) -> EsResult<Program> {
     };
     out.settle(&|_| false);
     Ok(out)
+}
+
+/// An expression of the `expression` language, where all is a number: a condition is 1 or 0, and what is not 0 is true.
+fn numeric(e: E) -> E {
+    let all = |x: Box<E>| Box::new(numeric(*x));
+    let told = |c: E| {
+        let [one, zero] = [1.0, 0.0].map(|x| Box::new(E::Num(x, false)));
+        E::Tern(Box::new(c), one, zero)
+    };
+    match e {
+        E::Bool(b) => E::Num(b as u8 as f64, false),
+        E::DocHas(f) => told(E::DocHas(f)),
+        E::Un('-', x) => E::Un('-', all(x)),
+        E::Un(op, x) => told(E::Un(op, Box::new(condition(*x)))),
+        E::Bin(op @ (Op::And | Op::Or), a, b) => told(E::Bin(op, Box::new(condition(*a)), Box::new(condition(*b)))),
+        E::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), a, b) => told(E::Bin(op, all(a), all(b))),
+        E::Bin(op, a, b) => E::Bin(op, all(a), all(b)),
+        E::Tern(c, a, b) => E::Tern(Box::new(condition(*c)), all(a), all(b)),
+        E::Call(f, args) => E::Call(f, args.into_iter().map(numeric).collect()),
+        e => e,
+    }
+}
+
+/// `e` where the language asks whether it is so.
+fn condition(e: E) -> E {
+    match numeric(e) {
+        E::Tern(c, a, b) if matches!((&*a, &*b), (E::Num(a, _), E::Num(b, _)) if *a == 1.0 && *b == 0.0) => *c,
+        e => E::Bin(Op::Ne, Box::new(e), Box::new(E::Num(0.0, false))),
+    }
 }
 
 fn expression_of(src: &str, expression: bool, marks: Marks) -> EsResult<E> {
@@ -2084,6 +2114,7 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
         E::DocOr0(f) => match doc.value(f)? {
             Val::Null => Val::Num(0.0),
             // (the language `expression` has doubles only)
+            Val::Bool(b) => Val::Num(b as u8 as f64),
             v => v.into_double(),
         },
         E::DocList(_) => {

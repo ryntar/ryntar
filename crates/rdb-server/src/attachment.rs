@@ -314,20 +314,24 @@ fn room() -> Room {
     }
 }
 
-static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+/// How many run, and the memory they may take together.
+static RUNNING: (Mutex<(usize, usize)>, Condvar) = (Mutex::new((0, 0)), Condvar::new());
 
-/// The place of one process.
-struct Place;
+/// The place of one process, and what it was promised.
+struct Place(usize);
 
 impl Place {
     /// Waits for a place and for memory.
-    fn take(room: &Room, until: Instant) -> EsResult<Place> {
+    fn take(room: &Room, file: usize, until: Instant) -> EsResult<Place> {
+        // (what the file itself takes comes on top: see `serve`)
+        let takes = room.memory + file;
         let mut n = RUNNING.0.lock().unwrap_or_else(|p| p.into_inner());
         loop {
             // (the first one needs no more than there is for sure)
-            if *n < room.most && (*n == 0 || memgov::fits(room.memory)) {
-                *n += 1;
-                return Ok(Place);
+            // (the others have not taken theirs yet: this process does not see it)
+            if n.0 < room.most && (n.0 == 0 || memgov::fits(n.1 + takes)) {
+                *n = (n.0 + 1, n.1 + takes);
+                return Ok(Place(takes));
             }
             if Instant::now() >= until || rdb_common::holders::is_over() {
                 return Err(memgov::too_much_held(room.memory));
@@ -340,7 +344,9 @@ impl Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        *RUNNING.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        let mut n = RUNNING.0.lock().unwrap_or_else(|p| p.into_inner());
+        *n = (n.0.saturating_sub(1), n.1.saturating_sub(self.0));
+        drop(n);
         RUNNING.1.notify_one();
     }
 }
@@ -368,7 +374,7 @@ fn apart(
     until: Instant,
 ) -> EsResult<Result<Document, Failed>> {
     let room = room();
-    let _place = Place::take(&room, until)?;
+    let _place = Place::take(&room, file.len(), until)?;
     let internal = |what: &str, e: std::io::Error| EsError::new(500, "exception", format!("{what}: {e}"));
     let mut command = Command::new(program);
     command.arg(COMMAND).env_clear().current_dir("/");

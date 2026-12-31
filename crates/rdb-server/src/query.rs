@@ -99,8 +99,9 @@ pub mod limits {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Fuzz {
+    #[default]
     None,
     Fixed(u32),
     Auto(u32, u32),
@@ -650,6 +651,23 @@ pub(crate) fn and_option(name: &str, body: &J, key: &str) -> EsResult<bool> {
             let why = format!("No enum constant org.elasticsearch.index.query.Operator.{text}");
             Err(bad_option(name, key, EsError::illegal(why)))
         }
+    }
+}
+
+pub(crate) fn no_id_prefix() -> EsError {
+    let why = "Can only use prefix queries on keyword, text and wildcard fields - not on [_id] which is of type [_id]";
+    EsError::new(400, "query_shard_exception", why)
+}
+
+/// The text of a value that is searched for, where the query gives it beside the name of its field.
+fn wanted(name: &str, v: &J) -> EsResult<String> {
+    match v {
+        J::String(_) | J::Number(_) | J::Bool(_) => Ok(json_text(v)),
+        J::Null if name == "match" => Err(EsError::illegal(format!("[{name}] requires query value"))),
+        J::Null => Err(EsError::illegal("value cannot be null")),
+        _ => Err(EsError::parsing(format!(
+            "[{name}] query malformed, no start_object after query name"
+        ))),
     }
 }
 
@@ -1581,6 +1599,34 @@ impl crate::querystring::Words for ShardCtx<'_> {
     }
 }
 
+/// The rows that are in `min` of the sets or more.
+fn at_least(sets: &[RoaringBitmap], min: i64, rows: u32) -> EsResult<RoaringBitmap> {
+    if min > sets.len() as i64 {
+        return Ok(RoaringBitmap::new());
+    }
+    if min <= 1 {
+        return Ok(sets.iter().fold(RoaringBitmap::new(), |mut all, s| {
+            all |= s;
+            all
+        }));
+    }
+    if min == sets.len() as i64 {
+        let mut all = sets[0].clone();
+        sets[1..].iter().for_each(|s| all &= s);
+        return Ok(all);
+    }
+    crate::memgov::try_made(rows as usize * 4, "bool")?;
+    let mut counts = vec![0u32; rows as usize];
+    for s in sets {
+        crate::util::paced(1 + s.len() as usize / 16);
+        for d in s {
+            counts[d as usize] += 1;
+        }
+    }
+    let enough = counts.iter().enumerate().filter(|(_, c)| i64::from(**c) >= min);
+    Ok(RoaringBitmap::from_sorted_iter(enough.map(|(d, _)| d as u32)).unwrap_or_default())
+}
+
 impl ShardCtx<'_> {
     /// Whether a query on `_index` takes the documents of the index of this shard: the same for each segment, so found
     /// once. (Compared for each, the names would be counted for each.)
@@ -1808,6 +1854,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         .get("value")
                         .cloned()
                         .ok_or_else(|| EsError::parsing("[term] query does not support value missing"))?;
+                    wanted(name, &value)?;
                     if bool_option(name, p, "case_insensitive")? == Some(true) {
                         // the value as a pattern that matches only itself, in any letter case
                         let mut pattern = String::new();
@@ -1833,7 +1880,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
                 v => Q::Term {
                     field,
-                    value: v.clone(),
+                    value: wanted(name, v).map(|_| v.clone())?,
                     boost: 1.0,
                 },
             }
@@ -1859,6 +1906,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 return Err(e);
             }
             let (field, p) = single_field(name, body)?;
+            if !p.is_object() {
+                return Err(EsError::parsing(format!(
+                    "[{name}] query malformed: [{field}] has no bounds"
+                )));
+            }
             if let J::Object(m) = p {
                 only(
                     name,
@@ -2074,9 +2126,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let value = match p {
                 J::Object(m) => m
                     .get("value")
-                    .map(json_text)
-                    .ok_or_else(|| EsError::illegal("query value cannot be null"))?,
-                v => json_text(v),
+                    .map(|v| wanted(name, v))
+                    .ok_or_else(|| EsError::illegal("query value cannot be null"))??,
+                v => wanted(name, v)?,
             };
             rewrite_method(p.get("rewrite"))?;
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
@@ -2197,7 +2249,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?,
                 v => Q::Match {
                     field,
-                    query: json_text(v),
+                    query: wanted(name, v)?,
                     and: false,
                     fuzz: Fuzz::None,
                     prefix_length: 0,
@@ -2228,7 +2280,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?,
                 v => Q::MatchPhrase {
                     field,
-                    query: json_text(v),
+                    query: wanted(name, v)?,
                     slop: 0,
                     boost: 1.0,
                     analyzer: None,
@@ -2251,7 +2303,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )?;
             let query = match p {
                 J::Object(_) => text_option(name, p)?,
-                v => json_text(v),
+                v => wanted(name, v)?,
             };
             let most = int_option(name, p, "max_expansions", 50)?;
             if most < 0 {
@@ -2285,20 +2337,22 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     "_name",
                 ],
             )?;
-            fuzzy_options(name, p)?;
-            parse_fuzz(p.get("fuzziness"))?;
-            transpositions(name, p)?;
+            let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
             Q::BoolPrefix {
                 field,
                 query: match p {
                     J::Object(_) => text_option(name, p)?,
-                    v => json_text(v),
+                    v => wanted(name, v)?,
                 },
                 boost: boost_of(name, p)?,
                 more: Arc::new(crate::scoreform::PrefixMore {
                     analyzer: analyzer_option(p),
                     and: and_option(name, p, "operator")?,
                     msm: p.get("minimum_should_match").cloned(),
+                    fuzz: parse_fuzz(p.get("fuzziness"))?,
+                    prefix_length,
+                    max_expansions,
+                    transpositions: transpositions(name, p)?,
                 }),
             }
         }
@@ -2332,8 +2386,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             )?;
             let query = body
                 .get("query")
-                .map(json_text)
-                .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))?;
+                .map(|q| wanted(name, q))
+                .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))??;
             let field_spec = |s: &str| -> EsResult<(String, f32)> {
                 Ok(match s.split_once('^') {
                     Some((f, b)) => {
@@ -2424,8 +2478,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
             let bad = |what: &str| EsError::parsing(format!("failed to parse [geo_bounding_box] query. {what}"));
             let pt = |k: &str| {
-                p.get(k)
-                    .map(|x| crate::geo::parse_point(x).ok_or_else(|| bad(&format!("could not parse [{k}]"))))
+                let (top, right) = (k.starts_with("top"), k.ends_with("ight"));
+                p.get(k).map(|x| {
+                    crate::geo::parse_corner(x, top, right).ok_or_else(|| bad(&format!("could not parse [{k}]")))
+                })
             };
             let num = |k: &str| {
                 p.get(k)
@@ -2661,7 +2717,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     boost: shape_score(boost_of(name, body)?),
                 });
             }
-            let mut rings = crate::index::parse_shape(shape, true)
+            let mut rings = crate::index::parse_shape(shape, true, false)
                 .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
             for part in rings.iter_mut().flatten().filter(|r| r.len() == 1) {
                 let (lat, lon) = around((part[0].1, part[0].0));
@@ -3328,7 +3384,12 @@ fn meaning(f: &FieldDef, v: &J, date: &crate::datemath::DateOpts) -> EsResult<Me
     }
     Ok(match core_value(f, v)? {
         // (its values are whole numbers of a part, which have one zero)
-        Some(Value::F64(x)) if f.scaling.is_some() => Meaning::One(Value::F64(x + 0.0)),
+        // (and is looked for as it was written)
+        Some(Value::F64(x)) if f.scaling.is_some() => {
+            let factor = f.scaling.unwrap_or(1.0);
+            let kept = crate::present::java_round(x * factor) / factor;
+            Meaning::One(Value::F64(if kept.is_finite() { kept } else { x } + 0.0))
+        }
         Some(Value::F64(h)) if matches!(f.ty, FType::HalfFloat) && h.is_finite() => {
             let (lo, a, hi, b) = half_around(h);
             Meaning::Span(lo, a, hi, b)
@@ -3528,7 +3589,7 @@ pub(crate) fn range_pred(
                         json_text(v)
                     ))),
                 },
-                FType::Float | FType::HalfFloat => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
+                FType::Float => Ok(Some(Value::F64(float_value(v)? as f32 as f64))),
                 // (see `meaning`)
                 t if t.is_numeric() && f.scaling.is_some() => float_value(v).map(|x| Some(Value::F64(x + 0.0))),
                 t if t.is_numeric() => float_value(v).map(|x| Some(Value::F64(x))),
@@ -3536,6 +3597,33 @@ pub(crate) fn range_pred(
             },
         }
     };
+    if matches!(f.ty, FType::HalfFloat) {
+        // (a bound has the precision of the values, and segments of older versions hold them as given)
+        let around = |x: &Option<J>| -> EsResult<Option<(Value, bool, Value, bool)>> {
+            let Some(v) = x else { return Ok(None) };
+            let h = half(float_value(v)?);
+            Ok(Some(match h.is_finite() {
+                true => half_around(h),
+                false => (Value::F64(h), true, Value::F64(h), true),
+            }))
+        };
+        let lo = match (around(gte)?, around(gt)?) {
+            (Some((from, with, ..)), _) => Some((from, with)),
+            (None, Some((_, _, to, with))) => Some((to, !with)),
+            _ => None,
+        };
+        let hi = match (around(lte)?, around(lt)?) {
+            (Some((_, _, to, with)), _) => Some((to, with)),
+            (None, Some((from, with, ..))) => Some((from, !with)),
+            _ => None,
+        };
+        let nan = |b: &Option<(Value, bool)>| matches!(b, Some((Value::F64(x), _)) if x.is_nan());
+        if nan(&lo) {
+            return Ok(None);
+        }
+        let hi = hi.filter(|b| !nan(&Some(b.clone())));
+        return Ok(Some(Pred::range(f.col, lo, hi)));
+    }
     let lo = match (conv(gte, false)?, conv(gt, true)?) {
         (Some(a), _) => Some((a, true)),
         (None, Some(b)) => Some((b, false)),
@@ -3943,8 +4031,7 @@ impl<'a> ShardCtx<'a> {
                         }
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         let ids = tf.terms()?.between(lo.as_ref(), hi.as_ref());
-                        let lists: Vec<&[u32]> = ids.map(|ti| tf.posting(ti).docs.as_slice()).collect();
-                        let mut docs = union_of_postings(&lists, rows);
+                        let mut docs = tf.docs_of(ids, rows)?;
                         if let Some(d) = &st.deletes {
                             docs -= &**d;
                         }
@@ -4200,7 +4287,7 @@ impl<'a> ShardCtx<'a> {
                         return Ok(filt(RoaringBitmap::new(), 0.0));
                     }
                     // (a clause for every word in every field)
-                    limits::check_clauses(terms.len())?;
+                    limits::check_clauses(terms.len().saturating_mul(resolved.len()))?;
                     if words_least(more.msm.as_ref(), *and, terms.len())? > terms.len() as i64 {
                         return Ok(filt(RoaringBitmap::new(), 0.0));
                     }
@@ -4864,7 +4951,7 @@ impl<'a> ShardCtx<'a> {
             _ => self.eval(q, st, scored),
         };
         for q in must.iter().filter(|q| !scripted(q)) {
-            let r = self.eval(q, st, true)?;
+            let r = self.eval(q, st, need)?;
             and(&mut docs, &r.docs);
             add(&mut scores, &r);
         }
@@ -4873,32 +4960,20 @@ impl<'a> ShardCtx<'a> {
             and(&mut docs, &r.docs);
         }
         for q in must.iter().filter(scripted) {
-            let r = left(&docs, q, true)?;
+            let r = left(&docs, q, need)?;
             and(&mut docs, &r.docs);
             add(&mut scores, &r);
         }
         let required = !must.is_empty() || !filter.is_empty();
         let mut should_res: Vec<RoaringBitmap> = Vec::with_capacity(should.len());
         for q in should {
-            let r = left(&docs, q, true)?;
+            let r = left(&docs, q, need)?;
             add(&mut optional, &r);
             should_res.push(r.docs);
         }
         let min_should = crate::scoreform::least(msm, should.len(), required)?;
         if !should_res.is_empty() && min_should > 0 {
-            // rows where at least min_should of the optional conditions matched
-            let mut counts: HashMap<u32, i64> = HashMap::new();
-            for r in &should_res {
-                for d in r {
-                    *counts.entry(d).or_default() += 1;
-                }
-            }
-            let mut ok = RoaringBitmap::new();
-            for (d, c) in counts {
-                if c >= min_should {
-                    ok.insert(d);
-                }
-            }
+            let ok = at_least(&should_res, min_should, rows)?;
             and(&mut docs, &ok);
         } else if min_should > 0 {
             docs = Some(RoaringBitmap::new());
@@ -5139,7 +5214,8 @@ impl<'a> ShardCtx<'a> {
         slop: u32,
     ) -> Option<(&'f FieldDef, String)> {
         let whole = slop == 0 && toks.len() > 1 && toks.windows(2).all(|w| w[1].pos == w[0].pos + 1);
-        if !whole || !matches!(f.ty, FType::SearchAsYouType { .. }) || toks.len() > most_words(f) {
+        if !whole || !matches!(f.ty, FType::SearchAsYouType { .. }) || toks.len() > most_words(f).min(3) {
+            // (the field of prefixes has those of three words)
             return None;
         }
         let words: Vec<&str> = toks.iter().map(|t| t.term.as_str()).collect();
@@ -5990,6 +6066,10 @@ impl<'a> ShardCtx<'a> {
                     analyzer: more.analyzer.clone(),
                     and,
                     msm: more.msm.clone(),
+                    fuzz: fuzz.clone(),
+                    prefix_length,
+                    max_expansions: more.max_expansions,
+                    transpositions: more.transpositions,
                 }),
             },
             "phrase" => Q::MatchPhrase {
@@ -6207,6 +6287,9 @@ impl<'a> ShardCtx<'a> {
                 if matches!(field.as_str(), "_id" | "_index") {
                     return Err(no_ranges(field, field));
                 }
+            }
+            if matches!(q, Q::Prefix { field, .. } if field == "_id") {
+                return Err(no_id_prefix());
             }
         }
         if let Q::Match {
@@ -6817,8 +6900,7 @@ impl<'a> ShardCtx<'a> {
             let tf = st.seg.text_field(f, &self.index.analyzers)?;
             let terms = tf.terms()?;
             let ids = terms.matching(m);
-            let lists: Vec<&[u32]> = ids.iter().map(|&ti| tf.posting(ti as usize).docs.as_slice()).collect();
-            let mut docs = union_of_postings(&lists, st.seg.rows);
+            let mut docs = tf.docs_of(ids.iter().map(|&ti| ti as usize), st.seg.rows)?;
             if let Some(d) = &st.deletes {
                 docs -= &**d;
             }
@@ -7401,13 +7483,9 @@ impl<'a> ShardCtx<'a> {
                 Res { docs, scores }
             }
             None => {
-                let mut docs = RoaringBitmap::new();
-                for (ti, _) in tf.prefix(&last) {
-                    for d in &tf.posting(ti).docs {
-                        if st.live(*d) {
-                            docs.insert(*d);
-                        }
-                    }
+                let mut docs = tf.docs_of(tf.prefix(&last).map(|t| t.0), rows)?;
+                if let Some(d) = &st.deletes {
+                    docs -= &**d;
                 }
                 let scores = need.then(|| const_scores(&docs, rows, boost));
                 Res { docs, scores }
@@ -7627,10 +7705,17 @@ pub(crate) fn phrase_starts(pos: &[&[u32]], offs: &[u32], mut f: impl FnMut(u32)
         (Some(a), Some(b)) => (b - a) as usize + 1,
         _ => return,
     };
-    if first.len().saturating_mul(pos.len()) <= MANY_PAIRS || span / 64 >= first.len() {
+    let few = first.len().saturating_mul(pos.len()) <= MANY_PAIRS;
+    if few || span / 64 >= first.len() {
         'p: for &p0 in first {
             let start = p0 as i64 - off;
+            if !few {
+                crate::util::paced(1);
+            }
             for k in 1..pos.len() {
+                if k % 64 == 0 {
+                    crate::util::paced(64);
+                }
                 if pos[k].binary_search(&((start + offs[k] as i64) as u32)).is_err() {
                     continue 'p;
                 }
@@ -8030,7 +8115,8 @@ struct EditWalk<'q> {
     q: &'q [char],
     max: u32,
     transpositions: bool,
-    /// rows of `q.len() + 1` cells: row `i` holds the distances of the first `i` characters of `chars`
+    /// row `i` holds the distances of the first `i` characters of `chars` from the first `i - max` to `i + max` of `q`
+    /// (from all others it is more than `max`)
     rows: Vec<u32>,
     /// the minimum of each row
     mins: Vec<u32>,
@@ -8055,10 +8141,30 @@ impl<'q> EditWalk<'q> {
         w
     }
 
+    /// The cells of a row.
+    fn band(&self) -> usize {
+        2 * self.max as usize + 1
+    }
+
+    /// The distance of the first `i` characters of the term from the first `j` of the query; one that is over the budget is
+    /// some number that is.
+    #[inline]
+    fn cell(&self, i: usize, j: usize) -> u32 {
+        let max = self.max as usize;
+        match (j + max).checked_sub(i) {
+            Some(at) if at <= 2 * max && j <= self.q.len() => self.rows[i * self.band() + at],
+            _ => self.max + 1,
+        }
+    }
+
     /// Forgets the previous term (a new dictionary starts).
     fn reset(&mut self) {
         self.rows.clear();
-        self.rows.extend(0..=self.q.len() as u32);
+        let max = self.max as usize;
+        self.rows.extend((0..self.band()).map(|at| match at.checked_sub(max) {
+            Some(j) if j <= self.q.len() => j as u32,
+            _ => self.max + 1,
+        }));
         self.mins.clear();
         self.mins.push(0);
         self.chars.clear();
@@ -8066,7 +8172,8 @@ impl<'q> EditWalk<'q> {
     }
 
     fn feed(&mut self, t: &str) -> Step {
-        let w = self.q.len() + 1;
+        let w = self.band();
+        crate::util::paced(1 + t.len() / 16);
         let mut it = t.char_indices().peekable();
         // the rows of the prefix shared with the previous term stay
         let mut k = 0;
@@ -8090,23 +8197,24 @@ impl<'q> EditWalk<'q> {
             let i = self.chars.len() + 1;
             self.chars.push(c);
             self.ends.push(b + c.len_utf8());
-            self.rows.resize((i + 1) * w, 0);
-            let (before, cur) = self.rows.split_at_mut(i * w);
-            let prev = &before[(i - 1) * w..];
-            let prev2 = if i > 1 {
-                &before[(i - 2) * w..(i - 1) * w]
-            } else {
-                &[][..]
-            };
-            cur[0] = i as u32;
-            let mut min = cur[0];
-            for j in 1..w {
-                let cost = (c != self.q[j - 1]) as u32;
-                let mut v = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-                if self.transpositions && i > 1 && j > 1 && c == self.q[j - 2] && self.chars[i - 2] == self.q[j - 1] {
-                    v = v.min(prev2[j - 2] + 1);
-                }
-                cur[j] = v;
+            let over = self.max + 1;
+            self.rows.resize((i + 1) * w, over);
+            let max = self.max as usize;
+            let mut min = over;
+            for j in i.saturating_sub(max)..=(i + max).min(self.q.len()) {
+                let v = if j == 0 {
+                    i as u32
+                } else {
+                    let cost = (c != self.q[j - 1]) as u32;
+                    let mut v = self.cell(i - 1, j) + 1;
+                    v = v.min(self.cell(i, j - 1) + 1).min(self.cell(i - 1, j - 1) + cost);
+                    if self.transpositions && i > 1 && j > 1 && c == self.q[j - 2] && self.chars[i - 2] == self.q[j - 1]
+                    {
+                        v = v.min(self.cell(i - 2, j - 2) + 1);
+                    }
+                    v
+                };
+                self.rows[i * w + j + max - i] = v;
                 min = min.min(v);
             }
             self.mins.push(min);
@@ -8114,7 +8222,7 @@ impl<'q> EditWalk<'q> {
                 return Step::Dead(b + c.len_utf8());
             }
         }
-        let ed = self.rows[self.rows.len() - 1];
+        let ed = self.cell(self.chars.len(), self.q.len());
         if ed <= self.max {
             Step::Match(ed, self.chars.len())
         } else {
@@ -8132,7 +8240,8 @@ impl<'q> EditWalk<'q> {
     /// are all dead.
     fn after_dead(&self) -> AfterDead {
         let d = self.chars.len();
-        let w = self.q.len() + 1;
+        // (the cells that may be within the budget)
+        let near = |i: usize| i.saturating_sub(self.max as usize)..=(i + self.max as usize).min(self.q.len());
         if d == 0 || self.mins.len() != d + 1 || self.mins[d - 1] != self.max {
             return AfterDead::Run;
         }
@@ -8143,18 +8252,16 @@ impl<'q> EditWalk<'q> {
                 next = Some(c);
             }
         };
-        let row = &self.rows[(d - 1) * w..d * w];
-        for j in 1..w {
-            if row[j - 1] <= self.max {
-                allow(self.q[j - 1]);
+        for j in near(d - 1).filter(|j| *j < self.q.len()) {
+            if self.cell(d - 1, j) <= self.max {
+                allow(self.q[j]);
             }
         }
         if self.transpositions && d >= 2 {
-            let before = &self.rows[(d - 2) * w..(d - 1) * w];
             let last = self.chars[d - 2];
-            for j in 2..w {
-                if last == self.q[j - 1] && before[j - 2] < self.max {
-                    allow(self.q[j - 2]);
+            for j in near(d - 2).filter(|j| j + 1 < self.q.len()) {
+                if last == self.q[j + 1] && self.cell(d - 2, j) < self.max {
+                    allow(self.q[j]);
                 }
             }
         }
@@ -8308,6 +8415,19 @@ pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(V
         return Ok((out, None));
     };
     match q {
+        // (one word, as it is indexed)
+        Q::Match {
+            query, analyzer: None, ..
+        }
+        | Q::BoolPrefix { query, .. }
+            if !fd.norm_ops.is_empty() =>
+        {
+            let word = fd.normalize(query).into_owned();
+            match q {
+                Q::Match { .. } => out.push(vec![word]),
+                _ => out.push(vec![format!("{word}*")]),
+            }
+        }
         Q::Match {
             query,
             fuzz,
@@ -8370,7 +8490,13 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
         Q::Nested(n) => highlight_terms(&n.query, field, ctx, out)?,
-        Q::Term { field: f, value, .. } if f == field => out.push(value_text(value)),
+        Q::Term { field: f, value, .. } if f == field => {
+            let text = value_text(value);
+            out.push(match ctx.mapping.get(field) {
+                Some(f) => f.normalize(&text).into_owned(),
+                None => text,
+            })
+        }
         Q::Match { field: f, .. }
         | Q::MatchPhrase { field: f, .. }
         | Q::MatchPhrasePrefix { field: f, .. }
@@ -8536,59 +8662,9 @@ fn postings_bitmap(docs: &[u32], rows: u32) -> RoaringBitmap {
     RoaringBitmap::from_lsb0_bytes(0, &bytes)
 }
 
-/// The rows of any of several sorted postings lists (the terms a multi-term query expands to). Rows are laid
-/// out as bits when there are many of them, else sorted once: inserting them list by list into a bitmap
-/// shifted its containers again and again.
-fn union_of_postings(lists: &[&[u32]], rows: u32) -> RoaringBitmap {
-    match lists {
-        [] => RoaringBitmap::new(),
-        [one] => postings_bitmap(one, rows),
-        _ => {
-            let n: u64 = lists.iter().map(|l| l.len() as u64).sum();
-            if n * 64 < rows as u64 {
-                let mut all: Vec<u32> = Vec::with_capacity(n as usize);
-                lists.iter().for_each(|l| all.extend_from_slice(l));
-                all.sort_unstable();
-                all.dedup();
-                return RoaringBitmap::from_sorted_iter(all).unwrap_or_default();
-            }
-            let mut bytes = vec![0u8; (rows as usize).div_ceil(8)];
-            for l in lists {
-                for &d in *l {
-                    bytes[d as usize / 8] |= 1 << (d % 8);
-                }
-            }
-            RoaringBitmap::from_lsb0_bytes(0, &bytes)
-        }
-    }
-}
-
 #[cfg(test)]
 mod postings_bitmap_tests {
-    use super::{postings_bitmap, union_of_postings};
-
-    #[test]
-    fn union_of_lists_holds_every_row_once() {
-        for rows in [1u32, 64, 1000, 70_000, 200_003] {
-            for (steps, offset) in [
-                (vec![], 0u32),
-                (vec![3u32], 1),
-                (vec![2, 3, 7], 0),
-                (vec![5000, 7001], 3),
-            ] {
-                let lists: Vec<Vec<u32>> = steps
-                    .iter()
-                    .map(|s| (offset.min(rows - 1)..rows).step_by(*s as usize).collect())
-                    .collect();
-                let refs: Vec<&[u32]> = lists.iter().map(|l| l.as_slice()).collect();
-                let mut want: Vec<u32> = lists.concat();
-                want.sort_unstable();
-                want.dedup();
-                let got: Vec<u32> = union_of_postings(&refs, rows).iter().collect();
-                assert_eq!(got, want, "rows {rows} steps {steps:?}");
-            }
-        }
-    }
+    use super::postings_bitmap;
 
     #[test]
     fn dense_and_sparse_lists_give_the_same_rows() {

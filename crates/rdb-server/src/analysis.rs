@@ -739,7 +739,9 @@ fn is_sa(c: char) -> bool {
 /// Ideographs: Han and the other ideographic scripts (Tangut, Nushu, Khitan).
 fn is_ideo(c: char) -> bool {
     use icu_properties::props::Ideographic;
-    (c as u32) >= 0x2E80 && icu_properties::CodePointSetData::new::<Ideographic>().contains(c)
+    // (the marks that repeat an ideograph are of the script Han without being ideographs themselves)
+    matches!(c, '\u{3005}' | '\u{303B}')
+        || (c as u32) >= 0x2E80 && icu_properties::CodePointSetData::new::<Ideographic>().contains(c)
 }
 fn is_hiragana(c: char) -> bool {
     use icu_properties::props::Script;
@@ -782,7 +784,11 @@ fn nfkc_casefold(text: &str, old: bool) -> (String, Vec<u32>) {
     let mut chars = text.char_indices().peekable();
     while let Some((start, _)) = chars.next() {
         while chars
-            .next_if(|c| unicode_normalization::char::canonical_combining_class(c.1) != 0)
+            .next_if(|c| {
+                // (the voiced marks of halfwidth katakana become combining ones)
+                unicode_normalization::char::canonical_combining_class(c.1) != 0
+                    || matches!(c.1, '\u{ff9e}' | '\u{ff9f}')
+            })
             .is_some()
         {}
         let end = chars.peek().map_or(text.len(), |c| c.0);
@@ -934,7 +940,7 @@ fn icu_tokens(text: &str, max_len: usize, out: &mut Vec<Token>) {
 
 fn unicode_mark(c: char) -> bool {
     // diacritical marks (Mn/Mc) of the main blocks
-    matches!(c as u32, 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963)
+    matches!(c as u32, 0x0300..=0x036F | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963 | 0x3099..=0x309A)
 }
 
 /// `Character.isLetter`: the general categories of letters.
@@ -1538,20 +1544,23 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>, after: u32, text_end: usize) -> V
     let mut slots: Vec<Slot> = Vec::with_capacity(toks.len());
     let mut next = 0;
     for t in toks {
-        // (stacked tokens: the first one takes part)
-        if t.pos < next {
-            continue;
-        }
+        // (stacked tokens stand one after another, as for Lucene's filter)
         gap(&mut slots, next..t.pos, t.start as usize);
-        next = t.pos + 1;
+        next = next.max(t.pos + 1);
         slots.push(Slot { t, filler: false });
     }
     gap(&mut slots, next..next.saturating_add(after), text_end);
     let mut out = Vec::new();
     let mut any = false;
+    // (every place of a word or a filler that gives something is a position)
+    let mut pos = 0;
     for i in 0..slots.len() {
+        let before = out.len();
         if o.unigrams && !slots[i].filler {
-            out.push(slots[i].t.clone());
+            out.push(Token {
+                pos,
+                ..slots[i].t.clone()
+            });
         }
         for n in o.min.max(2)..=o.max {
             if n > slots.len() - i {
@@ -1567,7 +1576,7 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>, after: u32, text_end: usize) -> V
             fits(w.iter().map(|s| 16 + s.t.term.len()).sum::<usize>() + (n - 1).saturating_mul(o.sep.len()));
             let mut t = Token::word(
                 w.iter().map(|s| s.t.term.as_str()).collect::<Vec<_>>().join(&o.sep),
-                w[0].t.pos,
+                pos,
                 w[0].t.start as usize,
                 w[n - 1].t.end as usize,
             );
@@ -1576,6 +1585,7 @@ fn shingles(o: &ShingleOpts, toks: Vec<Token>, after: u32, text_end: usize) -> V
             t.len = (n + 1 - if o.unigrams { 1 } else { o.min.max(2) }) as u16;
             out.push(t);
         }
+        pos += (out.len() > before) as u32;
     }
     if !any && !o.unigrams && o.unigrams_if_none {
         return slots.into_iter().filter(|s| !s.filler).map(|s| s.t).collect();
@@ -3297,12 +3307,7 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
             if min > max {
                 return Err(EsError::illegal("Min shingle size must be <= max shingle size"));
             }
-            let diff = max - min + usize::from(unigrams);
-            if diff > 3 {
-                return Err(EsError::illegal(format!(
-                    "In Shingle TokenFilter the difference between max_shingle_size and min_shingle_size (and +1 if outputting unigrams) must be less than or equal to: [3] but was [{diff}]. This limit can be set by changing the [index.max_shingle_diff] index level setting."
-                )));
-            }
+            // (how far they are apart is looked at when the filter is defined: `check_shingles`)
             let text = |k: &str, def: &str| d.get(k).and_then(|x| x.as_str()).unwrap_or(def).to_string();
             vec![Filter::Shingle(Arc::new(ShingleOpts {
                 min,
@@ -3495,8 +3500,30 @@ fn reject_settings(d: &J, what: &str, names: &[&str]) -> EsResult<()> {
     }
 }
 
+/// The default of `index.max_shingle_diff`.
+pub(crate) const MAX_SHINGLE_DIFF: usize = 3;
+
+/// Refuses a `shingle` filter that makes more sizes than `most`.
+pub(crate) fn check_shingles(d: &J, most: usize) -> EsResult<()> {
+    let size = |k: &str| {
+        let n = d
+            .get(k)
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+        n.unwrap_or(2) as usize
+    };
+    let sizes = size("max_shingle_size").saturating_sub(size("min_shingle_size"));
+    let diff = sizes.saturating_add(usize::from(flag(d, "output_unigrams", true)));
+    if diff <= most {
+        return Ok(());
+    }
+    Err(EsError::illegal(format!(
+        "In Shingle TokenFilter the difference between max_shingle_size and min_shingle_size (and +1 if outputting unigrams) must be less than or equal to: [{most}] but was [{diff}]. This limit can be set by changing the [index.max_shingle_diff] index level setting."
+    )))
+}
+
 /// What a request must not define, though an index that has it is opened.
-pub(crate) fn check_new(analysis: &J) -> EsResult<()> {
+/// `shingles`: the setting `index.max_shingle_diff`, if it is given.
+pub(crate) fn check_new(analysis: &J, shingles: Option<usize>) -> EsResult<()> {
     const FLAGS: [&str; 23] = [
         "adjust_offsets",
         "catenate_all",
@@ -3538,6 +3565,25 @@ pub(crate) fn check_new(analysis: &J) -> EsResult<()> {
                     }
                     _ => {}
                 }
+            }
+            let is = |k: &str, usual: &str| {
+                d.get(k)
+                    .is_none_or(|v| v.is_null() || crate::mapping::json_word(v).eq_ignore_ascii_case(usual))
+            };
+            match (kind.as_str(), d.get("type").and_then(|t| t.as_str()).unwrap_or("")) {
+                ("analyzer", t @ "icu_analyzer") => {
+                    let other = [("method", "nfkc_cf"), ("mode", "compose")];
+                    let other: Vec<&str> = other.iter().filter(|(k, u)| !is(k, u)).map(|x| x.0).collect();
+                    reject_settings(d, t, &other)?;
+                }
+                ("tokenizer", t @ "icu_tokenizer") => reject_settings(d, t, &["rule_files"])?,
+                ("filter", t @ ("dictionary_decompounder" | "hyphenation_decompounder"))
+                    if !is("only_longest_match", "false") =>
+                {
+                    reject_settings(d, t, &["only_longest_match"])?
+                }
+                ("filter", "shingle") => check_shingles(d, shingles.unwrap_or(MAX_SHINGLE_DIFF))?,
+                _ => {}
             }
             for (k, v) in d.as_object().into_iter().flatten() {
                 let fits = match v {

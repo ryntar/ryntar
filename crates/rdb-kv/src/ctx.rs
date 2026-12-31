@@ -316,7 +316,7 @@ impl<'a> Ctx<'a> {
         if self.leaves {
             return;
         }
-        if let Some(ix) = self.kv.index_of(key) {
+        for ix in self.kv.indices_of(key) {
             self.fx.hashes.push(HashChange {
                 index: ix,
                 key: key.to_vec(),
@@ -559,7 +559,14 @@ impl Ctx<'_> {
     }
 
     /// The entry of the key from now on. A hash that gives its place to a value of another type leaves its index.
-    fn replace(&mut self, h: u64, key: &[u8], e: Entry) {
+    fn replace(&mut self, h: u64, key: &[u8], mut e: Entry) {
+        // (a new value is one use more of the key, not a new key)
+        if self.kv.lfu() {
+            if let Some(o) = self.peek(key) {
+                (e.freq, e.lru) = (o.freq, o.lru);
+            }
+            touch_access(&mut e, (self.now / 1000) as u32, true);
+        }
         let hash = matches!(&*e.val, Value::Hash(_));
         let old = self.lk.shard(h).insert(h, e);
         self.touch(key);
@@ -675,11 +682,11 @@ impl Ctx<'_> {
             e.mem = key.len() + 96 + e.val.mem();
             let new = e.mem;
             let ix = match &*e.val {
-                Value::Hash(_) => self.kv.index_for(&key),
-                _ => None,
+                Value::Hash(_) => self.kv.indices_for(&key),
+                _ => Vec::new(),
             };
             sh.account(&key, old, new, exp, exp);
-            if let Some(ix) = ix {
+            for ix in ix {
                 self.fx.hashes.push(HashChange {
                     index: ix,
                     key: key.clone(),
@@ -722,8 +729,7 @@ impl Ctx<'_> {
 fn touch_access(e: &mut Entry, clock: u32, lfu: bool) {
     if lfu {
         let min = clock / 60;
-        let periods = min.saturating_sub(e.lru);
-        e.freq = e.freq.saturating_sub(periods.min(255) as u8);
+        e.freq = e.freq_at(min);
         e.lru = min;
         if e.freq < 255 {
             let base = e.freq.saturating_sub(5) as f64;

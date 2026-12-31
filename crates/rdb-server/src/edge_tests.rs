@@ -1667,3 +1667,1153 @@ fn a_json_of_a_script_counts() {
     let (st, r) = run(deep);
     assert!(st == 400 && r.to_string().contains("larger than the limit"), "{st} {r}");
 }
+
+/// Dates a request gives are read by the whole format of the mapping, and buckets without values are ordered.
+#[test]
+fn dates_of_a_request_are_read_by_the_format_of_the_mapping() {
+    let s = server();
+    let format = "strict_date_optional_time||dd/MM/yyyy";
+    good(
+        &s,
+        "PUT /d",
+        json!({"mappings": {"properties": {"d": {"type": "date", "format": format}, "n": {"type": "long"}, "k": {"type": "keyword"}}}}),
+    );
+    good(&s, "PUT /d/_doc/1", json!({"d": "05/01/2024", "k": "a"}));
+    good(
+        &s,
+        "PUT /d/_doc/2?refresh=true",
+        json!({"d": "2024-01-07", "k": "b", "n": 3}),
+    );
+    let r = good(
+        &s,
+        "POST /d/_search?size=0",
+        json!({"aggs": {
+            "h": {"date_histogram": {"field": "d", "calendar_interval": "day",
+                "hard_bounds": {"min": "06/01/2024", "max": "08/01/2024"}}},
+            "r": {"date_range": {"field": "d", "ranges": [{"from": "06/01/2024"}]}},
+            "all": {"value_count": {"field": "_index"}},
+            "none": {"missing": {"field": "_index"}},
+            "k": {"terms": {"field": "k", "order": {"m": "asc"}}, "aggs": {"m": {"min": {"field": "n"}}}}
+        }}),
+    );
+    let a = &r["aggregations"];
+    assert_eq!(a["h"]["buckets"].as_array().map(Vec::len), Some(1), "{a}");
+    assert_eq!(a["r"]["buckets"][0]["doc_count"], 1);
+    assert_eq!((&a["all"]["value"], &a["none"]["doc_count"]), (&json!(2), &json!(0)));
+    assert_eq!(
+        (&a["k"]["buckets"][0]["key"], &a["k"]["buckets"][1]["key"]),
+        (&json!("b"), &json!("a"))
+    );
+}
+
+/// An index shows what its aliases are, and a write through one takes the routing of the index it goes to.
+#[test]
+fn an_index_shows_its_aliases_whole() {
+    let s = server();
+    good(&s, "PUT /old", json!({"aliases": {"w": {"index_routing": "1"}}}));
+    let new = json!({"aliases": {"w": {"index_routing": "2", "is_write_index": true, "filter": {"term": {"k": "a"}}}}});
+    good(&s, "PUT /new", new);
+    let (all, one) = (good(&s, "GET /new", J::Null), good(&s, "GET /new/_alias", J::Null));
+    assert_eq!(all["new"]["aliases"], one["new"]["aliases"]);
+    assert_eq!(all["new"]["aliases"]["w"]["is_write_index"], true);
+    good(&s, "PUT /w/_doc/1?refresh=true", json!({"k": "a"}));
+    assert_eq!(good(&s, "GET /new/_doc/1?routing=2", J::Null)["_routing"], "2");
+}
+
+/// An empty match right after another one counts, as in Java, and `$` may be a character.
+#[test]
+fn empty_matches_are_replaced_as_in_java() {
+    let s = server();
+    let q = r#"ROW a = REPLACE("abc", ".*", "-"), b = REPLACE("a$\n", "[$]", "x")"#;
+    assert_eq!(
+        good(&s, "POST /_query", json!({ "query": q }))["values"],
+        json!([["--", "ax\n"]])
+    );
+    let r = good(
+        &s,
+        "POST /_ingest/pipeline/_simulate",
+        json!({"pipeline": {"processors": [
+            {"gsub": {"field": "a", "pattern": ".*", "replacement": "-"}},
+            {"convert": {"field": "f", "type": "string"}},
+            {"join": {"field": "l", "separator": ","}}
+        ]}, "docs": [{"_source": {"a": "abc", "f": 1.0e10, "l": [1.0e10, {"a": 1}]}}]}),
+    );
+    let d = &r["docs"][0]["doc"]["_source"];
+    assert_eq!(d, &json!({"a": "--", "f": "1.0E10", "l": "1.0E10,{a=1}"}));
+}
+
+/// The highlighted words of a keyword with a normalizer are those that are indexed.
+#[test]
+fn a_normalized_keyword_is_highlighted() {
+    let s = server();
+    good(
+        &s,
+        "PUT /n",
+        json!({"mappings": {"properties": {"k": {"type": "keyword", "normalizer": "lowercase"}}}}),
+    );
+    good(&s, "PUT /n/_doc/1?refresh=true", json!({"k": "Big Fox"}));
+    for q in [
+        json!({"match": {"k": "BIG fox"}}),
+        json!({"term": {"k": "BIG fox"}}),
+        json!({"terms": {"k": ["BIG fox"]}}),
+    ] {
+        let r = good(
+            &s,
+            "POST /n/_search",
+            json!({"query": q, "highlight": {"fields": {"k": {}}}}),
+        );
+        assert_eq!(
+            r["hits"]["hits"][0]["highlight"]["k"][0], "<em>big fox</em>",
+            "{q}: {r}"
+        );
+    }
+}
+
+/// A number of a `scaled_float` is found by what was written, however it is rounded.
+#[test]
+fn a_scaled_float_is_found_as_it_was_written() {
+    let s = server();
+    good(
+        &s,
+        "PUT /f",
+        json!({"mappings": {"properties": {"f": {"type": "scaled_float", "scaling_factor": 10}}}}),
+    );
+    good(&s, "PUT /f/_doc/1?refresh=true", json!({"f": 1.234}));
+    assert_eq!(ids(&s, "f", json!({"term": {"f": 1.234}})), ["1"]);
+    assert_eq!(ids(&s, "f", json!({"terms": {"f": [1.234, 7]}})), ["1"]);
+}
+
+/// Scripts: a queue keeps the order it was made with, `andThen` of what gives nothing, a moment with its offset.
+#[test]
+fn scripts_order_and_read_as_java_does() {
+    let s = server();
+    let run = |source: &str| {
+        let r = call(
+            &s,
+            "POST /_scripts/painless/_execute",
+            json!({"script": {"source": source}}),
+        );
+        assert_eq!(r.0, 200, "{source}: {}", r.1);
+        r.1["result"].clone()
+    };
+    let moment = "ZonedDateTime.parse('2024-01-01T10:00:00+05:00[Europe/Paris]').toInstant().toString()";
+    assert_eq!(run(moment), "2024-01-01T05:00:00Z");
+    let boxed = "IntStream.range(0, 3).boxed().map(x -> x + 1).collect(Collectors.toList()).toString()";
+    assert_eq!(run(boxed), "[1, 2, 3]");
+}
+
+/// A name with dots in a template is looked for as it is written first.
+#[test]
+fn a_template_reads_names_with_dots() {
+    let s = server();
+    let r = good(
+        &s,
+        "POST /_render/template",
+        json!({"source": "{\"a\": \"{{a.b}}\", \"c\": \"{{c.d}}\"}", "params": {"a.b": "x", "a": {"b": "y"}, "c": {"d": "z"}}}),
+    );
+    assert_eq!(r["template_output"], json!({"a": "x", "c": "z"}));
+}
+
+/// The pinned documents stand right above every other score.
+#[test]
+fn pinned_documents_come_first() {
+    let s = server();
+    for i in 0..3 {
+        good(&s, &format!("PUT /p/_doc/{i}?refresh=true"), json!({"t": "a"}));
+    }
+    let organic = json!({"constant_score": {"filter": {"match_all": {}}, "boost": 1e38}});
+    let r = good(
+        &s,
+        "POST /p/_search",
+        json!({"query": {"pinned": {"ids": ["2", "1"], "organic": organic}}}),
+    );
+    let order: Vec<&str> = (0..3).filter_map(|i| r["hits"]["hits"][i]["_id"].as_str()).collect();
+    assert_eq!(order, ["2", "1", "0"], "{r}");
+}
+
+/// Options that were read by nobody do what they say, or are refused.
+#[test]
+fn options_are_followed_or_refused() {
+    let s = server();
+    good(&s, "PUT /o/_doc/1?refresh=true", json!({"k": "a", "n": 1}));
+    good(&s, "PUT /o/_doc/2?refresh=true", json!({"k": "b", "n": 2}));
+    for (line, body) in [
+        (
+            "POST /_aliases",
+            json!({"actions": [{"add": {"index": "o", "alias": "x", "filtre": {}}}]}),
+        ),
+        ("POST /o/_search", json!({"query": {"range": {"n": 5}}})),
+        ("POST /_sql", json!({"query": "SELECT ABS(n, 1) FROM o"})),
+        (
+            "PUT /g",
+            json!({"mappings": {"properties": {"g": {"type": "geo_shape", "orientation": "up"}}}}),
+        ),
+        (
+            "PUT /g",
+            json!({"settings": {"analysis": {"filter": {"s": {"type": "shingle", "min_shingle_size": 2, "max_shingle_size": 9}},
+                "analyzer": {"a": {"tokenizer": "standard", "filter": ["s"]}}}}}),
+        ),
+    ] {
+        let (st, why) = bad(&s, line, body);
+        assert_eq!(st, 400, "{line}: {why}");
+    }
+    let r = good(&s, "GET /_cat/count/o?format=json&q=k:a", J::Null);
+    assert_eq!(r[0]["count"], "1", "{r}");
+    good(
+        &s,
+        "POST /_aliases",
+        json!({"actions": [{"add": {"index": "o", "alias": "x"}}]}),
+    );
+    let r = good(&s, "POST /o/_search", json!({"indices_boost": [{"x": 3.0}]}));
+    assert_eq!(r["hits"]["max_score"], 3.0);
+}
+
+/// `include_unmapped` of `fields`, and what an entry of it may say.
+#[test]
+fn fields_show_what_no_field_has() {
+    let s = server();
+    good(
+        &s,
+        "PUT /u",
+        json!({"mappings": {"dynamic": false, "properties": {"a": {"type": "keyword"}}}}),
+    );
+    good(
+        &s,
+        "PUT /u/_doc/1?refresh=true",
+        json!({"a": "x", "b": {"c": [1, {"d": 2}], "e": null}}),
+    );
+    let ask = |f: J| json!({"fields": [f], "_source": false});
+    let r = good(
+        &s,
+        "POST /u/_search",
+        ask(json!({"field": "*", "include_unmapped": true})),
+    );
+    assert_eq!(
+        r["hits"]["hits"][0]["fields"],
+        json!({"a": ["x"], "b.c": [1], "b.c.d": [2]})
+    );
+    let r = good(&s, "POST /u/_search", ask(json!({"field": "*"})));
+    assert_eq!(r["hits"]["hits"][0]["fields"], json!({"a": ["x"]}));
+    for f in [
+        json!({"field": "a", "formatt": "x"}),
+        json!({"field": "a", "format": 5}),
+    ] {
+        assert_eq!(bad(&s, "POST /u/_search", ask(f)).0, 400);
+    }
+}
+
+/// The words before the last of a `match_bool_prefix` are as near as `fuzziness` says.
+#[test]
+fn words_before_a_prefix_may_be_misspelt() {
+    let s = server();
+    good(
+        &s,
+        "PUT /p",
+        json!({"mappings": {"properties": {"t": {"type": "text"}, "s": {"type": "search_as_you_type"}}}}),
+    );
+    good(
+        &s,
+        "PUT /p/_doc/1?refresh=true",
+        json!({"t": "quick brown fox", "s": "quick brown fox"}),
+    );
+    let one = |fuzz: J| json!({"match_bool_prefix": {"t": {"query": "quikc zzz", "fuzziness": fuzz}}});
+    assert_eq!(ids(&s, "p", one(json!("AUTO"))), ["1"]);
+    assert!(ids(&s, "p", one(json!(0))).is_empty());
+    let many = |fields: J| json!({"multi_match": {"query": "quikc zzz", "type": "bool_prefix", "fuzziness": 1, "fields": fields}});
+    assert_eq!(ids(&s, "p", many(json!(["t"]))), ["1"]);
+    assert_eq!(ids(&s, "p", many(json!(["s", "s._2gram"]))), ["1"]);
+}
+
+/// Shingles are made of every word, those of one position too.
+#[test]
+fn shingles_take_stacked_words() {
+    let s = server();
+    let r = good(
+        &s,
+        "POST /_analyze",
+        json!({"tokenizer": "whitespace", "text": "fast fox", "filter": [
+            {"type": "synonym", "synonyms": ["fast, quick"]}, "shingle"]}),
+    );
+    let got: Vec<(&str, u64)> = (r["tokens"].as_array().into_iter().flatten())
+        .map(|t| (t["token"].as_str().unwrap_or(""), t["position"].as_u64().unwrap_or(9)))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("fast", 0),
+            ("fast quick", 0),
+            ("quick", 1),
+            ("quick fox", 1),
+            ("fox", 2)
+        ]
+    );
+}
+
+/// A document that a pipeline sends to another index has the routing of the place it goes to.
+#[test]
+fn a_pipeline_that_changes_the_index_changes_the_routing() {
+    let s = server();
+    for i in ["from", "to"] {
+        good(&s, &format!("PUT /{i}"), J::Null);
+        good(
+            &s,
+            "POST /_aliases",
+            json!({"actions": [{"add": {"index": i, "alias": format!("a-{i}"), "index_routing": i}}]}),
+        );
+    }
+    for to in ["to", "a-to"] {
+        good(
+            &s,
+            &format!("PUT /_ingest/pipeline/{to}"),
+            json!({"processors": [{"set": {"field": "_index", "value": to}}]}),
+        );
+    }
+    good(&s, "PUT /a-from/_doc/1?pipeline=to", json!({}));
+    good(&s, "PUT /a-from/_doc/2?pipeline=a-to", json!({}));
+    let lines =
+        "{\"index\":{\"_id\":\"3\",\"pipeline\":\"to\"}}\n{}\n{\"index\":{\"_id\":\"4\",\"pipeline\":\"a-to\"}}\n{}\n";
+    let r = http(&s, "POST", "/a-from/_bulk?refresh=true", lines.as_bytes());
+    assert_eq!(r.0, 200);
+    good(&s, "POST /to/_refresh", J::Null);
+    let r = good(&s, "POST /to/_search", json!({"sort": "_doc"}));
+    let mut got: Vec<(&str, &J)> = (r["hits"]["hits"].as_array().into_iter().flatten())
+        .map(|h| (h["_id"].as_str().unwrap_or(""), &h["_routing"]))
+        .collect();
+    got.sort_by_key(|h| h.0);
+    let routed = json!("to");
+    assert_eq!(got, [("1", &J::Null), ("2", &routed), ("3", &J::Null), ("4", &routed)]);
+}
+
+/// The language `expression` has numbers only: a condition is 1 or 0, and what is not 0 is true.
+#[test]
+fn an_expression_counts_with_conditions() {
+    let s = server();
+    good(&s, "PUT /e/_doc/1?refresh=true", json!({"on_sale": true, "n": 7}));
+    good(&s, "PUT /e/_doc/2?refresh=true", json!({"n": 3}));
+    let score = |source: &str| {
+        let script = json!({"lang": "expression", "source": source});
+        let q = json!({"query": {"script_score": {"query": {"match_all": {}}, "script": script}}, "sort": "n", "track_scores": true});
+        let r = good(&s, "POST /e/_search", q);
+        let of = |i: usize| r["hits"]["hits"][i]["_score"].as_f64().unwrap_or(-1.0);
+        (of(1), of(0))
+    };
+    assert_eq!(score("doc['on_sale'].value ? 1 : 2"), (1.0, 2.0));
+    assert_eq!(score("doc['on_sale'].value * 2"), (2.0, 0.0));
+    assert_eq!(score("(doc['n'].value > 5) * 10"), (10.0, 0.0));
+    assert_eq!(score("doc['n'].value > 5 && doc['on_sale'].value"), (1.0, 0.0));
+    assert_eq!(score("!doc['on_sale'].value + 1"), (1.0, 2.0));
+}
+
+/// Conditions of SQL on values of two kinds, and on dates.
+#[test]
+fn sql_compares_dates_with_texts() {
+    let s = server();
+    good(
+        &s,
+        "PUT /q/_doc/1?refresh=true",
+        json!({"d": "2020-01-01", "k": "5", "n": 5}),
+    );
+    good(
+        &s,
+        "PUT /q/_doc/2?refresh=true",
+        json!({"d": "2021-01-01", "k": "x", "n": 6}),
+    );
+    let rows = |q: &str| good(&s, "POST /_sql", json!({"query": q}))["rows"].clone();
+    assert_eq!(
+        rows("SELECT CASE WHEN d = '2020-01-01' THEN 1 ELSE 0 END, CASE d WHEN '2021-01-01' THEN 1 ELSE 0 END FROM q ORDER BY n"),
+        json!([[1, 0], [0, 1]])
+    );
+    assert_eq!(rows("SELECT k = 5 FROM q ORDER BY n"), json!([[true], [null]]));
+    assert_eq!(
+        rows("SELECT k.keyword, MAX(d) m FROM q GROUP BY k.keyword HAVING MAX(d) = '2020-01-01'"),
+        json!([["5", "2020-01-01T00:00:00.000Z"]])
+    );
+}
+
+/// The first value of a `constant_keyword` without one is that of the field.
+#[test]
+fn a_constant_is_learned_from_the_first_document() {
+    let s = server();
+    good(
+        &s,
+        "PUT /c",
+        json!({"mappings": {"properties": {"c": {"type": "constant_keyword"}, "n": {"type": "long"}}}}),
+    );
+    good(&s, "PUT /c/_doc/1?refresh=true", json!({"n": 1, "c": "a"}));
+    good(&s, "PUT /c/_doc/2?refresh=true", json!({"n": 2}));
+    let m = good(&s, "GET /c/_mapping", J::Null);
+    assert_eq!(
+        m["c"]["mappings"]["properties"]["c"],
+        json!({"type": "constant_keyword", "value": "a"})
+    );
+    assert_eq!(ids(&s, "c", json!({"term": {"c": "a"}})), ["1", "2"]);
+    assert_eq!(bad(&s, "PUT /c/_doc/3", json!({"c": "b"})).0, 400);
+}
+
+/// Points and lines of a shape past the date line are on its other side.
+#[test]
+fn shapes_past_the_date_line_are_brought_back() {
+    let s = server();
+    good(
+        &s,
+        "PUT /g",
+        json!({"mappings": {"properties": {"g": {"type": "geo_shape"}}}}),
+    );
+    for (id, shape) in [
+        ("1", "POINT (190 10)"),
+        ("2", "LINESTRING (170 0, 200 0)"),
+        ("3", "LINESTRING (-170 20, -190 20)"),
+    ] {
+        good(&s, &format!("PUT /g/_doc/{id}?refresh=true"), json!({"g": shape}));
+    }
+    let within = |w: f64, e: f64, lat: f64| {
+        let shape = json!({"type": "envelope", "coordinates": [[w, lat + 1.0], [e, lat - 1.0]]});
+        ids(&s, "g", json!({"geo_shape": {"g": {"shape": shape}}}))
+    };
+    assert_eq!(within(-171.0, -169.0, 10.0), ["1"]);
+    assert_eq!(within(-165.0, -161.0, 0.0), ["2"]);
+    assert_eq!(within(171.0, 175.0, 0.0), ["2"]);
+    assert!(within(-100.0, 100.0, 0.0).is_empty());
+    assert_eq!(within(171.0, 175.0, 20.0), ["3"]);
+}
+
+/// The nearest documents are those of the alias, and searches inside a request know its runtime fields.
+#[test]
+fn parts_of_a_search_see_the_alias_and_the_runtime_fields() {
+    let s = server();
+    good(
+        &s,
+        "PUT /v",
+        json!({"mappings": {"properties": {"v": {"type": "dense_vector", "dims": 2, "similarity": "l2_norm"},
+        "k": {"type": "keyword"}, "j": {"type": "join", "relations": {"p": "c"}}}}}),
+    );
+    for (id, x, k) in [("1", 0.0, "a"), ("2", 1.0, "a"), ("3", 5.0, "b")] {
+        good(
+            &s,
+            &format!("PUT /v/_doc/{id}"),
+            json!({"v": [x, 0.0], "k": k, "j": "p"}),
+        );
+    }
+    good(
+        &s,
+        "PUT /v/_doc/4?routing=1&refresh=true",
+        json!({"n": 4, "j": {"name": "c", "parent": "1"}}),
+    );
+    good(
+        &s,
+        "POST /_aliases",
+        json!({"actions": [{"add": {"index": "v", "alias": "b", "filter": {"term": {"k": "b"}}}}]}),
+    );
+    let near = json!({"knn": {"field": "v", "query_vector": [0.0, 0.0], "k": 1, "num_candidates": 10}});
+    assert_eq!(ids(&s, "b", near.clone()), ["3"]);
+    assert_eq!(ids(&s, "b", json!({"bool": {"should": [near]}})), ["3"]);
+    let runtime = json!({"twice": {"type": "long", "script": "if (doc['n'].size() > 0) emit(doc['n'].value * 2)"}});
+    let q = json!({"has_child": {"type": "c", "query": {"term": {"twice": 8}}}});
+    let r = good(&s, "POST /v/_search", json!({"runtime_mappings": runtime, "query": q}));
+    assert_eq!(r["hits"]["hits"][0]["_id"], "1", "{r}");
+    let r = good(
+        &s,
+        "POST /v/_search",
+        json!({"runtime_mappings": runtime,
+        "retriever": {"standard": {"query": {"term": {"twice": 8}}}}}),
+    );
+    assert_eq!(r["hits"]["hits"][0]["_id"], "4", "{r}");
+    assert_eq!(
+        bad(&s, "POST /v/_search", json!({"query": {"prefix": {"_id": "1"}}})).0,
+        400
+    );
+}
+
+/// Functions of scripts on points, vectors of bits, numbers of a text and times that are there twice.
+#[test]
+fn scripts_know_middles_bits_and_clocks() {
+    let s = server();
+    good(
+        &s,
+        "PUT /x",
+        json!({"mappings": {"properties": {"p": {"type": "geo_point"}, "f": {"type": "flattened"},
+        "b": {"type": "dense_vector", "element_type": "bit", "dims": 8}}}}),
+    );
+    good(
+        &s,
+        "PUT /x/_doc/1?refresh=true",
+        json!({"p": [[0, 0], [2, 0], [10, 0]], "b": [7]}),
+    );
+    let run = |source: &str| {
+        let r = good(
+            &s,
+            "POST /x/_search",
+            json!({"script_fields": {"r": {"script": source}}}),
+        );
+        r["hits"]["hits"][0]["fields"]["r"][0].clone()
+    };
+    #[track_caller]
+    fn near(v: J, x: f64) {
+        assert!((v.as_f64().unwrap_or(-1.0) - x).abs() < 1e-3, "{v} {x}");
+    }
+    near(run("doc['p'].getCentroid().lon"), 4.0);
+    near(run("doc['p'].getLabelPosition().lon"), 2.0);
+    let score = |source: &str| {
+        let q = json!({"script_score": {"query": {"match_all": {}}, "script": {"source": source}}});
+        good(&s, "POST /x/_search", json!({"query": q}))["hits"]["max_score"].clone()
+    };
+    near(score("l1norm('01', 'b')"), 2.0);
+    near(score("l2norm('01', 'b')"), 2f64.sqrt());
+    near(run("doc['b'].magnitude"), 3f64.sqrt());
+    assert_eq!(run("doc['f.nothing'].size()"), 0);
+    assert_eq!(
+        run("new DecimalFormat('#,##0.0').parse('1,234.5').doubleValue()"),
+        1234.5
+    );
+    let at = "ZonedDateTime.parse('2024-11-03T06:30:00Z').withZoneSameInstant(ZoneId.of('America/New_York'))";
+    assert_eq!(
+        run(&format!("{at}.truncatedTo(ChronoUnit.HOURS).toInstant().toString()")),
+        "2024-11-03T06:00:00Z"
+    );
+    assert_eq!(
+        run(&format!("{at}.withEarlierOffsetAtOverlap().toInstant().toString()")),
+        "2024-11-03T05:30:00Z"
+    );
+    assert_eq!(
+        run(&format!("{at}.withLaterOffsetAtOverlap().toInstant().toString()")),
+        "2024-11-03T06:30:00Z"
+    );
+}
+
+/// Expressions without spaces, `NOT` beside missing values, names of the result, and fields of two types in SQL.
+#[test]
+fn sql_reads_signs_and_nots() {
+    let s = server();
+    good(&s, "PUT /w-1/_doc/1?refresh=true", json!({"a": 7, "b": 1, "m": 1}));
+    good(&s, "PUT /w-1/_doc/2?refresh=true", json!({"a": 3, "b": 2}));
+    good(&s, "PUT /w-1/_doc/3?refresh=true", json!({"b": 3}));
+    let rows = |q: &str| good(&s, "POST /_sql", json!({"query": q}))["rows"].clone();
+    assert_eq!(rows("SELECT a-1, a*2 FROM w-1 WHERE b = 1"), json!([[6, 14]]));
+    assert_eq!(rows("SELECT b FROM w-1 WHERE NOT (a > 5)"), json!([[2]]));
+    assert_eq!(rows("SELECT b FROM w-1 WHERE NOT (a > 5 OR b = 2)"), json!([]));
+    assert_eq!(rows("SELECT b FROM w-1 WHERE NOT (a IS NULL)"), json!([[1], [2]]));
+    assert_eq!(rows("SELECT b AS a FROM w-1 ORDER BY a DESC LIMIT 1"), json!([[3]]));
+    good(&s, "PUT /w-2/_doc/1?refresh=true", json!({"m": "x", "b": 4}));
+    let (st, why) = bad(&s, "POST /_sql", json!({"query": "SELECT m FROM \"w-*\""}));
+    assert!(st == 400 && why.contains("ambiguities"), "{why}");
+}
+
+/// Words at one position make shingles with what follows them, not with one another.
+#[test]
+fn phrases_go_over_synonyms_in_an_index_of_phrases() {
+    let s = server();
+    good(
+        &s,
+        "PUT /h",
+        json!({"settings": {"analysis": {"filter": {"s": {"type": "synonym", "synonyms": ["fast, quick"]}},
+            "analyzer": {"a": {"tokenizer": "standard", "filter": ["s"]}}}},
+            "mappings": {"properties": {"t": {"type": "text", "analyzer": "a", "search_analyzer": "standard", "index_phrases": true}}}}),
+    );
+    good(&s, "PUT /h/_doc/1?refresh=true", json!({"t": "fast fox"}));
+    let phrase = |t: &str| ids(&s, "h", json!({"match_phrase": {"t": t}}));
+    assert_eq!(phrase("fast fox"), ["1"]);
+    assert_eq!(phrase("quick fox"), ["1"]);
+    assert!(phrase("fast quick").is_empty());
+}
+
+/// A task that ends with documents that failed keeps what it did, and tells of each.
+#[test]
+fn a_task_with_failures_keeps_its_answer() {
+    let s = std::sync::Arc::new(server());
+    let _ = s.me.set(std::sync::Arc::downgrade(&s));
+    good(&s, "PUT /from/_doc/1?refresh=true", json!({"n": "x"}));
+    good(
+        &s,
+        "PUT /to",
+        json!({"mappings": {"properties": {"n": {"type": "long"}}}}),
+    );
+    let body = json!({"source": {"index": "from"}, "dest": {"index": "to"}});
+    let task = good(&s, "POST /_reindex?wait_for_completion=false", body)["task"].clone();
+    let path = format!(
+        "GET /_tasks/{}?wait_for_completion=true&timeout=10s",
+        task.as_str().unwrap()
+    );
+    let r = good(&s, &path, J::Null);
+    assert_eq!(r["response"]["failures"][0]["id"], "1", "{r}");
+    assert_eq!(r["response"]["created"], 0, "{r}");
+    assert!(
+        r["error"].is_null() && r["ryntar_owner"].is_null() && r["ryntar_owner"] == J::Null,
+        "{r}"
+    );
+    assert!(!r.as_object().unwrap().contains_key("ryntar_owner"), "{r}");
+}
+
+/// The aliases of each index, for one with several and one without.
+#[test]
+fn resolved_indices_name_their_aliases() {
+    let s = server();
+    good(&s, "PUT /r1", json!({"aliases": {"b": {}, "a": {}}}));
+    good(&s, "PUT /r2", json!({}));
+    let r = good(&s, "GET /_resolve/index/r*", J::Null);
+    assert_eq!(r["indices"][0]["aliases"], json!(["a", "b"]), "{r}");
+    assert!(r["indices"][1]["aliases"].is_null(), "{r}");
+    let r = good(&s, "GET /_cluster/state/metadata", J::Null);
+    assert_eq!(r["metadata"]["indices"]["r1"]["aliases"], json!(["a", "b"]), "{r}");
+}
+
+/// Patterns on a text field that match few terms and many, with documents deleted, find what they should.
+#[test]
+fn patterns_find_rows_of_few_and_of_many_terms() {
+    let s = server();
+    let mut bulk = String::new();
+    for i in 0..3000 {
+        bulk.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"w{i} all\",\"v\":[{i},1]}}\n"
+        ));
+    }
+    let m = json!({"mappings": {"properties": {"v": {"type": "dense_vector", "dims": 2, "similarity": "l2_norm"}}}});
+    good(&s, "PUT /p", m);
+    let (st, r) = http(&s, "POST", "/p/_bulk?refresh=true", bulk.as_bytes());
+    assert!(st == 200 && r["errors"] == false, "{st}");
+    good(&s, "DELETE /p/_doc/7?refresh=true", J::Null);
+    let count = |q: J| good(&s, "POST /p/_count", json!({"query": q}))["count"].clone();
+    assert_eq!(count(json!({"wildcard": {"t": "w299?"}})), 10);
+    assert_eq!(count(json!({"prefix": {"t": "w"}})), 2999);
+    assert_eq!(count(json!({"prefix": {"t": "w7"}})), 110);
+    assert_eq!(count(json!({"range": {"t": {"gte": "w1000", "lt": "w1003"}}})), 3);
+    assert_eq!(count(json!({"match_bool_prefix": {"t": "w299"}})), 11);
+    // (the vector of one document, which is not kept with the source)
+    let d = good(&s, "GET /p/_doc/2500?_source_exclude_vectors=false", J::Null);
+    assert_eq!(d["_source"]["v"], json!([2500.0, 1.0]), "{d}");
+}
+
+/// Boxes by the corners of cells, objects that are there, boosts of functions, second scores, signs of repetition.
+#[test]
+fn boxes_boosts_and_second_scores_are_those_of_elasticsearch() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"p": {"type": "geo_point"}, "o": {"properties": {"a": {"type": "keyword"}}},
+        "n": {"type": "long"}, "k": {"type": "keyword"}}}});
+    good(&s, "PUT /b", m);
+    for (i, d) in [
+        json!({"p": "u4pr", "o": {"a": "x"}, "n": 1, "k": "a"}),
+        json!({"p": "u4pq", "n": 2, "k": "b"}),
+        json!({"p": "s000", "n": 3, "k": "b"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        good(&s, &format!("PUT /b/_doc/{i}?refresh=true"), d.clone());
+    }
+    let count = |q: J| good(&s, "POST /b/_count", json!({"query": q}))["count"].clone();
+    // (both corners of one cell are that whole cell)
+    let cell = json!({"geo_bounding_box": {"p": {"top_left": "u4pr", "bottom_right": "u4pr"}}});
+    assert_eq!(count(cell), 1);
+    assert_eq!(count(json!({"query_string": {"query": "o:*"}})), 1);
+    let ask = |b: J| good(&s, "POST /b/_search", b)["hits"].clone();
+    let f = |mode: &str| {
+        let fs = json!({"query": {"match_all": {}}, "boost": 2, "boost_mode": mode, "functions": [{"weight": 5}]});
+        ask(json!({"query": {"function_score": fs}}))["max_score"].clone()
+    };
+    assert_eq!(
+        [f("sum"), f("replace"), f("multiply")],
+        [json!(7.0), json!(5.0), json!(10.0)]
+    );
+    // (what the second query does not see has the weight of the first too)
+    let h = ask(json!({"query": {"function_score": {"query": {"match_all": {}},
+        "functions": [{"field_value_factor": {"field": "n"}}]}},
+        "rescore": {"window_size": 1, "query": {"rescore_query": {"match_all": {}},
+            "query_weight": 0.5, "rescore_query_weight": 0.0}}}));
+    let scores: Vec<J> = (0..3).map(|i| h["hits"][i]["_score"].clone()).collect();
+    assert_eq!(scores, [json!(1.5), json!(1.0), json!(0.5)]);
+    let page = |sort: J| json!({"collapse": {"field": "k"}, "sort": sort, "search_after": ["a"]});
+    assert_eq!(ask(page(json!([{"k": "asc"}])))["hits"][0]["fields"]["k"][0], "b");
+    let (st, why) = bad(&s, "POST /b/_search", page(json!([{"n": "asc"}])));
+    assert!(st == 400 && why.contains("search_after"), "{why}");
+    let t = json!({"index_patterns": ["z-*"], "template": {"mappings": {"properties": []}}});
+    good(&s, "PUT /_index_template/z", t);
+    good(&s, "PUT /z-1/_doc/1", json!({"a": 1}));
+    let between = "ChronoUnit.HOURS.between(ZonedDateTime.parse('2024-01-01T00:00:00+02:00'), ZonedDateTime.parse('2024-01-01T00:00:00Z'))";
+    let r = ask(json!({"size": 1, "script_fields": {"r": {"script": between}}}));
+    assert_eq!(r["hits"][0]["fields"]["r"][0], 2);
+}
+
+/// Addresses taken apart, documents kept whole, names of several indices, functions of a search that choose.
+#[test]
+fn addresses_choices_and_names_are_read_as_elasticsearch_does() {
+    let s = server();
+    let run = |p: J, d: J| {
+        let body = json!({"pipeline": {"processors": [p]}, "docs": [{"_source": d}]});
+        good(&s, "POST /_ingest/pipeline/_simulate", body)["docs"][0].clone()
+    };
+    let parts = |u: &str| run(json!({"uri_parts": {"field": "u"}}), json!({"u": u}))["doc"]["_source"]["url"].clone();
+    let p = parts("/login?next=http://x");
+    assert!(
+        p["path"] == "/login" && p["query"] == "next=http://x" && p.get("scheme").is_none(),
+        "{p}"
+    );
+    assert_eq!(parts("mailto:a@b")["scheme"], "mailto");
+    assert_eq!(parts("file:///x/y.txt")["path"], "/x/y.txt");
+    assert_eq!(parts("http://h:/a")["domain"], "h");
+    assert_eq!(parts("/a:b")["path"], "/a:b");
+    let kept = run(json!({"remove": {"field": "a", "keep": null}}), json!({"a": 1, "b": 2}));
+    assert_eq!(kept["doc"]["_source"], json!({"b": 2}), "{kept}");
+    let rows = |q: &str| good(&s, "POST /_sql", json!({"query": q}))["rows"].clone();
+    good(&s, "PUT /i-1/_doc/1?refresh=true", json!({"n": 0, "w": "roam"}));
+    good(&s, "PUT /i-2/_doc/2?refresh=true", json!({"n": 5, "w": "foam"}));
+    assert_eq!(
+        rows("SELECT IIF(n = 0, 0, 10 / n) FROM \"i-*\" ORDER BY n"),
+        json!([[0], [2]])
+    );
+    good(
+        &s,
+        "POST /_aliases",
+        json!({"actions": [{"add": {"index": "i-*", "alias": "both"}}]}),
+    );
+    let v = good(&s, "GET /both/_termvectors/2", J::Null);
+    assert_eq!(v["_index"], "i-2", "{v}");
+    let count = |q: J| good(&s, "POST /both/_count", json!({"query": {"query_string": q}}))["count"].clone();
+    assert_eq!(count(json!({"query": "w:roam~AUTO"})), 2);
+    assert_eq!(count(json!({"query": "w:roam~1"})), 2);
+    let (st, why) = bad(
+        &s,
+        "POST /both/_search",
+        json!({"query": {"query_string": {"query": "w:roam~0.8"}}}),
+    );
+    assert!(st == 400 && why.contains("fuzziness"), "{why}");
+    assert_eq!(
+        count(json!({"query": "n:99999999999999999999 OR w:foam", "lenient": true})),
+        1
+    );
+    let terms: Vec<String> = (0..40).map(|i| format!("(n == {i} AND w != \"z{i}\")")).collect();
+    let q = format!("FROM both | WHERE {} | STATS c = COUNT(*)", terms.join(" OR "));
+    assert_eq!(good(&s, "POST /_query", json!({"query": q}))["values"], json!([[2]]));
+}
+
+/// Numbers no double holds stay as they were written when documents are written again; heights in WKT are left out.
+#[test]
+fn documents_written_again_keep_their_numbers() {
+    let s = server();
+    let m =
+        json!({"mappings": {"properties": {"n": {"type": "object", "enabled": false}, "g": {"type": "geo_shape"}}}});
+    good(&s, "PUT /a1", m.clone());
+    good(&s, "PUT /a2", m);
+    let doc = "{\"n\": {\"x\": 123456789012345678901234567890},\n \"g\": \"POINT (1 2 3)\"}";
+    let (st, r) = http(&s, "PUT", "/a1/_doc/1?refresh=true", doc.as_bytes());
+    assert_eq!(st, 201, "{r}");
+    let r = good(&s, "POST /a1/_update_by_query?refresh=true", J::Null);
+    assert_eq!((&r["updated"], &r["total"]), (&json!(1), &json!(1)), "{r}");
+    let body = json!({"source": {"index": "a1"}, "dest": {"index": "a2"}});
+    good(&s, "POST /_reindex?refresh=true", body);
+    for i in ["a1", "a2"] {
+        let req = crate::http::Request {
+            method: "GET".into(),
+            path: format!("/{i}/_source/1"),
+            query: vec![],
+            headers: vec![],
+            body: vec![],
+        };
+        let r = s.handle(&req);
+        let text = String::from_utf8_lossy(&r.body).to_string();
+        assert!(text.contains("123456789012345678901234567890"), "{text}");
+    }
+}
+
+/// Patterns by the rules of Java, pages of a scroll filled like the first one, a rate under `composite`.
+#[test]
+fn patterns_pages_and_rates_follow_elasticsearch() {
+    let s = server();
+    let replace = |text: &str, re: &str| {
+        let q = json!({"query": "ROW x = REPLACE(?, ?, \"_\")", "params": [text, re]});
+        good(&s, "POST /_query", q)["values"][0][0].clone()
+    };
+    assert_eq!(replace("a$b+c.d", "\\p{Punct}"), "a_b_c_d");
+    assert_eq!(replace("aÉb", "\\p{Upper}"), "aÉb");
+    assert_eq!(replace("aBÉ", "(?i)[a-b]"), "__É");
+    assert_eq!(replace("xK\u{212a}", "(?i)k"), "x_\u{212a}");
+    assert_eq!(replace("a\nb", "(?s)a.b"), "_");
+    assert_eq!(replace("a\nb", "a.b"), "a\nb");
+    assert_eq!(replace("ABab", "(?i:a)b"), "AB_");
+    assert_eq!(replace("a\nb", "(?m)^"), "_a\n_b");
+
+    // (a class of a regexp keeps its case, a letter does not)
+    good(&s, "PUT /k/_doc/1?refresh=true", json!({"k": "Ab", "t": "Wolf"}));
+    let hits = |i: &str, q: J| good(&s, &format!("POST /{i}/_count"), json!({"query": q}))["count"].clone();
+    let re = |p: &str| json!({"regexp": {"k.keyword": {"value": p, "case_insensitive": true}}});
+    assert_eq!(hits("k", re("aB")), 1);
+    assert_eq!(hits("k", re("[a]b")), 1);
+    assert_eq!(hits("k", re("[a-c]b")), 0);
+    good(&s, "PUT /k/_doc/2?refresh=true", json!({"k": "ÉſK", "t": "é"}));
+    assert_eq!(hits("k", re("ésk")), 1);
+    assert_eq!(hits("k", re("[é]s[^k]")), 0);
+    assert_eq!(hits("k", json!({"intervals": {"t": {"prefix": {"prefix": "WO"}}}})), 1);
+    assert_eq!(
+        hits(
+            "k",
+            json!({"intervals": {"t": {"prefix": {"prefix": "WO", "analyzer": "keyword"}}}})
+        ),
+        0
+    );
+
+    let m = json!({"mappings": {"properties": {"j": {"type": "join", "relations": {"p": "c"}}, "at": {"type": "date"},
+        "h": {"type": "histogram"}}}});
+    good(&s, "PUT /j", m);
+    for i in 0..3 {
+        good(
+            &s,
+            &format!("PUT /j/_doc/p{i}"),
+            json!({"j": "p", "at": "2024-02-10", "h": {"values": [1, 1], "counts": [2, 2]}}),
+        );
+        good(
+            &s,
+            &format!("PUT /j/_doc/c{i}?routing=p{i}"),
+            json!({"j": {"name": "c", "parent": format!("p{i}")}}),
+        );
+    }
+    good(&s, "POST /j/_refresh", J::Null);
+    let q = json!({"size": 1, "query": {"has_child": {"type": "c", "query": {"match_all": {}}, "inner_hits": {}}}});
+    let mut page = good(&s, "POST /j/_search?scroll=1m", q);
+    for _ in 0..3 {
+        let hit = &page["hits"]["hits"][0];
+        assert_eq!(hit["inner_hits"]["c"]["hits"]["total"]["value"], 1, "{page}");
+        page = good(
+            &s,
+            "POST /_search/scroll",
+            json!({"scroll": "1m", "scroll_id": page["_scroll_id"]}),
+        );
+    }
+    let a = json!({"size": 0, "query": {"exists": {"field": "at"}}, "aggs": {
+        "n": {"value_count": {"field": "h"}},
+        "c": {"composite": {"sources": [{"d": {"date_histogram": {"field": "at", "calendar_interval": "month"}}}]},
+            "aggs": {"r": {"rate": {"unit": "month"}}}}}});
+    let r = good(&s, "POST /j/_search", a);
+    assert_eq!(r["aggregations"]["n"]["value"], 12, "{r}");
+    assert_eq!(r["aggregations"]["c"]["buckets"][0]["r"]["value"], 3.0, "{r}");
+}
+
+/// Whole numbers and fractions as one key, the background of a text, definitions of sentences, a query vector that is far
+/// larger than those of the index.
+#[test]
+fn keys_of_two_types_backgrounds_and_sentences_are_those_of_elasticsearch() {
+    let s = server();
+    for (i, t) in [("w", "long"), ("d", "double")] {
+        good(
+            &s,
+            &format!("PUT /{i}"),
+            json!({"mappings": {"properties": {"n": {"type": t}, "k": {"type": "keyword"}}}}),
+        );
+        for (id, k) in [("1", "a"), ("2", "b")] {
+            good(&s, &format!("PUT /{i}/_doc/{id}?refresh=true"), json!({"n": 5, "k": k}));
+        }
+    }
+    let below = json!({"k": {"terms": {"field": "k"}}, "h": {"histogram": {"field": "n", "interval": 1}}});
+    let a = json!({"size": 0, "aggs": {
+        "c": {"composite": {"sources": [{"n": {"terms": {"field": "n"}}}]}, "aggs": below},
+        "m": {"multi_terms": {"terms": [{"field": "n"}, {"field": "n"}]}, "aggs": below},
+        "t": {"terms": {"field": "n"}, "aggs": below}}});
+    let r = good(&s, "POST /w,d/_search", a);
+    for name in ["c", "m", "t"] {
+        let b = &r["aggregations"][name]["buckets"];
+        assert_eq!(b.as_array().map(Vec::len), Some(1), "{name} {r}");
+        assert_eq!(b[0]["doc_count"], 4, "{name} {r}");
+        let k: Vec<(&J, &J)> = b[0]["k"]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (&b["key"], &b["doc_count"]))
+            .collect();
+        assert_eq!(k, [(&json!("a"), &json!(2)), (&json!("b"), &json!(2))], "{name} {r}");
+        assert_eq!(b[0]["h"]["buckets"][0]["doc_count"], 4, "{name} {r}");
+    }
+
+    // (the background of a text is that of the whole index)
+    for i in 0..20 {
+        let d = json!({"g": if i < 10 { "in" } else { "out" }, "t": if i % 2 == 0 { "storm rain" } else { "sun" }});
+        good(&s, &format!("PUT /x/_doc/{i}"), d);
+    }
+    good(&s, "POST /x/_refresh", J::Null);
+    let a = json!({"size": 0, "query": {"match": {"t": "storm"}}, "aggs": {"s": {"significant_text": {"field": "t",
+        "min_doc_count": 1}}}});
+    let r = good(&s, "POST /x/_search", a);
+    assert_eq!(r["aggregations"]["s"]["bg_count"], 20, "{r}");
+    assert_eq!(r["aggregations"]["s"]["buckets"][0]["bg_count"], 10, "{r}");
+
+    good(
+        &s,
+        "PUT /v/_doc/1?refresh=true",
+        json!({"t": "Use java.text here. it goes on。然后 Next one! Last word"}),
+    );
+    let q = json!({"query": {"match": {"t": "word"}}, "highlight": {"fields": {"t": {"type": "unified", "fragment_size": 5}}}});
+    let r = good(&s, "POST /v/_search", q);
+    assert_eq!(
+        r["hits"]["hits"][0]["highlight"]["t"],
+        json!(["Last <em>word</em>"]),
+        "{r}"
+    );
+
+    let r = good(&s, "GET /_stats?level=shards", J::Null);
+    assert_eq!(r["_shards"]["failed"], 0, "{r}");
+    assert_eq!(r["indices"]["w"]["shards"]["0"][0]["docs"]["count"], 2, "{r}");
+}
+
+/// Buckets shorter than a day where the clock of the zone is set back and forward (recorded from Elasticsearch).
+#[test]
+fn hours_that_the_clock_shows_twice_or_not_at_all() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"a": {"type": "date"}, "s": {"type": "date"}}}});
+    good(&s, "PUT /z", m);
+    let days = [
+        (
+            "a",
+            [
+                "2026-10-24T22:30:00Z",
+                "2026-10-25T00:20:00Z",
+                "2026-10-25T01:40:00Z",
+                "2026-10-25T04:10:00Z",
+            ]
+            .to_vec(),
+        ),
+        (
+            "s",
+            ["2026-03-29T00:10:00Z", "2026-03-29T01:20:00Z", "2026-03-29T03:10:00Z"].to_vec(),
+        ),
+    ];
+    for (f, list) in days {
+        for (i, d) in list.into_iter().enumerate() {
+            good(&s, &format!("PUT /z/_doc/{f}{i}"), json!({f: d}));
+        }
+    }
+    good(&s, "POST /z/_refresh", J::Null);
+    let ask = |f: &str, sub: bool, what: J| {
+        let (kind, mut def) = what
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .unwrap();
+        def["field"] = f.into();
+        def["time_zone"] = "Europe/Berlin".into();
+        let mut a = json!({kind: def});
+        // (with a metric below it is collected another way)
+        if sub {
+            a["aggs"] = json!({"m": {"max": {"field": f}}, "t": {"top_hits": {"size": 1}}});
+        }
+        let r = good(&s, "POST /z/_search", json!({"size": 0, "aggs": {"h": a}}));
+        let list = r["aggregations"]["h"]["buckets"].as_array().unwrap().clone();
+        let one = |b: &J| {
+            format!(
+                "{}={}",
+                b["key_as_string"].as_str().unwrap()[11..].replace(":00.000", ""),
+                b["doc_count"]
+            )
+        };
+        list.iter().map(one).collect::<Vec<_>>().join(" ")
+    };
+    let fixed = |i: &str| json!({"date_histogram": {"fixed_interval": i}});
+    for (f, what, want) in [
+        (
+            "a",
+            fixed("1h"),
+            "00:00+02:00=1 01:00+02:00=0 02:00+02:00=1 02:00+01:00=1 03:00+01:00=0 04:00+01:00=0 05:00+01:00=1",
+        ),
+        (
+            "a",
+            json!({"date_histogram": {"calendar_interval": "1h", "offset": "15m"}}),
+            "00:15+02:00=1 01:15+02:00=0 02:15+02:00=1 02:15+01:00=1 03:15+01:00=0 04:15+01:00=1",
+        ),
+        (
+            "a",
+            fixed("2h"),
+            "00:00+02:00=1 02:00+02:00=1 02:00+01:00=1 04:00+01:00=1",
+        ),
+        ("a", fixed("3h"), "00:00+02:00=3 03:00+01:00=1"),
+        (
+            "a",
+            json!({"auto_date_histogram": {"buckets": 4}}),
+            "00:00+02:00=2 02:00+01:00=1 05:00+01:00=1",
+        ),
+        (
+            "s",
+            fixed("1h"),
+            "01:00+01:00=1 03:00+02:00=1 04:00+02:00=0 05:00+02:00=1",
+        ),
+        ("s", fixed("2h"), "00:00+01:00=1 03:00+02:00=1 04:00+02:00=1"),
+        ("s", fixed("3h"), "00:00+01:00=1 03:00+02:00=2"),
+        (
+            "s",
+            json!({"date_histogram": {"calendar_interval": "1h", "offset": "15m"}}),
+            "00:15+01:00=1 01:15+01:00=0 03:15+02:00=1 04:15+02:00=1",
+        ),
+        (
+            "s",
+            json!({"auto_date_histogram": {"buckets": 4}}),
+            "01:00+01:00=1 03:00+02:00=1 04:00+02:00=0 05:00+02:00=1",
+        ),
+        (
+            "s",
+            json!({"date_histogram": {"calendar_interval": "day"}}),
+            "00:00+01:00=3",
+        ),
+    ] {
+        assert_eq!(ask(f, false, what.clone()), want, "{f} {what}");
+        assert_eq!(ask(f, true, what.clone()), want, "{f} {what} with metrics");
+    }
+    // (page by page, each after the last one)
+    let (mut after, mut seen) = (J::Null, Vec::new());
+    for _ in 0..4 {
+        let d = json!({"date_histogram": {"field": "a", "fixed_interval": "1h", "format": "HH:mmXXX yyyy-MM-dd", "time_zone": "Europe/Berlin"}});
+        let mut c = json!({"size": 1, "sources": [{"d": d}]});
+        if !after.is_null() {
+            c["after"] = after.clone();
+        }
+        let r = good(
+            &s,
+            "POST /z/_search",
+            json!({"size": 0, "aggs": {"c": {"composite": c}}}),
+        );
+        after = r["aggregations"]["c"]["after_key"].clone();
+        seen.push(after["d"].as_str().unwrap_or_default()[..11].to_string());
+    }
+    assert_eq!(seen, ["00:00+02:00", "02:00+02:00", "02:00+01:00", "05:00+01:00"]);
+}
+
+/// A `wrapper` holds any query, also one that is prepared before the shards see it; long words are compared in little room.
+#[test]
+fn wrapped_queries_and_long_fuzzy_words() {
+    let s = server();
+    let long = "abcdefghij".repeat(3000);
+    for (i, w) in [
+        long.clone(),
+        format!("x{long}"),
+        long.replacen("jab", "jb", 1),
+        format!("{long}xyz"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        good(&s, &format!("PUT /w/_doc/{i}"), json!({"n": i, "wrapper": "wolf"}));
+        good(&s, &format!("PUT /l/_doc/{i}"), json!({"k": w}));
+        if i == 0 {
+            good(&s, "PUT /l/_mapping", json!({"properties": {"e": {"type": "keyword"}}}));
+        }
+        good(&s, &format!("PUT /l/_doc/{i}"), json!({"e": w}));
+    }
+    good(&s, "POST /_refresh", J::Null);
+    let q = json!({"fuzzy": {"e": {"value": long, "fuzziness": 2, "prefix_length": 0}}});
+    let mut found = ids(&s, "l", q);
+    found.sort();
+    assert_eq!(found, ["0", "1", "2"]);
+
+    let wrap = |q: J| json!({"wrapper": {"query": crate::auth::base64_encode(q.to_string().as_bytes())}});
+    let count = |q: J, more: J| {
+        let mut b = json!({"query": q});
+        b.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().cloned().unwrap_or_default());
+        good(&s, "POST /w/_search", b)["hits"]["total"]["value"].clone()
+    };
+    let run = json!({"runtime_mappings": {"twice": {"type": "long", "script": "emit(doc['n'].value * 2)"}}});
+    assert_eq!(count(wrap(json!({"term": {"twice": 4}})), run), 1);
+    let lookup = json!({"terms": {"n": {"index": "w", "id": "3", "path": "n"}}});
+    assert_eq!(count(wrap(json!({"bool": {"filter": [wrap(lookup)]}})), J::Null), 1);
+    // (a field of that name is none)
+    assert_eq!(count(json!({"match": {"wrapper": {"query": "wolf"}}}), J::Null), 4);
+}
+
+/// The aliases of a data stream go with it when it rolls over, and writes through them go to its last index.
+#[test]
+fn aliases_of_a_stream_follow_it() {
+    let s = server();
+    let t = json!({"index_patterns": ["ev*"], "data_stream": {}, "template": {"mappings": {"properties": {"k": {"type": "keyword"}}}}});
+    good(&s, "PUT /_index_template/t", t);
+    good(&s, "PUT /_data_stream/ev", J::Null);
+    let add = |alias: &str, more: J| {
+        let mut a = json!({"index": "ev", "alias": alias});
+        a.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().cloned().unwrap_or_default());
+        good(&s, "POST /_aliases", json!({"actions": [{"add": a}]}));
+    };
+    add("all", J::Null);
+    add("a", json!({"filter": {"term": {"k": "a"}}}));
+    add("w", json!({"is_write_index": true}));
+    let put = |to: &str, k: &str| {
+        let d = json!({"@timestamp": "2026-01-01T00:00:00Z", "k": k});
+        good(&s, &format!("POST /{to}/_doc?refresh=true"), d)["_index"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    put("all", "a");
+    for generation in 2..4 {
+        good(&s, "POST /ev/_rollover", J::Null);
+        for to in ["ev", "all", "w"] {
+            let index = put(to, "a");
+            assert!(index.ends_with(&format!("{generation:06}")), "{to}: {index}");
+        }
+        put("ev", "b");
+    }
+    let count = |i: &str| good(&s, &format!("GET /{i}/_count"), J::Null)["count"].clone();
+    assert_eq!((count("ev"), count("all"), count("a")), (json!(9), json!(9), json!(7)));
+}
+
+/// `buckets_path` as Elasticsearch reads it: names with points, blanks, a bucket by its key, `_count` below a filter.
+#[test]
+fn paths_of_pipelines_are_read_from_their_end() {
+    let s = server();
+    for (i, (k, n)) in [("hat", 1), ("hat", 3), ("bag", 5)].into_iter().enumerate() {
+        good(&s, &format!("PUT /p/_doc/{i}"), json!({"k": k, "n": n, "g": "x"}));
+    }
+    good(&s, "POST /p/_refresh", J::Null);
+    let a = json!({
+        "g": {"terms": {"field": "g.keyword"}, "aggs": {
+            "my.stats": {"stats": {"field": "n"}},
+            "by": {"terms": {"field": "k.keyword"}, "aggs": {"m": {"sum": {"field": "n"}}}},
+            "avg": {"bucket_script": {"buckets_path": {"a": "my.stats.avg"}, "script": "params.a"}},
+            "hats": {"bucket_script": {"buckets_path": {"a": "by['hat']>m"}, "script": "params.a"}}
+        }},
+        "f": {"filter": {"match_all": {}}, "aggs": {"by": {"terms": {"field": "k.keyword"}}}},
+        "most": {"max_bucket": {"buckets_path": "g > my.stats.max"}},
+        "docs": {"sum_bucket": {"buckets_path": "f>by._count"}}
+    });
+    let r = good(&s, "POST /p/_search", json!({"size": 0, "aggs": a}));
+    let r = &r["aggregations"];
+    assert_eq!(r["g"]["buckets"][0]["avg"]["value"], 3.0, "{r}");
+    assert_eq!(r["g"]["buckets"][0]["hats"]["value"], 4.0, "{r}");
+    assert_eq!(
+        (&r["most"]["value"], &r["docs"]["value"]),
+        (&json!(5.0), &json!(3.0)),
+        "{r}"
+    );
+}
+
+/// Dates in scripts keep their nanoseconds through a pattern, printed and read.
+#[test]
+fn nanoseconds_of_dates_in_scripts_stay() {
+    let s = server();
+    good(&s, "PUT /n/_doc/1?refresh=true", json!({"a": 1}));
+    let run = |source: &str| {
+        let b = json!({"script_fields": {"x": {"script": {"source": source}}}});
+        good(&s, "POST /n/_search", b)["hits"]["hits"][0]["fields"]["x"][0].clone()
+    };
+    let shown = "ZonedDateTime.parse('2026-01-02T03:04:05.123456789Z')\
+                 .format(DateTimeFormatter.ofPattern('ss.SSSSSSSSS n'))";
+    assert_eq!(run(shown), "05.123456789 123456789");
+    let read = "LocalDateTime.parse('2026-01-02 03:04:05.000001002', DateTimeFormatter.ofPattern('uuuu-MM-dd HH:mm:ss.SSSSSSSSS'))\
+                .getNano()";
+    assert_eq!(run(read), 1002);
+}
+
+/// A forced merge to one segment leaves one, also where rows are deleted from what it made.
+#[test]
+fn a_forced_merge_ends_with_one_segment() {
+    let s = server();
+    for i in 0..6 {
+        good(&s, &format!("PUT /fm/_doc/{}?refresh=true", i % 4), json!({"n": i}));
+    }
+    good(&s, "POST /fm/_forcemerge?max_num_segments=1", J::Null);
+    good(&s, "DELETE /fm/_doc/3?refresh=true", J::Null);
+    good(&s, "POST /fm/_forcemerge?max_num_segments=1", J::Null);
+    let r = good(&s, "GET /fm/_stats", J::Null);
+    let p = &r["_all"]["primaries"];
+    assert_eq!(
+        (&p["segments"]["count"], &p["docs"]["count"], &p["docs"]["deleted"]),
+        (&json!(1), &json!(3), &json!(0)),
+        "{p}"
+    );
+}

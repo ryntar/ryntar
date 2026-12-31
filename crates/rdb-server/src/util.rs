@@ -488,7 +488,10 @@ pub fn finished_by<T>(end: std::time::Instant, f: impl FnOnce() -> T) -> Option<
     // (little work is done whatever the time: it does not count what came before it)
     PACED.set(0);
     SEEN.set(ticks());
-    cut_short(|| Clock::current().until(Some(end)).run(f))
+    // (a part of other work ends with it at the latest)
+    let now = Clock::current();
+    let end = now.0.map_or(end, |b| b.min(end));
+    cut_short(|| now.until(Some(end)).run(f))
 }
 
 /// Runs `f`, a part of the work of [`finished_by`] that leaves what it has done so far in order wherever it stops;
@@ -819,11 +822,6 @@ impl Borrowed<'_> {
     pub fn find_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> + 's {
         self.of.check_work(text.len());
         Searches::new(text.len(), move || self.re().find_iter(text))
-    }
-
-    pub fn captures_iter<'s, 't: 's>(&'s self, text: &'t str) -> impl Iterator<Item = regex::Captures<'t>> + 's {
-        self.of.check_work(text.len());
-        Searches::new(text.len(), move || self.re().captures_iter(text))
     }
 }
 
@@ -1554,6 +1552,27 @@ pub fn check_source(source: &serde_json::Value) -> crate::error::EsResult<()> {
         ))),
         false => Ok(()),
     }
+}
+
+/// The matches in `s` as Java finds them: it takes an empty one right after another match too. `at`: the first one from a
+/// place on.
+pub(crate) fn java_matches<'s>(
+    s: &'s str,
+    at: impl Fn(usize) -> Option<regex::Captures<'s>>,
+) -> impl Iterator<Item = regex::Captures<'s>> {
+    let mut from = Some(0);
+    std::iter::from_fn(move || {
+        let start = from?;
+        // (each search may look at all of the rest)
+        paced(1 + (s.len() - start) / 64);
+        let c = search(|| at(start))?;
+        let m = c.get(0)?;
+        from = match s[m.end()..].chars().next() {
+            _ if !m.is_empty() => Some(m.end()),
+            next => next.map(|c| m.end() + c.len_utf8()),
+        };
+        Some(c)
+    })
 }
 
 #[cfg(test)]

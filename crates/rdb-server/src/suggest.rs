@@ -330,56 +330,77 @@ struct Near<'w> {
     max: usize,
     /// the characters the rows are of
     term: Vec<char>,
-    /// the rows of the table, one after another: the first is that of no character
-    rows: Vec<usize>,
+    /// The rows of the table, one after another: the first is that of no character. Of row `i` only the cells from `i -
+    /// max` to `i + max` are there, as all others are too far; and what is too far is `max + 1`.
+    rows: Vec<u8>,
     /// where all distances are too large
     dead: Vec<u8>,
 }
 
 impl<'w> Near<'w> {
     fn new(word: &'w [char], max: usize) -> Near<'w> {
+        let first = (0..=2 * max).map(|k| {
+            if k < max || k - max > word.len() {
+                max + 1
+            } else {
+                k - max
+            }
+        });
         Near {
             word,
             max,
             term: Vec::new(),
-            rows: (0..=word.len()).collect(),
+            rows: first.map(|d| d as u8).collect(),
             dead: Vec::new(),
         }
     }
 
-    /// Whether `term` is another word no more than `max` away.
-    fn holds(&mut self, term: &str) -> bool {
+    /// How far `term` is, if it is another word no more than `max` away.
+    fn within(&mut self, term: &str) -> Option<usize> {
         if !self.dead.is_empty() && term.as_bytes().starts_with(&self.dead) {
-            return false;
+            return None;
         }
         self.dead.clear();
-        let (w, wide) = (self.word, self.word.len() + 1);
+        let (w, max, wide) = (self.word, self.max, 2 * self.max + 1);
+        let far = max as u8 + 1;
         let same = term.chars().zip(&self.term).take_while(|(a, b)| a == *b).count();
         self.term.truncate(same);
         self.rows.truncate((same + 1) * wide);
         for (at, c) in term.char_indices().skip(same) {
             self.term.push(c);
             let i = self.term.len();
-            self.rows.push(i);
-            let (one, mut least) = ((i - 1) * wide, i);
-            for j in 1..wide {
+            let (one, mut least) = ((i - 1) * wide, far);
+            for k in 0..wide {
                 let r = &self.rows;
-                let cost = usize::from(c != w[j - 1]);
-                let mut d = (r[one + j] + 1).min(r[r.len() - 1] + 1).min(r[one + j - 1] + cost);
-                if i > 1 && j > 1 && c == w[j - 2] && self.term[i - 2] == w[j - 1] {
-                    d = d.min(r[one - wide + j - 2] + 1);
-                }
+                let d = match (i + k).checked_sub(max) {
+                    Some(0) => (i as u8).min(far),
+                    Some(j) if j <= w.len() => {
+                        let mut d = r[one + k] + u8::from(c != w[j - 1]);
+                        if k + 1 < wide {
+                            d = d.min(r[one + k + 1] + 1);
+                        }
+                        if k > 0 {
+                            d = d.min(r[one + wide + k - 1] + 1);
+                        }
+                        if i > 1 && j > 1 && c == w[j - 2] && self.term[i - 2] == w[j - 1] {
+                            d = d.min(r[one - wide + k] + 1);
+                        }
+                        d.min(far)
+                    }
+                    _ => far,
+                };
                 self.rows.push(d);
                 least = least.min(d);
             }
             // (a transposition reaches over one row)
-            if least > self.max && self.rows[one..one + wide].iter().all(|d| *d >= self.max) {
+            if least == far && self.rows[one..one + wide].iter().all(|d| usize::from(*d) >= max) {
                 self.dead.extend_from_slice(&term.as_bytes()[..at + c.len_utf8()]);
-                return false;
+                return None;
             }
         }
-        let d = self.rows[self.rows.len() - 1];
-        d > 0 && d <= self.max
+        let k = (w.len() + max).checked_sub(self.term.len()).filter(|k| *k < wide)?;
+        let d = usize::from(self.rows[self.term.len() * wide + k]);
+        (d > 0 && d <= max).then_some(d)
     }
 }
 
@@ -541,30 +562,28 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         let skip = word.len() < min_word
             || word.len() < prefix_len
             || (mode == "missing" && own > 0)
-            || (mode != "missing" && own as f64 > threshold(max_tf));
+            || (mode != "missing" && own as f64 > threshold(max_tf).ceil());
         if !skip {
             // candidates within `max_edits` sharing the first `prefix_length` characters: term → live documents
             let prefix: String = word[..prefix_len].iter().collect();
-            let mut cands: crate::btree::BTreeMap<String, u64> = crate::btree::BTreeMap::new();
+            let mut cands: crate::btree::BTreeMap<String, (u64, usize)> = crate::btree::BTreeMap::new();
             for (st, tf) in &segs {
                 let mut near = Near::new(&word, max_edits);
                 tf.each_prefixed(&prefix, |i, cand| {
-                    if near.holds(cand) {
+                    if let Some(ed) = near.within(cand) {
                         let n = live_freq(i, st, tf)?;
                         if n > 0 {
-                            *cands.entry(cand.to_string()).or_default() += n;
+                            cands.entry(cand.to_string()).or_insert((0, ed)).0 += n;
                         }
                     }
                     Ok(())
                 })?;
             }
-            for (cand, freq) in cands {
+            for (cand, (freq, ed)) in cands {
                 if (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
                     continue;
                 }
-                let c: Vec<char> = cand.chars().collect();
-                let ed = edits(&word, &c);
-                let score = 1.0 - ed as f32 / c.len().min(word.len()) as f32;
+                let score = 1.0 - ed as f32 / cand.chars().count().min(word.len()) as f32;
                 if score >= accuracy {
                     options.push((score, freq, cand));
                 }
@@ -692,7 +711,7 @@ fn near_agrees_with_the_whole_table() {
             let mut near = Near::new(a, max);
             for b in &terms {
                 let ed = edits(a, &b.chars().collect::<Vec<_>>());
-                assert_eq!(near.holds(b), ed > 0 && ed <= max, "{a:?} {b:?} {max}");
+                assert_eq!(near.within(b), (ed > 0 && ed <= max).then_some(ed), "{a:?} {b:?} {max}");
             }
         }
     }

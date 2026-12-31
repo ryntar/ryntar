@@ -147,7 +147,10 @@ impl<'a> Sequences<'a> {
         if whole == 0 {
             return None;
         }
-        let words: Vec<&str> = self.toks[i..i + whole as usize]
+        // (what a hash says may be wrong)
+        let words: Vec<&str> = self
+            .toks
+            .get(i..i + whole as usize)?
             .iter()
             .map(|t| t.term.as_str())
             .collect();

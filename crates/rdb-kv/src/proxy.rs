@@ -378,11 +378,30 @@ pub fn with_own(raw: &[u8], own: impl ExactSizeIterator<Item = (usize, Vec<u8>)>
 }
 
 /// The primaries of all shards.
+pub const NOT_WHOLE: &str = "CLUSTERDOWN a shard has no primary now";
+
+/// Whether every shard has a primary: what is asked of all keys is not answered by some of them.
+pub fn whole(v: &View) -> bool {
+    v.shards.iter().all(|s| s.primary.is_some())
+}
+
 pub fn primaries(v: &View) -> Vec<String> {
     v.shards
         .iter()
         .filter_map(|s| s.primary.as_ref().map(|p| p.addr()))
         .collect()
+}
+
+/// A connection to the first address of `addr` that takes one: a name may have one of each family.
+pub fn dial(addr: &str, timeout: std::time::Duration) -> std::io::Result<std::net::TcpStream> {
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+    for sa in std::net::ToSocketAddrs::to_socket_addrs(addr)? {
+        match std::net::TcpStream::connect_timeout(&sa, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 /// An error reply, as RESP.

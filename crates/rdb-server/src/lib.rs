@@ -45,6 +45,19 @@
 //! program, two things are needed: the global allocator is an [`Allocator`] around the one of your choice, and the
 //! program is built with `RUSTC_BOOTSTRAP=rdb_alloc` in the environment (`[env]` of its `.cargo/config.toml`), which
 //! lets one small crate, `rdb-alloc`, use an interface that is not stable yet. Without them the log warns at the start.
+//!
+//! Two dependencies are built from sources of this repository with repairs of their own: the interpreter of kv scripts
+//! (among them those of CVE-2025-49844, CVE-2025-46817 and CVE-2025-46819, and the end of a script inside a function of
+//! C) and that of `mustache` and JavaScript. Cargo takes such replacements from the workspace that is built only, so the
+//! program needs these lines in its own `Cargo.toml`, with the paths to a checkout of this repository; without them the
+//! unrepaired versions of crates.io are used, and nothing tells:
+//!
+//! ```toml
+//! [patch.crates-io]
+//! rquickjs-sys = { path = "ryntar/vendor/rquickjs-sys" }
+//! lua-src = { path = "ryntar/vendor/lua-src" }
+//! ```
+//!
 //! The library writes its log to stderr (level `info`);
 //! [`init_logging`] changes the level and format and is never called by the library. Its threads for vector graph
 //! builds, segment builds, the slow log and trace export, once started, stay for the life of the process, and

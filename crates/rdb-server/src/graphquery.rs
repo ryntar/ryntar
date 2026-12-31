@@ -581,10 +581,21 @@ impl ShardCtx<'_> {
         };
         let words: Vec<Q> = match (q, list.split_last()) {
             (Q::BoolPrefix { field, .. }, Some((last, before))) => {
-                let whole = |w: &&str| Q::Term {
-                    field: field.clone(),
-                    value: serde_json::Value::String(w.to_string()),
-                    boost: 1.0,
+                let whole = |w: &&str| match q {
+                    Q::BoolPrefix { more, .. } if more.is_fuzzy() => Q::Fuzzy {
+                        field: field.clone(),
+                        value: w.to_string(),
+                        fuzz: more.fuzz.clone(),
+                        prefix_length: more.prefix_length,
+                        max_expansions: more.max_expansions,
+                        transpositions: more.transpositions,
+                        boost: 1.0,
+                    },
+                    _ => Q::Term {
+                        field: field.clone(),
+                        value: serde_json::Value::String(w.to_string()),
+                        boost: 1.0,
+                    },
                 };
                 before.iter().map(whole).chain(std::iter::once(one(last))).collect()
             }
@@ -663,10 +674,10 @@ impl ShardCtx<'_> {
                     field: field.clone(),
                     query: text.clone(),
                     and: more.and,
-                    fuzz: Fuzz::None,
-                    prefix_length: 0,
-                    max_expansions: 50,
-                    transpositions: true,
+                    fuzz: more.fuzz.clone(),
+                    prefix_length: more.prefix_length,
+                    max_expansions: more.max_expansions.max(1),
+                    transpositions: more.transpositions,
                     msm: more.msm.clone(),
                     boost,
                     analyzer: more.analyzer.clone(),
@@ -674,12 +685,15 @@ impl ShardCtx<'_> {
                 }));
             }
         }
+        let fuzzy = matches!(q, Q::BoolPrefix { more, .. } if more.is_fuzzy());
         // (the shingle fields of `search_as_you_type` count words their own way)
-        if f.shingle != 0 {
-            return Ok(None);
-        }
-        let Some(toks) = stacked(&an, text) else {
-            return Ok(None);
+        let toks = match stacked(&an, text).filter(|_| f.shingle == 0) {
+            Some(toks) => toks,
+            None if fuzzy => {
+                let size = if f.shingle == 255 { 0 } else { f.shingle };
+                toks_of(crate::text::shingle_for(size, an.analyze(text)), true)
+            }
+            None => return Ok(None),
         };
         let mut b = Builder {
             ctx: self,
@@ -716,7 +730,13 @@ impl ShardCtx<'_> {
                 b.max_expansions = *max_expansions;
                 b.build(toks, Kind::PhrasePrefix(*slop), false, None)?
             }
-            Q::BoolPrefix { more, .. } => b.build(toks, Kind::BooleanPrefix, more.and, more.msm.clone())?,
+            Q::BoolPrefix { more, .. } => {
+                b.fuzz = more.fuzz.clone();
+                b.prefix_length = more.prefix_length;
+                b.max_expansions = more.max_expansions;
+                b.transpositions = more.transpositions;
+                b.build(toks, Kind::BooleanPrefix, more.and, more.msm.clone())?
+            }
             _ => None,
         }
         .unwrap_or(Q::MatchNone);

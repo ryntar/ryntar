@@ -365,6 +365,13 @@ fn built_in(name: &str) -> Option<J> {
 
 /// What a role gives here: the role everywhere and those on indices.
 fn granted(role: &J) -> (Role, Vec<IndexRole>) {
+    let (everywhere, mut on) = granted_with_writes(role);
+    on.retain(|i| i.role != Role::None);
+    (everywhere, on)
+}
+
+/// As [`granted`]; a group that lets write and not read is there with [`Role::None`].
+fn granted_with_writes(role: &J) -> (Role, Vec<IndexRole>) {
     let monitor = cluster_kind().bits(&role["cluster"]) & cluster_kind().bit("monitor") != 0;
     let k = index_kind();
     let on = role["indices"]
@@ -377,7 +384,10 @@ fn granted(role: &J) -> (Role, Vec<IndexRole>) {
             let r = if has("all") {
                 Role::Admin
             } else if !has("read") {
-                return None;
+                if !(has("write") || (has("index") && has("delete"))) {
+                    return None;
+                }
+                Role::None
             } else if has("write") || (has("index") && has("delete")) {
                 Role::Write
             } else {
@@ -405,15 +415,43 @@ fn granted(role: &J) -> (Role, Vec<IndexRole>) {
 
 /// What a user or a key with these roles may do here.
 pub(crate) fn rights_of<'a>(name: &str, roles: impl IntoIterator<Item = &'a J>) -> Credential {
-    together(name, roles.into_iter().map(granted))
+    together(name, roles.into_iter().map(granted_with_writes))
 }
 
 fn together(name: &str, roles: impl IntoIterator<Item = (Role, Vec<IndexRole>)>) -> Credential {
     let mut cred = Credential::new(name, "", Role::None);
+    let mut writes = Vec::new();
     for (everywhere, on) in roles {
         cred.role = cred.role.max(everywhere);
-        cred.indices.extend(on);
+        let (some, all): (Vec<_>, Vec<_>) = on.into_iter().partition(|i| i.role == Role::None);
+        writes.extend(some);
+        cred.indices.extend(all);
     }
+    // (one group lets read, another write: the names that both have are written)
+    let mut both = Vec::new();
+    for w in &writes {
+        for r in cred.indices.iter().filter(|r| r.role == Role::Read) {
+            let names = |of: &[String], by: &[String]| -> Vec<String> {
+                of.iter()
+                    .filter(|n| by.iter().any(|b| b == *n || covers(b, n)))
+                    .cloned()
+                    .collect()
+            };
+            let mut patterns = names(&w.patterns, &r.patterns);
+            patterns.extend(names(&r.patterns, &w.patterns));
+            patterns.sort();
+            patterns.dedup();
+            if !patterns.is_empty() {
+                let restricted = w.restricted && r.restricted;
+                both.push(IndexRole {
+                    role: Role::Write,
+                    patterns,
+                    restricted,
+                });
+            }
+        }
+    }
+    cred.indices.extend(both);
     cred
 }
 
@@ -593,7 +631,7 @@ fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>> {
         let of = |r: &str| match r == SUPERUSER {
             true => Some((Role::Admin, Vec::new())),
             // (stored before the name was reserved: nobody loses the rights it gave)
-            false => m.and_then(|m| m.get(r)).map(|r| granted(&r["role"])),
+            false => m.and_then(|m| m.get(r)).map(|r| granted_with_writes(&r["role"])),
         };
         roles_of(&user).into_iter().filter_map(of).collect::<Vec<_>>()
     });

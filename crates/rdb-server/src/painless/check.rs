@@ -229,6 +229,7 @@ impl Checker<'_> {
         // (those around a lambda are there too)
         let mut there = false;
         for f in self.frames.iter().rev() {
+            crate::util::paced(1 + f.vars.len());
             there |= f.vars.iter().any(|v| v.name == *name);
             if f.taken.is_none() {
                 break;
@@ -261,6 +262,7 @@ impl Checker<'_> {
     }
 
     fn lookup_in(&mut self, i: usize, name: &str) -> Option<(Slot, Ty, bool, Named)> {
+        crate::util::paced(1 + self.frames[i].vars.len());
         if let Some(v) = self.frames[i].vars.iter_mut().rev().find(|v| *v.name == *name) {
             v.used = true;
             return Some((v.slot, v.ty, v.fixed, v.named));
@@ -305,6 +307,7 @@ impl Checker<'_> {
     }
 
     fn own_vars(&mut self) -> usize {
+        crate::util::paced(1 + self.frame().vars.len());
         self.frame().vars.iter().filter(|v| !v.fixed).count()
     }
 
@@ -324,6 +327,7 @@ impl Checker<'_> {
                 f.ret, f.name
             ))
         })?;
+        crate::util::paced(1 + self.functions.len());
         let mut params = Vec::new();
         for (ty, _) in &f.params {
             let ty = self.named_type(ty);

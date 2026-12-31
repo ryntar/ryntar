@@ -23,6 +23,8 @@ enum State {
 struct Task {
     action: &'static str,
     description: String,
+    /// who asked for it
+    owner: Option<String>,
     start_ms: u64,
     started: Instant,
     state: State,
@@ -65,6 +67,7 @@ pub fn spawn(
         Task {
             action,
             description,
+            owner: crate::scope::owner().map(|o| o.to_string()),
             start_ms: crate::util::now_ms() as u64,
             started: Instant::now(),
             state: State::Running(None),
@@ -176,8 +179,24 @@ pub fn get(srv: &Server, id: &str, req: &Request) -> EsResult<Response> {
         None if node == srv.node_name_of_ids() => Some(get_here(id, wait)?),
         None => None,
     };
-    there.ok_or_else(|| missing(id))
+    let there = there.ok_or_else(|| missing(id))?;
+    let mut v = there.tree()?;
+    let of = v.as_object_mut().and_then(|o| o.remove(OWNER));
+    // (the documents that failed, and their values, are for whoever may read them)
+    let mine = of
+        .as_ref()
+        .is_none_or(|o| o.as_str() == crate::scope::owner().as_deref());
+    let list = v.pointer_mut("/response/failures").and_then(J::as_array_mut);
+    if let Some(list) = list.filter(|_| !mine) {
+        for f in list {
+            *f = json!({"index": f["index"], "status": f["status"], "cause": {"type": f["cause"]["type"]}});
+        }
+    }
+    ok(v)
 }
+
+/// In the answer of a node to another: who asked for the task.
+const OWNER: &str = "ryntar_owner";
 
 fn missing(id: &str) -> EsError {
     EsError::new(
@@ -198,7 +217,7 @@ pub(crate) fn get_here(id: &str, wait: std::time::Duration) -> EsResult<Response
             let task = tasks.get(&number).ok_or_else(|| missing(id))?;
             let done = matches!(task.state, State::Done(..));
             if done || wait.is_zero() {
-                let mut out = json!({"completed": done, "task": describe(id, number, task)});
+                let mut out = json!({"completed": done, "task": describe(id, number, task), OWNER: task.owner});
                 match &task.state {
                     State::Running(None) => {}
                     State::Running(Some(status)) => out["task"]["status"] = status.clone(),
@@ -243,36 +262,61 @@ pub fn list(srv: &Server, req: &Request) -> EsResult<Response> {
             "[group_by] must be one of [nodes], [parents] or [none], got [{group_by}]"
         )));
     }
-    let node = srv.node_name_of_ids().to_string();
-    let this_node = req.param("nodes").is_none_or(|n| {
-        n.split(',')
-            .any(|x| ["_all", "_local", "*", node.as_str(), srv.conf.node_name.as_str()].contains(&x))
-    });
-    let mut running = Map::new();
-    if this_node {
-        for (id, t) in lock()?.iter() {
-            if matches!(t.state, State::Running(_)) && req.param("actions").is_none_or(|a| action_matches(a, t.action))
-            {
-                let name = format!("{node}:{id}");
-                let mut shown = describe(&name, *id, t);
-                if let State::Running(Some(status)) = &t.state {
-                    if req.flag("detailed") {
-                        shown["status"] = status.clone();
-                    }
-                }
-                running.insert(name, shown);
+    let (actions, detailed) = (req.param("actions"), req.flag("detailed"));
+    // (its id, its name, its address, its tasks)
+    let nodes: Vec<(String, String, String, Map<String, J>)> = match srv.node.get() {
+        Some(n) => crate::cluster::tasks_of_nodes(n, req.param("nodes"), actions, detailed)?
+            .into_iter()
+            .map(|(id, addr, tasks)| (id.clone(), id, addr, tasks))
+            .collect(),
+        None => {
+            let (node, name) = (srv.node_name_of_ids().to_string(), srv.conf.node_name.clone());
+            let this_node = req.param("nodes").is_none_or(|n| {
+                n.split(',')
+                    .any(|x| ["_all", "_local", "*", node.as_str(), name.as_str()].contains(&x))
+            });
+            match this_node {
+                true => vec![(node, name, "127.0.0.1:9300".into(), here(srv, actions, detailed)?)],
+                false => vec![],
             }
         }
+    };
+    if group_by != "nodes" {
+        let all = nodes.into_iter().flat_map(|n| n.3);
+        return ok(match group_by {
+            "none" => json!({"tasks": all.map(|(_, t)| t).collect::<Vec<J>>()}),
+            _ => json!({"tasks": all.collect::<Map<String, J>>()}),
+        });
     }
-    ok(match group_by {
-        "none" => json!({"tasks": running.into_iter().map(|(_, t)| t).collect::<Vec<J>>()}),
-        "parents" => json!({"tasks": running}),
-        _ if running.is_empty() => json!({"nodes": {}}),
-        _ => json!({"nodes": {node: {
-            "name": srv.conf.node_name, "transport_address": "127.0.0.1:9300", "host": "127.0.0.1",
-            "ip": "127.0.0.1:9300", "roles": ["data", "ingest", "master", "transform"], "attributes": {}, "tasks": running
-        }}}),
-    })
+    let shown = nodes
+        .into_iter()
+        .filter(|n| !n.3.is_empty())
+        .map(|(id, name, addr, tasks)| {
+            let host = addr.rsplit_once(':').map_or(addr.as_str(), |a| a.0).to_string();
+            let node = json!({
+                "name": name, "transport_address": addr, "host": host, "ip": addr,
+                "roles": ["data", "ingest", "master", "transform"], "attributes": {}, "tasks": tasks
+            });
+            (id, node)
+        });
+    ok(json!({"nodes": shown.collect::<Map<String, J>>()}))
+}
+
+/// The tasks that run on this node.
+pub(crate) fn here(srv: &Server, actions: Option<&str>, detailed: bool) -> EsResult<Map<String, J>> {
+    let node = srv.node_name_of_ids();
+    let mut running = Map::new();
+    for (id, t) in lock()?.iter() {
+        if matches!(t.state, State::Running(_)) && actions.is_none_or(|a| action_matches(a, t.action)) {
+            let name = format!("{node}:{id}");
+            let mut shown = describe(&name, *id, t);
+            if let (State::Running(Some(status)), true) = (&t.state, detailed) {
+                shown["status"] = status.clone();
+            }
+            running.insert(name, shown);
+        }
+    }
+    Ok(running)
 }
 
 #[cfg(test)]
@@ -284,6 +328,7 @@ mod tests {
         let task = |state| Task {
             action: "a",
             description: String::new(),
+            owner: None,
             start_ms: 0,
             started: Instant::now(),
             state,

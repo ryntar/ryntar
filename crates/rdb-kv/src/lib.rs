@@ -60,6 +60,9 @@ pub const STACK: usize = 4 << 20;
 /// `min-replicas-to-write`: writes are refused with fewer replicas attached (0: never).
 pub(crate) static MIN_TO_WRITE: AtomicUsize = AtomicUsize::new(0);
 
+/// `min-replicas-max-lag`: the seconds since its last acknowledgement after which a replica does not count (0: any).
+pub(crate) static MAX_LAG: AtomicUsize = AtomicUsize::new(10);
+
 /// Checks a user and a password; Some(may write) when they are right.
 pub type AuthFn = dyn Fn(&str, &str) -> Option<bool> + Send + Sync;
 
@@ -144,6 +147,8 @@ pub struct Config {
     pub policy: Policy,
     /// Directory of the journal and snapshots; None: memory only.
     pub dir: Option<PathBuf>,
+    /// Directory for the files of transfers without `dir`; None: that of the system.
+    pub temp: Option<PathBuf>,
     pub fsync: Fsync,
     /// Users; None: no authentication.
     pub auth: Option<Arc<AuthFn>>,
@@ -165,6 +170,7 @@ impl Default for Config {
             maxmemory: 0,
             policy: Policy::NoEviction,
             dir: None,
+            temp: None,
             fsync: Fsync::EverySec,
             auth: None,
             maxclients: 10_000,
@@ -181,6 +187,8 @@ pub struct Stats {
     pub commands: AtomicU64,
     pub connections: AtomicU64,
     pub rejected: AtomicU64,
+    /// Connections beyond `maxclients`.
+    pub turned_away: AtomicU64,
     pub expired: AtomicU64,
     pub evicted: AtomicU64,
     pub hits: AtomicU64,
@@ -250,6 +258,9 @@ thread_local! {
     /// Whether this thread puts the keys of a snapshot in the place of those there are.
     static RESTORES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// The name that says, among the settings kept with the keys, that they are a part of a snapshot which is being restored.
+const HALF: &str = "restore:half";
 
 /// The keys of a snapshot take the place of those there are: until it is dropped nobody else has a command run, see
 /// [`Kv::loading`].
@@ -531,16 +542,19 @@ pub fn arity_ok(spec: &Spec, n: usize) -> bool {
 impl Kv {
     /// Opens the store: replays the journal of `cfg.dir`, if any.
     pub fn open(cfg: Config) -> io::Result<Arc<Kv>> {
+        if let (None, Some(t)) = (&cfg.dir, &cfg.temp) {
+            std::fs::create_dir_all(t)?;
+        }
+        // (files of transfers a crash left)
+        for d in [&cfg.dir, &cfg.temp].into_iter().flatten() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with("tmp-") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         let (aof, replay) = match &cfg.dir {
             Some(d) => {
-                // (files of transfers a crash left)
-                if let Ok(rd) = std::fs::read_dir(d) {
-                    for e in rd.flatten() {
-                        if e.file_name().to_string_lossy().starts_with("tmp-") {
-                            let _ = std::fs::remove_file(e.path());
-                        }
-                    }
-                }
                 let (a, r) = Aof::open(d, cfg.fsync)?;
                 (Some(a), Some(r))
             }
@@ -661,6 +675,10 @@ impl Kv {
         if let Some(r) = replay {
             refuse::stored(|| r.each(&mut apply))?;
         }
+        if kv.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(HALF) {
+            rdb_log("kv: the process ended while a snapshot was being restored: the keys it had read by then are dropped, restore it again");
+            kv.drop_half(&o);
+        }
         kv.repl.load(&rid.clone().unwrap_or_else(|| kv.repl.id()), roff);
         kv.repl.load_prev(&prev.0, prev.1);
         if rid.is_none() {
@@ -703,17 +721,18 @@ impl Kv {
         self.has_indices.load(Ordering::Relaxed)
     }
 
-    /// The index whose prefix `key` has.
-    pub fn index_of(&self, key: &[u8]) -> Option<Arc<str>> {
+    /// The indices whose prefix `key` has.
+    pub fn indices_of(&self, key: &[u8]) -> Vec<Arc<str>> {
         if !self.has_indices() || key.len() > LONGEST_ID {
-            return None;
+            return Vec::new();
         }
         let ix = self.indices.read().unwrap_or_else(|p| p.into_inner());
-        ix.iter().find(|(_, p)| key.starts_with(p)).map(|(n, _)| n.clone())
+        let of = ix.iter().filter(|(_, p)| key.starts_with(p));
+        of.map(|(n, _)| n.clone()).collect()
     }
 
-    /// [`Kv::index_of`] for a hash that was written: the log says once a minute that one is in no index.
-    pub(crate) fn index_for(&self, key: &[u8]) -> Option<Arc<str>> {
+    /// [`Kv::indices_of`] for a hash that was written: the log says once a minute that one is in no index.
+    pub(crate) fn indices_for(&self, key: &[u8]) -> Vec<Arc<str>> {
         if key.len() > LONGEST_ID && self.has_indices() {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let minute = now_ms() as u64 / 60_000;
@@ -724,9 +743,9 @@ impl Kv {
                     "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: [{from}...]"
                 ));
             }
-            return None;
+            return Vec::new();
         }
-        self.index_of(key)
+        self.indices_of(key)
     }
 
     pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<[u8]>>) {
@@ -820,21 +839,18 @@ impl Kv {
         let mut out = Vec::new();
         let mut long = (0, Vec::new());
         let indices = self.indices();
-        let index = |key: &[u8]| match only {
-            Some(one) => indices.iter().find(|(n, p)| **n == *one && key.starts_with(p)),
-            None => indices.iter().find(|(_, p)| key.starts_with(p)),
-        };
+        let is_in = |n: &str, p: &[u8], key: &[u8]| only.is_none_or(|one| *n == *one) && key.starts_with(p);
         let now = now_ms();
         while at < db::SHARDS && out.len() < ENOUGH && !indices.is_empty() {
             for e in self.db.shard(at).all() {
                 if e.ver >= since && !e.expired(now) && matches!(&*e.val, types::Value::Hash(_)) {
-                    if let Some((name, _)) = index(&e.key) {
+                    for (name, _) in indices.iter().filter(|(n, p)| is_in(n, p, &e.key)) {
                         if e.key.len() > LONGEST_ID {
                             long.0 += 1;
                             if long.1.len() < 10 {
                                 long.1.push(String::from_utf8_lossy(&e.key[..64]).into_owned());
                             }
-                            continue;
+                            break;
                         }
                         out.push(HashChange {
                             index: name.clone(),
@@ -1368,7 +1384,8 @@ impl Kv {
     }
 
     /// Why this node takes no writes now: its journal cannot be written, it lost the masters of its cluster (another
-    /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than are attached.
+    /// node may be the primary by now), or `min-replicas-to-write` asks for more replicas than have the
+    /// keys and acknowledge.
     pub fn no_writes(&self) -> Option<Reply> {
         if let Some(e) = self.loading() {
             return Some(e);
@@ -1387,7 +1404,11 @@ impl Kv {
             return Some(Reply::err("CLUSTERDOWN this node has lost the masters of the cluster"));
         }
         let n = MIN_TO_WRITE.load(Ordering::Relaxed);
-        (n > 0 && !self.repl.replica.load(Ordering::Relaxed) && self.repl.replicas().len() < n)
+        let lag = match MAX_LAG.load(Ordering::Relaxed) {
+            0 => None,
+            s => Some(std::time::Duration::from_secs(s as u64)),
+        };
+        (n > 0 && !self.repl.replica.load(Ordering::Relaxed) && self.repl.good(lag) < n)
             .then(|| Reply::err("NOREPLICAS Not enough good replicas to write."))
     }
 
@@ -1461,6 +1482,7 @@ impl Kv {
     fn victim(&self, p: Policy) -> Option<Bytes> {
         let mut best: Option<(u64, Bytes)> = None;
         let volatile = p.volatile();
+        let minute = (now_ms() / 60_000) as u32;
         for _ in 0..5 {
             for _ in 0..16 {
                 let r = rand_u64();
@@ -1481,7 +1503,7 @@ impl Kv {
                 // the lower the score, the better to evict
                 let score = match p {
                     Policy::AllKeysLru | Policy::VolatileLru => e.lru as u64,
-                    Policy::AllKeysLfu | Policy::VolatileLfu => e.freq as u64,
+                    Policy::AllKeysLfu | Policy::VolatileLfu => e.freq_at(minute) as u64,
                     Policy::VolatileTtl => e.exp as u64,
                     _ => rand_u64(),
                 };
@@ -1655,9 +1677,9 @@ impl Kv {
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
         match &done {
             Err(_) if o.loading => self.give_up_copy(),
-            Err(_) => {
-                let _ = self.run(&[b"FLUSHALL".to_vec()], &Opts { over_limit: true, ..*o });
-            }
+            Err(_) if self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(HALF) => self.drop_half(o),
+            // (nothing of the keys before has gone)
+            Err(_) => {}
             Ok(_) => {}
         }
         done
@@ -1710,7 +1732,17 @@ impl Kv {
         for (k, _) in self.meta() {
             self.del_meta(&k);
         }
+        // (whoever reads the journal of a process that ended before the last key does not take these for all)
+        if !o.loading {
+            self.set_meta(HALF, b"1");
+        }
         let mut since = 0;
+        // (written to the disk by the megabyte, not record by record)
+        let last = std::cell::Cell::new(0);
+        let on_disk = || match self.wait_durable(last.get()) {
+            true => Ok(()),
+            false => Err(io::Error::other("kv restore: the journal cannot be written")),
+        };
         let mut load = |r: Vec<Bytes>| {
             // (nothing is refused in here: it is looked at from time to time whether the rest still fits)
             since += r.iter().map(|x| x.len() + 100).sum::<usize>();
@@ -1720,6 +1752,7 @@ impl Kv {
                         "kv restore: there is no memory for the rest of the keys",
                     ));
                 }
+                on_disk()?;
                 since = 0;
             }
             match r.first().map(|c| c.as_slice()) {
@@ -1728,6 +1761,7 @@ impl Kv {
                 Some(b"RYNTAR.INDEX") if r.len() == 3 => {
                     self.declare_index(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
+                Some(b"RYNTAR.META") if r.len() == 3 && r[1] == HALF.as_bytes() => {}
                 Some(b"RYNTAR.META") if r.len() == 3 => {
                     self.set_meta(&String::from_utf8_lossy(&r[1]), &r[2]);
                 }
@@ -1744,9 +1778,7 @@ impl Kv {
                     if let Reply::Err(e) = &out.reply {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("kv restore: {e}")));
                     }
-                    if !self.wait_durable(out.seq) {
-                        return Err(io::Error::other("kv restore: the journal cannot be written"));
-                    }
+                    last.set(out.seq.max(last.get()));
                 }
             }
             Ok(())
@@ -1754,7 +1786,33 @@ impl Kv {
         for path in paths {
             aof::records(path, &mut load)?;
         }
+        on_disk()?;
+        if !o.loading {
+            self.del_meta(HALF);
+        }
         Ok(self.db.len())
+    }
+
+    /// Takes away the keys of a snapshot that were not all of it.
+    fn drop_half(&self, o: &Opts) {
+        // (what is run while the files are read is not written down)
+        if !o.loading {
+            let gone = self.run(&[b"FLUSHALL".to_vec()], &Opts { over_limit: true, ..*o });
+            if !matches!(gone.reply, Reply::Err(_)) && self.wait_durable(gone.seq) {
+                self.del_meta(HALF);
+                return;
+            }
+        }
+        // (the journal cannot be written, or this node is no primary any more: they go from here all the same, and the
+        // files are written anew once that is possible. Until then they say that they are half)
+        let o = Opts {
+            loading: true,
+            over_limit: true,
+            ..Default::default()
+        };
+        let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
+        self.meta_local(HALF, None);
+        self.outdated();
     }
 
     /// The keys are about to be of no history, and the files stay with the one they have: no snapshot sees one of the two
@@ -2018,6 +2076,9 @@ impl Kv {
                 return last.unwrap_or_else(|| Reply::err("CLUSTERDOWN no shard has a primary"));
             }
             if everywhere && forward {
+                if !proxy::whole(&v) {
+                    return Reply::err(proxy::NOT_WHOLE);
+                }
                 let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
                 let me = me.map(|p| p.addr());
                 let mut first = None;
@@ -2039,6 +2100,9 @@ impl Kv {
                 let me = v.mine().and_then(|s| s.primary.as_ref()).filter(|p| p.id == v.me);
                 let me = me.map(|p| p.addr());
                 let (mut told, mut n, mut left): (Option<Reply>, i64, _) = (None, 0, cmd::max_reply());
+                if !proxy::whole(&v) {
+                    return Reply::err(proxy::NOT_WHOLE);
+                }
                 for a in proxy::primaries(&v) {
                     let r = match me.as_ref() == Some(&a) {
                         true => self.call_as(argv, &o),
@@ -2216,6 +2280,7 @@ impl MetaRec {
 impl Kv {
     /// PUBLISH of a client here: to the subscribers here, and in a cluster to the other nodes.
     pub fn publish(&self, ch: &[u8], msg: &[u8]) -> Result<i64, Reply> {
+        self.not_of_sentinel(ch)?;
         // (it is made for the other nodes before anyone gets it: all do, or none)
         refuse::run(|| {
             let on = self.cluster_on.load(Ordering::Relaxed);
@@ -2226,6 +2291,15 @@ impl Kv {
             }
             Ok(n)
         })?
+    }
+
+    /// A node that answers as a Sentinel tells its clients itself where the primary went: such a message of a client would
+    /// send them elsewhere.
+    pub(crate) fn not_of_sentinel(&self, ch: &[u8]) -> Result<(), Reply> {
+        match self.sentinel_on.load(Ordering::Acquire) && ch == b"+switch-master" {
+            true => Err(Reply::err("ERR only the server itself publishes on this channel")),
+            false => Ok(()),
+        }
     }
 
     /// The keys of database 0 in the hash slots `from..=to`.
@@ -2409,6 +2483,7 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     let before = c.fx.journal.len();
     // (what a command before left behind says nothing about this one)
     json::too_many();
+    log::read_failed();
     json::limit_paths(if c.loading { usize::MAX } else { cmd::max_reply() });
     num::reads_records(c.loading);
     let mut r = if c.fed {
@@ -2433,6 +2508,8 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     if spec.name.starts_with("json.") && json::too_many() && !spec.write() {
         r = json::too_many_error();
     }
+    // (what it gave a consumer is pending there, and comes again. What was changed is written down as ever)
+    let unread = log::read_failed() && !c.loading && !c.fed;
     let dirty = c.dirty();
     c.finish();
     // (what is loaded, or came from the primary, is written down as it came, if at all)
@@ -2442,6 +2519,9 @@ fn apply(c: &mut Ctx, spec: &Spec, argv: &[Bytes]) -> Reply {
     if r.is_err() && c.custom_journal {
         // (a command that failed recorded nothing it would apply; side records of expiry stay)
         let _ = before;
+    }
+    if unread {
+        return Reply::err("ERR an entry of the stream cannot be read from its file");
     }
     r
 }

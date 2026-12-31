@@ -9,7 +9,7 @@
 //!
 //! The state of each index is kept as a cluster-wide document of the section `ilm_state`, by index name.
 
-use rdb_common::sync::Arc;
+use rdb_common::sync::{Arc, LazyLock, Mutex};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,6 +305,61 @@ fn first_step(action: &str) -> &'static str {
     }
 }
 
+/// Merges that the loop does not wait for, by the index: `None` while one goes on.
+static MERGES: LazyLock<Mutex<HashMap<String, Option<EsResult<()>>>>> = LazyLock::new(Mutex::default);
+
+/// So many of them at once.
+const MERGES_AT_ONCE: usize = 2;
+
+fn merges() -> rdb_common::sync::MutexGuard<'static, HashMap<String, Option<EsResult<()>>>> {
+    MERGES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Merges `i` into `n` segments; `false`: that goes on.
+fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
+    let work = {
+        let i = i.clone();
+        move |srv: &Server| match srv.node.get() {
+            // (the primaries are on the nodes: the cluster's force merge reaches them)
+            Some(_) => srv
+                .dispatch(
+                    "POST",
+                    &format!("/{}/_forcemerge", i.name),
+                    vec![("max_num_segments".into(), n.to_string())],
+                    &J::Null,
+                )
+                .map(drop),
+            None => i.force_merge(n),
+        }
+    };
+    // (who calls it without the loop waits)
+    let Some(shared) = srv.shared().filter(|_| RUNNER.load(Ordering::Relaxed)) else {
+        return work(srv).map(|()| true);
+    };
+    {
+        let mut all = merges();
+        match all.get(&i.uuid) {
+            Some(None) => return Ok(false),
+            Some(Some(_)) => return all.remove(&i.uuid).flatten().unwrap_or(Ok(())).map(|()| true),
+            None if all.values().filter(|m| m.is_none()).count() >= MERGES_AT_ONCE => return Ok(false),
+            None => drop(all.insert(i.uuid.clone(), None)),
+        }
+    }
+    let uuid = i.uuid.clone();
+    let run = move || {
+        // (also if it panics: the step would wait for ever)
+        let r = crate::embed::unpanicked(|| work(&shared));
+        merges().insert(uuid, Some(r));
+        Ok(json!({}))
+    };
+    let started = crate::tasks::spawn(srv, "indices:admin/forcemerge", format!("ILM: [{}]", i.name), run);
+    if let Err(e) = started {
+        merges().remove(&i.uuid);
+        return Err(e);
+    }
+    Ok(false)
+}
+
 enum Outcome {
     Done,
     /// still waiting at this step, with what it waits for
@@ -322,6 +377,20 @@ fn run_action(
     p: &J,
     st: &mut Map<String, J>,
 ) -> EsResult<Outcome> {
+    if matches!(
+        action,
+        "readonly" | "forcemerge" | "shrink" | "downsample" | "searchable_snapshot"
+    ) {
+        // (its documents go on coming)
+        let writes = |ds: &J| crate::datastream::indices_of(ds).last() == Some(&i.name);
+        if let Some((name, _)) = crate::datastream::all(srv).into_iter().find(|(_, ds)| writes(ds)) {
+            let why = format!(
+                "index [{}] is the write index for data stream [{name}], pausing ILM execution until this index is no longer the write index for the data stream via manual or automated rollover",
+                i.name
+            );
+            return Ok(Outcome::Wait("check-not-write-index", Some(json!({ "message": why }))));
+        }
+    }
     match action {
         "set_priority" => {
             update(
@@ -338,20 +407,14 @@ fn run_action(
         }
         "forcemerge" => {
             update(srv, i, json!({"index.blocks.write": true}))?;
-            let n = p.get("max_num_segments").and_then(|n| n.as_u64()).unwrap_or(1) as usize;
-            match srv.node.get() {
-                // (the primaries are on the nodes: the cluster's force merge reaches them)
-                Some(_) => {
-                    srv.dispatch(
-                        "POST",
-                        &format!("/{}/_forcemerge", i.name),
-                        vec![("max_num_segments".into(), n.to_string())],
-                        &J::Null,
-                    )?;
-                }
-                None => i.force_merge(n)?,
+            let n = p.get("max_num_segments");
+            // (a policy may give it as a text)
+            let n = n.and_then(|n| n.as_u64().or_else(|| n.as_str()?.trim().parse().ok()));
+            let n = n.unwrap_or(1) as usize;
+            match merge(srv, i, n)? {
+                true => Ok(Outcome::Done),
+                false => Ok(Outcome::Wait("forcemerge", None)),
             }
-            Ok(Outcome::Done)
         }
         "allocate" => {
             // (one change, as in Elasticsearch: each is written by every master, and there may be thousands of attributes)
@@ -373,7 +436,7 @@ fn run_action(
             Ok(Outcome::Done)
         }
         "migrate" => {
-            if p.get("enabled") == Some(&json!(false)) {
+            if p.get("enabled").and_then(crate::sparse::boolean) == Some(false) {
                 return Ok(Outcome::Done);
             }
             let tiers = if phase == "warm" {
@@ -800,7 +863,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let due = checked
                 .get(&i.name)
                 .is_none_or(|(t, a)| t.elapsed() >= poll || (!asked.is_null() && *a != asked));
-            if fresh || due {
+            let merged = merges().get(&i.uuid).is_some_and(Option::is_some);
+            if fresh || due || merged {
                 checked.insert(i.name.clone(), (Instant::now(), asked));
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
@@ -818,6 +882,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
             let _ = srv.meta_delete(STATE, n);
         }
         checked.retain(|n, _| names.contains(n));
+        let uuids: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
+        merges().retain(|u, m| m.is_none() || uuids.contains(u));
         // definitions of phases that no index is in any more (one is kept a moment before the state that names it)
         let defs = srv.meta(DEFS);
         if !defs.is_empty() || !idle.is_empty() {

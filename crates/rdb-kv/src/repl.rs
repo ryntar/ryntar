@@ -25,6 +25,8 @@ struct St {
     buf: Pieces,
     /// Replicas by connection: their address and the offset they acknowledged.
     replicas: BTreeMap<u64, (String, u64)>,
+    /// When each of them acknowledged last.
+    heard: BTreeMap<u64, Instant>,
     /// Those of them that take their keys still, or the records that came meanwhile: with the offset they have to
     /// reach, once they acknowledged anything. Writes do not wait for them.
     loading: BTreeMap<u64, Option<u64>>,
@@ -394,6 +396,7 @@ impl Repl {
     pub fn attach(&self, conn: u64, addr: String, off: u64, loading: bool) {
         let mut st = lock(&self.st);
         st.replicas.insert(conn, (addr, off));
+        st.heard.insert(conn, Instant::now());
         if loading {
             st.loading.insert(conn, None);
         }
@@ -405,9 +408,18 @@ impl Repl {
         st.replicas.len() - st.loading.len()
     }
 
+    /// How many replicas have the keys and acknowledged within `lag` (`None`: at any time).
+    pub fn good(&self, lag: Option<Duration>) -> usize {
+        let st = lock(&self.st);
+        let late = |c: &u64| lag.is_some_and(|lag| st.heard.get(c).is_none_or(|h| h.elapsed() > lag));
+        let good = st.replicas.keys().filter(|c| !st.loading.contains_key(c) && !late(c));
+        good.count()
+    }
+
     pub fn detach(&self, conn: u64) {
         let mut st = lock(&self.st);
         st.replicas.remove(&conn);
+        st.heard.remove(&conn);
         st.loading.remove(&conn);
         drop(st);
         self.acked.notify_all();
@@ -419,6 +431,7 @@ impl Repl {
         let off = off.min(st.end());
         if let Some(r) = st.replicas.get_mut(&conn) {
             r.1 = r.1.max(off);
+            st.heard.insert(conn, Instant::now());
         }
         let end = st.end();
         if let Some(to) = st.loading.get_mut(&conn) {

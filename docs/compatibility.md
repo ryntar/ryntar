@@ -106,13 +106,13 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | optimistic concurrency: `if_seq_no` + `if_primary_term` on `_doc`, `_create`, `DELETE` and bulk actions; `seq_no_primary_term` and `version` in search | yes |
 | ingest pipelines | yes, see "Ingest pipelines" |
 | indices options: `ignore_unavailable`, `allow_no_indices`, `expand_wildcards` (`open`, `closed`, `hidden`, `none`, `all`) | yes, for every API that takes index names, each with Elasticsearch's own defaults (`ixopts.rs`); names that start with a point are hidden unless `index.hidden` says otherwise |
-| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
+| tasks: `GET /_tasks` (`actions`, `nodes`, `group_by`), `GET /_tasks/{id}` (`wait_for_completion`, `timeout`) | yes, for what can run in the background with `wait_for_completion=false`: `_forcemerge`, `_reindex`, `_update_by_query`, `_delete_by_query`. The by-query requests show how far they are (`status`; in the list with `detailed`). Results of finished tasks are kept in memory (the last 1000) and are lost on restart; the documents that failed are shown whole only to who started the task; `_cat/tasks` answers an empty table; `_tasks/_cancel` — no |
 | a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. `_tasks/_cancel` is not there |
-| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts |
+| `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts. One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
-| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
+| ILM: policies, `index.lifecycle.*` settings, `_ilm/explain`, `retry`, `remove`, `move`, `start` / `stop` / `status` | yes on a single node (`ilmrun.rs`, `scripts/compat/ilm-run.txt`): phases by `min_age`, actions `rollover` (alias or data stream), `set_priority`, `readonly`, `forcemerge`, `allocate`, `migrate` (waits while replicas have nowhere to go, as on a one-node Elasticsearch), `delete`, `unfollow` / `freeze` (nothing to do); `shrink`, `downsample`, `searchable_snapshot`, `wait_for_snapshot` put the index in the `ERROR` step; a step that failed is done again at every poll; `forcemerge` runs beside the loop, two indices at a time, and is seen in `_tasks`. In cluster mode the leader runs the policies; `migrate` does not wait, the cluster places replicas |
 | `_sql`, `_eql` | in part, see the stopped-tasks list |
 | ES\|QL (`_query`, `_query/async`, `_query/view`) | most of it, see "ES\|QL"; the rest is refused with 400 |
 
@@ -180,7 +180,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
   of them (`mapeffect_tests.rs`). Kept and printed without an effect are those that have none in ES either (`time_series_*` of
   indices that are no time series, `similarity` of a `flattened` field, `synthetic_source_keep`: the source is kept as given) and
   those of speed (`eager_global_ordinals`, `index_prefixes`, `index_options` of vectors). `constant_keyword` is copied by
-  `copy_to`, which ES leaves out;
+  `copy_to`, which ES leaves out; without a `value` in the mapping it takes that of the first document, as in ES;
 * `ip`: IPv4 and IPv6 literals as Elasticsearch reads them (IPv4-mapped forms are IPv4, a zone id is dropped),
   arrays, `null_value`, `ignore_malformed`; `term` / `terms` / `match` with an address or a CIDR block, `range`
   (IPv4 ordered inside the IPv6 space), `exists`, `query_string` / `simple_query_string` terms and ranges;
@@ -336,7 +336,7 @@ it does between two Elasticsearch nodes.
 `match_all`, `match_none`, `bool` (must / filter / should / must_not / `minimum_should_match`), `term`, `terms`,
 `range` (numbers, keywords, dates, `gt/gte/lt/lte`), `exists`, `ids`, `prefix`, `wildcard`, `regexp`, `fuzzy`
 (the last four with `case_insensitive` where Elasticsearch has it; constant score for the pattern queries),
-all of these on `_id` too (`range` on `_id` is an error, as in ES), `constant_score`, `dis_max`, `match`
+all of these on `_id` too (`range` and `prefix` on `_id` are an error, as in ES), `constant_score`, `dis_max`, `match`
 (operator, `minimum_should_match`, `fuzziness` AUTO / AUTO:l,h / 0..2, `prefix_length`, `max_expansions`, analyzer, synonyms),
 `match_phrase` (slop), `match_phrase_prefix` (`slop`, `max_expansions`), `match_bool_prefix`, `multi_match` (`best_fields`, `most_fields`, `phrase`, `bool_prefix`,
 `phrase_prefix`, `cross_fields`, `tie_breaker`, `minimum_should_match`, `slop`, `analyzer`, `^boost`, field
@@ -742,7 +742,7 @@ of an index and `script` in an ordinary field of them, without a warning; a `Big
 another error.
 
 `"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
-0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
+0, a condition counts as 1 or 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
 functions of the expression language are refused.
 
 ## Inference and `semantic_text`
@@ -1108,7 +1108,8 @@ Other queries that answer differently than before, on indexes of every version:
   moves, which can change how often a document matches.
 * Highlighting of `match_phrase_prefix` with a `slop`: the last word is the terms it expands to, so repeated words
   are found as Lucene finds them.
-* `match_bool_prefix`: `analyzer`, `operator` and `minimum_should_match` are taken into account, and a last word with
+* `match_bool_prefix`: `analyzer`, `operator`, `minimum_should_match` and `fuzziness` (of all words but the last, with
+  `prefix_length` and `max_expansions`) are taken into account, and a last word with
   something after it, a space or a removed stop word, is a whole word and not a prefix.
 
 * `minimum_should_match` above the number of clauses or words: nothing matches (before, all of them had to).

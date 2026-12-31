@@ -1006,7 +1006,7 @@ pub fn hit_source(index: &Index, raw: &[u8], filter: &SourceFilter, exclude: Opt
     }
     for (f, spec) in fields {
         let named = includes.names(&f.path);
-        let strip = exclude.unwrap_or(true) && !named;
+        let strip = exclude.unwrap_or(!kept_in_source) && !named;
         // a vector that is not indexed, or of an index that keeps vectors, is in `_source` as written
         let as_written = kept_in_source || spec.is_some_and(|s| s.sim.is_none());
         edit_source(&mut src, &f.path, &mut |o, key| {
@@ -1254,13 +1254,19 @@ pub fn restore_source(seg: &crate::index::Seg, row: u32, raw: &[u8]) -> EsResult
         let col: Option<u32> = std::str::from_utf8(&raw[digits..end]).ok().and_then(|d| d.parse().ok());
         if raw.get(end) == Some(&b'"') {
             if let Some(col) = col {
-                let value = match seg.vector_col(col)? {
-                    Some(c) => c.ord(row).map(|o| vector_json(&c, o)),
-                    None => None,
+                let value = match seg.vector_col_cached(col) {
+                    true => seg
+                        .vector_col(col)?
+                        .and_then(|c| c.ord(row).map(|o| vector_json(&c, o))),
+                    // (for one document the others are not read)
+                    false => seg.vector_of(col, row)?.map(|c| vector_json(&c, 0)),
                 };
                 out.extend_from_slice(&raw[last..at]);
-                serde_json::to_writer(&mut out, &value.unwrap_or(J::Null))
-                    .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                let value = value.ok_or_else(|| {
+                    let why = format!("the vector of row [{row}] is not in the segment");
+                    EsError::new(500, "corrupt_index_exception", why)
+                })?;
+                serde_json::to_writer(&mut out, &value).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 last = end + 1;
             }
         }
@@ -1429,6 +1435,8 @@ struct VecWriter<'a> {
     w: Option<Box<dyn rdb_format::storage::StorageWrite>>,
     pos: u64,
     dirs: Vec<VecDir>,
+    /// the checksum of each of `dirs`
+    sums: Vec<u32>,
     /// encoded graphs by column, written to `{base}.vgr`
     graphs: Vec<(u32, Vec<u8>)>,
 }
@@ -1442,6 +1450,7 @@ impl<'a> VecWriter<'a> {
             w: None,
             pos: 0,
             dirs: Vec::new(),
+            sums: Vec::new(),
             graphs: Vec::new(),
         }
     }
@@ -1459,15 +1468,18 @@ impl<'a> VecWriter<'a> {
         let off = self.pos;
         // little-endian sections, converted through a bounded buffer
         let mut chunk: Vec<u8> = Vec::with_capacity(1 << 16);
+        let mut sum = crc32fast::Hasher::new();
         let mut put = |bytes: &mut dyn Iterator<Item = [u8; 4]>, pos: &mut u64| -> EsResult<()> {
             for b in bytes {
                 chunk.extend_from_slice(&b);
                 if chunk.len() >= 1 << 16 {
+                    sum.update(&chunk);
                     w.write_all(&chunk)?;
                     *pos += chunk.len() as u64;
                     chunk.clear();
                 }
             }
+            sum.update(&chunk);
             w.write_all(&chunk)?;
             *pos += chunk.len() as u64;
             chunk.clear();
@@ -1480,8 +1492,10 @@ impl<'a> VecWriter<'a> {
             put(&mut buf.mags.iter().map(|m| m.to_le_bytes()), &mut self.pos)?;
         }
         put(&mut buf.floats.iter().map(|x| x.to_le_bytes()), &mut self.pos)?;
+        sum.update(&buf.bytes);
         w.write_all(&buf.bytes)?;
         self.pos += buf.bytes.len() as u64;
+        self.sums.push(sum.finalize());
         self.dirs.push(VecDir {
             col: buf.col,
             elem: buf.elem,
@@ -1503,7 +1517,14 @@ impl<'a> VecWriter<'a> {
     }
 
     fn finish(self) -> EsResult<Vec<VecDir>> {
-        if let Some(w) = self.w {
+        if let Some(mut w) = self.w {
+            // (after all that the directory tells of: older files end there)
+            for (d, sum) in self.dirs.iter().zip(&self.sums) {
+                w.write_all(&d.off.to_le_bytes())?;
+                w.write_all(&sum.to_le_bytes())?;
+            }
+            w.write_all(&(self.dirs.len() as u32).to_le_bytes())?;
+            w.write_all(SUMS)?;
             w.finish()?;
         }
         if !self.graphs.is_empty() {
@@ -1700,10 +1721,15 @@ static GRAPH_JOBS: rdb_common::sync::LazyLock<Mutex<rdb_common::sync::mpsc::Send
                     // while kNN searches run, graphs of new segments are built behind them (the searches scan those
                     // segments meanwhile); otherwise (a load) at the thread's own class, keeping pace with the writes
                     hnsw::set_utility_qos(searched_lately());
-                    let built = crate::memgov::job(|| {
-                        build_later(&job);
-                        Ok(())
-                    });
+                    let work = || {
+                        crate::memgov::job(|| {
+                            build_later(&job);
+                            Ok(())
+                        })
+                    };
+                    // (one segment that cannot be built does not keep the others from it)
+                    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                        .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the build of the graph panicked")));
                     match built {
                         // (without the memory for it the segment is scanned meanwhile)
                         Err(e) => {
@@ -1994,6 +2020,81 @@ pub fn write_merged(
     w.finish()
 }
 
+/// What a file of vectors with checksums ends with.
+const SUMS: &[u8; 8] = b"rdbvsum1";
+
+/// The checksum of the vectors at `off` of a file; `None`: it was written before there were any.
+fn sum_of(file: &[u8], off: u64) -> Option<u32> {
+    let rest = file.strip_suffix(SUMS)?;
+    let (rest, n) = rest.split_last_chunk::<4>()?;
+    let from = rest
+        .len()
+        .checked_sub((u32::from_le_bytes(*n) as usize).checked_mul(12)?)?;
+    let one = rest[from..].chunks_exact(12).find(|c| c[..8] == off.to_le_bytes())?;
+    Some(u32::from_le_bytes([one[8], one[9], one[10], one[11]]))
+}
+
+/// The vector of one row, alone in a column; `None`: the row has none.
+pub fn read_one(storage: &dyn Storage, base: &str, d: &VecDir, row: u32) -> EsResult<Option<VecCol>> {
+    let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector file [{base}vec]"));
+    let file = storage.map(&format!("{base}vec"))?;
+    let (off, len) = (usize::try_from(d.off), usize::try_from(d.len));
+    let raw = off
+        .ok()
+        .zip(len.ok())
+        .and_then(|(off, len)| file.bytes().get(off..off.checked_add(len)?));
+    let raw = raw.ok_or_else(corrupt)?;
+    let (count, width) = (d.count as usize, d.width as usize);
+    let elem = if d.elem == Elem::Float { 4 } else { 1 };
+    let rows = if d.dense { 0 } else { count * 4 };
+    let mags = if d.mags { count * 4 } else { 0 };
+    if raw.len() != rows + mags + count * width * elem {
+        return Err(corrupt());
+    }
+    let word = |at: usize| [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]];
+    let ord = match d.dense {
+        true => (row as usize) < count,
+        false => count > 0,
+    };
+    if !ord {
+        return Ok(None);
+    }
+    let ord = match d.dense {
+        true => row as usize,
+        false => {
+            let (mut lo, mut hi) = (0, count);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                match u32::from_le_bytes(word(mid * 4)) < row {
+                    true => lo = mid + 1,
+                    false => hi = mid,
+                }
+            }
+            if lo == count || u32::from_le_bytes(word(lo * 4)) != row {
+                return Ok(None);
+            }
+            lo
+        }
+    };
+    let at = rows + mags + ord * width * elem;
+    let raw_one = &raw[at..at + width * elem];
+    let data = match d.elem {
+        Elem::Float => {
+            let words = raw_one.chunks_exact(4).map(|b| [b[0], b[1], b[2], b[3]]);
+            VecData::F32(words.map(f32::from_le_bytes).collect())
+        }
+        Elem::Byte => VecData::I8(raw_one.iter().map(|b| *b as i8).collect()),
+        Elem::Bit => VecData::Bits(raw_one.to_vec()),
+    };
+    Ok(Some(VecCol {
+        width,
+        count: 1,
+        data,
+        rows: None,
+        mags: d.mags.then(|| vec![f32::from_le_bytes(word(rows + ord * 4))]),
+    }))
+}
+
 /// Reads the vectors of one field of a segment.
 pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCol> {
     let corrupt = || EsError::new(500, "corrupt_index_exception", format!("vector file [{base}vec]"));
@@ -2005,6 +2106,10 @@ pub fn read_col(storage: &dyn Storage, base: &str, d: &VecDir) -> EsResult<VecCo
         .zip(usize::try_from(d.len).ok())
         .and_then(|(off, len)| file.bytes().get(off..off.checked_add(len)?))
         .ok_or_else(corrupt)?;
+    // (there is no other copy of them: `_source` has a mark in their place)
+    if sum_of(file.bytes(), d.off).is_some_and(|sum| sum != crc32fast::hash(raw)) {
+        return Err(corrupt());
+    }
     let (count, width) = (d.count as usize, d.width as usize);
     let elem_bytes = if d.elem == Elem::Float { 4 } else { 1 };
     let head = (if d.dense { 0 } else { count * 4 }) + (if d.mags { count * 4 } else { 0 });
@@ -2928,7 +3033,16 @@ fn graph_scores(
     // are brought back to the floats' scale (segments have scales of their own, the floor is shared)
     let quant: Option<(&[i8], Vec<i8>, f32)> = match (&vg.quant, q) {
         (Some((scale, data)), QueryVec::F32(qf)) if qf.len() == w && data.len() == col.count * w => {
-            Some((&data[..], quantize_with(qf, *scale), 1.0 / (scale * scale)))
+            // (a query much larger than the vectors here would be cut into another direction)
+            let most = 127.0 / scale;
+            let beyond: f32 = qf.iter().map(|x| (x.abs() - most).max(0.0)).map(|x| x * x).sum();
+            let own = match beyond > 0.01 * qf.iter().map(|x| x * x).sum::<f32>() {
+                false => *scale,
+                // (distances need both in one scale: counted exactly)
+                true if quantized_sim(sim) == Sim::L2Norm => return None,
+                true => 127.0 / qf.iter().fold(0f32, |m, x| m.max(x.abs())),
+            };
+            Some((&data[..], quantize_with(qf, own), 1.0 / (scale * own)))
         }
         _ => None,
     };
@@ -4041,7 +4155,8 @@ pub fn search(
         first.deadline = req.deadline;
         first.until = req.until;
         first.passes = passes.clone();
-        first.indices_boost = req.indices_boost.clone();
+        // (the boosts of the indices are of the query these documents go into)
+        first.runtime = req.runtime.clone();
         let trace = crate::obs::current();
         let t_first = crate::obs::clock(&trace);
         let (first_out, nearest) = crate::search::search_with(exec, &first, pool, allow_partial)?;

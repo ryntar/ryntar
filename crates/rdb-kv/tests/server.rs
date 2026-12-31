@@ -2515,6 +2515,29 @@ fn a_restore_goes_on_past_the_memory_limit() {
     to.stop();
 }
 
+/// The keys of a snapshot whose restore was cut off by the end of the process are not taken for all of them.
+#[test]
+fn half_a_restore_is_none_after_a_restart() {
+    let d = tmpdir("half-restore");
+    let s = start(Some(d.clone()));
+    s.kv.set_meta("restore:half", b"1");
+    Cli::new(s.addr).cmd(&["SET", "a", "1"]);
+    s.stop();
+    for n in [0, 1] {
+        let s = start(Some(d.clone()));
+        let mut c = Cli::new(s.addr);
+        assert_eq!(c.cmd(&["DBSIZE"]), V::I(n));
+        // (nothing is taken until the files are written anew)
+        let from = std::time::Instant::now();
+        while !matches!(c.cmd(&["SET", "b", "1"]), V::S(_)) {
+            assert!(from.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        s.stop();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What clients write while the keys are replaced would be in the way of theirs: a group or an entry of a stream that is
 /// there already made an error, and with it all keys were lost.
 #[test]
@@ -4018,5 +4041,76 @@ fn one_large_value_does_not_stand_for_many() {
     assert!(takes(&mut c) < first - (1 << 20) + 1000);
     c.cmd(&["JSON.CLEAR", "d", "$"]);
     assert!(takes(&mut c) < 1000);
+    s.stop();
+}
+
+/// A TAG field that is CASESENSITIVE finds its values as they were written, and only so.
+#[test]
+fn tags_keep_their_case_where_they_are_asked_to() {
+    let s = Server::start(Config {
+        addr: "127.0.0.1:0".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut c = Cli::new(s.addr);
+    let made = "FT.CREATE tags ON HASH PREFIX 1 t: SCHEMA a TAG CASESENSITIVE b TAG";
+    assert_eq!(c.cmd(&made.split(' ').collect::<Vec<_>>()), V::S("OK".into()));
+    c.cmd(&["HSET", "t:1", "a", "Foo", "b", "Foo"]);
+    let mut n = |q: &str| match c.cmd(&["FT.SEARCH", "tags", q, "NOCONTENT"]) {
+        V::A(l) => l[0].clone(),
+        x => x,
+    };
+    for (q, found) in [
+        ("@a:{Foo}", 1),
+        ("@a:{foo}", 0),
+        ("@a:{Fo*}", 1),
+        ("@a:{fo*}", 0),
+        ("@b:{foo}", 1),
+        ("@b:{FOO}", 1),
+    ] {
+        assert_eq!(n(q), V::I(found), "{q}");
+    }
+    s.stop();
+}
+
+/// `WAITAOF` tells what is on disk, and a client that never says who it is does not keep its place.
+#[test]
+fn what_is_on_disk_is_told_and_unknown_clients_leave() {
+    let dir = std::env::temp_dir().join(format!("kv-waitaof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        dir: Some(dir.clone()),
+        ..Default::default()
+    };
+    let s = Server::start(cfg).unwrap();
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "a", "1"]);
+    assert_eq!(c.cmd(&["WAITAOF", "1", "0", "5000"]), V::A(vec![V::I(1), V::I(0)]));
+    assert_eq!(c.cmd(&["WAITAOF", "0", "0", "0"]), V::A(vec![V::I(1), V::I(0)]));
+    assert!(matches!(c.cmd(&["WAITAOF", "2", "0", "0"]), V::E(_)));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let auth: Arc<rdb_kv::AuthFn> = Arc::new(|_: &str, p: &str| (p == "secret").then_some(true));
+    let cfg = Config {
+        addr: "127.0.0.1:0".into(),
+        auth: Some(auth),
+        maxclients: 4,
+        ..Default::default()
+    };
+    let s = Server::start(cfg).unwrap();
+    let mut known = Cli::new(s.addr);
+    assert_eq!(known.cmd(&["AUTH", "secret"]), V::S("OK".into()));
+    let _unknown: Vec<_> = (0..3).map(|_| std::net::TcpStream::connect(s.addr).unwrap()).collect();
+    until("the unknown clients have gone", || {
+        std::net::TcpStream::connect(s.addr).is_ok_and(|t| {
+            let _ = t.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut b = [0u8; 1];
+            // (one that is turned away is told at once)
+            std::io::Read::read(&mut &t, &mut b).is_err()
+        })
+    });
+    assert_eq!(known.cmd(&["PING"]), V::S("PONG".into()));
     s.stop();
 }

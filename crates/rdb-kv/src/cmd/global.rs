@@ -116,6 +116,7 @@ pub fn randomkey(c: &mut Ctx, _a: &[Bytes]) -> Reply {
     // (nearly all have expired)
     let e =
         c.lk.shards()
+            .filter(|g| there(g) > 0)
             .find_map(|g| g.all().find(mine).map(|e| dbs::user(&e.key).to_vec()));
     Reply::opt(e)
 }
@@ -129,11 +130,19 @@ fn gone(kv: &crate::Kv, hashes: &mut Vec<crate::ctx::HashChange>, key: Bytes, no
     if kv.repl.replica.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    if let Some(index) = kv.index_of(&key) {
+    let mut of = kv.indices_of(&key);
+    let last = of.pop();
+    let mut tell = |index, key| {
         hashes.push(crate::ctx::HashChange { index, key, gone: true });
         if now && hashes.len() >= 1000 {
             kv.tell_hashes(std::mem::take(hashes));
         }
+    };
+    for index in of {
+        tell(index, key.clone());
+    }
+    if let Some(index) = last {
+        tell(index, key);
     }
 }
 

@@ -980,6 +980,22 @@ pub(super) fn mark_rates(defs: &mut [AggDef], parent: Option<RateCtx>) {
                 calendar: *calendar,
                 direct: true,
             }),
+            // (`composite` with one source that is a date histogram)
+            Kind::Composite { sources, .. } => {
+                let mut dates = sources.iter().filter_map(|s| match &s.kind {
+                    CompKind::Date { interval, months, .. } => Some((*interval, *months, s.calendar)),
+                    _ => None,
+                });
+                match (dates.next(), dates.next()) {
+                    (Some((interval, months, calendar)), None) => Some(RateCtx {
+                        interval,
+                        months,
+                        calendar,
+                        direct: true,
+                    }),
+                    _ => parent.map(|p| RateCtx { direct: false, ..p }),
+                }
+            }
             _ => parent.map(|p| RateCtx { direct: false, ..p }),
         };
         mark_rates(&mut d.subs, below);

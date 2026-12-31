@@ -523,6 +523,10 @@ fn start(srv: &Server, req: &Request, id: &str) -> EsResult<()> {
         for k in ["failures", "error", "error_at"] {
             s.remove(k);
         }
+        // (one that has ended does all of it once more)
+        if doc.get("sync").is_none() && !s.contains_key("next") {
+            s.insert("again".into(), true.into());
+        }
         if let Some(from) = from {
             s.insert("bound".into(), from.into());
             s.remove("next");

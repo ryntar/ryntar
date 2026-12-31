@@ -877,6 +877,9 @@ impl Server {
         let listener = TcpListener::bind(&cfg.http_addr).map_err(listen)?;
         listener.set_nonblocking(true).map_err(listen)?;
         self.addr = listener.local_addr().map_err(listen)?;
+        let told = cfg.cluster.as_ref().and_then(|c| c.advertise.clone());
+        let bound = self.addr.to_string();
+        let _ = crate::admin::HTTP_AT.set((bound.clone(), told.unwrap_or(bound)));
 
         // once asked to stop, the server goes on serving until the node has left the cluster
         let (core, term, stop, grace) = (self.core.clone(), self.term.clone(), self.stop.clone(), self.grace);

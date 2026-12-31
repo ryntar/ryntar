@@ -163,6 +163,10 @@ impl SegCols {
                     Col::Written(st.seg.clone(), false),
                     classes!(painless::LONGS, "VersionDocValuesField"),
                 ),
+                // (a key of a flattened object that no document had yet)
+                _ if (name.match_indices('.')).any(|(i, _)| ctx.mapping.flattened.contains(&name[..i])) => {
+                    (Col::Values(As::Text, Arc::new(Dv::Missing), None), classes(&keyword))
+                }
                 _ => (Col::Unmapped, classes(&keyword)),
             });
         };
@@ -531,6 +535,11 @@ impl Record {
             // (all of them are one value, in a form no script reads)
             return Ok(found.first().map(|_| V::Null).into_iter().collect());
         }
+        // (as the index takes them)
+        crate::hitfields::empty_strings_as_null(f, &mut found);
+        if f.ignore_malformed {
+            found.retain(|v| !crate::present::passed_over(f, v));
+        }
         Ok(found.into_iter().filter_map(|v| Record::value_of(f, v)).collect())
     }
 
@@ -549,14 +558,23 @@ impl Record {
         Some(match &f.ty {
             FType::Long | FType::Integer | FType::Short | FType::Byte => {
                 let whole = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
-                V::Int(whole.or_else(|| number().map(|x| x as i64))?)
+                let n = whole.or_else(|| number().map(|x| x as i64))?;
+                let (least, most) = match &f.ty {
+                    FType::Byte => (i8::MIN as i64, i8::MAX as i64),
+                    FType::Short => (i16::MIN as i64, i16::MAX as i64),
+                    FType::Integer => (i32::MIN as i64, i32::MAX as i64),
+                    _ => (i64::MIN, i64::MAX),
+                };
+                V::Int(Some(n).filter(|n| (least..=most).contains(n))?)
             }
             FType::Double if f.scaling.is_some() => V::Num(crate::present::value(f, v, None, true)?.as_f64()?),
             FType::Double => V::Num(number()?),
-            FType::Float | FType::HalfFloat => V::Num(number()? as f32 as f64),
+            FType::Float => V::Num(number()? as f32 as f64),
+            FType::HalfFloat => V::Num(crate::query::half(number()?)),
             FType::Boolean => V::Bool(match v {
                 J::Bool(b) => *b,
-                J::String(s) => s == "true",
+                J::String(s) if s == "true" => true,
+                J::String(s) if s == "false" || s.is_empty() => false,
                 _ => return None,
             }),
             FType::Date { format } => {

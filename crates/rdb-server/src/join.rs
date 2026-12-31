@@ -20,14 +20,17 @@ const MAX_MATCHES: usize = 10_000;
 
 /// The relations of a join field: (parent, child) pairs.
 pub fn relations(def: &FieldDef) -> Vec<(String, String)> {
+    linked(def.extra.get("relations"))
+}
+
+/// [`relations`] of a field as a mapping has it.
+pub(crate) fn pairs(v: &J) -> Vec<(String, String)> {
+    linked(v.get("relations"))
+}
+
+fn linked(of: Option<&J>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for (parent, children) in def
-        .extra
-        .get("relations")
-        .and_then(|r| r.as_object())
-        .into_iter()
-        .flatten()
-    {
+    for (parent, children) in of.and_then(|r| r.as_object()).into_iter().flatten() {
         match children {
             J::String(c) => out.push((parent.clone(), c.clone())),
             J::Array(a) => {
@@ -231,6 +234,8 @@ pub(crate) fn target_of(idx: Option<&str>, body: &J) -> String {
 
 thread_local! {
     static WINDOW: std::cell::RefCell<usize> = const { std::cell::RefCell::new(0) };
+    /// the `runtime_mappings` of the request at hand
+    static RUNTIME: std::cell::RefCell<Option<J>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The window a search of the server itself may have, whatever `index.max_result_window` says.
@@ -255,7 +260,18 @@ pub(crate) fn search_wide_with(srv: &Server, target: &str, params: Vec<(String, 
     search_with(srv, target, params, body)
 }
 
+/// The searches inside the request `body` know its runtime fields too, until the value is dropped.
+pub(crate) fn runtime_of(body: &J) -> crate::util::Lent<Option<J>> {
+    let defs = body.get("runtime_mappings").filter(|d| !d.is_null());
+    crate::util::lend(&RUNTIME, defs.cloned())
+}
+
 fn search_with(srv: &Server, target: &str, mut params: Vec<(String, String)>, mut body: J) -> EsResult<J> {
+    if let Some(defs) = RUNTIME.with_borrow(Clone::clone) {
+        if body.get("runtime_mappings").is_none() {
+            body["runtime_mappings"] = defs;
+        }
+    }
     let path = match target.strip_prefix(PIT) {
         Some(id) => {
             body["pit"] = json!({ "id": id });
@@ -437,6 +453,7 @@ fn named(mut q: J, o: &Map<String, J>) -> J {
 }
 
 /// The `inner_hits` of a join query, filled in after the search (see [`fill_inner_hits`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct InnerSpec {
     name: String,
     /// the indices with this join field
@@ -477,6 +494,11 @@ fn without_inner(query: &J) -> EsResult<J> {
                         inner_options(o, typ.unwrap_or_default())?;
                         o.shift_remove("inner_hits");
                     }
+                }
+                // (still looked at, but none are read)
+                if let ("nested", Some(J::Object(inner))) = (k.as_str(), v.get_mut("inner_hits")) {
+                    inner.insert("size".into(), 0.into());
+                    inner.shift_remove("from");
                 }
                 drop_them(v)
             }),
@@ -612,7 +634,11 @@ pub fn fill_inner_hits(srv: &Server, target: &str, out: &mut J, specs: &[InnerSp
                 }
             }
             for (h, all) in some.iter_mut().zip(all) {
-                h["inner_hits"] = J::Object(all);
+                // (beside those of nested objects and of `collapse`)
+                match h.get_mut("inner_hits").and_then(J::as_object_mut) {
+                    Some(there) => there.extend(all),
+                    None => h["inner_hits"] = J::Object(all),
+                }
             }
         }
     }
@@ -798,7 +824,10 @@ impl InnerSpec {
             }
             for h in some {
                 if let Some(inner) = by.get(&key(h)).filter(|i| !i.is_null()) {
-                    h["inner_hits"] = inner.clone();
+                    match (h.get_mut("inner_hits").and_then(J::as_object_mut), inner) {
+                        (Some(there), J::Object(all)) => there.extend(all.clone()),
+                        _ => h["inner_hits"] = inner.clone(),
+                    }
                 }
             }
         }

@@ -210,7 +210,8 @@ impl DocReads {
                 self.expr(k);
                 self.expr(v);
             }),
-            Ek::Null | Ek::Bool(_) | Ek::Int(_) | Ek::Dec(_) | Ek::Regex(..) | Ek::Ref(..) => {}
+            Ek::Null | Ek::Bool(_) | Ek::Int(_) | Ek::Dec(_) | Ek::Regex(..) => {}
+            Ek::Ref(of, _) => self.others |= &**of == "doc",
         }
     }
 }

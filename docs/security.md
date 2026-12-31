@@ -74,6 +74,8 @@ Optional. Without credentials the client API is open — the same as Elasticsear
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
     index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
+  The file is read once, at the start: after a change of it the nodes have to be restarted (with the Helm chart: change
+  `podAnnotations`). Users that come and go are better kept in the database, see below.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
   the same convention as the Elasticsearch image.
 
@@ -181,11 +183,12 @@ POST /_security/api_key
   invalidate the keys of who leaves (`DELETE /_security/api_key` with `username` and `realm_name`).
 * The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own.
 * An invalidated or expired key is refused from the next request on; in a cluster, on a node that is behind the others, a
-  moment later. A week after its end it is removed when another key is made.
+  moment later. A week after its end it is removed when another key is made, and earlier if that key needs the room.
 * Every user of the credentials file and of the API can own keys. Who may manage which is decided by the cluster
   privileges `manage_own_api_key`, `manage_api_key`, `read_security`, `grant_api_key` and `clone_api_key`, as in
   Elasticsearch. An administrator of the credentials file has them all; the other roles of that file have none.
-* All keys together take at most 64 MiB, or a tenth of the memory limit if that is less; one takes at most 1 MiB.
+* All keys together take at most 64 MiB, or a tenth of the memory limit if that is less, those of one user three
+  quarters of that; one takes at most 1 MiB.
 * Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
   other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
 * The kv module and the Redis protocol do not take API keys.

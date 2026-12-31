@@ -284,7 +284,9 @@ fn plan<'a>(d: &AggDef, ctx: &ShardCtx<'a>, st: &SegState, root: bool, sel: u64)
     }
     match &d.kind {
         Kind::X(x) => match &**x {
-            ext::XDef::AutoDate(def) if root && d.subs.is_empty() && !def.many => AutoPlan::compile(def, ctx, st),
+            ext::XDef::AutoDate(def) if root && d.subs.is_empty() && !def.many => {
+                AutoPlan::compile(def, d.format.as_deref(), ctx, st)
+            }
             _ => Ok(None),
         },
         _ if is_leaf(d) => {
@@ -1427,16 +1429,20 @@ impl HistKey {
             None => v,
         }
     }
-    fn of_local(&self, v: f64) -> f64 {
-        if self.months > 0 {
-            crate::util_fmt::month_floor(v as i64, self.months) as f64
-        } else {
-            ((v - self.offset) / self.interval).floor() * self.interval + self.offset
+    fn by(&self) -> super::Buckets<'_> {
+        super::Buckets {
+            interval: self.interval,
+            offset: self.offset,
+            months: self.months,
+            zone: self.zone.as_ref(),
         }
+    }
+    fn of_local(&self, v: f64) -> f64 {
+        self.by().of_local(v)
     }
     #[inline]
     fn key(&self, t: i64) -> i64 {
-        f2key(self.of_local(self.local(t)))
+        f2key(self.by().key(t as f64))
     }
     /// The first instant after `t` at which the zone's offset may change (`i64::MAX`: never).
     fn period_end(&self, t: i64) -> i64 {
@@ -3257,7 +3263,13 @@ pub(super) struct AutoPlan {
 }
 
 impl AutoPlan {
-    fn compile<'a>(def: &autodate::AutoDef, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Option<Plan<'a>>> {
+    /// `format`: that of the aggregation.
+    fn compile<'a>(
+        def: &autodate::AutoDef,
+        format: Option<&str>,
+        ctx: &ShardCtx<'_>,
+        st: &SegState,
+    ) -> EsResult<Option<Plan<'a>>> {
         if def.target() > autodate::MAX_TARGET {
             return Ok(None);
         }
@@ -3275,7 +3287,7 @@ impl AutoPlan {
         let Some(col) = Col::open(&st.seg, f.col)? else {
             return Ok(None);
         };
-        let missing = def.missing_value(Some(&f.ty))?;
+        let missing = def.missing_value(Some(&f.ty), format)?;
         let float = col.ty() == ColType::F64;
         if !float && col.ty() != ColType::I64 {
             return Ok(None);

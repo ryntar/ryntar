@@ -27,8 +27,18 @@ impl Kv {
     /// A file for a transfer: in the data directory (the root file system of a container may be read-only),
     /// else in the temporary directory of the system.
     pub fn temp_path(&self, what: &str) -> std::path::PathBuf {
-        let dir = self.cfg.dir.clone().unwrap_or_else(std::env::temp_dir);
+        let dir = self.cfg.dir.clone().or(self.cfg.temp.clone());
+        let dir = dir.unwrap_or_else(std::env::temp_dir);
         dir.join(format!("tmp-{what}-{:016x}", crate::rand_u64()))
+    }
+
+    /// Makes such a file: it has keys in it, which are nobody else's.
+    pub(crate) fn new_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        o.open(path)
     }
 }
 
@@ -130,9 +140,30 @@ impl Kv {
         self.forget_moves();
         *self.repl.primary.lock().unwrap_or_else(|p| p.into_inner()) = Some(primary.clone());
         let mut fails = 0u32;
+        // (whole copies that came to nothing, one after the other: each makes the primary write all its keys)
+        let copies = std::cell::Cell::new(0u32);
         while !stop.load(Relaxed) && self.repl.replica.load(Relaxed) && !self.stop.load(Relaxed) {
-            match self.sync_once(&primary, auth.as_ref(), &stop) {
+            let before = copies.get();
+            match self.sync_once(&primary, auth.as_ref(), &stop, &copies) {
                 Ok(()) => fails = 0,
+                Err(e) if copies.get() > before => {
+                    fails += 1;
+                    let wait = Duration::from_secs(1 << copies.get().min(8));
+                    crate::rdb_log(&format!(
+                        "kv: {} copies of the keys of {primary} failed one after the other, the next is asked for in {} s: {e}",
+                        copies.get(),
+                        wait.as_secs()
+                    ));
+                    self.repl.linked.store(false, Relaxed);
+                    let until = Instant::now() + wait;
+                    while Instant::now() < until
+                        && !stop.load(Relaxed)
+                        && self.repl.replica.load(Relaxed)
+                        && !self.stop.load(Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
                 Err(e) => {
                     if fails == 0 {
                         crate::rdb_log(&format!("kv: replication from {primary}: {e}"));
@@ -150,13 +181,10 @@ impl Kv {
         primary: &str,
         auth: Option<&(String, String)>,
         stop: &AtomicBool,
+        copies: &std::cell::Cell<u32>,
     ) -> Result<(), String> {
         let e = |x: std::io::Error| x.to_string();
-        let sa = std::net::ToSocketAddrs::to_socket_addrs(primary)
-            .map_err(e)?
-            .next()
-            .ok_or("no address")?;
-        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(2)).map_err(e)?;
+        let s = crate::proxy::dial(primary, Duration::from_secs(2)).map_err(e)?;
         s.set_nodelay(true).map_err(e)?;
         s.set_read_timeout(Some(Duration::from_millis(200))).map_err(e)?;
         s.set_write_timeout(Some(Duration::from_secs(10))).map_err(e)?;
@@ -228,8 +256,9 @@ impl Kv {
                     .strip_prefix('$')
                     .and_then(|n| n.parse().ok())
                     .ok_or("a bad dump header")?;
+                copies.set(copies.get() + 1);
                 let tmp = Removed(self.temp_path("sync"));
-                let mut f = std::fs::File::create_new(&tmp.0).map_err(e)?;
+                let mut f = Kv::new_file(&tmp.0).map_err(e)?;
                 let n = std::io::copy(&mut (&mut r).take(len), &mut f).map_err(e)?;
                 if n != len {
                     return Err("the dump ended early".into());
@@ -250,6 +279,7 @@ impl Kv {
                 // the one for the other, and no write is acknowledged before)
                 self.repl.reset(id, o);
                 self.settle_keys((id, o), &over)?;
+                copies.set(0);
                 crate::rdb_log(&format!("kv: replica of {primary}: {} keys taken", self.db.len()));
                 o
             }
@@ -336,7 +366,13 @@ impl Kv {
                         }
                         // (what the primary took is taken, but not while there is no room for it: that may pass)
                         let bytes = std::mem::take(&mut held);
+                        // (what a journal that cannot be written does not take would wait in memory)
+                        if self.aof.as_ref().is_some_and(|a| a.failed.load(Relaxed)) {
+                            return Err("the journal of this replica cannot be written".into());
+                        }
                         room(3 * bytes);
+                        // (they stay as values: many small ones are not one large thing nobody asked for)
+                        crate::refuse::found(bytes);
                         let done = crate::refuse::accepted(|| self.run_records(&open));
                         seq = seq.max(
                             done.ok_or("there is no memory for a change of the primary: its keys are taken anew")?,
@@ -520,7 +556,7 @@ impl Write for Sparing {
 impl Spool {
     fn start(mut keeper: Keeper) -> std::io::Result<Spool> {
         let file = Removed(keeper.kv.temp_path("records"));
-        let mut f = std::fs::File::create_new(&file.0)?;
+        let mut f = Kv::new_file(&file.0)?;
         let (len, done) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
         let (l, d) = (len.clone(), done.clone());
         let job = rdb_common::thread::Builder::new()
@@ -668,7 +704,7 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             let tmp = Removed(kv.temp_path("dump"));
             let write = || -> std::io::Result<u64> {
                 let mut f = std::io::BufWriter::new(Sparing {
-                    f: std::fs::File::create_new(&tmp.0)?,
+                    f: Kv::new_file(&tmp.0)?,
                     // (looked at before the first)
                     since: usize::MAX,
                 });
@@ -723,7 +759,8 @@ pub fn serve(kv: &Arc<Kv>, sock: &TcpStream, conn: u64, addr: String, id: &[u8],
             o
         }
     };
-    kv.repl.attach(conn, addr, off, spool.is_some());
+    // (also one that goes on where it was: it has all there is once it says so)
+    kv.repl.attach(conn, addr, off, true);
     let gone = Arc::new(AtomicBool::new(false));
     // (the replica understands signs of life: they are no part of the records)
     let beat = Arc::new(AtomicBool::new(false));

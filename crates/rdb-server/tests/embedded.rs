@@ -873,6 +873,10 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert!(resp(&mut c, &["AUTH", "reader", "wrong"]).starts_with("-WRONGPASS"));
     assert_eq!(resp(&mut c, &["AUTH", "reader", "secret"]), "+OK\r\n");
     assert!(resp(&mut c, &["SET", "a", "1"]).starts_with("-NOPERM"));
+    // (a script that does nothing but call a function which is not in Lua)
+    let busy = "local s = string.rep('a', 1e6) while true do redis.sha1hex(s) end";
+    let r = resp(&mut c, &["EVAL_RO", busy, "0"]);
+    assert!(r.contains("ran out of the time"), "{r}");
     assert_eq!(resp(&mut c, &["AUTH", "writer", "secret"]), "+OK\r\n");
     assert_eq!(resp(&mut c, &["SET", "a", "1"]), "+OK\r\n");
     // hashes under a declared prefix are documents
@@ -888,6 +892,9 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         r#"{"prefix":"user:"}"#,
     );
     assert_eq!((st, &r["indexed"]), (200, &json!(1)), "{r}");
+    // (prefixes may overlap: each index has its documents)
+    let r = call(&server, Some("root"), "PUT", "/_kv/_index/more", r#"{"prefix":"us"}"#);
+    assert_eq!((r.0, &r.1["indexed"]), (200, &json!(1)), "{r:?}");
     resp(&mut c, &["HSET", "user:2", "name", "Bob", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:1", "city", "Oslo"]);
     resp(&mut c, &["HSET", "user:3", "name", "Cid"]);
@@ -914,7 +921,10 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         let (_, u) = call(&server, Some("root"), "GET", "/users/_search?q=city:Oslo", "");
         let (_, e) = call(&server, Some("root"), "GET", "/events/_count", "");
         let (_, all) = call(&server, Some("root"), "GET", "/users/_count", "");
-        if u["hits"]["total"]["value"] == json!(2) && e["count"] == json!(1) && all["count"] == json!(2) {
+        call(&server, Some("root"), "POST", "/more/_refresh", "");
+        let (_, more) = call(&server, Some("root"), "GET", "/more/_count?q=city:Oslo", "");
+        let both = all["count"] == json!(2) && more["count"] == json!(2);
+        if u["hits"]["total"]["value"] == json!(2) && e["count"] == json!(1) && both {
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(20), "{u} {e} {all}");
@@ -1016,7 +1026,8 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
     assert_eq!(resp(&mut c, &["AUTH", "root", "secret"]), "+OK\r\n");
     assert_eq!(resp(&mut c, &["HGET", "user:1", "city"]), "$4\r\nOslo\r\n");
     let (_, ix) = call(&server, Some("root"), "GET", "/_kv/_index", "");
-    assert_eq!(ix, json!([{"name": "users", "prefix": "user:"}]));
+    let both = json!([{"name": "users", "prefix": "user:"}, {"name": "more", "prefix": "us"}]);
+    assert_eq!(ix, both);
     let (_, sinks) = call(&server, Some("root"), "GET", "/_kv/_sink", "");
     assert_eq!(sinks[0]["name"], json!("ev"));
     // (the document without its hash goes, one that is no hash of the prefix stays)

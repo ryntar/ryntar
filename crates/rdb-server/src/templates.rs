@@ -552,7 +552,7 @@ fn add_field(base: &mut Map<String, J>, name: &str, def: &J, depth: usize) {
         }
     }
     for (k, v) in o {
-        if k != "properties" || !v.is_object() {
+        if k != "properties" || !(v.is_object() || v.as_array().is_some_and(Vec::is_empty)) {
             new.insert(k.clone(), v.clone());
         }
     }
@@ -631,6 +631,12 @@ impl Layers {
         let legacy = self.legacy;
         for (k, v) in m {
             match (k.as_str(), all.get_mut(k), v) {
+                // (an empty list is no fields, as an empty object)
+                ("properties", slot, J::Array(none)) if none.is_empty() => {
+                    if slot.is_none() {
+                        all.insert(k.clone(), json!({}));
+                    }
+                }
                 ("properties", slot, J::Object(fields)) if !legacy => {
                     let mut now = match slot.map(J::take) {
                         Some(J::Object(p)) => p,
@@ -1159,7 +1165,12 @@ impl Templates {
     }
 
     /// `POST /_index_template/_simulate_index/{name}`: what an index of this name would get.
-    pub fn simulate_index(&self, index: &str) -> EsResult<J> {
+    /// `more`: a template that is looked at as if it was put.
+    pub fn simulate_index(&self, index: &str, more: Option<J>) -> EsResult<J> {
+        if let Some(body) = more {
+            let made = format!("simulate_index_template_{}", crate::util::uuid().to_lowercase());
+            return self.with(&made, body)?.simulate_index(index, None);
+        }
         match self.winner(index) {
             Some((name, t)) => self.simulated(name, t),
             None => Ok(json!({})),
@@ -1180,6 +1191,15 @@ impl Templates {
         };
         let made = format!("simulate_template_{}", crate::util::uuid().to_lowercase());
         let name = name.unwrap_or(&made);
+        let with = self.with(name, body)?;
+        match with.index.get(name) {
+            Some(t) => with.simulated(name, t),
+            None => Ok(json!({})),
+        }
+    }
+
+    /// These templates and one more.
+    fn with(&self, name: &str, body: J) -> EsResult<Templates> {
         let mut with = Templates {
             index: self.index.clone(),
             component: self.component.clone(),
@@ -1187,10 +1207,7 @@ impl Templates {
         };
         with.check(Kind::Index, name, &body)?;
         with.put(Kind::Index, name, body, false)?;
-        match with.index.get(name) {
-            Some(t) => with.simulated(name, t),
-            None => Ok(json!({})),
-        }
+        Ok(with)
     }
 
     fn simulated(&self, name: &str, t: &J) -> EsResult<J> {
@@ -1438,7 +1455,7 @@ mod tests {
         );
         assert_eq!(t.delete(Kind::Legacy, "a*").unwrap_err().status, 404);
         t.delete(Kind::Legacy, "*").unwrap();
-        let sim = t.simulate_index("logs-app-7").unwrap();
+        let sim = t.simulate_index("logs-app-7", None).unwrap();
         assert_eq!(sim["template"]["settings"]["index"]["number_of_shards"], json!("1"));
         assert_eq!(sim["overlapping"][0]["name"], json!("logs"));
         t.delete(Kind::Index, "logs*").unwrap();

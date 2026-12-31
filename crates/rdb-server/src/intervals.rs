@@ -340,7 +340,21 @@ fn of_text(an: &Analyzer, text: &str, slop: u32, in_order: bool) -> EsResult<Sou
 fn of_rule(q: &SpanQ, ctx: &ShardCtx<'_>, f: &crate::mapping::FieldDef, made: &mut usize) -> EsResult<Source> {
     let mut all = |v: &[SpanQ]| -> EsResult<Vec<Source>> { v.iter().map(|c| of_rule(c, ctx, f, made)).collect() };
     let source = match q {
-        SpanQ::Multi { matcher } => Source::Multi(matcher.clone()),
+        SpanQ::Multi {
+            matcher,
+            analyzer: None,
+        } => Source::Multi(matcher.clone()),
+        SpanQ::Multi {
+            matcher,
+            analyzer: Some(by),
+        } => {
+            let an = ctx.search_analyzer(f, by.as_deref())?;
+            let of = matcher.source().analyzed(&mut |t| Ok(an.terms(t)))?;
+            Source::Multi(match of == *matcher.source() {
+                true => matcher.clone(),
+                false => Arc::new(of.matcher()?),
+            })
+        }
         SpanQ::Text {
             text,
             analyzer,

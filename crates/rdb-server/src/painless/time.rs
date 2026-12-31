@@ -617,7 +617,8 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
     if let Some(p) = pattern {
         let items = crate::datefmt::parts(p).map_err(|e| thrown("illegal_argument_exception", e))?;
         let m = crate::datefmt::parse(&items, s, crate::datefmt::Widths::Exact, 1970).ok_or_else(|| bad(0))?;
-        let w = Wall(m.local.div_euclid(1000), (m.local.rem_euclid(1000) * 1_000_000) as u32);
+        let nanos = m.local.rem_euclid(1000) * 1_000_000 + i64::from(m.rest);
+        let w = Wall(m.local.div_euclid(1000), nanos as u32);
         return of(w, m.zone);
     }
     // (four digits, or up to ten after a sign, which a year of four has only if it is before the year 0)
@@ -765,6 +766,10 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
     }
     if let Some(r) = region {
         let (z, offset) = self::zone(r)?;
+        // (the offset tells the moment, the region only how it is shown)
+        if let Some(written) = zone {
+            return Ok(Time::Zoned(w.0 - written.offset_at(0) / 1000, w.1, z, offset));
+        }
         return Ok(Time::Zoned(0, 0, z, offset).moved(w));
     }
     of(w, zone)
@@ -786,6 +791,23 @@ pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
 fn utc(z: &Zone, local: i64) -> i64 {
     let near = local.clamp(-FAR, FAR);
     local - (near - z.to_utc(near * 1000).div_euclid(1000))
+}
+
+/// As [`utc`]: of a time that is there twice the one with this offset (in milliseconds).
+fn utc_near(z: &Zone, local: i64, offset: i64) -> i64 {
+    match (-FAR..=FAR).contains(&local) {
+        true => z.to_utc_near(local * 1000, offset).div_euclid(1000),
+        false => utc(z, local),
+    }
+}
+
+/// The later one of a time that is there twice.
+fn utc_later(z: &Zone, local: i64) -> i64 {
+    let first = utc(z, local);
+    // (the clocks go back by hours at most)
+    let after = z.offset_at(first.saturating_add(DAY / 4).saturating_mul(1000));
+    let later = utc_near(z, local, after);
+    first.max(later)
 }
 
 /// The seconds that are a `long` as milliseconds.
@@ -1018,7 +1040,18 @@ impl Time {
                 let (Some((z, o)), Some(w)) = (z, l.wall()) else {
                     return Ok(None);
                 };
-                at(w, &z, o)
+                let wanted = match a {
+                    [_, V::Time(of), V::Time(by)] => match (name, &**of, &**by) {
+                        ("ofLocal", _, Time::Zone(by, _)) => Some(by.offset_at(0)),
+                        ("ofStrict", Time::Zone(by, true), _) => Some(by.offset_at(0)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match wanted {
+                    Some(by) => Time::Zoned(utc_near(&z, w.0, by), w.1, z, o),
+                    None => at(w, &z, o),
+                }
             }
             ("ZonedDateTime" | "LocalDateTime" | "OffsetDateTime", "ofInstant", [V::Time(t), .., V::Time(z)]) => {
                 let (Time::Zone(z, o), Some(w)) = (
@@ -1303,7 +1336,11 @@ impl Time {
     /// The same kind of value with another wall clock.
     fn moved(&self, w: Wall) -> Time {
         match self {
-            Time::Zoned(_, _, z, o) => Time::Zoned(utc(z, w.0), w.1, z.clone(), *o),
+            // (a time that is there twice stays on its side of the change of the clocks)
+            Time::Zoned(s, _, z, o) => {
+                let offset = z.offset_at(s.saturating_mul(1000));
+                Time::Zoned(utc_near(z, w.0, offset), w.1, z.clone(), *o)
+            }
             Time::Offset(_, _, o) => Time::Offset(w.0 - o / 1000, w.1, *o),
             Time::Date(_) => Time::Date(w.day()),
             Time::Clock(_) => Time::Clock(w.in_day() * NANOS + w.1 as i64),
@@ -1509,7 +1546,11 @@ impl Time {
         if ms.div_euclid(1000).abs() > FAR {
             return Err(EsError::unsupported("a year so far away by a pattern"));
         }
-        Ok(V::str(crate::datefmt::print(&items, ms, &zone)))
+        let rest = match (self, self.wall()) {
+            (Time::Offset(_, n, _) | Time::Zoned(_, n, ..), _) => n % 1_000_000,
+            (_, w) => w.map_or(0, |w| w.1 % 1_000_000),
+        };
+        Ok(V::str(crate::datefmt::print_nanos(&items, ms, rest, &zone)))
     }
 
     /// The formats of ISO 8601 by their names.
@@ -2342,8 +2383,15 @@ impl Time {
                 Zone::Fixed(z.offset_at(s.saturating_mul(1000))),
                 true,
             )),
-            (Time::Zoned(..), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
-                Ok(Some(V::Time(self.clone())))
+            (Time::Zoned(_, n, z, o), "withEarlierOffsetAtOverlap" | "withLaterOffsetAtOverlap", []) => {
+                let Some(w) = self.wall() else {
+                    return Ok(None);
+                };
+                let s = match name {
+                    "withLaterOffsetAtOverlap" => utc_later(z, w.0),
+                    _ => utc(z, w.0),
+                };
+                time(Time::Zoned(s, *n, z.clone(), *o))
             }
             (Time::Instant(s, n), "atOffset", [V::Time(z)]) => match &**z {
                 Time::Zone(z, _) => time(Time::Offset(*s, *n, z.offset_at(0))),
@@ -2512,8 +2560,10 @@ fn named(name: &str, style: &Time, locale: &Time) -> V {
 /// `ChronoUnit.between`.
 fn between(name: &str, a: &Time, b: &Time) -> EsResult<i64> {
     let (len, part) = unit(name)?;
+    // (the second is taken as what the first is: an instant, or what a clock shows)
+    let instants = matches!(a, Time::Zoned(..) | Time::Instant(..) | Time::Offset(..));
     let point = |t: &Time| match t {
-        Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Local(s, n) => Some((*s, *n)),
+        Time::Zoned(s, n, ..) | Time::Instant(s, n) | Time::Offset(s, n, _) if instants => Some((*s, *n)),
         t => t.wall().map(|w| (w.0, w.1)),
     };
     let (Some(x), Some(y)) = (point(a), point(b)) else {
@@ -2528,7 +2578,12 @@ fn between(name: &str, a: &Time, b: &Time) -> EsResult<i64> {
         let (Some(p), Some(q)) = (
             a.wall().or(Some(Wall(x.0, x.1))),
             match (a, b) {
-                (Time::Zoned(_, _, z, _), _) => Some(b.at(z).0),
+                (Time::Zoned(_, _, z, _), Time::Zoned(..) | Time::Instant(..)) => Some(b.at(z).0),
+                (Time::Zoned(_, _, z, _), _) => {
+                    let off = z.offset_at(y.0.saturating_mul(1000));
+                    Some(Wall(y.0 + off / 1000, y.1))
+                }
+                (Time::Offset(_, _, o), _) => Some(Wall(y.0 + o / 1000, y.1)),
                 _ => b.wall().or(Some(Wall(y.0, y.1))),
             },
         ) else {

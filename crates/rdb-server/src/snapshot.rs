@@ -2247,13 +2247,22 @@ fn finish(srv: &Server, st: &Store, def: &J, run: &Running, claim: Claim, taken:
         // (before the copy: without the keys there will be no snapshot)
         crate::kvglue::wait_shards(n)?;
     }
-    let mut done = upload(srv, st, def, run, &claim, taken.copies, doc)?;
+    // (the keys first: until they are written, what is changed or deleted meanwhile stays in memory)
+    let mut keys = None;
+    if let (Some(d), Some(kv), true) = (taken.kv, srv.kv.get(), doc["global"].is_object()) {
+        let blob = repo::kv_name(&run.uuid, 0);
+        let (n, len, crc) = put_kv(st, kv, &blob, &d)?;
+        keys = Some(json!({"blob": blob, "keys": n, "size_in_bytes": len, "crc32": crc}));
+    }
+    let done = upload(srv, st, def, run, &claim, taken.copies, doc);
+    if let (Err(_), Some(k)) = (&done, &keys) {
+        let _ = st.delete(k["blob"].as_str().unwrap_or_default());
+    }
+    let mut done = done?;
     let info = &mut done.head;
     if info["global"].is_object() {
-        if let (Some(d), Some(kv)) = (&taken.kv, srv.kv.get()) {
-            let blob = repo::kv_name(&run.uuid, 0);
-            let (keys, len, crc) = put_kv(st, kv, &blob, d)?;
-            info["global"]["kv"] = json!({"blob": blob, "keys": keys, "size_in_bytes": len, "crc32": crc});
+        if let Some(k) = keys {
+            info["global"]["kv"] = k;
         }
         if let Some(n) = srv.node.get() {
             let kv = crate::kvglue::dump_shards(n, st, &run.uuid, run.partial)?;
@@ -2365,7 +2374,10 @@ fn collect_now(srv: &Server, rname: &str, st: &Store) {
             locked(&srv.snaps.uncollected).insert(rname.into());
         }
         Ok(_) => {}
-        Err(e) => warn("collecting unused snapshot files failed", &e),
+        Err(e) => {
+            locked(&srv.snaps.uncollected).insert(rname.into());
+            warn("collecting unused snapshot files failed", &e)
+        }
     }
 }
 

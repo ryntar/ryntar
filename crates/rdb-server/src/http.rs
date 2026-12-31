@@ -1786,6 +1786,10 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             linger(&mut r);
             return;
         }
+        // (one probe is all it is for: a client that sends them for ever would keep it from the nodes)
+        if spare && !req.path.starts_with("/_internal/") {
+            keep_alive = false;
+        }
         let waits = !counted && Gate::waits(&req) && !Gate::vital(&req);
         let place = waits.then(|| gate.wait());
         let refused = gate.slow_door.get().filter(|_| counted).and_then(|door| door(&req));

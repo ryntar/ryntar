@@ -1085,7 +1085,9 @@ fn values_of_queries_are_read_exactly_and_by_the_type_of_the_field() {
                 &["1"],
             ),
             (json!({"term": {"h": 0.1}}), &["1"]),
-            (json!({"range": {"h": {"lt": 0.1}}}), &["1"]),
+            (json!({"range": {"h": {"lt": 0.1}}}), &[]),
+            (json!({"range": {"h": {"gte": 0.1, "lt": 0.3}}}), &["1"]),
+            (json!({"range": {"h": {"gt": 0.1, "lte": 0.3}}}), &["2"]),
             (json!({"range": {"f": {"gte": "NaN"}}}), &[]),
             // integers past 2^53
             (json!({"term": {"l": "9007199254740993"}}), &["1"]),

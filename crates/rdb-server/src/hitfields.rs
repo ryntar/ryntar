@@ -205,6 +205,8 @@ impl DocView for RowDoc<'_> {
 pub struct FieldReq {
     pub pattern: String,
     pub format: Option<String>,
+    /// also what the source has at such paths without a field for it (`include_unmapped`)
+    pub unmapped: bool,
 }
 
 /// `["a", {"field": "b*", "format": "epoch_millis"}]`
@@ -214,15 +216,33 @@ pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
             J::String(s) => Ok(FieldReq {
                 pattern: s.clone(),
                 format: None,
+                unmapped: false,
             }),
-            J::Object(o) => Ok(FieldReq {
-                pattern: o
-                    .get("field")
-                    .and_then(|f| f.as_str())
-                    .ok_or_else(|| EsError::parsing(format!("[{name}] requires [field]")))?
-                    .to_string(),
-                format: o.get("format").and_then(|f| f.as_str()).map(String::from),
-            }),
+            J::Object(o) => {
+                if let Some(k) = o
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "field" | "format" | "include_unmapped"))
+                {
+                    return Err(EsError::x_content(format!("[{name}] unknown field [{k}]")).at_key(k));
+                }
+                let format = match o.get("format") {
+                    None | Some(J::Null) => None,
+                    Some(J::String(f)) => Some(f.clone()),
+                    Some(_) => {
+                        let why = format!("[{name}] format doesn't support values that are no text");
+                        return Err(EsError::x_content(why).at_value("format"));
+                    }
+                };
+                Ok(FieldReq {
+                    pattern: o
+                        .get("field")
+                        .and_then(|f| f.as_str())
+                        .ok_or_else(|| EsError::parsing(format!("[{name}] requires [field]")))?
+                        .to_string(),
+                    format,
+                    unmapped: crate::snapshot::body_bool(x, "include_unmapped", false)?,
+                })
+            }
             _ => Err(EsError::parsing(format!("[{name}] malformed"))),
         }
     };
@@ -230,16 +250,17 @@ pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
         J::Array(a) => {
             let mut out: Vec<FieldReq> = Vec::with_capacity(a.len());
             // (the last format of each name: one that repeats it changes nothing. A pattern may name any of them)
-            let mut last: std::collections::HashMap<String, Option<String>> = Default::default();
+            let mut last: std::collections::HashMap<String, (Option<String>, bool)> = Default::default();
             for x in a {
                 let r = one(x)?;
-                if last.get(&r.pattern) == Some(&r.format) {
+                let how = (r.format.clone(), r.unmapped);
+                if last.get(&r.pattern) == Some(&how) {
                     continue;
                 }
                 if r.pattern.contains('*') {
                     last.clear();
                 }
-                last.insert(r.pattern.clone(), r.format.clone());
+                last.insert(r.pattern.clone(), how);
                 out.push(r);
             }
             Ok(out)
@@ -308,6 +329,37 @@ fn leaves<'a>(v: &'a J, out: &mut Vec<&'a J>) {
         J::Array(a) => a.iter().for_each(|x| leaves(x, out)),
         J::Null => {}
         x => out.push(x),
+    }
+}
+
+/// The values of `v`, which is at `at`, whose paths fit the pattern and are those of no field, nor in a nested object.
+fn unmapped(mapping: &Mapping, v: &J, pattern: &str, at: &mut String, out: &mut Map<String, J>) {
+    crate::util::in_time();
+    match v {
+        J::Object(o) => {
+            for (k, v) in o {
+                let up = at.len();
+                if up > 0 {
+                    at.push('.');
+                }
+                at.push_str(k);
+                let known =
+                    mapping.get(at).is_some() || mapping.is_binary(at) || mapping.nested.contains_key(at.as_str());
+                if !known {
+                    unmapped(mapping, v, pattern, at, out);
+                }
+                at.truncate(up);
+            }
+        }
+        J::Array(a) => a.iter().for_each(|v| unmapped(mapping, v, pattern, at, out)),
+        J::Null => {}
+        v => {
+            if crate::util::named(pattern, at) {
+                if let J::Array(all) = out.entry(at.clone()).or_insert_with(|| J::Array(Vec::new())) {
+                    all.push(v.clone());
+                }
+            }
+        }
     }
 }
 
@@ -431,6 +483,9 @@ pub fn source_fields_at(
         }
         if scope.is_none() {
             crate::present::kept(mapping, src, &r.pattern, doc_values, out)?;
+            if r.unmapped && !doc_values {
+                unmapped(mapping, src, &r.pattern, &mut String::new(), out);
+            }
         }
     }
     if !grouped.is_empty() {
@@ -682,7 +737,11 @@ impl<'c, 'a> Explainer<'c, 'a> {
         Ok(match q {
             Q::MatchAll(_) => node(score, "*:*", vec![]),
             Q::Bool {
-                must, filter, should, ..
+                must,
+                filter,
+                should,
+                boost,
+                ..
             } => {
                 let mut details = Vec::new();
                 for c in must.iter().chain(should) {
@@ -697,7 +756,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                         vec![node(0.0, "# clause", vec![]), node(1.0, describe(c), vec![])],
                     ));
                 }
-                if details.len() == 1 && filter.is_empty() {
+                if details.len() == 1 && filter.is_empty() && *boost == 1.0 {
                     return Ok(details.remove(0));
                 }
                 node(score, "sum of:", details)
@@ -721,6 +780,9 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 Some(g) => return self.explain(&g, st, row),
                 None => node(score, describe(q), vec![]),
             },
+            Q::Match { fuzz, .. } if !matches!(fuzz, crate::query::Fuzz::None | crate::query::Fuzz::Fixed(0)) => {
+                node(score, describe(q), vec![])
+            }
             Q::Match {
                 field, boost, analyzer, ..
             } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
@@ -974,6 +1036,7 @@ mod tests {
         let reqs = [FieldReq {
             pattern: "n".into(),
             format: None,
+            unmapped: false,
         }];
         let mut out = Map::new();
         source_fields(&mapping, &src, &reqs, false, &mut out, &mut Map::new()).unwrap();
@@ -1004,6 +1067,7 @@ mod tests {
         let all = [FieldReq {
             pattern: "*".into(),
             format: None,
+            unmapped: false,
         }];
         let mut out = Map::new();
         source_fields(&mapping, &src, &all, false, &mut out, &mut Map::new()).unwrap();
@@ -1020,18 +1084,22 @@ mod tests {
             FieldReq {
                 pattern: "k".into(),
                 format: None,
+                unmapped: false,
             },
             FieldReq {
                 pattern: "n".into(),
                 format: None,
+                unmapped: false,
             },
             FieldReq {
                 pattern: "d".into(),
                 format: Some("epoch_millis".into()),
+                unmapped: false,
             },
             FieldReq {
                 pattern: "t*".into(),
                 format: None,
+                unmapped: false,
             },
         ];
         let mut out = Map::new();
@@ -1043,6 +1111,7 @@ mod tests {
         let text = [FieldReq {
             pattern: "t".into(),
             format: None,
+            unmapped: false,
         }];
         assert!(source_fields(&mapping, &src, &text, true, &mut Map::new(), &mut Map::new()).is_err());
     }

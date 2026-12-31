@@ -21,6 +21,8 @@ pub enum SpanQ {
     /// every term of the field a pattern matches (`span_multi`, intervals `prefix` / `wildcard` / `regexp`)
     Multi {
         matcher: Arc<TermMatcher>,
+        /// of a rule of `intervals`: the pattern goes through the analyzer, that of the name or of the field
+        analyzer: Option<Option<String>>,
     },
     /// text analyzed with the field's search analyzer (intervals `match`): its terms as a `Near`
     Text {
@@ -308,6 +310,7 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
                 field.clone(),
                 SpanQ::Multi {
                     matcher: Arc::new(matcher),
+                    analyzer: None,
                 },
             ))
         }
@@ -332,15 +335,10 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         return Err(EsError::unsupported("intervals [use_field]"));
     }
     // max_gaps: -1 (the default) — any distance
-    let gaps = match p.get("max_gaps").and_then(|x| x.as_i64()) {
-        None | Some(-1) => UNBOUNDED,
-        Some(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
-        Some(n) if n > 0 => {
-            return Err(bad(format!(
-                "[intervals] [max_gaps] is out of the range of an integer: [{n}]"
-            )));
-        }
-        Some(n) => {
+    let gaps = match crate::query::int_option("intervals", p, "max_gaps", -1)? {
+        -1 => UNBOUNDED,
+        n if n >= 0 => n as u32,
+        n => {
             return Err(EsError::illegal(format!(
                 "[max_gaps] must be -1 or a positive number, got [{n}]"
             )))
@@ -356,12 +354,15 @@ fn parse_rule(rule: &J) -> EsResult<SpanQ> {
         },
         "prefix" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::prefix(&text("prefix")?, false)),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "wildcard" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::wildcard(&text("pattern")?, false)),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "regexp" => SpanQ::Multi {
             matcher: Arc::new(TermMatcher::regexp(&text("pattern")?, false)?),
+            analyzer: Some(p.get("analyzer").and_then(|x| x.as_str()).map(String::from)),
         },
         "all_of" | "any_of" => {
             let parts: Vec<SpanQ> = p
@@ -536,7 +537,7 @@ fn bind<'a>(q: &SpanQ, tf: &'a TextField, of_index: &Dicts<'_>, terms: &mut Vec<
                 None => Node::Empty,
             }
         }
-        SpanQ::Multi { matcher } => {
+        SpanQ::Multi { matcher, .. } => {
             crate::memgov::check_search("span_multi")?;
             let mut lists = Vec::new();
             let dict = tf.terms()?;
@@ -903,7 +904,13 @@ pub(crate) fn wanted(
 ) -> EsResult<()> {
     match q {
         SpanQ::Term { term } => out.push(Wanted::Is(term.clone())),
-        SpanQ::Multi { matcher } => out.push(Wanted::Fits(matcher.clone())),
+        SpanQ::Multi { matcher, analyzer } => out.push(Wanted::Fits(match analyzer {
+            None => matcher.clone(),
+            Some(by) => {
+                let of = matcher.source().analyzed(&mut |t| analyze(t, by.as_deref()))?;
+                Arc::new(of.matcher()?)
+            }
+        })),
         SpanQ::Text { text, analyzer, .. } => {
             out.extend(analyze(text, analyzer.as_deref())?.into_iter().map(Wanted::Is))
         }

@@ -31,6 +31,7 @@ pub fn accept(kv: Arc<Kv>, l: TcpListener) {
                     let _ = std::io::Write::write_all(&mut &s, why);
                 };
                 if n >= kv.cfg.maxclients {
+                    kv.stats.turned_away.fetch_add(1, Ordering::Relaxed);
                     refuse(b"-ERR max number of clients reached\r\n");
                     continue;
                 }
@@ -384,6 +385,7 @@ impl Session {
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(250)));
         let mut out = Vec::new();
         let mut reader = resp::Reader::default();
+        let began = Instant::now();
         loop {
             let mut at = 0;
             loop {
@@ -457,6 +459,9 @@ impl Session {
                 tmp = vec![0; BUFFER];
             }
             (self.buffers, self.outs) = (buf.capacity() + tmp.len(), out.capacity());
+            if self.too_long_unknown(began) {
+                return;
+            }
             let got = {
                 let _waits = self.waits(reader.held());
                 self.sock.read(&mut tmp)
@@ -698,6 +703,9 @@ impl Session {
         } else {
             let all = crate::proxy::primaries(&v);
             match name {
+                "flushall" | "flushdb" | "dbsize" | "keys" if !crate::proxy::whole(&v) => {
+                    crate::proxy::err(crate::proxy::NOT_WHOLE)
+                }
                 "flushall" | "flushdb" => self.broadcast(&all, argv),
                 "dbsize" => {
                     let mut n = 0i64;
@@ -1342,6 +1350,14 @@ impl Session {
                 _ => false,
             };
             if !allowed {
+                if name == "exec" && self.multi.is_some() {
+                    // (the transaction ends with it, as it does in Redis)
+                    self.drop_multi();
+                    self.multi_err = false;
+                    let why = "EXECABORT Transaction discarded because of: BUSY Redis is busy running a script.";
+                    self.reply(out, &Reply::err(why));
+                    return Flow::Go;
+                }
                 if self.multi.is_some() {
                     self.multi_err = true;
                 }
@@ -1432,7 +1448,8 @@ impl Session {
                 return Flow::Go;
             }
             "ryntar.publish" if argv.len() == 3 => {
-                let r = self.kv.ps.publish(&argv[1], &argv[2]);
+                let r = self.kv.not_of_sentinel(&argv[1]);
+                let r = r.and_then(|_| self.kv.ps.publish(&argv[1], &argv[2]));
                 self.reply(out, &r.map_or_else(|e| e, Reply::Int));
                 return Flow::Go;
             }
@@ -1756,6 +1773,16 @@ impl Session {
             Ok(_) => has_ended(&self.sock),
             Err(e) => e.kind() != ErrorKind::WouldBlock,
         }
+    }
+
+    /// Whether the client has had its time to say who it is: places are few, and those who need none could take them all.
+    fn too_long_unknown(&self, since: Instant) -> bool {
+        let since = since.elapsed();
+        if self.authed || since < Duration::from_secs(3) {
+            return false;
+        }
+        let open = self.kv.clients.lock().unwrap_or_else(|p| p.into_inner()).len();
+        since > Duration::from_secs(30) || open >= self.kv.cfg.maxclients.div_ceil(4) * 3
     }
 
     /// Why a user who may only read cannot run a command: it writes, or changes the server or other clients.
@@ -2199,7 +2226,16 @@ impl Session {
                     marks: self.from_proxy,
                     ..self.opts(false)
                 };
-                let r = self.kv.script(a, &o);
+                // (who may only read cannot end a script either, and one that runs holds up all others)
+                const READERS: Duration = Duration::from_secs(5);
+                let r = match self.read_only {
+                    true => {
+                        let end = Instant::now() + READERS;
+                        let end = crate::call_end().map_or(end, |e| e.min(end));
+                        crate::until(end, || self.kv.script(a, &o))
+                    }
+                    false => self.kv.script(a, &o),
+                };
                 self.seq = self.seq.max(r.seq);
                 r.reply
             }
@@ -2617,11 +2653,16 @@ impl Session {
                 .sum::<usize>();
         let line = |id: u64, c: &ClientInfo| {
             format!(
-                "id={id} addr={} laddr={} fd=0 name={} age={} idle=0 flags=N db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir=-1 resp={} lib-name={} lib-ver={}",
+                "id={id} addr={} laddr={} fd=0 name={} age={} idle=0 flags={} db={} sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir=-1 resp={} lib-name={} lib-ver={}",
                 c.addr,
                 c.laddr,
                 c.name,
                 crate::aof::now_secs().saturating_sub(c.created),
+                match c.kind() {
+                    "replica" => "S",
+                    "pubsub" => "P",
+                    _ => "N",
+                },
                 c.db,
                 if id == me { qbuf } else { 0 },
                 c.last_cmd.lock().unwrap_or_else(|p| p.into_inner()),
@@ -3097,7 +3138,10 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
     let used = kv.used_memory();
     let st = &kv.stats;
     let ld = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-    let clients = kv.clients.lock().unwrap_or_else(|p| p.into_inner()).len();
+    let (clients, subscribed) = {
+        let all = kv.clients.lock().unwrap_or_else(|p| p.into_inner());
+        (all.len(), all.values().filter(|c| c.pubsub).count())
+    };
     let keyspace = crate::dbs::counts(kv, held);
     let (keys, expires) = keyspace.iter().fold((0, 0), |(k, x), d| (k + d.1, x + d.2));
     let aof = kv.aof.as_ref();
@@ -3155,7 +3199,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                     (kv.blk.count.load(Ordering::Relaxed) + kv.ctl.paused.load(Ordering::Relaxed)).to_string(),
                 ),
                 ("tracking_clients".into(), kv.ctl.stats().3.to_string()),
-                ("pubsub_clients".into(), "0".into()),
+                ("pubsub_clients".into(), subscribed.to_string()),
                 ("total_blocking_keys".into(), kv.blk.key_counts().0.to_string()),
                 ("total_blocking_keys_on_nokey".into(), kv.blk.key_counts().1.to_string()),
             ],
@@ -3180,9 +3224,12 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
         (
             "Persistence",
             vec![
-                ("loading".into(), "0".into()),
+                ("loading".into(), (kv.loading().is_some() as u8).to_string()),
                 ("rdb_changes_since_last_save".into(), ld(&st.dirty).to_string()),
-                ("rdb_bgsave_in_progress".into(), "0".into()),
+                (
+                    "rdb_bgsave_in_progress".into(),
+                    (aof.is_some_and(|a| a.rewriting.load(Ordering::Relaxed)) as u8).to_string(),
+                ),
                 (
                     "rdb_last_save_time".into(),
                     aof.map(|a| a.last_save.load(Ordering::Relaxed))
@@ -3219,7 +3266,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                     "total_error_replies".into(),
                     errors.iter().map(|(_, n)| n).sum::<u64>().to_string(),
                 ),
-                ("rejected_connections".into(), "0".into()),
+                ("rejected_connections".into(), ld(&st.turned_away).to_string()),
                 ("expired_keys".into(), ld(&st.expired).to_string()),
                 ("evicted_keys".into(), ld(&st.evicted).to_string()),
                 ("tracking_total_keys".into(), kv.ctl.stats().0.to_string()),
@@ -3435,6 +3482,7 @@ fn change<'a>(kv: &'a Kv, name: &'static str, v: &str) -> Result<Change<'a>, &'s
             let also = match name {
                 "hll-sparse-max-bytes" => Some(put(&crate::cmd::hll::SPARSE_MAX, count()?)),
                 "min-replicas-to-write" => Some(put(&crate::MIN_TO_WRITE, count()?)),
+                "min-replicas-max-lag" => Some(put(&crate::MAX_LAG, count()?)),
                 _ => None,
             };
             let v = v.to_string();
@@ -3776,7 +3824,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
         },
         // (over HTTP nobody can go away: a minute at most)
         "wait" => wait(kv, a, Some(Duration::from_secs(60)), &crate::time_is_up),
-        "waitaof" => Reply::Array(vec![Reply::Int(kv.aof.is_some() as i64), Reply::Int(0)]),
+        "waitaof" => waitaof(kv, a, &crate::time_is_up),
         "slowlog" => {
             let sub = a.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             match sub.as_str() {
@@ -3823,6 +3871,38 @@ pub(crate) fn is_script_cmd(a: &[Bytes]) -> bool {
 }
 
 /// `WAIT numreplicas timeout`: at most `cap`, and only while the client is there.
+/// `WAITAOF numlocal numreplicas timeout`. What replicas have on their disks is not known: none is counted, nor waited for.
+fn waitaof(kv: &Kv, a: &[Bytes], gone: &dyn Fn() -> bool) -> Reply {
+    let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
+    if a.len() != 4 {
+        return Reply::err("ERR wrong number of arguments for 'waitaof' command");
+    }
+    let local = match (num(1), num(2), num(3)) {
+        (Some(l), _, _) if !(0..=1).contains(&l) => {
+            return Reply::err("ERR value is out of range, must be between 0 and 1")
+        }
+        (Some(l), Some(r), Some(t)) if r >= 0 && t >= 0 => (l, t as u64),
+        (_, _, Some(t)) if t < 0 => return Reply::err("ERR timeout is negative"),
+        _ => return Reply::err("ERR value is out of range, must be positive"),
+    };
+    let on_disk = match (&kv.aof, local) {
+        (None, (1, _)) => {
+            return Reply::err("ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.")
+        }
+        (None, _) => false,
+        // (only asked how it is)
+        (Some(aof), (0, _)) => aof.on_disk(Some(Instant::now()), gone),
+        (Some(aof), (_, t)) => {
+            // (over HTTP nobody can go away: a minute at most)
+            let most = Duration::from_millis(if t == 0 { 60_000 } else { t.min(60_000) });
+            aof.on_disk(Some(Instant::now() + most), &|| {
+                gone() || kv.stop.load(Ordering::Relaxed)
+            })
+        }
+    };
+    Reply::Array(vec![Reply::Int(on_disk as i64), Reply::Int(0)])
+}
+
 fn wait(kv: &Kv, a: &[Bytes], cap: Option<Duration>, gone: &dyn Fn() -> bool) -> Reply {
     let num = |i: usize| a.get(i).and_then(|x| std::str::from_utf8(x).ok()?.parse::<i64>().ok());
     let (n, t) = match (a.len(), num(1), num(2)) {

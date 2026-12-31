@@ -356,7 +356,10 @@ fn indices(srv: &Server) -> EsResult<Response> {
     let made = match kept() {
         Some(b) => b,
         None => {
-            let _turn = srv.dashboard.making.wait();
+            let _turn = srv.dashboard.making.wait_while(|| {
+                crate::util::in_time();
+                Ok::<(), EsError>(())
+            })?;
             match kept() {
                 Some(b) => b,
                 None => {

@@ -90,8 +90,15 @@ const MIN_PREFIX: usize = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
-    Text { weight: f64, nostem: bool },
-    Tag { sep: u8, case: bool },
+    Text {
+        weight: f64,
+        nostem: bool,
+    },
+    /// `sep`: as the definition gives it; without one the values of a hash are split at commas, those of JSON are whole
+    Tag {
+        sep: Option<u8>,
+        case: bool,
+    },
     Numeric,
     Geo,
 }
@@ -688,7 +695,7 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
                 nostem: false,
             }
         } else if eq(t, "tag") {
-            Kind::Tag { sep: b',', case: false }
+            Kind::Tag { sep: None, case: false }
         } else if eq(t, "numeric") {
             Kind::Numeric
         } else if eq(t, "geo") {
@@ -719,7 +726,7 @@ fn add_fields(ix: &mut Index, a: &[Bytes]) -> Result<(), Reply> {
                     if v.len() != 1 {
                         return Err(Reply::err("Tag separator must be a single character"));
                     }
-                    *sep = v[0];
+                    *sep = Some(v[0]);
                     i += 2;
                     continue;
                 }
@@ -986,10 +993,9 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                 // (a document may have a hundred thousand of them)
                 let mut seen: WordSet<String> = WordSet::default();
                 for s in &vals {
-                    let parts: Vec<&str> = if ix.json {
-                        vec![s.as_str()]
-                    } else {
-                        s.split(*sep as char).collect()
+                    let parts: Vec<&str> = match sep.or((!ix.json).then_some(b',')) {
+                        None => vec![s.as_str()],
+                        Some(sep) => s.split(sep as char).collect(),
                     };
                     for p in parts {
                         let p = p.trim();
@@ -1472,11 +1478,14 @@ enum Tok {
     Percent,
 }
 
-fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Reply> {
+/// The tokens of a query, in small letters, and by their places those that were written otherwise: a TAG field may be
+/// CASESENSITIVE.
+fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<(Vec<Tok>, HashMap<usize, String>), Reply> {
     const MAX: usize = 16 << 20;
     let mut told = 0;
     let b = q.as_bytes();
     let mut out = Vec::new();
+    let mut written = HashMap::new();
     let mut i = 0;
     let is_term = |c: u8| c >= 0x80 || c == b'_' || !(c.is_ascii_punctuation() || c.is_ascii_control() || c == b' ');
     let word = |i: &mut usize| -> String {
@@ -1494,9 +1503,12 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Rep
             w.push(c);
             *i += 1;
         }
-        String::from_utf8_lossy(&w).to_lowercase()
+        String::from_utf8_lossy(&w).into_owned()
     };
     while i < b.len() {
+        if out.len() > MAX_TOKENS {
+            return Err(Reply::err("The query is too complex"));
+        }
         let c = b[i];
         let anywhere = c == b'*' && b.get(i + 1) == Some(&b'$');
         if c == b'$' || anywhere {
@@ -1509,6 +1521,9 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Rep
                 }
                 let more = b.get(i) == Some(&b'*');
                 i += usize::from(more);
+                if more && !anywhere {
+                    written.insert(out.len(), v.to_string());
+                }
                 out.push(match (anywhere, more) {
                     (true, true) => Tok::Contains(v.to_lowercase()),
                     (true, false) => Tok::Suffix(v.to_lowercase()),
@@ -1621,7 +1636,7 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Rep
             b'*' => {
                 i += 1;
                 if i < b.len() && (is_term(b[i]) || b[i] == b'\\') {
-                    let w = word(&mut i);
+                    let w = word(&mut i).to_lowercase();
                     if i < b.len() && b[i] == b'*' {
                         i += 1;
                         out.push(Tok::Contains(w));
@@ -1639,6 +1654,11 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Rep
                     i += 1;
                     continue;
                 }
+                let low = w.to_lowercase();
+                if low != w {
+                    written.insert(out.len(), w);
+                }
+                let w = low;
                 if i < b.len() && b[i] == b'*' {
                     i += 1;
                     out.push(Tok::Prefix(w));
@@ -1653,11 +1673,12 @@ fn lex(q: &str, stop: &HashSet<String>, params: &Params) -> Result<Vec<Tok>, Rep
         }
         i += 1;
     }
-    Ok(out)
+    Ok((out, written))
 }
 
 struct Parser<'a> {
     t: Vec<Tok>,
+    written: HashMap<usize, String>,
     i: usize,
     ix: &'a Index,
     /// how deep the nodes are nested here: reading, evaluating and dropping them recurse
@@ -1982,6 +2003,7 @@ impl Parser<'_> {
             cur.clear();
         };
         loop {
+            let written = self.written.get(&self.i).filter(|_| case).cloned();
             match self.peek().cloned() {
                 Some(Tok::Rb) => {
                     self.i += 1;
@@ -1994,16 +2016,16 @@ impl Parser<'_> {
                     prefix = false;
                 }
                 Some(Tok::Term(t)) | Some(Tok::Num(t)) | Some(Tok::Param(t, _)) => {
-                    cur.push(t);
+                    cur.push(written.unwrap_or(t));
                     self.i += 1;
                 }
                 Some(Tok::Prefix(t)) => {
-                    cur.push(t);
+                    cur.push(written.unwrap_or(t));
                     prefix = true;
                     self.i += 1;
                 }
                 Some(Tok::Stop(t)) => {
-                    cur.push(t);
+                    cur.push(written.unwrap_or(t));
                     self.i += 1;
                 }
                 _ => return Err(self.err()),
@@ -2493,8 +2515,11 @@ fn parse_query(
     verbatim: bool,
     stop: bool,
 ) -> Result<Option<Node>, Reply> {
+    if q.len() > 16 << 20 {
+        return Err(Reply::err("The query is too long"));
+    }
     let none = HashSet::new();
-    let toks = lex(q, if stop { &ix.stopwords } else { &none }, &Params::new(params)?)?;
+    let (toks, written) = lex(q, if stop { &ix.stopwords } else { &none }, &Params::new(params)?)?;
     if toks.is_empty() {
         return Ok(None);
     }
@@ -2510,6 +2535,7 @@ fn parse_query(
     }
     let mut p = Parser {
         t: toks,
+        written,
         i: 0,
         ix,
         depth: 0,
@@ -2806,7 +2832,12 @@ fn cmp_num(a: f64, b: f64) -> std::cmp::Ordering {
 fn sort_value(d: &Doc, ix: &Index, fi: usize) -> Option<SortV> {
     let f = &ix.fields[fi];
     match f.kind {
-        Kind::Numeric => d.nums[fi].first().map(|x| SortV::N(*x)),
+        // (one that is not searched has its text only)
+        Kind::Numeric => match d.nums[fi].first() {
+            Some(x) => Some(*x),
+            None => d.text[fi].as_ref().and_then(|s| crate::num::parse_f64(s.as_bytes())),
+        }
+        .map(SortV::N),
         _ => d.text[fi]
             .as_ref()
             .map(|s| SortV::S(if f.unf { s.clone() } else { s.to_lowercase() })),
@@ -3392,7 +3423,7 @@ pub fn info(c: &mut Ctx, a: &[Bytes]) -> Reply {
             Kind::Tag { sep, case } => {
                 v.push(b("TAG"));
                 v.push(b("SEPARATOR"));
-                v.push(b(&(*sep as char).to_string()));
+                v.push(b(&(sep.unwrap_or(b',') as char).to_string()));
                 if *case {
                     v.push(b("CASESENSITIVE"));
                 }
@@ -3505,6 +3536,15 @@ impl AV {
         }
     }
 
+    /// What values have in common that are the same one: a number is told apart by more digits than are shown.
+    fn same(&self) -> Same {
+        match self {
+            AV::Nil => (0, 0, String::new()),
+            AV::N(x) => (1, (x + 0.0).to_bits(), String::new()),
+            v => (2, 0, v.key()),
+        }
+    }
+
     fn key(&self) -> String {
         match self {
             AV::S(s) => s.clone(),
@@ -3514,6 +3554,9 @@ impl AV {
         }
     }
 }
+
+/// See [`AV::same`].
+type Same = (u8, u64, String);
 
 /// `%.12g`, as RediSearch prints numbers of an aggregation.
 fn fmt_g12(x: f64) -> String {
@@ -3630,7 +3673,7 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
     Ok(match f.to_lowercase().as_str() {
         "count" => AV::N(rows.len() as f64),
         "count_distinct" | "count_distinctish" => {
-            let s: HashSet<String> = vals().filter(|v| *v != AV::Nil).map(|v| v.key()).collect();
+            let s: HashSet<_> = vals().filter(|v| *v != AV::Nil).map(|v| v.same()).collect();
             AV::N(s.len() as f64)
         }
         "sum" => AV::N(nums().iter().sum()),
@@ -3653,14 +3696,39 @@ fn reduce(f: &str, args: &[String], rows: &[Row]) -> Result<AV, Reply> {
             }
         }
         "tolist" => {
-            let mut seen: HashSet<(Option<u64>, String)> = HashSet::new();
-            let id = |v: &AV| match v {
-                AV::N(x) => (Some((x + 0.0).to_bits()), String::new()),
-                v => (None, v.key()),
-            };
-            AV::L(vals().filter(|v| *v != AV::Nil && seen.insert(id(v))).collect())
+            let mut seen = HashSet::new();
+            AV::L(vals().filter(|v| *v != AV::Nil && seen.insert(v.same())).collect())
         }
-        "first_value" => vals().find(|v| *v != AV::Nil).unwrap_or(AV::Nil),
+        "first_value" => {
+            let (by, desc) = match args.get(1..).unwrap_or_default() {
+                [] => return Ok(vals().find(|v| *v != AV::Nil).unwrap_or(AV::Nil)),
+                [w, by] if w.eq_ignore_ascii_case("by") => (by, false),
+                [w, by, o] if w.eq_ignore_ascii_case("by") && o.eq_ignore_ascii_case("asc") => (by, false),
+                [w, by, o] if w.eq_ignore_ascii_case("by") && o.eq_ignore_ascii_case("desc") => (by, true),
+                _ => {
+                    return Err(Reply::err(
+                        "Bad arguments for FIRST_VALUE: expected `BY @field [ASC|DESC]`",
+                    ))
+                }
+            };
+            let by = by.trim_start_matches('@');
+            let there: Vec<(&Row, &AV)> = rows
+                .iter()
+                .filter_map(|r| Some((r, r.get(by).filter(|v| **v != AV::Nil)?)))
+                .collect();
+            // (numbers or texts, as a column that is sorted by)
+            let numbers = there.iter().all(|(_, v)| v.num().is_some());
+            let before = |a: &AV, b: &AV| {
+                let o = match (a.num(), b.num()) {
+                    (Some(a), Some(b)) if numbers => cmp_num(a, b),
+                    _ => a.key().cmp(&b.key()),
+                };
+                (if desc { o.reverse() } else { o }).is_lt()
+            };
+            let first = there.into_iter().reduce(|a, b| if before(b.1, a.1) { b } else { a });
+            let row = first.map(|(r, _)| r).or(rows.first());
+            row.and_then(|r| r.get(&field)).cloned().unwrap_or(AV::Nil)
+        }
         _ => return Err(Reply::err(format!("No such reducer `{f}`"))),
     })
 }
@@ -3721,6 +3789,14 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let n = tryr!(count(i + 2));
                 let args: Vec<String> = a.get(i + 3..i + 3 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
                 i += 3 + n;
+                let most = match f.to_lowercase().as_str() {
+                    "count" => 0,
+                    "first_value" => 4,
+                    _ => 1,
+                };
+                if args.len() > most {
+                    return Reply::err(format!("Bad arguments for {}: too many of them", f.to_uppercase()));
+                }
                 let mut name = reducer_default_name(&f, &args);
                 if a.get(i).is_some_and(|x| eq(x, "as")) {
                     name = a.get(i + 1).map(|x| s(x)).unwrap_or_default();
@@ -3876,14 +3952,14 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         match st {
             Step::Group { by, reducers } => {
                 grouped = true;
-                let mut groups: indexmap::IndexMap<Vec<String>, (Vec<AV>, Vec<Row>)> = indexmap::IndexMap::new();
+                let mut groups: indexmap::IndexMap<Vec<Same>, (Vec<AV>, Vec<Row>)> = indexmap::IndexMap::new();
                 for r in rows.drain(..) {
                     tryr!(cost.step(4 * (1 + by.len())));
                     let vals: Vec<AV> = by.iter().map(|b| r.get(b).cloned().unwrap_or(AV::Nil)).collect();
                     // (twice: the values and the key made of them, held for each group)
                     let size = vals.iter().map(|v| 64 + 2 * v.held()).sum::<usize>();
                     tryr!(super::Room::new().take(size));
-                    let k: Vec<String> = vals.iter().map(AV::key).collect();
+                    let k: Vec<_> = vals.iter().map(AV::same).collect();
                     if !groups.contains_key(&k) {
                         tryr!(room.take(size));
                     }

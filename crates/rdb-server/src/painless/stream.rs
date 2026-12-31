@@ -326,10 +326,7 @@ pub fn method(run: &mut Run, o: &Shared<Obj>, name: &str, a: &[V]) -> EsResult<O
         "mapToLong" => return next(N::Long, From::Map(Box::new(s), f(), N::Long)),
         "mapToDouble" => return next(N::Double, From::Map(Box::new(s), f(), N::Double)),
         "mapToObj" => return next(N::Def, From::Map(Box::new(s), f(), N::Def)),
-        "boxed" => {
-            s.of = N::Def;
-            return next(N::Def, From::Skip(Box::new(s), 0));
-        }
+        "boxed" => return next(N::Def, From::Skip(Box::new(s), 0)),
         "asLongStream" => return next(N::Long, From::Conv(Box::new(s), Prim::Long)),
         "asDoubleStream" => return next(N::Double, From::Conv(Box::new(s), Prim::Double)),
         "filter" => return next(n, From::Filter(Box::new(s), f())),

@@ -598,10 +598,10 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
     } else {
         // (each may be ended for want of memory where the caller may: then the build is)
         use crate::memgov;
-        let ended = rdb_common::thread::scope(|s| {
+        let ended = {
             let all: Vec<_> = (0..threads)
                 .map(|_| {
-                    s.spawn(memgov::along(|| {
+                    memgov::along(|| {
                         let r = memgov::guarded(|| {
                             work();
                             Ok(())
@@ -611,16 +611,16 @@ pub fn build<S: Space>(space: &S, params: Params, threads: usize) -> Graph {
                             next.store(n, AtomicOrdering::Relaxed);
                         }
                         r
-                    }))
+                    })
                 })
                 .collect();
-            // (all of them are waited for)
-            let all: Vec<_> = all.into_iter().map(|t| t.join()).collect();
+            // (all of them are waited for; where there are no more threads, by those there are)
+            let all = rdb_common::thread::at_most(threads, all, |work| work());
             all.into_iter().find_map(|r| match r {
                 Ok(r) => r.err(),
                 Err(p) => std::panic::resume_unwind(p),
             })
-        });
+        };
         if let Some(e) = ended {
             memgov::raise(e);
         }

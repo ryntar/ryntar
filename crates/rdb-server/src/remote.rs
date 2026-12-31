@@ -423,6 +423,38 @@ enum Place {
     Scroll { id: Option<String> },
 }
 
+/// How many requests read from other clusters now, and how many may.
+static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MOST_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(32);
+
+/// Half of the requests the server takes at once may wait for other clusters: the rest of them is for its own work.
+pub(crate) fn limit_to(max_inflight: usize) {
+    MOST_READING.store((max_inflight / 2).max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+struct Reading;
+
+impl Reading {
+    fn start() -> EsResult<Reading> {
+        use std::sync::atomic::Ordering;
+        let reading = Reading;
+        if READING.fetch_add(1, Ordering::SeqCst) >= MOST_READING.load(Ordering::Relaxed) {
+            return Err(EsError::new(
+                429,
+                "es_rejected_execution_exception",
+                "too many requests read from other clusters",
+            ));
+        }
+        Ok(reading)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 impl Remote {
     /// For the list of tasks: nothing of the credentials.
     pub(crate) fn shown(&self) -> String {
@@ -432,6 +464,7 @@ impl Remote {
 
     /// Hands the documents of the source to `batch`, page by page, until it returns `false`.
     pub(crate) fn scan(&self, want: &Wanted, batch: impl FnMut(&[J]) -> EsResult<bool>) -> EsResult<()> {
+        let _one = Reading::start()?;
         Client::new(self)?.scan(want, batch)
     }
 }
@@ -487,6 +520,7 @@ impl<'r> Client<'r> {
             while std::time::Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100));
                 crate::search::check_time("the source could not be reached")?;
+                crate::util::in_time();
             }
         }
     }
@@ -514,7 +548,7 @@ impl<'r> Client<'r> {
     }
 
     fn open(&self, index: &str) -> EsResult<Place> {
-        let path = format!("/{}/_pit?keep_alive={KEEP_ALIVE}", crate::util::url_encode(index));
+        let path = format!("/{}/_pit?keep_alive={KEEP_ALIVE}", named(index)?);
         match self.call(Again::Yes, "POST", &path, None, 1 << 20) {
             Ok(b) => match self.json(&b)?["id"].as_str() {
                 Some(id) => Ok(Place::Pit {
@@ -556,7 +590,7 @@ impl<'r> Client<'r> {
             Place::Scroll { id: None } => {
                 body["sort"] = json!(["_doc"]);
                 body["track_total_hits"] = json!(true);
-                let index = crate::util::url_encode(index);
+                let index = named(index).map_err(|e| Failed::Status(400, e.reason))?;
                 (Again::Yes, format!("/{index}/_search?scroll={KEEP_ALIVE}&{whole}"))
             }
             // (one that was carried out has gone on to the next page)
@@ -612,6 +646,8 @@ impl<'r> Client<'r> {
         // (a page is there several times for a moment: as it came, its documents, what is written)
         let limit = (crate::memgov::sizes().bodies / 4).clamp(1 << 20, MOST);
         let (mut size, mut seen) = (want.size, 0u64);
+        // a smaller page is made larger again after so many that fitted; each that did not fit was read for nothing
+        let (mut fitted, mut patience) = (0, 4);
         loop {
             crate::memgov::check_search("<reindex>")?;
             crate::search::check_time("the documents from here on were not read")?;
@@ -622,6 +658,7 @@ impl<'r> Client<'r> {
                 // half of it may fit; a scroll that has begun cannot be asked again
                 Err(Failed::TooLarge) if ask > 1 && !matches!(from, Place::Scroll { id: Some(_) }) => {
                     size = ask / 2;
+                    (fitted, patience) = (0, (patience * 2).min(256));
                     continue;
                 }
                 // a source with points in time that cannot sort by the place of a document (7.10, 7.11)
@@ -665,6 +702,11 @@ impl<'r> Client<'r> {
                 return Ok(());
             }
             seen += page.hits.hits.len() as u64;
+            // (documents that are too large together may stand beside small ones)
+            fitted += 1;
+            if size < want.size && fitted >= patience && matches!(from, Place::Pit { .. }) {
+                (size, fitted) = ((2 * size).min(want.size), 0);
+            }
             let docs = page.hits.hits;
             let hits = crate::api::guarded_reading(|| {
                 docs.into_iter()
@@ -699,4 +741,19 @@ impl<'r> Client<'r> {
         }
         Ok(hit)
     }
+}
+
+/// The name of an index in the path of a request: nothing in it ends the path or makes another one of it.
+fn named(index: &str) -> EsResult<String> {
+    if index.split(',').any(|n| matches!(n, "" | "." | "..")) {
+        return Err(EsError::illegal(format!("invalid name of a remote index [{index}]")));
+    }
+    let mut out = String::with_capacity(index.len());
+    for b in index.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b',' | b'*' => out.push(b as char),
+            b => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    Ok(out)
 }

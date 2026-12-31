@@ -157,7 +157,7 @@ pub(super) struct Call {
 enum Ready {
     Nothing,
     Unit(time::Unit),
-    Regex(Option<regex::Regex>, String),
+    Regex(Option<crate::util::Groups>, String),
     Path(Vec<Segment>),
     /// the points `ROUND_TO` rounds to
     Points(Vec<V>),
@@ -830,7 +830,7 @@ fn find(name: &str) -> Option<&'static Fx> {
 // ---------------------------------------------------------------- what a call takes and gives
 
 /// An argument of a call: compiled, its type and where it stands.
-pub(super) type Arg = (E, Ty, Node);
+pub(super) type Arg<'n> = (E, Ty, &'n Node);
 
 pub(super) const ORDINALS: [&str; 5] = ["first ", "second ", "third ", "fourth ", "fifth "];
 
@@ -936,7 +936,7 @@ impl Ctx<'_> {
                     format!(
                         "third argument of [{}] must be a map expression, received [{}]",
                         self.text(n),
-                        self.text(&args[2].2)
+                        self.text(args[2].2)
                     ),
                 ));
             }
@@ -1024,7 +1024,7 @@ impl Ctx<'_> {
                         EsError::illegal(format!(
                             "Function [{}] has invalid interval [{}]. {why}",
                             self.text(n),
-                            self.text(&args[0].2)
+                            self.text(args[0].2)
                         ))
                     })?);
                 }
@@ -1081,7 +1081,7 @@ impl Ctx<'_> {
                 if let Some(V::S(s)) = literal(1) {
                     if !s.eq_ignore_ascii_case("asc") && !s.eq_ignore_ascii_case("desc") {
                         return Err(self.err(
-                            &args[1].2,
+                            args[1].2,
                             format!(
                                 "Invalid order value in [{}], expected one of [ASC, DESC] but got [{s}]",
                                 self.text(n)
@@ -1114,7 +1114,7 @@ impl Ctx<'_> {
 
     /// `CIDR_MATCH` of an address with all of these networks and addresses, told of as `at`.
     pub(super) fn in_networks(&self, at: &Node, ip: E, all: Vec<String>) -> E {
-        let arg = |e: E, t: Ty| (e, t, at.clone());
+        let arg = |e: E, t: Ty| (e, t, at);
         let args: Vec<Arg> = std::iter::once(arg(ip, Ip))
             .chain(all.into_iter().map(|s| arg(E::Lit(V::S(s)), Keyword)))
             .collect();
@@ -1261,7 +1261,7 @@ impl Ctx<'_> {
             return;
         }
         for a in args.iter_mut().filter(|a| number(a.1) && a.1 != to) {
-            a.0 = self.widened(&a.0, a.1, to, &a.2);
+            a.0 = self.widened(&a.0, a.1, to, a.2);
             a.1 = to;
         }
     }
@@ -1274,7 +1274,7 @@ impl Ctx<'_> {
             _ => return e.clone(),
         };
         match find(name) {
-            Some(f) if from != to => self.fold(self.made(f, n, &[(e.clone(), from, n.clone())], to, Ready::Nothing)),
+            Some(f) if from != to => self.fold(self.made(f, n, &[(e.clone(), from, n)], to, Ready::Nothing)),
             _ => e.clone(),
         }
     }
@@ -1323,7 +1323,7 @@ impl Ctx<'_> {
             return Err(self.err(n, "'field' must not be null in clamp()"));
         }
         if !ORDERED.contains(&first) {
-            return Err(self.type_err(n, "first ", &args[0].2, first, first.name()));
+            return Err(self.type_err(n, "first ", args[0].2, first, first.name()));
         }
         let number = |t: Ty| matches!(t, Integer | Long | Double | UnsignedLong);
         let mut ty = first.keyword();
@@ -1337,7 +1337,7 @@ impl Ctx<'_> {
             ty = wider(ty, *t);
         }
         for a in args.iter_mut().filter(|a| number(a.1) && number(ty)) {
-            a.0 = self.widened(&a.0, a.1, ty, &a.2);
+            a.0 = self.widened(&a.0, a.1, ty, a.2);
             a.1 = ty;
         }
         Ok((self.made(f, n, &args, ty, Ready::Nothing), ty))
@@ -1388,14 +1388,8 @@ impl Ctx<'_> {
             return Ok((E::Lit(V::Null), ty));
         }
         let e = match (t, ty) {
-            (Datetime, DateNanos) => self.made(
-                find("to_date_nanos").unwrap_or(f),
-                &a,
-                &[(e, t, a.clone())],
-                ty,
-                Ready::Nothing,
-            ),
-            _ => self.widened(&e, t, ty, &a),
+            (Datetime, DateNanos) => self.made(find("to_date_nanos").unwrap_or(f), a, &[(e, t, a)], ty, Ready::Nothing),
+            _ => self.widened(&e, t, ty, a),
         };
         Ok((self.made(f, n, &[(e, ty, a)], ty, Ready::Points(points)), ty))
     }
@@ -1433,7 +1427,7 @@ impl Ctx<'_> {
         let numeric = |t: Ty| matches!(t, Integer | Long | Double | UnsignedLong);
         let kinds = if field.instant() {
             if !whole && !by.span() {
-                return Err(self.type_err(n, "second ", &args[1].2, by, "integral, date_period or time_duration"));
+                return Err(self.type_err(n, "second ", args[1].2, by, "integral, date_period or time_duration"));
             }
             if whole || args.len() > 2 {
                 count(4)?;
@@ -1448,7 +1442,7 @@ impl Ctx<'_> {
             field
         } else if numeric(field) {
             if !numeric(by) {
-                return Err(self.type_err(n, "second ", &args[1].2, by, "numeric"));
+                return Err(self.type_err(n, "second ", args[1].2, by, "numeric"));
             }
             if by == Double {
                 count(2)?;
@@ -1462,7 +1456,7 @@ impl Ctx<'_> {
             }
             Double
         } else {
-            return Err(self.type_err(n, "first ", &args[0].2, field, "datetime or numeric"));
+            return Err(self.type_err(n, "first ", args[0].2, field, "datetime or numeric"));
         };
         let mut fixed = Vec::new();
         for (i, (e, t, a)) in args.iter().enumerate().skip(1) {
@@ -1503,7 +1497,7 @@ impl Ctx<'_> {
         } else {
             num(&fixed[0].0)
         };
-        let width = (E::Lit(V::D(by)), Double, args[1].2.clone());
+        let width = (E::Lit(V::D(by)), Double, args[1].2);
         let field = args.swap_remove(0);
         Ok((self.made(f, n, &[field, width], Double, Ready::Nothing), Double))
     }
@@ -1893,7 +1887,7 @@ fn not_a_number(s: &str) -> Thrown {
 }
 
 /// `Double.parseDouble`.
-pub(super) fn java_f64(s: &str) -> Option<f64> {
+pub(crate) fn java_f64(s: &str) -> Option<f64> {
     let t = s.trim_matches(|c: char| c <= ' ');
     let bare = t.trim_start_matches(['+', '-']);
     if matches!(bare, "NaN" | "Infinity") && t.len() - bare.len() <= 1 {
@@ -2182,14 +2176,84 @@ fn url_decode(s: &str) -> R {
     Ok(V::S(String::from_utf8_lossy(&out).into_owned()))
 }
 
+/// The flags of a Java pattern at a place.
+#[derive(Clone, Copy, Default)]
+struct Flags {
+    /// `i`: of ASCII letters alone without `u`
+    any_case: bool,
+    /// `s`: `.` is any character
+    any_dot: bool,
+    /// `m`
+    lines: bool,
+    /// `u`
+    unicode: bool,
+    /// `x`
+    comments: bool,
+}
+
+impl Flags {
+    /// Letters are written with both of their cases here, not folded by the `regex` crate (which knows no other folding
+    /// than that of Unicode).
+    fn ascii(&self) -> bool {
+        self.any_case && !self.unicode
+    }
+
+    /// The same for the `regex` crate, all of them.
+    fn shown(&self) -> String {
+        let (mut on, mut off) = (String::new(), String::new());
+        for (is, c) in [
+            (self.any_case && self.unicode, 'i'),
+            (self.lines, 'm'),
+            (self.comments, 'x'),
+        ] {
+            if is { &mut on } else { &mut off }.push(c);
+        }
+        match off.is_empty() {
+            true => on,
+            false => format!("{on}-{off}"),
+        }
+    }
+
+    fn literal(&self, c: char, out: &mut String) {
+        match self.ascii() && c.is_ascii_alphabetic() {
+            true => out.extend(['[', c.to_ascii_lowercase(), c.to_ascii_uppercase(), ']']),
+            false => out.push(c),
+        }
+    }
+}
+
+/// The classes that Java takes from POSIX: of ASCII, whatever Unicode has under the name.
+fn posix(name: &str, any_case: bool) -> Option<&'static str> {
+    Some(match name {
+        "Lower" | "Upper" if any_case => "A-Za-z",
+        "Lower" => "a-z",
+        "Upper" => "A-Z",
+        "ASCII" => "\\x00-\\x7F",
+        "Alpha" => "A-Za-z",
+        "Digit" => "0-9",
+        "Alnum" => "0-9A-Za-z",
+        "Punct" => "!-/:-@\\[-`\\{-\\~",
+        "Graph" => "!-\\~",
+        "Print" => " -\\~",
+        "Blank" => " \\t",
+        "Cntrl" => "\\x00-\\x1F\\x7F",
+        "XDigit" => "0-9A-Fa-f",
+        "Space" => " \\t\\n\\x0B\\f\\r",
+        _ => return None,
+    })
+}
+
 /// A pattern of Java as one of the `regex` crate. `None`: neither takes it. What only Java has is refused.
-fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
+fn java_regex(pattern: &str) -> EsResult<Option<crate::util::Groups>> {
     let no = |what: &str| unsupported(format!("{what} in the regular expression [{pattern}]"));
     let c: Vec<char> = pattern.chars().collect();
     let mut out = String::with_capacity(pattern.len() + 16);
     let (mut i, mut class) = (0, 0usize);
     // whether what stands before is a quantifier
     let mut counted = false;
+    let mut now = Flags::default();
+    // those of the groups around, which come back at their ends
+    let mut outer: Vec<Flags> = Vec::new();
     while i < c.len() {
         let quantified = std::mem::take(&mut counted);
         match c[i] {
@@ -2201,7 +2265,12 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                         let rest = &c[i + 1..];
                         let end = rest.windows(2).position(|w| w == ['\\', 'E']);
                         let n = end.unwrap_or(rest.len());
-                        out.push_str(&regex::escape(&rest[..n].iter().collect::<String>()));
+                        for ch in &rest[..n] {
+                            match now.ascii() && class == 0 {
+                                true if ch.is_ascii_alphabetic() => now.literal(*ch, &mut out),
+                                _ => out.push_str(&regex::escape(ch.encode_utf8(&mut [0; 4]))),
+                            }
+                        }
                         i += n + if end.is_some() { 2 } else { 0 };
                     }
                     'd' if class > 0 => out.push_str("0-9"),
@@ -2218,6 +2287,24 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                     'e' => out.push_str("\\x1B"),
                     '0'..='9' | 'k' | 'G' | 'R' | 'X' | 'h' | 'H' | 'v' | 'V' | 'N' | 'c' | 'Z' => {
                         return Err(no(&format!("[\\{e}] is not supported by this server")))
+                    }
+                    'x' | 'u' if now.ascii() => {
+                        return Err(no("a character by its number under [(?i)] is not supported"))
+                    }
+                    'p' | 'P' if c.get(i + 1) == Some(&'{') => {
+                        let Some(n) = c[i..].iter().position(|c| *c == '}') else {
+                            return Ok(None);
+                        };
+                        let name: String = c[i + 2..i + n].iter().collect();
+                        match posix(&name, now.any_case) {
+                            Some(of) => {
+                                let not = if e == 'P' { "^" } else { "" };
+                                // (a class within a class is one in both)
+                                out.push_str(&format!("[{not}{of}]"));
+                            }
+                            None => out.push_str(&format!("\\{e}{{{name}}}")),
+                        }
+                        i += n;
                     }
                     'A' | 'z' | 't' | 'n' | 'r' | 'f' | 'a' | 'x' | 'u' | 'p' | 'P' => out.extend(['\\', e]),
                     e if e.is_alphabetic() => return Ok(None),
@@ -2240,6 +2327,7 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                 return Err(no("an intersection of classes is not supported by this server"))
             }
             '-' | '~' if class > 0 && c.get(i + 1) == Some(&c[i]) => out.extend(['\\', c[i]]),
+            '.' if class == 0 && now.any_dot => out.push_str("(?s:.)"),
             '.' if class == 0 => out.push_str("[^\\n\\r\\x{85}\\x{2028}\\x{2029}]"),
             '(' if class == 0 && c.get(i + 1) == Some(&'?') => {
                 let look = c.get(i + 2);
@@ -2247,7 +2335,69 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                 if behind || matches!(look, Some('=' | '!' | '>')) {
                     return Err(no("a group that looks around is not supported by this server"));
                 }
+                if look == Some(&'<') {
+                    outer.push(now);
+                    // (the name is no text)
+                    let n = c[i..].iter().position(|c| *c == '>').map_or(c.len() - i, |n| n + 1);
+                    out.extend(&c[i..i + n]);
+                    i += n;
+                    continue;
+                }
+                let around = now;
+                let mut on = true;
+                i += 2;
+                loop {
+                    match c.get(i) {
+                        Some('-') if on => on = false,
+                        Some('i') => now.any_case = on,
+                        Some('s') => now.any_dot = on,
+                        Some('m') => now.lines = on,
+                        Some('u') => now.unicode = on,
+                        Some('x') => now.comments = on,
+                        Some('d' | 'U') => return Err(no("the flags [d] and [U] are not supported by this server")),
+                        Some(')') => break,
+                        Some(':') => {
+                            outer.push(around);
+                            break;
+                        }
+                        _ => return Ok(None),
+                    }
+                    i += 1;
+                }
+                out.push_str(&format!("(?{}{}", now.shown(), c[i]));
+            }
+            '(' if class == 0 => {
+                outer.push(now);
                 out.push('(');
+            }
+            ')' if class == 0 => {
+                now = outer.pop().unwrap_or(now);
+                out.push(')');
+            }
+            // (a range of a class, of which each letter has its other case)
+            lo if class > 0 && now.ascii() && lo.is_ascii_alphabetic() => {
+                let hi = match (c.get(i + 1), c.get(i + 2)) {
+                    (Some('-'), Some('\\' | '[')) => {
+                        return Err(no(
+                            "a range that ends with an escaped character under [(?i)] is not supported",
+                        ))
+                    }
+                    (Some('-'), Some(hi)) if *hi != ']' => {
+                        i += 2;
+                        *hi
+                    }
+                    _ => lo,
+                };
+                if hi < lo {
+                    return Ok(None);
+                }
+                out.push_str(&format!("{lo}-{}", regex::escape(&hi.to_string())));
+                for (from, to) in [('a', 'z'), ('A', 'Z')] {
+                    let (from, to) = (from.max(lo), to.min(hi));
+                    if from <= to {
+                        out.extend([(from as u8 ^ 0x20) as char, '-', (to as u8 ^ 0x20) as char]);
+                    }
+                }
             }
             q @ ('*' | '+' | '?' | '}') if class == 0 => {
                 if q == '+' && quantified {
@@ -2257,11 +2407,41 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                 // (`?` after a quantifier makes it lazy, and is none itself)
                 counted = !quantified || q != '?';
             }
+            ch if class == 0 => now.literal(ch, &mut out),
             ch => out.push(ch),
         }
         i += 1;
     }
-    Ok(regex::RegexBuilder::new(&out).size_limit(1 << 20).build().ok())
+    match crate::util::Groups::new(&out) {
+        Err(regex::Error::CompiledTooBig(_)) => Err(no("one that is too large")),
+        r => Ok(r.ok()),
+    }
+}
+
+/// Whether the pattern has the flag `m` somewhere.
+fn of_lines(pattern: &str) -> bool {
+    pattern.match_indices("(?").any(|(at, _)| {
+        let flags = pattern[at + 2..].split([')', ':', '-', '<']).next();
+        flags.is_some_and(|f| f.contains('m'))
+    })
+}
+
+/// Whether there is a `$` in the pattern that is no character of the text.
+fn ends_at_a_line(pattern: &str) -> bool {
+    let mut left = pattern;
+    let mut class = 0usize;
+    while let Some(c) = left.chars().next() {
+        left = &left[c.len_utf8()..];
+        match c {
+            '\\' if left.starts_with('Q') => left = left.split_once("\\E").map_or("", |x| x.1),
+            '\\' => left = left.chars().next().map_or("", |c| &left[c.len_utf8()..]),
+            '[' => class += 1,
+            ']' => class = class.saturating_sub(1),
+            '$' if class == 0 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn replace(c: &Call, a: &[V]) -> R {
@@ -2281,17 +2461,25 @@ fn replace(c: &Call, a: &[V]) -> R {
         ));
     };
     // (`$` also stands before the end of the last line there)
-    if pattern.contains('$') && s.ends_with(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+    if ends_at_a_line(pattern) && s.ends_with(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']) {
         crate::memgov::raise(unsupported(
             "[$] in a regular expression over a text that ends with a line",
         ));
     }
-    if !re.is_match(s) {
+    // (a line ends with more than `\\n` there, and none starts at the end of the text)
+    let ends = |c: char| matches!(c, '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    if (s.ends_with('\n') || s.contains(ends)) && of_lines(pattern) {
+        crate::memgov::raise(unsupported(
+            "[(?m)] in a regular expression over a text that ends with a line, or has other ends of lines than [\\n],",
+        ));
+    }
+    let found = re.get();
+    if !found.is_match(s) {
         return Ok(a[0].clone());
     }
     let mut out = String::with_capacity(s.len() + by.len() + 8);
     let mut last = 0;
-    for m in re.captures_iter(s) {
+    for m in crate::util::java_matches(s, |from| found.captures_at(s, from)) {
         let whole = m.get(0).map_or(0..0, |m| m.range());
         // (a search may look to the end of the text to find a short match)
         crate::util::paced(1 + (s.len() - last + by.len()) / 64);
@@ -2309,7 +2497,7 @@ fn replace(c: &Call, a: &[V]) -> R {
 }
 
 /// The replacement of one match, by `Matcher.appendReplacement`.
-fn expand(by: &str, m: &regex::Captures<'_>, re: &regex::Regex, out: &mut String) -> Result<(), Thrown> {
+fn expand(by: &str, m: &regex::Captures<'_>, re: &crate::util::Groups, out: &mut String) -> Result<(), Thrown> {
     let mut c = by.chars().peekable();
     while let Some(ch) = c.next() {
         match ch {
@@ -2330,7 +2518,7 @@ fn expand(by: &str, m: &regex::Captures<'_>, re: &regex::Regex, out: &mut String
                             }
                         }
                     }
-                    if !re.capture_names().flatten().any(|n| n == name) {
+                    if !re.has_group(&name) {
                         return Err(illegal(format!("No group with name {{{name}}}")));
                     }
                     out.push_str(m.name(&name).map_or("", |m| m.as_str()));

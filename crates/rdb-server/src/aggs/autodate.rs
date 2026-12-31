@@ -154,15 +154,59 @@ impl AutoDef {
         }
     }
 
-    pub fn instant(&self, local: i64) -> i64 {
-        match &self.zone {
-            Some(z) => z.to_utc(local),
-            None => local,
+    /// The zone, if it changes its clock. The keys of buckets are instants then: the clock shows an hour twice. Otherwise
+    /// they are times on the clock.
+    fn changing(&self) -> Option<&crate::tz::Zone> {
+        self.zone.as_ref().filter(|z| z.changes())
+    }
+
+    /// What the unit of a value is found by, see [`AutoRun`].
+    fn place(&self, v: i64) -> i64 {
+        match self.changing() {
+            Some(_) => v,
+            None => self.local(v),
+        }
+    }
+
+    /// The key of a value at the rounding `idx`.
+    fn key(&self, idx: usize, v: i64) -> i64 {
+        self.coarser(idx, self.place(v))
+    }
+
+    /// The key at the rounding `idx` of a key at a finer one.
+    fn coarser(&self, idx: usize, key: i64) -> i64 {
+        match self.changing() {
+            Some(z) => z.begin(round(idx, z.to_local(key)), key),
+            None => round(idx, key),
+        }
+    }
+
+    /// The key after `key`.
+    fn after(&self, idx: usize, key: i64) -> i64 {
+        let Some(z) = self.changing() else {
+            return next(idx, key);
+        };
+        if idx >= DAYS {
+            return z.to_utc(next(idx, z.to_local(key)));
+        }
+        let len = LADDER[idx].rough_ms;
+        // (a unit may be longer than the others by what the clock is set back)
+        (1..=48)
+            .map(|n| self.coarser(idx, key.saturating_add(n * len)))
+            .find(|k| *k > key)
+            .unwrap_or(key)
+    }
+
+    pub fn instant(&self, key: i64) -> i64 {
+        match (&self.zone, self.changing()) {
+            (Some(z), None) => z.to_utc(key),
+            _ => key,
         }
     }
 
     /// The value documents without one count as, of a field of type `ty`.
-    pub fn missing_value(&self, ty: Option<&FType>) -> EsResult<Option<i64>> {
+    /// `format`: that of the aggregation.
+    pub fn missing_value(&self, ty: Option<&FType>, format: Option<&str>) -> EsResult<Option<i64>> {
         Ok(match (&self.missing, ty) {
             (None, _) => None,
             (Some(m), Some(FType::Boolean)) => super::missing_number(m, ty, None)?.as_i64(),
@@ -172,12 +216,8 @@ impl AutoDef {
                 _ => return Err(EsError::illegal(format!("[missing] value [{n}] is out of range"))),
             }),
             (Some(other), ty) => {
-                let format = match ty {
-                    Some(FType::Date { format }) => Some(format.as_str()),
-                    _ => None,
-                };
-                let opts = crate::datemath::DateOpts::new(format, None).map_err(EsError::illegal)?;
-                Some(crate::datemath::resolve(other, false, &opts).map_err(EsError::illegal)?)
+                let n = super::missing_number(other, ty, Some((format, self.zone.as_ref())))?;
+                n.as_i64().or_else(|| n.as_f64().map(|x| x as i64))
             }
         })
     }
@@ -200,7 +240,7 @@ pub struct AutoRun<'a> {
     /// the key of the previous document and its pending count
     key: Option<i64>,
     pending: u64,
-    /// the wall-clock times of that key's unit at the current rounding: `[start, end)`
+    /// the places of that key's unit at the current rounding ([`AutoDef::place`]): `[start, end)`
     unit: (i64, i64),
     /// pending counts of other keys known to be counted already
     others: rustc_hash::FxHashMap<i64, u64>,
@@ -225,14 +265,14 @@ impl<'a> AutoRun<'a> {
     fn take_key(&mut self, k: i64, n: u64) {
         self.key = Some(k);
         self.pending = n;
-        self.unit = (k, next(self.st.idx, k));
+        self.unit = (k, self.def.after(self.st.idx, k));
     }
 
     /// One document with the value `v`.
     #[inline]
     pub fn one(&mut self, v: i64) {
-        let local = self.def.local(v);
-        if self.key.is_some() && local >= self.unit.0 && local < self.unit.1 {
+        let at = self.def.place(v);
+        if self.key.is_some() && at >= self.unit.0 && at < self.unit.1 {
             self.pending += 1;
             return;
         }
@@ -302,6 +342,9 @@ impl Drop for AutoRun<'_> {
 }
 
 /// The start of the unit of rounding `idx` a wall-clock time lies in.
+/// The first rounding of whole days.
+const DAYS: usize = 3;
+
 fn round(idx: usize, local: i64) -> i64 {
     match idx {
         4 => crate::util_fmt::month_floor(local, 1),
@@ -385,11 +428,11 @@ impl AutoSt {
     }
 
     /// Brings every key to the current rounding.
-    fn reround(&mut self) {
+    fn reround(&mut self, def: &AutoDef) {
         let idx = self.idx;
         let mut merged: BTreeMap<i64, u64> = BTreeMap::new();
         for (k, n) in std::mem::take(&mut self.counts) {
-            *merged.entry(round(idx, k)).or_default() += n;
+            *merged.entry(def.coarser(idx, k)).or_default() += n;
         }
         self.counts = merged;
     }
@@ -410,13 +453,13 @@ impl AutoSt {
             // a re-rounding of all buckets of the parent that this state has not seen yet
             if self.rebuckets < sh.rebuckets {
                 self.rebuckets = sh.rebuckets;
-                self.reround();
+                self.reround(def);
                 self.estimate = self.counts.len() as i64;
             }
         }
         let mut previous = i64::MIN;
         for v in values {
-            let rounded = round(self.idx, def.local(*v));
+            let rounded = def.key(self.idx, *v);
             if rounded == previous {
                 continue;
             }
@@ -445,7 +488,7 @@ impl AutoSt {
                     }
                     loop {
                         self.idx += 1;
-                        self.reround();
+                        self.reround(def);
                         if self.idx >= LAST
                             || fits(self.counts.len() as i64, self.idx, self.max.saturating_sub(self.min))
                         {
@@ -471,15 +514,15 @@ impl AutoSt {
                             break;
                         }
                     }
-                    self.min = def.instant(round(self.idx, def.local(self.min)));
-                    self.max = def.instant(round(self.idx, def.local(self.max)));
+                    self.min = def.instant(def.key(self.idx, self.min));
+                    self.max = def.instant(def.key(self.idx, self.max));
                     sh.wasted += old_estimate - new_estimate;
                     if sh.wasted > sh.next_rebucket_at {
                         sh.rebuckets += 1;
                         sh.wasted = 0;
                         sh.next_rebucket_at *= 2;
                         self.rebuckets = sh.rebuckets;
-                        self.reround();
+                        self.reround(def);
                         self.estimate = self.counts.len() as i64;
                     } else {
                         self.estimate = new_estimate;
@@ -491,7 +534,7 @@ impl AutoSt {
 
     /// The rounded key a value would be counted under now (at the current rounding).
     pub fn key_now(&self, def: &AutoDef, v: i64) -> i64 {
-        round(if self.started { self.idx } else { def.first }, def.local(v))
+        def.key(if self.started { self.idx } else { def.first }, v)
     }
 
     /// Adds `n` documents of one value each whose rounded key at the current rounding is `key`, a key that
@@ -506,7 +549,7 @@ impl AutoSt {
     /// document the bucket it is collected into.
     pub fn finish(&mut self, d: &AggDef, def: &AutoDef) -> (BTreeMap<i64, Bucket>, Vec<i64>) {
         self.start(def);
-        self.reround();
+        self.reround(def);
         let idx = self.idx;
         let buckets: BTreeMap<i64, Bucket> = std::mem::take(&mut self.counts)
             .into_iter()
@@ -517,7 +560,7 @@ impl AutoSt {
             .collect();
         let keys = std::mem::take(&mut self.keys)
             .into_iter()
-            .map(|k| round(idx, k))
+            .map(|k| def.coarser(idx, k))
             .collect();
         (buckets, keys)
     }
@@ -568,7 +611,7 @@ impl AutoSt {
             let mut key = None;
             for (k, mut b) in list {
                 suborder::again(&d.subs, &mut b);
-                let rounded = round(idx, k);
+                let rounded = def.coarser(idx, k);
                 if key.is_some() && key != Some(rounded) {
                     out.push(reduce(std::mem::take(&mut group), key));
                 }
@@ -601,11 +644,11 @@ impl AutoSt {
         }
         let mut list: Vec<(i64, Bucket)> = Vec::new();
         let mut group: Vec<(i64, Bucket)> = Vec::new();
-        let mut key = queue.top().map(|t| round(idx, t.0));
+        let mut key = queue.top().map(|t| def.coarser(idx, t.0));
         while let Some(&(k, i)) = queue.top() {
-            if Some(round(idx, k)) != key {
+            if Some(def.coarser(idx, k)) != key {
                 list.push(reduce(std::mem::take(&mut group), None));
-                key = Some(round(idx, k));
+                key = Some(def.coarser(idx, k));
             }
             group.extend(lists[i].next());
             match lists[i].peek() {
@@ -637,7 +680,7 @@ impl AutoSt {
             list = Vec::with_capacity(merged.len());
             for (k, b) in merged {
                 if let Some(&(last_key, _)) = list.last() {
-                    let mut gap = next(idx, last_key);
+                    let mut gap = def.after(idx, last_key);
                     while gap < k {
                         // a wide span at a coarse rounding would otherwise fill without end
                         if list.len() >= crate::query::limits::max_buckets() {
@@ -651,7 +694,11 @@ impl AutoSt {
                         ext::settle(&d.subs, &mut empty);
                         suborder::filled(&d.subs, &mut empty);
                         list.push((gap, empty));
-                        gap = next(idx, gap);
+                        let after = def.after(idx, gap);
+                        if after == gap {
+                            break;
+                        }
+                        gap = after;
                     }
                 }
                 list.push((k, b));
@@ -671,7 +718,7 @@ impl AutoSt {
                         if i as i64 % interval == 0 && !group.is_empty() {
                             merged.push(reduce(std::mem::take(&mut group), None));
                         }
-                        let key = group.first().map_or(round(idx, k), |g| g.0);
+                        let key = group.first().map_or(def.coarser(idx, k), |g| g.0);
                         group.push((key, b));
                     }
                     if !group.is_empty() {
@@ -717,7 +764,7 @@ fn appropriate_rounding(def: &AutoDef, first: i64, last: i64, idx: usize) -> usi
         // (more than fit are not counted: the span may be the whole of a long)
         while key < last && required <= most {
             required += 1;
-            let after = next(current, key);
+            let after = def.after(current, key);
             if after <= key {
                 break;
             }

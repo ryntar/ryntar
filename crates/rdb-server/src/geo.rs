@@ -121,6 +121,60 @@ pub fn line_part(r: Vec<(f64, f64)>) -> Rings {
     }
 }
 
+/// The points and lines of a shape brought back to the earth: a point past the date line is on the other side of it, and
+/// a line over it becomes several (polygons are cut where they are read, see [`polygon`]).
+pub fn on_earth(parts: Vec<Rings>) -> Vec<Rings> {
+    let outside = |r: &[(f64, f64)]| r.iter().any(|c| !valid_lon(c.0));
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let line = part.get(1).is_some_and(Vec::is_empty) || part.len() == 1 && part[0].first() != part[0].last();
+        match part.first() {
+            Some(r) if r.len() == 1 => {
+                let (lat, lon) = normalize_point(r[0].1, r[0].0, true);
+                out.push(vec![vec![(lon, lat)]]);
+            }
+            Some(r) if line && outside(r) => out.extend(cut_line(r).into_iter().map(line_part)),
+            _ => out.push(part),
+        }
+    }
+    out
+}
+
+/// The parts of a line between the meridians of 180 degrees, each within the earth.
+fn cut_line(r: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+    let turn = |x: f64| ((x + 180.0) / 360.0).floor();
+    let (least, most) = r.iter().fold((f64::MAX, f64::MIN), |m, c| (m.0.min(c.0), m.1.max(c.0)));
+    // (so far out that nothing can be brought back from there)
+    if !(least.abs() < 1e9 && most.abs() < 1e9 && most - least <= 3600.0) {
+        return vec![r.to_vec()];
+    }
+    let mut out = Vec::new();
+    let mut k = turn(r[0].0);
+    let mut now = vec![(r[0].0 - 360.0 * k, r[0].1)];
+    for w in r.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        loop {
+            let (west, east) = (360.0 * k - 180.0, 360.0 * k + 180.0);
+            let end = match b.0 {
+                x if x > east => east,
+                x if x < west => west,
+                _ => break,
+            };
+            let lat = a.1 + (b.1 - a.1) * (end - a.0) / (b.0 - a.0);
+            now.push((end - 360.0 * k, lat));
+            let on = if end == east { 1.0 } else { -1.0 };
+            k += on;
+            let next = vec![(-180.0 * on, lat)];
+            out.push(std::mem::replace(&mut now, next));
+        }
+        now.push((b.0 - 360.0 * k, b.1));
+    }
+    out.push(now);
+    // (one that only touches the meridian has a part without a length)
+    out.retain(|l| l.len() > 1 && l.iter().any(|c| c != &l[0]));
+    out
+}
+
 /// The corners of an envelope as parts of a shape: one that ends west of where it begins goes over the date line.
 pub fn envelope(west: f64, north: f64, east: f64, south: f64) -> Vec<Rings> {
     let part = |w: f64, e: f64| vec![vec![(w, north), (e, north), (e, south), (w, south), (w, north)]];
@@ -1414,6 +1468,18 @@ pub fn parse_point(v: &serde_json::Value) -> Option<(f64, f64)> {
         }
         _ => None,
     }
+}
+
+/// [`parse_point`] for a corner of a box: a geohash stands for that corner of its cell.
+pub fn parse_corner(v: &serde_json::Value, top: bool, right: bool) -> Option<(f64, f64)> {
+    let hash = v.as_str().map(str::trim).filter(|s| !s.contains(','));
+    let hash = hash.filter(|s| !s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("point")));
+    let Some(s) = hash else { return parse_point(v) };
+    let (min_lat, max_lat, min_lon, max_lon) = geohash_bounds(s)?;
+    Some((
+        if top { max_lat } else { min_lat },
+        if right { max_lon } else { min_lon },
+    ))
 }
 
 /// The first third coordinate of a point or shape, in any of the forms they are written.

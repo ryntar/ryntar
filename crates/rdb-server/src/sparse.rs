@@ -103,9 +103,10 @@ fn token_list(v: &J) -> Option<Vec<(String, f32)>> {
 fn boost_of(o: &Map<String, J>) -> EsResult<f32> {
     match o.get("boost") {
         None => Ok(1.0),
-        Some(b) => number(b)
-            .map(|b| b as f32)
-            .ok_or_else(|| EsError::parsing(format!("[{TYPE}] failed to parse field [boost]")).at_value("boost")),
+        Some(b) => {
+            let bad = || EsError::parsing(format!("[{TYPE}] failed to parse field [boost]")).at_value("boost");
+            crate::query::valid_boost(number(b).ok_or_else(bad)? as f32, TYPE)
+        }
     }
 }
 
@@ -691,7 +692,7 @@ pub fn eval(ctx: &ShardCtx<'_>, st: &SegState, q: &SparseQ, need: bool) -> EsRes
         let weight = *w * q.boost;
         // (Lucene refuses a weight that is not positive only when it is one of a scored clause; no document
         // of a query of Elasticsearch has one)
-        if weight <= 0.0 {
+        if *w <= 0.0 {
             continue;
         }
         let (list, bits) = col.postings(token);

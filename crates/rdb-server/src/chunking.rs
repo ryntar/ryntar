@@ -73,6 +73,29 @@ fn separator(s: &str) -> EsResult<regex::Regex> {
 }
 
 impl Chunking {
+    /// As [`Chunking::parse`], of settings that are kept: many documents are cut by the same ones.
+    pub(crate) fn kept(v: &J) -> EsResult<Chunking> {
+        thread_local! {
+            static LAST: std::cell::RefCell<std::collections::VecDeque<(J, Chunking)>> = const {
+                std::cell::RefCell::new(std::collections::VecDeque::new())
+            };
+        }
+        if v["separators"].is_null() {
+            return Chunking::parse(v);
+        }
+        if let Some(c) = LAST.with_borrow(|l| l.iter().find(|(k, _)| k == v).map(|x| x.1.clone())) {
+            return Ok(c);
+        }
+        let c = Chunking::parse(v)?;
+        LAST.with_borrow_mut(|l| {
+            l.push_back((v.clone(), c.clone()));
+            if l.len() > 4 {
+                l.pop_front();
+            }
+        });
+        Ok(c)
+    }
+
     /// The settings of a request; none, or an empty object, is the default.
     pub(crate) fn parse(v: &J) -> EsResult<Chunking> {
         let o = match v {

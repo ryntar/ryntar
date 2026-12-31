@@ -40,7 +40,8 @@ pub enum Fun {
     /// `g(f(x))`
     Chain(V, V),
     /// one after the other, of the same
-    Both(V, V),
+    /// (what the first is: it may be one of these itself, and so on)
+    Both(V, V, Face),
     And(V, V),
     Or(V, V),
     Not(V),
@@ -63,7 +64,7 @@ impl Fun {
         match self {
             Fun::Closure { taken, .. } => taken.iter().for_each(|t| f(&t.1)),
             Fun::Bound(a, ..) | Fun::Reversed(a) | Fun::Not(a) | Fun::Equal(a) | Fun::Best(_, a) => f(a),
-            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b) | Fun::And(a, b) | Fun::Or(a, b) => {
+            Fun::Then(a, b) | Fun::Chain(a, b) | Fun::Both(a, b, _) | Fun::And(a, b) | Fun::Or(a, b) => {
                 f(a);
                 f(b);
             }
@@ -86,6 +87,7 @@ impl Fun {
             Fun::And(..) | Fun::Or(..) | Fun::Not(_) | Fun::Equal(_) | Fun::Matches(_) => {
                 table().full("java.util.function.Predicate").class()
             }
+            Fun::Both(.., face) => *face,
             _ => None,
         }
     }
@@ -1100,7 +1102,7 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             let v = run.call(f, a)?;
             run.call(g, &[v])?
         }
-        Fun::Both(f, g) => {
+        Fun::Both(f, g, _) => {
             run.call(f, a)?;
             run.call(g, a)?
         }

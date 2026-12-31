@@ -1271,15 +1271,14 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             },
         }),
         (Obj::Number(_, p), "toPattern") => V::Str(p.clone()),
-        (Obj::Number(..), "parse") => {
+        (Obj::Number(f, _), "parse") => {
             let s = text::seq(a, 0)?;
-            let n = s
-                .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-'))
-                .unwrap_or(s.len());
-            match s[..n].parse::<f64>() {
-                Ok(x) if x.fract() == 0.0 && x.abs() < 9e18 => V::Int(x as i64),
-                Ok(x) => V::Num(x),
-                Err(_) => return Err(thrown("parse_exception", format!("Unparseable number: \"{s}\""))),
+            match (f.read(&s), s.parse::<i64>()) {
+                // (one that no `double` holds is what it says)
+                (Some(x), Ok(n)) if n as f64 == x => V::Int(n),
+                (Some(x), _) if x.fract() == 0.0 && x.abs() < 9e18 => V::Int(x as i64),
+                (Some(x), _) => V::Num(x),
+                (None, _) => return Err(thrown("parse_exception", format!("Unparseable number: \"{s}\""))),
             }
         }
         (Obj::Dates(p), "format") => {
@@ -1334,7 +1333,7 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
         (Obj::Stats(s), "getMax") => s.end(false),
         (Obj::Vector(v, _), "getDims" | "size") => V::I32(v.len() as i32),
         (Obj::Vector(v, _), "isEmpty") => return flag(v.is_empty()),
-        (Obj::Vector(v, _), "getMagnitude") => V::F32(host::magnitude(v) as f32),
+        (Obj::Vector(v, elem), "getMagnitude") => V::F32(host::magnitude(v, *elem == 2) as f32),
         (Obj::Vector(v, _), "getVector") => host::floats(v)?,
         (Obj::Vector(v, elem), "cosineSimilarity" | "dotProduct" | "l1Norm" | "l2Norm") => {
             V::Num(host::between(name, v, &host::vector(&a[0], v.len())?, *elem != 0))

@@ -15,6 +15,24 @@
     "type": "datasource",
     "query": "prometheus",
     "label": "Prometheus"
+   },
+   {
+    "name": "namespace",
+    "type": "query",
+    "label": "Namespace",
+    "datasource": {
+     "type": "prometheus",
+     "uid": "${ds}"
+    },
+    "query": "label_values(ryntar_process_resident_bytes, namespace)",
+    "refresh": 2,
+    "includeAll": true,
+    "allValue": ".*",
+    "multi": true,
+    "current": {
+     "text": "All",
+     "value": "$__all"
+    }
    }
   ]
  },
@@ -94,7 +112,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_cluster_status)",
+     "expr": "max(ryntar_cluster_status{namespace=~\"$namespace\"})",
      "refId": "A"
     }
    ]
@@ -121,16 +139,8 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
-       },
-       {
-        "color": "yellow",
-        "value": 1
-       },
-       {
-        "color": "red",
-        "value": 2
        }
       ]
      }
@@ -147,7 +157,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_cluster_nodes{state=\"alive\"})",
+     "expr": "max(ryntar_cluster_nodes{namespace=~\"$namespace\",state=\"alive\"})",
      "refId": "A"
     }
    ]
@@ -200,7 +210,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_cluster_nodes{state=\"dead\"})",
+     "expr": "max(ryntar_cluster_nodes{namespace=~\"$namespace\",state=\"dead\"})",
      "refId": "A"
     }
    ]
@@ -227,16 +237,8 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "blue",
         "value": null
-       },
-       {
-        "color": "yellow",
-        "value": 1
-       },
-       {
-        "color": "red",
-        "value": 2
        }
       ]
      }
@@ -253,7 +255,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_cluster_shards{state=\"active\"})",
+     "expr": "max(ryntar_cluster_shards{namespace=~\"$namespace\",state=\"active\"})",
      "refId": "A"
     }
    ]
@@ -306,7 +308,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_cluster_shards{state=\"initializing\"}) + max(ryntar_cluster_shards{state=\"unassigned\"})",
+     "expr": "max(ryntar_cluster_shards{namespace=~\"$namespace\",state=\"initializing\"}) + max(ryntar_cluster_shards{namespace=~\"$namespace\",state=\"unassigned\"})",
      "refId": "A"
     }
    ]
@@ -345,16 +347,12 @@
       "mode": "absolute",
       "steps": [
        {
-        "color": "green",
+        "color": "red",
         "value": null
        },
        {
-        "color": "yellow",
+        "color": "green",
         "value": 1
-       },
-       {
-        "color": "red",
-        "value": 2
        }
       ]
      }
@@ -371,7 +369,7 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_raft_has_leader)",
+     "expr": "max(ryntar_raft_has_leader{namespace=~\"$namespace\"})",
      "refId": "A"
     }
    ]
@@ -408,7 +406,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (pod, role) (ryntar_node_shard_copies)",
+     "expr": "sum by (pod, role) (ryntar_node_shard_copies{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} {{role}}",
      "refId": "A"
     }
@@ -446,17 +444,17 @@
    },
    "targets": [
     {
-     "expr": "max(ryntar_raft_term)",
+     "expr": "max(ryntar_raft_term{namespace=~\"$namespace\"})",
      "legendFormat": "term",
      "refId": "A"
     },
     {
-     "expr": "max(ryntar_cluster_state_version)",
+     "expr": "max(ryntar_cluster_state_version{namespace=~\"$namespace\"})",
      "legendFormat": "state version",
      "refId": "B"
     },
     {
-     "expr": "min(ryntar_cluster_state_applied_version)",
+     "expr": "min(ryntar_cluster_state_applied_version{namespace=~\"$namespace\"})",
      "legendFormat": "min applied",
      "refId": "C"
     }
@@ -506,7 +504,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (endpoint) (rate(ryntar_http_requests_total{endpoint!~\"internal.*\"}[1m]))",
+     "expr": "sum by (endpoint) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[1m]))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -544,12 +542,12 @@
    },
    "targets": [
     {
-     "expr": "sum by (type, status) (rate(ryntar_errors_total[1m]))",
+     "expr": "sum by (type, status) (rate(ryntar_errors_total{namespace=~\"$namespace\"}[1m]))",
      "legendFormat": "{{status}} {{type}}",
      "refId": "A"
     },
     {
-     "expr": "sum by (status) (rate(ryntar_http_requests_total{endpoint!~\"internal.*\",status=~\"[45]..\"}[1m]))",
+     "expr": "sum by (status) (rate(ryntar_http_requests_total{namespace=~\"$namespace\",endpoint!~\"internal.*\",status=~\"[45]..\"}[1m]))",
      "legendFormat": "HTTP {{status}}",
      "refId": "B"
     }
@@ -587,7 +585,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.5, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{endpoint!~\"internal.*\"}[5m])))",
+     "expr": "histogram_quantile(0.5, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[5m])))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -625,7 +623,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.95, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{endpoint!~\"internal.*\"}[5m])))",
+     "expr": "histogram_quantile(0.95, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[5m])))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -663,7 +661,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.99, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{endpoint!~\"internal.*\"}[5m])))",
+     "expr": "histogram_quantile(0.99, sum by (le, endpoint) (rate(ryntar_http_request_seconds_bucket{namespace=~\"$namespace\",endpoint!~\"internal.*\"}[5m])))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -701,7 +699,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.95, sum by (le, index) (rate(ryntar_search_shard_seconds_bucket[5m])))",
+     "expr": "histogram_quantile(0.95, sum by (le, index) (rate(ryntar_search_shard_seconds_bucket{namespace=~\"$namespace\"}[5m])))",
      "legendFormat": "{{index}}",
      "refId": "A"
     }
@@ -739,7 +737,7 @@
    },
    "targets": [
     {
-     "expr": "topk(10, histogram_quantile(0.99, sum by (le, index, shard, pod) (rate(ryntar_search_shard_seconds_bucket[5m]))))",
+     "expr": "topk(10, histogram_quantile(0.99, sum by (le, index, shard, pod) (rate(ryntar_search_shard_seconds_bucket{namespace=~\"$namespace\"}[5m]))))",
      "legendFormat": "{{index}}/{{shard}} @{{pod}}",
      "refId": "A"
     }
@@ -777,7 +775,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(ryntar_search_stage_seconds_bucket[5m])))",
+     "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(ryntar_search_stage_seconds_bucket{namespace=~\"$namespace\"}[5m])))",
      "legendFormat": "{{stage}}",
      "refId": "A"
     }
@@ -815,7 +813,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (endpoint) (rate(ryntar_slow_requests_total[5m]))",
+     "expr": "sum by (endpoint) (rate(ryntar_slow_requests_total{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "{{endpoint}}",
      "refId": "A"
     }
@@ -865,7 +863,7 @@
    },
    "targets": [
     {
-     "expr": "max by (index) (ryntar_index_docs)",
+     "expr": "sum by (index) (ryntar_index_docs{namespace=~\"$namespace\",role=\"primary\"})",
      "legendFormat": "{{index}}",
      "refId": "A"
     }
@@ -903,17 +901,17 @@
    },
    "targets": [
     {
-     "expr": "sum by (pod) (ryntar_indexing_pressure_bytes)",
+     "expr": "sum by (pod) (ryntar_indexing_pressure_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} in flight",
      "refId": "A"
     },
     {
-     "expr": "max(ryntar_indexing_pressure_limit_bytes)",
+     "expr": "max(ryntar_indexing_pressure_limit_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "limit",
      "refId": "B"
     },
     {
-     "expr": "sum(rate(ryntar_indexing_pressure_rejections[5m]))",
+     "expr": "sum(rate(ryntar_indexing_pressure_rejections{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "rejections/s",
      "refId": "C"
     }
@@ -951,7 +949,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.95, sum by (le, index) (rate(ryntar_replication_lag_seconds_bucket[5m])))",
+     "expr": "histogram_quantile(0.95, sum by (le, index) (rate(ryntar_replication_lag_seconds_bucket{namespace=~\"$namespace\"}[5m])))",
      "legendFormat": "{{index}}",
      "refId": "A"
     }
@@ -989,17 +987,17 @@
    },
    "targets": [
     {
-     "expr": "sum(rate(ryntar_publishes_total[5m]))",
+     "expr": "sum(rate(ryntar_publishes_total{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "publishes/s",
      "refId": "A"
     },
     {
-     "expr": "sum by (kind) (rate(ryntar_replication_failures_total[5m]))",
+     "expr": "sum by (kind) (rate(ryntar_replication_failures_total{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "failures {{kind}}",
      "refId": "B"
     },
     {
-     "expr": "sum by (result) (rate(ryntar_shard_recoveries_total[5m]))",
+     "expr": "sum by (result) (rate(ryntar_shard_recoveries_total{namespace=~\"$namespace\"}[5m]))",
      "legendFormat": "recoveries {{result}}",
      "refId": "C"
     }
@@ -1037,7 +1035,7 @@
    },
    "targets": [
     {
-     "expr": "max by (index) (ryntar_index_segments)",
+     "expr": "sum by (index) (ryntar_index_segments{namespace=~\"$namespace\",role=\"primary\"})",
      "legendFormat": "{{index}}",
      "refId": "A"
     }
@@ -1075,7 +1073,7 @@
    },
    "targets": [
     {
-     "expr": "sum by (index) (ryntar_index_pending_docs)",
+     "expr": "sum by (index) (ryntar_index_pending_docs{namespace=~\"$namespace\",role=\"primary\"})",
      "legendFormat": "{{index}}",
      "refId": "A"
     }
@@ -1125,17 +1123,17 @@
    },
    "targets": [
     {
-     "expr": "max by (pod) (ryntar_process_resident_bytes)",
+     "expr": "max by (pod) (ryntar_process_resident_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} RSS",
      "refId": "A"
     },
     {
-     "expr": "max by (pod) (ryntar_memory_tracked_bytes)",
+     "expr": "max by (pod) (ryntar_memory_tracked_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} accounted",
      "refId": "B"
     },
     {
-     "expr": "max by (pod) (ryntar_memory_limit_bytes)",
+     "expr": "max by (pod) (ryntar_memory_limit_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} limit",
      "refId": "C"
     }
@@ -1173,7 +1171,7 @@
    },
    "targets": [
     {
-     "expr": "max by (pod) (ryntar_disk_used_bytes)",
+     "expr": "max by (pod) (ryntar_disk_used_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}} disk",
      "refId": "A"
     }
@@ -1211,7 +1209,7 @@
    },
    "targets": [
     {
-     "expr": "max by (cache) (ryntar_cache_stat{stat=\"hits\"}) / clamp_min(max by (cache) (ryntar_cache_stat{stat=\"hits\"}) + max by (cache) (ryntar_cache_stat{stat=\"misses\"}), 1)",
+     "expr": "max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}) / clamp_min(max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}) + max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"misses\"}), 1)",
      "legendFormat": "{{cache}}",
      "refId": "A"
     }
@@ -1249,12 +1247,12 @@
    },
    "targets": [
     {
-     "expr": "sum by (cache) (ryntar_cache_stat{stat=\"bytes\"})",
+     "expr": "sum by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"bytes\"})",
      "legendFormat": "{{cache}}",
      "refId": "A"
     },
     {
-     "expr": "sum(ryntar_cache_bytes)",
+     "expr": "sum(ryntar_cache_bytes{namespace=~\"$namespace\"})",
      "legendFormat": "block",
      "refId": "B"
     }
@@ -1292,12 +1290,12 @@
    },
    "targets": [
     {
-     "expr": "sum by (op, result) (rate(ryntar_storage_ops_total[1m]))",
+     "expr": "sum by (op, result) (rate(ryntar_storage_ops_total{namespace=~\"$namespace\"}[1m]))",
      "legendFormat": "{{op}} {{result}}",
      "refId": "A"
     },
     {
-     "expr": "sum by (op) (rate(ryntar_storage_retries_total[1m]))",
+     "expr": "sum by (op) (rate(ryntar_storage_retries_total{namespace=~\"$namespace\"}[1m]))",
      "legendFormat": "retries {{op}}",
      "refId": "B"
     }
@@ -1335,7 +1333,7 @@
    },
    "targets": [
     {
-     "expr": "histogram_quantile(0.95, sum by (le, op) (rate(ryntar_storage_op_seconds_bucket[5m])))",
+     "expr": "histogram_quantile(0.95, sum by (le, op) (rate(ryntar_storage_op_seconds_bucket{namespace=~\"$namespace\"}[5m])))",
      "legendFormat": "{{op}}",
      "refId": "A"
     }
@@ -1373,7 +1371,7 @@
    },
    "targets": [
     {
-     "expr": "max by (pod) (ryntar_process_open_fds)",
+     "expr": "max by (pod) (ryntar_process_open_fds{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}}",
      "refId": "A"
     }
@@ -1411,7 +1409,7 @@
    },
    "targets": [
     {
-     "expr": "min by (pod) (ryntar_storage_healthy)",
+     "expr": "min by (pod) (ryntar_storage_healthy{namespace=~\"$namespace\"})",
      "legendFormat": "{{pod}}",
      "refId": "A"
     }

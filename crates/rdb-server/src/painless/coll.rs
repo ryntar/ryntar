@@ -1008,11 +1008,38 @@ fn on_vals(run: &mut Run, this: &V, d: &Vals, name: &str, a: &[V]) -> EsResult<O
         | "arcDistanceWithDefault"
         | "planeDistanceWithDefault"
         | "geohashDistanceWithDefault" => return host::distance(d, name, a).map(Some),
-        "getCentroid" | "getLabelPosition" if a.is_empty() => d.first()?,
+        "getCentroid" | "getLabelPosition" if a.is_empty() => {
+            let all = d.list();
+            let at = |v: &V| match v {
+                V::Map(m) => {
+                    let m = m.borrow();
+                    let of = |k: &str| m.get(k).and_then(as_f64);
+                    Some((of("lat")?, of("lon")?))
+                }
+                _ => None,
+            };
+            let points: Vec<(f64, f64)> = all.iter().filter_map(at).collect();
+            let n = points.len() as f64;
+            let sum = points.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
+            let mid = (sum.0 / n, sum.1 / n);
+            match (points.len(), name) {
+                (0, _) => V::Null,
+                (1, _) => d.first()?,
+                (_, "getCentroid") => super::point_of(mid.0, mid.1),
+                // (the one of them that is nearest to the middle)
+                _ => {
+                    let far = |p: &(f64, f64)| crate::geo::haversine_m(mid.0, mid.1, p.0, p.1);
+                    let near = points.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
+                    near.map_or(V::Null, |p| super::point_of(p.0, p.1))
+                }
+            }
+        }
         "getMagnitude" | "getVectorValue" => {
-            let v = host::vector_of(&d.first_vector()?)?;
+            let first = d.first_vector()?;
+            let v = host::vector_of(&first)?;
+            let bits = matches!(&first, V::Obj(o) if matches!(&*o.borrow(), Obj::Vector(_, 2)));
             match name {
-                "getMagnitude" => V::F32(host::magnitude(&v) as f32),
+                "getMagnitude" => V::F32(host::magnitude(&v, bits) as f32),
                 _ => host::floats(&v)?,
             }
         }

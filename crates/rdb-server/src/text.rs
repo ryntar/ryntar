@@ -1512,6 +1512,37 @@ impl TextField {
 
     /// Postings of a term by number (decoded on first access and kept). A read or decode error is returned,
     /// not cached: a later call reads again.
+    /// The documents with any of these terms, of `rows` in the segment. (Nothing is kept: a pattern may find all terms.)
+    pub fn docs_of(&self, terms: impl Iterator<Item = usize>, rows: u32) -> EsResult<roaring::RoaringBitmap> {
+        let mut few: Vec<u32> = Vec::new();
+        let mut words: Vec<u64> = Vec::new();
+        for i in terms {
+            let (ti, _) = self.file.by_ord(i as u32)?;
+            crate::util::paced(1 + ti.df as usize / 64);
+            let mut c = self.file.postings(&ti)?;
+            // (few of them are put in order once, many are bits)
+            if words.is_empty() && (few.len() as u64 + u64::from(ti.df)) * 64 < u64::from(rows) {
+                c.add_all(&mut few);
+            } else {
+                if words.is_empty() {
+                    words = vec![0; (rows as usize).div_ceil(64)];
+                    for d in few.drain(..) {
+                        words[d as usize / 64] |= 1 << (d % 64);
+                    }
+                }
+                c.set_bits(0, rows, &mut words);
+            }
+            c.status()?;
+        }
+        if words.is_empty() {
+            few.sort_unstable();
+            few.dedup();
+            return Ok(roaring::RoaringBitmap::from_sorted_iter(few).unwrap_or_default());
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        Ok(roaring::RoaringBitmap::from_lsb0_bytes(0, &bytes))
+    }
+
     pub fn try_posting(&self, i: usize) -> EsResult<&Postings> {
         let stable = |p: &Postings| -> &Postings {
             // SAFETY: the box is never replaced nor removed while `self` lives (see `postings`), so its heap
@@ -1606,6 +1637,9 @@ fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str
     // (the prefix field has the prefixes of the shingles of three words, and there are always two empty ones after the
     // text for them)
     let (size, more) = if shingle == 255 { (3, 2) } else { (shingle as u32, 0) };
+    if toks.windows(2).any(|w| w[0].pos == w[1].pos) {
+        return stacked_shingles((shingle, size, more), toks, f);
+    }
     let mut term = String::new();
     for (i, first) in toks.iter().enumerate() {
         term.clear();
@@ -1631,13 +1665,60 @@ fn shingles(shingle: u8, toks: &[crate::analysis::Token], mut f: impl FnMut(&str
             }
             (words..size).for_each(|_| term.push(' '));
         }
-        match shingle {
-            255 => {
-                for (at, c) in term.char_indices().take(20) {
-                    f(&term[..at + c.len_utf8()], first, last.end);
+        whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
+    }
+}
+
+fn whole_or_prefixes(shingle: u8, term: &str, mut f: impl FnMut(&str)) {
+    match shingle {
+        255 => term
+            .char_indices()
+            .take(20)
+            .for_each(|(at, c)| f(&term[..at + c.len_utf8()])),
+        _ => f(term),
+    }
+}
+
+/// [`shingles`] where several words stand at one position: each of them begins and goes on shingles of its own.
+fn stacked_shingles(
+    (shingle, size, more): (u8, u32, u32),
+    toks: &[crate::analysis::Token],
+    mut f: impl FnMut(&str, &crate::analysis::Token, u32),
+) {
+    // (positions emptied after the last word)
+    let after = toks.last().map_or(0, |t| t.after as u32);
+    for (i, first) in toks.iter().enumerate() {
+        // (the last word of a shingle that is not whole yet, how many it has, and its text)
+        let mut open = vec![(i, 1, first.term.clone())];
+        let mut made = 0;
+        while let Some((at, mut words, mut term)) = open.pop() {
+            crate::util::paced(1);
+            let last = &toks[at];
+            if words < size {
+                let end = last.pos + (last.len as u32).max(1);
+                let Some(next) = (at + 1..toks.len()).find(|n| toks[*n].pos >= end) else {
+                    if after + more >= size - words {
+                        (words..size).for_each(|_| term.push(' '));
+                        whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
+                    }
+                    continue;
+                };
+                let empty = (toks[next].pos - end).min(size - words);
+                (0..empty).for_each(|_| term.push(' '));
+                words += empty;
+                if words < size {
+                    let same = toks[next..].iter().take_while(|t| t.pos == toks[next].pos).count();
+                    for n in (next..next + same).rev() {
+                        // (Lucene has no more than a thousand of them at a position either)
+                        if made < 1000 {
+                            made += 1;
+                            open.push((n, words + 1, format!("{term} {}", toks[n].term)));
+                        }
+                    }
+                    continue;
                 }
             }
-            _ => f(&term, first, last.end),
+            whole_or_prefixes(shingle, &term, |t| f(t, first, last.end));
         }
     }
 }

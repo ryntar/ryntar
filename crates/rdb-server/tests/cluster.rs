@@ -3274,8 +3274,10 @@ fn a_dynamic_template_may_make_a_field_that_is_only_kept() {
 #[test]
 fn a_dynamic_template_may_make_a_flattened_field() {
     let c = Cluster::start("flat");
-    let t = r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"f":{"match":"f_*","mapping":{"type":"flattened"}}}]}}"#;
+    let t = r#"{"settings":{"number_of_replicas":2},"mappings":{"dynamic_templates":[{"f":{"match":"f_*","mapping":{"type":"flattened"}}}],"properties":{"one":{"type":"constant_keyword"}}}}"#;
     c.call(0, "PUT", "/f", t);
+    // (the first value of such a field is that of all documents, and the masters tell it to every node)
+    c.call(1, "PUT", "/f/_doc/one?refresh=true", r#"{"one":"v"}"#);
     for n in 0..3 {
         let doc = format!(r#"{{"f_{n}":{{"a":"x","b":{{"c":"y{n}"}}}}}}"#);
         c.call(n, "PUT", &format!("/f/_doc/{n}"), &doc);
@@ -3296,6 +3298,9 @@ fn a_dynamic_template_may_make_a_flattened_field() {
             json!({"type": "flattened"}),
             "node {n}: {m}"
         );
+        assert_eq!(m["f"]["mappings"]["properties"]["one"]["value"], "v", "node {n}: {m}");
+        let q = r#"{"query":{"term":{"one":"v"}}}"#;
+        assert_eq!(c.call(n, "POST", "/f/_count", q)["count"], json!(4), "node {n}");
     }
 }
 
@@ -4889,4 +4894,32 @@ fn what_a_mapping_hides_is_hidden_on_every_node() {
         std::thread::sleep(Duration::from_millis(300));
     }
     (0..2).for_each(|n| check(&c, n));
+}
+
+/// What is asked of the cluster is told of all its nodes, whichever is asked.
+#[test]
+fn state_and_stats_tell_of_all_nodes() {
+    let c = Cluster::start("allnodes");
+    c.filtered("s");
+    let master = c.call(0, "GET", "/_cluster/state/master_node,version,nodes", "");
+    assert_eq!(master["nodes"].as_object().map(|n| n.len()), Some(3), "{master}");
+    for n in 0..3 {
+        let r = c.call(n, "GET", "/_cluster/state/master_node", "");
+        assert_eq!(r["master_node"], master["master_node"], "{r}");
+        let r = c.call(n, "GET", "/_cluster/state/routing_table,routing_nodes/s", "");
+        let shards = r["routing_table"]["indices"]["s"]["shards"].as_object().unwrap();
+        let primaries = shards
+            .values()
+            .flat_map(|s| s.as_array().unwrap())
+            .filter(|s| s["primary"] == true);
+        assert_eq!(primaries.count(), shards.len(), "{r}");
+        assert!(r["routing_nodes"]["nodes"].as_object().unwrap().len() > 1, "{r}");
+        let r = c.call(n, "GET", "/s/_stats?level=shards", "");
+        assert_eq!(r["_shards"]["failed"], 0, "{r}");
+        let of = r["indices"]["s"]["shards"].as_object().unwrap();
+        let nodes: std::collections::BTreeSet<&str> =
+            of.values().map(|s| s[0]["routing"]["node"].as_str().unwrap()).collect();
+        assert!(nodes.len() > 1, "{r}");
+        c.call(n, "GET", "/_tasks?detailed=true", "");
+    }
 }

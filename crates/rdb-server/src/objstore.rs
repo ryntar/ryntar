@@ -549,6 +549,8 @@ pub struct GcsStore {
     emulator: bool,
     attempts: u32,
     bucket_ok: AtomicBool,
+    /// The storage of the node, whose state it tells: a repository of snapshots says nothing of that.
+    of_node: bool,
 }
 
 fn enc(s: &str) -> String {
@@ -688,6 +690,7 @@ impl GcsStore {
             emulator,
             attempts: 6,
             bucket_ok: AtomicBool::new(!emulator),
+            of_node: false,
         };
         Ok(s)
     }
@@ -753,6 +756,12 @@ impl GcsStore {
         }
     }
 
+    fn is_healthy(&self, now: bool) {
+        if self.of_node {
+            STATS.healthy.store(now, Ordering::Relaxed);
+        }
+    }
+
     /// A token and how long it holds.
     fn new_token(&self) -> Result<(String, Duration), String> {
         const KEEP: u64 = 1800;
@@ -791,7 +800,7 @@ impl GcsStore {
             self.ensure_bucket();
             match f() {
                 Ok(v) => {
-                    STATS.healthy.store(true, Ordering::Relaxed);
+                    self.is_healthy(true);
                     crate::obs::count("storage_ops_total", &[("op", what), ("result", "ok")], 1);
                     crate::obs::observe("storage_op_seconds", &[("op", what)], t0.elapsed());
                     return Ok(v);
@@ -805,7 +814,7 @@ impl GcsStore {
                 Err(Fail::Fatal(m) | Fail::Token(m)) => {
                     // (a key that is no longer good stands in the way of everything; other refusals are about one object)
                     if refused(&m) {
-                        STATS.healthy.store(false, Ordering::Relaxed);
+                        self.is_healthy(false);
                     }
                     STATS.errors.fetch_add(1, Ordering::Relaxed);
                     crate::obs::count("storage_ops_total", &[("op", what), ("result", "error")], 1);
@@ -823,7 +832,7 @@ impl GcsStore {
             }
         }
         STATS.errors.fetch_add(1, Ordering::Relaxed);
-        STATS.healthy.store(false, Ordering::Relaxed);
+        self.is_healthy(false);
         crate::obs::count("storage_ops_total", &[("op", what), ("result", "unavailable")], 1);
         Err(unavailable(format!(
             "{what}: object storage unavailable after {} attempts: {last}",
@@ -1128,7 +1137,9 @@ pub fn open(url: &str) -> EsResult<Arc<dyn ObjectStore>> {
                 t.push(ep.origin.clone());
             }
         }
-        return Ok(Arc::new(GcsStore::new(&ep.origin, bucket, prefix)?));
+        let mut s = GcsStore::new(&ep.origin, bucket, prefix)?;
+        s.of_node = true;
+        return Ok(Arc::new(s));
     }
     Err(EsError::illegal(format!("unsupported object store url [{url}]")))
 }

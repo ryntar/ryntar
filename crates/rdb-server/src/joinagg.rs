@@ -92,7 +92,9 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             *def = node;
             continue;
         }
-        let marker = format!("__join{}", out.len());
+        // (no name of the request, nor a field of a document)
+        let marker = format!("__join{}_{}", out.len(), crate::util::new_id());
+        let (by_index, by_id) = own_names();
         let children = kind == "children";
         // (the ids by index: documents of different indices do not join; and by join field)
         let mut types = Vec::new();
@@ -105,9 +107,9 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
             let of = json!({"bool": {"filter": [{"term": {j.field.clone(): typ}}, {"terms": {"_index": j.indices}}]}});
             aggs.insert(
                 format!("{marker}_{i}"),
-                json!({"filter": of, "aggs": {"index": {
+                json!({"filter": of, "aggs": {by_index: {
                     "terms": {"field": "_index", "size": j.indices.len()},
-                    "aggs": {"ids": {"terms": {"field": ids, "size": MAX_IDS}}}
+                    "aggs": {by_id: {"terms": {"field": ids, "size": MAX_IDS}}}
                 }}}),
             );
             types.push(of);
@@ -127,13 +129,32 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
     Ok(())
 }
 
+/// The names of the aggregations that collect the ids: nobody else knows them.
+fn own_names() -> (&'static str, &'static str) {
+    static NAMES: rdb_common::sync::OnceLock<(String, String)> = rdb_common::sync::OnceLock::new();
+    let (a, b) = NAMES.get_or_init(|| {
+        let id = crate::util::new_id();
+        (format!("__join_index_{id}"), format!("__join_ids_{id}"))
+    });
+    (a, b)
+}
+
+/// Whether an aggregation of this name collects the ids of joined documents: its buckets are not those of the request.
+pub(crate) fn is_own(name: &str) -> bool {
+    name.starts_with("__join_") && (name == own_names().0 || name == own_names().1)
+}
+
 /// The documents joined to the bucket that a replaced aggregation `j` stands in: their query.
 fn joined(j: &JoinAgg, node: &Map<String, J>, ids_taken: &mut usize) -> EsResult<J> {
     let mut any = Vec::new();
     for (i, (join, parent)) in j.fields.iter().enumerate() {
-        let found = &node[&format!("{}_{i}", j.marker)]["index"]["buckets"];
+        let found = node.get(&format!("{}_{i}", j.marker));
+        let found =
+            found.ok_or_else(|| EsError::new(500, "illegal_state_exception", "no ids of the joined documents"))?;
+        let (by_index, by_id) = own_names();
+        let found = &found[by_index]["buckets"];
         for b in found.as_array().into_iter().flatten() {
-            let ids = &b["ids"];
+            let ids = &b[by_id];
             if ids["sum_other_doc_count"].as_u64().unwrap_or(0) > 0 {
                 return Err(EsError::unsupported(format!(
                     "[children] / [parent] aggregations over more than {MAX_IDS} documents of a bucket"

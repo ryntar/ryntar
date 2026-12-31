@@ -85,13 +85,19 @@ impl Run {
 }
 
 /// How many values the JSON text has, about; what is in its strings is none.
-fn values_in(text: &[u8]) -> usize {
+fn places_in(text: &[u8]) -> usize {
+    use crate::json::J;
+    // (the first item of an array makes room for four, the first of an object for a table)
+    let (list, table) = (4 * std::mem::size_of::<J>() + 32, J::table(1) + 64);
     let (mut n, mut quoted, mut i) = (0, false, 0);
     while let Some(b) = text.get(i) {
         match b {
             b'"' => quoted = !quoted,
             b'\\' if quoted => i += 1,
-            b',' | b'[' | b'{' | b':' if !quoted => n += 1,
+            b'[' if !quoted => n += list,
+            b'{' if !quoted => n += table,
+            // (a list that grows has room for twice as many)
+            b',' | b':' if !quoted => n += 160,
             _ => {}
         }
         i += 1;
@@ -114,7 +120,7 @@ impl Need {
         self.run.bytes += rest.iter().map(Vec::len).sum::<usize>();
         // (each value of JSON has a place of its own, however short its text is)
         if let (b"JSON.SET", [_, v]) = (command.as_slice(), rest) {
-            self.all += 160 + 80 * values_in(v);
+            self.all += 160 + places_in(v);
         }
     }
 

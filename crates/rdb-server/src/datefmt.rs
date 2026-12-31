@@ -166,6 +166,12 @@ pub fn wide(year: i64, width: usize) -> String {
 
 /// Prints an instant by the parts of a pattern, in a zone.
 pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
+    print_nanos(items, utc, 0, zone)
+}
+
+/// [`print`] with `rest`: the nanoseconds after the millisecond.
+pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
+    let rest = i64::from(rest);
     let local = zone.to_local(utc);
     let (y, mo, d, in_day) = crate::datemath::civil_of(local);
     let day = local.div_euclid(DAY);
@@ -257,10 +263,10 @@ pub fn print(items: &[Item], utc: i64, zone: &Zone) -> String {
             'h' => num(if h % 12 == 0 { 12 } else { h % 12 }),
             'm' => num(mi),
             's' => num(s),
-            'S' => format!("{ms:03}000000")[..n].to_string(),
-            'n' => num(ms * 1_000_000),
+            'S' => format!("{ms:03}{rest:06}")[..n].to_string(),
+            'n' => num(ms * 1_000_000 + rest),
             'A' => num(in_day),
-            'N' => num(in_day * 1_000_000),
+            'N' => num(in_day * 1_000_000 + rest),
             'X' if off == 0 => "Z".into(),
             'X' | 'x' => offset(n == 3 || n == 5, n == 1),
             'Z' if n < 4 => offset(false, false),
@@ -624,6 +630,8 @@ fn read_item(item: &Item, after: usize, s: &str, r: &mut Read, how: Widths) -> O
 /// given.
 pub struct Moment {
     pub local: i64,
+    /// the nanoseconds after the millisecond
+    pub rest: u32,
     pub zone: Option<Zone>,
     pub unit: Unit,
 }
@@ -792,6 +800,13 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
     let day = day.unwrap_or_else(|| first(default_year));
     Some(Moment {
         local: day.checked_mul(DAY)?.checked_add(time.unwrap_or(0))?,
+        rest: match (r.of('A'), r.of('N')) {
+            (Some(_), _) => 0,
+            (_, Some(n)) => n.rem_euclid(1_000_000) as u32,
+            _ => nano
+                .filter(|_| time.is_some())
+                .map_or(0, |n| n.rem_euclid(1_000_000) as u32),
+        },
         zone: r.zone.clone(),
         unit,
     })

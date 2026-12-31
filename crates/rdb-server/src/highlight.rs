@@ -649,12 +649,31 @@ fn sentence_bounds(u: &Units) -> Vec<usize> {
         if c == MULTIVAL_SEP {
             b.push(u.u16pos[i]);
             b.push(u.u16pos[i + 1]);
-        } else if matches!(c, '.' | '!' | '?' | '。' | '！' | '？') {
+        } else if matches!(
+            c,
+            '.' | '!' | '?' | '。' | '！' | '？' | '…' | '‼' | '⁇' | '⁈' | '⁉' | '｡'
+        ) {
             let mut j = i + 1;
-            while j < n && matches!(u.chars[j].1, '"' | '\'' | ')' | ']' | '”' | '’') {
+            while j < n
+                && matches!(
+                    u.chars[j].1,
+                    '.' | '!' | '?' | '。' | '！' | '？' | '…' | '‼' | '⁇' | '⁈' | '⁉' | '｡'
+                )
+            {
                 j += 1;
             }
-            if j == n || u.chars[j].1.is_whitespace() {
+            while j < n
+                && matches!(
+                    u.chars[j].1,
+                    '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '」' | '』' | '）' | '】' | '》'
+                )
+            {
+                j += 1;
+            }
+            // (a full stop ends a sentence where a space follows it, and no small letter after that: `java.text`)
+            let after = (j..n).find(|k| !u.chars[*k].1.is_whitespace() || u.chars[*k].1 == MULTIVAL_SEP);
+            let goes_on = after.is_some_and(|k| u.chars[k].1.is_lowercase());
+            if c != '.' || j == n || u.chars[j].1.is_whitespace() && !goes_on {
                 while j < n && u.chars[j].1.is_whitespace() && u.chars[j].1 != MULTIVAL_SEP {
                     j += 1;
                 }

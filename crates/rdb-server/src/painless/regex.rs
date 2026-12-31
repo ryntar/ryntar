@@ -40,6 +40,8 @@ enum Set {
     Any,
     One(u32),
     Range(u32, u32),
+    /// from and to, in their order and apart from each other
+    Ranges(Vec<(u32, u32)>),
     /// a class by its name
     Named(Name),
     Not(Box<Set>),
@@ -74,12 +76,8 @@ enum Name {
     UAlnum,
     USpace,
     UWord,
-    UPunct,
     ULetter,
     UMark,
-    UNumber,
-    USymbol,
-    USeparator,
     UControl,
     Ideographic,
     Latin,
@@ -287,6 +285,39 @@ impl Parser {
             true => Set::Fold(Box::new(s), self.has(UNICODE_CASE)),
             false => s,
         }
+    }
+
+    /// A letter that is in one of these. The letters and ranges, which are not folded yet, become one table: there may be
+    /// as many as the pattern is long, and each letter of a text is looked for.
+    fn one_of(&mut self, all: Vec<Set>) -> P<Set> {
+        const MOST: usize = 1000;
+        let mut plain = Vec::new();
+        let mut rest = Vec::new();
+        for s in all {
+            match s {
+                Set::One(c) => plain.push((c, c)),
+                Set::Range(a, b) => plain.push((a, b)),
+                s => rest.push(s),
+            }
+        }
+        plain.sort_unstable();
+        let mut table: Vec<(u32, u32)> = Vec::new();
+        for (a, b) in plain {
+            match table.last_mut() {
+                Some(l) if a <= l.1.saturating_add(1) => l.1 = l.1.max(b),
+                _ => table.push((a, b)),
+            }
+        }
+        if !table.is_empty() {
+            rest.push(self.folded(Set::Ranges(table)));
+        }
+        if rest.len() > MOST {
+            return self.bad(
+                "more classes in a character class than this server looks through",
+                self.i - 1,
+            );
+        }
+        Ok(Set::Or(rest))
     }
 
     fn atom(&mut self) -> P<Node> {
@@ -602,13 +633,17 @@ impl Parser {
             .or(name.strip_prefix("script="))
             .or(name.strip_prefix("sc="))
             .unwrap_or(&name);
+        let punctuation = uni && name == "Punct" || short.eq_ignore_ascii_case("punctuation");
+        if let Some(category) = category(if punctuation { "p" } else { short }) {
+            return Ok(category);
+        }
         Ok(Set::Named(match name.as_str() {
             "Lower" => pick(Name::Lower, Name::ULower),
             "Upper" => pick(Name::Upper, Name::UUpper),
             "Alpha" => pick(Name::Alpha, Name::UAlpha),
             "Digit" => pick(Name::Digit, Name::UDigit),
             "Alnum" => pick(Name::Alnum, Name::UAlnum),
-            "Punct" => pick(Name::Punct, Name::UPunct),
+            "Punct" => Name::Punct,
             "Space" => pick(Name::Space, Name::USpace),
             "Graph" => Name::Graph,
             "Print" => Name::Print,
@@ -623,18 +658,13 @@ impl Parser {
             "javaDigit" => Name::UDigit,
             "javaLetterOrDigit" => Name::UAlnum,
             _ => match short.to_ascii_lowercase().as_str() {
-                "l" | "letter" => Name::ULetter,
-                "ll" | "lowercase" => Name::ULower,
-                "lu" | "uppercase" => Name::UUpper,
-                "lt" | "titlecase" => Name::UTitle,
+                "letter" => Name::ULetter,
+                "lowercase" => Name::ULower,
+                "uppercase" => Name::UUpper,
+                "titlecase" => Name::UTitle,
                 "alphabetic" => Name::UAlpha,
-                "m" | "mn" | "mc" | "me" => Name::UMark,
-                "n" | "nl" | "no" => Name::UNumber,
-                "nd" | "digit" => Name::UDigit,
-                "p" | "pc" | "pd" | "ps" | "pe" | "pi" | "pf" | "po" | "punctuation" => Name::UPunct,
-                "s" | "sm" | "sc" | "sk" | "so" => Name::USymbol,
-                "z" | "zs" | "zl" | "zp" => Name::USeparator,
-                "c" | "cc" | "control" => Name::UControl,
+                "digit" => Name::UDigit,
+                "control" => Name::UControl,
                 "white_space" | "whitespace" => Name::USpace,
                 "ideographic" => Name::Ideographic,
                 "latin" => Name::Latin,
@@ -681,14 +711,14 @@ impl Parser {
                     while self.c.get(self.i) == Some(&'&') {
                         self.i += 1;
                     }
-                    and.push(Set::Or(std::mem::take(&mut or)));
+                    and.push(self.one_of(std::mem::take(&mut or))?);
                 }
                 c => {
                     let from = match c {
                         '\\' if self.c.get(self.i) == Some(&'Q') => {
                             self.i += 1;
                             while self.i < self.c.len() && !self.c[self.i..].starts_with(&['\\', 'E']) {
-                                or.push(self.folded(Set::One(self.c[self.i] as u32)));
+                                or.push(Set::One(self.c[self.i] as u32));
                                 self.i += 1;
                             }
                             self.i = (self.i + 2).min(self.c.len());
@@ -722,10 +752,11 @@ impl Parser {
                                 c => Set::One(c as u32),
                             };
                             match to {
-                                Set::One(b) if b >= a => or.push(self.folded(Set::Range(a, b))),
+                                Set::One(b) if b >= a => or.push(Set::Range(a, b)),
                                 _ => return self.bad("Illegal character range", self.i - 1),
                             }
                         }
+                        s @ Set::One(_) => or.push(s),
                         s => or.push(self.folded(s)),
                     }
                 }
@@ -733,7 +764,7 @@ impl Parser {
             first = false;
         }
         self.depth -= 1;
-        let last = Set::Or(or);
+        let last = self.one_of(or)?;
         let all = match and.is_empty() {
             true => last,
             false => {
@@ -940,29 +971,9 @@ impl Name {
             Name::UTitle => matches!(c, 0x1c5 | 0x1c8 | 0x1cb | 0x1f2),
             Name::UAlpha | Name::ULetter => ch.is_alphabetic(),
             Name::UDigit => ascii && ch.is_ascii_digit() || !ascii && crate::painless::text::digit_of(c).is_some(),
-            Name::UNumber => ch.is_numeric(),
             Name::UAlnum => ch.is_alphanumeric(),
             Name::USpace => ch.is_whitespace(),
             Name::UWord => ch.is_alphanumeric() || c == '_' as u32 || Name::UMark.has(c),
-            Name::UPunct => match ascii {
-                true => ch.is_ascii_punctuation() && !"$+<=>^`|~".contains(ch),
-                false => {
-                    ranges(&[
-                        (0xa1, 0xa1),
-                        (0xa7, 0xa7),
-                        (0xab, 0xab),
-                        (0xb6, 0xb7),
-                        (0xbb, 0xbb),
-                        (0xbf, 0xbf),
-                    ]) || ranges(&[
-                        (0x2010, 0x2027),
-                        (0x2030, 0x205e),
-                        (0x3001, 0x3003),
-                        (0x3008, 0x3011),
-                        (0xff01, 0xff0f),
-                    ])
-                }
-            },
             Name::UMark => {
                 ranges(&[
                     (0x300, 0x36f),
@@ -972,29 +983,6 @@ impl Name {
                     (0x1ab0, 0x1aff),
                 ]) || ranges(&[(0x1dc0, 0x1dff), (0x20d0, 0x20ff), (0xfe20, 0xfe2f)])
             }
-            Name::USymbol => match ascii {
-                true => "$+<=>^`|~".contains(ch),
-                false => {
-                    ranges(&[
-                        (0xa2, 0xa6),
-                        (0xa8, 0xa9),
-                        (0xac, 0xac),
-                        (0xae, 0xb1),
-                        (0xb4, 0xb4),
-                        (0xd7, 0xd7),
-                    ]) || ranges(&[
-                        (0xf7, 0xf7),
-                        (0x20a0, 0x20cf),
-                        (0x2100, 0x214f),
-                        (0x2190, 0x2bff),
-                        (0x1f300, 0x1faff),
-                    ])
-                }
-            },
-            Name::USeparator => matches!(
-                c,
-                32 | 0xa0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000
-            ),
             Name::UControl => ch.is_control(),
             Name::Ideographic | Name::Han => {
                 ranges(&[(0x2e80, 0x2fd5), (0x3005, 0x3007), (0x3021, 0x3029)])
@@ -1038,6 +1026,28 @@ fn lower(c: u32) -> u32 {
     char::from_u32(c).map_or(c, |c| one(c) as u32)
 }
 
+/// The letters of a general category of Unicode, by its short name (`Sc`; `L` for all kinds of letters).
+fn category(name: &str) -> Option<Set> {
+    const ALL: [&str; 37] = [
+        "c", "cc", "cf", "cn", "co", "l", "lc", "ll", "lm", "lo", "lt", "lu", "m", "mc", "me", "mn", "n", "nd", "nl",
+        "no", "p", "pc", "pd", "pe", "pf", "pi", "po", "ps", "s", "sc", "sk", "sm", "so", "z", "zl", "zp", "zs",
+    ];
+    type Table = std::sync::OnceLock<Vec<(u32, u32)>>;
+    static TABLES: [Table; ALL.len()] = [const { Table::new() }; ALL.len()];
+    let i = ALL.iter().position(|c| name.eq_ignore_ascii_case(c))?;
+    let made = || {
+        let all = match regex_syntax::parse(&format!("\\p{{gc={name}}}")).map(|h| h.into_kind()) {
+            Ok(regex_syntax::hir::HirKind::Class(regex_syntax::hir::Class::Unicode(all))) => all,
+            _ => return Vec::new(),
+        };
+        all.ranges()
+            .iter()
+            .map(|r| (r.start() as u32, r.end() as u32))
+            .collect()
+    };
+    Some(Set::Ranges(TABLES[i].get_or_init(made).clone()))
+}
+
 fn upper(c: u32) -> u32 {
     let one = |c: char| {
         let mut l = c.to_uppercase();
@@ -1060,6 +1070,10 @@ impl Set {
             Set::Any => true,
             Set::One(x) => *x == c,
             Set::Range(a, b) => (*a..=*b).contains(&c),
+            Set::Ranges(l) => l
+                .partition_point(|r| r.0 <= c)
+                .checked_sub(1)
+                .is_some_and(|i| c <= l[i].1),
             Set::Named(n) => n.has(c),
             Set::Not(s) => !s.has(c),
             Set::Or(l) => l.iter().any(|s| s.has(c)),
@@ -1249,7 +1263,10 @@ impl Run<'_> {
             if let Some(f) = self.here(i, false)? {
                 return Ok(Some(f));
             }
-            i += 1;
+            // (a character of two units is not begun in its middle)
+            let of = |at: usize| self.s.get(at).filter(|_| at < self.range.1).copied().unwrap_or(0);
+            let pair = (0xD800..0xDC00).contains(&of(i)) && (0xDC00..0xE000).contains(&of(i + 1));
+            i += 1 + pair as usize;
         }
         Ok(None)
     }
@@ -1679,6 +1696,15 @@ mod tests {
             ("a.c", "", "a\nc", None),
             ("a b # c", "x", "ab", Some(&["ab"])),
             ("\\p{L}+", "", "12 żółw", Some(&["żółw"])),
+            ("\\p{Sc}", "", "+^5€", Some(&["€"])),
+            ("\\p{Pd}", "", ".,-", Some(&["-"])),
+            ("\\p{No}", "", "5½", Some(&["½"])),
+            ("\\p{Lo}\\p{Lm}?", "", "aก", Some(&["ก"])),
+            ("\\p{LC}+", "", "กaB", Some(&["aB"])),
+            ("\\P{IsCn}", "", "x", Some(&["x"])),
+            ("[zyxa-cb-f]+", "", "--fxz", Some(&["fxz"])),
+            ("[ZYX\\QA-\\E]+", "i", "bzxa-", Some(&["zxa-"])),
+            ("[^b-dc]+", "", "bcdaz", Some(&["az"])),
             ("\\Qa.b\\E+", "", "a.bb", Some(&["a.bb"])),
             (".", "", "\u{1f600}x", Some(&["\u{1f600}"])),
             ("(x{2}){2}", "", "xxxxx", Some(&["xxxx", "xx"])),

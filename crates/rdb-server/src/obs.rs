@@ -171,11 +171,16 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
         ["_internal", rest @ ..] => match rest.first().copied() {
             Some("search" | "shard_search" | "query" | "fetch") => "internal_search",
             Some("raft") => "internal_raft",
-            Some("shard") => "internal_shard",
+            Some("shard") => match rest.get(1).copied() {
+                Some("query" | "fetch" | "rows" | "dfs" | "suggest") => "internal_search",
+                _ => "internal_shard",
+            },
             _ => "internal_other",
         },
         [] => "root",
         [.., "_search"] | [.., "_search", "template"] | [.., "_msearch"] => "search",
+        [.., "_eql", "search"] | [.., "_async_search"] | [.., "_knn_search"] | ["_sql"] | ["_query"] => "search",
+        [.., "_doc"] => "index_doc",
         ["_search", "scroll", ..] => "scroll",
         [.., "_count"] => "count",
         [.., "_bulk"] => "bulk",
@@ -635,7 +640,7 @@ impl Trace {
                 Some(p[2].to_string()),
                 u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && (node || asked_for() || drawn()),
             ),
-            _ => (rand_hex(16), None, drawn()),
+            _ => (rand_hex(16), None, !node && drawn()),
         };
         if !sampled && SLOW_MS.load(Ordering::Relaxed) == u64::MAX {
             return None;

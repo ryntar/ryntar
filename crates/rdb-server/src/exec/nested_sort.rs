@@ -39,7 +39,7 @@ pub(crate) fn sorted_shard(
     let seg_best = |_si: usize, st: &SegState| -> EsResult<(u64, Vec<(SK, u32)>)> {
         let c = super::compile(ctx, &req.query, st, true)?;
         let pf = match &req.post_filter {
-            Some(q) => Some(super::compile(ctx, q, st, false)?),
+            Some(q) => Some(super::compile_after(ctx, q, st, &*c)?),
             None => None,
         };
         let mut cs: Vec<&dyn Clause> = vec![&*c];

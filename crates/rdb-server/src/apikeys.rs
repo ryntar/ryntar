@@ -394,6 +394,10 @@ impl Asked {
         {
             wrong.push("API key metadata keys may not start with [_]".to_string());
         }
+        // (they are searched as a flattened field: what that would not take breaks the search for all keys)
+        if let Some(why) = metadata.as_ref().and_then(|m| unsearchable(m, 0, 0)) {
+            wrong.push(why);
+        }
         let mut roles = None;
         if let Some(given) = body.get("role_descriptors").and_then(J::as_object) {
             let mut out = Map::new();
@@ -520,7 +524,33 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
     for (id, k) in old {
         srv.meta_replace(SECTION, &id, Some(&k), None)?;
     }
+    // (those that nobody can use any more make room, the oldest first)
+    while has_room(srv, size).is_err() {
+        let last = |k: &J| {
+            let over = |f: &str| k[f].as_i64().filter(|t| *t <= made);
+            over("invalidation").or_else(|| over("expiration"))
+        };
+        let gone = srv.with_meta(SECTION, |m| {
+            let keys = m.into_iter().flat_map(|m| m.iter());
+            let gone = keys.filter_map(|(id, k)| Some((last(k)?, id, k)));
+            gone.min_by_key(|(t, id, _)| (*t, id.to_string()))
+                .map(|(_, id, k)| (id.to_string(), k.clone()))
+        });
+        let Some((id, k)) = gone else { break };
+        srv.meta_replace(SECTION, &id, Some(&k), None)?;
+    }
     has_room(srv, size)?;
+    let mine = srv.with_meta(SECTION, |m| {
+        let keys = m.into_iter().flat_map(|m| m.iter()).map(|(_, k)| k);
+        let keys = keys.filter(|k| k["username"] == key["username"] && k["realm"] == key["realm"]);
+        keys.map(|k| k["size"].as_u64().unwrap_or(0) as usize).sum::<usize>()
+    });
+    if mine + size > most_of_all() / 4 * 3 {
+        return Err(EsError::illegal(format!(
+            "the API keys of this user take [{mine}] bytes, the limit is [{}]: invalidate those that are not used",
+            most_of_all() / 4 * 3
+        )));
+    }
     srv.meta_put(SECTION, &id, key)?;
     out["encoded"] = auth::base64_encode(format!("{id}:{secret}").as_bytes()).into();
     out["api_key"] = secret.into();
@@ -542,19 +572,24 @@ fn sized(key: &mut J) -> EsResult<usize> {
     Ok(size)
 }
 
-/// Whether the keys may take `more` bytes than they do.
-fn has_room(srv: &Server, more: usize) -> EsResult<()> {
-    let most = match crate::memgov::GOV.ceiling() {
+/// What all keys may take together.
+fn most_of_all() -> usize {
+    match crate::memgov::GOV.ceiling() {
         0 => MOST_OF_ALL,
         c => MOST_OF_ALL.min(c / 10),
-    };
+    }
+}
+
+/// Whether the keys may take `more` bytes than they do.
+fn has_room(srv: &Server, more: usize) -> EsResult<()> {
+    let most = most_of_all();
     let all: usize = srv.with_meta(SECTION, |m| {
         let keys = m.into_iter().flat_map(|m| m.iter());
         keys.map(|(_, k)| k["size"].as_u64().unwrap_or(0) as usize).sum()
     });
     if all + more > most {
         return Err(EsError::illegal(format!(
-            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used (they are removed a week later)"
+            "the API keys take [{all}] bytes, the limit is [{most}]: invalidate those that are not used"
         )));
     }
     Ok(())
@@ -1213,6 +1248,26 @@ fn check_aggs(aggs: &mut J, deep: usize) -> EsResult<()> {
     Ok(())
 }
 
+/// Why the metadata of a key cannot be searched, if so.
+fn unsearchable(v: &J, depth: usize, path: usize) -> Option<String> {
+    const LONGEST: usize = 32_000;
+    if depth > 20 {
+        return Some("API key metadata may not be deeper than 20 objects".to_string());
+    }
+    let long = |n: usize| {
+        (n > LONGEST).then(|| format!("API key metadata may have no key or value longer than {LONGEST} bytes"))
+    };
+    match v {
+        J::Object(o) => o.iter().find_map(|(k, v)| {
+            let path = path + k.len() + 1;
+            long(path).or_else(|| unsearchable(v, depth + 1, path))
+        }),
+        J::Array(a) => a.iter().find_map(|v| unsearchable(v, depth, path)),
+        J::String(s) => long(path + s.len()),
+        _ => None,
+    }
+}
+
 /// The documents a query for keys looks in: an index of this request alone, in memory, that no other request can name.
 fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::search::Target>> {
     use crate::index::{Index, NewDoc};
@@ -1238,7 +1293,14 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
         }
         docs.push(NewDoc {
             id: id.clone(),
-            doc: index.parse_doc(&doc)?,
+            doc: match index.parse_doc(&doc) {
+                Ok(d) => d,
+                // (one of before there were limits for it: it is found by all but that)
+                Err(_) => {
+                    doc.as_object_mut().and_then(|o| o.shift_remove("metadata"));
+                    index.parse_doc(&doc)?
+                }
+            },
             source: Arc::from(&b"{}"[..]),
             create: true,
             if_seq: None,

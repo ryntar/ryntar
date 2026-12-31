@@ -1131,6 +1131,7 @@ impl SrcFile {
             .ok_or_else(|| EsError::new(500, "exception", "source block missing"))?;
         if let Some(at) = self.sums_at {
             if u32_le(self.map.bytes(), at + i * 4) != Some(crc32fast::hash(stored)) {
+                rdb_common::metrics::METRICS.checksum_failures_total.inc();
                 return Err(EsError::new(
                     500,
                     "corrupt_index_exception",
@@ -2086,6 +2087,14 @@ impl Seg {
             .map(Some)
     }
 
+    /// The vector of one row, alone in a column, straight from the file.
+    pub fn vector_of(&self, col: u32, row: u32) -> EsResult<Option<VecCol>> {
+        match self.vectors.iter().find(|d| d.col == col) {
+            Some(dir) => crate::vectors::read_one(&*self.storage, &self.vec_base(), dir, row),
+            None => Ok(None),
+        }
+    }
+
     /// Whether the vectors of a column are in the structure cache (a segment without them: `true`).
     pub fn vector_col_cached(&self, col: u32) -> bool {
         !self.vectors.iter().any(|d| d.col == col) || STRUCTS.get::<VecCol>((self.reader.file_id(), 12, col)).is_some()
@@ -2956,6 +2965,8 @@ pub struct Shard {
     merging: rdb_common::sync::Turn,
     /// before when the background ones are not tried again, after one that did not fit into the memory
     merge_pause: Mutex<Option<std::time::Instant>>,
+    /// Background merges that failed one after the other.
+    merge_fails: std::sync::atomic::AtomicU32,
     /// After a merge there was no memory for: the most rows of the next ones, and until when.
     fewer: Mutex<Option<(u64, std::time::Instant)>>,
     /// operations of clients on this primary since the index was opened
@@ -3500,7 +3511,7 @@ fn parse_date_loosely(s: &str) -> Option<i64> {
 type Rings = Vec<Vec<(f64, f64)>>;
 
 /// The parts of a WKT text that is not one of [`crate::esql::wkt_geojson`]: several points, or several shapes.
-fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
+fn wkt_parts(s: &str, level: usize, clockwise: bool) -> Option<Vec<Rings>> {
     let s = s.trim();
     let open = s.find('(')?;
     let inner = s[open..].strip_prefix('(')?.strip_suffix(')')?;
@@ -3520,13 +3531,13 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
         "MULTIPOINT" => of
             .map(|p| {
                 let p = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')).unwrap_or(p);
-                parse_shape(&J::String(format!("POINT ({p})")), false)
+                parse_shape(&J::String(format!("POINT ({p})")), false, false)
             })
             .collect::<Option<_>>()?,
         "GEOMETRYCOLLECTION" if level < 20 => of
             .map(|p| match crate::esql::wkt_geojson(p) {
-                Some(g) => parse_shape(&g, false),
-                None => wkt_parts(p, level + 1),
+                Some(g) => parse_shape(&g, false, clockwise),
+                None => wkt_parts(p, level + 1, clockwise),
             })
             .collect::<Option<_>>()?,
         _ => return None,
@@ -3536,17 +3547,22 @@ fn wkt_parts(s: &str, level: usize) -> Option<Vec<Rings>> {
 
 /// The parts of a shape: polygons, lines ([`crate::geo::line_part`]) and points. An array of shapes is one of all
 /// their parts. `close`: a ring of a polygon that is not closed is closed (`coerce`), and not refused.
-pub fn parse_shape(v: &J, close: bool) -> Option<Vec<Rings>> {
+/// `clockwise`: the outer rings that say nothing of it go that way (`orientation` of the field).
+pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
     // (a document that was accepted is read as it was then)
     let as_before = crate::memgov::is_acknowledged();
     if let J::String(s) = v {
         return match crate::esql::wkt_geojson(s) {
-            Some(g) => parse_shape(&g, close),
-            None => wkt_parts(s, 0),
+            Some(g) => parse_shape(&g, close, clockwise),
+            None => wkt_parts(s, 0, clockwise),
         };
     }
     let all = |of: &J| -> Option<Vec<Rings>> {
-        let each: Option<Vec<Vec<Rings>>> = of.as_array()?.iter().map(|s| parse_shape(s, close)).collect();
+        let each: Option<Vec<Vec<Rings>>> = of
+            .as_array()?
+            .iter()
+            .map(|s| parse_shape(s, close, clockwise))
+            .collect();
         each.map(|e| e.concat())
     };
     if v.is_array() {
@@ -3562,10 +3578,10 @@ pub fn parse_shape(v: &J, close: bool) -> Option<Vec<Rings>> {
         Some((json_f64(a.first()?)?, json_f64(a.get(1)?)?))
     };
     let ring = |r: &J| -> Option<Vec<(f64, f64)>> { r.as_array()?.iter().map(pt).collect() };
-    let left = match v.get("orientation").and_then(|o| o.as_str()) {
-        Some(o) => matches!(o.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise"),
-        None => false,
-    };
+    let left = v
+        .get("orientation")
+        .and_then(|o| o.as_str())
+        .map_or(clockwise, is_clockwise);
     let poly = |p: &J| -> Option<Vec<Rings>> {
         let mut rings: Rings = p.as_array()?.iter().map(ring).collect::<Option<_>>()?;
         if rings.is_empty() || rings.iter().any(Vec::is_empty) {
@@ -3616,6 +3632,10 @@ pub fn parse_shape(v: &J, close: bool) -> Option<Vec<Rings>> {
         "multilinestring" => c?.as_array()?.iter().map(line).collect::<Option<Vec<_>>>()?,
         _ => return None,
     })
+}
+
+fn is_clockwise(orientation: &str) -> bool {
+    matches!(orientation.to_ascii_lowercase().as_str(), "left" | "cw" | "clockwise")
 }
 
 /// The mapping for the time of one value: under its lock, or without.
@@ -4016,6 +4036,7 @@ impl Index {
                 settled: rdb_common::sync::Condvar::new(),
                 merging: rdb_common::sync::Turn::new(),
                 merge_pause: Mutex::new(None),
+                merge_fails: Default::default(),
                 fewer: Mutex::new(None),
                 written: AtomicU64::new(0),
                 operations: AtomicU64::new(0),
@@ -4754,17 +4775,35 @@ impl Index {
         if known.as_ref().is_none_or(|s| s.dims != 0) {
             return Ok(known);
         }
-        // (a replica takes what its primary took, and masters before 1.4 do not keep them: then each copy for itself)
-        if !self.learns && !crate::mapping::is_fixed_but_quiet() {
-            return Err(crate::mapping::not_agreed(path));
-        }
-        let give = |m: &mut Mapping| {
+        self.learn_of(path, |m| {
             if let Some(def) = m.fields.get_mut(path) {
                 set(def)?;
             }
             m.sync_aliases();
             Ok(spec(m.get(path)))
-        };
+        })
+    }
+
+    /// The value of the `constant_keyword` field `path` is `value`, unless it has one.
+    fn first_constant(&self, path: &str, value: &str) -> EsResult<()> {
+        if self.mapping_brief().get(path).is_none_or(|f| f.constant.is_some()) {
+            return Ok(());
+        }
+        if !self.learns && !crate::mapping::learns_constants() {
+            return Ok(());
+        }
+        self.learn_of(path, |m| {
+            m.set_constant(path, value);
+            Ok(())
+        })
+    }
+
+    /// Changes the mapping by what the first value of the field `path` tells of it.
+    fn learn_of<T>(&self, path: &str, give: impl Fn(&mut Mapping) -> EsResult<T>) -> EsResult<T> {
+        // (a replica takes what its primary took, and masters before 1.4 do not keep them: then each copy for itself)
+        if !self.learns && !crate::mapping::is_fixed_but_quiet() {
+            return Err(crate::mapping::not_agreed(path));
+        }
         if self.learns {
             return self.change_own(give);
         }
@@ -4859,9 +4898,12 @@ impl Index {
                 if !(m.nested.is_empty() && scope.is_none()) && !m.get(path).is_some_and(|f| f.in_scope(scope)) {
                     continue;
                 }
-                match out.vals.iter().find(|(c, _)| c == col) {
-                    None => out.vals.push((*col, Val::S(value.clone()))),
-                    Some((_, Val::S(given))) if given == value => {}
+                // (each of several values has to be that one)
+                let mut given = out.vals.iter().chain(&out.extra).filter(|(c, _)| c == col).peekable();
+                let none = given.peek().is_none();
+                match given.find(|(_, v)| !matches!(v, Val::S(s) if s == value)) {
+                    None if none => out.vals.push((*col, Val::S(value.clone()))),
+                    None => {}
                     Some((_, got)) => {
                         let shown = match got {
                             Val::S(s) => s.clone(),
@@ -5015,12 +5057,16 @@ impl Index {
                         .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                         .unwrap_or_default()
                 };
-                let pairs: Vec<J> = nums("values")
-                    .iter()
-                    .zip(nums("counts"))
-                    .filter(|(_, c)| *c > 0.0)
-                    .map(|(v, c)| J::String(format!("{v:?} {}", c as i64)))
-                    .collect();
+                let mut sums: Vec<(f64, i64)> = Vec::new();
+                for (v, c) in nums("values").into_iter().zip(nums("counts")).filter(|(_, c)| *c > 0.0) {
+                    // (a value may be there twice in a row: equal pairs would be one of the keyword field)
+                    match sums.last_mut() {
+                        Some(last) if last.0 == v => last.1 = last.1.saturating_add(c as i64),
+                        _ => sums.push((v, c as i64)),
+                    }
+                }
+                let text = |(v, c): (f64, i64)| J::String(format!("{v:?} {c}"));
+                let pairs: Vec<J> = sums.into_iter().map(text).collect();
                 let key = format!("{root}#hist");
                 if !pairs.is_empty() && self.mapping_brief().get(&key).is_some() {
                     self.index_value(&key, &J::Array(pairs), out)?;
@@ -5921,7 +5967,10 @@ impl Index {
                                 .extra
                                 .get("coerce")
                                 .is_some_and(|c| crate::mapping::json_word(c) == "true");
-                            let mut polys = parse_shape(x, close).ok_or_else(|| bad("geo_shape"))?;
+                            let way = def.extra.get("orientation").map(crate::mapping::json_word);
+                            let way = way.is_some_and(|w| is_clockwise(&w));
+                            let polys = parse_shape(x, close, way).ok_or_else(|| bad("geo_shape"))?;
+                            let mut polys = crate::geo::on_earth(polys);
                             // (an empty collection is no value)
                             if polys.is_empty() {
                                 return Ok(None);
@@ -5971,6 +6020,12 @@ impl Index {
                 got.sort_by(Val::cmp_scalar);
                 if def.ty.is_keyword_column() {
                     got.dedup_by(|a, b| Val::cmp_scalar(a, b).is_eq());
+                }
+            }
+            // the first value of a `constant_keyword` without one is that of all documents from now on
+            if def.constant.is_none() && def.declared.as_deref() == Some("constant_keyword") {
+                if let Some(Val::S(s)) = got.first() {
+                    self.first_constant(&def.path, s)?;
                 }
             }
             let mut got = got.into_iter();
@@ -8010,7 +8065,23 @@ impl Index {
 
     /// [`Index::forcemerge`] of one shard (in a cluster: of a primary copy of this node).
     pub fn forcemerge_shard(&self, shard_id: u32, how: Forced) -> EsResult<()> {
+        /// The places of the shards that are merged at once on this node, however many it is asked for: each merge takes
+        /// memory of its own.
+        struct Place;
+        static TAKEN: (Mutex<usize>, rdb_common::sync::Condvar) = (Mutex::new(0), rdb_common::sync::Condvar::new());
+        impl Drop for Place {
+            fn drop(&mut self) {
+                *TAKEN.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+                TAKEN.1.notify_one();
+            }
+        }
         crate::memgov::commit();
+        let most = crate::memgov::sizes().merge_shards.max(1);
+        let taken = TAKEN.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut taken = (TAKEN.1.wait_while(taken, |n| *n >= most)).unwrap_or_else(|p| p.into_inner());
+        *taken += 1;
+        drop(taken);
+        let _place = Place;
         if how != Forced::Needed {
             return self.force_merge_shards(how, &|x| x == shard_id);
         }
@@ -8158,15 +8229,37 @@ impl Index {
             // the merge runs without the shard lock (writes and realtime GETs go on); the lock is taken only to
             // publish it. A background merge that replaced a source meanwhile makes the commit fail: start over.
             let _merging = shard.merging.wait();
+            // the segments it is about: those there are now, and what is made of them. Those that writers add meanwhile
+            // are not: there would be no end to them.
+            let ids = || {
+                shard
+                    .snapshot()
+                    .segs
+                    .iter()
+                    .map(|s| s.seg.id)
+                    .collect::<std::collections::HashSet<u64>>()
+            };
+            let (mut mine, mut made) = (ids(), std::collections::HashSet::new());
+            let mut again = 0;
             loop {
                 let cur = shard.snapshot();
-                let Some(picked) = self.forced_pick(&cur.segs, how) else {
+                let segs: Vec<SegState> = cur.segs.iter().filter(|s| mine.contains(&s.seg.id)).cloned().collect();
+                drop(cur);
+                let Some(picked) = self.forced_pick(&segs, how) else {
                     break;
                 };
+                // (what was made here is written again only with others, not for the rows deleted since)
+                if let [one] = picked[..] {
+                    let id = segs[one].seg.id;
+                    if made.contains(&id) {
+                        mine.remove(&id);
+                        continue;
+                    }
+                }
                 // (one merge of all is the last; a part of them leaves more to do)
-                let last = picked.len() == cur.segs.len();
-                let sources: Vec<SegState> = picked.iter().map(|i| cur.segs[*i].clone()).collect();
-                drop(cur);
+                let last = picked.len() == segs.len();
+                let sources: Vec<SegState> = picked.iter().map(|i| segs[*i].clone()).collect();
+                drop(segs);
                 let seg_id = self.seg_ids.next();
                 let merged = self.merge_segments(shard.id, seg_id, &sources)?;
                 let mut w = shard
@@ -8181,6 +8274,15 @@ impl Index {
                     if last {
                         break;
                     }
+                    mine.insert(seg_id);
+                    made.insert(seg_id);
+                } else {
+                    // (another merge took some of them)
+                    again += 1;
+                    if again > 16 {
+                        break;
+                    }
+                    mine = ids();
                 }
             }
         }
@@ -8329,15 +8431,28 @@ impl Index {
         }
         // manifest — before swapping the snapshot: deleting old files (segment Drop) does not get ahead of it. And before
         // the buffer is changed: without the manifest there is no merge, and what is queued means the sources still
-        if self.journal.get().is_some() {
+        let journal = self.journal.get().is_some();
+        let next = if journal { w.first_waiting() } else { w.settled };
+        let write = |segs: &Vec<SegState>, moved: &HashMap<(u64, u32), u32>| {
+            if !journal {
+                return self.write_local_manifest(shard.id, segs, w.published_seq, next);
+            }
             // (with the unpublished segments that are in it: see `keep_flushed`)
             let (all, seq, _) = self.staged_on(segs.clone(), w, |d| moved.get(&d).map_or(d, |row| (seg_id, *row)));
-            let next = w.first_waiting();
-            self.write_local_manifest(shard.id, &all, seq, next)?;
-            w.settled = next;
-        } else {
-            self.write_local_manifest(shard.id, &segs, w.published_seq, w.settled)?;
+            self.write_local_manifest(shard.id, &all, seq, next)
+        };
+        if let Err(e) = write(&segs, &moved) {
+            // (it may be in its place all the same, and only not be known to stay there: the files it names go when the
+            // one before it is back)
+            if let Some(seg) = &merged {
+                seg.keep_files(true);
+                if write(&cur.segs, &HashMap::new()).is_ok() {
+                    seg.keep_files(false);
+                }
+            }
+            return Err(e);
         }
+        w.settled = next;
         if let Some(seg) = &merged {
             let wr = &mut *w;
             for d in wr.pending_deletes.iter_mut() {
@@ -8439,19 +8554,26 @@ impl Index {
             })
             .collect();
         drop(snap);
-        let merged: Vec<EsResult<Option<Seg>>> = rdb_common::thread::scope(|sc| {
-            let hs: Vec<_> = jobs
-                .iter()
-                .skip(1)
-                .map(|(sources, seg_id)| sc.spawn(move || self.merge_segments(shard.id, *seg_id, sources)))
-                .collect();
-            let mut out = vec![self.merge_segments(shard.id, jobs[0].1, &jobs[0].0)];
-            out.extend(hs.into_iter().map(|h| {
-                h.join()
-                    .unwrap_or_else(|_| Err(EsError::new(500, "exception", "merge thread panicked")))
-            }));
-            out
-        });
+        // (one that fills the disk ends nothing but the writes of all)
+        let takes: u64 = (jobs.iter().flat_map(|j| &j.0)).map(|s| s.seg.store_bytes(None)).sum();
+        let merged: Vec<EsResult<Option<Seg>>> = if crate::obs::disk_space().is_some_and(|(_, free)| free < takes) {
+            let e = EsError::new(500, "exception", "there is no room on the disk for a merge");
+            jobs.iter().map(|_| Err(e.clone())).collect()
+        } else {
+            rdb_common::thread::scope(|sc| {
+                let hs: Vec<_> = jobs
+                    .iter()
+                    .skip(1)
+                    .map(|(sources, seg_id)| sc.spawn(move || self.merge_segments(shard.id, *seg_id, sources)))
+                    .collect();
+                let mut out = vec![self.merge_segments(shard.id, jobs[0].1, &jobs[0].0)];
+                out.extend(hs.into_iter().map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(EsError::new(500, "exception", "merge thread panicked")))
+                }));
+                out
+            })
+        };
         let mut any = false;
         let mut first_err = None;
         for ((sources, seg_id), merged) in jobs.into_iter().zip(merged) {
@@ -8493,10 +8615,15 @@ impl Index {
                     // (memory may have been short for any other reason: small ones go on, or segments would pile up)
                     let less = ((most / 2).max(always), std::time::Instant::now() + MERGE_LESS);
                     *shard.fewer.lock().unwrap_or_else(|p| p.into_inner()) = Some(less);
+                } else {
+                    // (a full disk, a damaged block: at once it would fail again, after all that work)
+                    let n = shard.merge_fails.fetch_add(1, Ordering::Relaxed).min(6);
+                    pause(Some(std::time::Instant::now() + std::time::Duration::from_secs(5 << n)));
                 }
                 Err(e)
             }
             None => {
+                shard.merge_fails.store(0, Ordering::Relaxed);
                 // (one of half that size at least went well: the next may be larger)
                 if any {
                     let mut fewer = shard.fewer.lock().unwrap_or_else(|p| p.into_inner());
@@ -8764,12 +8891,33 @@ impl AliasMeta {
         };
         let both: Option<Arc<str>> = text("routing");
         AliasMeta {
-            is_write: d.get("is_write_index").and_then(|x| x.as_bool()),
-            filter: d.get("filter").cloned().map(Arc::new),
+            is_write: d.get("is_write_index").and_then(crate::sparse::boolean),
+            filter: d.get("filter").filter(|f| !f.is_null()).cloned().map(Arc::new),
             index_routing: text("index_routing").or(both.clone()),
             search_routing: text("search_routing").or(both),
-            is_hidden: d.get("is_hidden").and_then(|x| x.as_bool()),
+            is_hidden: d.get("is_hidden").and_then(crate::sparse::boolean),
         }
+    }
+
+    /// As a request that asks for the alias gets it.
+    pub fn shown(&self) -> J {
+        let mut o = serde_json::Map::new();
+        if let Some(w) = self.is_write {
+            o.insert("is_write_index".into(), J::Bool(w));
+        }
+        if let Some(f) = &self.filter {
+            o.insert("filter".into(), (**f).clone());
+        }
+        if let Some(r) = &self.index_routing {
+            o.insert("index_routing".into(), J::String(r.to_string()));
+        }
+        if let Some(r) = &self.search_routing {
+            o.insert("search_routing".into(), J::String(r.to_string()));
+        }
+        if let Some(h) = self.is_hidden {
+            o.insert("is_hidden".into(), J::Bool(h));
+        }
+        J::Object(o)
     }
 
     /// Whether wildcards leave out the alias, which is called `name`: one that begins with a dot is hidden unless it
@@ -9246,7 +9394,24 @@ impl Catalog {
                 .filter(|(_, a)| a.is_write == Some(true))
                 .map(|(k, _)| k)
                 .collect();
+            // (the alias of a stream: writes go where those of the stream go)
+            let of_stream = |i: &String| -> Option<&str> {
+                let streams = self.meta.get("data_streams")?;
+                let all = streams.values().find_map(|ds| {
+                    let all = ds["indices"].as_array()?;
+                    all.iter().any(|x| x.as_str() == Some(i)).then_some(all)
+                })?;
+                let is_in = |x: &String| all.iter().any(|y| y.as_str() == Some(x));
+                all.last()?.as_str().filter(|_| m.keys().all(is_in))
+            };
+            let hidden = |i: &&String| i.starts_with(".ds-");
+            let stream = (w.first().copied().or(m.keys().next()))
+                .filter(hidden)
+                .and_then(of_stream);
             let target = match (w.first(), m.len()) {
+                _ if stream.is_some() && (!w.is_empty() || m.values().all(|a| a.is_write.is_none())) => {
+                    stream.unwrap_or_default().to_string()
+                }
                 (Some(x), _) => (*x).clone(),
                 (None, 1) if m.values().all(|a| a.is_write.is_none()) => m.keys().next().cloned().unwrap_or_default(),
                 _ => {
@@ -9324,11 +9489,51 @@ pub(crate) fn filter_search(body: &mut J, f: &J) {
     }
     let query = o.get("query").cloned();
     if query.is_some() || !instead {
-        let query = query.unwrap_or_else(|| serde_json::json!({"match_all": {}}));
+        let mut query = query.unwrap_or_else(|| serde_json::json!({"match_all": {}}));
+        within_knn(&mut query, f);
         o.insert(
             "query".into(),
             serde_json::json!({"bool": {"must": [query], "filter": [f]}}),
         );
+    }
+}
+
+/// Gives the `knn` clauses of a query the filter `f`: they look for the nearest of the documents that are seen.
+fn within_knn(q: &mut J, f: &J) {
+    util::paced(1);
+    let Some(o) = q.as_object_mut().filter(|o| o.len() == 1) else {
+        return;
+    };
+    let Some((kind, body)) = o.iter_mut().next() else {
+        return;
+    };
+    let each = |body: &mut J, keys: &[&str]| {
+        for k in keys {
+            match body.get_mut(*k) {
+                Some(J::Array(l)) => l.iter_mut().for_each(|q| within_knn(q, f)),
+                Some(q) => within_knn(q, f),
+                None => {}
+            }
+        }
+    };
+    match kind.as_str() {
+        "knn" => {
+            if let Some(s) = body.as_object_mut() {
+                let mut all = match s.remove("filter") {
+                    None | Some(J::Null) => vec![],
+                    Some(J::Array(l)) => l,
+                    Some(one) => vec![one],
+                };
+                all.push(f.clone());
+                s.insert("filter".into(), J::Array(all));
+            }
+        }
+        "bool" => each(body, &["must", "should", "filter", "must_not"]),
+        "dis_max" => each(body, &["queries"]),
+        "boosting" => each(body, &["positive", "negative"]),
+        "constant_score" => each(body, &["filter"]),
+        "function_score" | "script_score" => each(body, &["query"]),
+        _ => {}
     }
 }
 
@@ -10329,7 +10534,10 @@ impl StructCache {
 
     /// Evicts the least recently used entries but `keep` while the cache holds more than `cap` bytes.
     fn evict(&self, g: &mut StructMap, cap: usize, keep: StructKey) {
-        self.evict_until(g, keep, |g| g.1 <= cap);
+        // (looking for the oldest goes over all of them: not for each new one)
+        if g.1 > cap {
+            self.evict_until(g, keep, |g| g.1 <= cap - cap / 8);
+        }
     }
 
     /// Charges `bytes` more of entry `k` to the budget, evicting other entries while the budget has no room.
@@ -10338,7 +10546,9 @@ impl StructCache {
         if bytes == 0 {
             return;
         }
-        if self.evict_until(g, k, |_| b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok()) {
+        let reserve = || b.try_reserve(rdb_common::mem::Pool::Cache, bytes).is_ok();
+        let least = g.1 - g.1 / 8;
+        if reserve() || self.evict_until(g, k, |g| g.1 <= least && reserve()) || reserve() {
             if let Some(e) = g.0.get_mut(&k) {
                 e.charged += bytes;
             } else {
@@ -10529,6 +10739,16 @@ impl Index {
             self.has_vectors.store(true, Ordering::Relaxed);
         }
         let mut nested = Vec::with_capacity(dirs.len());
+        // (all of them are named in the file of the segment itself. In that of one they would lead to each other for ever)
+        let mut tags = std::collections::HashSet::new();
+        if child.is_some() && !dirs.is_empty() || !dirs.iter().all(|d| tags.insert(d.tag.as_str())) {
+            return Err(EsError::new(
+                500,
+                "corrupt_index_exception",
+                format!("the tables of nested objects of [{base}] are not those of a segment"),
+            ));
+        }
+        drop(tags);
         for dir in dirs {
             let of = ChildOf {
                 path: dir.path.clone(),
@@ -10600,6 +10820,11 @@ impl Index {
             .lock()
             .map(|w| w.pending.len() + w.inflight.iter().map(|(_, b, _, _)| b.len()).sum::<usize>())
             .unwrap_or(0)
+    }
+
+    /// The number the next operation of a shard would get.
+    pub fn next_seq(&self, shard: u32) -> EsResult<u64> {
+        Ok(self.shards[shard as usize].lock_settled()?.next_seq)
     }
 
     /// Forget everything about a shard (the node no longer holds this copy): segments, buffer, ids, sequence numbers.
@@ -11162,6 +11387,18 @@ pub enum ReplicaOp {
 }
 
 impl ReplicaOp {
+    /// About what it takes.
+    pub(crate) fn bytes(&self) -> usize {
+        let texts = match self {
+            ReplicaOp::Index { id, source, .. } => id.len() + source.len(),
+            ReplicaOp::Delete { id, .. } => id.len(),
+            ReplicaOp::IndexRouted {
+                id, source, routing, ..
+            } => id.len() + source.len() + routing.len(),
+        };
+        std::mem::size_of::<ReplicaOp>() + texts
+    }
+
     pub fn seq_no(&self) -> u64 {
         match self {
             ReplicaOp::Index { seq_no, .. }

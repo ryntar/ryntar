@@ -525,11 +525,11 @@ fn in_bounds(lat: f64, lon: f64, top: f64, left: f64, bottom: f64, right: f64) -
 /// A bounding box as top, left, bottom, right.
 fn parse_bounds(b: &J) -> Option<[f64; 4]> {
     if let (Some(tl), Some(br)) = (b.get("top_left"), b.get("bottom_right")) {
-        let ((top, left), (bottom, right)) = (geo::parse_point(tl)?, geo::parse_point(br)?);
+        let ((top, left), (bottom, right)) = (geo::parse_corner(tl, true, false)?, geo::parse_corner(br, false, true)?);
         return Some([top, left, bottom, right]);
     }
     if let (Some(tr), Some(bl)) = (b.get("top_right"), b.get("bottom_left")) {
-        let ((top, right), (bottom, left)) = (geo::parse_point(tr)?, geo::parse_point(bl)?);
+        let ((top, right), (bottom, left)) = (geo::parse_corner(tr, true, true)?, geo::parse_corner(bl, false, false)?);
         return Some([top, left, bottom, right]);
     }
     let n = |k: &str| b.get(k).and_then(|x| x.as_f64());

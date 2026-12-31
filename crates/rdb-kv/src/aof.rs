@@ -403,6 +403,27 @@ impl Replay {
             if last {
                 let end = open.map_or(end, |(at, _)| at);
                 if fs::metadata(p)?.len() > end {
+                    let all = fs::metadata(p)?.len();
+                    // (a crash leaves part of the last record. A damaged length looks the same, with whole ones after it:
+                    // nothing of it is thrown away)
+                    let aside = p.with_file_name("journal.cut");
+                    let keep = || {
+                        let mut from = File::open(p)?;
+                        io::Seek::seek(&mut from, io::SeekFrom::Start(end))?;
+                        io::copy(&mut from, &mut File::create(&aside)?)
+                    };
+                    let kept = match keep() {
+                        Ok(_) => format!("they are kept in {}", aside.display()),
+                        Err(e) => {
+                            let _ = fs::remove_file(&aside);
+                            format!("they could not be kept: {e}")
+                        }
+                    };
+                    crate::rdb_log(&format!(
+                        "kv: {} ends within a record at byte {end}: the {} bytes from there are left out, {kept}",
+                        p.display(),
+                        all - end
+                    ));
                     let f = OpenOptions::new().write(true).open(p)?;
                     f.set_len(end)?;
                     // (before anything goes into a later one)
@@ -594,6 +615,23 @@ impl Aof {
             .wait_while(g, |s| *s < seq && !self.failed.load(Ordering::Relaxed) && always())
             .unwrap_or_else(|p| p.into_inner());
         *g >= seq || !self.failed.load(Ordering::Relaxed) && !always()
+    }
+
+    /// Whether all that was written until now is on disk, waiting for it at most until `end` and as long as not `gone`.
+    pub fn on_disk(&self, end: Option<std::time::Instant>, gone: &dyn Fn() -> bool) -> bool {
+        let seq = self.st.lock().unwrap_or_else(|p| p.into_inner()).seq;
+        let mut g = self.synced.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if *g >= seq {
+                return true;
+            }
+            let left = end.map(|e| e.saturating_duration_since(std::time::Instant::now()));
+            if left.is_some_and(|l| l.is_zero()) || self.failed.load(Ordering::Relaxed) || gone() {
+                return false;
+            }
+            let part = left.unwrap_or(Duration::MAX).min(Duration::from_millis(100));
+            g = self.done.wait_timeout(g, part).unwrap_or_else(|p| p.into_inner()).0;
+        }
     }
 
     /// Why no more is written: the last write of the journal failed (`MISCONF`, as Redis answers).

@@ -480,7 +480,7 @@ fn wants(srv: &Server, i: usize, d: &mut Text) -> EsResult<Vec<(String, Piece)>>
                 let missing = || missing(id, &f.path);
                 let e = Endpoint::find(srv, id).ok_or_else(missing)?;
                 let cut = match f.extra.get("chunking_settings") {
-                    Some(c) => Chunking::parse(c)?,
+                    Some(c) => Chunking::kept(c)?,
                     None => e.chunking()?,
                 };
                 check_model(&mapping, f, &e)?;
@@ -879,15 +879,17 @@ pub(crate) fn show(src: &mut J, wanted: bool) {
     }
     let fields = o.get_mut(KEY).and_then(J::as_object_mut);
     for e in fields.into_iter().flat_map(|f| f.values_mut()) {
-        let chunks = e["inference"]["chunks"].as_object_mut();
+        let chunks = e.get_mut("inference").and_then(|i| i.get_mut("chunks"));
         for c in chunks
+            .and_then(J::as_object_mut)
             .into_iter()
             .flat_map(|c| c.values_mut())
             .filter_map(J::as_array_mut)
             .flatten()
         {
-            let bytes = c["embeddings"]
-                .as_str()
+            let bytes = c
+                .get("embeddings")
+                .and_then(J::as_str)
                 .and_then(|t| base64::engine::general_purpose::STANDARD.decode(t).ok());
             if let Some(b) = bytes {
                 c["embeddings"] = b
@@ -977,7 +979,7 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
                     if !ctx
                         .mapping
                         .fields
-                        .get(&vectors_of(&f.path))
+                        .get(&vectors_of(own(f)))
                         .is_some_and(|v| v.extra.contains_key(MODEL))
                     {
                         // (no document has a vector)
@@ -990,7 +992,7 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
                             s.field
                         ))
                     })?;
-                    Ok(nearest(&f.path, crate::vectors::KnnQ::of(vector, s.boost)))
+                    Ok(nearest(own(f), crate::vectors::KnnQ::of(vector, s.boost)))
                 }
                 (_, Some(q)) => Ok(q.clone()),
                 (None, None) => Ok(Q::MatchNone),
@@ -1011,7 +1013,7 @@ pub(crate) fn form(ctx: &ShardCtx<'_>, q: &Q) -> EsResult<Option<Q>> {
                 return Err(EsError::new(400, "query_shard_exception", why));
             }
             let key = Arc::as_ptr(k) as *const () as usize;
-            let made = ctx.expand_once(key, || Ok(nearest(&f.path, (**k).clone())))?;
+            let made = ctx.expand_once(key, || Ok(nearest(own(f), (**k).clone())))?;
             Ok(Some((*made).clone()))
         }
         _ => Ok(None),
@@ -1060,7 +1062,7 @@ pub(crate) fn refused(f: &FieldDef, q: &Q) -> Option<EsError> {
 
 /// The vectors a query searches the field `f` for.
 fn asked_for(ctx: &ShardCtx<'_>, q: &Q, f: &FieldDef, out: &mut Vec<Vec<f32>>) {
-    let is_f = |name: &str| ctx.mapping.get(name).is_some_and(|x| x.path == f.path);
+    let is_f = |name: &str| ctx.mapping.get(name).is_some_and(|x| own(x) == own(f));
     match q {
         Q::Semantic(s) if is_f(&s.field) => out.extend(s.vectors.get(search_endpoint_of(f)).and_then(floats)),
         Q::Knn(k) if is_f(&k.field) => out.extend(floats(&k.vector)),
@@ -1114,7 +1116,7 @@ pub(crate) fn best_pieces(
         return Ok(Vec::new());
     }
     let src: J = crate::util::read_back(&st.seg.source(row)?, "the source of a document")?;
-    let Some(e) = entry(&src, &f.path) else {
+    let Some(e) = entry(&src, own(f)) else {
         return Ok(Vec::new());
     };
     let similarity = e[MODEL]["similarity"].as_str().unwrap_or("");
@@ -1168,13 +1170,18 @@ fn mentions(v: &J, any: bool) -> bool {
     }
 }
 
+/// Where the vectors of a field are kept: with the field itself, whatever it is called here.
+fn own(f: &FieldDef) -> &str {
+    f.alias_of.as_deref().unwrap_or(&f.path)
+}
+
 /// Puts the vectors of their words into the queries of a request that need them.
 pub(crate) fn rewrite(srv: &Server, body: &mut J, expr: Option<&str>) -> EsResult<()> {
     if !mentions(body, inference::any(srv)) {
         return Ok(());
     }
     let mut fields = Fields(HashMap::new());
-    let indices = match srv.cat().resolve(expr.unwrap_or("_all"), true) {
+    let indices = match crate::join::indices_of(srv, expr.unwrap_or("_all")) {
         Ok(l) => l,
         // (that is told where it is searched)
         Err(_) => return Ok(()),

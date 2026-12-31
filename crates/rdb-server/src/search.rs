@@ -961,6 +961,7 @@ impl SearchReq {
                     .map(|f| crate::hitfields::FieldReq {
                         pattern: f.to_string(),
                         format: None,
+                        unmapped: false,
                     })
                     .collect()),
                 (None, None) => Ok(vec![]),
@@ -998,7 +999,7 @@ impl SearchReq {
         let collapse = match o.get("collapse") {
             None | Some(J::Null) => None,
             Some(c) => Some(Collapse {
-                scored: query_def.is_some() || knn_def.is_some(),
+                scored: query_def.is_some() || knn_def.is_some() || o.contains_key("retriever"),
                 ..Collapse::parse(c)?
             }),
         };
@@ -1051,7 +1052,8 @@ impl SearchReq {
         if collapse.is_some() && !rescore.is_empty() {
             return Err(EsError::illegal("cannot use `collapse` in conjunction with `rescore`"));
         }
-        if collapse.is_some() && o.contains_key("search_after") && sort.len() != 1 {
+        let same = |c: &Collapse| matches!(&sort[..], [s] if matches!(&s.field, SortField::Field(f) if *f == c.field));
+        if o.contains_key("search_after") && collapse.as_ref().is_some_and(|c| !same(c)) {
             return Err(EsError::illegal(
                 "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on the same field. Multiple sort fields are not allowed.",
             ));
@@ -1254,12 +1256,12 @@ impl SearchReq {
     fn needs_scores(&self) -> bool {
         // without hits (size 0) the score is needed only by aggregations that read it (top_hits, the
         // samplers, a top_metrics sorted by it)
-        let hits = self.size > 0
-            || self.scripts.as_ref().is_some_and(|s| s.scores)
-            || self.aggs.as_ref().is_some_and(aggs_need_scores);
+        // (they read it whatever the hits are sorted by)
+        let aggs = self.scripts.as_ref().is_some_and(|s| s.scores) || self.aggs.as_ref().is_some_and(aggs_need_scores);
         self.min_score.is_some()
             || self.query.forces_scores()
-            || (hits
+            || aggs
+            || (self.size > 0
                 && (!self.explicit_sort
                     || self.track_scores
                     || !self.rescore.is_empty()
@@ -2548,7 +2550,12 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
                 c.keys[0] = SK::Score(c.score);
             }
         }
-        window.sort_by(|a, b| {
+        // (the first query has the same weight in those that the second one does not see)
+        for c in &mut cands[n..] {
+            c.score *= r.query_weight;
+            c.keys[0] = SK::Score(c.score);
+        }
+        cands.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(Ordering::Equal)
@@ -6121,6 +6128,7 @@ pub(crate) fn nested_page(
     let mut max_score = f32::NEG_INFINITY;
     let mut cands: Vec<Cand> = Vec::with_capacity(rows.len() as usize);
     for row in rows {
+        crate::util::paced(1);
         let score = score_of(row);
         if score > max_score {
             max_score = score;
@@ -6373,7 +6381,7 @@ mod request_limit_tests {
         assert_eq!(ids(&q(json!({"match": {"_id": "d7"}})).1), vec!["d7"]);
         assert!(ids(&q(json!({"term": {"_id": "missing"}})).1).is_empty());
         // prefix: d1 and d10..d19
-        assert_eq!(ids(&q(json!({"prefix": {"_id": "d1"}})).1).len(), 11);
+        assert_eq!(q(json!({"prefix": {"_id": "d1"}})).0, 400);
         assert_eq!(
             q(json!({"exists": {"field": "_id"}})).1["hits"]["total"]["value"],
             json!(20)
@@ -6381,8 +6389,6 @@ mod request_limit_tests {
         // inside a bool filter, and negated
         let r = q(json!({"bool": {"filter": [{"term": {"k": "g1"}}, {"terms": {"_id": ["d1", "d2", "d6"]}}]}})).1;
         assert_eq!(ids(&r), vec!["d1", "d6"]);
-        let r = q(json!({"bool": {"must_not": [{"prefix": {"_id": "d1"}}]}})).1;
-        assert_eq!(r["hits"]["total"]["value"], json!(9));
         // a deleted document is not found by its id
         assert_eq!(call(&s, "DELETE", "/x/_doc/d3?refresh=true", "").0, 200);
         assert!(ids(&q(json!({"term": {"_id": "d3"}})).1).is_empty());

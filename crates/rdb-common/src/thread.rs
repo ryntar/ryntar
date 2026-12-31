@@ -194,51 +194,35 @@ pub fn side_by_side<I: Send, T: Send>(jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -
     at_most(AT_ONCE, jobs, f)
 }
 
-/// Runs `f` with each of `jobs` on a thread of its own, `most` of them at a time at most; the results are in the order
-/// of the jobs. An error is the payload of a panic. Where no thread is to be had, a job waits for those that run, and the
-/// last resort is the thread of the caller.
+/// Runs `f` with each of `jobs` on `most` threads at most; the results are in the order of the jobs. An error is the payload
+/// of a panic. Where not all of the threads are to be had, those there are do the work, and the last resort is the thread
+/// of the caller.
 pub fn at_most<I: Send, T: Send>(most: usize, jobs: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<t::Result<T>> {
     let most = most.max(1);
-    struct Done(crate::sync::mpsc::Sender<()>);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-        }
-    }
+    use crate::sync::atomic::{AtomicUsize, Ordering};
+    let most = most.clamp(1, jobs.len().max(1));
     let jobs: Vec<crate::sync::Mutex<Option<I>>> = jobs.into_iter().map(|j| crate::sync::Mutex::new(Some(j))).collect();
-    let take = |i: usize| jobs[i].lock().unwrap_or_else(|p| p.into_inner()).take();
-    let run = |i: usize| take(i).map(&f);
-    let (tx, over) = crate::sync::mpsc::channel();
+    let done: Vec<crate::sync::Mutex<Option<t::Result<T>>>> =
+        jobs.iter().map(|_| crate::sync::Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        let Some(job) = jobs.get(i) else { break };
+        let job = job.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let made = job.map(|j| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(j))));
+        *done[i].lock().unwrap_or_else(|p| p.into_inner()) = made;
+    };
     scope(|s| {
-        let mut running = 0;
-        let mut all = Vec::with_capacity(jobs.len());
-        for i in 0..jobs.len() {
-            loop {
-                if running < most {
-                    let (run, done) = (&run, Done(tx.clone()));
-                    let work = move || {
-                        let _done = done;
-                        run(i)
-                    };
-                    if let Ok(h) = Builder::new().spawn_scoped(s.0, work) {
-                        running += 1;
-                        all.push(ScopedJoinHandle(At::Thread(h)));
-                        break;
-                    }
-                    // (the work that was not begun has said that it is over)
-                    let _ = over.recv();
-                    if running == 0 {
-                        let here = std::panic::AssertUnwindSafe(|| run(i));
-                        all.push(ScopedJoinHandle(At::Here(std::panic::catch_unwind(here))));
-                        break;
-                    }
-                }
-                let _ = over.recv();
-                running -= 1;
-            }
+        let began = (0..most).take_while(|_| Builder::new().spawn_scoped(s.0, work).is_ok());
+        if began.count() == 0 {
+            work();
         }
-        all.into_iter().map(ScopedJoinHandle::join).collect()
-    })
+    });
+    let done = done
+        .into_iter()
+        .map(|r| r.into_inner().unwrap_or_else(|p| p.into_inner()));
+    done.map(|r| r.unwrap_or_else(|| Err(Box::new("a job was not begun"))))
+        .collect()
 }
 
 thread_local! {

@@ -6,7 +6,7 @@ use super::call::Fun;
 use super::fault::{thrown, NO_REASON};
 use super::misc::{java_max, java_min, Obj};
 use super::run::Run;
-use super::types::{table, Member, Prim};
+use super::types::{table, Class, Member, Prim};
 use super::*;
 
 pub fn class_of(m: &Member) -> &'static str {
@@ -259,8 +259,10 @@ fn on_fun(run: &mut Run, v: &V, f: &Shared<Fun>, m: &Member, a: &[V]) -> EsResul
         return Err(coll::null());
     }
     match (m.name, a) {
-        ("andThen", [g]) => match f.borrow().face().and_then(|c| c.fun) {
-            Some("accept") => some(Fun::Both(this(), g.clone())),
+        ("andThen", [g]) => match f.borrow().face() {
+            face @ Some(Class {
+                fun: Some("accept"), ..
+            }) => some(Fun::Both(this(), g.clone(), face)),
             _ => some(Fun::Chain(this(), g.clone())),
         },
         ("compose", [g]) => some(Fun::Chain(g.clone(), this())),

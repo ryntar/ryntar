@@ -291,6 +291,9 @@ impl Client {
         if obj.get("terminate_after").is_some_and(|t| t.as_u64() != Some(0)) {
             return Err(Error::Usage("scan: [terminate_after] would leave documents out"));
         }
+        if obj.get("from").is_some_and(|f| !f.is_null() && f.as_u64() != Some(0)) {
+            return Err(Error::Usage("scan: [from] would leave documents out of every page"));
+        }
         if !obj.contains_key("sort") {
             return Err(Error::Usage(
                 "scan: the request body needs a [sort] with a unique last field",

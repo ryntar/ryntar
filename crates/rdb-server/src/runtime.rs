@@ -771,6 +771,17 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
             queries_of(a, &mut query)?;
         }
     }
+    let clauses = match o.get_mut("knn") {
+        Some(J::Array(l)) => l.as_mut_slice(),
+        Some(one) => std::slice::from_mut(one),
+        None => &mut [],
+    };
+    for f in clauses.iter_mut().filter_map(|c| c.get_mut("filter")) {
+        query(f)?;
+    }
+    if let Some(r) = o.get_mut("retriever") {
+        of_retriever(r, &mut query)?;
+    }
     // aggregations and sorting read the fields as columns computed per segment (see `column`)
     let mut cols = Map::new();
     for key in ["aggs", "aggregations", "sort"] {
@@ -912,6 +923,20 @@ fn queries_of(aggs: &mut J, f: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsResu
         }
     }
     Ok(())
+}
+
+/// Gives `query` the queries inside a retriever.
+fn of_retriever(r: &mut J, query: &mut dyn FnMut(&mut J) -> EsResult<()>) -> EsResult<()> {
+    match r {
+        J::Array(l) => l.iter_mut().try_for_each(|r| of_retriever(r, query)),
+        J::Object(o) => o.iter_mut().try_for_each(|(k, v)| match k.as_str() {
+            // (the text a `text_similarity_reranker` or `rrf` looks for is no query)
+            "query" | "filter" if v.is_object() || v.is_array() => query(v),
+            _ if v.is_object() || k == "retrievers" => of_retriever(v, query),
+            _ => Ok(()),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Replaces the leaf queries on runtime fields by `__runtime` queries.

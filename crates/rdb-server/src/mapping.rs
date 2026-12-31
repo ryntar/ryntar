@@ -466,10 +466,22 @@ pub fn is_fixed_but_quiet() -> bool {
     FIXED.with(|f| f.get()) == Fix::Columns
 }
 
+/// [`fix`] while there are masters that do not know that a `constant_keyword` gets its value from a document: until
+/// then it has none.
+pub fn fix_but_constants() -> Fixed {
+    Fixed(FIXED.with(|f| f.replace(Fix::Fields)))
+}
+
+/// Whether the first value of a `constant_keyword` is that of all documents. (A replica hears it from the masters.)
+pub fn learns_constants() -> bool {
+    matches!(FIXED.with(|f| f.get()), Fix::Nothing | Fix::All)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Fix {
     Nothing,
     Columns,
+    Fields,
     All,
 }
 
@@ -916,6 +928,32 @@ impl Mapping {
         changed
     }
 
+    /// Leaves out what `there` has as something else: a field where it has an object, or the other way round.
+    pub fn leave_fitting(&mut self, there: &Mapping) {
+        let is_field = |m: &Mapping, p: &str| m.fields.contains_key(p);
+        let within_field = |mine: &Mapping, p: &str| {
+            let above = p.char_indices().filter(|(_, c)| *c == '.').map(|(i, _)| &p[..i]);
+            above.into_iter().any(|a| is_field(there, a) && !is_field(mine, a))
+        };
+        let is_object = |p: &str| there.objects.contains(p) || there.nested.contains_key(p);
+        let new = |p: &String| !is_field(there, p);
+        let fields = self.fields.keys().filter(|p| new(p));
+        let bad: Vec<String> = fields
+            .filter(|p| is_object(p) || within_field(self, p))
+            .cloned()
+            .collect();
+        let objects = self.objects.iter().chain(self.nested.keys()).filter(|p| !is_object(p));
+        let wrong = |p: &&String| is_field(there, p) && !is_field(self, p) || within_field(self, p);
+        let bad_objects: Vec<String> = objects.filter(wrong).cloned().collect();
+        for p in bad {
+            self.fields.remove(&p);
+        }
+        for p in bad_objects {
+            self.objects.remove(&p);
+            self.nested.remove(&p);
+        }
+    }
+
     /// Brings the definitions of the aliases to those of the fields they stand for.
     pub fn sync_aliases(&mut self) {
         let of = |f: &FieldDef| Some((f.path.clone(), f.alias_of.clone()?));
@@ -1004,10 +1042,11 @@ impl Mapping {
             ))),
             None if !object && self.is_object(path) => mixed(path),
             None if declared == "object"
-                && matches!(v.get("enabled"), Some(J::Bool(false)))
-                && !self.disabled.contains(path)
                 && self.is_object(path)
-                && !self.nested.contains_key(path) =>
+                && !self.nested.contains_key(path)
+                && v.get("enabled")
+                    .and_then(crate::sparse::boolean)
+                    .is_some_and(|on| on == self.disabled.contains(path)) =>
             {
                 Err(EsError::new(
                     500,
@@ -1160,7 +1199,7 @@ impl Mapping {
 
     /// Whether this mapping knows something from documents that `base` does not.
     pub fn learned_over(&self, base: &Mapping) -> bool {
-        self.columns_over(base) || self.quiet_over(base)
+        self.columns_over(base) || self.quiet_over(base) || self.constants_over(base)
     }
 
     /// [`Mapping::learned_over`] of what [`Mapping::merge_new_fields`] takes over.
@@ -1170,6 +1209,34 @@ impl Mapping {
             Some(b) => vector_dims(b) == Some(0) && vector_dims(f) != Some(0),
         }) || self.objects.iter().any(|o| !base.objects.contains(o))
             || self.nested.keys().any(|n| !base.nested.contains_key(n))
+    }
+
+    /// [`Mapping::learned_over`] of what [`Mapping::take_constants`] takes over.
+    fn constants_over(&self, base: &Mapping) -> bool {
+        self.constants.len() > base.constants.len()
+    }
+
+    /// The value of the `constant_keyword` field `path`, which has none.
+    pub fn set_constant(&mut self, path: &str, value: &str) {
+        let Some(def) = self.fields.get_mut(path).filter(|f| f.constant.is_none()) else {
+            return;
+        };
+        def.constant = Some(value.to_string());
+        def.extra.insert("value".into(), J::String(value.to_string()));
+        let of = (def.path.clone(), def.col, value.to_string());
+        self.constants.push(of);
+        self.sync_aliases();
+    }
+
+    /// Takes the values `other` has for the fields `constant_keyword` that have none here: they get them from the first
+    /// document with one.
+    pub fn take_constants(&mut self, other: &Mapping) {
+        for (path, _, value) in &other.constants {
+            let here = self.fields.get(path);
+            if here.is_some_and(|f| f.declared.as_deref() == Some("constant_keyword")) {
+                self.set_constant(path, value);
+            }
+        }
     }
 
     /// [`Mapping::learned_over`] of what [`Mapping::merge_quiet`] takes over.
@@ -2289,7 +2356,8 @@ impl Mapping {
     pub fn knows_all_of(&self, path: &str, o: &serde_json::Map<String, J>) -> bool {
         let known_field = |f: &FieldDef| {
             // (dimensions and constants are learned from values, and values are copied to other fields)
-            let learns = matches!(f.ty, FType::DenseVector(_)) || f.declared.as_deref() == Some("constant_keyword");
+            let learns = matches!(f.ty, FType::DenseVector(_))
+                || f.constant.is_none() && f.declared.as_deref() == Some("constant_keyword");
             !learns && f.copy_to.is_empty() && !self.flattened.contains(&f.path)
         };
         o.iter().all(|(k, v)| {
@@ -2431,6 +2499,11 @@ impl Mapping {
             if let Some(o) = m.as_object_mut() {
                 if o.get("type").is_none_or(|t| t.is_null()) {
                     o.insert("type".into(), own.into());
+                }
+                // (a date that was seen by a format of its own is read by it)
+                let date = matches!(o.get("type").and_then(|t| t.as_str()), Some("date" | "date_nanos"));
+                if let Some(f) = date_format.as_deref().filter(|f| date && *f != DEFAULT_DATE_FORMATS[0]) {
+                    o.entry("format").or_insert_with(|| f.into());
                 }
             }
             // the whole path as a single name: ancestor objects are already registered by the caller
@@ -2843,6 +2916,10 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
         ("index_prefixes", "null"),
         ("time_series_metric", "null"),
         ("on_script_error", "fail"),
+        ("max_shingle_size", "3"),
+        ("enable_position_increments", "true"),
+        ("positive_score_impact", "true"),
+        ("time_series_dimension", "false"),
         ("index_options", "positions"),
     ] {
         if name == "index_options" && !ty.is_text() {
@@ -2856,6 +2933,9 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
             &word(kept(v.get(name)).as_ref()),
         );
     }
+    if let (Some(was), Some(now)) = (&old.constant, v.get("value").filter(|v| !v.is_null())) {
+        differs("value", was, &json_word(now));
+    }
     let script = crate::fieldscript::printed;
     differs("script", &script(old.extra.get("script")), &script(v.get("script")));
     use crate::ranges::RangeKind::Date as Dates;
@@ -2863,6 +2943,15 @@ fn check_fixed(path: &str, old: &FieldDef, ty: &FType, v: &J) -> EsResult<()> {
     | (FType::Range(Dates { format: was }), FType::Range(Dates { format: now })) = (&old.ty, ty)
     {
         differs("format", was, now);
+    }
+    // (documents have been linked by them: there may be more, not fewer)
+    if old.type_name() == "join" && v.get("relations").is_some() {
+        let now = crate::join::pairs(v);
+        for (p, c) in crate::join::relations(old).iter().filter(|r| !now.contains(r)) {
+            why.push_str(&format!(
+                "\n\tCannot remove child [{c}] of parent [{p}] in join field [{path}]"
+            ));
+        }
     }
     if why.is_empty() {
         return Ok(());
@@ -3106,11 +3195,9 @@ impl Settings {
         for pattern in flat.iter().filter(many).map(|(k, _)| k.clone()).collect::<Vec<_>>() {
             flat.remove(&pattern);
             let set = self.raw.as_object().into_iter().flatten();
-            let fixed = |k: &str| {
-                let of = ["index.number_of_", "index.analysis", "index.sort."];
-                k == CLOSED || of.iter().any(|f| k.starts_with(f))
-            };
-            let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && !fixed(k));
+            // (what cannot be changed stays)
+            let free = |k: &str| k != CLOSED && crate::ixsettings::may_change(k);
+            let these = set.filter(|(k, _)| crate::util::named(&pattern, k) && free(k));
             let these: Vec<String> = these.map(|(k, _)| k.clone()).collect();
             flat.extend(these.into_iter().map(|k| (k, J::Null)));
         }

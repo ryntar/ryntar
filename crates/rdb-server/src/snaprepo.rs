@@ -749,6 +749,14 @@ pub fn delete_snapshots(
             skipped: true,
             ..Default::default()
         }),
+        Err(e) if !there.is_empty() => {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn,
+                "the snapshot is deleted, its files are left to the next deletion"; error = e.reason.as_str());
+            Ok(Collected {
+                skipped: true,
+                ..Default::default()
+            })
+        }
         r => r,
     }
 }

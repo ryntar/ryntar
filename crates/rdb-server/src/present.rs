@@ -273,6 +273,18 @@ pub fn of_raw<'v>(
         let shape = |(lat, lon): (f64, f64)| json!({"coordinates": [lon, lat], "type": "Point"});
         return points.filter_map(|p| printed(&shape(p), format)).collect();
     }
+    if matches!(f.ty, FType::GeoShape) {
+        // (a list of shapes is as many values)
+        fn each<'v>(v: &'v J, out: &mut Vec<&'v J>) {
+            match v {
+                J::Array(a) => a.iter().for_each(|v| each(v, out)),
+                v => out.push(v),
+            }
+        }
+        let mut all = vec![];
+        raw.into_iter().for_each(|v| each(v, &mut all));
+        raw = all;
+    }
     let mut vals: Vec<J> = raw
         .into_iter()
         .filter_map(|v| value(f, v, format, doc_values))

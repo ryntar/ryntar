@@ -161,7 +161,9 @@ fn due(srv: &Server) -> EsResult<Vec<String>> {
         let first = s["checkpoint"].as_u64().unwrap_or(0) == 0;
         let continuous = doc.get("sync").is_some();
         let asked = s["asked"].as_str().map(String::from);
-        let is_due = if s["next"].is_object() || first {
+        // (one that began at a given time and found nothing yet waits as after a checkpoint)
+        let first = first && (l.last.is_none() || !continuous);
+        let is_due = if s["next"].is_object() || first || s["again"] == true {
             true
         } else if !continuous {
             false
@@ -267,7 +269,9 @@ impl Pass<'_> {
         let goes_on = !self.stop.load(Ordering::Relaxed)
             && !paused(self.srv)
             && self.srv.runs_cluster_work()
-            && self.srv.meta_doc(STATE, self.id).is_some_and(mine);
+            && self.srv.meta_doc(STATE, self.id).is_some_and(mine)
+            // (a definition that was changed meanwhile: the next pass goes on by it)
+            && self.srv.meta_doc(SECTION, self.id).is_some_and(|d| d.get("stamp") == self.doc.get("stamp"));
         goes_on.then_some(()).ok_or(End::Stopped)
     }
 
@@ -745,6 +749,7 @@ impl Pass<'_> {
         let kept = self.change(|s| {
             let n = s.get("checkpoint").and_then(J::as_u64).unwrap_or(0);
             s.insert("checkpoint".into(), (n + 1).into());
+            s.remove("again");
             for k in ["time", "bound", "source"] {
                 match self.next.get(k) {
                     Some(v) => s.insert(k.into(), v.clone()),
@@ -816,7 +821,11 @@ impl Limit<'_> {
                 json!({"bool": {"should": any}})
             }
             Limit::Span { group, from, to } => match group.kind {
-                "histogram" => json!({"range": {group.field: {"gte": from, "lt": to}}}),
+                // (wider than the buckets that are taken: the key of one may be above its smallest value)
+                "histogram" => {
+                    let step = group.body["interval"].as_f64().unwrap_or(1.0);
+                    json!({"range": {group.field: {"gte": from - step, "lt": to + step}}})
+                }
                 _ => json!({"range": {group.field: {"gte": *from as i64, "lt": *to as i64, "format": "epoch_millis"}}}),
             },
         }

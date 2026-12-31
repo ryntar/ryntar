@@ -56,6 +56,7 @@ static WAITING: AtomicUsize = AtomicUsize::new(0);
 pub(crate) fn configure(hosts: &[String], max_inflight: usize) -> Result<(), String> {
     *HOSTS.write().unwrap_or_else(|p| p.into_inner()) = crate::remote::hosts_of("--inference-hosts", hosts)?;
     MOST.store((max_inflight / 2).max(1), Ordering::Relaxed);
+    crate::remote::limit_to(max_inflight);
     Ok(())
 }
 
@@ -128,7 +129,7 @@ impl Endpoint {
     }
 
     pub(crate) fn chunking(&self) -> EsResult<Chunking> {
-        Chunking::parse(&self.def["chunking_settings"])
+        Chunking::kept(&self.def["chunking_settings"])
     }
 
     /// What a `semantic_text` field keeps of its endpoint in the mapping.

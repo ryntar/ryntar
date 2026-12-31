@@ -402,6 +402,29 @@ fn on_time(until: std::time::Instant) -> EsResult<()> {
 /// The type of the error of [`on_time`]: no `ignore_failure` or `on_failure` goes on after it.
 const OUT_OF_TIME: &str = "timeout_exception";
 
+/// [`apply`] for one of the documents of a request. `slow`: how many of them took too long so far. After some of them the
+/// others are not begun: each would hold the request as long again.
+pub(crate) fn apply_within(
+    slow: &mut usize,
+    srv: &Server,
+    requested: Option<&str>,
+    index: &str,
+    id: Option<&str>,
+    source: &[u8],
+) -> EsResult<Ingested> {
+    const MOST: usize = 4;
+    if *slow >= MOST {
+        return Err(EsError::new(
+            503,
+            OUT_OF_TIME,
+            format!("the pipelines of {MOST} documents of this request took too long: this one was not processed"),
+        ));
+    }
+    let done = apply(srv, requested, index, id, source);
+    *slow += usize::from(done.as_ref().is_err_and(|e| e.typ == OUT_OF_TIME));
+    done
+}
+
 /// More processors for one document are refused: `foreach` in `foreach` multiplies the lengths of lists.
 const MAX_RUN: usize = 5_000_000;
 
@@ -646,8 +669,8 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
             }
         },
         "string" => match v {
-            J::Array(_) | J::Object(_) => J::String(crate::mustache::text_of(v)),
-            _ => J::String(s),
+            J::Null => J::String(s),
+            _ => J::String(crate::mustache::text_of(v)),
         },
         "auto" => {
             if let Ok(i) = s.trim().parse::<i64>() {
@@ -1215,11 +1238,12 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             set(doc, &field, value)?;
         }
         "remove" => {
-            if let Some(keep) = cfg.get("keep") {
+            if let Some(keep) = cfg.get("keep").filter(|k| !k.is_null()) {
+                let wrong = || bad("[keep] property isn't a string or a list of strings");
+                let text = |x: &J| x.as_str().map(String::from);
                 let keep: Vec<String> = match keep {
-                    J::String(s) => vec![s.clone()],
-                    J::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-                    _ => vec![],
+                    J::Array(a) => a.iter().map(text).collect::<Option<_>>().ok_or_else(wrong)?,
+                    one => vec![text(one).ok_or_else(wrong)?],
                 };
                 if let Some(src) = doc["_source"].as_object_mut() {
                     keep_only(src, "", &keep);
@@ -1305,9 +1329,11 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     at = to;
                 };
                 match plain {
-                    Some(with) => re.find_iter(s).for_each(|m| add(m.start(), m.end(), with)),
+                    Some(with) => crate::util::java_matches(s, |from| re.captures_at(s, from))
+                        .filter_map(|c| c.get(0))
+                        .for_each(|m| add(m.start(), m.end(), with)),
                     None => {
-                        for c in re.captures_iter(s) {
+                        for c in crate::util::java_matches(s, |from| re.captures_at(s, from)) {
                             let Some(m) = c.get(0) else { continue };
                             // (a group may be named in it any number of times)
                             let widest = c.iter().flatten().map(|g| g.len()).max().unwrap_or(0);
@@ -1346,7 +1372,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             })?;
             let mut joined = String::new();
             for (i, x) in a.iter().enumerate() {
-                let x = text(x);
+                let x = match x {
+                    J::Null => text(x),
+                    x => crate::mustache::text_of(x),
+                };
                 grows(joined.len(), sep.len() + x.len());
                 if i > 0 {
                     joined.push_str(sep);
@@ -1807,7 +1836,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let mut matched = None;
             for (i, p) in patterns.iter().enumerate() {
                 let g = crate::grok::Grok::compile(p.as_str().unwrap_or_default(), &custom).map_err(failed)?;
-                if let Some(caps) = g.captures(&value) {
+                if let Some(caps) = g.captures(&value).map_err(failed)? {
                     matched = Some((i, caps));
                     break;
                 }
@@ -2669,20 +2698,46 @@ fn uri_path(path: &str, out: &mut serde_json::Map<String, J>) {
 /// The parts of a URI as the `uri_parts` processor gives them (ECS `url.*`).
 fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
     let mut out = serde_json::Map::new();
-    let Some((scheme, rest)) = s.split_once("://") else {
-        // a relative reference: a path, with a query and a fragment
-        let (rest, fragment) = match s.split_once('#') {
-            Some((r, f)) => (r, Some(f)),
-            None => (s, None),
-        };
-        let (path, query) = match rest.split_once('?') {
-            Some((p, q)) => (p, Some(q)),
-            None => (rest, None),
-        };
-        if path.contains(':') || path.contains(' ') {
+    let (all, fragment) = match s.split_once('#') {
+        Some((r, f)) => (r, Some(f)),
+        None => (s, None),
+    };
+    // (a colon after a slash or in the query is none of a scheme)
+    let scheme = match all.find([':', '/', '?']) {
+        Some(at) if all.as_bytes()[at] == b':' => Some((&all[..at], &all[at + 1..])),
+        _ => None,
+    };
+    let rest = match scheme {
+        None => all,
+        Some((scheme, rest)) => {
+            let of = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+            if !scheme.starts_with(|c: char| c.is_ascii_alphabetic()) || !scheme.chars().all(of) || rest.is_empty() {
+                return None;
+            }
+            out.insert("scheme".into(), J::String(scheme.into()));
+            rest
+        }
+    };
+    if scheme.is_some() && !rest.starts_with('/') {
+        // (`mailto:a@b`: there is nothing in it but the scheme)
+        if rest.contains(' ') {
             return None;
         }
-        uri_path(path, &mut out);
+        if let Some(f) = fragment {
+            out.insert("fragment".into(), J::String(f.into()));
+        }
+        return Some(out);
+    }
+    let (rest, query) = match rest.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (rest, None),
+    };
+    let Some(rest) = rest.strip_prefix("//") else {
+        // a path, with a query and a fragment
+        if rest.contains(' ') {
+            return None;
+        }
+        uri_path(rest, &mut out);
         if let Some(q) = query {
             out.insert("query".into(), J::String(q.into()));
         }
@@ -2691,22 +2746,9 @@ fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
         }
         return Some(out);
     };
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
+    if rest.is_empty() {
         return None;
     }
-    out.insert("scheme".into(), J::String(scheme.into()));
-    let (rest, fragment) = match rest.split_once('#') {
-        Some((r, f)) => (r, Some(f)),
-        None => (rest, None),
-    };
-    let (rest, query) = match rest.split_once('?') {
-        Some((r, q)) => (r, Some(q)),
-        None => (rest, None),
-    };
     let (authority, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
@@ -2725,11 +2767,14 @@ fn uri_parts(s: &str) -> Option<serde_json::Map<String, J>> {
             None => (host, None),
         }
     };
-    if domain.is_empty() {
+    // (`file:///x` has no host)
+    if domain.is_empty() && !authority.is_empty() {
         return None;
     }
-    out.insert("domain".into(), J::String(domain.into()));
-    if let Some(p) = port {
+    if !domain.is_empty() {
+        out.insert("domain".into(), J::String(domain.into()));
+    }
+    if let Some(p) = port.filter(|p| !p.is_empty()) {
         out.insert("port".into(), J::from(p.parse::<u64>().ok()?));
     }
     uri_path(path, &mut out);
@@ -3345,6 +3390,11 @@ fn run(srv: &Server, requested: Option<&str>, index: &str, id: Option<&str>, sou
         J::Null => None,
         other => Some(other.to_string()),
     };
+    // (the one the request gave was looked at before)
+    if id.as_deref() == Some("") {
+        return Err(EsError::illegal("if _id is specified it must not be empty"));
+    }
+    Server::check_id(id.as_deref())?;
     crate::util::check_source(&doc["_source"])?;
     let source = serde_json::to_vec(&doc["_source"]).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
     Ok(Ingested::Doc { index, id, source })

@@ -513,6 +513,9 @@ fn made(lua: &Lua, out: Vec<u8>) -> mlua::Result<mlua::String> {
 
 /// `cjson.encode`: as lua-cjson writes it (numbers as `%.14g`, `/` escaped, an empty table is `{}`).
 fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg) -> mlua::Result<()> {
+    if depth == 0 {
+        go_on(lua)?;
+    }
     let num = |out: &mut Vec<u8>, f: f64| -> mlua::Result<()> {
         if !f.is_finite() {
             if !cfg.invalid_numbers {
@@ -582,6 +585,9 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                 Some(n) => {
                     put(out, b"[")?;
                     for i in 1..=n {
+                        if i % 4096 == 0 {
+                            go_on(lua)?;
+                        }
                         if i > 1 {
                             put(out, b",")?;
                         }
@@ -1034,6 +1040,15 @@ fn register_function(_: &Lua, args: Variadic<Value>) -> mlua::Result<()> {
 fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
     // (of all threads: a coroutine takes the hook of the one that makes it)
     lua.set_global_hook(mlua::HookTriggers::new().every_nth_instruction(n), |lua, _| {
+        go_on(lua)?;
+        Ok(mlua::VmState::Continue)
+    })
+}
+
+/// An error when the script has to end: its time is over, it was killed, or the server stops. The functions that are not
+/// written in Lua ask, too: a script may do nothing but call them, and few instructions of its own lie between.
+fn go_on(lua: &Lua) -> mlua::Result<()> {
+    {
         if LOAD_UNTIL
             .with(|d| d.get())
             .is_some_and(|t| std::time::Instant::now() > t)
@@ -1062,8 +1077,8 @@ fn install_hook(lua: &Lua, n: u32) -> mlua::Result<()> {
                 }
             }
         }
-        Ok(mlua::VmState::Continue)
-    })
+        Ok(())
+    }
 }
 
 /// A number as Lua BitOp takes it: the low 32 bits, signed.
@@ -1225,13 +1240,16 @@ impl Engine {
         let redis = lua.create_table()?;
         redis.raw_set(
             "sha1hex",
-            lua.create_function(|lua, x: Variadic<Value>| match (x.len(), x.first()) {
-                (1, Some(Value::String(x))) => Ok(sha1_hex(&x.as_bytes())),
-                (1, Some(Value::Number(_) | Value::Integer(_))) => {
-                    let text = lua.coerce_string(x[0].clone())?;
-                    Ok(sha1_hex(&text.map(|t| t.as_bytes().to_vec()).unwrap_or_default()))
+            lua.create_function(|lua, x: Variadic<Value>| {
+                go_on(lua)?;
+                match (x.len(), x.first()) {
+                    (1, Some(Value::String(x))) => Ok(sha1_hex(&x.as_bytes())),
+                    (1, Some(Value::Number(_) | Value::Integer(_))) => {
+                        let text = lua.coerce_string(x[0].clone())?;
+                        Ok(sha1_hex(&text.map(|t| t.as_bytes().to_vec()).unwrap_or_default()))
+                    }
+                    _ => Err(lerr("wrong number of arguments")),
                 }
-                _ => Err(lerr("wrong number of arguments")),
             })?,
         )?;
         redis.raw_set(
@@ -1320,6 +1338,7 @@ impl Engine {
         cjson.raw_set(
             "decode",
             lua.create_function(move |lua, x: mlua::String| {
+                go_on(lua)?;
                 let cfg = *c.lock().unwrap_or_else(|p| p.into_inner());
                 crate::cjson::decode(lua, &x.as_bytes(), cfg.dec_depth.min(MAX_JSON_DEPTH))
             })?,
@@ -1404,6 +1423,7 @@ impl Engine {
                 if args.is_empty() {
                     return Err(lerr("MessagePack pack needs input."));
                 }
+                go_on(lua)?;
                 let mut out = Vec::new();
                 for a in args.iter() {
                     mp_pack(&mut out, a, 0)?;
@@ -1414,6 +1434,7 @@ impl Engine {
         mp.raw_set(
             "unpack",
             lua.create_function(|lua, x: mlua::String| {
+                go_on(lua)?;
                 let b = x.as_bytes();
                 let mut pos = 0;
                 let mut out = Vec::new();
@@ -2581,13 +2602,16 @@ impl Kv {
                 let _ = e.lua.gc_collect();
             }
             let mut fits = true;
-            for (name, code) in applied {
+            // (all that goes goes first: a function may move from one library to another)
+            for (name, _) in &applied {
                 if let Some(old) = e.libs.remove(&name.to_ascii_lowercase()) {
                     for f in old.funcs {
                         let _ = e.fn_tab.raw_set(f.as_str(), Value::Nil);
                         e.funcs.remove(&f);
                     }
                 }
+            }
+            for (name, code) in applied {
                 if let Some(c) = code {
                     match e.take_in(self, &c) {
                         Ok(()) => {}
@@ -2725,6 +2749,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
     let fail = |m: &str| -> mlua::Result<(bool, Value, Option<i64>)> {
         Ok((false, Value::String(lua.create_string(m)?), line()))
     };
+    go_on(lua)?;
     let Some(argv) = args else {
         return fail("ERR Lua redis lib command arguments must be strings or integers");
     };

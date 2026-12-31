@@ -420,6 +420,7 @@ impl Marker<'_, '_> {
     /// Marks the words that pass the test the query is, if it is one; whether there are any.
     fn by_test(&mut self, q: &Q) -> EsResult<Option<bool>> {
         let field = self.ctx.mapping.get(self.field);
+        let kept = |w: String| field.map_or(w.clone(), |f| f.normalize(&w).into_owned());
         Ok(Some(match q {
             Q::MultiTerm { matcher, .. } => {
                 let own = match field {
@@ -430,15 +431,20 @@ impl Marker<'_, '_> {
                 self.tokens(|t| matcher.is_match(&t.term))
             }
             Q::Terms { values, .. } => {
-                let words: std::collections::HashSet<String> = values.iter().map(crate::mapping::json_word).collect();
+                let words: std::collections::HashSet<String> =
+                    values.iter().map(|v| kept(crate::mapping::json_word(v))).collect();
                 self.tokens(|t| words.contains(&t.term))
             }
             Q::TermsSet { terms, .. } => {
-                let words: std::collections::HashSet<&str> = terms.iter().filter_map(|x| x.as_str()).collect();
-                self.tokens(|t| words.contains(t.term.as_str()))
+                let words = terms.iter().filter_map(|x| x.as_str()).map(|w| kept(w.to_string()));
+                let words: std::collections::HashSet<String> = words.collect();
+                self.tokens(|t| words.contains(&t.term))
             }
             Q::Range { gt, gte, lt, lte, .. } => {
-                let word = |b: &Option<J>| b.as_ref().filter(|b| !b.is_null()).map(crate::mapping::json_word);
+                let word = |b: &Option<J>| {
+                    let b = b.as_ref().filter(|b| !b.is_null());
+                    b.map(|b| kept(crate::mapping::json_word(b)))
+                };
                 let (gt, gte, lt, lte) = (word(gt), word(gte), word(lt), word(lte));
                 self.tokens(|t| {
                     let t = &t.term;

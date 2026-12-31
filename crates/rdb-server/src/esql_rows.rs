@@ -932,8 +932,10 @@ impl Rows<'_> {
             }
             Shards::There(all) => {
                 let at: Vec<usize> = wanted.iter().map(|w| w.0).collect();
-                let pages =
-                    rdb_common::thread::side_by_side(wanted, |(i, after, most)| all.page(i, (after, most, limit)));
+                let mode = exec::Mode::current();
+                let pages = rdb_common::thread::side_by_side(wanted, |(i, after, most)| {
+                    mode.run(|| all.page(i, (after, most, limit)))
+                });
                 let lost = |_| Err(EsError::new(500, "exception", "a page of a shard panicked"));
                 at.into_iter()
                     .zip(pages.into_iter().map(|p| p.unwrap_or_else(lost)))

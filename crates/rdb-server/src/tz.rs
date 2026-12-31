@@ -236,6 +236,30 @@ impl Zone {
         }
     }
 
+    /// Whether the offset of the zone may change.
+    pub fn changes(&self) -> bool {
+        matches!(self, Zone::Named(..))
+    }
+
+    /// When a unit begins that begins at `local` on the clock and that `utc` lies in: the last such time that is not after
+    /// `utc`; where the clock leaves `local` out, the change of the clock.
+    pub fn begin(&self, local: i64, utc: i64) -> i64 {
+        let of = |offset: i64| {
+            let t = local.saturating_sub(offset);
+            (t, self.offset_at(t))
+        };
+        let now = self.offset_at(utc);
+        let (t, there) = of(now);
+        if there == now {
+            return t;
+        }
+        let (before, same) = of(there);
+        if same == there {
+            return before;
+        }
+        self.next_transition(t.min(before)).unwrap_or(t).min(utc)
+    }
+
     /// The abbreviation in effect at an instant (`EST`); `None` for an offset, or where a zone has only numbers.
     pub fn letters(&self, utc: i64) -> Option<String> {
         let Zone::Named(_, tz) = self else { return None };

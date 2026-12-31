@@ -35,6 +35,7 @@ fn boost_mut(q: &mut Q) -> Option<&mut f32> {
         | Q::BoolPrefix { boost, .. }
         | Q::GeoGrid { boost, .. }
         | Q::GeoDistance { boost, .. } => Some(boost),
+        Q::FunctionScore(fs) => Some(&mut std::sync::Arc::make_mut(fs).boost),
         Q::Named { query, .. }
         | Q::Tolerant {
             query,
@@ -1025,9 +1026,18 @@ pub struct PrefixMore {
     pub analyzer: Option<String>,
     pub and: bool,
     pub msm: Option<J>,
+    /// how far the words before the last may be from what is written, and the other options of that
+    pub fuzz: crate::query::Fuzz,
+    pub prefix_length: usize,
+    pub max_expansions: usize,
+    pub transpositions: bool,
 }
 
 impl PrefixMore {
+    pub(crate) fn is_fuzzy(&self) -> bool {
+        !matches!(self.fuzz, crate::query::Fuzz::None | crate::query::Fuzz::Fixed(0))
+    }
+
     /// How many of `n` words must match.
     pub fn min(&self, n: usize) -> EsResult<i64> {
         crate::query::words_least(self.msm.as_ref(), self.and, n)

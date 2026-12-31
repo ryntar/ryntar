@@ -59,6 +59,28 @@ enum Syntax {
 }
 
 impl Source {
+    /// The pattern with each of its characters as the analyzer of the field makes it, where that gives one token of it
+    /// (`Analyzer.normalize` of Lucene: what changes characters one by one, over the whole of the pattern).
+    pub fn analyzed(&self, terms: &mut dyn FnMut(&str) -> EsResult<Vec<String>>) -> EsResult<Source> {
+        let lowers = terms("Xq")?.first().is_some_and(|t| t.starts_with('x'));
+        let mut out = String::with_capacity(self.text.len());
+        for c in self.text.chars() {
+            if !(c.is_uppercase() || c.is_alphabetic() && !c.is_ascii()) {
+                out.push(c);
+                continue;
+            }
+            match terms(c.encode_utf8(&mut [0; 4]))?.as_slice() {
+                [one] if !one.is_empty() => out.push_str(one),
+                _ if lowers => out.extend(c.to_lowercase()),
+                _ => out.push(c),
+            }
+        }
+        Ok(Source {
+            text: out.into(),
+            ..self.clone()
+        })
+    }
+
     /// The bytes of its text.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
@@ -435,7 +457,10 @@ impl TermMatcher {
                 pattern.len()
             )));
         }
-        let ast = Parser::new(pattern).parse()?;
+        let mut parser = Parser::new(pattern);
+        // (single letters alone, as Elasticsearch: a range of a class and `\w` are what they are)
+        parser.fold = case_insensitive;
+        let ast = parser.parse()?;
         if as_glob && !case_insensitive {
             let (mut toks, mut lits) = (Vec::new(), Vec::new());
             if ast.glob(&mut toks, &mut lits) {
@@ -457,7 +482,7 @@ impl TermMatcher {
             }
         }
         // (an automaton is made of the parts that are used only, so it is known now whether that ends)
-        check_effort(&ast, pattern, case_insensitive, effort)?;
+        check_effort(&ast, pattern, false, effort)?;
         // (up to three automata of [`REGEX_SIZE_LIMIT`] each, for as many patterns as the request has)
         crate::memgov::check_search("regexp")?;
         let mut anchored = String::with_capacity(pattern.len() + 16);
@@ -465,7 +490,6 @@ impl TermMatcher {
         ast.emit(&mut anchored);
         anchored.push_str(")$");
         let re = regex::RegexBuilder::new(&anchored)
-            .case_insensitive(case_insensitive)
             .dot_matches_new_line(true)
             .size_limit(REGEX_SIZE_LIMIT)
             .build()
@@ -483,11 +507,7 @@ impl TermMatcher {
             ast.literal_prefix().0
         };
         let dfa = LazyDfa::builder()
-            .syntax(
-                regex_automata::util::syntax::Config::new()
-                    .case_insensitive(case_insensitive)
-                    .dot_matches_new_line(true),
-            )
+            .syntax(regex_automata::util::syntax::Config::new().dot_matches_new_line(true))
             .thompson(regex_automata::nfa::thompson::Config::new().nfa_size_limit(Some(REGEX_SIZE_LIMIT)))
             .build(&anchored)
             .ok()
@@ -1214,12 +1234,18 @@ impl Nfa {
                 }
                 crate::util::paced(1);
                 match &self.states[s as usize] {
-                    St::Char(c, next) => to.extend(held[*c as usize].iter().map(|k| (*k, *next))),
+                    St::Char(c, next) => {
+                        // (64 MB of pairs: no expression that anybody means has as many ways to go on)
+                        if to.len() + held[*c as usize].len() > 8 << 20 {
+                            return false;
+                        }
+                        to.extend(held[*c as usize].iter().map(|k| (*k, *next)));
+                    }
                     St::Any(next) => open.extend_from_slice(next),
                     St::End => {}
                 }
             }
-            crate::util::paced(to.len());
+            crate::util::paced(4 * to.len());
             to.sort_unstable();
             to.dedup();
             for one in to.chunk_by(|a, b| a.0 == b.0) {
@@ -1237,14 +1263,39 @@ struct Parser<'a> {
     src: &'a str,
     chars: Vec<char>,
     pos: usize,
+    /// a letter stands for both of its cases
+    fold: bool,
 }
 
 impl<'a> Parser<'a> {
+    /// The node of a text that is matched as it is.
+    fn lit(&self, s: String) -> Node {
+        if !self.fold || s.is_empty() {
+            return Node::Lit(s);
+        }
+        let one = |c: char| {
+            let all = cases(c);
+            if all.len() < 2 {
+                return Node::Lit(c.to_string());
+            }
+            let mut out = String::from("[");
+            all.into_iter().for_each(|c| Self::class_char(&mut out, c));
+            out.push(']');
+            Node::Class(out)
+        };
+        let mut all: Vec<Node> = s.chars().map(one).collect();
+        match all.len() {
+            1 => all.remove(0),
+            _ => Node::Concat(all),
+        }
+    }
+
     fn new(src: &'a str) -> Self {
         Parser {
             src,
             chars: src.chars().collect(),
             pos: 0,
+            fold: false,
         }
     }
 
@@ -1421,6 +1472,11 @@ impl<'a> Parser<'a> {
                 }
                 out.push('-');
                 Self::class_char(&mut out, hi);
+            } else if self.fold {
+                cases(lo)
+                    .into_iter()
+                    .filter(|c| *c != lo)
+                    .for_each(|c| Self::class_char(&mut out, c));
             }
             any = true;
         }
@@ -1456,14 +1512,14 @@ impl<'a> Parser<'a> {
                 if !self.eat('"') {
                     return Err(self.err("expected '\"'"));
                 }
-                Node::Lit(s)
+                self.lit(s)
             }
             '\\' => {
                 let e = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
                 self.pos += 1;
                 match Self::predefined(e) {
                     Some(p) => Node::Class(p.to_string()),
-                    None => Node::Lit(e.to_string()),
+                    None => self.lit(e.to_string()),
                 }
             }
             '~' => {
@@ -1477,9 +1533,19 @@ impl<'a> Parser<'a> {
                 ))
             }
             // (an operator with nothing before it is a character as any other)
-            c => Node::Lit(c.to_string()),
+            c => self.lit(c.to_string()),
         })
     }
+}
+
+/// The characters that are `c` whatever the case (the simple folding of Unicode, as `RegExp` of Lucene has it: `s` is
+/// `ſ` too).
+fn cases(c: char) -> Vec<char> {
+    let one = regex_syntax::hir::ClassUnicodeRange::new(c, c);
+    let mut all = regex_syntax::hir::ClassUnicode::new([one]);
+    // (without the tables of the cases every letter has one)
+    let _ = all.try_case_fold_simple();
+    all.iter().flat_map(|r| r.start()..=r.end()).collect()
 }
 
 #[cfg(test)]

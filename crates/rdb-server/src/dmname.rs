@@ -134,7 +134,12 @@ pub fn resolve_list(names: &str) -> EsResult<String> {
         return Ok(names.to_string());
     }
     let now = now_ms();
-    let parts: EsResult<Vec<String>> = names.split(',').map(|n| resolve_at(n, now)).collect();
+    // (`-<name-{now/d}>` takes the name away)
+    let one = |n: &str| match n.strip_prefix('-') {
+        Some(rest) if rest.starts_with('<') => Ok(format!("-{}", resolve_at(rest, now)?)),
+        _ => resolve_at(n, now),
+    };
+    let parts: EsResult<Vec<String>> = names.split(',').map(one).collect();
     Ok(parts?.join(","))
 }
 

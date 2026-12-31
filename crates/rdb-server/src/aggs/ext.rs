@@ -386,6 +386,18 @@ pub struct SigSt {
 }
 
 impl SigSt {
+    /// What was reduced already is one part of what is to be reduced again.
+    fn reopen(&mut self) {
+        if self.parts.is_empty() && self.superset > 0 {
+            self.parts.push(SigPart {
+                subset: self.subset,
+                superset: self.superset,
+                mapped: true,
+                buckets: std::mem::take(&mut self.merged),
+            });
+        }
+    }
+
     /// The buckets after the reduce.
     pub(super) fn buckets_mut(&mut self) -> impl Iterator<Item = &mut Bucket> {
         self.merged.iter_mut().map(|(_, b, _)| b)
@@ -1013,7 +1025,7 @@ pub(super) fn prep(
                 }
                 p.unmapped = false;
                 column(&mut p, f)?;
-                p.missing_instant = def.missing_value(Some(&f.ty))?;
+                p.missing_instant = def.missing_value(Some(&f.ty), d.format.as_deref())?;
             }
         }
         XDef::Vwh(def) => {
@@ -1853,6 +1865,26 @@ struct Background {
     freq: HashMap<TKey, u64, rustc_hash::FxBuildHasher>,
     /// `min_doc_count: 0` over terms: every term of the shard, ascending
     terms: Vec<TKey>,
+    /// for a text: the documents of the background in each segment, where they are not all of them
+    counted: Vec<RoaringBitmap>,
+}
+
+impl Background {
+    /// In how many documents of the background a text field has the term.
+    fn of_text(&self, ctx: &ShardCtx<'_>, f: &FieldDef, t: &str) -> EsResult<u64> {
+        let mut n = 0;
+        for (i, st) in ctx.snap.segs.iter().enumerate() {
+            let tf = ctx.seg_text_field(st, f)?;
+            n += match self.counted.get(i) {
+                None => tf.term_info(t)?.map_or(0, |x| x.df as u64),
+                Some(there) => tf.term(t).map_or(0, |p| {
+                    crate::util::paced(1 + p.docs.len() / 8);
+                    p.docs.iter().filter(|d| there.contains(**d)).count() as u64
+                }),
+            };
+        }
+        Ok(n)
+    }
 }
 
 /// The background of a `significant_terms` on this shard, as Elasticsearch counts it. The background is the
@@ -1866,6 +1898,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         superset: 0,
         freq: HashMap::default(),
         terms: Vec::new(),
+        counted: Vec::new(),
     };
     let field = ctx.mapping.get(&def.field);
     let filtered = def.background.is_some() || !ctx.mapping.nested.is_empty();
@@ -1890,6 +1923,9 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
         let Some(f) = field else { continue };
         if def.text.is_some() {
             // (the frequencies of a text are those of its index, asked for the terms a shard sends)
+            if filtered {
+                bg.counted.push(counted);
+            }
             continue;
         }
         match &f.nested {
@@ -2038,7 +2074,7 @@ fn sig_shard<'d>(d: &'d AggDef, def: &SigDef, sig: &mut SigSt, ctx: &ShardCtx<'_
             continue;
         }
         let freq = match (&def.text, field, k) {
-            (Some(_), Some(f), TKey::S(t)) => ctx.doc_freq(f, t)?,
+            (Some(_), Some(f), TKey::S(t)) => bg.of_text(ctx, f, t)?,
             _ => bg.freq.get(k).copied().unwrap_or(0),
         };
         let score = def.heuristic.score(b.count, sig.subset, freq, bg.superset)?;
@@ -2108,7 +2144,11 @@ pub(super) fn merge(d: &AggDef, into: &mut XSt, from: XSt) {
             }
         }
         (XSt::Sampler { bucket: a, .. }, XSt::Sampler { bucket: b, .. }) => merge_bucket(&d.subs, a, b, false),
-        (XSt::Sig(a), XSt::Sig(b)) => a.parts.extend(b.parts),
+        (XSt::Sig(a), XSt::Sig(mut b)) => {
+            a.reopen();
+            b.reopen();
+            a.parts.extend(b.parts);
+        }
         (XSt::Auto(a), XSt::Auto(b)) => a.merge(b),
         (XSt::Vwh(a), XSt::Vwh(b)) => a.merge(b),
         (XSt::Random(a), XSt::Random(b)) => merge_bucket(&d.subs, a, b, false),
@@ -2220,6 +2260,10 @@ pub(super) fn finalize(d: &AggDef, s: &mut XSt) {
         XSt::Sig(sig) => {
             // the shards that map the field, in order: sizes add up, and so do the buckets and background
             // frequencies of a term, over the shards that sent the term
+            // (one that was reduced before stays as it is)
+            if sig.parts.is_empty() {
+                return;
+            }
             let parts: Vec<SigPart> = std::mem::take(&mut sig.parts)
                 .into_iter()
                 .filter(|p| p.mapped)

@@ -742,10 +742,8 @@ impl V {
         Ok(Some(match self {
             V::List(l) | V::Arr(l, _) => {
                 copied(l.borrow().len())?;
-                match l.kind() {
-                    Kind::Heap => sorted(l.borrow().clone(), compare)?,
-                    _ => l.borrow().clone(),
-                }
+                // (a queue is kept in the order of what compares its elements)
+                l.borrow().clone()
             }
             V::Set(s) => {
                 let s = s.borrow();
@@ -2020,8 +2018,8 @@ pub fn parsed_kept(def: &J, context: &'static Context) -> EsResult<(Rc<Program>,
 
 fn known(def: &J, context: &'static Context, kept: bool) -> EsResult<(Rc<Program>, J)> {
     /// The most bytes of scripts a thread keeps, and of one of them (a program takes some ten times as much).
-    const KEPT: usize = 128 << 10;
-    const ONE: usize = 16 << 10;
+    const KEPT: usize = 192 << 10;
+    const ONE: usize = 64 << 10;
     let (src, params) = source_of(def)?;
     let there = run::KNOWN.with_borrow(|k| k.iter().find(|p| p.is(src, context, kept)).cloned());
     if let Some(p) = there {

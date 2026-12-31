@@ -20,7 +20,7 @@ ryntar-server --kv-addr 127.0.0.1:6379
 | `--kv-maxmemory-policy` | `RYNTAR_KV_MAXMEMORY_POLICY` | `noeviction` | also `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
 | `--kv-appendfsync` | `RYNTAR_KV_APPENDFSYNC` | `everysec` | `always`: a write is acknowledged once it is on disk; `no`: the system decides |
 | `--kv-persist` | `RYNTAR_KV_PERSIST` | `true` | `false`: memory only |
-| `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | |
+| `--kv-maxclients` | `RYNTAR_KV_MAXCLIENTS` | `10000` | a client that has not said who it is after 30 seconds (3, when three quarters of the places are taken) is closed, where a password is asked for |
 | `--kv-shards` | `RYNTAR_KV_SHARDS` | `1` | in a cluster: the keys are split in this many shards by hash slot, see below |
 | `--kv-sentinel-name` | `RYNTAR_KV_SENTINEL_NAME` | `ryntar` | the name of the primary for Sentinel clients (one shard) |
 
@@ -190,7 +190,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   TIME DBSIZE LASTSAVE SAVE BGSAVE BGREWRITEAOF WAIT WAITAOF SLOWLOG MEMORY USAGE OBJECT (ENCODING FREQ
   IDLETIME REFCOUNT)`. `OBJECT ENCODING` names the encoding Redis would use for the value (listpack,
   quicklist, intset, hashtable, skiplist...), following the `*-max-listpack-*` settings, which `CONFIG SET`
-  takes; kv keeps every value in one form of its own.
+  takes; kv keeps every value in one form of its own. `WAITAOF` waits for the disk of this server alone: what replicas have on
+  theirs is not known, none is counted.
 
 ### Limits and errors
 
@@ -200,6 +201,8 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
 - A proxy refuses `CLIENT TRACKING`, and commands over all keys (`DBSIZE`, `KEYS`, `FLUSHALL`) inside `MULTI`. In a
   transaction it runs what is about the client's connection or the server (`CLIENT`, `SUBSCRIBE`, `INFO`, `CONFIG`)
   itself, after the shard ran the rest.
+- A script that a user with read rights only runs ends after 5 seconds (`ERR the script ran out of the time of its call`): it
+  holds up all others, and such a user cannot stop it.
 - An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
@@ -251,6 +254,7 @@ curl 'localhost:9200/users/_search?q=city:Oslo'
 The index belongs to the hashes: after a crash, or a change of the primary, documents under the prefix whose hash is
 gone are deleted (with an empty prefix none are, as nothing would tell them from documents written by others). The hashes that exist when the index is declared are indexed at once; the answer counts them in `indexed`,
 and those the index does not take (a value that does not fit the mapping) in `refused`, with the first errors.
+Prefixes may overlap: a hash is a document of every index whose prefix its key has.
 A key is the `_id` of its document, which may have 512 bytes: hashes with longer keys are not indexed, and the log says so.
 
 Changes wait in a queue until they are indexed. When too many wait, the module notes only that it is behind, and looks

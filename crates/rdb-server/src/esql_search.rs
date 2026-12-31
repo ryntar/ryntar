@@ -541,8 +541,7 @@ impl Ctx<'_> {
     fn compile_quietly(&self, n: &Node) -> Option<(E, Ty)> {
         let Ast::Call(name, args) = &n.ast else { return None };
         let Ast::Val(v, t) = &args[0].ast else { return None };
-        self.applied(n, name, vec![(E::Lit(v.copy()), *t, args[0].clone())])
-            .ok()
+        self.applied(n, name, vec![(E::Lit(v.copy()), *t, &args[0])]).ok()
     }
 }
 

@@ -335,8 +335,14 @@ pub fn explain(srv: &Server, req: &Request, index: &str, id: &str) -> EsResult<R
         return Err(error_of(status, &doc));
     }
     // the query runs as given (its scores are the explained ones); the document is singled out afterwards
+    // (another index of the alias, or another shard, may have a document with the same id)
+    let mut place = place;
+    if doc["_index"] == index && !place.iter().any(|(k, _)| k == "routing") {
+        place.push(("routing".into(), id.into()));
+    }
+    let only = json!({"bool": {"filter": [{"ids": {"values": [id]}}, {"term": {"_index": doc["_index"]}}]}});
     let search = json!({
-        "query": query, "post_filter": {"ids": {"values": [id]}}, "size": 1, "explain": true, "_source": false
+        "query": query, "post_filter": only, "size": 1, "explain": true, "_source": false
     });
     let (status, r) = srv.call(
         "POST",
@@ -1236,11 +1242,34 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     // (what the documents an alias hides have is not told in numbers, either)
     let hidden = srv.cat().alias_filters(index).values().any(Option::is_some);
     let (term_stats, field_stats) = (term_stats && !hidden, field_stats && !hidden);
-    let idx = srv
-        .cat()
-        .resolve(index, false)?
-        .into_iter()
-        .next()
+    let all = srv.cat().resolve(index, false)?;
+    // (of several indices it is the one that has the document)
+    let has = match id.filter(|_| all.len() > 1 && body.get("doc").is_none()) {
+        None if all.len() > 1 => {
+            let names: Vec<&str> = all.iter().map(|i| i.name.as_str()).collect();
+            return Err(EsError::illegal(format!(
+                "Alias [{index}] has more than one index associated with it [[{}]], can't execute a single index op",
+                names.join(", ")
+            )));
+        }
+        None => None,
+        Some(id) => {
+            let (at, id) = (crate::util::url_encode(index), crate::util::url_encode(id));
+            let mut params: Vec<(String, String)> = ["routing", "preference", "realtime"]
+                .iter()
+                .filter_map(|k| Some((k.to_string(), req.param(k)?.to_string())))
+                .collect();
+            params.push(("_source".into(), "false".into()));
+            let (_, d) = srv.call("GET", &format!("/{at}/_doc/{id}"), params, &J::Null);
+            d["_index"].as_str().map(String::from)
+        }
+    };
+    let mine = |i: &rdb_common::sync::Arc<crate::index::Index>| has.as_ref().is_none_or(|h| i.name == *h);
+    let idx = all
+        .iter()
+        .find(|i| mine(i))
+        .or(all.first())
+        .cloned()
         .ok_or_else(|| EsError::index_not_found(index))?;
     // the document: stored, or an artificial one given in the request
     let kept = idx.mapping();
@@ -1442,10 +1471,11 @@ pub(crate) fn text_stats<'a>(
             }
             if term_stats {
                 for t in terms {
-                    if let Some(p) = tf.term(t) {
+                    crate::util::paced(64);
+                    if let Some(i) = tf.term_info(t)? {
                         let e = per_term.entry(t.clone()).or_default();
-                        e.0 += p.docs.len() as u64;
-                        e.1 += p.freqs.iter().map(|x| *x as u64).sum::<u64>();
+                        e.0 += i.df as u64;
+                        e.1 += i.ttf;
                     }
                 }
             }

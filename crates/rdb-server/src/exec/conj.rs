@@ -76,13 +76,13 @@ pub(crate) fn compile_bool(
     }
     let mut must_scores: Vec<Option<f32>> = Vec::with_capacity(must.len());
     for q in must {
-        let c = compile(ctx, q, st, true)?;
+        let c = compile(ctx, q, st, need)?;
         must_scores.push(c.const_score());
         req.push(c);
     }
     let mut opt: Vec<Box<dyn Clause>> = Vec::with_capacity(should.len());
     for q in should {
-        opt.push(compile(ctx, q, st, true)?);
+        opt.push(compile(ctx, q, st, need)?);
     }
     let required = !must.is_empty() || !filter.is_empty();
     let n_should = should.len() as i64;

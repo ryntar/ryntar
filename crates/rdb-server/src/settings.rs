@@ -370,7 +370,7 @@ pub fn help() -> String {
     );
     let mut line = |name: &str, what: &str| out.push_str(&format!("  --{name:<26}{what}\n"));
     line("config", "configuration file (TOML)");
-    for (name, default, what) in rdb_common::config::OPTIONS {
+    for (name, default, what) in rdb_common::config::OPTIONS.iter().filter(|o| is_common(o.0)) {
         let default = if default.is_empty() {
             String::new()
         } else {
@@ -384,6 +384,22 @@ pub fn help() -> String {
     out
 }
 
+/// The options of `rdb_common::config` that this program follows (the others are for the engine alone).
+fn is_common(name: &str) -> bool {
+    const OF_SERVER: [&str; 9] = [
+        "data_dir",
+        "memory_limit",
+        "threads",
+        "block_cache_size",
+        "query_memory",
+        "ingest_memory",
+        "log_level",
+        "log_format",
+        "log_modules",
+    ];
+    OF_SERVER.contains(&name)
+}
+
 /// Refuses what is no option: the server would start without the limit or the users it was meant to have.
 fn check_names(args: &[String]) -> Result<(), String> {
     let mut i = 0;
@@ -393,9 +409,12 @@ fn check_names(args: &[String]) -> Result<(), String> {
         };
         let (name, value) = a.split_once('=').map_or((a, None), |(n, v)| (n, Some(v)));
         let common = name.replace('-', "_");
-        let known = common == "config"
-            || FLAGS.iter().any(|f| f.0 == name)
-            || rdb_common::config::OPTIONS.iter().any(|o| o.0 == common);
+        let known = common == "config" || FLAGS.iter().any(|f| f.0 == name) || is_common(&common);
+        if common == "slow_query_ms" {
+            return Err(format!(
+                "unknown option --{name}: the log of slow searches is --slowlog-ms"
+            ));
+        }
         if !known {
             return Err(format!("unknown option --{name} (see --help)"));
         }
@@ -582,7 +601,7 @@ fn is_unknown_variable(name: &str) -> bool {
     let known = VARIABLES.contains(&name)
         || name.starts_with("S3_CLIENT_")
         || FLAGS.iter().any(|f| f.0 == option.replace('_', "-"))
-        || rdb_common::config::OPTIONS.iter().any(|o| o.0 == option);
+        || is_common(&option);
     let of_kubernetes = name.ends_with("SERVICE_HOST")
         || name.contains("SERVICE_PORT")
         || name == "PORT"

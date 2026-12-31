@@ -760,6 +760,12 @@ fn combine(mode: Mode, a: f64, b: f64) -> f64 {
 
 pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState, need: bool) -> EsResult<Res> {
     let mut base = ctx.eval(&fs.query, st, true)?;
+    // (the boost is that of the query: what the functions give is not multiplied by it)
+    if fs.boost != 1.0 && (need || fs.min_score.is_some()) {
+        let mut scores = base.scores.take().unwrap_or_else(|| vec![1.0; st.seg.rows as usize]);
+        scores.iter_mut().for_each(|s| *s *= fs.boost);
+        base.scores = Some(scores);
+    }
     // (a function may read, or refuse, what only the rows have that count)
     base.docs = only_among(st, base.docs);
     if !need && fs.min_score.is_none() {
@@ -854,7 +860,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 (Some(a), _) => a,
             };
             let factor = combine(Mode::Min, factor, fs.max_boost as f64);
-            let score = (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32;
+            let score = combine(fs.boost_mode, qs as f64, factor) as f32;
             if score < 0.0 || score.is_nan() {
                 return Err(EsError::illegal(format!(
                     "function score query returned an invalid score: {} for doc: {row}; score must be a non-negative real number",
@@ -958,7 +964,7 @@ fn arithmetic_only(
                 if v < 0.0 || factor.is_nan() {
                     return None;
                 }
-                let s = (combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) * fs.boost as f64) as f32;
+                let s = combine(fs.boost_mode, qs, factor.min(fs.max_boost as f64)) as f32;
                 (s >= 0.0).then_some(s)
             };
             if whole {
@@ -1029,7 +1035,7 @@ fn geo_decay_only(
             _ => v * w,
         }
         .min(fs.max_boost as f64);
-        (combine(fs.boost_mode, qs as f64, factor) * fs.boost as f64) as f32
+        combine(fs.boost_mode, qs as f64, factor) as f32
     };
     let mut scores = vec![0f32; rows];
     const PART: usize = 1 << 14;
@@ -1288,7 +1294,7 @@ pub fn eval_boosting(
 }
 
 /// The largest score an organic result of a `pinned` query may have; pinned documents score above it.
-const MAX_ORGANIC_SCORE: f32 = f32::from_bits((0xfe << 23) - 1);
+const MAX_ORGANIC_SCORE: f32 = f32::from_bits(0xfe << 23);
 
 /// `pinned`: the listed documents first, in the given order, then the organic results.
 pub fn eval_pinned(
@@ -1305,8 +1311,9 @@ pub fn eval_pinned(
             s[row as usize] = s[row as usize].min(MAX_ORGANIC_SCORE) * boost;
         }
     }
-    let mut score = f32::MAX;
-    for (id, index) in ids {
+    // (right above the organic ones, the first of them highest)
+    for (i, (id, index)) in ids.iter().enumerate() {
+        let score = f32::from_bits(MAX_ORGANIC_SCORE.to_bits() + (ids.len() - i) as u32);
         let here = index.as_ref().is_none_or(|i| ctx.index.goes_by(i));
         if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {
@@ -1316,7 +1323,6 @@ pub fn eval_pinned(
                 }
             }
         }
-        score = score.next_down();
     }
     Ok(res)
 }

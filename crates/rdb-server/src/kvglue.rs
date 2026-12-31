@@ -614,9 +614,13 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
         }
     }
     let (again, refused) = (&mut out.again, &mut out.refused);
+    // documents of hashes that their index takes no more
+    let mut old: Vec<HashChange> = Vec::new();
     let mut parts = vec![mine];
     // (so many requests are made smaller: a server that has no memory at all is not asked for each hash)
     let mut halves = 16;
+    // large hashes there was no memory for: the others go on without them, and before them the next time
+    let mut held: Vec<HashChange> = Vec::new();
     while let Some(mut part) = parts.pop() {
         if part.is_empty() {
             continue;
@@ -663,6 +667,10 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
             }
             Err((_, e)) => {
                 rdb_common::log!(Module::Ingest, Level::Warn, "kv: indexing hashes failed, it is tried again"; error = e.as_str());
+                if part.len() == 1 && held.len() < 2 && !parts.is_empty() {
+                    held.append(&mut part);
+                    continue;
+                }
                 again.append(&mut part);
                 // (memory is short whatever is asked for, and that took half a minute to find out: the rest waits, too)
                 again.extend(parts.drain(..).flatten());
@@ -679,8 +687,23 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
                 0..=299 | 404 if item["error"].is_null() => {}
                 429 | 500.. => again.push(c),
                 _ if is_shut(&item["error"]) => again.push(c),
-                _ => refused.push(&c, || item["error"].to_string()),
+                _ => {
+                    refused.push(&c, || item["error"].to_string());
+                    // (what the hash was before is not what it is)
+                    if !c.gone {
+                        old.push(HashChange { gone: true, ..c });
+                    }
+                }
             }
+        }
+    }
+    again.append(&mut held);
+    for part in old.chunks(1000) {
+        let done = hash_lines(kv, part)
+            .map_err(|e| e.reason)
+            .and_then(|(lines, _)| bulk(core, lines).map_err(|(_, e)| e));
+        if let Err(e) = done {
+            rdb_common::log!(Module::Ingest, Level::Warn, "kv: the documents of hashes that an index refused stay as they were"; error = e.as_str());
         }
     }
     out
@@ -1352,8 +1375,7 @@ impl Records {
 /// None when the module at `addr` does not answer.
 fn records_of(addr: &str, auth: Option<&(String, String)>) -> Option<Records> {
     use std::io::{BufRead, BufReader, Write};
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
-    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1)).ok()?;
+    let s = rdb_kv::proxy::dial(addr, Duration::from_secs(1)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
@@ -1723,8 +1745,7 @@ fn kv_call(
     there: &dyn Fn() -> bool,
 ) -> Option<String> {
     use std::io::{BufRead, BufReader, Write};
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr).ok()?.next()?;
-    let s = std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(2)).ok()?;
+    let s = rdb_kv::proxy::dial(addr, Duration::from_secs(2)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     let mut w = s.try_clone().ok()?;
     let mut b = Vec::new();
@@ -2104,13 +2125,15 @@ fn lease(kv: Arc<rdb_kv::Kv>, core: Weak<Core>, stop: Arc<AtomicBool>) {
 
 /// Whether nothing listens at `addr` on a host that answers.
 fn refuses(addr: &str) -> bool {
-    let sa = std::net::ToSocketAddrs::to_socket_addrs(addr)
-        .ok()
-        .and_then(|mut a| a.next());
-    sa.is_some_and(|sa| {
-        std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
-    })
+    let Ok(all) = std::net::ToSocketAddrs::to_socket_addrs(addr) else {
+        return false;
+    };
+    let mut all = all.peekable();
+    all.peek().is_some()
+        && all.all(|sa| {
+            std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(1))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        })
 }
 
 /// The slots of shard `i` of `count`, evenly.
@@ -2661,6 +2684,7 @@ pub fn start(k: &KvConfig, cfg: &Config, core: &Arc<Core>) -> Result<Running, Er
         maxmemory: k.maxmemory.unwrap_or(0),
         policy,
         dir: k.persist.then(|| cfg.data_dir.join("kv")),
+        temp: (!k.persist).then(|| cfg.data_dir.join("kv-transfers")),
         fsync,
         auth: auth_fn(auth::cluster_secret()),
         maxclients: k.maxclients,
@@ -2822,7 +2846,15 @@ fn err(status: u16, typ: &str, reason: impl Into<String>) -> Response {
 
 fn kv_reply(r: Reply) -> Response {
     match r {
-        Reply::Err(e) => err(400, "kv_exception", e),
+        Reply::Err(e) => {
+            // (what passes is not the fault of the request)
+            let status = match e.split(' ').next().unwrap_or_default() {
+                "READONLY" | "LOADING" | "CLUSTERDOWN" | "TRYAGAIN" | "MASTERDOWN" | "NOREPLICAS" | "MISCONF" => 503,
+                "OOM" => 429,
+                _ => 400,
+            };
+            err(status, "kv_exception", e)
+        }
         r => {
             // (the text may be six times the reply, for which there was room)
             let done = crate::api::guarded_reading(|| {

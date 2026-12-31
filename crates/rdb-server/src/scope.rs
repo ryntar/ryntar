@@ -563,6 +563,25 @@ pub(crate) fn denies(srv: &Server, name: &str) -> bool {
     !name.contains(['*', '?']) && limited().is_some_and(|c| !permitted(&srv.cat(), &c, Role::Read, name))
 }
 
+/// Whether the caller may still read the indices a context was opened over, by their names or by an alias of them; as if
+/// the context was not there, if not.
+pub(crate) fn still_read<'a>(srv: &Server, names: impl IntoIterator<Item = &'a str>) -> EsResult<()> {
+    let Some(cred) = limited().filter(|c| c.role < Role::Read) else {
+        return Ok(());
+    };
+    let cat = srv.cat();
+    for name in names {
+        let by_alias = || {
+            let mut of = cat.aliases.iter().filter(|(_, m)| m.contains_key(name));
+            of.any(|(a, _)| permitted(&cat, &cred, Role::Read, a))
+        };
+        if !permitted(&cat, &cred, Role::Read, name) && !by_alias() {
+            return Err(denied(&cred, action("POST", &["_search"]), &[name]));
+        }
+    }
+    Ok(())
+}
+
 /// Whether an index expression made by [`narrow`] leaves nothing to read.
 pub(crate) fn is_nothing(expr: &str) -> bool {
     expr == nothing(Names::Any)
@@ -586,7 +605,7 @@ pub(crate) fn narrow<'a>(
         act,
         expr.unwrap_or("_all"),
         Names::Any,
-        false,
+        crate::ixopts::now().ignore_unavailable,
     )?;
     Ok(Some(Cow::Owned(e)))
 }
@@ -865,7 +884,9 @@ fn gate_of(srv: &Server, cred: &Caller, req: &Request) -> EsResult<Option<Reques
         Place::Open | Place::Handler | Place::AliasList => Ok(None),
         Place::Cluster(role) if cred.role >= role => Ok(None),
         Place::Cluster(_) => Err(denied(cred, act, &[])),
-        Place::Insert(..) if parts == ["_search"] && searches_pit(req) => Ok(None),
+        Place::Insert(..) if matches!(parts.as_slice(), ["_search"] | ["_async_search"]) && searches_pit(req) => {
+            Ok(None)
+        }
         Place::Insert(at, names) => {
             let e = expand(&srv.cat(), cred, need, act, "_all", names, lenient);
             if state {

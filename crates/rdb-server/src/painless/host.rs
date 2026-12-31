@@ -91,6 +91,9 @@ pub fn call(run: &mut Run, name: &str, a: &[V]) -> EsResult<V> {
             if name == "hamming" && *elem == 0 {
                 return Err(wrong("hamming distance is only supported for byte or bit vectors"));
             }
+            if *elem == 2 {
+                return bits(name, v, &q).map(V::Num);
+            }
             V::Num(between(name, v, &q, *elem != 0))
         }
         "decayNumericLinear" | "decayNumericExp" | "decayNumericGauss" => {
@@ -403,7 +406,27 @@ pub fn vector(v: &V, len: usize) -> EsResult<Vec<f32>> {
     sized(q.collect::<EsResult<_>>()?, len)
 }
 
-pub fn magnitude(v: &[f32]) -> f64 {
+/// The functions of a vector of bits, whose bytes these are: its distances count the bits that differ.
+fn bits(name: &str, a: &[f32], b: &[f32]) -> EsResult<f64> {
+    let count = |of: fn(u8, u8) -> u8| -> f64 {
+        let pairs = a.iter().zip(b);
+        pairs
+            .map(|(a, b)| of(*a as i8 as u8, *b as i8 as u8).count_ones())
+            .sum::<u32>() as f64
+    };
+    Ok(match name {
+        "dotProduct" => count(|a, b| a & b),
+        "l2norm" | "l2Norm" => count(|a, b| a ^ b).sqrt(),
+        "cosineSimilarity" => return Err(wrong("cosineSimilarity is not supported for bit vectors.")),
+        _ => count(|a, b| a ^ b),
+    })
+}
+
+/// `bits`: they are the bytes of a vector of bits.
+pub fn magnitude(v: &[f32], bits: bool) -> f64 {
+    if bits {
+        return (v.iter().map(|x| (*x as i8).count_ones()).sum::<u32>() as f64).sqrt();
+    }
     (v.iter().fold(0f32, |s, x| s + x * x) as f64).sqrt()
 }
 
@@ -462,9 +485,10 @@ pub fn distance(d: &Vals, name: &str, a: &[V]) -> EsResult<V> {
         "planeDistance" => crate::geo::plane_m(lat, lon, num(0), num(1)),
         _ => {
             let h = a[0].text()?;
-            let (top, left, bottom, right) =
+            // (to the corner that a geohash stands for in Elasticsearch)
+            let (south, _, west, _) =
                 crate::geo::geohash_bounds(&h).ok_or_else(|| wrong(format!("unsupported symbol in geohash [{h}]")))?;
-            crate::geo::sloppy_m(lat, lon, (top + bottom) / 2.0, (left + right) / 2.0)
+            crate::geo::sloppy_m(lat, lon, south, west)
         }
     }))
 }
@@ -482,7 +506,7 @@ pub fn extract(e: &Extractor, s: &V) -> EsResult<V> {
     let mut t = Table::hashed();
     match e {
         Extractor::Grok(g) => {
-            let Some(found) = g.captures(&s) else {
+            let Some(found) = g.captures(&s).map_err(wrong)? else {
                 return Ok(V::Null);
             };
             for (k, v) in found {

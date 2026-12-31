@@ -548,14 +548,27 @@ impl Page<'_, '_> {
         let mut keys: Vec<([u64; N], u64)> = top.map.into_iter().collect();
         keys.sort_unstable();
         let last = keys.last().map_or(0, |(k, _)| k[0]);
-        let mut page: FxHashMap<[u64; N], (Vec<Option<TKey>>, Bucket)> = FxHashMap::default();
+        // (a search that runs out of time in here keeps what the segments before gave)
+        struct Taken<'m, const N: usize> {
+            map: &'m mut CompMap,
+            page: FxHashMap<[u64; N], (Vec<Option<TKey>>, Bucket)>,
+        }
+        impl<const N: usize> Drop for Taken<'_, N> {
+            fn drop(&mut self) {
+                self.map.extend(std::mem::take(&mut self.page).into_values());
+            }
+        }
+        let mut taken = Taken::<N> {
+            map: &mut *map,
+            page: FxHashMap::default(),
+        };
         for (e, n) in keys {
             let key = e
                 .iter()
                 .zip(&srcs)
                 .map(|(e, s)| s.key(*e))
                 .collect::<EsResult<Vec<_>>>()?;
-            let mut b = match map.remove(&key) {
+            let mut b = match taken.map.remove(&key) {
                 Some(b) => b,
                 None if !comp_admits(sources, cut, self.after, &key) => continue,
                 None => {
@@ -567,9 +580,10 @@ impl Page<'_, '_> {
                 }
             };
             b.count += n;
-            page.insert(e, (key, b));
+            taken.page.insert(e, (key, b));
         }
-        if !subs.is_empty() && !page.is_empty() {
+        if !subs.is_empty() && !taken.page.is_empty() {
+            let page = &mut taken.page;
             scan(&mut srcs, self.docs, rows, block, after, last, |row, k| {
                 if let Some((_, b)) = page.get_mut(&k) {
                     let score = self.scores.map_or(0.0, |s| s[row as usize]);
@@ -580,7 +594,7 @@ impl Page<'_, '_> {
                 Ok(last)
             })?;
         }
-        map.extend(page.into_values());
+        drop(taken);
         if map.len() >= comp_prune_at(self.size) {
             comp_prune(sources, map, cut, self.after, self.size);
         }

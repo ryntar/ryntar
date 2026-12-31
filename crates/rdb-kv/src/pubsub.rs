@@ -470,7 +470,22 @@ impl PubSub {
             .get(ch)
             .cloned()
             .unwrap_or_default();
-        let pats = self.matching(ch);
+        let mut pats = self.matching(ch);
+        // (a client gets the message once for each of its patterns: one that asked for more than may wait for it goes, and
+        // the others do not wait for the copies)
+        let each = msg.len() + ch.len();
+        if pats.len().saturating_mul(each) > MAX_QUEUE {
+            let mut times: HashMap<u64, usize> = HashMap::new();
+            for c in pats.iter().flat_map(|p| &p.1) {
+                *times.entry(c.id).or_default() += 1;
+            }
+            let over = |c: &Arc<Conn>| times.get(&c.id).is_some_and(|n| n * each > MAX_QUEUE);
+            for (_, conns) in &mut pats {
+                conns.iter().filter(|c| over(c)).for_each(|c| c.end());
+                conns.retain(|c| !over(c));
+            }
+            pats.retain(|p| !p.1.is_empty());
+        }
         let n = (direct.len() + pats.iter().map(|p| p.1.len()).sum::<usize>()) as i64;
         if n == 0 {
             return 0;
@@ -492,12 +507,17 @@ impl PubSub {
 
     /// Channels with subscribers, matching `pat` when given.
     pub fn channels(&self, pat: Option<&[u8]>) -> Vec<Bytes> {
-        let m = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        let mut v: Vec<Bytes> = m
-            .keys()
-            .filter(|k| pat.map(|p| glob::matches(p, k)).unwrap_or(true))
-            .cloned()
-            .collect();
+        // (a pattern may take long: whoever subscribes, leaves or publishes meanwhile does not wait for it)
+        let all = || {
+            self.channels
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let mut v: Vec<Bytes> = all();
+        v.retain(|k| pat.is_none_or(|p| glob::matches(p, k)));
         v.sort();
         v
     }
