@@ -72,6 +72,7 @@ coordinator:
 service:
   # ClusterIP by default: the client API is reachable only from inside the cluster. NodePort / LoadBalancer
   # publish it outside — do that only together with auth.existingSecret (or a trusted network).
+  # Clients outside the cluster are let in only by an ipBlock in networkPolicy.clients.
   type: ClusterIP
   nodePort: 30920
 
@@ -103,6 +104,7 @@ networkPolicy:
   # NetworkPolicy peers allowed to call the client API (port 9200), e.g.
   #   - podSelector: {matchLabels: {app: my-service}}
   #   - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+  #   - ipBlock: {cidr: 203.0.113.0/24}
   # An empty list admits pods of the release namespace only.
   clients: []
   # NetworkPolicy peers that scrape the metrics. The port is that of the client API: with auth.disabled they can do all

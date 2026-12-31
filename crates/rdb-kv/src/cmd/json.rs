@@ -751,7 +751,7 @@ pub fn arrindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         J::Arr(x) => {
             let len = x.len() as i64;
             let fix = |i: i64| if i < 0 { (len + i).max(0) } else { i.min(len) };
-            let s = fix(start);
+            let s = fix(start).min((len - 1).max(0));
             let e = if stop == 0 { len } else { fix(stop) };
             let at = (s..e).find(|&i| x[i as usize] == needle);
             Ok(Reply::Int(at.unwrap_or(-1)))

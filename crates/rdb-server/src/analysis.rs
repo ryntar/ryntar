@@ -1367,7 +1367,7 @@ impl Filter {
                 None => s.to_string(),
             }),
             Filter::EnglishPossessive => map(toks, &|s| {
-                for suf in ["'s", "'S", "\u{2019}s", "\u{2019}S"] {
+                for suf in ["'s", "'S", "\u{2019}s", "\u{2019}S", "\u{ff07}s", "\u{ff07}S"] {
                     if let Some(p) = s.strip_suffix(suf) {
                         return p.to_string();
                     }
@@ -2281,7 +2281,6 @@ fn builtin_chain(name: &str) -> Option<Analyzer> {
             steps: 0,
             gap: None,
         },
-        // dictionary analyzers (Thai, Chinese, Japanese, Korean) are not reproduced: approximation
         "thai" => Analyzer {
             name: name.into(),
             tokenizer: Tokenizer::Thai,
@@ -3344,9 +3343,9 @@ fn parse_filter(spec: &J, defs: &J) -> EsResult<Vec<Filter>> {
                 .or_else(|| d.get("name"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("english");
-            vec![match stemmer_filter(language) {
+            vec![match stemmer_filter(&language.to_lowercase()) {
                 Some(f) => f,
-                None if ES_STEMMERS.contains(&language) => {
+                None if ES_STEMMERS.contains(&language.to_lowercase().as_str()) => {
                     return Err(EsError::unsupported(format!("stemmer language [{language}]")))
                 }
                 None => return Err(invalid_stemmer(language)),

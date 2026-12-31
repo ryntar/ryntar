@@ -760,6 +760,8 @@ fn child(name: &str, kind: &str) -> String {
     let last = text.rsplit("CASE ").next().unwrap_or("");
     let end = format!("{:.3000}\n{end}", last);
     assert!(out.status.success(), "{kind}: {}\n{end}", out.status);
+    let mark = if kind == "programs" { "more after" } else { "CASE none" };
+    assert!(text.contains(mark), "{kind}: the process has not run its cases\n{end}");
     let mut wrong = String::new();
     for part in text.split("CASE ").skip(1) {
         let name = part.lines().next().unwrap_or("");

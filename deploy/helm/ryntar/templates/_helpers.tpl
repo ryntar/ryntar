@@ -56,13 +56,13 @@
 - name: RYNTAR_LOG_FORMAT
   value: {{ .Values.logFormat | quote }}
 - name: RYNTAR_HTTP_MAX_INFLIGHT
-  value: {{ .Values.http.maxInflight | quote }}
+  value: {{ .Values.http.maxInflight | int64 | quote }}
 - name: RYNTAR_HTTP_QUEUE
-  value: {{ .Values.http.queue | quote }}
+  value: {{ .Values.http.queue | int64 | quote }}
 - name: RYNTAR_HTTP_MAX_BODY
   value: {{ .Values.http.maxBody | quote }}
 - name: RYNTAR_SLOWLOG_MS
-  value: {{ .Values.slowlogMs | quote }}
+  value: {{ .Values.slowlogMs | int64 | quote }}
 {{- if .Values.otel.endpoint }}
 - name: OTEL_EXPORTER_OTLP_ENDPOINT
   value: {{ .Values.otel.endpoint | quote }}

@@ -891,7 +891,8 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
     }
     let mut search = json!({"query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}}))});
     search["_source"] = whole_source(source.get("_source"));
-    if remote.is_some() {
+    // (without the source there is nothing to write, wherever it is read)
+    if remote.is_some() || source.get("_source") == Some(&J::Bool(false)) {
         let invalid = |why: String| {
             let why = format!("Validation Failed: 1: {why};");
             Err(EsError::new(400, "action_request_validation_exception", why))

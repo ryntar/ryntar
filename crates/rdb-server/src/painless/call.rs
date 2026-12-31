@@ -222,7 +222,8 @@ pub fn is(v: &V, ty: Ty) -> bool {
         return *t == ty || ty.1 == 1 && ty.0 == usual().object.0 && types::Ty(t.0, t.1 - 1).prim().is_none();
     }
     if let (V::Fn(f), Some(c)) = (v, ty.class()) {
-        return c.fun.is_some() && f.borrow().face().is_none_or(|x| std::ptr::eq(x, c));
+        let fits = |x: &'static Class| std::ptr::eq(x, c) || table().extends(table().full(x.name), ty);
+        return c.fun.is_some() && f.borrow().face().is_none_or(fits);
     }
     table().extends(class(v), ty)
 }
@@ -570,7 +571,7 @@ fn may_be(of: Ty, param: Ty) -> bool {
             of == usual().object
                 || (0..9).any(|i| of == types::known().boxes[i] && i > 0) && of.takes(of) && {
                     let a = types::known().boxes.iter().position(|x| *x == of).unwrap_or(0);
-                    a <= b as usize
+                    a == b as usize || (2..b as usize).contains(&a) && b != Prim::Char
                 }
                 || boxed(b) != of && of.takes(boxed(b))
         }
@@ -1005,7 +1006,7 @@ fn no_setter(v: &V, name: &str) -> EsError {
 pub fn array(ty: Ty, sizes: &[V]) -> EsResult<V> {
     super::stack()?;
     let n = sizes.first().and_then(num::int).unwrap_or(0);
-    if n < 0 {
+    if let Some(n) = sizes.iter().filter_map(num::int).find(|n| *n < 0) {
         return Err(thrown("negative_array_size_exception", n.to_string()));
     }
     let n = n as usize;
@@ -1120,7 +1121,8 @@ pub fn java(run: &mut Run, f: &Fun, a: &[V]) -> EsResult<V> {
             }
         }
         Fun::Matches(re) => {
-            let s = a.first().unwrap_or(&V::Null).text()?;
+            let s = a.first().filter(|s| !matches!(s, V::Null));
+            let s = s.ok_or_else(no_text)?.text()?;
             V::Bool(regex::Matcher::new(re.clone(), &s)?.find()?)
         }
         Fun::Closure { .. } | Fun::Own(..) => V::Null,

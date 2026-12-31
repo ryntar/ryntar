@@ -12,8 +12,7 @@ fn is_own(name: &str) -> bool {
 
 /// Whether there is nothing but white space, as Java has it (a space that does not break a line is none).
 fn blank(s: &str) -> bool {
-    s.chars()
-        .all(|c| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}'))
+    s.chars().all(crate::folding::is_space)
 }
 
 fn trailing_dot(name: &str) -> EsError {

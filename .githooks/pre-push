@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks before a push, as nothing runs on GitHub until a release (.github/workflows/release.yml). To turn it on in a clone:
+# The format and clippy checks of .github/workflows/ci.yml, so that an error is known before the push. To turn it on in a clone:
 #   git config core.hooksPath .githooks
 set -e
 cargo fmt --all -- --check

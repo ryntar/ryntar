@@ -221,6 +221,9 @@ pub fn parse_span(name: &str, body: &J) -> EsResult<(String, SpanQ)> {
             options(&["include", "exclude", "dist", "pre", "post", "boost", "_name"])?;
             let (inc, exc) = (part("include")?, part("exclude")?);
             let field = same_field(name, [inc.0, exc.0])?;
+            if !body["dist"].is_null() && !(body["pre"].is_null() && body["post"].is_null()) {
+                return Err(bad("spanNot can either use [dist] or [pre] & [post] (or none)"));
+            }
             let dist = match body.get("dist") {
                 Some(x) if !x.is_null() => Some(distance("dist")?),
                 _ => None,

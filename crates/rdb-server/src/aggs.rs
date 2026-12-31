@@ -408,9 +408,10 @@ fn has_numbers(ty: Option<&FType>) -> bool {
 /// The key of a bound `missing` value ([`missing_term`]) of a field of type `ty`. A fraction is a double also in a
 /// field of integers, whose keys all become doubles then (see [`promote`]).
 fn missing_term_key(m: &J, ty: Option<&FType>) -> TKey {
+    let whole = |x: &f64| ty.is_some() && x.fract() == 0.0 && x.abs() < 9e18;
     match m {
         J::String(s) => TKey::S(Arc::from(s.as_str())),
-        J::Number(n) => match n.as_i64() {
+        J::Number(n) => match n.as_i64().or_else(|| n.as_f64().filter(whole).map(|x| x as i64)) {
             Some(i) if !ty.is_some_and(FType::is_float) => TKey::I(i),
             _ => TKey::F(n.as_f64().unwrap_or(0.0).to_bits()),
         },
@@ -1879,7 +1880,7 @@ fn parse_ip_range(v: &J) -> EsResult<Kind> {
         if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "key" | "from" | "to" | "mask")) {
             return Err(bad(format!("Unexpected ip range parameter: [{k}]")));
         }
-        let key = o.get("key").and_then(|k| k.as_str()).map(String::from);
+        let key = range_key(r);
         let text = |a: &Option<crate::ip::Addr>| a.as_ref().map_or("*".to_string(), crate::ip::format);
         let (key, from, to) = match o.get("mask").filter(|m| !m.is_null()) {
             // a mask stands for the block it names; the bounds of the whole address space are open
@@ -2058,6 +2059,7 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                     let java = match after.as_ref().and_then(|a| a.get(&s.name)) {
                         Some(J::Object(_)) => "HashMap",
                         Some(J::Array(_)) => "ArrayList",
+                        Some(J::Null) if !s.missing_bucket => "null",
                         _ => continue,
                     };
                     return Err(EsError::illegal(format!(
@@ -2082,20 +2084,10 @@ fn bind_ip(defs: &mut [AggDef], ty: &dyn Fn(&str) -> Option<FType>) -> EsResult<
                         }
                     }
                 }
-                for s in sources.iter_mut().filter(|s| is_ip(&s.field)) {
+                for (at, s) in sources.iter_mut().enumerate().filter(|(_, s)| is_ip(&s.field)) {
                     s.ip = true;
                     if let Some(a) = after.as_mut().and_then(|a| a.get_mut(&s.name)).filter(|a| !a.is_null()) {
-                        *a = key_of(a).map_err(|e| {
-                            EsError::new(
-                                400,
-                                "parse_exception",
-                                format!(
-                                    "Cannot set after key in the composite aggregation [{}] - incompatible value in \
-                                     the position 0: {}",
-                                    d.name, e.reason
-                                ),
-                            )
-                        })?;
+                        *a = key_of(a).map_err(|e| after_error(&d.name, at, e))?;
                     }
                 }
             }
@@ -2596,7 +2588,8 @@ fn version_field_check(d: &AggDef, f: &FieldDef) -> EsResult<()> {
             MetricKind::Min => "min",
             MetricKind::Max => "max",
             MetricKind::Avg => "avg",
-            MetricKind::Stats | MetricKind::ValueCount => "stats",
+            MetricKind::Stats => "stats",
+            MetricKind::ValueCount => "value_count",
         }),
         Kind::ExtStats { .. } => Some("extended_stats"),
         Kind::Histogram { .. } => Some("histogram"),
@@ -3200,7 +3193,8 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                     let sigma = v.get("sigma").and_then(|x| x.as_f64()).unwrap_or(2.0);
                     if sigma < 0.0 {
                         return Err(EsError::illegal(format!(
-                            "[sigma] must be greater than or equal to 0. Found [{sigma}] in [{name}]"
+                            "[sigma] must be greater than or equal to 0. Found [{}] in [{name}]",
+                            crate::util_fmt::java_double_string(sigma)
                         )));
                     }
                     Kind::ExtStats {
@@ -3952,6 +3946,9 @@ fn parse_interval(s: &str) -> EsResult<f64> {
         "w" | "week" => 604_800_000.0,
         _ => return Err(EsError::illegal(format!("failed to parse interval [{s}]"))),
     };
+    if n > i64::MAX as f64 {
+        return Err(EsError::illegal(format!("failed to parse interval [{s}]")));
+    }
     Ok(n * ms)
 }
 
@@ -4643,6 +4640,7 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
                         }
                     }
                 }
+                Some(Dv::Missing) => gap = true,
                 _ => {}
             }
             match p.multi.as_deref().map(|m| m.vals()) {
@@ -4657,11 +4655,8 @@ fn gather_zero(defs: &[AggDef], preps: &[Prep], path: &str, out: &mut HashMap<St
                 (Some(J::String(s)), _) => {
                     set.insert(TKey::S(Arc::from(s.as_str())));
                 }
-                (Some(J::Number(n)), Some(t)) if gap && t.is_float() => {
-                    set.insert(TKey::F(n.as_f64().unwrap_or(0.0).to_bits()));
-                }
-                (Some(J::Number(n)), Some(_)) if gap => {
-                    set.insert(TKey::I(n.as_i64().unwrap_or(0)));
+                (Some(m @ J::Number(_)), ty) if gap => {
+                    set.insert(missing_term_key(m, ty));
                 }
                 _ => {}
             }
@@ -6044,7 +6039,7 @@ fn collect_combos(
 ) -> EsResult<()> {
     // (most rows are past the page by their first key alone; that is told before anything is made for them)
     if let Some(last) = cut.as_ref().and_then(|c| c.key.as_ref()).filter(|_| size != usize::MAX) {
-        let one = p.mcomp.iter().all(|m| m.is_none());
+        let one = p.mcomp.first().is_none_or(|m| m.is_none());
         if let (true, Some(k @ Some(_))) = (one, p.comp.first().map(|dv| sources[0].key(dv, row as usize))) {
             if cmp_comp(&sources[..1], &[k], &last[..1]).is_gt() {
                 return Ok(());
@@ -6942,7 +6937,7 @@ fn collect_extra(
                     let all: Vec<f64> = first.into_iter().chain(range.clone().filter_map(num)).collect();
                     let had = odd_ranges(ranges, first.as_slice());
                     let mut new = odd_ranges(ranges, &all);
-                    new.retain(|j| !had.contains(j));
+                    new.retain(|j| had.binary_search(j).is_err());
                     Some(new)
                 }
                 false => None,
@@ -7236,7 +7231,7 @@ fn collect_primary(
                 let odd = (!v.is_finite()).then(|| odd_ranges(ranges, &[v]));
                 for (j, (_, from, to)) in ranges.iter().enumerate() {
                     let within = match &odd {
-                        Some(l) => l.contains(&j),
+                        Some(l) => l.binary_search(&j).is_ok(),
                         None => from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t),
                     };
                     if within {
@@ -10037,7 +10032,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                 let mut o = Map::new();
                 if as_date {
                     // the instant the key stands for is the response key
-                    let instant = by.instant(k as i64) + *shift as i64;
+                    let instant = by.instant(k as i64).saturating_add(*shift as i64);
                     let text = if format.is_none() && zone.is_utc() {
                         crate::util_fmt::date_string(instant)
                     } else {
@@ -10047,7 +10042,7 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
                     // (a numeric histogram over a date range keeps its fractional key)
                     o.insert("key".into(), if numeric_key { json!(k) } else { json!(instant) });
                 } else if number_dates {
-                    o.insert("key".into(), json!(by.instant(k as i64) + *shift as i64));
+                    o.insert("key".into(), json!(by.instant(k as i64).saturating_add(*shift as i64)));
                 } else {
                     o.insert("key".into(), if k.is_nan() { json!("NaN") } else { num_json(k) });
                 }

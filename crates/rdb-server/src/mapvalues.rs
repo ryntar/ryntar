@@ -123,10 +123,9 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             }
             "scaling_factor" => {
                 let n: f64 = json_word(v).parse().map_err(|_| no_number(&json_word(v)))?;
-                if n.is_nan() || n <= 0.0 {
-                    return Err(EsError::illegal(format!(
-                        "[{k}] must be a positive number, got [{n:?}]"
-                    )));
+                if !n.is_finite() || n <= 0.0 {
+                    let n = crate::util_fmt::java_double_string(n);
+                    return Err(EsError::illegal(format!("[{k}] must be a positive number, got [{n}]")));
                 }
             }
             "value" if ty == "constant_keyword" && !v.is_string() && !v.is_number() => {

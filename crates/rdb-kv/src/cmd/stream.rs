@@ -16,7 +16,7 @@ fn entry(id: Sid, f: Option<&[u8]>) -> Reply {
             let v: Vec<Reply> = crate::stream::items(f).map(|x| Reply::Bulk(x.to_vec())).collect();
             Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Array(v)])
         }
-        None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::Nil]),
+        None => Reply::Array(vec![Reply::Bulk(id.fmt()), Reply::NilArray]),
     }
 }
 
@@ -63,7 +63,7 @@ fn parse_trim(a: &[Bytes], mut i: usize) -> Result<(Trim, usize), Reply> {
         }
         t.maxlen = Some(n as usize);
     } else {
-        t.minid = Some(Sid::parse_loose(&a[i], 0).ok_or_else(bad_id)?);
+        t.minid = Some(Sid::parse(&a[i], 0).ok_or_else(bad_id)?);
     }
     i += 1;
     if i + 1 < a.len() && eq(&a[i], "limit") {
@@ -233,6 +233,9 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
         Ok(None) => return Reply::Array(vec![]),
         Err(e) => return e,
     };
+    if n == 0 {
+        return Reply::NilArray;
+    }
     if s > e || n == 0 {
         return Reply::Array(vec![]);
     }
@@ -458,7 +461,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         if resolved {
             let mut r = a.to_vec();
             let p = a.len() - ids.len();
-            for (j, (s, _)) in after.iter().enumerate() {
+            for (j, (s, _)) in after.iter().enumerate().filter(|(j, _)| ids[*j] == b"$") {
                 r[p + j] = s.fmt();
             }
             c.retry_as = Some(r);
@@ -602,6 +605,8 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 ids.truncate(v.len());
                 let mut moved = None;
                 if want.is_some() {
+                    // (nothing was delivered of an entry that is deleted)
+                    ids.retain(|id| st.entries.contains_key(id));
                     // (a delivery again: its time and count change, as in Redis)
                     for id in &ids {
                         if let Some(p) = grp.pel.get(id) {
@@ -790,7 +795,7 @@ pub fn xgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
             // (before the key is made)
             let at = match &a[4][..] {
                 b"$" => None,
-                id => match Sid::parse_loose(id, 0) {
+                id => match Sid::parse(id, 0) {
                     Some(s) => Some(s),
                     None => return bad_id(),
                 },
@@ -979,9 +984,8 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }
         let min = g.pel.keys().next().copied().unwrap_or_default();
         let max = g.pel.keys().next_back().copied().unwrap_or_default();
-        let per: Vec<Reply> = g
-            .consumers
-            .iter()
+        let per: Vec<Reply> = sorted(g.consumers.iter())
+            .into_iter()
             .filter(|(_, cc)| !cc.pel.is_empty())
             .map(|(n, cc)| Reply::Array(vec![Reply::Bulk(n.clone()), Reply::Bulk(num(cc.pel.len()))]))
             .collect();
@@ -1029,7 +1033,7 @@ pub fn xpending(c: &mut Ctx, a: &[Bytes]) -> Reply {
         own.into_iter()
             .flatten()
             .chain(all.into_iter().flatten())
-            .filter(|(_, p)| now - p.time >= idle)
+            .filter(|(_, p)| idle == 0 || now - p.time >= idle)
             .take(n)
             .map(|(id, p)| {
                 room.take(p.consumer.len())?;
@@ -1081,7 +1085,8 @@ pub fn xclaim(c: &mut Ctx, a: &[Bytes]) -> Reply {
             } else if eq(o, "time") {
                 time = Some(v);
             } else {
-                retry = Some(v.max(0) as u64);
+                // (a negative one is as good as none, as in Redis)
+                retry = u64::try_from(v).ok();
             }
             i += 1;
         } else if eq(o, "lastid") && i + 1 < a.len() {

@@ -331,14 +331,14 @@ def scenario(o, srv, name, out):
     else:
         raise SystemExit(f"unknown scenario {name}")
     for i in indices:
-        srv.rq("PUT", "/" + i, settings)
+        assert srv.rq("PUT", "/" + i, settings)[0] == 200, f"the index {i} is not made"
     srv.phase("load")
     t = time.time()
     load = Load(srv, stream, clients)
     if name == "aggs":
         while not load.acked and not load.errors:
             time.sleep(0.05)
-        srv.rq("POST", "/g/_refresh")
+        assert srv.rq("POST", "/g/_refresh")[0] == 200, "the refresh is refused"
         bg = Searches(srv, HEAVY, 2)
     try:
         load.join()
@@ -355,7 +355,7 @@ def scenario(o, srv, name, out):
     out["merge_s"] = round(time.time() - t, 1)
     if st != 200 or r["_shards"]["failed"]:
         out["merge_refused"] = json.dumps(r)[:300]
-    srv.rq("POST", "/_refresh")
+    assert srv.rq("POST", "/_refresh")[0] == 200, "the refresh is refused"
     srv.phase("search")
     refused = out.get("search_429", 0)
     for b in searches:
@@ -391,7 +391,7 @@ def run(o, mb, name):
             out["outcome"] = "killed" if killed else "failed"
             out["error"] = f"{str(e)[:300]}; running={run_} exit={code}"
         out["peaks"] = srv.peaks()
-        out["log"] = [l for l in (sh("docker", "logs", srv.name) + "\n").splitlines()][-5:]
+        out["log"] = [l for l in (sh("sh", "-c", f"docker logs {srv.name} 2>&1") + "\n").splitlines()][-5:]
         if out["outcome"] == "killed":
             out["last"] = srv.samples[-5:]
     finally:

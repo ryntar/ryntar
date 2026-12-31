@@ -395,8 +395,9 @@ impl Ctx<'_> {
             (V::M(all), Ty::Keyword | Ty::Text) => {
                 let hex = |v: &V| match v {
                     V::S(s) => {
-                        let each: Vec<String> = s.bytes().map(|b| format!("{b:x}")).collect();
-                        format!("[{}]", each.join(" "))
+                        crate::memgov::take(6 * s.len(), "esql"); // (the text grows by doubling)
+                        let each = s.bytes().fold(String::new(), |o, b| o + &format!("{b:x} "));
+                        format!("[{}]", each.trim_end())
                     }
                     v => written_plain(v),
                 };

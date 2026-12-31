@@ -31,7 +31,8 @@ run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
 ## TLS
 
 Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
-plain port.
+plain port for it. The Redis port (`--kv-addr`, off by default) has no TLS: passwords and data go over it in clear, also
+between the nodes (see [kv.md](kv.md)).
 
 | flag | variable | |
 |---|---|---|
@@ -99,7 +100,7 @@ dashboard:read;write=dashboard-state:...
 Give a client `monitor` too if it calls `GET /` (`info()` and `ping()` of the official clients) or `_cat/indices`: as in
 Elasticsearch these are refused without a right on the cluster.
 
-Files with one role per line mean what they meant. Servers before this version refuse a line with index roles.
+Files with one role per line mean what they meant. Servers before 1.1 refuse a line with index roles.
 
 A program that embeds the server writes `Credential::new(name, secret, Role::None).on(Role::Read, ["catalog"])`. The
 `Database` of a request has the permissions of its client. A route needs its role everywhere, so for clients with
@@ -191,7 +192,7 @@ POST /_security/api_key
   quarters of that; one takes at most 1 MiB.
 * Refused: `restriction`, `remote_indices` and `remote_cluster` in `role_descriptors`, `run_as` of a grant, keys for
   other clusters (`_security/cross_cluster/api_key`, which need a paid licence in Elasticsearch).
-* The kv module and the Redis protocol do not take API keys.
+* The Redis protocol does not take API keys; `/_kv` and `/_queue` take them, with the rights of the key.
 
 ### Open endpoints
 
@@ -287,13 +288,17 @@ state. Credentials are not logged and not part of any answer; requests are signe
 itself is never sent. Bodies of `_snapshot`, `_security`, `_reindex`, `_ingest`, `_kv`, `_queue` and `_mcp` requests do
 not go into the slow log.
 
+For `gcs` the token is read from the file of `GCS_TOKEN_FILE` (again after 5 minutes), else from `GCS_TOKEN`, else asked of
+the metadata server of the machine. `STORAGE_EMULATOR_HOST` names an emulator; it never gets a token.
+
 **Other clusters** (`_reindex` with `source.remote`): a client that may write makes the server call another host, so the
 operator names them: `--reindex-remote-whitelist` / `RYNTAR_REINDEX_REMOTE_WHITELIST` (`host:port`, comma-separated, `*` for
 any characters; `Config::reindex_remote_whitelist`). None by default, and an entry that allows every address is refused at
 the start. Every node that gets such requests needs it. Redirects are not followed, the address may hold nothing but scheme,
 host, port and path, and an answer is limited in size. `--reindex-ssl-ca` / `RYNTAR_REINDEX_SSL_CA` names a PEM file with the
 authorities that signed the certificates of these clusters (`http_ca.crt` of Elasticsearch); there is no way to leave the
-check out. The credentials of the request are neither kept nor shown in tasks or errors. Over `http://` they
+check out. The file is read when the server starts: restart it after a change.
+The credentials of the request are neither kept nor shown in tasks or errors. Over `http://` they
 go unencrypted.
 
 What a repository contains is treated as untrusted on restore: names, counts and sizes are checked before anything

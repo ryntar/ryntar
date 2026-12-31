@@ -688,6 +688,8 @@ impl Kv {
             kv.note_history();
         }
         kv.db.recount();
+        // (what was read from the journal is no command of a client)
+        kv.stats.commands.store(0, Ordering::Relaxed);
         Ok(kv)
     }
 
@@ -743,7 +745,7 @@ impl Kv {
             if ix.iter().any(|(_, p)| key.starts_with(p)) && SAID.swap(minute, Ordering::Relaxed) != minute {
                 let from = String::from_utf8_lossy(&key[..64]);
                 rdb_log(&format!(
-                    "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: [{from}...]"
+                    "kv: hashes with keys longer than {LONGEST_ID} bytes are not indexed: {from:?}..."
                 ));
             }
             return Vec::new();
@@ -752,9 +754,6 @@ impl Kv {
     }
 
     pub(crate) fn meta_local(&self, k: &str, v: Option<Arc<[u8]>>) {
-        if k.starts_with(script::LIB_PREFIX) {
-            self.lua_gen.fetch_add(1, Ordering::AcqRel);
-        }
         if let Some(name) = k.strip_prefix(cmd::search::META_PREFIX) {
             let mut ft = self.ft.lock().unwrap_or_else(|p| p.into_inner());
             cmd::search::load(&mut ft, name, v.as_deref());
@@ -767,6 +766,9 @@ impl Kv {
             Some(v) => m.insert(k.to_string(), v),
             None => m.remove(k),
         };
+        if k.starts_with(script::LIB_PREFIX) {
+            self.lua_gen.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     /// The settings of the embedding program.
@@ -1461,6 +1463,9 @@ impl Kv {
             };
             let lk = self.db.lock(std::iter::once(key.as_slice()));
             let mut c = Ctx::new(self, lk, now_ms());
+            if p.volatile() && c.peek(&key).is_some_and(|e| e.exp == 0) {
+                continue;
+            }
             // (from the change to its record nothing ends it, whoever needs the room)
             let firm = rdb_common::sync::Firm::new();
             if c.del(&key) {
@@ -1937,6 +1942,7 @@ impl Kv {
         }
         // (what the journal was given is written before the keys are locked: little is left to do then)
         let _ = aof.flush_in(&turn, false);
+        let saved;
         let (old, entries, repl_rec) = {
             let mut lk = self.db.lock_all();
             // (once more: a replica may have begun to take new keys since)
@@ -1948,6 +1954,7 @@ impl Kv {
                 Some((id, off)) => vec![repl::history_record(id, off)],
                 None => self.repl.history(),
             };
+            saved = self.stats.dirty.load(Ordering::Relaxed);
             (old, self.db.capture(&mut lk), known)
         };
         let gen = old.settle().map_err(failed)?;
@@ -1958,7 +1965,7 @@ impl Kv {
         aof.write_snapshot(gen, &entries, meta)
             .map_err(|e| format!("ERR snapshot failed: {e}"))?;
         aof.whole_again(gen);
-        self.stats.dirty.store(0, Ordering::Relaxed);
+        self.stats.dirty.fetch_sub(saved, Ordering::Relaxed);
         Ok(())
     }
 

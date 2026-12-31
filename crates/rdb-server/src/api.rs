@@ -403,8 +403,8 @@ pub(crate) fn found_doc(
             .parse()
             .map_err(|_| EsError::illegal(format!("Failed to parse long parameter [version] with value [{v}]")))?;
         let other = match req.param("version_type") {
-            Some("external" | "external_gt" | "external_gte") => ver > v,
-            _ => ver != v,
+            None | Some("internal" | "external" | "external_gt" | "external_gte") => ver != v,
+            Some(other) => return Err(EsError::illegal(format!("No version type match [{other}]"))),
         };
         if other {
             let why =
@@ -428,7 +428,8 @@ pub(crate) fn found_doc(
             whole: None,
         };
         let mut out = serde_json::Map::new();
-        for name in list(names) {
+        // (a name that is there many times is read once)
+        for name in list(names).into_iter().collect::<indexmap::IndexSet<_>>() {
             let field = mapping.get(&name).filter(|f| f.is_stored());
             let vals = field.map(|f| crate::present::values(&reader, f, &whole, None, false));
             if let Some(vals) = vals.filter(|v| !v.is_empty()) {
@@ -806,6 +807,9 @@ fn ends_with_its_client(req: &Request) -> bool {
             req.method != "DELETE"
         }
         ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
+        // (these change nothing either, and may take long)
+        ["_mget"] => true,
+        [name, ..] if matches!(*name, "_termvectors" | "_explain" | "_validate") => true,
         [.., "_eql", "search"] => true,
         // (a part of a search of another node)
         ["_internal", "shard", "query" | "fetch" | "rows" | "dfs" | "suggest"] => true,
@@ -1106,6 +1110,7 @@ fn msearch_params(req: &Request, header: &J) -> EsResult<Vec<(String, String)>> 
         "expand_wildcards",
         "routing",
         "typed_keys",
+        "rest_total_hits_as_int",
     ] {
         if let (Some(v), false) = (req.param(k), out.iter().any(|(n, _)| n == k)) {
             out.push((k.to_string(), v.to_string()));
@@ -1471,6 +1476,8 @@ impl Server {
                 // (the answer as a tree, with the text it is read from beside it)
                 crate::memgov::made(resp.body.len().saturating_mul(2), "<http_response>");
                 Ok(match util::read_deep::<J>(&resp.body) {
+                    // (a text of _cat may read as a number)
+                    _ if !resp.content_type.starts_with("application/json") => None,
                     Ok(v) => Some(util::to_json_bytes(&filter_path(v, fp))),
                     Err(_) => None,
                 })
@@ -3516,6 +3523,7 @@ impl Server {
         let cat = self.cat();
         let mut out = Map::new();
         for i in cat.resolve(expr, false)? {
+            i.check_metadata_read_block()?;
             let mut am = Map::new();
             for (a, m) in &cat.aliases {
                 if let Some(meta) = m.get(&i.name).filter(|_| crate::scope::visible(&cat, a)) {
@@ -4118,11 +4126,11 @@ impl Server {
         // (a script sees no vectors)
         let mut source = source;
         let semantic = !index.mapping().semantic.is_empty();
-        let old = (semantic && version > 0).then(|| source.clone());
+        let old = (semantic && current.is_some()).then(|| source.clone());
         if semantic {
             crate::semantic::show(&mut source, false);
         }
-        let known = version > 0;
+        let known = current.is_some();
         let kept = if known { index.get_routing(id, routing) } else { None };
         let mut meta = vec![
             ("_index", J::String(index.name.clone())),
@@ -4189,7 +4197,8 @@ impl Server {
                 let script = body.get("script").filter(|s| s.is_object()).ok_or_else(|| {
                     EsError::parsing("[script] is required: {\"script\": {\"lang\": ..., \"source\": ...}}")
                 })?;
-                let lang = script.get("lang").and_then(|x| x.as_str()).unwrap_or("painless");
+                let lang = script.get("lang").and_then(|x| x.as_str());
+                let lang = lang.ok_or_else(|| EsError::illegal("must specify lang for stored script"))?;
                 if let Some(o) = script.get("options").filter(|_| lang != "mustache") {
                     let mut of = json!({"source": ""});
                     of["options"] = o.clone();
@@ -4379,9 +4388,12 @@ impl Server {
                 let v = crate::jsonin::from_slice(&src).map_err(|e| EsError::new(500, "exception", e.to_string()))?;
                 (v, "index", ver)
             }
+            None if body.get("scripted_upsert").and_then(J::as_bool) != Some(true) => {
+                return Ok(body.get("upsert").cloned())
+            }
             None => (body.get("upsert").cloned().unwrap_or_else(|| json!({})), "create", 0),
         };
-        let known = version > 0;
+        let known = op == "index";
         let kept = if known { index.get_routing(id, routing) } else { None };
         let mut meta = vec![
             ("_index", J::String(index.name.clone())),
@@ -5550,8 +5562,7 @@ impl Server {
                     )
                 })?;
                 if let Some(ka) = p.get("keep_alive").and_then(|x| x.as_str()) {
-                    entry.keep = parse_keep_alive(ka)?;
-                    entry.expires = Instant::now() + entry.keep;
+                    entry.keep = entry.keep.max(parse_keep_alive(ka)?);
                 }
                 entry.expires = entry.expires.max(Instant::now() + entry.keep);
                 let targets = entry.targets.clone();
@@ -5835,8 +5846,7 @@ impl Server {
                 )
             })?;
             if let Some(k) = &ka {
-                s.keep = parse_keep_alive(k)?;
-                s.expires = Instant::now() + s.keep;
+                s.keep = s.keep.max(parse_keep_alive(k)?);
             }
             s.expires = s.expires.max(Instant::now() + s.keep);
             (s.targets.clone(), s.req.clone(), s.cursor.clone(), s.fills.clone())
@@ -6152,7 +6162,9 @@ impl Server {
             (None, None, None) => return Ok(None),
             // the filters of a normalizer: the text is one token
             (None, filter, _) => {
-                for f in filter.and_then(|f| f.as_array()).into_iter().flatten() {
+                // (one filter needs no list)
+                let filters = filter.map(|f| f.as_array().map_or(std::slice::from_ref(f), |a| &a[..]));
+                for f in filters.into_iter().flatten() {
                     let name = f.as_str().or_else(|| f["type"].as_str()).unwrap_or("");
                     // (a filter of the index: its type)
                     let of_index = match (f.as_str(), idx) {
@@ -6676,7 +6688,9 @@ pub(crate) use crate::cat::shown_bytes as format_bytes;
 pub fn filter_path(v: J, spec: &str) -> J {
     let (mut inc, mut exc): (Vec<Vec<String>>, Vec<Vec<String>>) = (Vec::new(), Vec::new());
     let split = |p: &str| {
-        let mut parts: Vec<String> = p.split('.').map(String::from).collect();
+        // (`\.` is a dot of a name)
+        let p = p.replace("\\.", "\0");
+        let mut parts: Vec<String> = p.split('.').map(|s| s.replace('\0', ".")).collect();
         // (`**.**` takes what `**` does)
         parts.dedup_by(|a, b| a == "**" && b == "**");
         parts
@@ -7170,6 +7184,7 @@ mod server_tests {
             assert_eq!(call(&s, "PUT", "/w/_settings", &body).0, 200);
             assert_eq!(replicas(), json!(n));
         }
+        let _ = std::fs::remove_dir_all(_dir);
     }
 
     /// Words of files are taken when an index is made; afterwards only `_reload_search_analyzers` reads them.
@@ -8548,6 +8563,7 @@ mod server_tests {
         assert!(st == 201 || st == 200, "{r}");
         // a removed copy restarts numbering from zero (it used to continue at u64::MAX and wrap)
         assert_eq!(r["_seq_no"], json!(0), "{r}");
+        let _ = std::fs::remove_dir_all(_dir);
     }
 
     #[test]
@@ -10457,6 +10473,23 @@ mod server_tests {
         );
         assert_eq!(r["timed_out"], json!(false));
         assert_eq!(search(json!({"timeout": "soon"})).0, 400);
+        // (a zero needs no unit)
+        assert_eq!(search(json!({"timeout": 0})).0, 200);
+        // small things that were taken for something else
+        assert_eq!(search(json!({"sort": [{"n": {"mode": "MAX"}}]})).0, 200);
+        assert_eq!(search(json!({"query": {"regexp": {"k": "k0|"}}})).0, 400);
+        assert_eq!(
+            search(json!({"query": {"span_not": {"include": {"span_term": {"t": "fox"}},
+            "exclude": {"span_term": {"t": "dog"}}, "dist": 1, "pre": 1}}}))
+            .0,
+            400
+        );
+        let bang = |q: &str| {
+            search(json!({"query": {"query_string": {"query": q, "default_field": "t"}}})).1["hits"]["total"].clone()
+        };
+        assert_eq!(bang("fox!quick"), bang("fox NOT quick"));
+        assert_eq!(call(&s, "POST", "/q/_field_caps", r#"{"fields":[]}"#).0, 400);
+        assert_eq!(call(&s, "PUT", "/_scripts/x", r#"{"script":{"source":"1"}}"#).0, 400);
         // unknown options are still refused
         assert_eq!(search(json!({"no_such_option": 1})).0, 400);
         let _ = std::fs::remove_dir_all(dir);

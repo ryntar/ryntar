@@ -35,7 +35,7 @@ fn bench(c: &mut Criterion) {
         b.iter(|| drop(black_box(m.reserve(Pool::Query, 4096))))
     });
     c.bench_function("hash/bytes_16", |b| {
-        b.iter(|| rdb_common::hash::hash_bytes(black_box(b"doc-0000000012345")))
+        b.iter(|| rdb_common::hash::hash_bytes(black_box(b"doc-000000012345")))
     });
 }
 criterion_group! {name = benches; config = Criterion::default().warm_up_time(Duration::from_millis(300)).measurement_time(Duration::from_millis(800)).sample_size(30); targets = bench}

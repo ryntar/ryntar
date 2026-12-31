@@ -980,6 +980,9 @@ pub(crate) fn scorer(b: &Bound) -> EsResult<Box<dyn DocScorer + '_>> {
 /// The scorer of the rows from `from` on: its first match is not looked for before (it may stand on a row before that
 /// one all the same).
 fn scorer_from(b: &Bound, from: u32) -> EsResult<Box<dyn DocScorer + '_>> {
+    if matches!(b, Bound::Const(..)) {
+        crate::memgov::check_search("<bitmap>")?;
+    }
     Ok(match b {
         Bound::Nothing
         | Bound::Term { t: None, .. }

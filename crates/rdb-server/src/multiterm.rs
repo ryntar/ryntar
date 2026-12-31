@@ -451,10 +451,11 @@ impl TermMatcher {
             text: pattern.into(),
             case_insensitive,
         };
-        if pattern.len() > MAX_REGEX_LENGTH {
+        let len = pattern.encode_utf16().count();
+        if len > MAX_REGEX_LENGTH {
             return Err(EsError::illegal(format!(
                 "The length of regex [{}] used in the Regexp Query request has exceeded the allowed maximum of [{MAX_REGEX_LENGTH}]. This maximum can be set by changing the [index.max_regex_length] index level setting.",
-                pattern.len()
+                len
             )));
         }
         let mut parser = Parser::new(pattern);
@@ -627,6 +628,7 @@ impl TermMatcher {
             };
             let (offs, bytes) = ch.arrow_buffers();
             let (from, to) = (offs[a] as usize, offs[b] as usize);
+            crate::util::paced(to - from);
             let hay: &[u8] = if self.fold {
                 lower.clear();
                 lower.extend_from_slice(&bytes[..to]);
@@ -684,6 +686,7 @@ impl TermMatcher {
         std::iter::from_fn(move || {
             while i < terms.len() {
                 let t = terms[i].as_ref();
+                crate::util::paced(1 + t.len());
                 i += 1;
                 let hit = match walk.as_mut().map(|w| w.feed(t.as_bytes())) {
                     None => all || self.is_match(t),
@@ -894,6 +897,7 @@ impl<D: SortedTerms + ?Sized> SortedTerms for Lettered<'_, D> {
         let mut at = range.start;
         while at < range.end {
             let n = (range.end - at).min(flags.len());
+            crate::util::paced(n);
             scan(&self.sets.held[at..at + n], set as u32, &mut flags[..n]);
             for (k, eight) in flags[..n].chunks(8).enumerate() {
                 if eight.iter().fold(0, |x, f| x | f) == 0 {
@@ -1345,7 +1349,8 @@ impl<'a> Parser<'a> {
     fn concat(&mut self) -> EsResult<Node> {
         let mut items: Vec<Node> = Vec::new();
         while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
+            // (the first character of a branch is one, whatever it is)
+            if (c == '|' || c == ')') && !items.is_empty() {
                 break;
             }
             if c == '&' {
@@ -1361,7 +1366,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(match items.len() {
-            0 => Node::Lit(String::new()),
+            0 => return Err(self.err("unexpected end-of-string")),
             1 => items.remove(0),
             _ => Node::Concat(items),
         })
@@ -1459,7 +1464,7 @@ impl<'a> Parser<'a> {
                 c
             };
             Self::class_char(&mut out, lo);
-            if self.peek() == Some('-') && self.chars.get(self.pos + 1).is_some_and(|c| *c != ']') {
+            if c != '\\' && self.peek() == Some('-') {
                 self.pos += 1;
                 let mut hi = self.peek().ok_or_else(|| self.err("unexpected end-of-string"))?;
                 self.pos += 1;
@@ -1788,7 +1793,7 @@ mod tests {
             "ab.*",
             "(a|b)*",
             ".*b.*a.*",
-            "[Ak-]b.*",
+            "[Ak\\-]b.*",
             "é.*",
         ];
         for round in 0..60 {

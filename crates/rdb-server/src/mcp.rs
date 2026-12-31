@@ -97,6 +97,9 @@ pub fn http(core: &Arc<Core>, req: &Request, caller: Option<Arc<Caller>>) -> Res
         // (no server-sent event stream: every answer is the response to its POST)
         return Response::json(405, b"{\"error\":\"POST JSON-RPC messages to /_mcp\"}".to_vec());
     }
+    if !VERSIONS.contains(&req.header("mcp-protocol-version").unwrap_or(PROTOCOL)) {
+        return out(400, &rpc_error(&J::Null, -32600, "unsupported MCP-Protocol-Version"));
+    }
     let msg = match crate::api::guarded_reading(|| Ok(crate::jsonin::from_slice::<J>(&req.body))) {
         Ok(Ok(m)) => m,
         Ok(Err(_)) => return out(400, &rpc_error(&J::Null, -32700, "parse error")),
@@ -188,7 +191,9 @@ fn message(core: &Arc<Core>, cfg: &McpConfig, db: &Database, role: Role, limits:
         "tools/list" => json!({"tools": tools(cfg)}),
         "tools/call" => match p["name"].as_str() {
             Some("run") => {
-                let code = p["arguments"]["code"].as_str().unwrap_or("");
+                let Some(code) = p["arguments"]["code"].as_str() else {
+                    return Some(rpc_error(&id, -32602, "[code] must be a string"));
+                };
                 if code.len() > MAX_CODE {
                     let why = format!("[code] is {} bytes, more than {MAX_CODE}", code.len());
                     return Some(rpc_error(&id, -32602, why));

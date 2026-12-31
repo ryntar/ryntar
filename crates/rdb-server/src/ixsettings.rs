@@ -366,6 +366,9 @@ fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
                 if t.is_none() && known.more.first() == Some(&"0") {
                     return bad(", must be >= [0ms]");
                 }
+                if name.ends_with("translog.sync_interval") && t.is_none_or(|t| t < Duration::from_millis(100)) {
+                    return bad(", must be >= [100ms]");
+                }
             }
             b'z' if !is_size(&text) => {
                 return Err(EsError::illegal(format!(

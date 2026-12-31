@@ -112,7 +112,7 @@ fn katakana_cost(len: usize) -> u32 {
 pub fn cj_breaks(text: &[char]) -> Vec<usize> {
     let n = text.len();
     let Some(dict) = cj() else { return vec![n] };
-    const UNREACHED: u32 = u32::MAX;
+    const UNREACHED: u64 = u64::MAX;
     /// cost of a character the dictionary does not have as a word of its own
     const MAX_SNLP: u32 = 255;
     let mut best = vec![UNREACHED; n + 1];
@@ -133,7 +133,7 @@ pub fn cj_breaks(text: &[char]) -> Vec<usize> {
             words.push((1, MAX_SNLP as i32));
         }
         for &(len, value) in &words {
-            let cost = best[i].saturating_add(value.max(0) as u32);
+            let cost = best[i].saturating_add(value.max(0) as u64);
             if cost < best[i + len] {
                 best[i + len] = cost;
                 prev[i + len] = i;
@@ -146,7 +146,7 @@ pub fn cj_breaks(text: &[char]) -> Vec<usize> {
                 j += 1;
             }
             if j - i < MAX_WORD {
-                let cost = best[i].saturating_add(katakana_cost(j - i));
+                let cost = best[i].saturating_add(u64::from(katakana_cost(j - i)));
                 if cost < best[j] {
                     best[j] = cost;
                     prev[j] = i;

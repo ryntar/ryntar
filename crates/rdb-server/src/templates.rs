@@ -681,7 +681,9 @@ pub fn flat(kind: Kind, mut answer: J) -> J {
         }
     };
     for t in answer[list].as_array_mut().into_iter().flatten() {
-        part(&mut t[body]["template"]);
+        if let Some(p) = t.get_mut(body).and_then(|b| b.get_mut("template")) {
+            part(p);
+        }
     }
     answer
 }
@@ -780,12 +782,13 @@ impl Templates {
                         "index_template [{name}] invalid, cause [index patterns are missing]"
                     )));
                 }
+                let never = [' ', ',', '#', '"', ':', '?', '\\', '/', '|', '<', '>'];
                 if let Some(bad) = pats
                     .iter()
-                    .find(|p| p.is_empty() || p.contains([' ', ',', '#', '"', ':']) || p.starts_with('_'))
+                    .find(|p| p.is_empty() || p.contains(never) || p.starts_with('_'))
                 {
                     return Err(invalid(format!(
-                        "index_template [{name}] invalid, cause [index_pattern [{bad}] must not contain a space, a comma, '\"', ':' or '#' or start with '_']"
+                        "index_template [{name}] invalid, cause [index_pattern [{bad}] must not contain a space, a comma, '\"', ':', '#', '?', '\\', '/', '|', '<' or '>' or start with '_']"
                     )));
                 }
             }

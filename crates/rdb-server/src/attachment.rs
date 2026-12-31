@@ -375,6 +375,8 @@ fn apart(
 ) -> EsResult<Result<Document, Failed>> {
     let room = room();
     let _place = Place::take(&room, file.len(), until)?;
+    // (the wait for the place has taken its part)
+    let left = until.saturating_duration_since(Instant::now());
     let internal = |what: &str, e: std::io::Error| EsError::new(500, "exception", format!("{what}: {e}"));
     let mut command = Command::new(program);
     command.arg(COMMAND).env_clear().current_dir("/");
@@ -388,7 +390,7 @@ fn apart(
     let mut running = Running(child);
     let head = json!({
         "text": limits.text,
-        "millis": limits.time.as_millis() as u64,
+        "millis": limits.time.min(left).as_millis() as u64,
         "memory": room.memory,
         "name": name,
         "size": file.len(),

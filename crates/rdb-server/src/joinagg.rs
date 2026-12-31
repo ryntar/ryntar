@@ -149,7 +149,8 @@ fn walk(srv: &Server, v: &mut J, target: &str, out: &mut Vec<JoinAgg>, depth: us
         if fields.is_empty() {
             // (no such child relation: no document joins)
             let mut node = json!({"filter": {"match_none": {}}});
-            if let Some(s) = subs {
+            if let Some(mut s) = subs {
+                walk(srv, &mut s, target, out, depth + 1)?;
                 node["aggs"] = s;
             }
             if let Some(m) = meta {

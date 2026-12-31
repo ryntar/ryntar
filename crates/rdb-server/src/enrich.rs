@@ -432,6 +432,7 @@ fn delete(srv: &Server, name: &str) -> EsResult<()> {
         ));
     }
     remove_indices(srv, name, |_| true);
+    forget(name);
     Ok(())
 }
 
@@ -1038,9 +1039,10 @@ fn key(uuid: &str, how: &How<'_>, value: &J) -> String {
 fn keep(key: String, all: Found, size: usize) {
     if size + key.len() < KEPT / 8 && crate::memgov::has_room(size + key.len()) {
         let mut c = cache();
-        let before = c.found.len();
+        // (a result another thread has put there meanwhile is replaced)
+        let before = c.found.len() + usize::from(c.found.get(&key).is_none());
         c.found.insert(key, all, size);
-        let gone = (before + 1).saturating_sub(c.found.len());
+        let gone = before.saturating_sub(c.found.len());
         EVICTIONS.fetch_add(gone as u64, Ordering::Relaxed);
     }
 }

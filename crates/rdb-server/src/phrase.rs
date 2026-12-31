@@ -279,7 +279,7 @@ fn similar(g: &Generator, dict: &Dict, word: &str) -> Vec<(String, f64)> {
             continue;
         }
         let score = 1.0 - ed as f32 / c.len().min(w.len()) as f32;
-        if score as f64 >= g.accuracy {
+        if score >= g.accuracy as f32 {
             out.push((score, *df, cand.clone()));
         }
     }

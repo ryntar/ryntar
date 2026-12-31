@@ -605,6 +605,9 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
             meta.shards
         )));
     }
+    if stored.iter().any(|s| s.seq >= 1 << 62) {
+        return Err(bad("the number of an operation is too large".into()));
+    }
     // (a request may ask for fewer: what it makes of them is looked at in the plan)
     if meta.replicas as u64 > crate::api::MAX_SHARDS {
         return Err(bad(format!("number of replicas [{}]", meta.replicas)));
@@ -761,6 +764,9 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         picked.extend(backing.iter().filter(|i| payload.contains_key(i.as_str())).cloned());
         let name = renamed(s)?;
         crate::api::valid_index_name(&name)?;
+        if !def.is_object() {
+            return Err(err(format!("the data stream [{s}] is not readable")));
+        }
         let mut new = def.clone();
         new["indices"] = json!(backing
             .iter()
@@ -922,7 +928,7 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
         if crate::esql::view::is_in(&cat.meta, a) {
             return Err(crate::api::alias_name_taken(a));
         }
-        if is_stream(cat, a) {
+        if is_stream(cat, a) || plan.streams.iter().any(|(n, _)| n == a) {
             return err(format!(
                 "cannot restore alias [{a}] because a data stream with the same name exists"
             ));
@@ -1139,10 +1145,9 @@ fn copy_files(
 
 /// Removes every file of an index that never became visible.
 fn remove_local(srv: &Server, uuid: &str) {
-    for f in srv.storage.list(uuid).unwrap_or_default() {
-        let _ = srv.storage.delete(&f);
-    }
-    let _ = srv.storage.delete(&format!("{NOTES}/{uuid}"));
+    let files = srv.storage.list(uuid);
+    let gone = files.and_then(|l| l.iter().try_for_each(|f| srv.storage.delete(f)));
+    let _ = gone.and_then(|()| srv.storage.delete(&format!("{NOTES}/{uuid}")));
 }
 
 /// At the start, with the catalog loaded: removes the files of restores that had not finished.

@@ -223,6 +223,7 @@ pub(crate) fn type_name(v: &J) -> &'static str {
         J::Null => "null",
         J::Bool(_) => "java.lang.Boolean",
         J::Number(n) if n.is_f64() => "java.lang.Double",
+        J::Number(n) if n.as_i64().is_none_or(|i| i32::try_from(i).is_err()) => "java.lang.Long",
         J::Number(_) => "java.lang.Integer",
         J::String(_) => "java.lang.String",
         J::Array(_) => "java.util.ArrayList",
@@ -657,7 +658,7 @@ fn convert(v: &J, to: &str, field: &str) -> EsResult<J> {
         }
         "float" | "double" => match v {
             J::Number(n) => as_kept(n.as_f64().unwrap_or(0.0)),
-            _ => as_kept(s.trim().parse::<f64>().map_err(|_| fail())?),
+            _ => as_kept(crate::util_fmt::parse_java_double(&s).ok_or_else(fail)?),
         },
         "boolean" => match s.to_ascii_lowercase().as_str() {
             "true" => J::Bool(true),
@@ -726,23 +727,8 @@ fn only_reads(src: &str) -> bool {
         last = c;
     }
     const CHANGES: [&str; 17] = [
-        ".add",
-        ".put",
-        ".set",
-        ".remove",
-        ".clear",
-        ".sort",
-        ".replaceAll",
-        ".merge",
-        ".compute",
-        ".retain",
-        ".reverse",
-        ".shuffle",
-        ".swap",
-        ".fill",
-        ".pop",
-        ".push",
-        ".poll",
+        ".add", ".put", ".set", ".remove", ".clear", ".sort", ".replace", ".merge", ".compute", ".retain", ".reverse",
+        ".shuffle", ".swap", ".fill", ".pop", ".push", ".poll",
     ];
     // (a name may stand apart from its dot)
     let src: String = src.chars().filter(|c| !c.is_whitespace()).collect();
@@ -1006,7 +992,7 @@ fn csv_cells(line: &str, sep: char, quote: char, trim: bool, most: usize) -> EsR
                     more = true;
                     break;
                 }
-                if c == quote {
+                if c == quote || matches!(c, '\n' | '\r') {
                     return Err(failed(format!("Illegal character inside unquoted field at {i}")));
                 }
                 cell.push(c);
@@ -1213,7 +1199,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             let field = render(need_str(kind, cfg, "field")?, doc)?;
             let value = match (cfg.get("value"), opt_str(cfg, "copy_from")) {
                 (Some(v), None) => render_value(v, doc, escape_of(cfg))?,
-                (None, Some(from)) => match get(doc, from) {
+                (None | Some(J::Null), Some(from)) => match get(doc, from) {
                     Some(v) => {
                         crate::memgov::made(crate::util::json_heap(v), "<ingest>");
                         v.clone()
@@ -1849,7 +1835,7 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
             for (f, v) in caps {
                 set(doc, &f, v)?;
             }
-            if flag(cfg, "trace_match", false) && patterns.len() > 1 {
+            if flag(cfg, "trace_match", false) {
                 set(doc, "_ingest._grok_match_index", J::String(i.to_string()))?;
             }
         }
@@ -2378,13 +2364,9 @@ fn registered_domain(fqdn: &str) -> Option<Vec<(&'static str, String)>> {
         ("registered_domain", root.clone()),
         ("top_level_domain", root[i..].to_string()),
     ];
-    // (the root is in lower case, the name as it was written: the same letters at its end)
-    let letters = root.chars().count();
-    let end = fqdn
-        .char_indices()
-        .rev()
-        .nth(letters.saturating_sub(1))
-        .map_or(0, |(i, _)| i);
+    // (the root is in lower case, which may be longer than the name as it was written: it has as many dots at its end)
+    let dots = root.matches('.').count();
+    let end = fqdn.rmatch_indices('.').nth(dots).map_or(0, |(i, _)| i + 1);
     if let Some(sub) = fqdn[..end].strip_suffix('.').filter(|s| !s.is_empty()) {
         out.push(("subdomain", sub.to_string()));
     }
@@ -2507,7 +2489,7 @@ fn community_flow(
     };
     let (a, b) = (ip(src)?, ip(dst)?);
     let proto: i64 = match transport {
-        J::Number(n) => n.as_i64().unwrap_or(0) as i32 as i64,
+        J::Number(_) => community_int(Some(transport), "transport protocol")?,
         J::String(s) => match s.to_lowercase().as_str() {
             "icmp" => 1,
             "igmp" => 2,
@@ -3602,14 +3584,15 @@ fn parse_date_value(v: &J, formats: &[&str], zone: &crate::tz::Zone) -> Option<i
         _ => return None,
     };
     formats.iter().find_map(|f| match *f {
-        "UNIX" => s.trim().parse::<f64>().ok().map(|x| (x * 1000.0) as i64),
+        "UNIX" => crate::util_fmt::parse_java_double(&s).map(|x| (x * 1000.0) as i64),
         "UNIX_MS" => s.trim().parse::<i64>().ok(),
         "TAI64N" => {
             let hex = s.strip_prefix('@').unwrap_or(&s);
             let part = |from: usize, to: usize| i64::from_str_radix(hex.get(from..to)?, 16).ok();
             // (ten seconds, as TAI and UTC were apart in 1970)
             let (seconds, nanos) = (part(1, 16)?, part(16, 24)?);
-            Some(seconds.checked_mul(1000)? - 10_000 + nanos / 1_000_000)
+            let ms = seconds.checked_mul(1000)?.checked_sub(10_000)?;
+            ms.checked_add(nanos / 1_000_000)
         }
         "ISO8601" => crate::datemath::parse_date(&s, "strict_date_optional_time", zone),
         f => crate::datemath::parse_date(&s, f, zone),

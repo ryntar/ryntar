@@ -175,10 +175,8 @@ fn on_doc(d: &Rc<Doc>, name: &str, a: &[V]) -> EsResult<Option<V>> {
     Ok(Some(match (name, a) {
         ("get", [k]) => call::doc_field(d, &field(k)?)?,
         ("containsKey", [k]) => V::Bool(d.0.has(&field(k)?)?),
-        ("getOrDefault", [k, or]) => match d.0.has(&field(k)?)? {
-            true => call::doc_field(d, &field(k)?)?,
-            false => or.clone(),
-        },
+        // (Java asks `get` first, which refuses a field that is not mapped)
+        ("getOrDefault", [k, _]) => call::doc_field(d, &field(k)?)?,
         ("toString" | "hashCode" | "equals", _) => return Ok(None),
         _ => return Err(thrown("unsupported_operation_exception", NO_REASON)),
     }))
@@ -474,7 +472,7 @@ fn ieee_remainder(x: f64, y: f64) -> f64 {
         return x;
     }
     let y = y.abs();
-    let mut r = x % (2.0 * y).min(f64::MAX);
+    let mut r = if (2.0 * y).is_finite() { x % (2.0 * y) } else { x };
     let sign = x;
     // (to the nearest multiple, an even one of two)
     if r.abs() * 2.0 > y {
@@ -523,8 +521,9 @@ fn whole(class: &str, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "decode" => of(text::decoded(&a[0], lo, hi)?),
         "parseUnsignedInt" | "parseUnsignedLong" => {
             let s = a[0].text()?;
-            let digits = s.strip_prefix('+').unwrap_or(&s);
-            let n = u64::from_str_radix(digits, radix(1).clamp(2, 36) as u32).ok();
+            let digits = s.strip_prefix('+').filter(|d| !d.starts_with('+')).unwrap_or(&s);
+            let base = Some(radix(1)).filter(|r| (2..=36).contains(r));
+            let n = base.and_then(|r| u64::from_str_radix(digits, r as u32).ok());
             match n.filter(|n| bits == 64 || *n >> bits == 0) {
                 Some(n) => of(n as i64),
                 None => return Err(thrown("number_format_exception", format!("For input string: \"{s}\""))),

@@ -1342,7 +1342,9 @@ impl Session {
             self.reply(out, &Reply::err("NOAUTH Authentication required."));
             return Flow::Go;
         }
-        if let Some(busy) = self.kv.script_too_long(busy_threshold()) {
+        let running = self.kv.script_busy.load(Ordering::Relaxed);
+        let most = if running { busy_threshold() } else { 0 };
+        if let Some(busy) = (most > 0).then(|| self.kv.script_too_long(most)).flatten() {
             let sub = argv.get(1).map(|x| cmd::word(x)).unwrap_or_default();
             let allowed = match name.as_str() {
                 "script" | "function" => matches!(sub.as_str(), "kill" | "stats"),
@@ -1481,6 +1483,8 @@ impl Session {
             }
             "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => {
                 self.pubsub(&name, argv, out);
+                // (CLIENT REPLY SKIP was for this command)
+                self.is_silent();
                 self.note_pubsub();
                 return Flow::Go;
             }
@@ -2243,7 +2247,7 @@ impl Session {
             "wait" => {
                 // (the replies before it go out first: the client may wait long)
                 if !self.flush(out) {
-                    return None;
+                    return Some(Reply::Int(0));
                 }
                 let _waits = self.waits(0);
                 wait(&self.kv, a, None, &|| self.gone())
@@ -3032,7 +3036,6 @@ fn is_other_command(name: &[u8]) -> bool {
             | "function"
             | "slowlog"
             | "memory"
-            | "lolwut"
             | "unwatch"
             | "subscribe"
             | "psubscribe"
@@ -3103,6 +3106,8 @@ const LONG: usize = 64 << 10;
 fn count_error(e: &str) {
     let code = e.split(' ').next().unwrap_or("ERR");
     let code: String = code.chars().take(128).collect();
+    // (as Redis writes them: they stand in lines of INFO)
+    let code = code.replace(['#', ':', '\r', '\n'], "_");
     let mut all = ERRORS.lock().unwrap_or_else(|p| p.into_inner());
     // (a script makes as many kinds as it likes: Redis does not count more of them either)
     const KINDS: usize = 128;
@@ -3164,6 +3169,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
             e[3] += c.failed.load(Ordering::Relaxed);
         }
     }
+    let cluster = kv.cluster().is_some() && !kv.proxy.load(Ordering::Relaxed);
     let sections: Vec<(&str, Vec<(String, String)>)> = vec![
         (
             "Server",
@@ -3172,12 +3178,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
                 ("ryntar_version".into(), env!("CARGO_PKG_VERSION").into()),
                 (
                     "redis_mode".into(),
-                    if kv.cluster().is_some() {
-                        "cluster"
-                    } else {
-                        "standalone"
-                    }
-                    .into(),
+                    if cluster { "cluster" } else { "standalone" }.into(),
                 ),
                 (
                     "os".into(),
@@ -3345,7 +3346,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
         ),
         (
             "Cluster",
-            vec![("cluster_enabled".into(), u8::from(kv.cluster().is_some()).to_string())],
+            vec![("cluster_enabled".into(), u8::from(cluster).to_string())],
         ),
         ("Keyspace", {
             let _ = (keys, expires);
@@ -3360,7 +3361,7 @@ fn info(kv: &Kv, want: &[String], held: Option<&mut crate::db::Locked>) -> Strin
     let mut s = String::new();
     for (name, kvs) in sections {
         let lname = name.to_ascii_lowercase();
-        let extra = name == "Errorstats" || name == "Commandstats";
+        let extra = name == "Commandstats";
         if !(all || (default && !extra) || want.contains(&lname)) {
             continue;
         }
@@ -3778,13 +3779,7 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                         Reply::err("ERR Invalid number of arguments specified for command")
                     }
                     Some(sp) => {
-                        let mut ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
-                        // (the STORE key of SORT is an option)
-                        if sp.name == "sort" {
-                            if let Some(i) = (4..a.len().saturating_sub(1)).rev().find(|&i| cmd::eq(&a[i], "store")) {
-                                ks.push(Reply::Bulk(a[i + 1].clone()));
-                            }
-                        }
+                        let ks: Vec<Reply> = sp.keys(&a[2..]).map(|i| Reply::Bulk(a[2 + i].clone())).collect();
                         Reply::Array(ks)
                     }
                     // (scripts: the keys follow their number)
@@ -3918,6 +3913,9 @@ fn wait(kv: &Kv, a: &[Bytes], cap: Option<Duration>, gone: &dyn Fn() -> bool) ->
     };
     let (t0, off) = (Instant::now(), kv.repl.end());
     loop {
+        if kv.repl.replica.load(Ordering::Relaxed) {
+            return Reply::err("ERR WAIT cannot be used with replica instances. Please also note that since Redis 4.0 if a replica is configured to be writable (which is not the default) writes to replicas are just local and are not propagated.");
+        }
         let left = max.map(|m| m.saturating_sub(t0.elapsed()));
         let slice = left.unwrap_or(Duration::MAX).min(Duration::from_millis(100));
         let have = kv.repl.wait(off, n, Some(slice));

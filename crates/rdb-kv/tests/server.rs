@@ -1555,7 +1555,7 @@ fn replicas_learn_the_history_that_begins_with_a_promotion() {
     p.stop();
 }
 
-/// More is written during a full sync than the backlog holds; and a replica that falls silent is dropped.
+/// More is written during a full sync than the backlog holds.
 #[test]
 fn a_full_sync_ends_however_much_is_written_meanwhile() {
     let (p, r) = (start(None), start(None));
@@ -2218,7 +2218,7 @@ fn a_proxy_follows_the_shard_and_finds_the_script_to_kill() {
     }
 }
 
-/// Two shards (the first has the slots up to 8191) and a proxy; `auth`: the secret of the cluster.
+/// Two shards (the first has the slots up to 8191) and a proxy.
 fn proxied() -> (Server, Server, Server, impl Fn(&str, u16) -> rdb_kv::cluster::View) {
     use rdb_kv::cluster::{Node, Shard, View};
     let (sa, sb, p) = (start(None), start(None), start(None));

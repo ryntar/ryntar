@@ -675,9 +675,9 @@ static FUNCTIONS: &[Fx] = &[
             .map(V::U)
             .ok_or_else(|| arithmetic("unsigned_long overflow")),
         many => {
-            let sum = many.iter().try_fold(0i64, |s, v| s.checked_add(int(v)));
-            sum.filter(|s| c.ty != Integer || i32::try_from(*s).is_ok())
-                .map(V::I)
+            let fits = |s: &i64| c.ty != Integer || i32::try_from(*s).is_ok();
+            let sum = many.iter().try_fold(0i64, |s, v| s.checked_add(int(v)).filter(fits));
+            sum.map(V::I)
                 .ok_or_else(|| arithmetic(if c.ty == Integer { "integer overflow" } else { "long overflow" }))
         }
     }),
@@ -2721,6 +2721,9 @@ impl<'a> Json<'a> {
                     if open.is_empty() {
                         break;
                     }
+                }
+                if crate::jsonin::from_str::<serde::de::IgnoredAny>(&self.s[from..self.i]).is_err() {
+                    return Err(Self::bad());
                 }
             }
             _ => {

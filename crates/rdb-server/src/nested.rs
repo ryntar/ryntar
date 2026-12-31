@@ -322,6 +322,7 @@ impl<'a> ShardCtx<'a> {
         ctx.knn.k = self.knn.k;
         ctx.new_exec = self.new_exec;
         ctx.until = self.until;
+        ctx.term_lists = self.term_lists.clone();
         ctx.agg_kept = self.agg_kept.clone();
         ctx = ctx.with_names(self.names()).with_runtime(&self.runtime);
         (ctx.dfs_stats, ctx.dfs_collect) = (self.dfs_stats.clone(), self.dfs_collect.clone());
@@ -822,7 +823,7 @@ pub(crate) fn explain(
             if res.docs.contains(c as u32) {
                 count += 1;
                 let s = res.scores.as_ref().map_or(0.0, |s| s[c]);
-                if best.is_none_or(|(b, _)| s > b) {
+                if best.is_none_or(|(b, _)| if n.mode == ScoreMode::Min { s < b } else { s > b }) {
                     best = Some((s, c as u32));
                 }
             }
@@ -1348,10 +1349,10 @@ impl NestedKeys<'_> {
             if allowed.as_ref().is_some_and(|a| !a.contains(row as u32)) || !dv.has(row) {
                 continue;
             }
-            count += 1;
-            if count > max_children {
+            if count == max_children {
                 break;
             }
+            count += 1;
             let more = multi.map(|m| m.range(row as u32)).unwrap_or(0..0);
             match (like, dv) {
                 (SK::S(_), Dv::K { dict, codes, .. }) => {
@@ -1410,7 +1411,7 @@ impl NestedKeys<'_> {
                 SortMode::Max => ihi,
                 SortMode::Sum => isum,
                 // (rounded half up, as the reference rounds the average of integers)
-                SortMode::Avg => (isum as f64 / values.max(1) as f64 + 0.5).floor() as i64,
+                SortMode::Avg => crate::present::java_round(isum as f64 / values.max(1) as f64) as i64,
                 _ => ilo,
             }),
             _ => {
@@ -1653,6 +1654,8 @@ pub(crate) fn agg_up<'a>(ctx: &ShardCtx<'a>, st: &SegState, path: Option<&str>, 
                 .with_names(ctx.names())
                 .with_runtime(&ctx.runtime);
             c.new_exec = ctx.new_exec;
+            c.knn.k = ctx.knn.k;
+            c.until = ctx.until;
             c.agg_kept = ctx.agg_kept.clone();
             (c.dfs_stats, c.dfs_collect) = (ctx.dfs_stats.clone(), ctx.dfs_collect.clone());
             c.stat_segs = ctx.scope.as_ref().and_then(|s| s.root_stats.clone());

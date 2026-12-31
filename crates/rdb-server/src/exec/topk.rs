@@ -1074,6 +1074,9 @@ pub(crate) fn rank_segment(
     cands: &mut Vec<Cand>,
     max_score: &mut f32,
 ) -> EsResult<bool> {
+    if !matches!(specs[0].field, crate::search::SortField::Field(_)) {
+        return Ok(false);
+    }
     let Ok(first) = KeyIx::of(&specs[0], ctx, st) else {
         return Ok(false);
     };

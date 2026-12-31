@@ -585,6 +585,9 @@ fn constant(v: &J, name: &str) -> Result<(V, Ty), String> {
             _ => (V::D(n.as_f64().unwrap_or(f64::NAN)), Ty::Double),
         },
         J::Array(a) => {
+            if a.iter().any(J::is_array) {
+                return Err("START_ARRAY is not supported as a parameter".into());
+            }
             let each: Vec<(V, Ty)> = a.iter().map(|x| constant(x, name)).collect::<Result<_, _>>()?;
             let Some(first) = each.first().map(|x| x.1) else {
                 return Ok((V::Null, Ty::Null));
@@ -715,6 +718,7 @@ pub(super) fn settings(src: &str) -> EsResult<(usize, Vec<Setting>)> {
             Tok::Int(n) | Tok::Dec(n) => crate::jsonin::from_str(&n).unwrap_or(J::Null),
             Tok::Ident(w) if w.eq_ignore_ascii_case("true") => J::Bool(true),
             Tok::Ident(w) if w.eq_ignore_ascii_case("false") => J::Bool(false),
+            Tok::Ident(w) if w.eq_ignore_ascii_case("null") => J::Null,
             _ => return Err(p.unexpected("{QUOTED_STRING, INTEGER_LITERAL, DECIMAL_LITERAL, 'false', 'null', 'true'}")),
         };
         p.next();
@@ -942,6 +946,8 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> EsResult<Cmd> {
+        // (DISSECT and GROK read a cast without an expression around it)
+        self.chained = 0;
         let l = self.peek().clone();
         let Tok::Ident(word) = &l.t else {
             return Err(self.unexpected(COMMANDS_EXPECTED));
@@ -1462,7 +1468,9 @@ impl<'a> Parser<'a> {
         }
         let e = if self.eat_kw("in") {
             self.expect_sym("(")?;
-            if self.is_kw("from") || self.is_kw("row") || self.is_kw("ts") {
+            let next = self.peek_at(1);
+            let column = matches!(next, Tok::Sym("," | ")" | "." | "::" | "+" | "-" | "/" | "%"));
+            if !column && (self.is_kw("from") || self.is_kw("row") || self.is_kw("ts")) {
                 return Err(unsupported("a subquery in IN is not supported by this server"));
             }
             let mut list = vec![self.expr()?];
@@ -1684,6 +1692,9 @@ impl<'a> Parser<'a> {
                 Ok(match (text.parse::<i64>(), text.parse::<u64>()) {
                     (Ok(i), _) => Ast::Val(V::I(i), whole(i)),
                     (_, Ok(u)) => Ast::Val(V::U(u), Ty::UnsignedLong),
+                    _ if !text.parse::<f64>().is_ok_and(f64::is_finite) => {
+                        return Err(parsing(self.src, at, format!("Number [{text}] is too large")))
+                    }
                     _ => Ast::Val(V::D(text.parse().unwrap_or(f64::INFINITY)), Ty::Double),
                 })
             }

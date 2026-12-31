@@ -34,8 +34,9 @@ THIRD-PARTY.md. In short:
   Shibukawa, (c) 2006-2019 Olly Betts.
 - Stop word lists by Jacques Savoy (BSD), of Snowball (BSD 3-Clause) and of
   cue.language (Apache License 2.0), via Lucene.
-- The Public Suffix List (Mozilla Public License 2.0), unmodified; its source
-  form is at https://publicsuffix.org/list/public_suffix_list.dat.
+- The Public Suffix List (Mozilla Public License 2.0), unmodified, as of
+  2022-11-29; its source form is
+  crates/rdb-server/data/psl/public_suffix_list.dat.
 - regexes.yaml of uap-core (Apache License 2.0), Copyright 2009 Google Inc.,
   changed as THIRD-PARTY.md says.
 - The Rust crates in THIRD-PARTY-CRATES.md, under the terms named there.

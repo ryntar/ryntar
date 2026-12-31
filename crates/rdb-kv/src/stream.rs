@@ -302,7 +302,8 @@ impl Stream {
         self.entries.first_id().unwrap_or_default()
     }
     pub fn mem(&self) -> usize {
-        let of = |(name, g): (&Bytes, &Group)| name.len() + 200 + g.pel.len() * 128 + g.names + g.consumers.len() * 128;
+        // (the names of the consumers are there twice)
+        let of = |(n, g): (&Bytes, &Group)| n.len() + 200 + g.pel.len() * 128 + 2 * g.names + g.consumers.len() * 128;
         self.entries.mem() + self.groups.iter().map(of).sum::<usize>() + 128
     }
 
@@ -493,7 +494,8 @@ impl Stream {
         } else if limit == usize::MAX {
             match NODE_MAX_ENTRIES.load(Relaxed) {
                 0 => 10_000,
-                n => 100 * n,
+                // (at most a million, as in Redis)
+                n => n.saturating_mul(100).min(1_000_000),
             }
         } else {
             limit

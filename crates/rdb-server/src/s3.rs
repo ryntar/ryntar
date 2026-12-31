@@ -119,6 +119,9 @@ fn conf_from(client: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Clien
     };
     let read_timeout = match get("READ_TIMEOUT") {
         None => None,
+        Some(v) if crate::util::parse_duration(v.trim()) == Some(Duration::ZERO) => {
+            return Err(format!("{prefix}READ_TIMEOUT must be more than zero"))
+        }
         Some(v) => Some(crate::util::parse_duration(v.trim()).ok_or(format!("{prefix}READ_TIMEOUT is not a time"))?),
     };
     let max_retries = match get("MAX_RETRIES") {
@@ -130,13 +133,14 @@ fn conf_from(client: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Clien
                 .min(50),
         ),
     };
+    let set = |k: &str| env(k).filter(|v| !v.trim().is_empty());
     Ok(ClientConf {
         creds,
         endpoint: get("ENDPOINT").map(|v| v.trim().to_string()),
         region: get("REGION")
             .or_else(|| {
                 (client == "default")
-                    .then(|| env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")))
+                    .then(|| set("AWS_REGION").or_else(|| set("AWS_DEFAULT_REGION")))
                     .flatten()
             })
             .map(|v| v.trim().to_string()),
@@ -182,7 +186,9 @@ fn kept_conf(client: &str, env: &dyn Fn(&str) -> Option<String>) -> EsResult<Cli
             ))
         }
     };
-    m.insert(client.to_string(), (Some(Instant::now()), c.clone()));
+    if c.creds.is_some() {
+        m.insert(client.to_string(), (Some(Instant::now()), c.clone()));
+    }
     Ok(c)
 }
 
@@ -599,7 +605,7 @@ impl S3Store {
             unavailable(format!(
                 "{}: unavailable after {} attempts: {last}",
                 name(),
-                self.0.t.retries + 1
+                n.min(self.0.t.retries) + 1
             )),
         ))
     }
@@ -875,6 +881,9 @@ impl Read for Resuming {
                 Ok(Some((_, _, r))) => self.cur = Some(r),
                 Ok(None) => return Err(std::io::Error::other("the object was deleted during the download")),
                 Err(Fail::Retry(_)) => {}
+                Err(Fail::Status(403, ..)) if self.fails < self.st.0.t.retries.min(3) => {
+                    read_again(&self.st.0.t.client)
+                }
                 Err(e) => return Err(std::io::Error::other(e.text())),
             }
         }

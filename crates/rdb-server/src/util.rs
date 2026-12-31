@@ -1476,6 +1476,8 @@ pub fn escaped(s: &str) -> usize {
     let more = |b: u8| match b {
         b'"' | b'\\' => 1,
         0..0x20 => 5,
+        // (a sign beyond the BMP is written as two escapes)
+        0xF0.. => 8,
         _ => 0,
     };
     s.len() + s.bytes().map(more).sum::<usize>()

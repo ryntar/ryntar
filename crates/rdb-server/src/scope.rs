@@ -184,9 +184,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery"] => Insert(2, Any),
         ["_cat", "indices" | "count" | "shards" | "segments" | "recovery", _] => Path(&[(2, Any)]),
         ["_cat", "aliases", ..] => AliasList,
-        ["_cat", "snapshots" | "repositories" | "tasks" | "templates" | "component_templates" | "transforms", ..] => {
-            cluster
-        }
+        ["_cat", "snapshots" | "repositories" | "transforms", ..] => cluster,
         ["_cat", ..] => monitor,
         ["_resolve", "index" | "cluster", _] => Path(&[(2, Listed)]),
         ["_resolve", "cluster"] | ["_remote", "info"] | ["_streams", "status"] | ["_xpack", "usage"] => monitor,
@@ -1933,6 +1931,10 @@ mod tests {
         Read DELETE /_search/scroll/x
         Write DELETE /x/_doc/x
         Write GET /_flush
+        Admin GET /_cache/clear
+        Admin GET /x/_cache/clear
+        Read POST /_cluster/allocation/explain
+        Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate
         Admin GET /_ingest/pipeline/x/_simulate
         Admin GET /_transform/_preview

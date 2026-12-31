@@ -495,8 +495,7 @@ fn by_path(run: &mut Run, this: &V, path: &str, or: Option<&V>) -> EsResult<V> {
         return Err(thrown("illegal_argument_exception", "Missing path"));
     }
     let mut at = this.clone();
-    let parts: Vec<&str> = path.split('.').collect();
-    for (i, p) in parts.iter().enumerate() {
+    for (i, p) in path.split('.').enumerate() {
         run.tick()?;
         let next = match &at {
             V::Map(m) => m.borrow().get(p).cloned(),

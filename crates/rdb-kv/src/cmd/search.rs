@@ -966,7 +966,9 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
         match &f.kind {
             Kind::Text { weight, nostem } => {
                 let w = *weight as f32;
-                for s in &vals {
+                for (i, s) in vals.iter().enumerate() {
+                    // (100 places between the values of an array, as in RediSearch)
+                    pos = pos.saturating_add(if i > 0 { 100 } else { 0 });
                     for t in tokenize(s, &ix.stopwords) {
                         pos += 1;
                         let add = |t: &str, score: f32, d: &mut Doc| {
@@ -2059,7 +2061,9 @@ impl Parser<'_> {
                         break;
                     }
                     Some(Tok::Num(n)) => {
-                        nums.push(n.parse::<f64>().map_err(|_| self.err())?);
+                        let x = n.parse::<f64>().map_err(|_| self.err())?;
+                        // (the minus of `-$lon`)
+                        nums.push(if self.t[self.i - 1] == Tok::Minus { -x } else { x });
                         self.i += 1;
                     }
                     Some(Tok::Term(u)) => {
@@ -3064,7 +3068,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             top(&mut by, last, &|(a, (x, _)), (b, (y, _))| {
                 let o = cmp_opt(a, b);
-                let o = if asc { o } else { o.reverse() };
+                // (a document without the value is last either way)
+                let turned = !asc && a.is_some() && b.is_some();
+                let o = if turned { o.reverse() } else { o };
                 o.then(x.id.cmp(&y.id))
             });
             hits = by.into_iter().map(|(_, hit)| hit).collect();
@@ -3161,6 +3167,9 @@ fn fmt_score(x: f64) -> String {
 }
 
 pub fn create(c: &mut Ctx, a: &[Bytes]) -> Reply {
+    if c.db != 0 && !c.loading {
+        return Reply::err("Cannot create index on db != 0");
+    }
     if let Err(e) = storable(&a[1..]) {
         return e;
     }
@@ -3576,8 +3585,9 @@ fn fmt_g12(x: f64) -> String {
     if x == 0.0 {
         return "0".into();
     }
-    let e = x.abs().log10().floor() as i32;
-    if !(-5..12).contains(&e) {
+    let s = format!("{x:.11e}");
+    let e: i32 = s.split_once('e').map_or(0, |(_, e)| e.parse().unwrap_or(0));
+    if !(-4..12).contains(&e) {
         let s = format!("{:.11e}", x);
         let (m, ex) = s.split_once('e').unwrap_or((&s, "0"));
         let m = m.trim_end_matches('0').trim_end_matches('.');
@@ -3780,13 +3790,9 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
         } else if eq(w, "groupby") {
             let n = tryr!(count(i + 1));
             let by: Vec<String> = a.get(i + 2..i + 2 + n).unwrap_or(&[]).iter().map(|x| s(x)).collect();
-            if by.iter().any(|b| !b.starts_with('@')) {
+            if let Some(b) = by.iter().find(|b| !b.starts_with('@')) {
                 return Reply::err(
-                    "Bad arguments for GROUPBY: Unknown property `".to_string()
-                        + &by[0]
-                        + "`. Did you mean `@"
-                        + &by[0]
-                        + "`?",
+                    "Bad arguments for GROUPBY: Unknown property `".to_string() + b + "`. Did you mean `@" + b + "`?",
                 );
             }
             i += 2 + n;

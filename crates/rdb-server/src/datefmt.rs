@@ -55,7 +55,7 @@ pub fn items(pattern: &str) -> Result<Vec<Item>, String> {
             }
             '\'' => {
                 i += 1;
-                if p.get(i) == Some(&'\'') {
+                if p.get(i) == Some(&'\'') && p.get(i + 1) != Some(&'\'') {
                     text(&mut out, '\'');
                     i += 1;
                     continue;

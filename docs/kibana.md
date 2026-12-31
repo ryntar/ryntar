@@ -13,6 +13,9 @@ docker run -d --name kibana -p 127.0.0.1:5601:5601 -e ELASTICSEARCH_HOSTS=http:/
   -e TELEMETRY_OPTIN=false docker.elastic.co/kibana/kibana:9.5.7
 ```
 
+With `0.0.0.0` and without users everyone in the network can read and delete all data: do it on a machine of your own
+only, or set users as below (see [security.md](security.md)).
+
 The first start takes a minute or two: Kibana makes its indices, templates and policies. No setting of the server is
 needed. The version of Kibana has to be the one `GET /` answers (9.5.7).
 

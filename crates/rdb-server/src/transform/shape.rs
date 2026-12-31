@@ -128,7 +128,7 @@ fn read_source(v: &J) -> EsResult<J> {
     Ok(out)
 }
 
-fn read_dest(v: &J) -> EsResult<J> {
+fn read_dest(v: &J, preview: bool) -> EsResult<J> {
     const P: &str = "data_frame_config_dest";
     let o = v.as_object().ok_or_else(|| mistyped(CONFIG, "dest", v))?;
     let mut out = Map::new();
@@ -153,7 +153,7 @@ fn read_dest(v: &J) -> EsResult<J> {
         };
         out.insert(k.clone(), v);
     }
-    match out.contains_key("index") {
+    match preview || out.contains_key("index") {
         true => Ok(J::Object(out)),
         false => Err(required(&["index"])),
     }
@@ -195,7 +195,9 @@ fn read_time(what: &str, parser: &str, span: &str, default: Option<&str>, v: &J)
         return Err(wrong(required(&missing)));
     }
     let t = out[span].as_str().unwrap_or_default();
-    time_value(span, t).map_err(|e| wrong(failed(parser, span, &[what, "time"], e)))?;
+    if span != "delay" || !matches!(t, "0" | "-1") {
+        time_value(span, t).map_err(|e| wrong(failed(parser, span, &[what, "time"], e)))?;
+    }
     Ok(json!({"time": out}))
 }
 
@@ -434,7 +436,7 @@ pub(super) fn read(id: &str, body: &J, preview: bool) -> EsResult<Map<String, J>
                 return Err(unbuilt(CONFIG, EsError::illegal(why)));
             }
             "source" => read_source(v).map_err(|e| wrong(k, e))?,
-            "dest" => read_dest(v).map_err(|e| wrong(k, e))?,
+            "dest" => read_dest(v, preview).map_err(|e| wrong(k, e))?,
             "frequency" | "description" => J::String(text(CONFIG, k, v)?),
             "sync" => read_time("sync", "data_frame_transform_pivot_sync_time", "delay", Some("60s"), v)
                 .map_err(|e| wrong(k, e))?,
@@ -452,7 +454,8 @@ pub(super) fn read(id: &str, body: &J, preview: bool) -> EsResult<Map<String, J>
                     true => e,
                     false => wrong(k, e),
                 })?;
-                if let Some(size) = size {
+                let size = read_settings(&json!({ "max_page_search_size": size })).map_err(|e| wrong(k, e))?;
+                if let Some(size) = size.get("max_page_search_size").cloned() {
                     settings.entry("max_page_search_size".to_string()).or_insert(size);
                 }
                 pivot
@@ -811,6 +814,9 @@ fn type_of<'a>(types: &'a Types, body: &J) -> Option<&'a str> {
 
 /// The name of a percentile or of the end of a range in a document: `99.9` is `99_9`, and `5.0` is `5`.
 fn number_name(n: f64) -> String {
+    if n == n as i64 as f64 {
+        return (n as i64).to_string();
+    }
     let text = crate::util_fmt::java_double_string(n);
     text.strip_suffix(".0").unwrap_or(&text).replace('.', "_")
 }

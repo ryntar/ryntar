@@ -1253,7 +1253,8 @@ impl Room {
 fn weight(target: &str, headers: &[(String, String)]) -> usize {
     // (two strings, each a piece of memory of its own of 16 bytes at least)
     const PAIR: usize = std::mem::size_of::<(String, String)>() + 32;
-    let params = target.split_once('?').map_or(0, |(_, q)| 1 + q.matches('&').count());
+    let parts = |(_, q): (_, &str)| 1 + q.matches(['&', ';']).count();
+    let params = target.split_once('?').map_or(0, parts);
     let text: usize = headers.iter().map(|(k, v)| k.len() + v.len()).sum();
     (params + headers.len()) * PAIR + 2 * target.len() + text
 }
@@ -1261,7 +1262,7 @@ fn weight(target: &str, headers: &[(String, String)]) -> usize {
 /// The path and the query parameters of a request target, decoded as [`Request`] has them.
 pub fn parse_target(target: &str) -> (String, Vec<(String, String)>) {
     let (p, q) = target.split_once('?').unwrap_or((target, ""));
-    let all = || q.split('&').filter(|s| !s.is_empty());
+    let all = || q.split(['&', ';']).filter(|s| !s.is_empty());
     let mut query = Vec::with_capacity(all().count());
     query.extend(all().map(|kv| match kv.split_once('=') {
         Some((k, v)) => (decode_pct(k, true), decode_pct(v, true)),
@@ -1597,6 +1598,9 @@ fn write_framed(
         ctype,
         body.iter().map(Vec::len).sum::<usize>()
     );
+    if resp.status == 204 && len == 0 {
+        head.truncate(head.find("content-type").unwrap_or(head.len()));
+    }
     if gz {
         head.push_str("content-encoding: gzip\r\n");
     }
@@ -1776,9 +1780,11 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
         } else {
             !connection_has(&req, "close")
         };
+        // (`gzip;q=0` refuses it)
+        let takes = |e: &str| e.contains("gzip") && !e.split_once("q=").is_some_and(|q| q.1.trim().parse() == Ok(0f32));
         let accept_gzip = req
             .header("accept-encoding")
-            .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+            .is_some_and(|v| v.to_ascii_lowercase().split(',').any(takes));
         // (the content type of a JSON answer; read before the handler, which takes the request)
         let compat = json_type(&req);
         let counted = Gate::counts(&req);
@@ -1792,10 +1798,11 @@ fn talk<S: Read + Write + Slim>(stream: S, handler: Handler, gate: Arc<Gate>, li
             keep_alive = false;
         }
         let waits = !counted && Gate::waits(&req) && !Gate::vital(&req);
+        let door = gate.slow_door.get().filter(|_| counted || waits);
+        let refused = door.and_then(|door| door(&req));
         let place = waits.then(|| gate.wait());
-        let refused = gate.slow_door.get().filter(|_| counted).and_then(|door| door(&req));
         let admit = match counted {
-            true if refused.is_some() => Admit::Refused,
+            _ if refused.is_some() => Admit::Refused,
             true => gate.enter(),
             false if gate.is_closed() => Admit::Closed,
             false if matches!(place, Some(None)) => Admit::Rejected,

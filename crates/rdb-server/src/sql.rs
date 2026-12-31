@@ -5,8 +5,9 @@
 //! `[NOT] IN (...)`, `[NOT] BETWEEN`, `MATCH(field, 'text')`, `QUERY('query string')`. Aggregates:
 //! `COUNT(*)`, `COUNT(f)`, `COUNT(DISTINCT f)`, `SUM`, `AVG`, `MIN`, `MAX`. Formats: `json`, `txt`, `csv`.
 //!
-//! Anything else (expressions in the select list, functions, joins, subqueries, cursors, `SHOW`,
-//! `DESCRIBE`, ...) is refused, as is a result larger than `fetch_size` (it would need a cursor).
+//! Expressions of columns and aggregates: arithmetic, `CASE`, `CAST` and the functions of `scalar_type`.
+//!
+//! Anything else (joins, subqueries, cursors, `SHOW`, `DESCRIBE`, ...) is refused, as is a result larger than `fetch_size` (it would need a cursor).
 
 use std::cmp::Ordering;
 
@@ -655,6 +656,9 @@ impl Parser<'_> {
         let t = self.next();
         match t.tok.clone() {
             Tok::Num(n) if n.contains(['.', 'e', 'E']) => {
+                if n.parse::<f64>().is_ok_and(f64::is_infinite) {
+                    return Err(number_too_large(&t, &n));
+                }
                 Ok(Expr::Num(n.parse().map_err(|_| self.err(&t, "mismatched input"))?))
             }
             Tok::Num(n) => match n.parse::<i128>() {
@@ -1705,6 +1709,9 @@ fn run(srv: &Server, body: &J) -> EsResult<(Vec<Column>, Vec<Vec<J>>)> {
                 _ => return Err(EsError::unsupported("ORDER BY other than columns")),
             }
         }
+        if sort.is_empty() {
+            sort.push(json!("_doc"));
+        }
         // (whether there are more rows tells the count of the hits: a row more might be past the window of the index)
         let size = sel.limit.unwrap_or(fetch).min(fetch);
         let cut = sel.limit.is_none_or(|l| l > fetch);
@@ -2585,6 +2592,9 @@ fn type_of(
         },
         Expr::Func(f, distinct, args) => {
             let Some(kind) = scalar_type(f) else {
+                if ES_FUNCTIONS.contains(&f.as_str()) {
+                    return Err(format!("\u{0}the function [{f}]"));
+                }
                 let mut scored: Vec<(f64, &str)> = ES_FUNCTIONS
                     .iter()
                     .filter(|_| f.len() <= 100)
@@ -2691,7 +2701,7 @@ fn type_of(
             }
         }
         Expr::Star => return Err("* in an expression".into()),
-        _ => return Err("this expression in SELECT".into()),
+        _ => return Err("\u{0}this expression in SELECT".into()),
     })
 }
 

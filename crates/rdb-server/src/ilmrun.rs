@@ -206,7 +206,7 @@ pub fn human(ms: u64) -> String {
     let units = [("d", 86_400_000u64), ("h", 3_600_000), ("m", 60_000), ("s", 1000)];
     for (u, size) in units {
         if ms >= size {
-            let t = format!("{:.2}", ms as f64 / size as f64);
+            let t = format!("{}.{:02}", ms / size, ms % size * 100 / size);
             let t = t.trim_end_matches('0').trim_end_matches('.');
             return format!("{t}{u}");
         }
@@ -277,10 +277,13 @@ fn actions_of<'a>(phase: &str, def: &'a J) -> Vec<(&'static str, Cow<'a, J>)> {
 fn shown_phase(def: &J) -> J {
     let mut d = def.clone();
     if let Some(r) = d.pointer_mut("/actions/rollover").and_then(|r| r.as_object_mut()) {
-        if !r.keys().any(|k| k.starts_with("min_")) {
+        if !(r.contains_key("min_docs") || r.contains_key("min_primary_shard_docs")) {
             r.insert("min_docs".into(), json!(1));
         }
-        r.entry("max_primary_shard_docs").or_insert(json!(200_000_000));
+        let n = r
+            .get("max_primary_shard_docs")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+        r.insert("max_primary_shard_docs".into(), json!(n.unwrap_or(!0).min(200_000_000)));
     }
     d
 }
@@ -728,7 +731,7 @@ fn advance_some(srv: &Server, i: &Arc<Index>) -> EsResult<bool> {
             let def = &phases[*next];
             // (an unparsable min_age never makes a phase due)
             let min_age = match def.get("min_age").and_then(|m| m.as_str()).map(str::trim) {
-                None | Some("0") => 0,
+                None | Some("0" | "-1") => 0,
                 Some(m) => match crate::util::parse_duration(m) {
                     Some(d) => d.as_millis() as u64,
                     None => break,
@@ -1016,7 +1019,8 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
         }
     }
     for (n, s) in changes {
-        srv.meta_put(STATE, &n, J::Object(s))?;
+        // (a state that is another one by now stays)
+        keep_state(srv, &n, states.get(&n).map(|s| &**s), s)?;
     }
     Ok(json!({"acknowledged": true}))
 }
@@ -1025,7 +1029,8 @@ pub fn retry(srv: &Server, target: &str) -> EsResult<J> {
 pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
     // (at once: after the first of many changes the request could not be refused any more)
-    srv.update_all_settings_shared(&indices, &json!({"index.lifecycle.name": null}))?;
+    let own = ["name", "indexing_complete", "rollover_alias"].map(|k| (format!("index.lifecycle.{k}"), J::Null));
+    srv.update_all_settings_shared(&indices, &own.into_iter().collect())?;
     for i in &indices {
         srv.meta_delete(STATE, &i.name)?;
     }
@@ -1141,9 +1146,10 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .templates()
         .index
         .iter()
-        .filter(|(_, body)| {
+        .filter(|(n, _)| {
             let mut flat = crate::btree::BTreeMap::new();
-            crate::mapping::flatten_settings("", body.pointer("/template/settings").unwrap_or(&J::Null), &mut flat);
+            let own = J::Object(srv.with_templates(|t| t.settings_and_meta(n).0));
+            crate::mapping::flatten_settings("", &own, &mut flat);
             flat.get("index.lifecycle.name").and_then(|v| v.as_str()) == Some(policy)
         })
         .map(|(n, _)| n.clone())
@@ -1158,4 +1164,23 @@ pub fn template_users(srv: &Server, policy: &str) -> (Vec<String>, Vec<String>) 
         .map(|(n, _)| n)
         .collect();
     (templates, streams)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The limit of a rollover keeps what the policy says, also as a text, up to that of Elasticsearch.
+    #[test]
+    fn a_rollover_keeps_its_own_limit() {
+        for (given, want) in [
+            (json!("1000"), 1000u64),
+            (json!(7), 7),
+            (json!(300_000_000), 200_000_000),
+            (J::Null, 200_000_000),
+        ] {
+            let v = shown_phase(&json!({"actions": {"rollover": {"max_primary_shard_docs": given}}}));
+            assert_eq!(v["actions"]["rollover"]["max_primary_shard_docs"], want);
+        }
+    }
 }

@@ -542,7 +542,7 @@ impl<'r> Client<'r> {
     /// Whether the source leaves vectors out of a `_source` unless it is told not to: since 9.2.
     fn hides_vectors(&self) -> EsResult<bool> {
         let about = self
-            .call(Again::Never, "GET", "/", None, 1 << 20)
+            .call(Again::Yes, "GET", "/", None, 1 << 20)
             .map_err(|f| f.error(&self.remote.at))?;
         let about = self.json(&about)?;
         let v = &about["version"];

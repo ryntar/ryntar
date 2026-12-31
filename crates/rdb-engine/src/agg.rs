@@ -696,7 +696,9 @@ pub fn segment_agg(
         if let (true, Arg::Kw(m)) = (dict_only[ai], arg) {
             if !sel.is_empty() {
                 let t = total.index(0, na) as usize;
-                for code in 0..m.kw.map_or(0, |k| k.dict_count) {
+                let known = reader.dict_hashes(m).ok().flatten().unwrap_or_default();
+                known.iter().for_each(|h| total.states[t * na + ai].add_hash(*h));
+                for code in known.len() as u32..m.kw.map_or(0, |k| k.dict_count) {
                     total.states[t * na + ai].add_hash(hash_bytes(&reader.dict_get(m, code)?));
                 }
             }
@@ -934,8 +936,8 @@ fn dense_group(
                             for (g, v) in gid.iter().zip(&fv) {
                                 let (g, v) = (*g as usize, *v);
                                 acc.sum[g] += v;
-                                acc.min[g] = if v < acc.min[g] { v } else { acc.min[g] };
-                                acc.max[g] = if v > acc.max[g] { v } else { acc.max[g] };
+                                acc.min[g] = lower(acc.min[g], v);
+                                acc.max[g] = higher(acc.max[g], v);
                             }
                             block_hist = true;
                         }

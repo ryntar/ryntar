@@ -323,7 +323,8 @@ impl<T: Copy> Default for SysVec<T> {
 impl<T: Copy> Clone for SysVec<T> {
     fn clone(&self) -> Self {
         let mut v = SysVec::new();
-        v.set_cap(self.len);
+        // (what a block takes is counted by its capacity, and the copy takes the place of the block)
+        v.set_cap(self.cap);
         v.extend_from_slice(self);
         v
     }

@@ -152,7 +152,7 @@ fn bad(reason: impl Into<String>) -> EsError {
 }
 
 fn parse_mode(v: Option<&J>, name: &str, default: Mode, boost_mode: bool) -> EsResult<Mode> {
-    Ok(match v.and_then(|x| x.as_str()) {
+    Ok(match v.and_then(J::as_str).map(str::to_lowercase).as_deref() {
         None => default,
         Some("multiply") => Mode::Multiply,
         Some("sum") => Mode::Sum,
@@ -189,7 +189,8 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                     .and_then(|x| x.as_str())
                     .ok_or_else(|| bad("[field_value_factor] required field 'field' missing"))?
                     .to_string();
-                let modifier = match v.get("modifier").and_then(|x| x.as_str()) {
+                let modifier = v.get("modifier").and_then(J::as_str).map(str::to_lowercase);
+                let modifier = match modifier.as_deref() {
                     None | Some("none") => Modifier::None,
                     Some("log") => Modifier::Log,
                     Some("log1p") => Modifier::Log1p,
@@ -206,7 +207,7 @@ fn parse_func(o: &serde_json::Map<String, J>, top_level: bool) -> EsResult<Optio
                 set(
                     FuncKind::FieldValue {
                         field,
-                        factor: double("factor")?.unwrap_or(1.0),
+                        factor: double("factor")?.unwrap_or(1.0) as f32 as f64,
                         modifier,
                         missing: double("missing")?,
                     },
@@ -466,6 +467,9 @@ fn offset_ok(offset: f64) -> EsResult<f64> {
 }
 
 fn duration_ms(v: &J, what: &str) -> EsResult<f64> {
+    if v.as_i64() == Some(0) || v.as_str().is_some_and(|s| s.parse() == Ok(0u64)) {
+        return Ok(0.0);
+    }
     v.as_str()
         .and_then(crate::util::parse_duration)
         .map(|d| d.as_millis() as f64)
@@ -860,7 +864,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
                 (Some(a), _) => a,
             };
             let factor = combine(Mode::Min, factor, fs.max_boost as f64);
-            let score = combine(fs.boost_mode, qs as f64, factor) as f32;
+            // (without functions the score of the query stays)
+            let own = bound.is_empty().then_some(qs);
+            let score = own.unwrap_or_else(|| combine(fs.boost_mode, qs as f64, factor) as f32);
             if score < 0.0 || score.is_nan() {
                 return Err(EsError::illegal(format!(
                     "function score query returned an invalid score: {} for doc: {row}; score must be a non-negative real number",
@@ -1054,6 +1060,9 @@ fn geo_decay_only(
             }
         })
     });
+    if scores.iter().any(|s| *s < 0.0 || s.is_nan()) {
+        return None;
+    }
     Some(scores)
 }
 
@@ -1284,7 +1293,7 @@ pub fn eval_boosting(
 ) -> EsResult<Res> {
     let mut res = ctx.eval(positive, st, need)?;
     if let Some(s) = res.scores.as_mut() {
-        let neg = ctx.eval(negative, st, false)?.docs;
+        let neg = among(st, &res.docs, || ctx.eval(negative, st, false))?.docs;
         for row in &res.docs {
             let f = if neg.contains(row) { negative_boost } else { 1.0 };
             s[row as usize] *= f * boost;
@@ -1312,14 +1321,15 @@ pub fn eval_pinned(
         }
     }
     // (right above the organic ones, the first of them highest)
-    for (i, (id, index)) in ids.iter().enumerate() {
+    // (from the last: one that is there twice keeps its first place)
+    for (i, (id, index)) in ids.iter().enumerate().rev() {
         let score = f32::from_bits(MAX_ORGANIC_SCORE.to_bits() + (ids.len() - i) as u32);
         let here = index.as_ref().is_none_or(|i| ctx.index.goes_by(i));
         if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {
                 res.docs.insert(row);
                 if let Some(s) = res.scores.as_mut() {
-                    s[row as usize] = score * boost;
+                    s[row as usize] = s[row as usize].max(score * boost);
                 }
             }
         }
@@ -1389,7 +1399,7 @@ pub fn eval_terms_set(
 ) -> EsResult<Res> {
     let rows = st.seg.rows as usize;
     let mut counts = vec![0u32; rows];
-    let mut scores = need.then(|| vec![0f32; rows]);
+    let mut scores = need.then(|| vec![0f64; rows]);
     let mut any = RoaringBitmap::new();
     for t in terms {
         let q = Q::Term {
@@ -1401,7 +1411,7 @@ pub fn eval_terms_set(
         for row in &r.docs {
             counts[row as usize] += 1;
             if let (Some(s), Some(rs)) = (scores.as_mut(), r.scores.as_ref()) {
-                s[row as usize] += rs[row as usize];
+                s[row as usize] += f64::from(rs[row as usize]);
             }
         }
         any |= r.docs;
@@ -1452,6 +1462,7 @@ pub fn eval_terms_set(
             s[row as usize] = 0.0;
         }
     }
+    let scores = scores.map(|s| s.iter().map(|x| *x as f32).collect());
     Ok(Res { docs, scores })
 }
 

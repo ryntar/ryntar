@@ -1,4 +1,4 @@
-//! The keyspace: 64 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
+//! The keyspace: 1024 shards, each a map ordered by the hash of the key, each under its own lock. The hash order
 //! gives `SCAN` a cursor that survives inserts and deletes, as Redis's reverse-binary cursor does.
 use crate::types::{Bytes, Value};
 use rdb_common::btree::BTreeMap;

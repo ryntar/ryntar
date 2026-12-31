@@ -816,7 +816,8 @@ impl Raft {
             let ask = move || {
                 let answer = match me.rpc_or_status(&addr, what, &req) {
                     Ok(r) => Some(Some(r)),
-                    Err(Some(400..=499)) => Some(None),
+                    // (what a master of an older version answers to a path it does not know)
+                    Err(Some(400 | 404 | 405)) => Some(None),
                     Err(_) => None,
                 };
                 let granted = answer.is_some_and(|r| {
@@ -1510,11 +1511,15 @@ impl Raft {
                     Ok(r) => {
                         let v: J =
                             crate::util::read_deep(r.into_string().unwrap_or_default().as_bytes()).unwrap_or(J::Null);
-                        return Ok(v["result"].clone());
+                        let why = "outcome of the cluster state update is unknown: the answer of the leader broke off";
+                        let broken = || EsError::new(503, "failed_to_commit_cluster_state_exception", why);
+                        return v.get("result").cloned().ok_or_else(broken);
                     }
                     // the request never reached the leader: nothing was appended, retrying is safe
                     Err(ureq::Error::Transport(t))
                         if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {}
+                    // (another node is at this address by now: it has done nothing)
+                    Err(ureq::Error::Status(crate::cluster::MISDIRECTED, _)) => {}
                     // the leader answered with an error: report it, the command may already be in its log,
                     // so re-proposing could apply it twice
                     Err(ureq::Error::Status(code, r)) => {

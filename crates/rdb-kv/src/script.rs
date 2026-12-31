@@ -186,7 +186,7 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]),
         return Err("ERR The first line of a script is too long".into());
     }
     let line = s(&code[2..end]);
-    let (engine, opts) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+    let (engine, opts) = line.split_once(char::is_whitespace).unwrap_or((line.as_str(), ""));
     let parts = opts.split_whitespace();
     if !engine.eq_ignore_ascii_case("lua") {
         return Err(if need_name {
@@ -574,7 +574,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
         Value::Nil => put(out, b"null")?,
         Value::LightUserData(p) if p.0.is_null() => put(out, b"null")?,
         Value::Boolean(b) => put(out, if *b { b"true" } else { b"false" })?,
-        Value::Integer(i) => put(out, i.to_string().as_bytes())?,
+        Value::Integer(i) => num(out, *i as f64)?,
         Value::Number(f) => num(out, *f)?,
         Value::String(x) => string(out, &x.as_bytes())?,
         Value::Table(t) => {
@@ -609,7 +609,7 @@ fn json_enc(lua: &Lua, out: &mut Vec<u8>, v: &Value, depth: usize, cfg: JsonCfg)
                             Value::Integer(_) | Value::Number(_) => {
                                 let mut b = Vec::new();
                                 match k {
-                                    Value::Integer(i) => b.extend_from_slice(i.to_string().as_bytes()),
+                                    Value::Integer(i) => num(&mut b, i as f64)?,
                                     Value::Number(f) => num(&mut b, f)?,
                                     _ => {}
                                 }
@@ -873,9 +873,11 @@ fn mp_limit(lua: &Lua, b: &[u8], limit: i64, off: i64) -> mlua::Result<MultiValu
     if off < 0 || off as usize > b.len() {
         return Err(lerr("Start offset greater than input length"));
     }
+    let why = format!("Invalid request to unpack with offset of {off} and limit of {limit}.");
+    let most = usize::try_from(limit).map_err(|_| lerr(why))?;
     let mut pos = off as usize;
     let mut out = Vec::new();
-    while pos < b.len() && (limit <= 0 || (out.len() as i64) < limit) {
+    while pos < b.len() && (limit == 0 && off == 0 || out.len() < most) {
         if out.len() == MAX_RESULTS {
             return Err(too_many_results());
         }
@@ -1083,7 +1085,7 @@ fn go_on(lua: &Lua) -> mlua::Result<()> {
 
 /// A number as Lua BitOp takes it: the low 32 bits, signed.
 fn tobit(x: f64) -> i32 {
-    (x.round().rem_euclid(4_294_967_296.0) as u64) as u32 as i32
+    (x.round_ties_even().rem_euclid(4_294_967_296.0) as u64) as u32 as i32
 }
 
 /// Run once on the real globals: `redis.call`, and the sandbox of the scripts (their globals and the libraries
@@ -2212,11 +2214,9 @@ impl Kv {
                 .unwrap_or_else(|| Reply::err("NOTBUSY No scripts in execution right now."));
         }
         if self.script_wrote.load(Ordering::Relaxed) {
-            return Reply::err(if function {
-                "UNKILLABLE The busy script was sent by a master instance in the context of replication and cannot be killed."
-            } else {
-                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or stop the server, which ends it."
-            });
+            return Reply::err(
+                "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or stop the server, which ends it.",
+            );
         }
         self.script_kill.store(true, Ordering::Relaxed);
         Reply::Ok
@@ -2339,7 +2339,7 @@ impl Kv {
                         .filter(|(_, l)| {
                             pattern
                                 .as_ref()
-                                .is_none_or(|p| crate::glob::matches(p, l.name.as_bytes()))
+                                .is_none_or(|p| crate::glob::matches_nocase(p, l.name.as_bytes()))
                         })
                         .map(|(_, l)| {
                             let fs = l

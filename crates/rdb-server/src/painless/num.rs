@@ -567,7 +567,7 @@ impl Whole {
         if Whole::sizes(&self.d, &o.d).is_lt() {
             return Ok((Whole::default(), self.clone()));
         }
-        work_checked(self.d.len().saturating_mul(o.d.len()))?;
+        work_checked((self.d.len() - o.d.len() + 1).saturating_mul(o.d.len()))?;
         if let [by] = o.d[..] {
             let mut q = self.d.clone();
             let r = Whole::small(&mut q, by);

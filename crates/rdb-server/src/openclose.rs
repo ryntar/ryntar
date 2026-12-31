@@ -47,7 +47,7 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
                 let (status, r) = crate::scope::with_names([i.name.clone()], || {
                     srv.call("POST", &format!("/{}/_flush", i.name), vec![], &J::Null)
                 });
-                if status >= 300 {
+                if status >= 300 && !i.is_closed() {
                     return Err(EsError::new(
                         500,
                         "exception",
@@ -58,9 +58,9 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
         }
         let on = if close { J::Bool(true) } else { J::Null };
         srv.update_all_settings_shared(&list, &json!({ crate::mapping::CLOSED: on }))?;
-        if srv.node.get().is_none() {
-            srv.save_catalog()?;
-        }
+    }
+    if srv.node.get().is_none() {
+        srv.save_catalog()?;
     }
     let answer = match close {
         true => {
@@ -78,7 +78,9 @@ fn these(srv: &Server, names: &str) -> EsResult<Vec<Arc<Index>>> {
     let stream = |n: &&str| crate::datastream::is_in(&cat.meta, n);
     if let Some(name) = names.split(',').map(str::trim).find(stream) {
         if crate::ixopts::now().ignore_unavailable {
-            return Ok(Vec::new());
+            let rest: Vec<&str> = names.split(',').map(str::trim).filter(|n| !stream(n)).collect();
+            let rest = Some(rest.join(",")).filter(|r| !r.is_empty());
+            return rest.map_or(Ok(Vec::new()), |r| cat.resolve(&r, true));
         }
         let mut e = EsError::index_not_found(name);
         e.extra.insert(1, ("excluded_ds".into(), json!("true")));

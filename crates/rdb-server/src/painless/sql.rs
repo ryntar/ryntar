@@ -264,8 +264,8 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "power" => V::Num(num(0)?.powf(num(1)?)),
         "round" | "truncate" => {
             let to = whole(1)?.clamp(-400, 400) as i32;
-            // (`Math.round`: halves go up)
-            let near = |x: f64| if name == "round" { (x + 0.5).floor() } else { x.trunc() };
+            // (halves go away from zero)
+            let near = |x: f64| if name == "round" { x.round() } else { x.trunc() };
             match &a[0] {
                 V::Int(i) if to >= 0 => V::Int(*i),
                 V::Int(i) if to < -18 => V::Int(i / i64::MAX),
@@ -273,7 +273,7 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
                     let ten = 10i64.pow(-to as u32);
                     match name {
                         "round" => {
-                            V::Int(((*i as i128 + ten as i128 / 2).div_euclid(ten as i128) * ten as i128) as i64)
+                            V::Int(((*i as i128 + (ten / 2 * i.signum()) as i128) / ten as i128 * ten as i128) as i64)
                         }
                         _ => V::Int(i / ten * ten),
                     }
@@ -351,7 +351,7 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         "position" | "locate" => {
             let (what, s) = (text(0)?, text(1)?);
             let from = if a.len() > 2 {
-                (whole(2)? - 1).max(0) as usize
+                whole(2)?.saturating_sub(1).max(0) as usize
             } else {
                 0
             };
@@ -371,7 +371,8 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
         }
         "replace" => {
             let (s, p, r) = (text(0)?, text(1)?, text(2)?);
-            super::check_len(s.len().saturating_add((s.len() + 1).saturating_mul(r.len())))?;
+            let hits = s.matches(&*p).count();
+            super::check_len((s.len() - hits * p.len()).saturating_add(hits.saturating_mul(r.len())))?;
             V::str(s.replace(&*p, &r))
         }
         "insert" => {
@@ -437,7 +438,7 @@ fn cast(v: &V, to: &str) -> EsResult<V> {
         ))
     };
     let num = || match v {
-        V::Str(s) => s.trim_matches(|c| c <= ' ').parse::<f64>().ok(),
+        V::Str(s) => crate::util_fmt::parse_java_double(s.trim_matches(|c| c <= ' ')),
         V::Bool(b) => Some(*b as u8 as f64),
         V::Time(t) => t.millis().map(|m| m as f64),
         v => as_f64(v),
@@ -453,8 +454,9 @@ fn cast(v: &V, to: &str) -> EsResult<V> {
                 V::Str(s) if s.parse::<i64>().is_ok() => s.parse().map_err(|_| bad())?,
                 V::Time(t) => t.millis().ok_or_else(bad)?,
                 _ => {
-                    let x = num().filter(|x| x.abs() < 9.3e18).ok_or_else(bad)?;
-                    (x + 0.5).floor() as i64
+                    // (2^63 is the double of Long.MAX_VALUE)
+                    let x = num().filter(|x| x.abs() <= i64::MAX as f64).ok_or_else(bad)?;
+                    crate::present::java_round(x) as i64
                 }
             };
             let bits = match kind {

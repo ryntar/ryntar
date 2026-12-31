@@ -401,6 +401,8 @@ impl Response {
         });
         let wrong = if !(200..=599).contains(&self.status) {
             Some(format!("status [{}]", self.status))
+        } else if matches!(self.status, 204 | 304) && !self.body.is_empty() {
+            Some(format!("body: status [{}] has none", self.status))
         } else {
             bad.map(|(k, _)| format!("header [{}]", k.escape_debug()))
         };

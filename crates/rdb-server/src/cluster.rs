@@ -1397,6 +1397,9 @@ impl Node {
     ) -> EsResult<Arc<Node>> {
         let sm = Sm::new();
         let store = objstore::open(&conf.store_url)?;
+        if conf.masters.is_empty() {
+            return Err(EsError::illegal("the list of masters (--masters) is empty"));
+        }
         let raft = if conf.master {
             if !conf.masters.iter().any(|(id, _)| *id == conf.id) {
                 return Err(EsError::illegal(format!(
@@ -2035,7 +2038,8 @@ impl Node {
                     && (n.form == info.form || !self.masters_know(4))
                     && (!n.draining || self.draining.load(Ordering::Relaxed))
             });
-            if !ok {
+            // (a node that leaves does not join again: that would end its leaving)
+            if !ok && !self.draining.load(Ordering::Relaxed) {
                 let _ = self.propose(json!({"op": "node_join", "name": self.conf.id, "info": info}));
             }
             std::thread::sleep(Duration::from_secs(1));
@@ -6808,7 +6812,7 @@ impl Replicas<'_> {
         let (wal, lo, hi) = (&j.text, j.lo, j.hi);
         let (index, sh, uuid) = (self.index, self.shard, &self.index.uuid);
         let s = n.sm.get();
-        let Some(im) = s.indices.get(&index.name) else {
+        let Some(im) = s.indices.get(&index.name).filter(|im| im.uuid == index.uuid) else {
             return Ok(());
         };
         let r = &im.routing[sh as usize];
@@ -7629,6 +7633,7 @@ fn stored_doc(
         let r = s
             .indices
             .get(&index.name)
+            .filter(|im| im.uuid == index.uuid)
             .map(|im| im.routing[sh as usize].clone())
             .unwrap_or_default();
         let mut copies: Vec<String> = r
@@ -7923,6 +7928,9 @@ pub(crate) fn search(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Re
         if !inner.is_empty() {
             st["inner"] = json!(inner);
             st["within"] = json!(within);
+        }
+        if let Some(sg) = &suggest {
+            o = with_suggestions(n, &exec, &within, sg, &b, &req.query, o)?;
         }
         o["_scroll_id"] = J::String(crate::scope::seal(format!("cdbS{}", hex(st.to_string().as_bytes()))));
         o
@@ -8280,6 +8288,9 @@ fn with_suggestions(
         if let Some(v) = all.remove(k) {
             ordered.insert(k.clone(), v);
         }
+    }
+    if let Some(o) = out.as_object_mut() {
+        o.shift_remove("terminated_early");
     }
     out["suggest"] = J::Object(ordered);
     Ok(out)

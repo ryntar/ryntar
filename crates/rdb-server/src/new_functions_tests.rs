@@ -1285,6 +1285,9 @@ fn a_new_field_that_comes_from_all_sides() {
                     let mut doc = json!({ format!("r{round}"): doc });
                     doc["same"] = json!(t);
                     let (status, r) = s.call("PUT", &path, &doc.to_string());
+                    if status != 201 {
+                        next.store(usize::MAX / 2, std::sync::atomic::Ordering::SeqCst);
+                    }
                     assert_eq!(status, 201, "{r}");
                     round += 1;
                 }

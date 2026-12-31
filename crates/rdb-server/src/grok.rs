@@ -166,7 +166,9 @@ fn expand(
         };
         let spec = &after[..end];
         rest = &after[end + 1..];
-        if !is_name(spec.split(':').next().unwrap_or_default()) {
+        let (name, field) = spec.split_once(':').unwrap_or((spec, "x"));
+        let of_field = |c: char| c.is_alphanumeric() || "@[]_:.-".contains(c);
+        if !is_name(name) || field.is_empty() || !field.chars().all(of_field) {
             out.push_str(&format!("%\\{{{}\\}}", regex::escape(spec)));
             continue;
         }

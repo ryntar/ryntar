@@ -28,10 +28,6 @@ pub fn type_(c: &mut Ctx, a: &[Bytes]) -> Reply {
 }
 
 fn expire_generic(c: &mut Ctx, a: &[Bytes], base: i64, unit: i64, name: &str) -> Reply {
-    let n = match int(&a[2]) {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
     let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
     for o in &a[3..] {
         if eq(o, "nx") {
@@ -52,6 +48,9 @@ fn expire_generic(c: &mut Ctx, a: &[Bytes], base: i64, unit: i64, name: &str) ->
     if gt && lt {
         return Reply::err("ERR GT and LT options at the same time are not compatible");
     }
+    let Ok(n) = int(&a[2]) else {
+        return super::not_int();
+    };
     let Some(when) = n.checked_mul(unit).and_then(|w| w.checked_add(base)) else {
         return Reply::err(format!("ERR invalid expire time in '{name}' command"));
     };
@@ -154,9 +153,7 @@ fn rename_generic(c: &mut Ctx, a: &[Bytes], nx: bool) -> Reply {
     let Some(e) = c.take(src) else {
         return Reply::err("ERR no such key");
     };
-    if c.del(dst) {
-        c.notify(note::GENERIC, "del", dst);
-    }
+    c.del(dst);
     c.put_entry(dst, e);
     c.notify(note::GENERIC, "rename_from", src);
     c.notify(note::GENERIC, "rename_to", dst);

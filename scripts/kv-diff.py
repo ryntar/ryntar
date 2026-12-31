@@ -103,7 +103,8 @@ def main():
             bad += 1
             print(f"line {n}: {line}\n  redis : {ra!r}\n  ryntar: {rb!r}")
     print(f"{total - bad} of {total} replies match")
-    sys.exit(1 if bad else 0)
+    # (no case at all is no success)
+    sys.exit(2 if total == 0 else 1 if bad else 0)
 
 
 if __name__ == "__main__":

@@ -173,7 +173,8 @@ fn now() -> i64 {
 fn build(conf: &TlsConfig, f: &Files) -> Result<Active, Unusable> {
     let chain = certificates(&f.cert, "certificate", &conf.cert)?;
     let key = PrivateKeyDer::from_pem_slice(&f.key).map_err(|e| {
-        let encrypted = f.key.windows(21).any(|w| w == b"ENCRYPTED PRIVATE KEY");
+        // (`BEGIN ENCRYPTED PRIVATE KEY`, or `Proc-Type: 4,ENCRYPTED` of OpenSSL)
+        let encrypted = f.key.windows(9).any(|w| w == b"ENCRYPTED");
         let why = match e {
             _ if encrypted => "the key is encrypted: store it without a passphrase".to_string(),
             rustls::pki_types::pem::Error::NoItemsFound => "it holds no private key in PEM format".into(),

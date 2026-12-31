@@ -128,6 +128,8 @@ for n in range(rounds):
                 if now in cl.open.get((index, i), []):
                     d = cl.known[(index, i)] = now
                 if now != d:
+                    # (counted once, not in every round from here on)
+                    cl.known[(index, i)] = now
                     bad.append(f"[{index}/{i}] (in a write without answer: {(index, i) in cl.open}) is {str(got)[:200]}, acknowledged was {d}")
         # (what had no answer is known from here on by what is there)
         for (index, i), left in cl.open.items():

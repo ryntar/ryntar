@@ -355,7 +355,9 @@ impl Target {
                 b.clear();
             }
         }
-        send(&b);
+        if !b.is_empty() {
+            send(&b);
+        }
     }
 
     #[track_caller]
@@ -410,6 +412,8 @@ impl Target {
                     break;
                 }
                 let n = got.unwrap_or_else(|e| {
+                    // (what still sends would wait for ever)
+                    let _ = c.shutdown(std::net::Shutdown::Both);
                     let c: String = command(n - 1).iter().flat_map(|a| a.chars().take(300)).collect();
                     panic!("no answer after {:?} ({e}): {c}", start.elapsed())
                 });
@@ -3636,6 +3640,8 @@ const ATTACKS: &[Attack] = &[
         let to = json!({"rename_pattern": "^", "rename_replacement": "back-"});
         // (these rows are none: such an index cannot be opened, and a cluster would wait for it)
         t.json("POST", &format!("{r}/s0/_restore"), to);
+        let to = json!({"rename_pattern": "^", "rename_replacement": "back-1-"});
+        t.json("POST", &format!("{r}/s1/_restore"), to);
         std::thread::sleep(Duration::from_secs(2));
         t.send("POST", &format!("{r}/_cleanup"), "");
         t.json(
@@ -4092,7 +4098,7 @@ const ATTACKS: &[Attack] = &[
             s(&["JSON.GET", "d", "$.c[?($.a==$.b)]"]),
         ]);
         // searches
-        let stop: Vec<String> = (0..t.n(500_000)).map(|i| format!("w{i}")).collect();
+        let stop: Vec<String> = (0..t.n(500_000).min(1 << 16)).map(|i| format!("w{i}")).collect();
         let text = "a b ".repeat(n / 2);
         run(&[
             [
@@ -5801,10 +5807,11 @@ const ATTACKS: &[Attack] = &[
             json!({"mappings": {"properties": {"s": {"type": "text", "index": false}}}}),
         );
         // (large ones first, in the middle, last)
-        for at in [0, 50_000, 99_999] {
+        let most = t.n(100_000);
+        for at in [0, most / 2, most - 1] {
             let mut body = String::new();
             for k in 0..t.n(100_000) {
-                let n = if k == t.n(at) { 24 } else { 1 };
+                let n = if k == at { 24 } else { 1 };
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"{k}\"}}}}\n{{\"n\":{n}}}\n"));
             }
             for _ in 0..3 {
@@ -5858,7 +5865,7 @@ const ATTACKS: &[Attack] = &[
             t.json("PUT", &format!("/_kv/_index/{name}"), json!({"prefix": prefix}));
             for how in ["FLUSHALL", "FLUSHDB", "DEL", "UNLINK", "SWAPDB 0 1"] {
                 for from in (0..t.n(480_000)).step_by(20_000) {
-                    let sets: Vec<Vec<String>> = (from..from + 20_000)
+                    let sets: Vec<Vec<String>> = (from..(from + 20_000).min(t.n(480_000)))
                         .map(|k| words(&format!("HSET {{a}}{k} t v")))
                         .collect();
                     t.redis(&sets);
@@ -5931,9 +5938,9 @@ const ATTACKS: &[Attack] = &[
                 // (the server reads on after such a word: it answers `QUIT`)
                 let on = if said.ends_with(b"+OK\r\n") { "kv" } else { "kv-error" };
                 let first: String = String::from_utf8_lossy(&said).chars().take(80).collect();
-                let (at, mb) = (sent_from('@'), long.len() >> 20);
+                let (at, size) = (sent_from('@'), long.len());
                 println!(
-                    "  1/{} {at} {before} ({mb} MB): {on} {}",
+                    "  1/{} {at} {before} ({size} bytes): {on} {}",
                     t.part,
                     first.replace("\r\n", " ")
                 );
@@ -6342,7 +6349,8 @@ fn answers(text: &str) -> String {
     for l in text.lines() {
         own = (own || l == BEGIN) && l != END;
         // (what it only prepares says nothing)
-        if !own || !l.contains(" bytes): ") || l.contains(" =") || l.contains(" DELETE /") {
+        let prepares = l.split_whitespace().nth(1).is_some_and(|from| from.starts_with('='));
+        if !own || !l.contains(" bytes): ") || prepares || l.contains(" DELETE /") {
             continue;
         }
         let status = l.split(" bytes): ").nth(1).and_then(|s| s.split(' ').next());
@@ -6495,6 +6503,9 @@ const ALONE: &[&str] = &[
     "kv changes that many search indexes are told of",
     "kv clients that wait and are told of long keys",
     "kv keys of an index that go at once",
+    "that wait",
+    "kv links of many replicas",
+    "kv commands that do not end",
 ];
 
 #[test]

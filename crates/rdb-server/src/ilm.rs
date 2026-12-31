@@ -428,7 +428,7 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                         return Err(validation(format!("invalid action [{a}] defined in phase [{name}]")));
                     }
                     if name == "hot" && !acts.contains_key("rollover") {
-                        let need: Vec<&str> = ["forcemerge", "shrink", "searchable_snapshot", "downsample"]
+                        let need: Vec<&str> = ["readonly", "forcemerge", "shrink", "searchable_snapshot", "downsample"]
                             .into_iter()
                             .filter(|a| acts.contains_key(*a))
                             .collect();

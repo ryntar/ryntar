@@ -340,7 +340,7 @@ impl Core {
                 } else {
                     format!("{method} {ep}")
                 };
-                t.finish(&name, t0, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
+                t.finish(&name, first, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
             }));
         } else if !ep.starts_with("internal") {
             obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
@@ -645,7 +645,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
         stop: Arc::new(AtomicBool::new(false)),
         quit: Arc::new(AtomicBool::new(false)),
         threads: Vec::new(),
-        grace: cfg.drain_timeout,
+        // (a day at most: a time too far away cannot be told)
+        grace: cfg.drain_timeout.min(Duration::from_secs(86_400)),
         leaving: Default::default(),
         clustered: cfg.cluster.is_some(),
         open: true,
@@ -953,6 +954,9 @@ impl Server {
                         }
                     }
                 }
+                // (deleted indices leave the map)
+                let cat = server.cat();
+                last.retain(|name, _| cat.indices.contains_key(name));
             }
         })?);
 

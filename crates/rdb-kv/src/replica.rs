@@ -171,6 +171,9 @@ impl Kv {
                     }
                 }
                 Err(e) => {
+                    if self.repl.linked.load(Relaxed) {
+                        fails = 0;
+                    }
                     if fails == 0 {
                         crate::rdb_log(&format!("kv: replication from {primary}: {e}"));
                     }

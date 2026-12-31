@@ -515,7 +515,9 @@ pub(crate) fn limiter(srv: &Server, key: String, rate: Option<u64>) -> Arc<Limit
             })
         })
         .clone();
-    l.rate.store(rate.unwrap_or(0), Ordering::Relaxed);
+    if l.rate.swap(rate.unwrap_or(0), Ordering::Relaxed) != rate.unwrap_or(0) {
+        *locked(&l.next) = Instant::now();
+    }
     l
 }
 
@@ -584,6 +586,9 @@ fn check_values(def: &J) -> EsResult<()> {
                 return Err(caused_by(EsError::illegal(why), &cause));
             }
         }
+    }
+    if text_of(def, "max_snapshots").is_some_and(|v| v.parse::<usize>().is_err()) {
+        return Err(EsError::illegal("[max_snapshots] must be a whole number"));
     }
     if let Some(v) = text_of(def, "compress") {
         boolean(&v)?;
@@ -1174,7 +1179,7 @@ fn resolve_indices(srv: &Server, b: &J) -> EsResult<(Vec<Arc<Index>>, Vec<String
     let states: Vec<String> = match &b["expand_wildcards"] {
         J::Null => vec![],
         J::String(s) => s.split(',').map(|s| s.trim().to_string()).collect(),
-        J::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        J::Array(a) if a.iter().all(J::is_string) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         _ => {
             return Err(EsError::illegal(
                 "[expand_wildcards] must be a string or an array of strings",
@@ -2842,7 +2847,9 @@ pub fn cat_snapshots(srv: &Server, req: &Request, rexpr: &str) -> EsResult<Vec<V
                 );
                 let clock = |ms: u64| crate::util_fmt::date_string(ms as i64)[11..19].to_string();
                 let n = |k: &str| v["shards"][k].as_u64().unwrap_or(0).to_string();
-                let took = e.saturating_sub(s);
+                let now = util::now_ms() as u64;
+                let end = if in_progress(&v) { now } else { e };
+                let took = end.saturating_sub(s);
                 vec![
                     v["snapshot"].as_str().unwrap_or("").to_string(),
                     r.clone(),
@@ -2990,7 +2997,9 @@ fn status(srv: &Server, req: &Request, rexpr: Option<&str>, snaps: Option<&str>)
         let of_doc = |doc: Doc| {
             let v = &doc.head;
             let name = v["snapshot"].as_str().unwrap_or("").to_string();
-            live(&r, &name).unwrap_or_else(|| {
+            // (one that is written to its end is no longer running)
+            let live = live(&r, &name).filter(|_| in_progress(v));
+            live.unwrap_or_else(|| {
                 let state = match v["state"].as_str().unwrap_or("") {
                     "IN_PROGRESS" => "STARTED",
                     "PARTIAL" => "SUCCESS",
@@ -3083,13 +3092,14 @@ fn delete(srv: &Server, req: &Request, rname: &str, expr: &str) -> EsResult<Resp
         .filter_map(|n| Some(n.strip_prefix("snap-")?.strip_suffix(".json")?.to_string()))
         .collect();
     let mut names: Vec<String> = Vec::new();
+    let mut known: HashSet<&String> = HashSet::new();
     for p in &pats {
         let hits: Vec<&String> = have.iter().filter(|n| util::named(p, n)).collect();
         if hits.is_empty() && !p.contains('*') {
             return Err(snap_missing(rname, p));
         }
         for h in hits {
-            if !names.contains(h) {
+            if known.insert(h) {
                 names.push(h.clone());
             }
         }

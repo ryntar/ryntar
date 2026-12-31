@@ -271,10 +271,8 @@ pub(crate) fn check_change(srv: &Server, index: &Index, body: &J) -> EsResult<()
             for below in ["properties", "fields"] {
                 walk(srv, m, &format!("{path}."), &v[below])?;
             }
-            let (Some(f), Some(new)) = (
-                m.fields.get(&path).filter(|f| is_semantic(f)),
-                v.get("inference_id").and_then(J::as_str),
-            ) else {
+            let new = v.get("inference_id").filter(|v| !v.is_null()).map(value_text);
+            let (Some(f), Some(new)) = (m.fields.get(&path).filter(|f| is_semantic(f)), new.as_deref()) else {
                 continue;
             };
             let old = endpoint_of(f);
@@ -804,12 +802,13 @@ pub(crate) fn index(ix: &Index, root: &Map<String, J>, out: &mut ParsedDoc) -> E
     }
     let limit = crate::nested::objects_limit(&ix.settings);
     let mut count = 0;
+    // (one copy for all fields, and only if one needs it)
+    let doc = std::cell::LazyCell::new(|| J::Object(root.clone()));
     for f in fields_of(&mapping) {
         let Some(e) = all.and_then(|a| a.get(&f.path)).and_then(|e| e.get("inference")) else {
             // (nothing made vectors of it: there is no endpoint. A copy that only learns the fields of the document need
             // not know)
             if !ix.learns() && !crate::memgov::is_acknowledged() {
-                let doc = J::Object(root.clone());
                 for p in sources(f) {
                     if texts(&doc, p)?.iter().any(|t| !t.trim().is_empty()) {
                         return Err(missing(endpoint_of(f), &f.path));
@@ -1240,8 +1239,8 @@ fn walk(srv: &Server, v: &mut J, fields: &Fields, made: &mut Known, depth: usize
     {
         if let Some(q) = as_semantic(srv, &o["match"], fields, made)? {
             *v = q;
+            return Ok(());
         }
-        return Ok(());
     }
     for (k, x) in o.iter_mut() {
         match k.as_str() {
@@ -1266,6 +1265,9 @@ fn walk(srv: &Server, v: &mut J, fields: &Fields, made: &mut Known, depth: usize
                 }
                 walk(srv, x, fields, made, depth + 1)?;
             }
+            // (documents, not queries; an aggregation of such a name has other keys)
+            "percolate" if x.get("field").is_some() => {}
+            "more_like_this" if x.get("like").is_some() => {}
             "params" | "_source" | "script" => {}
             _ => walk(srv, x, fields, made, depth + 1)?,
         }

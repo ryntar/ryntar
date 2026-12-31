@@ -172,7 +172,7 @@ impl GridDef {
         let hex = kind == "geohex_grid";
         known_fields(kind, v, &["field", "precision", "size", "shard_size", "bounds"])?;
         let whole = |x: &J| match x {
-            J::Number(n) => n.as_i64(),
+            J::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|x| x as i64)),
             J::String(s) => s.trim().parse::<i64>().ok(),
             _ => None,
         };

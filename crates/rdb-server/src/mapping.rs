@@ -229,7 +229,9 @@ impl FieldDefaults {
                     FType::Boolean | FType::Date { .. } | FType::Ip | FType::GeoPoint | FType::GeoShape
                 ));
         f.ignore_malformed = own("ignore_malformed").map_or(self.ignore_malformed && may, |i| i == "true");
+        // (the hidden columns of a join and of a histogram have a `#` after its name: nothing of them is left out)
         let keyword = matches!(f.ty, FType::Keyword { .. })
+            && !f.path.starts_with(&format!("{}#", f.source_path))
             && f.declared
                 .as_deref()
                 .is_none_or(|d| matches!(d, "wildcard" | "flattened"));
@@ -783,7 +785,9 @@ fn template_matches(t: &J, name: &str, path: &str, mtype: &str) -> bool {
     };
     let any = |key: &str, f: &dyn Fn(&str) -> bool| template_patterns(t.get(key)).map(|ps| ps.iter().any(|p| f(p)));
     let type_ok = |p: &str| p == "*" || p == mtype;
-    any("match_mapping_type", &type_ok).unwrap_or(true)
+    let has = |key: &str| t.get(key).is_some();
+    (has("match_mapping_type") || has("match") || has("path_match"))
+        && any("match_mapping_type", &type_ok).unwrap_or(true)
         && !any("unmatch_mapping_type", &type_ok).unwrap_or(false)
         && any("match", &name_like).unwrap_or(true)
         && !any("unmatch", &name_like).unwrap_or(false)
@@ -866,7 +870,8 @@ impl Mapping {
     /// The fields that `index.mapping.total_fields.limit` counts: objects, multi-fields and those that are only kept are
     /// fields too, the hidden ones for the keys of a `flattened` field are not.
     pub fn total_fields(&self) -> usize {
-        let kept = self.disabled.iter().filter(|p| !self.fields.contains_key(*p));
+        let given = |p: &&String| !self.fields.contains_key(*p) && !self.objects.contains(*p);
+        let kept = self.disabled.iter().filter(given);
         let nested = self.nested.keys().filter(|p| !self.objects.contains(*p));
         let shown = self.fields.values().filter(|f| !f.hidden);
         shown.count() + self.objects.len() + kept.count() + nested.count()
@@ -1065,7 +1070,8 @@ impl Mapping {
     }
 
     pub(crate) fn parse_type(path: &str, v: &J) -> EsResult<Option<FType>> {
-        let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("object");
+        let given = v.get("type").filter(|t| !t.is_null()).map(json_word);
+        let t = given.as_deref().unwrap_or("object");
         let analyzer = v
             .get("analyzer")
             .and_then(|a| a.as_str())
@@ -1456,7 +1462,7 @@ impl Mapping {
             Some(J::Bool(false)) => Some(Dynamic::False),
             Some(J::String(s)) if s == "true" => Some(Dynamic::True),
             Some(J::String(s)) if s == "false" => Some(Dynamic::False),
-            Some(J::String(s)) if s == "strict" => Some(Dynamic::Strict),
+            Some(J::String(s)) if s.eq_ignore_ascii_case("strict") => Some(Dynamic::Strict),
             Some(other) => {
                 return Err(EsError::mapper_parsing(format!(
                     "not supported by this server: [dynamic] value [{other}] of the nested object [{path}]"
@@ -1808,6 +1814,8 @@ impl Mapping {
             "fielddata",
             "search_analyzer",
             "search_quote_analyzer",
+            "ignore_above",
+            "depth_limit",
         ] {
             if v.get(name).is_none() {
                 def.extra.remove(name);
@@ -1900,7 +1908,8 @@ impl Mapping {
                         def.extra.insert(k.clone(), x.clone());
                     }
                     "scaling_factor" if declared == "scaled_float" => {
-                        let f = json_word(x).parse::<f64>().ok().filter(|f| *f > 0.0).ok_or_else(|| {
+                        let f = json_word(x).parse::<f64>().ok().filter(|f| f.is_finite());
+                        let f = f.filter(|f| *f > 0.0).ok_or_else(|| {
                             EsError::mapper_parsing(format!("[scaling_factor] must be a positive number, got [{x}]"))
                         })?;
                         def.scaling = Some(f);
@@ -2201,8 +2210,8 @@ impl Mapping {
             };
         }
         if let Some(t) = m.get("dynamic_templates").and_then(|t| t.as_array()) {
-            // ES merges by name: a template with a known name replaces it in place, new names are appended
-            let mut list = self.dynamic_templates.clone();
+            // (ES takes the new list for the old one; only the layers of index templates are joined by name)
+            let mut list: Vec<(String, J)> = Vec::new();
             let mut at: std::collections::HashMap<String, usize> =
                 list.iter().enumerate().map(|(i, (n, _))| (n.clone(), i)).collect();
             for e in t {
@@ -3165,8 +3174,9 @@ impl Settings {
         lifecycle_check(&flat)?;
         let shards = int_setting(&flat, "index.number_of_shards")?.unwrap_or(1);
         if shards == 0 || shards > 1024 {
+            let bound = if shards == 0 { ">= 1" } else { "<= 1024" };
             return Err(EsError::illegal(format!(
-                "Failed to parse value [{shards}] for setting [index.number_of_shards] must be >= 1"
+                "Failed to parse value [{shards}] for setting [index.number_of_shards] must be {bound}"
             )));
         }
         let fields = as_list(flat.get("index.sort.field"));

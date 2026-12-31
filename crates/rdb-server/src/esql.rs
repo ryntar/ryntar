@@ -1077,8 +1077,9 @@ impl Warnings {
             match self.by.get(&f.at) {
                 Some(&i) => {
                     let had = &mut self.of[i];
+                    let room = Self::MOST - had.count;
                     had.count = (had.count + f.count).min(Self::MOST);
-                    let new: Vec<String> = f.why.into_iter().filter(|w| !had.why.contains(w)).collect();
+                    let new: Vec<String> = (f.why.into_iter().filter(|w| !had.why.contains(w)).take(room)).collect();
                     had.why.extend(new);
                 }
                 None if self.of.len() < Self::EXPRESSIONS => {
@@ -3491,10 +3492,12 @@ fn push_compared(op: &str, field: &str, ty: Ty, kept: Option<Kept>, v: &V) -> Op
 
 /// A search filter that matches at least every document for which `e` is true; `None` if there is none.
 fn push(e: &E, origins: &[Origin]) -> Option<J> {
+    // (a field with the name of an option cannot be asked for in a geo query)
+    const OPTIONS: &str = "distance unit distance_type validation_method ignore_unmapped boost _name";
     let field = |e: &E| -> Option<String> {
         match e {
             E::Col(i) => match &origins[*i] {
-                Origin::Field(f, ..) => Some(f.clone()),
+                Origin::Field(f, ..) => Some(f.clone()).filter(|f| !OPTIONS.split(' ').any(|o| o == f)),
                 Origin::Expr(_) => None,
             },
             _ => None,
@@ -3558,6 +3561,8 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 let each: Vec<J> = all.iter().map(one).collect::<Option<_>>()?;
                 return (each.len() <= 1024).then(|| json!({"bool": {"should": each, "minimum_should_match": 1}}));
             }
+            // (these names are options of a `terms` query)
+            let f = Some(f).filter(|f| !matches!(*f, "boost" | "_name"))?;
             let mut values = Vec::with_capacity(all.len());
             let mut ranges = vec![];
             for v in all {
@@ -3649,7 +3654,9 @@ fn push(e: &E, origins: &[Origin]) -> Option<J> {
                 | (E::Lit(V::Cell(c)), E::Fun(g @ (Fun::StGeohash | Fun::StGeotile), a, _))
                     if *op == "==" && a.len() == 2 =>
                 {
-                    let f = field(&a[0])?;
+                    // (a tile at the edge of the map has the points past 85 degrees as well, which `geo_grid` does not find)
+                    let y = c & 0x1fff_ffff;
+                    let f = field(&a[0]).filter(|_| *g == Fun::StGeohash || y > 0 && y + 1 < 1 << (c >> 58))?;
                     let E::Lit(V::I(p)) = a[1] else { return None };
                     return Some(if *g == Fun::StGeohash {
                         if (c & 15) as i64 != p {
@@ -5880,6 +5887,9 @@ impl<'a> Exec<'a> {
                         results.push(outs.iter().map(|e| eval(e, &row, &mut self.w)).collect());
                     }
                     for mut row in rows {
+                        if self.full > i {
+                            break;
+                        }
                         let of: Vec<V> = keys.iter().map(|k| eval(k, &row, &mut self.w)).collect();
                         let mut found: Vec<Vec<V>> = vec![vec![]; outs.len()];
                         Groups::each(&of, |keys| {
@@ -6070,6 +6080,8 @@ fn seen_by_index(m: &crate::mapping::Mapping, name: &str, ty: Ty) -> bool {
     // (a text that has a keyword under it is that keyword)
     match ty {
         _ if ty.spatial() => false,
+        // (a text that `ignore_above` leaves out is in `_source` only)
+        Ty::Flattened if f.longest() < usize::MAX => false,
         Ty::Text if keyword_under(m, f).is_none() => is(f, "index") && is(f, "norms"),
         _ => is(f, "index") || is(f, "doc_values"),
     }
@@ -6820,6 +6832,7 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
             query.chars().count()
         )));
     }
+    view::none_yet();
     let (from, set) = parse::settings(query)?;
     for s in set {
         let told = |why: String| Err(parsing(query, s.at, why));
@@ -6859,7 +6872,6 @@ fn answer(srv: &Server, req: &crate::http::Request) -> EsResult<crate::http::Res
     let start = now_ms();
     let t0 = std::time::Instant::now();
     let _now = crate::util::lend(&NOW, Some(start));
-    view::none_yet();
     let mut parser = Parser::after(query, from, &params)?;
     let cmds = parser.query()?;
     let deprecated = std::mem::take(&mut parser.deprecated);

@@ -159,6 +159,9 @@ pub fn of_ranges(seg: &Seg, col: u32, vx: &ValueIndex, ivs: &[(i64, i64)], entri
 
 /// `f` of every block, in parallel.
 fn by_blocks(blocks: usize, f: impl Fn(usize) -> EsResult<Total> + Sync) -> EsResult<Vec<Total>> {
+    // (the threads know the time and the client of the request)
+    let mode = crate::exec::Mode::current();
+    let f = |b: usize| mode.run(|| f(b).inspect(|_| crate::util::in_time()));
     let parts: Vec<Vec<Total>> = (0..blocks.div_ceil(TASK))
         .into_par_iter()
         .map(|t| (t * TASK..((t + 1) * TASK).min(blocks)).map(&f).collect())

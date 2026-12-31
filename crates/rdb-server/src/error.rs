@@ -451,7 +451,7 @@ impl EsError {
             ("grouped".into(), J::Bool(true)),
             (
                 "failed_shards".into(),
-                json!([{"shard": 0, "index": index, "node": "ryntar-0", "reason": J::Object(cause.clone())}]),
+                json!([{"shard": 0, "index": index, "node": crate::obs::node_id(), "reason": J::Object(cause.clone())}]),
             ),
         ];
         // Elasticsearch names the cause of the first failed shard, unless it is one of its own exceptions; a
@@ -516,7 +516,7 @@ impl EsError {
         };
         // (the failed shards of a search are grouped by index: each group is a root cause)
         let groups = match self.extra.iter().find(|(k, _)| k == "failed_shards") {
-            Some((_, J::Array(a))) if a.len() > 1 && self.status == 400 => a.as_slice(),
+            Some((_, J::Array(a))) if a.len() > 1 => a.as_slice(),
             _ => &[],
         };
         root.remove("caused_by");

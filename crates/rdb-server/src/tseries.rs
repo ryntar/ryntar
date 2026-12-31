@@ -134,12 +134,14 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<Arc<Dv>> {
     STRUCTS.get_or_build((st.seg.reader.file_id(), 20, 0), || {
         let cols = dims.iter().map(|f| st.seg.dv(f.col)).collect::<EsResult<Vec<_>>>()?;
         let rows = st.seg.rows as usize;
+        crate::memgov::check_room(rows * 4, "<fielddata>")?;
         let mut codes = Vec::with_capacity(rows);
         // the numbers of the values of a row (0: none) tell its series
         let mut seen: HashMap<Box<[(bool, u64)]>, u32> = HashMap::new();
         let mut first: Vec<usize> = Vec::new();
         let mut combo = vec![(false, 0u64); cols.len()];
         for row in 0..rows {
+            crate::util::paced(1);
             for (c, dv) in combo.iter_mut().zip(&cols) {
                 *c = match &**dv {
                     dv if !dv.has(row) => (false, 0),

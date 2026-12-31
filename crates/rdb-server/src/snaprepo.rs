@@ -165,8 +165,9 @@ pub fn remove_dead(st: &dyn ObjectStore, key: &str, seen: &[u8]) -> EsResult<boo
     let id = crate::s3::hex(&sha2::Sha256::digest(seen)[..12]);
     for n in 0..1000 {
         let name = format!("takeover-{id}-{n}.json");
-        let now = util::now_ms() as u64;
-        if st.put_if_absent(&name, json!({"heartbeat_ms": now}).to_string().as_bytes())? {
+        // (`put_if_absent` knows its own object by what it holds)
+        let mine = json!({"heartbeat_ms": util::now_ms() as u64, "uuid": util::uuid()});
+        if st.put_if_absent(&name, mine.to_string().as_bytes())? {
             break;
         }
         // (whoever won before may have died as well)

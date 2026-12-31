@@ -2,7 +2,9 @@
 
 The server keeps under the memory of its container (or machine) with the default settings. It does not rely on
 `--memory-limit` alone for this. (The limit is the lowest of the cgroup of the process and those above it: also that
-of a systemd service, as is the CPU quota.) It measures the process, and when memory runs short it makes writes wait, refuses
+of a systemd service, as is the CPU quota. With cgroup v1 only
+the limit at the root of the memory controller is seen, not that of a systemd service.)
+It measures the process, and when memory runs short it makes writes wait, refuses
 them with 429 after 30 s, and refuses heavy searches with 429 `circuit_breaking_exception`. A document answered
 with success is never lost. See ADR-0044.
 

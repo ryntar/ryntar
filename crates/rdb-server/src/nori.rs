@@ -73,8 +73,8 @@ impl UserDict {
         let mut entries = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for (i, line) in rules.iter().enumerate() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
                 continue;
             }
             // (pieces, their lengths and readings)
@@ -436,7 +436,9 @@ fn segment(text: &[u16], d: &Dict, user: Option<&UserDict>) -> Vec<(usize, Arc)>
             let right = match last {
                 0xAC00..=0xD7A3 if !(last - 0xAC00).is_multiple_of(28) => USER_RIGHT_CODA,
                 0xAC00..=0xD7A3 => USER_RIGHT_NO_CODA,
-                _ => USER_RIGHT,
+                _ if d.chars[last as usize] & 0x3F != d.chars[0xAC00] & 0x3F => USER_RIGHT,
+                _ if (last as i32 - 0xAC00) % 28 == 0 => USER_RIGHT_NO_CODA,
+                _ => USER_RIGHT_CODA,
             };
             let m = Morph {
                 left: USER_LEFT,

@@ -540,7 +540,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     }
     if matches!(method, "GET" | "HEAD") {
         // refresh and flush change what searches see and what is on disk, so they are writes on every method
-        return if endpoint == "_reload_search_analyzers" {
+        return if matches!(endpoint, "_reload_search_analyzers" | "_cache") {
             Role::Admin
         } else if matches!(endpoint, "_refresh" | "_flush") {
             Role::Write
@@ -561,6 +561,9 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     }
     // POST bodies for reads
     if endpoint == "_application" && parts.len() == 4 && matches!(parts[3], "_search" | "_render_query") {
+        return Role::Read;
+    }
+    if let ["_cluster", "allocation", "explain"] | [_, "_lifecycle", "explain"] = parts {
         return Role::Read;
     }
     // (what a view says is for all who read it)
@@ -757,7 +760,7 @@ pub(crate) fn check(
     let by_index = need.is_none() && cred.limited() && first != "_prometheus";
     let need = need.unwrap_or_else(|| match first {
         // (names of indices and their sizes, no documents)
-        "_prometheus" if cred.role == Role::Monitor => Role::Monitor,
+        "_prometheus" if path == "_prometheus/metrics" => Role::Monitor,
         _ => {
             let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
             required_role(&req.method, &parts)

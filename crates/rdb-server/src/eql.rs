@@ -109,7 +109,7 @@ fn lex(text: &str) -> EsResult<Vec<Token>> {
             i += 1;
             loop {
                 match chars.get(i) {
-                    None => {
+                    None | Some('\r' | '\n') => {
                         return Err(EsError::parsing(format!(
                             "line {line}:{col}: token recognition error at: '\"{s}'"
                         )))
@@ -1297,11 +1297,12 @@ impl Parser {
     /// `[<category>] where <condition>`: its query.
     fn event(&mut self, cat_field: &str) -> EsResult<J> {
         let at = self.pos;
+        let any = matches!(self.peek(), Tok::Word(w) if w == "any");
         let category = match self.bump() {
             Tok::Word(w) => w,
             Tok::Str(s) => s,
             _ => {
-                self.pos = self.pos.saturating_sub(1);
+                self.pos = at;
                 return Err(self.fail("mismatched input"));
             }
         };
@@ -1315,7 +1316,7 @@ impl Parser {
             return Err(self.wrong(from, "Condition expression needs to be boolean, found [NULL]".into()));
         }
         let mut filter = vec![cond.query()];
-        if category != "any" {
+        if !any {
             // (a text is compared by its keyword, as in the conditions)
             let field = match self.fields.contains_key(cat_field).then(|| self.field(cat_field, at)) {
                 Some(f) => match f? {

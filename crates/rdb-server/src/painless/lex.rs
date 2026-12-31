@@ -85,7 +85,7 @@ pub fn lex(src: &str, free: bool) -> Result<Vec<Tok>, Box<Fault>> {
         );
         let token = if after_dot && !free && !(ch.is_ascii_alphanumeric() || ch == '_') {
             return Err(lexer(format!("unexpected character [{ch}]."), at));
-        } else if ch.is_whitespace() {
+        } else if matches!(ch, ' ' | '\t' | '\n' | '\r') || free && ch.is_whitespace() {
             i += 1;
             None
         } else if ch == '/' && peek(1) == '/' {

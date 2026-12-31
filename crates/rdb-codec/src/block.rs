@@ -6,6 +6,7 @@
 //! * `2 BITMAP` — bitmap (`ceil(rows/8)` bytes) + dense vector of `rows` values
 //!   (a null slot holds the previous value, which is almost free for FOR/ALP/RLE and keeps random access);
 //! * `3 SPARSE` — `count u32`, positions (integer vector, delta), vector of `count` values.
+//! * `4 COMPACT` - bitmap + vector of the set values only (nulls make up 1/8 of the rows or more).
 use crate::bitmap::Bitmap;
 use crate::compress::{self, Compression};
 use crate::double::{self, F64Scheme, F64View};
@@ -970,6 +971,9 @@ mod tests {
             }
         }
         assert!(blk.get_f64(values.len()).unwrap().is_none());
+        let nan = (0..values.len()).any(|i| valid[i] && values[i].is_nan());
+        assert_eq!((stats.has_minmax, stats.has_nan), (mn <= mx, nan));
+        assert_eq!(stats.sum, sum_f64(values, validity));
         if stats.has_minmax {
             assert_eq!((f64::from_bits(stats.min), f64::from_bits(stats.max)), (mn, mx));
         }

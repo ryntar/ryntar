@@ -628,7 +628,8 @@ impl Collector {
             }
             Joining(sep, before, after) => {
                 for v in &l {
-                    if !matches!(v, V::Str(_) | V::Null | V::Obj(_)) {
+                    let text = matches!(v, V::Obj(o) if matches!(&*o.borrow(), Obj::Text(..)));
+                    if !text && !matches!(v, V::Str(_) | V::Null) {
                         return Err(call::class_cast(v, "java.lang.CharSequence"));
                     }
                 }

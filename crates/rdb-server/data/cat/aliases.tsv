@@ -101,7 +101,9 @@ recovery	target_node	tnode
 recovery	repository	rep
 recovery	snapshot	snap
 recovery	files	f
+recovery	files_total	tf
 recovery	bytes	b
+recovery	bytes_total	tb
 repositories	id	id,repoId
 repositories	type	t,type
 segments	index	i,idx

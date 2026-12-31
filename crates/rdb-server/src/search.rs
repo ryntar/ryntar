@@ -380,7 +380,8 @@ pub enum RescoreMode {
 }
 
 fn parse_sort_mode(m: &Map<String, J>) -> EsResult<Option<SortMode>> {
-    Ok(match m.get("mode").and_then(|x| x.as_str()) {
+    let mode = m.get("mode").and_then(J::as_str).map(str::to_lowercase);
+    Ok(match mode.as_deref() {
         None => None,
         Some("min") => Some(SortMode::Min),
         Some("max") => Some(SortMode::Max),
@@ -1089,12 +1090,10 @@ impl SearchReq {
             }
             Some(_) => return Err(EsError::parsing("[indices_boost] malformed")),
         }
-        let deadline = match (
-            o.get("timeout").and_then(|x| x.as_str()).map(String::from),
-            param("timeout"),
-        ) {
+        let deadline = match (o.get("timeout").map(crate::query::json_text), param("timeout")) {
             (Some(t), _) | (None, Some(t)) => {
-                if t == "-1" {
+                // (a zero needs no unit)
+                if t == "-1" || t == "0" {
                     None
                 } else {
                     let d = crate::util::parse_duration(&t).ok_or_else(|| {
@@ -2343,14 +2342,14 @@ pub fn after_keys(specs: &[SortSpec], vals: &[J]) -> EsResult<Vec<SK>> {
                         .parse()
                         .map_err(|_| EsError::illegal("Failed to parse search_after value for field [_score]."))?,
                 ),
-                (SortField::Score, v) => SK::Score(v.as_f64().unwrap_or(0.0) as f32),
+                (SortField::Score, J::Number(n)) => SK::Score(n.as_f64().unwrap_or(0.0) as f32),
                 (_, J::Null) => SK::S(None),
                 (_, J::String(x)) if x == "Infinity" => SK::F(f64::INFINITY),
                 (_, J::String(x)) if x == "-Infinity" => SK::F(f64::NEG_INFINITY),
                 (_, J::String(x)) => SK::S(Some(Arc::from(x.as_str()))),
                 (_, J::Number(n)) if n.is_i64() || n.is_u64() => SK::I(n.as_i64().unwrap_or(i64::MAX)),
                 (_, J::Number(n)) => SK::F(n.as_f64().unwrap_or(0.0)),
-                (_, J::Bool(b)) => SK::I(*b as i64),
+                (_, J::Bool(b)) if !matches!(s.field, SortField::Score) => SK::I(*b as i64),
                 _ => return Err(EsError::illegal("search_after values must be scalars")),
             })
         })
@@ -4766,6 +4765,9 @@ pub fn search_with(
             t.load(std::sync::atomic::Ordering::Relaxed) >= limit && results.iter().map(whole).sum::<u64>() < limit
         });
         if pruned || counted {
+            if let Some(t) = &shared_total {
+                t.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             for (i, r) in results.iter_mut().enumerate().filter(|(_, r)| r.is_ok()) {
                 *r = pool.install(|| mode.run(|| timed_shard(i, &specs, after.as_ref())));
             }

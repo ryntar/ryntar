@@ -4,7 +4,8 @@
 The tokenizer's grammar is compiled against fixed Unicode data, so the tables come from those versions and not
 from the newest ones:
 
-    gen.py <ucd dir> <emoji-data.txt> <ucd version> <emoji version> > crates/rdb-server/src/uax29_tables.rs
+    gen.py <ucd dir> <emoji-data.txt> <ucd version> <emoji version> > uax29_tables.new &&
+        mv uax29_tables.new crates/rdb-server/src/uax29_tables.rs
 
 <ucd dir> holds WordBreakProperty.txt, LineBreak.txt and Scripts.txt of the Unicode Character Database
 (https://www.unicode.org/Public/<version>/ucd/, the first one under auxiliary/); emoji-data.txt is
@@ -15,9 +16,9 @@ import sys
 WB = ["Other", "ALetter", "Hebrew_Letter", "Numeric", "Katakana", "ExtendNumLet", "Extend", "Format", "ZWJ",
       "MidLetter", "MidNum", "MidNumLet", "Single_Quote", "Double_Quote", "Regional_Indicator"]
 FLAGS = ["HAN", "HIRAGANA", "COMPLEX_CONTEXT", "EMOJI_CHAR", "EMOJI_MODIFIER", "EMOJI_MODIFIER_BASE"]
-# characters with the Emoji property that the grammar does not take as an emoji on their own: keycap bases,
-# symbols that are emoji only by accident, regional indicators and modifiers
-NOT_EMOJI_ALONE = set(map(ord, "0123456789#*")) | {0xA9, 0xAE, 0x2122, 0x3030, 0x303D}
+# characters with the Emoji property that the grammar does not take as an emoji on their own: keycap bases
+# (regional indicators and modifiers are looked at below)
+NOT_EMOJI_ALONE = set(map(ord, "0123456789#*"))
 
 
 def load(path, want):

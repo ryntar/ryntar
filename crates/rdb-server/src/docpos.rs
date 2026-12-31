@@ -158,7 +158,9 @@ impl Scan<'_> {
                 end = start;
             }
         }
-        if at == Some(self.path.len()) {
+        // (only what can be equal is read: a value within many arrays would be read for each of them)
+        let alike = (c == b'[', c == b'{') == (self.want.is_array(), self.want.is_object());
+        if alike && at == Some(self.path.len()) {
             let got: Option<J> = crate::jsonin::from_slice(&self.b[start..self.i.min(self.b.len())]).ok();
             if got.as_ref() == Some(self.want) {
                 // (on an object or array the parser stands on its opening bracket)

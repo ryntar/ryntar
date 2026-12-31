@@ -653,6 +653,9 @@ fn act_here(
         .filter(|j| j.kind == kind && (any || j.owner.as_deref() == owner))
         .cloned()
         .ok_or_else(missing)?;
+    if let Some(k) = keep.filter(|k| op != Op::Delete && !k.is_zero() && *k != Duration::MAX) {
+        job.expires.store(now().saturating_add(millis(k)), Ordering::Relaxed);
+    }
     match op {
         Op::Delete => {
             job.cancelled.store(true, Ordering::Relaxed);
@@ -678,9 +681,6 @@ fn act_here(
             ok(out)
         }
         Op::Get => {
-            if let Some(k) = keep {
-                job.expires.store(now().saturating_add(millis(k)), Ordering::Relaxed);
-            }
             let d = job.wait(wait);
             job.answer(Some(id), d.as_deref())
         }

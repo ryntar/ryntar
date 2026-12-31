@@ -409,6 +409,9 @@ fn the_dashboard_is_for_those_who_may_look() {
     let (_, v) = call(&server, looker, "GET", &format!("/_dashboard/nodes?since={at}"), "");
     let after = v["nodes"][0]["history"]["at"].as_array().unwrap();
     assert!(after.iter().all(|t| t.as_u64() > Some(at)), "{v}");
+    let recent = format!("/_dashboard/nodes?since={}", at - 1);
+    let (_, v) = call(&server, looker, "GET", &recent, "");
+    assert_eq!(v["nodes"][0]["history"]["at"][0], at, "{v}");
     server.shutdown().unwrap();
 }
 

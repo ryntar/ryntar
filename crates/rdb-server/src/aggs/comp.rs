@@ -439,7 +439,8 @@ pub(super) fn run(
             continue;
         }
         let col = Col::open(&st.seg, f.col)?;
-        if !matches!(s.kind, CompKind::Terms) && col.as_ref().is_some_and(|c| c.ty() == ColType::Keyword) {
+        let text = matches!(f.ty, FType::Ip) || col.as_ref().is_some_and(|c| c.ty() == ColType::Keyword);
+        if !matches!(s.kind, CompKind::Terms) && text {
             return Ok(false);
         }
         srcs.push(Src::new(s, col));

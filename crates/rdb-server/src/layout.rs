@@ -172,7 +172,8 @@ impl Layout {
 fn percent(part: usize, of: usize) -> String {
     match of {
         0 => "100.0%".into(),
-        _ => format!("{:.1}%", part as f64 * 100.0 / of as f64),
+        // (a half goes up, as in Java)
+        _ => format!("{:.1}%", (part as f64 * 1000.0 / of as f64).round() / 10.0),
     }
 }
 
@@ -223,7 +224,9 @@ pub(crate) fn cat_health(srv: &Server, req: &Request) -> EsResult<Response> {
         "max_task_wait_time",
         "active_shards_percent",
     ];
-    table(req, &cols, vec![row])
+    // (`ts=false`: without the two columns of the time)
+    let from = if req.param("ts") == Some("false") { 2 } else { 0 };
+    table(req, &cols[from..], vec![row[from..].to_vec()])
 }
 
 pub(crate) fn cat_master(srv: &Server, req: &Request) -> EsResult<Response> {
@@ -369,6 +372,9 @@ pub(crate) fn cat_recovery(srv: &Server, req: &Request, expr: Option<&str>) -> E
     let l = Layout::of(srv, expr, true)?;
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     for (i, sh, s, c) in l.copies() {
+        if c.started && req.flag("active_only") {
+            continue;
+        }
         let from = s.primary().filter(|_| !c.primary).and_then(|p| l.node(&p.node));
         let to = l.node(&c.node);
         let (bytes, files) = s.numbers.as_ref().map_or((0, 0), |n| (n.bytes, n.segments));
@@ -512,7 +518,9 @@ pub(crate) fn allocation_explain(srv: &Server, req: &Request) -> EsResult<Respon
         .get("primary")
         .map(|v| crate::sparse::boolean(v).ok_or_else(|| refused("primary")));
     let primary = primary.transpose()?;
-    let current = o.get("current_node").and_then(J::as_str);
+    let node = |v: &'_ J| v.as_str().map(String::from).ok_or_else(|| refused("current_node"));
+    let current = o.get("current_node").map(node).transpose()?;
+    let current = current.as_deref();
     let l = Layout::of(srv, None, false)?;
     let found = if o.is_empty() {
         let first = |primary: bool| {

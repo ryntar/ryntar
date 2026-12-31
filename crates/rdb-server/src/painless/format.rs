@@ -286,15 +286,16 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
             let x = match (v, &exact) {
                 (V::Num(x), _) => *x,
                 (V::F32(x), _) => *x as f64,
-                (_, Some(e)) => e.double(),
+                (_, Some(e)) if conv != 'a' => e.double(),
                 _ => return Err(clash()),
             };
-            if !x.is_finite() {
+            if exact.is_none() && !x.is_finite() {
                 let name = if x.is_nan() { "NaN" } else { "Infinity" };
                 let t = match (x < 0.0, has('('), has('+')) {
                     (true, true, _) => format!("({name})"),
                     (true, ..) => format!("-{name}"),
                     (_, _, true) if !x.is_nan() => format!("+{name}"),
+                    _ if !x.is_nan() && has(' ') => format!(" {name}"),
                     _ => name.to_string(),
                 };
                 let mut s = s.clone();
@@ -307,7 +308,7 @@ fn place(s: &Spec, v: &V) -> EsResult<String> {
                 // (from the digits a `double` is printed with, as Java rounds them)
                 let e = match (exact, v) {
                     (Some(e), _) => e,
-                    (_, V::F32(x)) => Exact::parse(&num::float_text(x.abs()))?,
+                    (_, V::F32(x)) => Exact::of_double((*x as f64).abs())?,
                     _ => Exact::of_double(x.abs())?,
                 };
                 let minus = x.is_sign_negative();
@@ -434,7 +435,7 @@ fn date(conv: char, v: &V) -> EsResult<Option<String>> {
         'A' => print("EEEE"),
         'a' => print("EEE"),
         'C' => format!("{:02}", print("yyyy").parse::<i64>().unwrap_or(0) / 100),
-        'Y' => print("yyyy"),
+        'Y' => print("yyyy").replace('+', ""),
         'y' => print("yy"),
         'j' => format!("{:03}", print("D").parse::<i64>().unwrap_or(0)),
         'm' => print("MM"),
@@ -444,8 +445,8 @@ fn date(conv: char, v: &V) -> EsResult<Option<String>> {
         'T' => print("HH:mm:ss"),
         'r' => print("hh:mm:ss a"),
         'D' => print("MM/dd/yy"),
-        'F' => print("yyyy-MM-dd"),
-        'c' => print("EEE MMM dd HH:mm:ss z yyyy"),
+        'F' => print("yyyy-MM-dd").replace('+', ""),
+        'c' => print("EEE MMM dd HH:mm:ss z ") + &print("yyyy").replace('+', ""),
         c => {
             return Err(bad(
                 "unknown_format_conversion_exception",

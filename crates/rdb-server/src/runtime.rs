@@ -216,7 +216,7 @@ impl RuntimeField {
     /// A value of a document as a mapped field of the type takes it.
     fn read(&self, v: &J) -> Option<J> {
         // (a fraction is cut off)
-        let whole = |x: f64| (x > -9.3e18 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
+        let whole = |x: f64| (x >= i64::MIN as f64 && x < 9.223_372_036_854_775e18).then(|| json!(x as i64));
         match (self.typ.as_str(), v) {
             ("date", v) => self.instant(v, false, None, None).ok(),
             ("keyword", J::Number(n)) if n.is_f64() => {
@@ -635,6 +635,9 @@ impl Pred {
     pub fn parse(kind: &str, body: &J, rf: &RuntimeField) -> EsResult<(Pred, f32)> {
         let field = rf.name.as_str();
         let p = body.get(field).cloned().unwrap_or(J::Null);
+        if let Some(b) = body.as_object() {
+            crate::query::only(kind, b, &[field, "field", "boost", "_name"])?;
+        }
         let boost = |b: &J| crate::query::boost_of(kind, b);
         let value = |key: &str| match &p {
             J::Object(o) => o.get(key).cloned().unwrap_or(J::Null),

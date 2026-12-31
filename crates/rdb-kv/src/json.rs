@@ -1117,7 +1117,10 @@ impl Q<'_> {
     }
 
     fn quoted(&mut self) -> Result<String, String> {
-        let q = self.peek().ok_or_else(|| self.bad())?;
+        let q = self
+            .peek()
+            .filter(|q| crate::num::of_record() || matches!(q, b'\'' | b'"'));
+        let q = q.ok_or_else(|| self.bad())?;
         self.i += 1;
         let mut o = Vec::new();
         loop {
@@ -1181,7 +1184,11 @@ impl Q<'_> {
                     self.ws();
                     let step = if self.eat(":") {
                         self.ws();
-                        self.int().unwrap_or(1)
+                        let step = self.int().unwrap_or(1);
+                        // (RedisJSON has steps forward only)
+                        (step > 0 || crate::num::of_record())
+                            .then_some(step)
+                            .ok_or_else(|| self.bad())?
                     } else {
                         1
                     };
@@ -1286,6 +1293,11 @@ impl Q<'_> {
                 {
                     self.i += 1;
                 }
+                // (`parse` ignores what follows a value; what follows one in a list is an error)
+                let whole = parse(&[&b"["[..], &self.s[st..self.i], b"]"].concat());
+                if whole.is_err() && !crate::num::of_record() {
+                    return Err(self.bad());
+                }
                 parse(&self.s[st..self.i]).map(Operand::Lit).map_err(|_| self.bad())
             }
         }
@@ -1383,6 +1395,18 @@ mod tests {
 
     fn p(s: &str) -> J {
         parse(s.as_bytes()).unwrap()
+    }
+
+    /// What an earlier version took for a path is refused now, but a record of its journal is still read.
+    #[test]
+    fn paths_of_old_records_are_read() {
+        for path in ["$.a[0:2:0]", "$.a[0:2:-1]", "$.a[?(@.x==1x)]", "$['a',xbx]"] {
+            assert!(Path::parse(path.as_bytes()).is_err(), "{path}");
+            crate::num::reads_records(true);
+            let read = Path::parse(path.as_bytes()).is_ok();
+            crate::num::reads_records(false);
+            assert!(read, "{path}");
+        }
     }
 
     #[test]

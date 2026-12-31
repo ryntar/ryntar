@@ -460,7 +460,7 @@ impl Reader {
         for (i, (name, ty)) in asked.fields.iter().enumerate() {
             cols.push(match name.as_str() {
                 _ if *ty == Ty::Unsupported && !asked.own[i] => From::Nothing,
-                ANSWERS => From::Answers,
+                ANSWERS if i >= asked.metas => From::Answers,
                 "_score" if i >= asked.metas => match asked.scored {
                     true => From::Score,
                     false => From::Same(V::D(0.0)),
@@ -718,7 +718,8 @@ impl Reader {
             cells.truncate(n);
             let size = cells.heap();
             crate::memgov::try_made(size, "esql")?;
-            bytes += size;
+            // (what comes from `_source` was counted before)
+            bytes += if matches!(c, From::Written(..)) { 0 } else { size };
             cols.push(cells);
         }
         let base = self.bases[self.seg];
@@ -993,7 +994,7 @@ impl Rows<'_> {
                     p.over = page.last;
                     let Some(doc) = page.docs.last() else { continue };
                     p.after = doc + 1;
-                    let each = page.bytes / page.docs.len() + 1;
+                    let each = (page.bytes / page.docs.len()).saturating_add(1);
                     p.most = (4 * p.most).min(MOST_ROWS).min(self.limit() / each).max(1);
                     p.pages.push_back(page);
                 }

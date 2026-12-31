@@ -201,7 +201,7 @@ impl Digest {
             let q = q.clamp(1e-15, 1.0 - 1e-15);
             delta / z * (q / (1.0 - q)).ln()
         };
-        let mut out: Vec<(f64, f64)> = Vec::with_capacity(delta as usize * 2);
+        let mut out: Vec<(f64, f64)> = Vec::with_capacity((delta as usize * 2).min(all.len()));
         let mut done = 0.0;
         let (mut mean, mut weight) = all[0];
         let mut k_start = k(0.0);
@@ -219,6 +219,7 @@ impl Digest {
             }
         }
         out.push((mean, weight));
+        out.shrink_to_fit();
         self.centroids = out;
     }
 

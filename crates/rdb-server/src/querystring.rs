@@ -239,7 +239,9 @@ pub mod flag {
         use serde_json::Value as J;
         let text = match v {
             None => return Ok(-1),
-            Some(J::Number(n)) => return Ok(n.as_i64().or(n.as_f64().map(|x| x as i64)).unwrap_or(-1) as i32),
+            Some(J::Number(_)) => {
+                return crate::query::int_option("simple_query_string", &serde_json::json!({"flags": v}), "flags", -1)
+            }
             Some(J::String(s)) => s.clone(),
             Some(J::Bool(b)) => b.to_string(),
             Some(J::Null) => {
@@ -548,7 +550,10 @@ pub fn from_url(params: &[(String, String)]) -> Option<J> {
         }
     }
     if let Some(v) = get("lenient") {
-        body["lenient"] = json!(v != "false");
+        // (what is neither true nor false is refused with the query)
+        body["lenient"] = v
+            .parse::<bool>()
+            .map_or_else(|_| if v.is_empty() { json!(true) } else { json!(v) }, J::Bool);
     }
     Some(json!({ "query_string": body }))
 }
@@ -566,7 +571,7 @@ struct Classic {
 
 /// Characters that end a bare word.
 fn is_special(c: char) -> bool {
-    matches!(c, '(' | ')' | '"' | '^' | '[' | ']' | '{' | '}' | '~' | ':' | '/') || c.is_whitespace()
+    matches!(c, '(' | ')' | '"' | '^' | '[' | ']' | '{' | '}' | '~' | ':' | '/' | '!') || c.is_whitespace()
 }
 
 /// Words in parentheses are a query of their own, not clauses of the query around them.
@@ -825,6 +830,7 @@ impl Classic {
 
     fn range_bound(&mut self) -> Result<Option<String>, String> {
         self.skip_ws();
+        let from = self.at;
         let v = if self.eat('"') {
             let start = self.at;
             while self.peek().is_some_and(|c| c != '"') {
@@ -854,7 +860,7 @@ impl Classic {
         if v.is_empty() {
             return Err("a range bound is expected".into());
         }
-        Ok((v != "*").then_some(v))
+        Ok((self.s[from..self.at] != ['*']).then_some(v))
     }
 
     fn primary(&mut self, field: Option<&Arc<str>>) -> Result<(Node, bool), String> {
@@ -883,7 +889,7 @@ impl Classic {
                 }
             }
             self.at += 1;
-            let slop = self.tilde().map(|n| n.parse::<f32>().unwrap_or(0.0) as u32);
+            let slop = self.tilde().and_then(|n| n.parse::<f32>().ok()).map(|n| n as u32);
             return Ok((self.boost(Node::Phrase { field: f, text, slop })?, false));
         }
         if c == '[' || c == '{' {
@@ -918,10 +924,11 @@ impl Classic {
         // `field:>=10`
         if field.is_some() && (c == '>' || c == '<') {
             self.at += 1;
-            let inclusive = self.eat('=');
+            let inclusive = self.s.get(self.at + 1).is_some_and(|c| !is_special(*c)) && self.eat('=');
             let (v, _) = self.bare();
             if v.is_empty() {
-                return Err("a value is expected after a comparison".into());
+                let text = c.to_string();
+                return Ok((self.boost(Node::Text { field: f, text })?, false));
             }
             let bound = Some((v, inclusive));
             let node = if c == '>' {
@@ -944,7 +951,7 @@ impl Classic {
             return Err(format!("unexpected [{c}] at position {}", self.at));
         }
         if wild {
-            if !self.allow_leading && text.starts_with(['*', '?']) && text.len() > 1 {
+            if !self.allow_leading && text.starts_with(['*', '?']) && text != "*" {
                 return Err("'*' or '?' not allowed as first character in WildcardQuery".into());
             }
             let node = if text == "*" {

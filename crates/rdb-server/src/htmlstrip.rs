@@ -277,7 +277,7 @@ fn number(text: &str, i: usize) -> Option<(u32, usize)> {
         (d, e, 10)
     };
     let code = u32::from_str_radix(digits, radix).ok()?;
-    (code < 0x10FFFF).then_some((code, end))
+    (code <= 0x10FFFF).then_some((code, end))
 }
 
 fn word(text: &str, from: usize, most: usize, of: impl Fn(u8) -> bool) -> Option<(&str, usize)> {

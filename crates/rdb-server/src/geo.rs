@@ -960,7 +960,9 @@ pub fn shape_within_of(inner: &[Rings], outer: &[Rings], outline: Option<&Outlin
     }
     // a hole of `outer` that lies in `inner` whole
     let mut holes = outer.iter().filter(|p| !is_line(p)).flat_map(|p| p.iter().skip(1));
-    let area = inner.iter().any(|p| !is_line(p) && p[0].len() > 1);
+    let area = inner
+        .iter()
+        .any(|p| !is_line(p) && p.first().is_some_and(|r| r.len() > 1));
     any && !(area
         && holes.any(|h| {
             crate::util::paced(inner.iter().flatten().map(Vec::len).sum());
@@ -1180,12 +1182,6 @@ impl SloppyFrom {
 }
 
 struct Sloppy {
-    delta_hi: f64,
-    delta_lo: f64,
-    indexer: f64,
-    max_modulo: f64,
-    sin: Vec<f64>,
-    cos: Vec<f64>,
     asin_max: f64,
     asin_delta: f64,
     asin_indexer: f64,
@@ -1195,25 +1191,6 @@ struct Sloppy {
 fn sloppy_tables() -> &'static Sloppy {
     static T: rdb_common::sync::OnceLock<Sloppy> = rdb_common::sync::OnceLock::new();
     T.get_or_init(|| {
-        let pio2_hi = f64::from_bits(4609753056924401664);
-        let pio2_lo = f64::from_bits(4454258360616903473);
-        let (twopi_hi, twopi_lo) = (4.0 * pio2_hi, 4.0 * pio2_lo);
-        let delta_hi = twopi_hi / 2048.0;
-        let delta_lo = twopi_lo / 2048.0;
-        let indexer = 1.0 / (delta_hi + delta_lo);
-        let mut sin = vec![0.0; 2049];
-        let mut cos = vec![0.0; 2049];
-        for i in 0..2049usize {
-            let a = i as f64 * delta_hi + i as f64 * delta_lo;
-            let (mut sv, mut cv) = (libm::sin(a), libm::cos(a));
-            match i {
-                1024 | 2048 => sv = 0.0,
-                512 | 1536 => cv = 0.0,
-                _ => {}
-            }
-            sin[i] = sv;
-            cos[i] = cv;
-        }
         let asin_max = libm::sin(73.0f64.to_radians());
         let asin_delta = asin_max / 8192.0;
         let mut tabs: [Vec<f64>; 5] = std::array::from_fn(|_| vec![0.0; 8193]);
@@ -1231,12 +1208,6 @@ fn sloppy_tables() -> &'static Sloppy {
             tabs[4][i] = (5.0 + 2.0 * x * (2.0 + x * (5.0 - 2.0 * x))) * inv35 * 0.041666666666666664;
         }
         Sloppy {
-            delta_hi,
-            delta_lo,
-            indexer,
-            max_modulo: 4194303.0 / indexer * 0.99,
-            sin,
-            cos,
             asin_max,
             asin_delta,
             asin_indexer: 1.0 / asin_delta,
@@ -1248,15 +1219,7 @@ fn sloppy_tables() -> &'static Sloppy {
 impl Sloppy {
     #[inline]
     fn cos(&self, a: f64) -> f64 {
-        let a = a.abs();
-        if a > self.max_modulo {
-            return a.cos();
-        }
-        let mut i = (a * self.indexer + 0.5) as i32;
-        let d = (a - i as f64 * self.delta_hi) - i as f64 * self.delta_lo;
-        i &= 2047;
-        let (c, s) = (self.cos[i as usize], self.sin[i as usize]);
-        c + d * (-s + d * (-c * 0.5 + d * (s * 0.16666666666666666 + d * c * 0.041666666666666664)))
+        crate::sloppy::cos(a)
     }
 
     #[inline]

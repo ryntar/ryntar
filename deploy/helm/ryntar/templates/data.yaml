@@ -1,3 +1,6 @@
+{{- if and (eq (int .Values.coordinator.replicas) 0) (not (contains "coordinator" .Values.data.roles)) }}
+{{- fail "no node would answer clients: add coordinator to data.roles or set coordinator.replicas" }}
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata: {name: {{ .Release.Name }}-data, labels: {app: ryntar, role: data}}

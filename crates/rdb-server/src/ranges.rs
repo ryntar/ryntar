@@ -441,6 +441,9 @@ pub fn index_value(f: &FieldDef, kind: &RangeKind, v: &J, has_subfields: bool, o
         )));
     }
     let coerce = !f.strict;
+    // (the caller has counted the elements of the outer list)
+    let more = values.len().saturating_sub(v.as_array().map_or(0, Vec::len));
+    out.hold(more * 4 * std::mem::size_of::<Val>())?;
     let mut ranges = Vec::with_capacity(values.len());
     for x in values {
         let r = parse_value(kind, coerce, x).map_err(|reason| {
@@ -772,6 +775,7 @@ impl RangeCols {
         let mut out = RoaringBitmap::new();
         let Some((ml, mh)) = &self.multi else { return out };
         for (row, range) in ml.iter() {
+            crate::util::paced(range.len().max(1));
             let hit =
                 range.into_iter().any(
                     |i| match (Self::further(ml, &self.lo, i), Self::further(mh, &self.hi, i)) {
@@ -987,10 +991,11 @@ pub fn fetch_value(f: &FieldDef, kind: &RangeKind, v: &J, format: Option<&str>) 
     let o = match v {
         J::Object(o) => o,
         J::String(s) if matches!(kind, RangeKind::Ip) => {
-            let (address, prefix) = s.split_once('/')?;
+            let (address, prefix) = s.trim_end_matches('/').split_once('/')?;
             if crate::ip::cidr(s).is_err() {
                 return None;
             }
+            let prefix: i64 = prefix.parse().ok()?;
             return crate::ip::parse(address).map(|a| J::String(format!("{}/{prefix}", crate::ip::format(&a))));
         }
         _ => return None,

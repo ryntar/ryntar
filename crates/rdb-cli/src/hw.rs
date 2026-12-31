@@ -32,7 +32,7 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     let n = MB << 20;
     let src: Vec<u8> = (0..n).map(|i| (i * 31) as u8).collect();
     let mut dst = vec![0u8; n];
-    let one = best(5, || dst.copy_from_slice(&src));
+    let one = best(5, || std::hint::black_box(&mut dst).copy_from_slice(&src));
     let chunks: Vec<(Vec<u8>, std::sync::Mutex<Vec<u8>>)> = (0..cpus)
         .map(|_| (vec![7u8; 64 << 20], std::sync::Mutex::new(vec![0u8; 64 << 20])))
         .collect();
@@ -83,6 +83,8 @@ pub fn probe(dir: &std::path::Path) -> Result<()> {
     rdb_codec::encode_block_f64(&vals, None, rdb_codec::compress::Compression::None, &mut enc);
     let blk = rdb_codec::EncodedBlock::parse(rdb_codec::Kind::F64, vals.len(), &enc)?;
     let mut out = Vec::new();
+    // (an error ends the probe: its time is no speed)
+    blk.decode_f64(&mut out)?;
     let one = best(2000, || blk.decode_f64(&mut out).map(|_| out[5]).unwrap_or(0.0));
     println!(
         "| ALP unpack (block of 8192, {:.2} bytes/value) | {:.2} G values/s = {:.1} GB/s unpacked | — |",

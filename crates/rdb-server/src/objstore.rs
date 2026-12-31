@@ -404,7 +404,7 @@ impl ObjectStore for FsStore {
     fn open(&self, name: &str) -> EsResult<Option<(u64, Box<dyn Read + Send>)>> {
         match std::fs::File::open(self.path(name)?) {
             Ok(f) => {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                let len = f.metadata().map_err(io_err)?.len();
                 STATS.gets.fetch_add(1, Ordering::Relaxed);
                 Ok(Some((len, Box::new(std::io::BufReader::with_capacity(1 << 20, f)))))
             }
@@ -638,7 +638,9 @@ pub fn parse_endpoint_of(kind: &str, s: &str) -> EsResult<Endpoint> {
     if google_host && (scheme != "https" || port.is_some_and(|p| p != 443)) {
         return Err(bad("the Google endpoint must be https://storage.googleapis.com"));
     }
-    let origin = match port {
+    // (the port of the scheme says nothing: the addresses are compared)
+    let usual = if scheme == "https" { 443 } else { 80 };
+    let origin = match port.filter(|p| *p != usual) {
         Some(p) if !google_host => format!("{scheme}://{host}:{p}"),
         _ => format!("{scheme}://{host}"),
     };
@@ -766,10 +768,11 @@ impl GcsStore {
     fn new_token(&self) -> Result<(String, Duration), String> {
         const KEEP: u64 = 1800;
         // (a token of Google lives an hour: only a file that something renews keeps the storage open)
-        if let Ok(f) = std::env::var("GCS_TOKEN_FILE") {
+        let set = |k: &str| Some(std::env::var(k).ok()?.trim().to_string()).filter(|v| !v.is_empty());
+        if let Some(f) = set("GCS_TOKEN_FILE") {
             return token_of(&f).map(|k| (k, Duration::from_secs(300)));
         }
-        if let Ok(k) = std::env::var("GCS_TOKEN") {
+        if let Some(k) = set("GCS_TOKEN") {
             return Ok((k, Duration::from_secs(KEEP)));
         }
         let url = format!(
@@ -937,7 +940,7 @@ impl ObjectStore for GcsStore {
                 let len = resp
                     .header("content-length")
                     .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
+                    .ok_or_else(|| Fail::Retry("no Content-Length in the answer".into()))?;
                 Ok(Some((len, Box::new(resp.into_reader()) as Box<dyn Read + Send>)))
             }
             Err(e) => Err(Fail::from(e)),
@@ -974,6 +977,9 @@ impl ObjectStore for GcsStore {
             }
             Err(e) => {
                 crate::obs::count("storage_ops_total", &[("op", "put"), ("result", "error")], 1);
+                if matches!(e, Fail::Token(_)) {
+                    *self.token.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                }
                 let gone = matches!(e, Fail::Retry(_));
                 let (Fail::Retry(e) | Fail::Fatal(e) | Fail::Token(e)) = e;
                 if gone || refused(&e) {
@@ -1082,7 +1088,6 @@ impl ObjectStore for GcsStore {
     }
 }
 
-/// Emulator endpoint from the operator's environment (`STORAGE_EMULATOR_HOST`, with or without a scheme).
 /// The body of a GCS multipart upload of `data` as the object `name`, with its content type.
 fn gcs_multipart(name: &str, data: &[u8]) -> (String, Vec<u8>) {
     // a boundary that the bytes do not contain
@@ -1100,17 +1105,12 @@ fn gcs_multipart(name: &str, data: &[u8]) -> (String, Vec<u8>) {
     (format!("multipart/related; boundary={b}"), body)
 }
 
+/// Emulator endpoint from the operator's environment (`STORAGE_EMULATOR_HOST`, with or without a scheme).
 fn env_emulator() -> Option<String> {
     std::env::var("STORAGE_EMULATOR_HOST")
         .ok()
         .filter(|h| !h.is_empty())
-        .map(|h| {
-            if h.starts_with("http") {
-                h
-            } else {
-                format!("http://{h}")
-            }
-        })
+        .map(|h| if h.contains("://") { h } else { format!("http://{h}") })
 }
 
 /// The node's own storage by URL: `file:///path`, `gcs://bucket/prefix?endpoint=http://host:4443`.

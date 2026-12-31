@@ -456,10 +456,7 @@ pub(crate) fn java_round(x: f64) -> f64 {
 fn sort(ty: &FType, vals: &mut Vec<J>) {
     match ty {
         FType::Keyword { .. } => {
-            vals.sort_by(|a, b| {
-                let bytes = |v: &J| v.as_str().unwrap_or("").as_bytes().to_vec();
-                bytes(a).cmp(&bytes(b))
-            });
+            vals.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
             vals.dedup();
         }
         FType::Version => {
@@ -793,6 +790,8 @@ fn flattened_leaves(
                 .iter()
                 .for_each(|v| flattened_leaves(f, v, (&mut *at, depth), key, out))
         }
+        // (no text is made of what was not asked for)
+        _ if key.is_some_and(|k| k != at) => return,
         J::Null => match f.null_value.as_ref().and_then(J::as_str).filter(|_| depth > 0) {
             Some(n) => n.to_string(),
             None => return,

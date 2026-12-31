@@ -2535,6 +2535,7 @@ fn a_restore_waits_for_a_deletion_and_looks_again() {
         let body = json!({"indices": "a", "rename_pattern": "a", "rename_replacement": "b"});
         let h = sc.spawn(|| bad(&s, "POST", "/_snapshot/r/s/_restore?wait_for_completion=true", body));
         while s.snaps.restores.lock().unwrap().is_empty() {
+            assert!(!h.is_finished(), "the restore ended at once");
             std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(50));

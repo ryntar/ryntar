@@ -686,7 +686,8 @@ const NOOP_SETTING_PREFIXES: &[&str] = &[
 /// Refuses a cluster setting ES does not know (as ES does) or one whose effect this server does not
 /// implement (unless the value is the one in effect), instead of acknowledging it silently.
 fn check_cluster_setting(section: &str, key: &str, value: &str) -> EsResult<()> {
-    if key == "indices.lifecycle.poll_interval" {
+    let of = key.strip_suffix(".lifecycle.poll_interval");
+    if matches!(of, Some("indices" | "data_streams")) {
         if crate::util::parse_duration(value).is_none() {
             return Err(EsError::illegal(format!(
                 "failed to parse setting [{key}] with value [{value}] as a time value: unit is missing or unrecognized"
@@ -785,6 +786,7 @@ pub fn cluster_settings_put(srv: &Server, req: &Request) -> EsResult<Response> {
     // (validated as a whole first: a refused setting changes nothing)
     let text = |v: &J| match v {
         J::String(s) => J::String(s.clone()),
+        J::Array(a) => a.iter().map(crate::mapping::json_word).collect(),
         other => J::String(other.to_string()),
     };
     // (and the answer is made first: a long name above many settings is a copy of it in each of theirs, and nothing is
@@ -962,11 +964,9 @@ pub(crate) fn cluster_state_with(
                 })
                 .collect(),
         };
-        if c.is_some() {
-            let missing = (1 + replicas(i) as usize).saturating_sub(all.len());
-            let missing = list_some(&mut left, missing);
-            all.extend((0..missing).map(|_| (None, shard_routing(i, shard, false, None))));
-        }
+        let missing = (1 + replicas(i) as usize).saturating_sub(all.len());
+        let missing = list_some(&mut left, missing);
+        all.extend((0..missing).map(|_| (None, shard_routing(i, shard, false, None))));
         all
     };
     if wanted("routing_table") {
@@ -1152,11 +1152,7 @@ pub(crate) fn node_stats(srv: &Server) -> J {
     let mut total = IndexNumbers::ZERO;
     let mut shards = 0u64;
     for i in &list {
-        let n = numbers(srv, i);
-        total.docs += n.docs;
-        total.deleted += n.deleted;
-        total.bytes += n.bytes;
-        total.segments += n.segments;
+        total.add(&numbers(srv, i));
         shards += i.shard_count() as u64;
     }
     let rss = crate::obs::process_rss().unwrap_or(0);

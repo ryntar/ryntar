@@ -7,11 +7,10 @@
 //! this segment, into a sorted list of disjoint inclusive intervals of value-index keys (`vix.rs`): a row
 //! matches when any of its values (the column holds the smallest, `.mv` the others) has its key in one of them.
 //! The translation follows the comparisons of the core scan and of `MultiCol::matching` exactly; a predicate
-//! for which it is not provably the same (values of another type than the column, `Or` outside keyword
-//! columns, other predicates) is not translated, and the query becomes a `LegacyClause`.
+//! for which it is not provably the same (values of another type than the column, other
+//! predicates) is not translated, and the query becomes a `LegacyClause`.
 //!
-//! Doubles: `==` and the range comparisons treat `-0.0` and `+0.0` as equal while their keys differ, so a zero
-//! bound or value covers both keys; NaN satisfies no comparison and has the greatest key, so every interval
+//! Doubles: `-0.0` and `+0.0` have keys of their own, as points in Lucene; NaN has the greatest key, so every interval
 //! ends at the key of `+inf`.
 //!
 //! Physical plans per segment:

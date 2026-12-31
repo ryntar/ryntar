@@ -1039,7 +1039,6 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
             let n = match leaf {
                 Q::Terms { values, .. } => values.len(),
                 Q::TermsSet { terms, .. } => terms.len(),
-                Q::Ids(ids, _) => ids.len(),
                 Q::Listed(l) => l.ids.len(),
                 Q::Runtime { pred, .. } => pred.terms(),
                 _ => 0,
@@ -1326,7 +1325,8 @@ fn parse_q(v: &J) -> EsResult<Q> {
             return Err(no_such_kind(name, "_name", n, "a text"));
         }
     }
-    let named = one.and_then(|(_, b)| query_name(b));
+    // (a query on a runtime field stands inside another one)
+    let named = one.and_then(|(k, b)| query_name(if k == "__runtime" { &b["query"] } else { b }));
     Ok(match named {
         Some(name) => Q::Named {
             name,
@@ -2082,11 +2082,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 J::Object(m) => m
                     .get("value")
                     .or_else(|| m.get(name.as_str()))
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| EsError::parsing(format!("[{name}] query requires a string [value]")))?
-                    .to_string(),
-                J::String(s) => s.clone(),
-                _ => return Err(EsError::parsing(format!("[{name}] query malformed"))),
+                    .map(|v| wanted(name, v))
+                    .ok_or_else(|| EsError::parsing(format!("[{name}] query requires a string [value]")))??,
+                v => wanted(name, v)?,
             };
             let ci = bool_option(name, p, "case_insensitive")? == Some(true);
             let (matcher, name) = if name == "wildcard" {
@@ -2484,8 +2482,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 })
             };
             let num = |k: &str| {
+                let of = |x: &J| x.as_f64().or_else(|| crate::util_fmt::parse_java_double(x.as_str()?));
                 p.get(k)
-                    .map(|x| x.as_f64().ok_or_else(|| bad(&format!("[{k}] must be a number"))))
+                    .map(|x| of(x).ok_or_else(|| bad(&format!("[{k}] must be a number"))))
             };
             // corners in any of the accepted spellings: two opposite corners, or the four edges
             let (top, left, bottom, right) = match (
@@ -2514,7 +2513,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                                 .and_then(|x| x.strip_prefix('('))
                                 .and_then(|x| x.strip_suffix(')'))
                                 .ok_or_else(|| bad("could not parse [wkt]"))?;
-                            let n: Vec<f64> = inner.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                            let n: Option<Vec<f64>> = inner.split(',').map(|x| x.trim().parse().ok()).collect();
+                            let n = n.unwrap_or_default();
                             if n.len() != 4 {
                                 return Err(bad("could not parse [wkt]"));
                             }
@@ -2667,6 +2667,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .and_then(crate::geo::parse_point)
                     .map(around)
                     .ok_or_else(|| EsError::parsing("failed to parse geo_shape shape"))?;
+                taken_by_lucene(&field, lat, lon)?;
                 let meters = match shape.get("radius") {
                     None => {
                         let mut e = geojson_error("parse_exception", "radius is not specified".into());
@@ -2678,6 +2679,9 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         return Err(e);
                     }
                     Some(J::String(r)) => match crate::geo::parse_distance(&J::String(r.clone())) {
+                        Some(m) if m == f64::INFINITY => {
+                            return Err(on_field(&field, "radiusMeters: 'Infinity' is invalid".into()))
+                        }
                         Some(m) if m >= 0.0 => m,
                         Some(m) => {
                             return Err(geojson_error(
@@ -2795,6 +2799,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     Validation::Coerce => (*lat, *lon) = crate::geo::normalize_point(*lat, *lon, true),
                     Validation::IgnoreMalformed => {}
                 }
+                taken_by_lucene(&field, *lat, *lon)?;
             }
             if ring.len() < 3 {
                 return Err(EsError::parsing("too few points defined for geo_polygon query"));
@@ -5094,7 +5099,7 @@ impl<'a> ShardCtx<'a> {
                 let n = st.seg.view(&None).filter(&Pred::Exists(col)).map_err(EsError::from)?;
                 Ok(n.len())
             };
-            let made = crate::index::STRUCTS.get_or_build((st.seg.reader.file_id(), 23, root.col), || {
+            let made = crate::index::STRUCTS.get_or_build((st.seg.reader.file_id(), 24, root.col), || {
                 let mut n = (of(root.col)?, 0u64);
                 let keys = self.mapping.fields.range(below.clone()..);
                 for (_, k) in keys.take_while(|(k, _)| k.starts_with(&below)) {
@@ -5760,11 +5765,7 @@ impl<'a> ShardCtx<'a> {
             if need {
                 for t in &terms {
                     // (from the dictionaries: the postings are not read)
-                    let mut df = 0u64;
-                    for x in &tfs {
-                        df += x.term_info(t)?.map_or(0, |i| i.df as u64);
-                    }
-                    sum_idf += idf(df, dc) as f64;
+                    sum_idf += idf(self.doc_freq(f, t)?, dc) as f64;
                 }
             }
             Ok(Expansion {
@@ -6916,6 +6917,7 @@ impl<'a> ShardCtx<'a> {
             return self.keyword_rows(st, f, |dict| {
                 dict.iter()
                     .enumerate()
+                    .inspect(|(_, k)| crate::util::paced(1 + k.len()))
                     .filter(|(_, k)| m.is_match(&crate::version::text(k.as_ref())))
                     .map(|(i, _)| i as u32)
                     .collect()
@@ -7011,10 +7013,11 @@ impl<'a> ShardCtx<'a> {
                         // (as Lucene computes it)
                         boost * (1.0 - p / (x + p))
                     }
-                    RankFn::Log(sf) => boost * (sf + x).ln(),
+                    RankFn::Log(sf) => (boost as f64 * ((sf + x) as f64).ln()) as f32,
                     RankFn::Sigmoid(p, a) => {
                         let xa = (x as f64).powf(a as f64);
-                        (boost as f64 * xa / (xa + (p as f64).powf(a as f64))) as f32
+                        let pa = (p as f64).powf(a as f64);
+                        (boost as f64 * (1.0 - pa / (xa + pa))) as f32
                     }
                     RankFn::Linear => boost * x,
                 };
@@ -7778,11 +7781,9 @@ pub(crate) fn phrase_starts(pos: &[&[u32]], offs: &[u32], mut f: impl FnMut(u32)
         }
         last = Some(of);
     }
-    for (i, mut x) in on.into_iter().enumerate() {
-        while x != 0 {
-            f((base + (i * 64) as i64 + x.trailing_zeros() as i64) as u32);
-            x &= x - 1;
-        }
+    let there = |i: usize| on[i / 64] >> (i % 64) & 1 == 1;
+    for p in first.iter().filter(|p| there((**p as i64 - base) as usize)) {
+        f(*p); // (a place that has the first word twice counts twice)
     }
 }
 
@@ -8572,7 +8573,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
                     transpositions: more.transpositions,
                     msm: None,
                     boost: 1.0,
-                    analyzer: None,
+                    analyzer: more.analyzer.clone(),
                     split_synonyms: false,
                 }
             };

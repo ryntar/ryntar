@@ -207,7 +207,9 @@ pub fn replicate_shards(src: &dyn Storage, dst: &dyn Storage, table: &str, shard
             tm.num_shards
         )));
     }
-    if manifest::read_current(dst, table)? == Some(version) {
+    let path = |s: &u32| manifest::shard_manifest_path(table, *s, tm.shard_versions[*s as usize]);
+    let placed = shards.iter().all(|s| dst.exists(&path(s)).unwrap_or(false));
+    if placed && manifest::read_current(dst, table)? == Some(version) {
         return Ok(stats);
     }
     for &shard in shards {

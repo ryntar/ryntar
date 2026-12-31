@@ -94,7 +94,7 @@ fn only_allowed_countries(call: &Call<'_>, body: &mut serde_json::Value) -> Resu
 
 /// Before every search: no page asks for more than 100 documents.
 fn cap_size(_: &Call<'_>, body: &mut serde_json::Value) -> Result<(), Error> {
-    if body.get("size").and_then(|s| s.as_u64()).is_none_or(|s| s > 100) {
+    if body.get("size").is_some_and(|s| s.as_u64().is_none_or(|s| s > 100)) {
         body["size"] = 100.into();
     }
     Ok(())

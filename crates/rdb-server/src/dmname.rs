@@ -111,6 +111,7 @@ pub fn resolve_at(name: &str, now: i64) -> EsResult<String> {
                 }
                 let (format, zone) = match spec.as_deref() {
                     None => (None, None),
+                    Some("") => return Err(invalid(inner, "missing date format")),
                     Some(s) => match s.split_once('|') {
                         Some((f, z)) => (Some(f), Some(z)),
                         None => (Some(s), None),
@@ -118,6 +119,8 @@ pub fn resolve_at(name: &str, now: i64) -> EsResult<String> {
                 };
                 out.push_str(&eval(&expr, format, zone, now)?);
             }
+            // (as it is only after a backslash)
+            '}' => return Err(invalid(&name[1..], "`{` and `}` are reserved characters")),
             c => out.push(c),
         }
     }

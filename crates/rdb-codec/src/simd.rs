@@ -104,7 +104,7 @@ fn kernels() -> &'static Kernels {
     })
 }
 
-/// Name of the chosen implementation (for the startup log).
+/// Name of the chosen implementation (for benchmarks and tests).
 pub fn level() -> &'static str {
     kernels().name
 }

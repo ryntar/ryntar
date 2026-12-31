@@ -339,8 +339,10 @@ fn described(task: &str, id: &str, mut body: Map<String, J>) -> EsResult<Endpoin
                 true => "Expected http or https, a host and a path",
                 false => "Expected scheme name",
             };
+            // (without the name and the password that may stand in it)
+            let shown = url.rsplit('@').next().unwrap_or_default();
             return Err(invalid(format!(
-                "[service_settings] Invalid url [{url}] received for field [url]. Error: unable to parse url [{url}]. Reason: {why}"
+                "[service_settings] Invalid url [{shown}] received for field [url]. Error: unable to parse url [{shown}]. Reason: {why}"
             )));
         }
         out.insert("url".into(), J::String(url));
@@ -564,7 +566,8 @@ fn infer(srv: &Server, req: &Request, task: Option<&str>, id: &str) -> EsResult<
         }
         Some(_) => return Err(wrong_field("input_type", "failed to parse field [input_type]").at_value("input_type")),
     }
-    let user = body.get("task_settings").and_then(|t| t["user"].as_str());
+    let given = task_settings(body.remove("task_settings"))?;
+    let user = given.get("user").and_then(J::as_str);
     let time = req.param("timeout").and_then(crate::util::parse_duration);
     let texts: Vec<&str> = input.iter().map(String::as_str).collect();
     // (no time at all: the answer of the service is waited for all the same, as there)
@@ -933,7 +936,8 @@ fn refused(e: &Endpoint, f: Failed) -> EsError {
         e.id
     );
     if !error.is_empty() {
-        let short: String = error.chars().take(500).collect();
+        let key = e.def["secret"]["api_key"].as_str().unwrap_or("\0");
+        let short: String = error.replace(key, "***").chars().take(500).collect();
         why.push_str(&format!(". Error message: [{short}]"));
     }
     EsError::new(if status < 400 { 502 } else { status }, "status_exception", why)

@@ -323,8 +323,10 @@ impl Parser {
     fn atom(&mut self) -> P<Node> {
         let Some(c) = self.peek() else { return Ok(Node::Empty) };
         let at = self.i;
-        self.i += 1;
+        // (a `{` here repeats nothing: `repeated` reads it, or says that it is wrong)
+        self.i += (c != '{') as usize;
         Ok(match c {
+            '{' => Node::Empty,
             '(' => self.group()?,
             '[' => {
                 let set = self.class()?;
@@ -533,7 +535,8 @@ impl Parser {
             'p' | 'P' => {
                 let s = self.property()?;
                 match c {
-                    'P' => not(s),
+                    // (what is folded is the class, not what is left out of it)
+                    'P' => not(self.folded(s)),
                     _ => s,
                 }
             }
@@ -711,7 +714,8 @@ impl Parser {
                     while self.c.get(self.i) == Some(&'&') {
                         self.i += 1;
                     }
-                    and.push(self.one_of(std::mem::take(&mut or))?);
+                    let left = self.one_of(std::mem::take(&mut or))?;
+                    and.extend(Some(left).filter(|l| !matches!(l, Set::Or(l) if l.is_empty())));
                 }
                 c => {
                     let from = match c {
@@ -766,6 +770,7 @@ impl Parser {
         self.depth -= 1;
         let last = self.one_of(or)?;
         let all = match and.is_empty() {
+            true if matches!(&last, Set::Or(l) if l.is_empty()) => return self.bad("Bad class syntax", self.i - 1),
             true => last,
             false => {
                 // (`[a&&]` is `[a]`)
@@ -1388,7 +1393,8 @@ impl Run<'_> {
                     true
                 }
                 I::Start(lines) => {
-                    i == lo
+                    // (with `m` it is no match at the end of the text, also when that is empty)
+                    i == lo && !(*lines && i == self.s.len())
                         || *lines && i < hi && {
                             let c = self.s[i - 1];
                             c == 10 || c == 13 && self.s[i] != 10 || matches!(c, 0x85 | 0x2028 | 0x2029)
@@ -1411,7 +1417,9 @@ impl Run<'_> {
                 I::From => i == self.from,
                 I::Break => match self.at(i)? {
                     Some((13, _)) => {
-                        i += 1 + (i + 1 < hi && self.s[i + 1] == 10) as usize;
+                        let two = i + 1 < hi && self.s[i + 1] == 10;
+                        self.back.extend(two.then_some(Undo::To(pc + 1, i + 1)));
+                        i += 1 + two as usize;
                         true
                     }
                     Some((10..=12 | 0x85 | 0x2028 | 0x2029, _)) => {
@@ -1587,6 +1595,7 @@ impl Matcher {
             return Ok(false);
         }
         let (re, text) = (self.re.clone(), self.text.clone());
+        work_checked((re.groups * 2 + re.counters) / 8)?;
         let mut run = re.run(&text).read(self.read);
         (run.from, run.range) = (self.from, self.range);
         let found = run.find(self.next)?;
@@ -1614,6 +1623,7 @@ impl Matcher {
     /// `matches()`, or `lookingAt()`.
     pub fn at_start(&mut self, whole: bool) -> EsResult<bool> {
         let (re, text) = (self.re.clone(), self.text.clone());
+        work_checked((re.groups * 2 + re.counters) / 8)?;
         let mut run = re.run(&text).read(self.read);
         (run.from, run.range) = (self.range.0, self.range);
         let found = run.here(self.range.0, whole)?;

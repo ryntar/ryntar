@@ -336,7 +336,7 @@ fn keystrokes(reading: &str) -> Vec<String> {
             .filter_map(|l| {
                 let mut f = l.trim().split(',');
                 let kana = f.next()?;
-                let latin: Vec<&str> = f.collect();
+                let latin: Vec<&str> = f.filter(|s| !s.is_empty()).collect();
                 (!latin.is_empty()).then_some((kana, latin))
             })
             .collect();

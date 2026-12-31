@@ -752,7 +752,7 @@ impl Near {
         else {
             return off;
         };
-        if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() {
+        if def.plane || !max.is_finite() || !def.lat.is_finite() || !def.lon.is_finite() || def.lon.abs() > 180.0 {
             return off;
         }
         let meters = max / def.per_meter;

@@ -180,7 +180,6 @@ fn due(srv: &Server) -> EsResult<Vec<String>> {
             asked != l.asked || l.last.is_none_or(|t| t.elapsed() >= frequency(&doc))
         };
         if is_due {
-            l.asked = asked;
             out.push((l.last, id.clone()));
         }
     }
@@ -220,7 +219,6 @@ struct Pass<'a> {
     /// how far it is, as the state keeps it
     next: Map<String, J>,
     kept: Instant,
-    began: Instant,
     size: usize,
 }
 
@@ -229,6 +227,7 @@ fn work(srv: &Server, id: &str, stop: &AtomicBool) {
     let Some(state) = srv.meta_doc(STATE, id) else { return };
     if let Some(l) = srv.transforms.lock().get_mut(id) {
         l.triggers += 1;
+        l.asked = state["asked"].as_str().map(String::from);
     }
     let size = shape::page_size(&doc);
     let mut pass = Pass {
@@ -240,7 +239,6 @@ fn work(srv: &Server, id: &str, stop: &AtomicBool) {
         next: state["next"].as_object().cloned().unwrap_or_default(),
         doc,
         kept: Instant::now(),
-        began: Instant::now(),
         size,
     };
     let caller = crate::apikeys::kept_caller(srv, &pass.doc["as"]);
@@ -374,7 +372,7 @@ impl Pass<'_> {
     fn sync(&self) -> Option<(&str, i64)> {
         let t = &self.doc.get("sync")?["time"];
         let delay = t["delay"].as_str().and_then(parse_duration).unwrap_or_default();
-        Some((t["field"].as_str()?, delay.as_millis() as i64))
+        Some((t["field"].as_str()?, delay.as_millis().min(i64::MAX as u128) as i64))
     }
 
     /// What a new checkpoint of a continuous transform takes: documents before this. With whole buckets of the
@@ -395,6 +393,9 @@ impl Pass<'_> {
         let last = state["bound"].as_i64();
         self.wanted()?;
         if self.next.is_empty() && !self.begin(last)? {
+            if state["busy"] == true {
+                during(During::Other, self.keep(false))?;
+            }
             return Ok(());
         }
         // (of a definition that has changed since, the places are not the same)
@@ -729,7 +730,7 @@ impl Pass<'_> {
         if let Some(r) = self.doc.get("retention_policy").map(|r| &r["time"]) {
             let age = r["max_age"].as_str().and_then(parse_duration).unwrap_or_default();
             let of = self.next.get("bound").and_then(J::as_i64).unwrap_or(at);
-            let lt = of - age.as_millis() as i64;
+            let lt = of.saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX));
             let field = r["field"].as_str().unwrap_or_default();
             let body = json!({"query": {"range": {field: {"lt": lt, "format": "epoch_millis"}}}});
             let query = vec![("conflicts".to_string(), "proceed".to_string())];
@@ -755,7 +756,8 @@ impl Pass<'_> {
         self.add("trigger_count", triggers);
         let first = !self.stats.contains_key(super::AVERAGES[0]);
         let of = |k: &str| self.next.get(k).and_then(J::as_u64).unwrap_or(0) as f64;
-        let new = [self.began.elapsed().as_millis() as f64, of("indexed"), of("processed")];
+        // (from its start, not from that of the last part of it)
+        let new = [(now() - at).max(0) as f64, of("indexed"), of("processed")];
         for (k, x) in super::AVERAGES.into_iter().zip(new) {
             let old = self.stats.get(k).and_then(J::as_f64).unwrap_or(0.0);
             let avg = if first { x } else { old + (x - old) * 2.0 / 11.0 };

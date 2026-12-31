@@ -664,7 +664,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                 .and_then(|m| m.as_object())
                 .map(|o| o.iter().filter_map(|(k, x)| Some((k.clone(), x.as_f64()?))).collect())
                 .unwrap_or_default();
-            let mode = match v.get("mode").and_then(|x| x.as_str()) {
+            let mode = match v.get("mode").and_then(|x| Some(x.as_str()?.to_lowercase())).as_deref() {
                 None | Some("avg") => Mode::Avg,
                 Some("min") => Mode::Min,
                 Some("max") => Mode::Max,
@@ -690,7 +690,7 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     )
                 }
             };
-            let value_count = match v.get("mode").and_then(|x| x.as_str()) {
+            let value_count = match v.get("mode").and_then(|x| Some(x.as_str()?.to_lowercase())).as_deref() {
                 None | Some("sum") => false,
                 Some("value_count") => true,
                 Some(other) => {

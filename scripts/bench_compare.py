@@ -7,7 +7,7 @@ base, new = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
 arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
 ratio = float(arg("--max-ratio", "1.5"))
 metrics = arg("--metrics", "warm_p50,warm_p99,qps_n").split(",")
-bad = 0
+bad = sum(not any(b.get(m, 0) > 0 for b in base.values()) for m in metrics)  # a metric the baseline does not have at all
 print(f"| scenario | metric | baseline | now | ratio |\n|---|---|---|---|---|")
 for name, b in base.items():
     n = new.get(name)
@@ -15,6 +15,7 @@ for name, b in base.items():
         print(f"| {name} | — | — | missing from the new run | — |"); bad += 1; continue
     for m in metrics:
         if m not in b or b[m] <= 0:
+            print(f"| {name} | {m} | missing or zero | — | — |")
             continue
         if not n.get(m) or n[m] < 0:  # nothing measured: the scenario did not run as it should
             print(f"| {name} | {m} | {b[m]:.3f} | missing or zero | ❌ |"); bad += 1; continue

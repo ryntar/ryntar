@@ -121,14 +121,9 @@ impl AutoDef {
                 )
             })?,
         };
-        let zone = match v.get("time_zone").and_then(|x| x.as_str()) {
-            None => None,
-            Some(z) => Some(
-                crate::tz::Zone::parse(z)
-                    .ok_or_else(|| field_error("time_zone", format!("Unknown time-zone ID: {z}")))?,
-            )
-            .filter(|z| !z.is_utc()),
-        };
+        let zone = super::time_zone(v)
+            .map_err(|e| field_error("time_zone", e.reason))?
+            .filter(|z| !z.is_utc());
         Ok(AutoDef {
             field: field_of(v, "auto_date_histogram")?,
             target,

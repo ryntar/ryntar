@@ -407,7 +407,8 @@ impl<'a> Maker<'a> {
                     let later = body[i + 1..]
                         .iter()
                         .any(|s| matches!(&s.k, Stk::Let(_, x) if first_of(x, *slot)));
-                    if self.own.iter().any(|o| o.0 == *slot) || !later && !first_of(last, *slot) {
+                    if self.own.len() >= 64 || self.own.iter().any(|o| o.0 == *slot) || !later && !first_of(last, *slot)
+                    {
                         return None;
                     }
                     self.own.push((*slot, x));
@@ -1079,6 +1080,9 @@ impl Node {
             Node::SqlCmp(rel, a, b) => match (get(a)?, get(b)?) {
                 (P::Null, _) | (_, P::Null) => P::Null,
                 (P::Num(x), P::Num(y)) if x.is_nan() || y.is_nan() => return None,
+                (a, b) if matches!(both(N::Def, a, b), Some(N::Double)) => {
+                    P::Bool(holds(*rel, Some(super::num::order(a.real()?, b.real()?))))
+                }
                 (a, b) => P::Bool(holds(*rel, order(N::Def, a, b)?)),
             },
             Node::SqlLength(a) => match get(a)? {

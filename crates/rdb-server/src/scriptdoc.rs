@@ -526,7 +526,10 @@ impl Record {
         }
         if matches!(f.ty, FType::GeoPoint) {
             let points = found.into_iter().flat_map(|v| crate::present::points_of(f, v));
+            let mut points: Vec<_> = points.collect();
+            points.sort_by_key(|p| crate::geo::doc_value(p.0, p.1));
             return Ok(points
+                .into_iter()
                 .map(|(lat, lon)| crate::geo::quantize(lat, lon))
                 .map(|(lat, lon)| painless::point_of(lat, lon))
                 .collect());

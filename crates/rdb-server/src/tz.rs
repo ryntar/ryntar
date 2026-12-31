@@ -279,7 +279,9 @@ impl Zone {
             return "Z".into();
         }
         let (sign, abs) = if ms < 0 { ('-', -ms) } else { ('+', ms) };
-        format!("{sign}{:02}:{:02}", abs / HOUR, abs % HOUR / MINUTE)
+        let s = abs % MINUTE / 1000;
+        let s = if s == 0 { String::new() } else { format!(":{s:02}") };
+        format!("{sign}{:02}:{:02}{s}", abs / HOUR, abs % HOUR / MINUTE)
     }
 }
 

@@ -801,7 +801,9 @@ fn time_text(ms: u64) -> String {
             };
         }
     }
-    format!("{ms}ms")
+    // (zero is written in seconds)
+    let unit = if ms == 0 { "s" } else { "ms" };
+    format!("{ms}{unit}")
 }
 
 /// The columns of `_cat/transforms`; the first [`SHOWN`] are those shown when none are asked for.

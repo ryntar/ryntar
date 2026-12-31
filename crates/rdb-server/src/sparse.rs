@@ -172,10 +172,9 @@ pub fn parse(body: &J) -> EsResult<Q> {
 /// `{"weighted_tokens": {FIELD: {"tokens": {TOKEN: WEIGHT}, "pruning_config": {..}}}}`.
 pub fn parse_weighted(body: &J) -> EsResult<Q> {
     const NAME: &str = "weighted_tokens";
-    let (field, o) = body
+    let (field, o) = crate::query::single_field(NAME, body)?;
+    let o = o
         .as_object()
-        .and_then(|o| o.iter().next())
-        .and_then(|(f, v)| Some((f, v.as_object()?)))
         .ok_or_else(|| EsError::parsing("[weighted_tokens] query malformed"))?;
     if let Some(k) = o
         .keys()

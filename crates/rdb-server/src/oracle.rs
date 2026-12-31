@@ -1636,8 +1636,6 @@ impl Gen {
         json!({"value_count": {"field": "_id"}})
     }
 
-    /// A date histogram (`date_histogram` or `auto_date_histogram`) over a date field: fixed and calendar
-    /// intervals, offsets, time zones with and without daylight saving time (one with half-hour shifts).
     /// A histogram without sub-aggregations under no query or a range on its own field: the shapes whose
     /// counts block mode takes from the value index (plan task 5.2).
     fn gen_range_histo(&mut self) -> (Option<J>, J) {
@@ -1722,6 +1720,8 @@ impl Gen {
         (q, json!({"h": {kind: h}}))
     }
 
+    /// A date histogram (`date_histogram` or `auto_date_histogram`) over a date field: fixed and calendar
+    /// intervals, offsets, time zones with and without daylight saving time (one with half-hour shifts).
     fn date_histo(&mut self, f: &Field) -> J {
         let mut h = Map::new();
         h.insert("field".into(), json!(f.name));
@@ -1980,7 +1980,6 @@ impl Gen {
         J::Object(a)
     }
 
-    /// A whole search request.
     /// What the fetch phase reads (task 4.6): `docvalue_fields`, `fields`, `_source` filtering, `stored_fields`,
     /// versions, and large pages (fetched in parallel parts).
     fn fetch_options(&mut self, b: &mut Map<String, J>) {
@@ -2332,6 +2331,7 @@ impl Gen {
         }
     }
 
+    /// A whole search request.
     pub(crate) fn gen_request(&mut self) -> GenReq {
         if self.text && self.r.chance(0.8) {
             return self.gen_text_request();
@@ -2586,20 +2586,21 @@ fn scroll_pages(s: &Server, legacy: bool, path: &str, body: &J, pages: usize) ->
             }
             let done = r.0 != 200 || r.1["hits"]["hits"].as_array().is_none_or(|h| h.is_empty());
             out.push(r);
-            let Some(id) = id.filter(|_| !done) else { break };
+            let Some(id) = id else { break };
             r = http(
                 s,
                 "POST",
                 "/_search/scroll",
                 json!({"scroll": "1m", "scroll_id": id}).to_string().as_bytes(),
             );
-            if out.len() == pages {
+            if done || out.len() == pages {
                 let _ = http(
                     s,
                     "DELETE",
                     "/_search/scroll",
                     json!({"scroll_id": id}).to_string().as_bytes(),
                 );
+                break;
             }
         }
         out
@@ -2951,7 +2952,7 @@ fn run_gen(mut g: Gen, seed: u64, requests: u64, max_docs: u64, stats: &mut Stat
         }
         let mut body = req.body.clone();
         body["search_after"] = after;
-        let (a, b) = run_both(&s, &body);
+        let (a, b) = run_both_at(&s, &format!("/{target}/_search"), &body);
         if let Err(d) = assert_same(&a, &b) {
             panic!("{}", fail(&body, d));
         }
@@ -3716,7 +3717,7 @@ mod tests {
     fn oracle_smoke() {
         let t = std::time::Instant::now();
         let mut stats = Stats::default();
-        // 10 400 generated requests (plus search_after pages, `_count`s, scrolls and by-query rounds)
+        // 18 650 generated requests (plus search_after pages, `_count`s, scrolls and by-query rounds)
         for seed in 1..=6 {
             run_seed(seed, 800, 1500, &mut stats);
         }
@@ -3742,7 +3743,7 @@ mod tests {
         // a clock seed of oracle_long: a scored full-text bool whose `must` and `filter` clauses both fail
         // (the error of the filter comes first, as in the legacy evaluation)
         run_seed_with(1796616233341934838, 1250, 3000, false, &mut stats);
-        assert!(stats.requests + stats.invalid >= 10_000, "{}", stats.report());
+        assert!(stats.requests + stats.invalid >= 18_650, "{}", stats.report());
         check_health(&stats);
         check_coverage(&stats);
         eprintln!("oracle_smoke: {:.1} s", t.elapsed().as_secs_f64());
@@ -3988,6 +3989,7 @@ mod tests {
                     .to_string()
                     .as_bytes(),
             );
+            assert_eq!((a.0, c.0), (200, 200), "{stage}: the first scroll page");
             let (mut ia, mut ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
             let (mut ha, mut hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
             let mut pages = 0;
@@ -4009,6 +4011,7 @@ mod tests {
                     "/_search/scroll",
                     json!({"scroll": "1m", "scroll_id": ic}).to_string().as_bytes(),
                 );
+                assert_eq!((a.0, c.0), (200, 200), "{stage}: after scroll page {pages}");
                 (ia, ic) = (a.1["_scroll_id"].clone(), c.1["_scroll_id"].clone());
                 (ha, hc) = (a.1["hits"]["hits"].clone(), c.1["hits"]["hits"].clone());
             }

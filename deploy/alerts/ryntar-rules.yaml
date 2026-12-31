@@ -53,9 +53,9 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.pod }}: the process holds over 90% of the memory it may have (caches are given back from 76% on, requests wait from 82%)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ or $labels.pod $labels.instance }}: the process holds over 90% of the memory it may have (caches are given back from 76% on, requests wait from 82%)"
       - alert: RyntarContainerMemoryNearLimit
-        expr: max by (namespace, pod) (container_memory_working_set_bytes{container="ryntar"} / container_spec_memory_limit_bytes{container="ryntar"}) > 0.9
+        expr: max by (namespace, pod) (container_memory_working_set_bytes{container="ryntar"} / (container_spec_memory_limit_bytes{container="ryntar"} > 0)) > 0.9
         for: 5m
         labels: {severity: critical}
         annotations:
@@ -70,7 +70,7 @@ groups:
         expr: increase(ryntar_indexing_pressure_rejections[5m]) > 0
         labels: {severity: warning}
         annotations:
-          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ $labels.pod }}: writes rejected due to indexing pressure (429)"
+          summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }} {{ or $labels.pod $labels.instance }}: writes rejected due to indexing pressure (429)"
       - alert: RyntarStorageUnavailable
         expr: min by (namespace) (ryntar_storage_healthy) == 0
         for: 2m
@@ -90,7 +90,7 @@ groups:
           summary: "ryntar{{ if $labels.namespace }} [{{ $labels.namespace }}]{{ end }}: 5xx response ratio > 1% over 5 minutes"
       - alert: RyntarErrorRateGrowing
         expr: |
-          sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[10m])) > 2 * sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[1h] offset 10m)) + 0.1
+          sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[10m])) > 2 * (sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[1h] offset 10m)) or 0 * sum by (namespace) (rate(ryntar_errors_total{status=~"5.."}[10m]))) + 0.1
         for: 10m
         labels: {severity: warning}
         annotations:

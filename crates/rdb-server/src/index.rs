@@ -3,7 +3,7 @@
 //! An ES index = N shards (routing by `_id` as in ES: murmur3). A shard = a write buffer + a published
 //! snapshot (a list of immutable segments with deleted-row maps). `_refresh` builds a new core
 //! segment (doc values columns) from the buffer and atomically swaps the snapshot — readers see either the old version entirely
-//! or the new one. `_source` is stored next to the segment in lz4 blocks; text indices are built lazily.
+//! or the new one. `_source` is stored next to the segment in zstd blocks; text indices are built lazily.
 use crate::analysis::Registry;
 use crate::btree::BTreeMap;
 use crate::error::{EsError, EsResult};
@@ -297,6 +297,8 @@ impl ParsedDoc {
                         }
                         // keywords form a set
                         (Val::S(a), Val::S(b)) if a == b => continue,
+                        // (and so do ranges)
+                        (Val::Range(a), Val::Range(b)) if a == b => continue,
                         _ => {}
                     }
                     self.extra.push((col, v.clone()));
@@ -700,8 +702,6 @@ pub(crate) fn write_multi(
     Ok(out)
 }
 
-/// An `unsigned_long` value (number or numeric string, a decimal part is truncated as ES does). Values are stored
-/// as `i64`: negatives are rejected like ES, values above `i64::MAX` are reported unsupported rather than clamped.
 fn no_altitude(z: f64) -> String {
     format!("found Z value [{z:?}] but [ignore_z_value] parameter is [false]")
 }
@@ -724,6 +724,8 @@ fn as_string(t: &FType) -> EsError {
     EsError::illegal(format!("{} value passed as String", java_number(t)))
 }
 
+/// An `unsigned_long` value (number or numeric string, one with a decimal part is refused). Values are stored
+/// as `i64`: negatives are rejected like ES, values above `i64::MAX` are reported unsupported rather than clamped.
 fn unsigned_long(v: &str) -> EsResult<i64> {
     let out = || EsError::illegal(format!("Value [{v}] is out of range for unsigned_long"));
     if let Ok(u) = v.parse::<u64>() {
@@ -866,7 +868,8 @@ fn check_cas(id: &str, current: Option<&IdEntry>, want: Option<(u64, u64)>) -> E
 
 /// `if_seq_no` / `if_primary_term` of a request: both or neither.
 pub fn cas_of(seq: Option<u64>, term: Option<u64>) -> EsResult<Option<(u64, u64)>> {
-    match (seq, term.map(|t| t.min(i64::MAX as u64))) {
+    // (0 is no term, as in Elasticsearch)
+    match (seq, term.filter(|t| *t != 0).map(|t| t.min(i64::MAX as u64))) {
         (None, None) => Ok(None),
         (Some(s), Some(t)) => Ok(Some((s, t))),
         (Some(_), None) => Err(EsError::new(
@@ -3218,7 +3221,7 @@ pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Seri
 pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &Settings) -> EsResult<()> {
     let mut flat = Default::default();
     crate::mapping::flatten_settings("", &settings.raw, &mut flat);
-    let of_settings = |name: &str| {
+    let of_settings: std::collections::HashSet<String> = {
         let own = |k: &str| {
             k.strip_prefix("index.")
                 .unwrap_or(k)
@@ -3227,7 +3230,7 @@ pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &S
                 .next()
                 .map(String::from)
         };
-        flat.iter().any(|(k, _)| own(k).as_deref() == Some(name))
+        flat.keys().filter_map(|k| own(k)).collect()
     };
     for f in mapping
         .fields
@@ -3242,7 +3245,7 @@ pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &S
             continue;
         }
         let name = crate::mapping::json_word(s);
-        if !matches!(name.as_str(), "BM25" | "boolean") && !of_settings(&name) {
+        if !matches!(name.as_str(), "BM25" | "boolean") && !of_settings.contains(&name) {
             let of = f.path.rsplit('.').next().unwrap_or_default();
             return Err(crate::mapcheck::failed(EsError::mapper_parsing(format!(
                 "Unknown Similarity type [{name}] for field [{of}]"
@@ -3715,7 +3718,7 @@ impl Forced {
                 "Validation Failed: 1: cannot set only_expunge_deletes and max_num_segments at the same time, those two \
                  parameters are mutually exclusive;",
             )),
-            Some(m) if m >= 0 => Ok(Forced::To(m.max(1) as usize)),
+            Some(m) if m > 0 => Ok(Forced::To(m as usize)),
             _ if expunge => Ok(Forced::Expunge),
             _ => Ok(Forced::Needed),
         }
@@ -3753,9 +3756,7 @@ impl Index {
     /// The `cluster_block_exception` of the set blocks among `names`, if any. (Asked for every document written:
     /// one look at the settings, no allocation unless a block is set.)
     pub fn check_blocks(&self, names: &[&str]) -> EsResult<()> {
-        let Ok(s) = self.settings.read() else {
-            return Ok(());
-        };
+        let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
         Self::check_blocks_of(&self.name, names, |key| block_set(&s.raw, key))
     }
 
@@ -3779,9 +3780,7 @@ impl Index {
 
     /// The blocks of the index as the state of the cluster shows them: the number of each, and what it keeps out.
     pub fn blocks_shown(&self) -> serde_json::Map<String, J> {
-        let Ok(s) = self.settings.read() else {
-            return Default::default();
-        };
+        let s = self.settings.read().unwrap_or_else(|p| p.into_inner());
         let shown = |id: u8, what: &str, levels: &[&str]| {
             let b = serde_json::json!({"description": what, "retryable": false, "levels": levels});
             (id.to_string(), b)
@@ -3803,7 +3802,7 @@ impl Index {
 
     /// Whether the index is closed (`_close`): what it has stays, no document is read or written.
     pub fn is_closed(&self) -> bool {
-        self.settings.read().is_ok_and(|s| s.is_closed())
+        self.settings.read().unwrap_or_else(|p| p.into_inner()).is_closed()
     }
 
     /// `open` or `close`, as the listings of indices tell it.
@@ -5150,6 +5149,9 @@ impl Index {
                         self.depth += 1;
                         let up = self.path.len();
                         for (k, x) in o {
+                            if k.contains('\0') && !crate::memgov::is_acknowledged() {
+                                return Err(EsError::illegal(format!("Keys in [flattened] fields cannot contain the reserved character \\0. Offending key: [{k}].")));
+                            }
                             flattened_length(root, up + 1 + k.len() - root.len().min(up))?;
                             self.path.push('.');
                             self.path.push_str(k);
@@ -5166,6 +5168,9 @@ impl Index {
                     }
                     J::String(s) if s.len() > self.above && s.encode_utf16().count() > self.above => {}
                     other => {
+                        // (the key and its value are one term)
+                        let n = other.as_str().map_or_else(|| other.to_string().len(), str::len);
+                        flattened_length(root, self.path.len().saturating_sub(root.len()) + n)?;
                         const ONE: usize = std::mem::size_of::<J>();
                         out.hold(2 * (ONE + crate::util::json_heap(other)))?;
                         self.all.push(other.clone());
@@ -5777,6 +5782,9 @@ impl Index {
                             _ => return Err(bad("ip")),
                         },
                         FType::Version => match x {
+                            J::String(s) if s.len() >= MAX_TERM && !crate::memgov::is_acknowledged() => {
+                                return Err(fail(immense_term(&def.path, s)))
+                            }
                             J::String(s) => Val::S(crate::version::key(s)),
                             J::Bool(_) | J::Number(_) => Val::S(crate::version::key(&x.to_string())),
                             _ => return Err(bad("version")),
@@ -8071,7 +8079,8 @@ impl Index {
         Ok(seg)
     }
 
-    /// Merge the segments of each shard into at most `max` (documents are rebuilt from `_source`).
+    /// Merge the segments of each shard into at most `max`, or more where the memory is short (the columns are merged,
+    /// the blocks of `_source` are copied).
     pub fn force_merge(&self, max: usize) -> EsResult<()> {
         self.forcemerge(Forced::To(max))
     }
@@ -10854,8 +10863,6 @@ impl Index {
             .collect()
     }
 
-    /// Replace the shard contents with a published set of segments (replica, recovery).
-    /// The buffer keeps operations from the number `below` on (they have not yet gone into segments).
     /// Documents in the shard buffer (not yet in segments).
     pub fn pending_docs(&self, shard: u32) -> usize {
         self.shards[shard as usize]
@@ -10876,6 +10883,8 @@ impl Index {
     pub fn reset_shard(&self, shard: u32) -> EsResult<()> {
         let sh = &self.shards[shard as usize];
         let mut w = sh.lock_settled()?;
+        // (first the manifest: if it cannot be written, the shard stays as it is)
+        self.write_local_manifest(shard, &[], 0, 0)?;
         w.pending = Vec::new();
         w.base = 0;
         w.pending_bytes = 0;
@@ -10892,7 +10901,6 @@ impl Index {
         }
         w.dirty = false;
         let ver = sh.snapshot().version + 1;
-        self.write_local_manifest(shard, &[], 0, 0)?;
         w.settled = 0;
         *sh.snap
             .write()
@@ -10962,7 +10970,9 @@ impl Index {
         })
     }
 
-    /// Same for already open segments (reused when applying a new manifest).
+    /// Replace the shard contents with a published set of open segments (replica, recovery).
+    /// The buffer keeps operations from the number `below` on (they have not yet gone into segments); `next` is the
+    /// number of the next operation as the manifest has it.
     pub fn install_shared_segments(
         &self,
         shard: u32,

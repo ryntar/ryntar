@@ -321,7 +321,7 @@ pub fn restore(c: &mut Ctx, a: &[Bytes]) -> Reply {
     } {
         if let Some(s) = idle {
             let now_s = (c.now / 1000) as u32;
-            e.lru = now_s.saturating_sub(s as u32);
+            e.lru = now_s.saturating_sub(u32::try_from(s).unwrap_or(u32::MAX));
         }
         if let Some(f) = freq {
             e.freq = f as u8;

@@ -313,6 +313,9 @@ pub(crate) fn here(srv: &Server, actions: Option<&str>, detailed: bool) -> EsRes
             if let (State::Running(Some(status)), true) = (&t.state, detailed) {
                 shown["status"] = status.clone();
             }
+            if let Some(o) = shown.as_object_mut().filter(|_| !detailed) {
+                o.shift_remove("description");
+            }
             running.insert(name, shown);
         }
     }

@@ -764,7 +764,9 @@ pub fn inner<T>(f: impl FnOnce() -> T) -> T {
 /// they are refused.
 pub fn takes(new: usize, old: usize) -> bool {
     let grows = if new > old { new } else { 0 };
-    admitted(grows, new as isize - old as isize)
+    let fits = admitted(grows, new as isize - old as isize);
+    REFUSED.set(false); // (the answer tells it, and no allocation has failed)
+    fits
 }
 
 fn with_stop<T>(on: bool, f: impl FnOnce() -> T) -> T {
@@ -952,7 +954,7 @@ impl Gov {
         let mut g = self.bodies.lock().unwrap_or_else(|p| p.into_inner());
         while self.over(WAIT) {
             let now = Instant::now();
-            if now >= end {
+            if now >= end || rdb_common::holders::is_over() {
                 return false;
             }
             // (short waits: a measurement may come between the check and the wait)

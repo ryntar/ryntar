@@ -28,7 +28,7 @@ impl Drop for Cluster {
             let _ = n.wait();
         }
         // (a panic of a node is told, whatever the test failed of)
-        for i in 0..3 {
+        for i in 0..self.nodes.len() {
             let log = std::fs::read_to_string(self.dir.join(format!("n{i}.log"))).unwrap_or_default();
             let lines: Vec<&str> = log.lines().collect();
             for (at, _) in lines
@@ -1334,9 +1334,10 @@ fn a_snapshot_has_the_keys_of_every_kv_shard() {
     );
     assert_eq!(r["snapshot"]["state"], json!("SUCCESS"), "{r}");
     for i in 0..100 {
-        redis_routed(c.kv[1], &["SET", &format!("key{i}"), "changed"]).unwrap();
+        let r = redis_routed(c.kv[1], &["SET", &format!("key{i}"), "changed"]);
+        assert_eq!(r.unwrap(), "+OK");
     }
-    redis_routed(c.kv[1], &["SET", "later", "1"]).unwrap();
+    assert_eq!(redis_routed(c.kv[1], &["SET", "later", "1"]).unwrap(), "+OK");
     c.call(
         1,
         "POST",
@@ -1784,7 +1785,6 @@ fn finished_searches_release_their_contexts_on_every_node() {
     assert_eq!(r["hits"]["hits"].as_array().map(|a| a.len()), Some(2), "{r}");
 }
 
-/// One command over the Redis protocol; the reply as its first line, or the error.
 /// Connections to kv that are kept, one to each port, as clients keep theirs: one for every command would take all
 /// the ports of the machine within seconds.
 #[derive(Default)]
@@ -1846,6 +1846,7 @@ impl Kept {
     }
 }
 
+/// One command over the Redis protocol; the reply as its first line, or the error.
 fn redis(port: u16, args: &[&str]) -> Result<String, String> {
     Kept::default().ask(port, args)
 }
@@ -3659,7 +3660,7 @@ fn a_cluster_reads_requests_as_one_node_does() {
     assert_eq!(count(2), 1);
 }
 
-/// The time of a scroll or a point in time is that of the last request, and a search for neighbours in a point in time
+/// A request makes the time of a scroll or a point in time longer, never shorter, and a search for neighbours in a point in time
 /// stays in it.
 #[test]
 fn contexts_live_as_long_as_the_last_request_says() {
@@ -4432,7 +4433,9 @@ fn rows_of_esql_come_from_the_shards_of_all_nodes() {
                 continue;
             }
             assert_eq!(row[3], json!(["all", format!("k{}", i % 7)]));
+            assert_eq!(row[4], format!("2026-01-01T00:{:02}:{:02}.000Z", i / 60, i % 60));
             assert_eq!(row[5], format!("word{} of", i % 3));
+            assert_eq!(row[8], format!("10.0.0.{}", i % 250));
             assert_eq!(row[6], json!((i as f64 / 7.0 * 100.0).round() / 100.0));
             assert_eq!(row[7], format!("POINT ({}.0 1.5)", i % 90));
             assert_eq!((&row[9], &row[10]), (&json!(i % 2 == 0), &json!(i as f64 / 4.0)));

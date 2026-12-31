@@ -402,7 +402,8 @@ fn has_timestamp(src: &[u8]) -> bool {
             d.deserialize_map(V)
         }
     }
-    crate::jsonin::from_slice::<Doc>(src).is_ok_and(|d| d.0)
+    // (what cannot be read is refused by the parser of documents, which tells why)
+    crate::jsonin::from_slice::<Doc>(src).map_or(true, |d| d.0)
 }
 
 /// What a data stream asks of a document written to it.
@@ -552,7 +553,8 @@ pub(crate) fn byte_size(s: &str) -> Option<u64> {
     let at = s.find(|c: char| !c.is_ascii_digit() && c != '.')?;
     let (n, u) = s.split_at(at);
     let n: f64 = n.parse().ok()?;
-    let m: f64 = match u {
+    // (`256 mb` is a size, too)
+    let m: f64 = match u.trim() {
         "b" => 1.0,
         "kb" | "k" => 1024.0,
         "mb" | "m" => 1024f64.powi(2),
@@ -571,7 +573,7 @@ fn human(v: u64, units: &[(&str, u64)]) -> String {
         .find(|(_, s)| v >= *s)
         .copied()
         .unwrap_or(*units.last().unwrap_or(&("", 1)));
-    let x = v as f64 / size as f64;
+    let x = (v as u128 * 10 / size as u128) as f64 / 10.0; // (cut, not rounded)
     let t = format!("{x:.1}");
     format!("{}{u}", t.strip_suffix(".0").unwrap_or(&t))
 }
@@ -780,6 +782,8 @@ pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_writ
             }
             meta.is_write = if explicit_write { Some(true) } else { None };
             members.insert(new.to_string(), meta);
+        } else {
+            return Err(moved_on()); // (deleted meanwhile: the next look tells that)
         }
         Ok((aliases, Vec::new()))
     })

@@ -603,7 +603,7 @@ fn sign_in(srv: &Server, name: &[u8], secret: &[u8]) -> Option<Arc<Caller>> {
     }
     let Some(user) = user else {
         // (as long as for a user that exists)
-        std::hint::black_box(derive(secret, "none"));
+        std::hint::black_box((derive(secret, "none"), derive_as_1_3(secret, "none")));
         return None;
     };
     if !right_password(&user, secret) || user["enabled"] == J::Bool(false) {
@@ -860,6 +860,7 @@ pub(crate) fn answer_privileges(srv: &Server, name: &str, roles: &[J], body: &J)
             .fold(0, usize::saturating_add)
     };
     let n = pairs("index", "names").saturating_add(pairs("application", "resources"));
+    let n = n.saturating_add(count("cluster"));
     if n > MAX_ASKED {
         return Err(EsError::illegal(format!(
             "too many privileges to check: [{n}], the limit is [{MAX_ASKED}]"
@@ -1047,8 +1048,10 @@ fn own_privileges(srv: &Server) -> EsResult<J> {
     let roles = sides.pop().unwrap_or_default();
     let all = |k: &str| -> Vec<J> {
         let mut out: Vec<J> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for v in roles.iter().filter_map(|r| r[k].as_array()).flatten() {
-            if !out.contains(v) {
+            crate::util::paced(1);
+            if seen.insert(v) {
                 out.push(v.clone());
             }
         }
@@ -1128,6 +1131,9 @@ pub(crate) fn put_user(srv: &Server, name: &str, body: &J) -> EsResult<J> {
         return Err(EsError::illegal(format!(
             "[{name}] is a user of the auth file: it is changed there"
         )));
+    }
+    if !o.contains_key("roles") {
+        return Err(validation("roles are missing"));
     }
     if let Some(k) = o.keys().find(|k| {
         !matches!(
@@ -1345,6 +1351,9 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
         ("PUT" | "POST", ["user", name]) => run(&|| put_user(srv, name, &body_json(req)?)),
         ("PUT" | "POST", ["user", name, "_password"]) => run(&|| set_password(srv, name, &body_json(req)?)),
         ("PUT" | "POST", ["user", name, what @ ("_enable" | "_disable")]) => run(&|| {
+            if srv.meta_doc(USERS, name).is_none() {
+                return Err(validation(&format!("only existing users can be {}d", &what[1..])));
+            }
             change(srv, name, |u| {
                 u["enabled"] = (*what == "_enable").into();
             })

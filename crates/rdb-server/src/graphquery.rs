@@ -554,11 +554,12 @@ impl ShardCtx<'_> {
         };
         // (Elasticsearch splits no text for a field with a normalizer)
         let split = split && root.normalizer.is_none();
-        if !split || !query.contains(char::is_whitespace) {
+        if !split || !query.contains(crate::folding::is_space) {
             return Ok(None);
         }
         let list: Vec<&str> = query
-            .split_whitespace()
+            .split(crate::folding::is_space)
+            .filter(|w| !w.is_empty())
             .take(crate::query::limits::MAX_CLAUSE_COUNT + 1)
             .collect();
         crate::query::limits::check_clauses(list.len())?;
@@ -597,20 +598,24 @@ impl ShardCtx<'_> {
                         boost: 1.0,
                     },
                 };
-                before.iter().map(whole).chain(std::iter::once(one(last))).collect()
+                let ended = query.ends_with(crate::folding::is_space);
+                let last = if ended { whole(last) } else { one(last) };
+                before.iter().map(whole).chain(std::iter::once(last)).collect()
             }
             _ => list.iter().map(|w| one(w)).collect(),
         };
         if words.is_empty() {
             return Ok(Some(Q::MatchNone));
         }
+        // (a query of one word is that word)
+        let msm = msm.clone().filter(|_| words.len() > 1);
         let (must, should) = if *and { (words, vec![]) } else { (vec![], words) };
         Ok(Some(Q::Bool {
             must,
             filter: vec![],
             should,
             must_not: vec![],
-            msm: msm.clone(),
+            msm,
             boost: *boost,
         }))
     }
@@ -776,12 +781,9 @@ mod tests {
     #[test]
     fn an_empty_graph_has_no_parts() {
         // (the way of the second token ends nowhere)
-        for g in [Graph::new(Vec::new()), Graph::new(toks("a:1:3"))] {
-            let _ = g.has_side_path(0);
-            if g.is_empty() {
-                assert!(g.parts().unwrap().is_empty());
-            }
-        }
+        let g = Graph::new(toks("a:1:2 b:1:3"));
+        assert!(g.is_empty() && !g.has_side_path(0));
+        assert!(g.parts().unwrap().is_empty());
     }
 
     #[test]

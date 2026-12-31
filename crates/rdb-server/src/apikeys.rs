@@ -1008,8 +1008,8 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
         return Err(together(&wrong));
     }
     let me = me(srv);
-    // (a key may always ask for itself)
-    let own = which.own(&me);
+    // (a key may always ask for itself, but not for the rights of its owner)
+    let own = which.own(&me) && !(me.key.is_some() && req.flag("with_limited_by"));
     if !own || me.key.is_none() {
         allowed(srv, "get", own)?;
     }
@@ -1328,7 +1328,7 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
 }
 
 fn query(srv: &Server, req: &Request) -> EsResult<J> {
-    let may = allowed(srv, "query", true)?;
+    let may = allowed(srv, "query", !(me(srv).key.is_some() && req.flag("with_limited_by")))?;
     let mut body = body_json(req)?;
     if body.is_null() {
         body = json!({});
@@ -1455,7 +1455,7 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
         ("PUT" | "POST", ["api_key"]) => run(create(srv, req)),
         ("GET", ["api_key"]) => get(srv, req).map(|(status, v)| Response::json(status, crate::util_fmt::to_vec(&v))),
         ("DELETE", ["api_key"]) => run(invalidate(srv, req)),
-        ("POST", ["api_key", "grant"]) => run(grant(srv, req)),
+        ("POST" | "PUT", ["api_key", "grant"]) => run(grant(srv, req)),
         ("POST", ["api_key", "clone"]) => run(clone(srv, req)),
         ("POST", ["api_key", "_bulk_update"]) => run(update_many(srv, req)),
         ("PUT", ["api_key", id]) => run(update_one(srv, req, id)),
@@ -1474,7 +1474,8 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
         (m, ["api_key", ..]) if is_path(&[&["_security"], rest].concat()) => {
             let allowed = match rest {
                 ["api_key"] => "GET, PUT, POST, DELETE",
-                ["api_key", "grant" | "clone" | "_bulk_update"] | ["api_key", _, _] => "POST",
+                ["api_key", "grant"] => "PUT, POST",
+                ["api_key", "clone" | "_bulk_update"] | ["api_key", _, _] => "POST",
                 _ => "PUT",
             };
             let why = format!(

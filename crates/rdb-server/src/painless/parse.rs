@@ -186,9 +186,12 @@ impl Parser {
     }
 
     fn past_generics(&self, mut i: usize) -> Option<usize> {
+        let most = i + 64;
         let mut depth = 0usize;
         loop {
             match self.t.get(i).map(|t| &t.t)? {
+                // (no type is so long: each argument would be read up to the end of the script)
+                _ if i > most => return None,
                 T::Op("<") => depth += 1,
                 T::Op(o @ (">" | ">>" | ">>>")) => depth = depth.saturating_sub(o.len()),
                 T::Id(_) | T::Type(_) | T::Op("," | "." | "?" | "[" | "]") => {}

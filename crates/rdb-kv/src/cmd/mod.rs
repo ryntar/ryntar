@@ -423,14 +423,14 @@ fn table() -> Vec<Spec> {
         spec!("pfmerge", -2, WD, 1, -1, 1, hl::pfmerge),
         spec!("pfdebug", 3, W, 2, 2, 1, hl::pfdebug),
         spec!("pfselftest", 1, R, 0, 0, 1, hl::pfselftest),
-        // geo (sorted sets); GEORADIUS may STORE into any key: every shard is held
+        // geo (sorted sets); the key after STORE of GEORADIUS is one of `Spec::keys`
         spec!("geoadd", -5, WD, 1, 1, 1, ge::geoadd),
         spec!("geohash", -2, R, 1, 1, 1, ge::geohash),
         spec!("geopos", -2, R, 1, 1, 1, ge::geopos),
         spec!("geodist", -4, R, 1, 1, 1, ge::geodist),
-        spec!("georadius", -6, WD | ALL, 1, 1, 1, ge::georadius),
+        spec!("georadius", -6, WD, 1, 1, 1, ge::georadius),
         spec!("georadius_ro", -6, R, 1, 1, 1, ge::georadius_ro),
-        spec!("georadiusbymember", -5, WD | ALL, 1, 1, 1, ge::georadiusbymember),
+        spec!("georadiusbymember", -5, WD, 1, 1, 1, ge::georadiusbymember),
         spec!("georadiusbymember_ro", -5, R, 1, 1, 1, ge::georadiusbymember_ro),
         spec!("geosearch", -7, R, 1, 1, 1, ge::geosearch),
         spec!("geosearchstore", -8, WD, 1, 2, 1, ge::geosearchstore),

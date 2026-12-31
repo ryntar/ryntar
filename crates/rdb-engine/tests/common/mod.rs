@@ -200,7 +200,7 @@ pub fn close(a: f64, b: f64) -> bool {
         return true;
     }
     a == b
-        || (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
+        || a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1e-300)
         || (a.abs() > 1e290 && b.abs() > 1e290 && (a / b - 1.0).abs() < 1e-9)
 }
 

@@ -397,8 +397,9 @@ pub fn zrangestore(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let mut out = Vec::new();
         for m in ms {
             if let Reply::Bulk(m) = m {
-                let s = c.zset_of(&a[2]).ok().flatten().and_then(|z| z.score(&m)).unwrap_or(0.0);
-                out.push((m, s));
+                let e = c.peek(&a[2]).map(|e| &*e.val);
+                let s = e.and_then(|v| if let Value::ZSet(z) = v { z.score(&m) } else { None });
+                out.push((m, s.unwrap_or(0.0)));
             }
         }
         out

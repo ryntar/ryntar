@@ -276,6 +276,8 @@ impl XDef {
     pub(super) fn format_field(&self) -> Option<&str> {
         match self {
             XDef::Stats(def) => def.format_field(),
+            XDef::RareTerms { field, .. } => Some(field),
+            XDef::SigTerms(def) => Some(&def.field),
             _ => None,
         }
     }
@@ -688,8 +690,9 @@ pub(super) fn parse(kind: &str, name: &str, v: &J, subs: &[AggDef]) -> EsResult<
                     },
                 }
             };
-            if !text && (v.get("filter_duplicate_text").is_some() || v.get("source_fields").is_some()) {
-                return Err(EsError::x_content(format!("[{kind}] unknown field [source_fields]")));
+            let given = |k: &&&str| !text && v.get(**k).is_some();
+            if let Some(key) = ["filter_duplicate_text", "source_fields"].iter().find(given) {
+                return Err(EsError::x_content(format!("[{kind}] unknown field [{key}]")));
             }
             if text && v.get("filter_duplicate_text").and_then(|x| x.as_bool()) == Some(true) {
                 return Err(EsError::unsupported(
@@ -1520,7 +1523,7 @@ fn metric_values(xp: &XPrep, row: u32) -> Vec<TmVal> {
                                 MvVals::K(_) => first,
                             };
                             // (Java's Math.round)
-                            TmVal::I((total as f64 / n + 0.5).floor() as i64)
+                            TmVal::I(crate::present::java_round(total as f64 / n) as i64)
                         }
                     }
                 }
@@ -1603,6 +1606,9 @@ impl DiverseQueue {
                 if let Some(k) = self.key_of.remove(&worst) {
                     if let Some(g) = self.by_key.get_mut(&k) {
                         g.pop_first();
+                        if g.is_empty() {
+                            self.by_key.remove(&k);
+                        }
                     }
                 }
             }

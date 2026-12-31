@@ -148,9 +148,9 @@ const UNITS: [(&str, i64); 17] = [
     ("DECADES", -120),
     ("CENTURIES", -1200),
     ("MILLENNIA", -12_000),
-    ("QUARTER_YEARS", -3),
     ("ERAS", 0),
     ("FOREVER", 0),
+    ("QUARTER_YEARS", -3),
 ];
 
 /// `ChronoUnit.toString`: `HalfDays`.
@@ -166,7 +166,7 @@ fn said_unit(name: &str) -> String {
 fn said_field(name: &str) -> String {
     match name {
         "WEEK_OF_WEEK_BASED_YEAR" => "WeekOfWeekBasedYear".into(),
-        n => said_unit(n),
+        n => said_unit(n).replace("Ampm", "AmPm"),
     }
 }
 
@@ -348,10 +348,11 @@ impl Wall {
 
     fn truncated(self, name: &str) -> EsResult<Wall> {
         let (len, part) = unit(name)?;
+        let why = "Unit is too large to be used for truncation";
         Ok(match (len, part) {
             (0, p) => Wall(self.0, self.1 - self.1 % p as u32),
             (l, _) if l > 0 && l <= DAY => Wall(self.day() * DAY + self.in_day() / l * l, 0),
-            _ => return Err(err("Unit is too large to be used for truncation")),
+            _ => return Err(thrown("unsupported_temporal_type_exception", why)),
         })
     }
 
@@ -792,7 +793,7 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
 
 /// A zone by its name, and whether that is an offset (`ZoneOffset`).
 pub fn zone(name: &str) -> EsResult<(Zone, bool)> {
-    let z = Zone::parse(name).or_else(|| Zone::written(name)).ok_or_else(|| {
+    let z = Zone::parse(name).ok_or_else(|| {
         match name.contains(|c: char| !c.is_ascii_alphanumeric() && !"/_+-:~.".contains(c)) {
             true => err(format!("Invalid ID for region-based ZoneId, invalid format: {name}")),
             false => thrown("zone_rules_exception", format!("Unknown time-zone ID: {name}")),
@@ -1435,7 +1436,8 @@ impl Time {
             }
             Time::YearMonth(m) => {
                 let date = date_text(days_from_civil(m.div_euclid(12), m.rem_euclid(12) + 1, 1));
-                date[..date.len() - 3].to_string()
+                // (only a `LocalDate` has a plus)
+                date[..date.len() - 3].trim_start_matches('+').to_string()
             }
             Time::Year(y) => y.to_string(),
             Time::Offset(s, _, o) => {
@@ -1528,8 +1530,10 @@ impl Time {
     /// Prints a point in time by a pattern.
     fn format(&self, pattern: Option<&str>) -> EsResult<V> {
         let Some(p) = pattern else {
+            let why = "Unsupported field: InstantSeconds";
             return Ok(V::str(match self {
-                Time::Zoned(s, n, ..) => Time::Instant(*s, *n).text(),
+                Time::Zoned(s, n, ..) | Time::Offset(s, n, _) => Time::Instant(*s, *n).text(),
+                t if t.millis().is_none() => return Err(thrown("unsupported_temporal_type_exception", why)),
                 t => t.text(),
             }));
         };
@@ -2042,7 +2046,7 @@ impl Time {
                 w.plus_months((n - now) * 3)
             }
             "WEEK_OF_WEEK_BASED_YEAR" | "ALIGNED_WEEK_OF_YEAR" | "ALIGNED_WEEK_OF_MONTH" => {
-                within(1, 53)?;
+                within(1, if f == "ALIGNED_WEEK_OF_MONTH" { 5 } else { 53 })?;
                 Ok(Wall(w.0 + (n - now) * 7 * DAY, w.1))
             }
             _ => Err(EsError::unsupported(format!("[with({f}, ..)] in a script"))),
@@ -2081,7 +2085,7 @@ impl Time {
                     "previousOrSame" => d - since(d),
                     "firstInMonth" => first + until(first),
                     "lastInMonth" => last - since(last),
-                    _ if *n >= 0 => first + until(first) + (n.max(&1) - 1) * 7,
+                    _ if *n >= 0 => first + until(first) + (*n - 1) * 7,
                     _ => last - since(last) + (n + 1) * 7,
                 })
             }
@@ -2250,6 +2254,8 @@ impl Time {
                 let _ = t;
                 Ok(Some(V::Time(match &**by {
                     Time::Span(s, n) => step(&step(self, *s, "SECONDS")?, *n as i64, "NANOS")?,
+                    // (whole years are added as years: `Year` has no months)
+                    Time::Period(y, 0, d) => step(&step(self, *y, "YEARS")?, *d, "DAYS")?,
                     Time::Period(y, m, d) => step(&step(self, y * 12 + m, "MONTHS")?, *d, "DAYS")?,
                     t => {
                         return Err(super::call::class_cast_name(
@@ -2346,8 +2352,8 @@ impl Time {
             (Time::Name(UNIT, u), _, _) => {
                 let long = |u: &str| UNITS.iter().position(|x| x.0 == u).unwrap_or(0);
                 match (name, a) {
-                    ("isDateBased", []) => Ok(Some(V::Bool(long(u) > 7))),
-                    ("isTimeBased", []) => Ok(Some(V::Bool(long(u) <= 7))),
+                    ("isDateBased", []) => Ok(Some(V::Bool(long(u) >= 7 && *u != "FOREVER"))),
+                    ("isTimeBased", []) => Ok(Some(V::Bool(long(u) < 7))),
                     ("isDurationEstimated", []) => Ok(Some(V::Bool(long(u) > 6))),
                     ("addTo", [V::Time(t), V::Int(n)]) => t.call("plus", &[V::Int(*n), V::Time(self.clone())]),
                     ("getDuration", []) => {

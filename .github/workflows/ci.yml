@@ -68,6 +68,8 @@ jobs:
       - run: cargo test --locked ${{ matrix.args }} --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: 1 # (the server crate takes gigabytes of memory in each of its forms)
+      - if: matrix.part == 'server'
+        run: cargo test --locked -j 1 -p rdb-server --doc
 
   check:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

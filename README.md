@@ -27,8 +27,10 @@ clients and queries and change only the address.
 ## Quick start
 
 ```bash
-docker run -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.5.2
+docker run --stop-timeout 130 -p 127.0.0.1:9200:9200 -v ryntar-data:/data ryntar/ryntar:1.5.2
 ```
+
+A stop waits up to 120 seconds for running requests; Docker alone kills the server after 10.
 
 Add a document and find it:
 

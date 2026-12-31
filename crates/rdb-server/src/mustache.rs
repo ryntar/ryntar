@@ -477,6 +477,9 @@ pub fn render_in(template: &str, mut scopes: Vec<&J>, escape: Escape, most: usiz
         escape,
     };
     run(&parts, &mut scopes, &mut out, &mut left)?;
+    if out.len() > most {
+        return Err(too_long());
+    }
     Ok(out)
 }
 

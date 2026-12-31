@@ -1650,12 +1650,12 @@ fn a_client_says_nothing_of_a_script_but_what_there_is_to_say() {
             ),
             (
                 "POST /m/_search",
-                agg(json!({"scripted_metric": {"map_script": sc("1"), "combine_script": "1", "reduce_script": "1"}}))
+                agg(json!({"scripted_metric": {"map_script": sc("state.x = 1"), "combine_script": "1", "reduce_script": "1"}}))
                     .to_string(),
             ),
             (
                 "POST /m/_search",
-                agg(json!({"scripted_metric": {"map_script": "1", "combine_script": "1", "reduce_script": sc("1")}}))
+                agg(json!({"scripted_metric": {"map_script": "state.x = 1", "combine_script": "1", "reduce_script": sc("1")}}))
                     .to_string(),
             ),
             (

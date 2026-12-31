@@ -118,7 +118,7 @@ pub fn run(srv: &crate::api::Server, body: &J) -> EsResult<crate::http::Response
     let score = match setup.get("query").filter(|q| !q.is_null()) {
         None => 0.0,
         Some(q) => match q.get("match_all") {
-            Some(m) => m["boost"].as_f64().unwrap_or(1.0),
+            Some(m) => m["boost"].as_f64().unwrap_or(1.0) as f32 as f64,
             None => return Err(EsError::unsupported("[_execute] with another query than [match_all]")),
         },
     };

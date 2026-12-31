@@ -1209,7 +1209,7 @@
    },
    "targets": [
     {
-     "expr": "max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}) / clamp_min(max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}) + max by (cache) (ryntar_cache_stat{namespace=~\"$namespace\",stat=\"misses\"}), 1)",
+     "expr": "sum by (cache) (rate(ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}[5m])) / clamp_min(sum by (cache) (rate(ryntar_cache_stat{namespace=~\"$namespace\",stat=\"hits\"}[5m])) + sum by (cache) (rate(ryntar_cache_stat{namespace=~\"$namespace\",stat=\"misses\"}[5m])), 1e-9)",
      "legendFormat": "{{cache}}",
      "refId": "A"
     }

@@ -1,5 +1,5 @@
 //! HyperLogLog: `PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, `PFSELFTEST`, in the string format of Redis
-//! (hyperloglog.c), so values move between the two with `DUMP`/`RESTORE` and `GET`/`SET`: a 16-byte header
+//! (hyperloglog.c), so values move between the two with `GET`/`SET`: a 16-byte header
 //! ("HYLL", encoding, 3 unused, cached count) and 16384 6-bit registers, sparse or dense.
 use crate::ctx::{note, Ctx};
 use crate::resp::Reply;

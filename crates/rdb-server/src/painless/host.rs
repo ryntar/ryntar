@@ -461,6 +461,7 @@ pub fn between(name: &str, a: &[f32], b: &[f32], bytes: bool) -> f64 {
         }
         "dotProduct" => pairs.fold(0f32, |s, (a, b)| s + a * b) as f64,
         "l1norm" | "l1Norm" => pairs.fold(0f64, |s, (a, b)| s + (a - b).abs() as f64),
+        "l2norm" | "l2Norm" if bytes => pairs.fold(0f64, |s, (a, b)| s + ((a - b) * (a - b)) as f64).sqrt(),
         "l2norm" | "l2Norm" => (pairs.fold(0f32, |s, (a, b)| s + (a - b) * (a - b)) as f64).sqrt(),
         "hamming" => pairs.map(|(a, b)| ((*a as i8) ^ (*b as i8)).count_ones()).sum::<u32>() as f64,
         _ => {

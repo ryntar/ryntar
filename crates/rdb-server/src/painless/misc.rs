@@ -359,6 +359,8 @@ impl Obj {
             Obj::Optional(_, None) => 0,
             Obj::Enum(_, n, _) => table::text_hash(n),
             Obj::Version(s) => table::text_hash(s),
+            Obj::Digits(n, m) => (*n as i32).wrapping_add(table::text_hash(MODES[*m as usize]).wrapping_mul(59)),
+            Obj::Address(a) => a.iter().fold(1i32, |h, b| h.wrapping_mul(31).wrapping_add(*b as i32)),
             o => (o as *const Obj as usize >> 4) as i32,
         }
     }
@@ -629,7 +631,7 @@ pub fn mode(v: Option<&V>) -> Option<u8> {
 pub fn whole_of(v: &V) -> EsResult<Whole> {
     match v {
         V::Obj(o) => match &*o.borrow() {
-            Obj::Whole(w) => Ok(w.clone()),
+            Obj::Whole(w) => work_checked(w.size() / PIECE).map(|()| w.clone()),
             _ => Err(call::class_cast(v, "java.math.BigInteger")),
         },
         V::Big(u) => Ok(Whole::from(*u)),
@@ -641,7 +643,7 @@ pub fn whole_of(v: &V) -> EsResult<Whole> {
 fn exact_of(v: &V) -> EsResult<Exact> {
     match v {
         V::Obj(o) => match &*o.borrow() {
-            Obj::Exact(e) => Ok(e.clone()),
+            Obj::Exact(e) => work_checked(e.n.size() / PIECE).map(|()| e.clone()),
             _ => Err(call::class_cast(v, "java.math.BigDecimal")),
         },
         V::Null => Err(thrown("null_pointer_exception", NO_REASON)),
@@ -804,7 +806,7 @@ pub fn on_whole(w: &Whole, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "shortValue" => V::I16(w.low() as i16),
         "byteValue" => V::I8(w.low() as i8),
         "doubleValue" => V::Num(w.double()),
-        "floatValue" => V::F32(w.double() as f32),
+        "floatValue" => V::F32(w.text(10).parse().unwrap_or(f32::NAN)),
         _ => return Ok(None),
     }))
 }
@@ -904,7 +906,7 @@ fn on_exact(e: &Exact, name: &str, a: &[V]) -> EsResult<Option<V>> {
         "shortValueExact" => V::I16(whole(i16::MIN as i64, i16::MAX as i64)? as i16),
         "byteValueExact" => V::I8(whole(i8::MIN as i64, i8::MAX as i64)? as i8),
         "doubleValue" => V::Num(e.double()),
-        "floatValue" => V::F32(e.double() as f32),
+        "floatValue" => V::F32(e.text(false).parse().unwrap_or(f32::NAN)),
         "intValue" => V::I32(low(e)? as i32),
         "longValue" => V::Int(low(e)?),
         "shortValue" => V::I16(low(e)? as i16),
@@ -1165,7 +1167,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                     false => to,
                 }
             };
-            work_checked(s.len() / PIECE)?;
+            let all = name == "countTokens";
+            let far = if all { s.len() } else { end(skip(*at)) };
+            work_checked((far - *at) / PIECE)?;
             return Ok(Some(match name {
                 "hasMoreTokens" | "hasMoreElements" => V::Bool(skip(*at) < s.len()),
                 "nextToken" | "nextElement" => {
@@ -1253,7 +1257,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             },
             _ => return Err(thrown("null_pointer_exception", NO_REASON)),
         },
-        (Obj::Joiner { .. }, "length") => V::I32(text::len(&o.text()?) as i32),
+        (Obj::Joiner { .. }, "length") => {
+            V::I32(text::len(&work_checked(o.size() / PIECE).and_then(|()| o.text())?) as i32)
+        }
         (Obj::Number(f, _), "format") => V::str(match &a[0] {
             V::Num(x) => f.f64(*x),
             V::F32(x) => f.f64(*x as f64),
@@ -1345,6 +1351,9 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
             V::Null => return flag(false),
             _ => {
                 let s = text::seq(a, 0)?;
+                if s.is_empty() {
+                    return flag(false);
+                }
                 match crate::ip::parse(&s) {
                     Some(at) => return flag(net.0 <= at && at <= net.1),
                     None => return Err(thrown("illegal_argument_exception", crate::ip::not_literal(&s))),
@@ -1437,6 +1446,9 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
             _ => Vec::new(),
         }
     };
+    if name.starts_with("previous") && a.first().and_then(num::int) == Some(-1) {
+        return Ok(Some(V::I32(-1)));
+    }
     if a.first().and_then(num::int).is_some_and(|i| i < 0) && name != "valueOf" {
         return Err(thrown(
             "index_out_of_bounds_exception",

@@ -71,7 +71,7 @@ as Redis replicas do. Clients connect to the primary; `INFO replication` and `RO
 one it is (`master_host`, `master_port`).
 
 A primary takes writes only while it holds a lease of the cluster's masters (5 seconds, renewed all the time): cut
-off from them, it answers writes with `NOREPLICAS Not enough good replicas to write.`. When the primary's node is gone,
+off from them, it answers writes with `CLUSTERDOWN this node has lost the masters of the cluster`. When the primary's node is gone,
 the cluster waits 9 seconds, so that no lease of it is left, and then makes the node with the most writes the primary;
 the others follow it. With `--kv-appendfsync always` a write is acknowledged once it is on
 the primary's disk and on one replica, so a kill of the primary loses nothing acknowledged
@@ -142,7 +142,8 @@ other user may take the keys that way.
 ## Users
 
 When the server has users (`RYNTAR_AUTH_FILE`, `RYNTAR_PASSWORD`), kv asks for them: `AUTH user password`, or
-`AUTH password` for the users `default` and then `elastic`. A user needs a role everywhere: roles on some indices alone
+`AUTH password` for the users `default` and then `elastic`. Users made through the API (`_security/user`) and API keys
+cannot log in to kv. A user needs a role everywhere: roles on some indices alone
 say nothing about keys, so such a user cannot log in to kv. Users with the role `read` or `monitor` may run only
 commands that do not write; `CONFIG SET`, `SAVE`, `BGREWRITEAOF`, `PUBLISH`, `CLIENT KILL`, `SCRIPT FLUSH`, `FUNCTION
 LOAD` and the like are writes in this sense (`NOPERM` otherwise), also inside scripts and transactions. `write` and
@@ -230,14 +231,16 @@ name, with the reasons: `crates/rdb-kv/tests/redis-suite/skip.txt`.
 ### Not supported
 
 - `MIGRATE`, `MONITOR`, `DEBUG`, `ACL`, `MODULE`.
+- Of the keyspace notifications the classes `m` (a key that is not there), `n` (a new key) and `d` (modules):
+  `notify-keyspace-events` takes the letters, but no such event is sent.
 - Replication to or from a Redis (`REPLICAOF`, `PSYNC`). Replication between ryntar nodes is described under
   "In a cluster".
 - In search: dialects other than 1 (the number is taken, `PARAMS` work), scorers other than TFIDF, languages other than
   English. `FT.CREATE` refuses `FILTER`, `TEMPORARY`, `LANGUAGE_FIELD` and `PAYLOAD_FIELD`; `FT.SEARCH` refuses
   `HIGHLIGHT`, `SUMMARIZE`, `GEOFILTER`, `SLOP`, `INORDER`, `EXPANDER`, `PAYLOAD`, `WITHPAYLOADS`, `WITHSORTKEYS` and
   `EXPLAINSCORE`. With several shards the `FT.*` commands, `SCAN` and `RANDOMKEY` need a connection to a node of a shard.
-- `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles: past 17 significant digits Redis (long double)
-  may answer with more digits.
+- `INCRBYFLOAT` and `HINCRBYFLOAT` compute with 64-bit doubles, Redis on x86-64 with 80-bit ones: `0.1` and `0.2` give
+  `0.30000000000000004` here and `0.3` there, and past 17 significant digits Redis may answer with more digits.
 - A `BYLEX` range over members of different scores: undefined in Redis, and the results differ.
 
 ## What only ryntar has

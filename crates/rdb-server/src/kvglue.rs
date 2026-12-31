@@ -43,7 +43,7 @@ pub fn carve_memory(cfg: &mut Config) -> Result<(), Error> {
         return Ok(());
     };
     SHARED.store(0, Ordering::Relaxed);
-    if kv + (64 << 20) > full {
+    if kv.saturating_add(64 << 20) > full {
         return Err(Error::Config(format!(
             "kv maxmemory ({kv} bytes) leaves less than 64MB of memory_limit ({full} bytes)"
         )));
@@ -735,12 +735,14 @@ fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
             &[("scroll", "5m")],
             serde_json::to_vec(&first).unwrap_or_default(),
         );
+        let mut last = J::Null;
         loop {
             if st >= 300 {
                 // (no such index: nothing was indexed yet)
-                whole &= st == 404;
+                whole &= v["error"]["type"] == "index_not_found_exception";
                 break;
             }
+            last = v["_scroll_id"].clone();
             whole &= v["_shards"]["failed"].as_u64().unwrap_or(0) == 0;
             let hits = v["hits"]["hits"].as_array().cloned().unwrap_or_default();
             if hits.is_empty() || over() {
@@ -770,7 +772,7 @@ fn stale_docs(core: &Core, kv: &rdb_kv::Kv, over: &dyn Fn() -> bool, each: &mut 
                 serde_json::to_vec(&next).unwrap_or_default(),
             );
         }
-        if let Some(id) = v["_scroll_id"].as_str() {
+        if let Some(id) = last.as_str() {
             let b = serde_json::to_vec(&json!({ "scroll_id": id })).unwrap_or_default();
             ask(core, "DELETE", "/_search/scroll", &[], b);
         }
@@ -3020,6 +3022,8 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     }
     // (with shards the cluster keeps the declarations, whatever node is asked)
     let node = core.api().node.get().filter(|n| layout(&n.sm.get()).0 > 1);
+    // (a longer path is none of these: 405)
+    let node = node.filter(|_| parts.len() <= 3);
     if let (Some(node), ["_kv", what @ ("_index" | "_sink"), ..]) = (node, parts.as_slice()) {
         return Some(
             shared_api(node, m, what, parts.get(2).copied(), req).unwrap_or_else(|e| err(e.status, &e.typ, e.reason)),
@@ -3262,9 +3266,9 @@ pub fn http(core: &Arc<Core>, req: &Request, role: Role) -> Option<Response> {
     })
 }
 
-/// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: more shards.
+/// `GET /_kv/_shards`: the shards of kv, their nodes and slots; `PUT /_kv/_shards {"count": N}`: another number.
 /// New shards take nodes that join (or are without a shard) and then slots, a range at a time, until the
-/// slots are split evenly; fewer shards than now are refused.
+/// slots are split evenly; with fewer shards than now the slots move to those that stay, and the others go.
 fn shards_api(core: &Arc<Core>, body: Option<&[u8]>) -> Response {
     let Some(node) = core.api().node.get().cloned() else {
         return err(

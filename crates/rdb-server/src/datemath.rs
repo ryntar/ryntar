@@ -202,7 +202,8 @@ impl Unit {
     fn round(self, local: i64, up: bool) -> i64 {
         let start = self.floor(local);
         if up {
-            self.add(start, 1).unwrap_or(start) - 1
+            // (at the end of the time there is no later unit)
+            self.add(start, 1).map_or(local, |t| t - 1)
         } else {
             start
         }
@@ -771,8 +772,10 @@ pub fn format_date(format: Option<&str>, utc: i64, zone: &crate::tz::Zone) -> St
 pub fn mentions_now(body: &str) -> bool {
     let b = body.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (a line break or a tab is a letter after a backslash in JSON)
+    let escaped = |i: usize| i > 1 && b[i - 2] == b'\\' && matches!(b[i - 1], b'n' | b't' | b'r');
     body.match_indices("now")
-        .any(|(i, _)| (i == 0 || !word(b[i - 1])) && b.get(i + 3).is_none_or(|c| !word(*c)))
+        .any(|(i, _)| (i == 0 || !word(b[i - 1]) || escaped(i)) && b.get(i + 3).is_none_or(|c| !word(*c)))
 }
 
 /// Whether the answer to the request may be another each time: a script in it may ask for chance or for the time, by

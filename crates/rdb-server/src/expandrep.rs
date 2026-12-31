@@ -23,10 +23,10 @@ pub(crate) fn range(text: &str) -> EsResult<Option<(u32, u32)>> {
         ))
     };
     let (min, max) = text.split_once('-').ok_or_else(bad)?;
-    let min: u32 = min.parse().map_err(|_| bad())?;
+    let min = min.parse::<u32>().ok().filter(|n| *n >> 31 == 0).ok_or_else(bad)?;
     let max: u32 = match max {
         "all" => u32::MAX,
-        n => n.parse().map_err(|_| bad())?,
+        n => n.parse::<u32>().ok().filter(|n| *n >> 31 == 0).ok_or_else(bad)?,
     };
     if min > max {
         return Err(EsError::illegal(format!(
@@ -56,11 +56,12 @@ pub(crate) fn adjust(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> {
             by_number.entry(r).or_default().push(i.clone());
         }
     }
+    let mut done = Ok(());
     for (r, list) in &by_number {
         let v: J = json!({ "index.number_of_replicas": r });
-        srv.update_all_settings_shared(list, &v)?;
+        done = done.and(srv.update_all_settings_shared(list, &v));
     }
-    Ok(())
+    done
 }
 
 #[cfg(test)]

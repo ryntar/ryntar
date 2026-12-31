@@ -24,6 +24,7 @@ pub fn redact(
 ) -> EsResult<Option<String>> {
     let mut parts: Vec<Part> = Vec::new();
     for (of, g) in patterns.iter().enumerate() {
+        on_time()?;
         g.each(text, |start, end| {
             on_time()?;
             // (an empty match may be found twice)
@@ -42,12 +43,13 @@ pub fn redact(
     }
     // (stable: of two that begin together the one of the earlier pattern is first)
     parts.sort_by_key(|p| p.start);
+    let found: std::collections::HashSet<usize> = parts.iter().map(|p| p.of).collect();
     let names: Vec<String> = patterns
         .iter()
         .enumerate()
         .map(|(i, g)| match g.first_name() {
+            _ if !found.contains(&i) => Ok(String::new()),
             Some(n) => Ok(format!("{prefix}{n}{suffix}")),
-            None if parts.iter().all(|p| p.of != i) => Ok(String::new()),
             None => Err(EsError::illegal(
                 "a pattern to redact needs a name for what it finds, as in %{IP:CLIENT}",
             )),

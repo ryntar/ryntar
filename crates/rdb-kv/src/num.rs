@@ -35,6 +35,11 @@ pub fn reads_records(yes: bool) {
     RECORDS.with(|r| r.set(yes));
 }
 
+/// See [`reads_records`]: what an earlier version read must be read again.
+pub fn of_record() -> bool {
+    RECORDS.with(|r| r.get())
+}
+
 /// A double as Redis accepts it: what `strtod` reads, whole, without spaces; NaN is refused.
 pub fn parse_f64(b: &[u8]) -> Option<f64> {
     let s = std::str::from_utf8(b).ok()?;

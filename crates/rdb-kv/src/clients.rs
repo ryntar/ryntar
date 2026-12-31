@@ -221,7 +221,9 @@ impl Ctl {
             return false;
         }
         if end <= crate::now_ms() {
-            self.unpause();
+            let _ = self
+                .pause_end
+                .compare_exchange(end, 0, Ordering::Relaxed, Ordering::Relaxed);
             return false;
         }
         self.pause_all.load(Ordering::Relaxed) || may_write
@@ -293,7 +295,8 @@ impl Ctl {
         // (what it has, and what it is still to be told, stays)
         *mine = Track {
             prefixes: std::mem::take(&mut mine.prefixes),
-            busy: mine.busy,
+            // (a command of the client runs: what it is told waits for the reply, see `told`)
+            busy: true,
             later: std::mem::take(&mut mine.later),
             ..t
         };

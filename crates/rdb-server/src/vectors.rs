@@ -1236,12 +1236,7 @@ fn vector_json(col: &VecCol, ord: usize) -> J {
 
 /// `_source` of a row with the vectors [`stored_sources`] left out put back; `None` — it has none left out.
 pub fn restore_source(seg: &crate::index::Seg, row: u32, raw: &[u8]) -> EsResult<Option<Vec<u8>>> {
-    let find = |from: usize| {
-        raw.get(from..)?
-            .windows(SRC_MARK.len())
-            .position(|w| w == SRC_MARK)
-            .map(|p| p + from)
-    };
+    let find = |from: usize| memchr::memmem::find(raw.get(from..)?, SRC_MARK).map(|p| p + from);
     let Some(mut at) = find(0) else { return Ok(None) };
     let mut out = Vec::with_capacity(raw.len() + 2048);
     let mut last = 0;
@@ -2312,7 +2307,12 @@ fn quant_scale(floats: &[f32], width: usize) -> f32 {
         return 1.0;
     }
     let at = (((1.0 - 1.0 / (width as f64 + 1.0)) * mags.len() as f64) as usize).min(mags.len() - 1);
-    let (_, bound, _) = mags.select_nth_unstable_by(at, |a, b| a.total_cmp(b));
+    let (_, bound, above) = mags.select_nth_unstable_by(at, |a, b| a.total_cmp(b));
+    // (when nearly all elements are zeros the greatest one is the bound)
+    let bound = above
+        .iter()
+        .filter(|_| *bound == 0.0)
+        .fold(&*bound, |a, b| if b > a { b } else { a });
     if *bound > 0.0 {
         127.0 / *bound
     } else {
@@ -3281,7 +3281,8 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
                     // (a negative boost of a section is found when the section runs)
                     .filter(|b| top || *b >= 0.0)
                     .ok_or_else(|| EsError::x_content("[knn] failed to parse field [boost]"))?
-                    as f32
+                    as f32;
+                crate::query::valid_boost(q.boost.abs(), "knn")?;
             }
             "_name" => name = x.as_str().map(String::from),
             // every vector is scored exactly: there is nothing to score again

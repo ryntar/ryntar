@@ -433,8 +433,9 @@ fn check_names(args: &[String]) -> Result<(), String> {
 
 fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
     debug_assert!(FLAGS.iter().any(|f| f.0 == name), "{name} is not in FLAGS");
-    let mut i = 0;
-    while i < rest.len() {
+    let mut i = rest.len();
+    while i > 0 {
+        i -= 1;
         if let Some(v) = rest[i].strip_prefix(&format!("--{name}=")) {
             return v.to_string();
         }
@@ -443,7 +444,6 @@ fn flag(rest: &[String], name: &str, env: &str, default: &str) -> String {
                 return v.clone();
             }
         }
-        i += 1;
     }
     std::env::var(env).unwrap_or_else(|_| default.to_string())
 }

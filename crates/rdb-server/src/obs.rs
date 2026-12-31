@@ -240,6 +240,8 @@ pub fn disk_used() -> Option<u64> {
             return Some(v);
         }
     }
+    *l = l.map(|(_, v)| (Instant::now(), v));
+    drop(l); // (the others get the old value while the directory is walked)
     fn walk(p: &std::path::Path) -> u64 {
         let Ok(rd) = std::fs::read_dir(p) else { return 0 };
         rd.flatten()
@@ -252,7 +254,7 @@ pub fn disk_used() -> Option<u64> {
     }
     let dir = DATA_DIR.lock().ok()?.clone()?;
     let v = walk(&dir);
-    *l = Some((Instant::now(), v));
+    *DISK_USED.lock().ok()? = Some((Instant::now(), v));
     Some(v)
 }
 
@@ -337,7 +339,9 @@ pub fn slowlog(
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
         return;
     }
-    rdb_common::metrics::METRICS.slow_queries_total.inc();
+    if is_query(path.split('?').next().unwrap_or(path)) {
+        rdb_common::metrics::METRICS.slow_queries_total.inc();
+    }
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
     // (only what a search asks for: other bodies are documents, credentials or the forms of the program around)
     const SEARCH: [&str; 15] = [
@@ -357,7 +361,8 @@ pub fn slowlog(
         "_update_by_query",
         "_knn_search",
     ];
-    let shown = endpoint != "app" && path.split(['/', '?']).any(|p| SEARCH.contains(&p));
+    let first = path.split(['/', '?']).find(|p| p.starts_with('_') && *p != "_all");
+    let shown = endpoint != "app" && first.is_some_and(|p| SEARCH.contains(&p));
     let body = if shown { body } else { &[][..] };
     let src = String::from_utf8_lossy(&body[..body.len().min(4096)]).to_string();
     let stages: Vec<J> = trace
@@ -605,7 +610,8 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
 fn is_traceparent(p: &[&str]) -> bool {
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     let id = |s: &str, n: usize| hex(s, n) && s.bytes().any(|c| c != b'0');
-    p.len() == 4 && hex(p[0], 2) && p[0] != "ff" && id(p[1], 32) && id(p[2], 16) && hex(p[3], 2)
+    let parts = p.len() == 4 || p.len() > 4 && p[0] != "00";
+    parts && hex(p[0], 2) && p[0] != "ff" && id(p[1], 32) && id(p[2], 16) && hex(p[3], 2)
 }
 
 /// Whether one more trace a client asks for (the sampled flag of its `traceparent`) is taken: a few hundred a second, so

@@ -112,7 +112,9 @@ fn fail(e: Error) -> ! {
 fn main() {
     tune_huge_pages();
     tune_allocator();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args_os().skip(1).map(std::ffi::OsString::into_string);
+    let args: Result<Vec<String>, _> = args.collect();
+    let args = args.unwrap_or_else(|a| fail(Error::Config(format!("the argument {a:?} is not UTF-8"))));
     if args.first().is_some_and(|a| a == rdb_server::READ_FILE) {
         std::process::exit(rdb_server::read_file());
     }

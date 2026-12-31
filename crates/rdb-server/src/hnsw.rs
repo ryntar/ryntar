@@ -15,7 +15,7 @@
 //! while collecting results (non-matching nodes are still traversed); a visit limit lets the caller fall back
 //! to an exact scan when the filter is so selective that the beam would wander.
 //!
-//! File form (inside `{base}.vgr`, see `vectors.rs`): the entry point, the number of levels, then per level
+//! File form (inside `{base}.vgr`, see `vectors.rs`): the number of nodes, the entry point, that of levels, then per level
 //! (level 0 first) — for the upper levels the count and the nodes (delta varints) — and per node its degree
 //! and its sorted neighbours (delta varints).
 
@@ -158,10 +158,6 @@ impl Floor {
     }
 }
 
-/// The beam search of one level. `entry` — starting nodes (scored); `accept` — nodes that may be results;
-/// `limit` — the most nodes to score. Returns the best `ef` accepted nodes, best first, or `None` when the limit
-/// was reached.
-#[allow(clippy::too_many_arguments)]
 /// Where [`search_level`] finds the neighbours of a node: the level of a built graph (read in place), or a
 /// function that copies them out (a graph under construction, whose lists are behind locks).
 enum Nbrs<'a> {
@@ -169,6 +165,8 @@ enum Nbrs<'a> {
     Copy(&'a mut dyn FnMut(u32, &mut Vec<u32>)),
 }
 
+/// The beam search of one level from the scored nodes `entry`: the best `ef` nodes that `accept` lets in, best first;
+/// `None` when `limit` nodes were scored before the end.
 #[allow(clippy::too_many_arguments)]
 fn search_level(
     sim: &dyn Fn(u32) -> f32,
@@ -872,9 +870,9 @@ impl Graph {
     pub fn decode(b: &[u8]) -> Option<Graph> {
         let mut at = 0usize;
         let n = get_var(b, &mut at)? as usize;
-        let entry = get_var(b, &mut at)? as u32;
+        let entry = u32::try_from(get_var(b, &mut at)?).ok()?;
         let count = get_var(b, &mut at)? as usize;
-        if count > 64 || (n > 0 && entry as usize >= n) {
+        if count > 64 || n > b.len() || (n > 0 && entry as usize >= n) {
             return None;
         }
         let mut levels = Vec::with_capacity(count);
@@ -939,7 +937,7 @@ fn get_sorted(b: &[u8], at: &mut usize, len: usize, n: usize) -> Option<Vec<u32>
     let mut out = Vec::with_capacity(len);
     let mut prev = 0u64;
     for _ in 0..len {
-        prev += get_var(b, at)?;
+        prev = prev.checked_add(get_var(b, at)?)?;
         if prev >= n as u64 {
             return None;
         }
@@ -1016,6 +1014,7 @@ mod tests {
         let found = g
             .search(&sim, &|_| {}, 5, Some(&even), usize::MAX, None, &mut scored)
             .unwrap();
+        assert_eq!(found.len(), 5);
         assert!(found.iter().all(|s| s.node % 2 == 0));
         assert!(g.search(&sim, &|_| {}, 5, None, 3, None, &mut scored).is_none());
         assert!(Graph::decode(&bytes[..bytes.len() - 1]).is_none());
@@ -1035,6 +1034,7 @@ mod tests {
         let find = |ef: usize, accept: Option<&dyn Fn(u32) -> bool>| {
             g.search(&sim, &|_| {}, ef, accept, usize::MAX, None, &mut 0).unwrap()
         };
+        assert_eq!(find(1000, None).len(), 1000);
         assert!(find(1000, None).iter().all(|s| s.score == 0.0));
         assert_eq!(find(10, Some(&|x| x % 3 == 0 && x > 5900)).len(), 10);
         // (and the lists stay as short as they were)

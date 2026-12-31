@@ -594,8 +594,8 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         return Err(EsError::unsupported("[runtime_mappings] of a _field_caps request"));
     }
     let patterns: Vec<String> = match (req.param("fields"), body.get("fields")) {
-        (Some(f), _) => f.split(',').map(String::from).collect(),
-        (None, Some(J::Array(a))) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        (Some(f), _) if !f.is_empty() => f.split(',').map(String::from).collect(),
+        (None, Some(J::Array(a))) if !a.is_empty() => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         (None, Some(J::String(s))) => s.split(',').map(String::from).collect(),
         _ => {
             return Err(EsError::new(
@@ -1209,6 +1209,7 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
     }
     let t0 = std::time::Instant::now();
     let body = body_json(req)?;
+    let id = id.or_else(|| body.get("_id").and_then(J::as_str));
     for (k, v) in body.as_object().into_iter().flatten() {
         let bad = |why: String| {
             let why = format!("failed to parse term vectors request. {why}");
@@ -1217,8 +1218,8 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
         match k.as_str() {
             "fields" if !v.is_array() => return bad("field [fields] must be an array".into()),
             "fields" | "doc" | "routing" | "offsets" | "positions" | "payloads" | "term_statistics"
-            | "field_statistics" | "_index" | "_id" | "dfs" => {}
-            "filter" | "per_field_analyzer" | "version" | "version_type" => {
+            | "field_statistics" | "_index" | "_id" => {}
+            "filter" | "dfs" | "per_field_analyzer" | "version" | "version_type" => {
                 return Err(EsError::unsupported(format!("[{k}] of _termvectors")))
             }
             _ => return bad(format!("unknown field [{k}]")),
@@ -1369,8 +1370,9 @@ pub fn termvectors(srv: &Server, req: &Request, index: &str, id: Option<&str>) -
             for tok in analyzer.analyze(&text) {
                 crate::memgov::check_search("_termvectors")?;
                 let utf16 = |byte: usize| prefix.get(byte).copied().unwrap_or(units);
+                let at = pos_base.checked_add(tok.pos);
                 terms.entry(tok.term.clone()).or_default().push((
-                    pos_base + tok.pos,
+                    at.ok_or_else(|| EsError::illegal("position overflowed Integer.MAX_VALUE"))?,
                     off_base + utf16(tok.start as usize),
                     off_base + utf16(tok.end as usize),
                 ));

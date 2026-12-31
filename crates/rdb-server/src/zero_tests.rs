@@ -120,7 +120,7 @@ fn answers(s: &Server, index: &str) -> Vec<String> {
         .collect()
 }
 
-/// The documents; `zero` is what stands for the zero in question. `only`: nothing but zeros in `x`.
+/// The documents; `zero` is what stands for the zero in question. The field `x` has nothing but zeros.
 fn bulk(from: u32, zero: &str) -> String {
     let z = zero;
     let mut out = String::new();

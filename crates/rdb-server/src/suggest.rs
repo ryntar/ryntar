@@ -579,8 +579,10 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
                     Ok(())
                 })?;
             }
+            // (Lucene asks for more documents than a number, and for no fewer than a share)
+            let least = threshold(min_df).trunc() + f64::from(min_df >= 1.0);
             for (cand, (freq, ed)) in cands {
-                if (freq as f64) < threshold(min_df) || (mode == "popular" && freq <= own) {
+                if (freq as f64) < least || (mode == "popular" && freq <= own) {
                     continue;
                 }
                 let score = 1.0 - ed as f32 / cand.chars().count().min(word.len()) as f32;

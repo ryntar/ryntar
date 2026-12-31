@@ -535,6 +535,7 @@ pub fn check(kind: &str, cfg: &J) -> EsResult<()> {
         "set" | "append" => &["field", "value"],
         "remove" => &["field"],
         "rename" | "enrich" => &["field", "target_field"],
+        "network_direction" => &["internal_networks"],
         "fail" => &["message"],
         "pipeline" => &["name"],
         "date" => &["timezone", "locale"],

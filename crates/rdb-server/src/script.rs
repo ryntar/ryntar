@@ -318,6 +318,8 @@ fn lex(s: &str) -> EsResult<(Vec<T>, Vec<bool>, Vec<usize>, bool)> {
             while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
                 i += 1;
             }
+            // (a cast to it rounds, which the columns do not)
+            typed |= c[st..i] == ['f', 'l', 'o', 'a', 't'];
             out.push(T::Id(c[st..i].iter().collect()));
         } else {
             let two: String = c[i..(i + 2).min(c.len())].iter().collect();
@@ -898,6 +900,8 @@ impl Doubles {
     pub fn of(v: &J) -> EsResult<Doubles> {
         let src = v.as_str().or_else(|| v.get("source").or(v.get("inline"))?.as_str());
         let always = v.get("lang").and_then(|x| x.as_str()) == Some("expression");
+        // (all of an expression is doubles: it is not read again for each hit)
+        let src = if always { Some("0") } else { src };
         let params = v.get("params").and_then(|p| p.as_object()).into_iter().flatten();
         Ok(Doubles {
             e: expression_of(src.unwrap_or_default(), always, Marks::Doubles)?,
@@ -1943,6 +1947,7 @@ fn larger(a: f64, b: f64) -> f64 {
 }
 
 fn vec_ev(f: &F, rows: &[u32], score: &[f64], ok: &mut [bool]) -> Vec<f64> {
+    crate::util::paced(rows.len());
     match f {
         F::Vec(v) => v.many(rows, ok),
         F::C(x) => vec![*x; rows.len()],
@@ -2198,15 +2203,15 @@ fn ev(e: &E, p: &HashMap<String, Val>, doc: &dyn DocView) -> EsResult<Val> {
             let a: Vec<f64> = args.iter().map(|x| num(&ev(x, p, doc)?)).collect::<EsResult<_>>()?;
             let g = |i: usize| a.get(i).copied().unwrap_or(f64::NAN);
             Val::Num(match f.as_str() {
-                "max" => rdb_common::float::higher(g(0), g(1)),
-                "min" => rdb_common::float::lower(g(0), g(1)),
+                "max" => larger(g(0), g(1)),
+                "min" => -larger(-g(0), -g(1)),
                 "abs" => g(0).abs(),
                 "sqrt" => g(0).sqrt(),
                 "log" => g(0).ln(),
                 "log10" => g(0).log10(),
                 "exp" => g(0).exp(),
                 "pow" => g(0).powf(g(1)),
-                "round" => (g(0) + 0.5).floor(),
+                "round" => crate::present::java_round(g(0)),
                 "floor" => g(0).floor(),
                 "ceil" => g(0).ceil(),
                 "__double" | MILLIS => g(0),

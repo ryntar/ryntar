@@ -59,13 +59,14 @@ pub fn column(ctx: &ShardCtx<'_>, st: &SegState, f: &FieldDef) -> EsResult<Colum
         let terms = tf.terms()?;
         let rows = st.seg.rows as usize;
         crate::memgov::check_room(
-            rows * 12 + crate::multiterm::SortedTerms::len(&*terms) * 48,
+            rows * 20 + terms.iter().map(|t| t.len() + 48).sum::<usize>(),
             "<fielddata>",
         )?;
         // the terms in their order, so the numbers of a row ascend: counted first, then written
         let each = |take: &mut dyn FnMut(usize, u32)| -> EsResult<()> {
             for (i, t) in terms.iter().enumerate() {
                 let Some(ti) = tf.term_info(t)? else { continue };
+                crate::util::paced(1 + ti.df as usize);
                 let mut c = tf.postings(&ti)?;
                 while c.doc() != crate::textfmt::NO_MORE {
                     take(c.doc() as usize, i as u32);

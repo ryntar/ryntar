@@ -367,6 +367,9 @@ fn analyze_range(
             let mut last = 0u32;
             let mut prev_pos: Option<u32> = None;
             for_each_term(an, shingle, v, &mut |term: &str, pos: u32| {
+                if failed.is_some() {
+                    return;
+                }
                 // overlapping tokens (same position) do not count towards length (discountOverlaps)
                 let longer = prev_pos != Some(pos);
                 prev_pos = Some(pos);

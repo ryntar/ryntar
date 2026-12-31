@@ -416,7 +416,9 @@ pub(crate) fn delete(srv: &Server, app: &str, names: &str) -> EsResult<(u16, J)>
     change(srv, app, |doc| {
         found.clear();
         for n in names.split(',') {
-            found.insert(n.into(), json!({"found": doc.shift_remove(n).is_some()}));
+            // (a name may be there twice)
+            let gone = || json!({"found": doc.shift_remove(n).is_some()});
+            found.entry(n).or_insert_with(gone);
         }
     })?;
     let any = found.values().any(|f| f["found"] == J::Bool(true));

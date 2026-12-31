@@ -330,7 +330,9 @@ impl Mlt {
             let names = fields.as_ref().or(self.names.as_ref().filter(|_| id.is_some()));
             for f in &every {
                 crate::util::in_time();
-                if names.is_some_and(|n| !n.iter().any(|n| crate::util::named(n, &f.path))) {
+                // (an alias has no words of its own: it counts only when it is named)
+                let other = |n: &Vec<String>| !n.iter().any(|n| crate::util::named(n, &f.path));
+                if names.map_or(f.alias_of.is_some(), other) {
                     continue;
                 }
                 let path = if f.source_path.is_empty() {

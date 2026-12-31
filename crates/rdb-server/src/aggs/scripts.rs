@@ -331,7 +331,8 @@ fn source(
 
 impl Script {
     fn source_text(&self) -> &str {
-        self.def["source"].as_str().unwrap_or_default()
+        let text = self.def["source"].as_str().or(self.def["inline"].as_str());
+        text.unwrap_or_default()
     }
 
     fn lang(&self) -> &str {

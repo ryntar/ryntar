@@ -48,7 +48,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data", "--roles", "master",
-                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%"]
+                 "--advertise", "$(POD_NAME).{{ .Release.Name }}-master.{{ .Release.Namespace }}.svc:9200", "--memory-limit", "60%", "--drain-timeout-s", "15"]
           env:
 {{ include "ryntar.env" . | indent 12 }}
           ports: [{name: http, containerPort: 9200}]
@@ -59,6 +59,7 @@ spec:
           livenessProbe:
             httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
             periodSeconds: 10
+            timeoutSeconds: 3
           readinessProbe:
             # ready once it follows a leader and has all that was decided: a rolling update stops the next master then
             httpGet: {path: /_health/ready, port: http{{ include "ryntar.probeScheme" . }}}
@@ -74,6 +75,7 @@ spec:
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.master.persistence.size }}}}}
+{{- if ge (int .Values.master.replicas) 3 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -82,3 +84,4 @@ spec:
   # Raft quorum: only a minority may be unavailable
   minAvailable: {{ add1 (div (int .Values.master.replicas) 2) }}
   selector: {matchLabels: {app: ryntar, role: master}}
+{{- end }}
