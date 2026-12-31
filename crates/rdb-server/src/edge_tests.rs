@@ -1189,6 +1189,15 @@ fn a_map_replaces_the_value_of_a_key() {
         json!({"script": {"source": src}}),
     );
     assert_eq!(v["result"], "[1, null, true, 5, 1]");
+    // (those that are gone again do not count)
+    let src =
+        "int n = 0; for (int i = 0; i < 200000; i++) { Map m = ['a': ['b': i], 'c': ['d': i]]; n += m.size() } return n";
+    let v = good(
+        &s,
+        "POST /_scripts/painless/_execute",
+        json!({"script": {"source": src}}),
+    );
+    assert_eq!(v["result"], "400000");
     // containers without an entry count too
     let src = "def l = []; for (int i = 0; i < 100000000; i++) { l.add(new ArrayList()) } return 1";
     let v = bad(
@@ -1299,6 +1308,7 @@ fn a_transform_looks_at_all_names() {
 /// An index of a data stream whose own lifecycle goes first was rolled over and deleted by its old policy too.
 #[test]
 fn one_lifecycle_manages_an_index() {
+    crate::ilmrun::RUNNER.store(true, std::sync::atomic::Ordering::Relaxed);
     let s = server();
     good(
         &s,

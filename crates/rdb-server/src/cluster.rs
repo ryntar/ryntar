@@ -3376,9 +3376,13 @@ const CLOSING: u64 = 4;
 
 /// Whether the index is closed.
 fn is_closed(im: &IndexMeta) -> bool {
+    setting_of(im, crate::mapping::CLOSED) == Some(J::Bool(true))
+}
+
+/// A setting of the index as the state has it.
+fn setting_of(im: &IndexMeta, key: &str) -> Option<J> {
     let mut all = im.settings_updates.iter().rev().chain([&im.body["settings"]]);
-    let told = all.find_map(|u| names_of(u).remove(crate::mapping::CLOSED));
-    told == Some(J::Bool(true))
+    all.find_map(|u| names_of(u).remove(key))
 }
 
 /// Whether a master is away, and the least form of all of them. One that is away is taken for one of form 1 at most
@@ -5253,9 +5257,16 @@ pub(crate) fn delete_index(n: &Node, expr: &str) -> EsResult<Response> {
         let names = expr.split(',').map(str::trim);
         let names = names.filter(|p| !cat.indices.contains_key(*p) && !cat.aliases.contains_key(*p));
         names
-            .filter_map(|p| Some((p.to_string(), state.indices.get(p)?.uuid.clone())))
-            .collect()
+            .filter_map(|p| Some((p, state.indices.get(p)?)))
+            .map(|(p, im)| {
+                let set = |key: &str| setting_of(im, key).is_some_and(|v| v == true || v == "true");
+                Index::check_blocks_of(p, &Index::KEEP, set)?;
+                Ok((p.to_string(), im.uuid.clone()))
+            })
+            .collect::<EsResult<_>>()?
     };
+    let ids: Vec<_> = unmade.iter().map(|(n, u)| (n.as_str(), u.as_str())).collect();
+    crate::snapshot::check_none_in_snapshot(&n.server, &ids)?;
     let rest: Vec<&str> = expr
         .split(',')
         .filter(|p| !unmade.iter().any(|(u, _)| u == p.trim()))

@@ -531,8 +531,8 @@ fn inner_options(o: &Map<String, J>, typ: &str) -> EsResult<Option<(String, Map<
     Ok(Some((name, opts)))
 }
 
-/// So many searches the inner hits of one request may take: with joins in joins each level has them for every hit of the
-/// one above.
+/// So many searches the inner hits within the inner hits of one request may take: each level has them for every hit of the
+/// one above. (Those of the first level are as many as the hits asked for.)
 const MAX_INNER_SEARCHES: usize = 10_000;
 
 thread_local! {
@@ -543,6 +543,9 @@ thread_local! {
 /// Counts one search more for the inner hits of the request under way.
 fn one_more() -> EsResult<()> {
     let (deep, n) = SEARCHES.get();
+    if deep <= 1 {
+        return Ok(());
+    }
     SEARCHES.set((deep, n + 1));
     if n >= MAX_INNER_SEARCHES {
         return Err(EsError::illegal(format!(

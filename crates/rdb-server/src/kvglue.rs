@@ -2505,6 +2505,10 @@ fn cluster(
         // (a cluster of one shard never wrote a number: that it has a primary tells)
         let kv_of = |k: &str| s.meta.get("kv").is_some_and(|m| m.contains_key(k));
         if want_shards > 1 && !kv_of("shards") && !kv_of("primary") {
+            // (what this node has read of its disk may be of a time before the cluster had either)
+            if !node.has_joined() {
+                continue;
+            }
             // (the first kv node with shards in its settings writes their number; never over what is there: the
             // state of this node may be an old one)
             let new = json!({"count": want_shards, "members": {}});

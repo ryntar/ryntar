@@ -1637,7 +1637,8 @@ fn once_more(n: u64) -> u64 {
 fn counter(c: &Ctx, b: &[u8]) -> Result<i64, Reply> {
     let old = c.loading || c.fed || c.restores;
     match int(b) {
-        Ok(i64::MIN) if old => Ok(i64::MAX),
+        // (from there it went on; the least one that means something is -1)
+        Ok(n) if old && n < INVALID => Ok(i64::MAX),
         Err(_) if old && std::str::from_utf8(b).is_ok_and(|s| s.parse::<u64>().is_ok()) => Ok(i64::MAX),
         r => r,
     }

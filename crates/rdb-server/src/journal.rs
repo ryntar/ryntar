@@ -334,7 +334,10 @@ impl Journal {
         let mut before = 0;
         for (p, synced) in paths.iter().zip(synced) {
             let (r, _) = read(&*storage, p, synced, each)?;
-            before = r.valid;
+            // (one that got no head says nothing of the one before it)
+            if r.valid > 0 {
+                before = r.valid;
+            }
             old.push(Closed {
                 path: p.clone(),
                 len: r.valid,
@@ -854,6 +857,15 @@ mod tests {
         assert!(all.is_empty());
         j.keep_files(true);
         drop(j);
+        // (it does not hide that the file before it is cut)
+        st.put(&path, &whole).unwrap();
+        let empty = "u/journal-00000000000000000002.log";
+        st.put(empty, &[0; HEAD + 10]).unwrap();
+        let (j, all) = open(&st).unwrap();
+        assert_eq!((all.len(), lock(&j.files).before), (4, whole.len() as u64));
+        j.keep_files(true);
+        drop(j);
+        st.delete(empty).unwrap();
         // the file after it says how far it was synced
         st.put(&path, &whole).unwrap();
         let (j, _) = open(&st).unwrap();

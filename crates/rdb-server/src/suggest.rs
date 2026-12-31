@@ -491,14 +491,25 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             segs.push((st, st.seg.text_field(f, &tg.index.analyzers)?));
         }
     }
-    // live documents of a term over all segments
+    // live documents of a term over all segments; the lists of a segment with deletions are gone over once for all tokens
+    const KEPT: usize = 100_000;
+    let known = std::cell::RefCell::new(rustc_hash::FxHashMap::<(usize, usize), u64>::default());
     let live_freq = |i: usize, st: &crate::index::SegState, tf: &crate::text::TextField| -> EsResult<u64> {
         let docs = &tf.try_posting(i)?.docs;
         if st.live_count() == st.seg.rows as u64 {
             return Ok(docs.len() as u64);
         }
+        let key = (std::ptr::from_ref(st) as usize, i);
+        if let Some(n) = known.borrow().get(&key) {
+            return Ok(*n);
+        }
         crate::util::paced(docs.len());
-        Ok(docs.iter().filter(|d| st.live(**d)).count() as u64)
+        let n = docs.iter().filter(|d| st.live(**d)).count() as u64;
+        let mut known = known.borrow_mut();
+        if known.len() < KEPT {
+            known.insert(key, n);
+        }
+        Ok(n)
     };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
     let Some(analyzer) = analyzer else { return Ok(vec![]) };

@@ -3710,7 +3710,12 @@ impl Index {
         let Ok(s) = self.settings.read() else {
             return Ok(());
         };
-        let set = |n: &&str, key: &str| names.contains(n) && block_set(&s.raw, key);
+        Self::check_blocks_of(&self.name, names, |key| block_set(&s.raw, key))
+    }
+
+    /// The same for an index that is only in the state of the cluster: `is_set` tells of a setting.
+    pub(crate) fn check_blocks_of(name: &str, names: &[&str], is_set: impl Fn(&str) -> bool) -> EsResult<()> {
+        let set = |n: &&str, key: &str| names.contains(n) && is_set(key);
         if !BLOCKS.iter().any(|(n, key, _, _)| set(n, key)) {
             return Ok(());
         }
@@ -3722,7 +3727,7 @@ impl Index {
         Err(EsError::new(
             403,
             "cluster_block_exception",
-            format!("index [{}] blocked by: [{}];", self.name, hit.join(", ")),
+            format!("index [{name}] blocked by: [{}];", hit.join(", ")),
         ))
     }
 
@@ -3779,8 +3784,11 @@ impl Index {
 
     /// Deleting the index is refused under a read-only or metadata block.
     pub fn check_delete_block(&self) -> EsResult<()> {
-        self.check_blocks(&["read_only", "metadata"])
+        self.check_blocks(&Self::KEEP)
     }
+
+    /// The blocks that keep an index from being deleted.
+    pub(crate) const KEEP: [&'static str; 2] = ["read_only", "metadata"];
 
     /// Changes of mappings and settings are refused under a read-only or metadata block.
     pub fn check_metadata_block(&self) -> EsResult<()> {

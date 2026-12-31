@@ -195,10 +195,11 @@ thread_local! {
     pub static ALIVE: Cell<usize> = const { Cell::new(0) };
 }
 
-#[cfg(test)]
 impl<T> Drop for Held<T> {
     fn drop(&mut self) {
+        #[cfg(test)]
         ALIVE.set(ALIVE.get() - 1);
+        super::dropped_bytes(std::mem::size_of::<Self>());
     }
 }
 

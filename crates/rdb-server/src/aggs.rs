@@ -7396,7 +7396,20 @@ impl ShardAggs {
                         _ if !mixed || !filters_by_script(&d) => None,
                         // (its documents are others than those found, and all it has)
                         Kind::Global(_) if !d.subs.iter().any(beyond) => {
-                            own = global_rows(&d, ctx, st)?;
+                            // (an error, or the end of the time, must not take the states of the others with it)
+                            let rows = std::panic::AssertUnwindSafe(|| global_rows(&d, ctx, st));
+                            own = match std::panic::catch_unwind(rows) {
+                                Ok(Ok(rows)) => rows,
+                                r => {
+                                    match r {
+                                        Ok(e) => out = e.map(drop),
+                                        Err(e) => ended = Some(e),
+                                    }
+                                    kept.push(d);
+                                    done.push(s);
+                                    continue;
+                                }
+                            };
                             Some(&own)
                         }
                         _ => (!beyond(&d)).then_some(docs),

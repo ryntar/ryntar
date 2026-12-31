@@ -621,12 +621,14 @@ impl Run<'_> {
                 V::list(self.all(l)?)
             }
             Xk::Map(l) => {
-                copied(l.len() * 5)?;
+                let entries = l.len() * 5;
+                copied(entries)?;
                 let mut m = Table::hashed();
                 for (k, v) in l {
                     let key = self.eval(k)?.key()?;
                     m.insert(key, self.eval(v)?);
                 }
+                m.holds_counted(entries * std::mem::size_of::<V>() + 64);
                 V::map(m)
             }
             Xk::Array(ty, sizes) => {

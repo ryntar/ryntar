@@ -436,6 +436,25 @@ pub enum Order {
     Sorted,
 }
 
+/// What the first room of a table counts among what the script made, as long as the table is there.
+#[derive(Debug, Default)]
+struct Room(usize);
+
+impl Clone for Room {
+    /// (the copy counts for itself)
+    fn clone(&self) -> Self {
+        Room(0)
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            super::dropped_bytes(self.0);
+        }
+    }
+}
+
 /// A map, or a set (whose values are nothing).
 #[derive(Clone, Debug)]
 pub struct Table<T> {
@@ -446,6 +465,7 @@ pub struct Table<T> {
     /// the keys of a [`Order::Sorted`] one in order, once somebody asked for them
     sorted: OnceCell<BTreeSet<Placed>>,
     lately: Lately,
+    room: Room,
 }
 
 /// Some of the `Long`s that are in a large table: those somebody asked for last, each at a place of its own. The rows of one
@@ -523,6 +543,7 @@ impl<T> Table<T> {
             came: None,
             sorted: OnceCell::new(),
             lately: Lately::default(),
+            room: Room::default(),
         }
     }
 
@@ -621,14 +642,20 @@ impl<T> Table<T> {
         }
     }
 
+    /// So many bytes that were counted go with the table.
+    pub fn holds_counted(&mut self, counted: usize) {
+        self.room.0 += counted;
+    }
+
     pub fn insert(&mut self, k: impl Into<Key>, v: T) -> Option<T> {
         let mut k = k.into();
         if let Some(there) = self.other_of(&k) {
             k = there.clone();
         }
-        if self.m.is_empty() {
+        if self.room.0 == 0 {
             // (the first one brings the room for some)
-            super::made(4 * std::mem::size_of::<(u64, Key, T)>() + 64);
+            self.room.0 = 4 * std::mem::size_of::<(u64, Key, T)>() + 64;
+            super::made(self.room.0);
         }
         let placed = self.sorted.get().is_some().then(|| Placed(k.clone()));
         let old = self.m.insert(k, v);
@@ -883,6 +910,7 @@ impl<T> FromIterator<(Key, T)> for Table<T> {
             came: None,
             sorted: OnceCell::new(),
             lately: Lately::default(),
+            room: Room::default(),
         }
     }
 }

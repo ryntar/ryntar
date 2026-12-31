@@ -1620,7 +1620,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             [] => Vec::new(),
             _ => given(a, 0)?,
         };
-        made(64);
         Ok(V::List(Shared::new(l).of_kind(kind)))
     };
     let of_map = |mut t: Table<V>, kind: Kind| -> EsResult<V> {
@@ -1633,7 +1632,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
             Some(V::Null) => return Err(null()),
             Some(v) => return Err(call::class_cast(v, "java.util.Map")),
         }
-        made(64);
         Ok(V::Map(Shared::new(t).of_kind(kind)))
     };
     let of_set = |hashed: bool| -> EsResult<V> {
@@ -1649,7 +1647,6 @@ pub fn made_of(class: &str, a: &[V]) -> EsResult<Option<V>> {
         for v in &l {
             t.insert(v.key()?, ());
         }
-        made(64);
         Ok(V::set(t))
     };
     // (an order of the keys other than their own is not kept)

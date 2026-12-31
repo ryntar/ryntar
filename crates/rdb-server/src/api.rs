@@ -2861,12 +2861,9 @@ impl Server {
                 crate::datastream::forget(&mut cat.meta, &i.name);
             }
             cat.put();
-            // (first the catalog, then the files, which go with the last user of `gone`)
             if !gone.is_empty() {
-                self.keep_catalog();
+                self.without(gone);
             }
-            gone.iter().for_each(|i| i.give_up());
-            drop(gone);
             return Ok(());
         };
         let (before, after, gone) = {
@@ -2941,11 +2938,25 @@ impl Server {
 
     /// Writes the catalog now, not at the next look for changes: what is acknowledged outlives a crash. (A server
     /// that cannot write it goes on with what it has in memory, and tries again.)
-    fn keep_catalog(&self) {
+    fn keep_catalog(&self) -> bool {
         if self.node.get().is_none() {
             if let Err(e) = self.save_catalog() {
                 rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "catalog save failed"; error = e.reason.as_str());
+                return false;
             }
+        }
+        true
+    }
+
+    /// Writes the catalog without the indices `gone`, then lets their files go, with the last user of them. A disk that is
+    /// too full for that has the room once they are gone: it is written again then, or a start would find the names of
+    /// indices with nothing in them.
+    fn without(&self, gone: Vec<Arc<Index>>) {
+        let kept = self.keep_catalog();
+        gone.iter().for_each(|i| i.give_up());
+        drop(gone);
+        if !kept {
+            self.keep_catalog();
         }
     }
 
@@ -3289,10 +3300,7 @@ impl Server {
         }
         cat.aliases.retain(|_, m| !m.is_empty());
         cat.put();
-        // (first the catalog, then the files, which go with the last user of `list`)
-        self.keep_catalog();
-        list.iter().for_each(|i| i.give_up());
-        drop(list);
+        self.without(list);
         ok(json!({"acknowledged": true}))
     }
 

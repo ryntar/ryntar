@@ -1981,6 +1981,12 @@ fn running_elsewhere(srv: &Server) -> Vec<J> {
 
 /// Refuses to delete indices that a running snapshot (without `partial`) copies, as Elasticsearch does.
 pub fn check_not_in_snapshot(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> {
+    let list: Vec<_> = list.iter().map(|i| (i.name.as_str(), i.uuid.as_str())).collect();
+    check_none_in_snapshot(srv, &list)
+}
+
+/// The same for names with the ids of their indices.
+pub fn check_none_in_snapshot(srv: &Server, list: &[(&str, &str)]) -> EsResult<()> {
     let mut busy: HashSet<String> = HashSet::new();
     for r in locked(&srv.snaps.running).iter().filter(|r| !r.partial) {
         busy.extend(r.indices.iter().map(|x| x.1.clone()));
@@ -1996,8 +2002,8 @@ pub fn check_not_in_snapshot(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> 
     }
     let hit: Vec<String> = list
         .iter()
-        .filter(|i| busy.contains(&i.uuid))
-        .map(|i| format!("[{}/{}]", i.name, i.uuid))
+        .filter(|(_, uuid)| busy.contains(*uuid))
+        .map(|(name, uuid)| format!("[{name}/{uuid}]"))
         .collect();
     if hit.is_empty() {
         return Ok(());
