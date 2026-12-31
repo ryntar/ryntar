@@ -2927,6 +2927,11 @@ fn paths_through_joins_and_fields_of_two_types_are_refused() {
     good(&s, "POST /jj/_search", by(json!({"_count": "desc"})));
     let (status, r) = s.call("POST", "/jj/_search", vec![], &by(json!({"kids>m": "desc"})));
     assert_eq!(status, 400, "{r}");
+    // (another aggregation of that name, elsewhere, is none)
+    let m = json!({"filter": {"match_all": {}}, "aggs": {"m": {"max": {"field": "n"}}}});
+    let mut two = by(json!({"_count": "desc"}));
+    two["aggs"]["u"] = json!({"terms": {"field": "n", "order": {"kids>m": "desc"}}, "aggs": {"kids": m}});
+    good(&s, "POST /jj/_search", two);
     for (i, t, v) in [("e1", "long", json!(1)), ("e2", "keyword", json!("a"))] {
         let m = json!({"mappings": {"properties": {"@timestamp": {"type": "date"}, "x": {"type": t}, "k": {"type": "keyword"}}}});
         good(&s, &format!("PUT /{i}"), m);
@@ -2962,6 +2967,8 @@ fn a_runtime_field_in_the_text_of_a_query_is_seen() {
     };
     assert_eq!(of(json!({"query_string": {"query": "n:5 AND rt:5"}})).0, 400);
     assert_eq!(of(json!({"query_string": {"query": "n:5"}})).0, 200);
+    assert_eq!(of(json!({"query_string": {"query": "s:\"rt: 5\" OR n:5"}})).0, 200);
+    assert_eq!(of(json!({"query_string": {"query": "s:\"a\" OR rt:5"}})).0, 400);
     assert_eq!(of(json!({"query_string": {"query": "5", "fields": ["r*"]}})).0, 400);
 }
 
@@ -3011,4 +3018,64 @@ fn a_phrase_with_a_word_twice_at_one_place_is_among_the_best() {
     };
     assert_eq!(q(json!(false)), q(json!(true)));
     assert_eq!(q(json!(false)).0, json!("2900"));
+}
+
+/// An index of an older version may have several values in a `constant_keyword` without one: the documents of its journal
+/// stay as they are.
+#[test]
+fn accepted_documents_do_not_set_a_constant() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"c": {"type": "constant_keyword"}}}});
+    good(&s, "PUT /co", m);
+    let i = s.cat().indices["co"].clone();
+    for v in ["a", "b"] {
+        i.parse_stored(&json!({ "c": v })).unwrap();
+    }
+    let m = good(&s, "GET /co/_mapping", J::Null);
+    assert_eq!(
+        m["co"]["mappings"]["properties"]["c"],
+        json!({"type": "constant_keyword"})
+    );
+}
+
+/// Where the clock is set back over midnight the day still begins once.
+#[test]
+fn a_day_with_two_midnights_is_one_bucket() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"d": {"type": "date"}}}});
+    good(&s, "PUT /hav", m);
+    // (Havana, 2026-11-01: 00:30 before the change, 00:30 after it, noon; and the days around)
+    let days = [
+        "2026-10-30T16:00Z",
+        "2026-11-01T04:30Z",
+        "2026-11-01T05:30Z",
+        "2026-11-01T17:00Z",
+        "2026-11-03T17:00Z",
+    ];
+    for (i, d) in days.iter().enumerate() {
+        good(&s, &format!("PUT /hav/_doc/{i}?refresh=true"), json!({ "d": d }));
+    }
+    let a = json!({"auto_date_histogram": {"field": "d", "buckets": 10, "time_zone": "America/Havana", "minimum_interval": "day"}});
+    let r = good(&s, "POST /hav/_search", json!({"size": 0, "aggs": {"a": a}}));
+    let buckets = r["aggregations"]["a"]["buckets"].as_array().unwrap();
+    let counts: Vec<_> = buckets.iter().map(|b| b["doc_count"].as_u64().unwrap()).collect();
+    assert_eq!(counts, [1, 0, 3, 0, 1], "{r}");
+}
+
+/// Cells that several parts of a shape lie in are looked at once: many points near one another are not too many cells.
+#[test]
+fn a_shape_of_many_parts_has_its_cells() {
+    let s = server();
+    let m = json!({"mappings": {"properties": {"g": {"type": "geo_shape"}}}});
+    good(&s, "PUT /mp", m);
+    let points: Vec<_> = (0..20_000)
+        .map(|i| json!([10.0 + (i % 200) as f64 / 100.0, 10.0 + (i / 200) as f64 / 100.0]))
+        .collect();
+    let doc = json!({"g": {"type": "multipoint", "coordinates": points}});
+    good(&s, "PUT /mp/_doc/1?refresh=true", doc);
+    for kind in ["geohash_grid", "geotile_grid"] {
+        let a = json!({"a": {kind: {"field": "g", "precision": 1}}});
+        let r = good(&s, "POST /mp/_search", json!({"size": 0, "aggs": a}));
+        assert_eq!(r["aggregations"]["a"]["buckets"].as_array().unwrap().len(), 1, "{r}");
+    }
 }

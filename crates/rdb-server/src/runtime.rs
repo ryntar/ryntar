@@ -974,6 +974,38 @@ fn replace(q: &mut J, defs: &Map<String, J>) -> EsResult<()> {
     Ok(())
 }
 
+/// The text of a `query_string` without what stands in quotes and between slashes: a colon in there follows no field.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let (one, more) = rest.split_at(c.len_utf8());
+        rest = more;
+        out.push_str(one);
+        match c {
+            '\\' => {
+                let n = more.chars().next().map_or(0, char::len_utf8);
+                out.push_str(&more[..n]);
+                rest = &more[n..];
+            }
+            '"' | '/' => {
+                let mut escaped = false;
+                let end = more.char_indices().find(|&(_, x)| {
+                    let ends = x == c && !escaped;
+                    escaped = x == '\\' && !escaped;
+                    ends
+                });
+                if let Some((i, _)) = end {
+                    out.push(c);
+                    rest = &more[i + 1..];
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Gives `found` the runtime fields used in `v` outside the `__runtime` queries: the names stand as keys, and as texts
 /// where the name of a field is asked for (`place`). A text anywhere else is what somebody looks for.
 ///
@@ -1017,7 +1049,7 @@ fn named<'n>(v: &J, names: &HashSet<&'n str>, place: bool, queries: bool, found:
                     _ if k == "params" => {}
                     // (the names of fields inside its text)
                     J::Object(q) if queries && matches!(k.as_str(), "query_string" | "simple_query_string") => {
-                        let text = q.get("query").and_then(|t| t.as_str()).unwrap_or("");
+                        let text = unquoted(q.get("query").and_then(|t| t.as_str()).unwrap_or(""));
                         for (at, _) in text.match_indices(':').filter(|_| k == "query_string") {
                             let part = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '+' | '-' | '!' | '"');
                             let name = text[..at].rsplit(part).next().unwrap_or("");

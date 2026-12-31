@@ -53,6 +53,12 @@ impl Drop for Removed {
 impl Kv {
     /// This replica takes writes from now on.
     pub fn promote(&self) {
+        // (the primary went while it restored a snapshot: what came of it must not pass for all, nor be served, nor be
+        // dropped by a later start with what is written from now on)
+        if self.is_half() {
+            crate::rdb_log("kv: the primary ended while a snapshot was being restored: the keys it had read by then are dropped, restore it again");
+            self.forget_half();
+        }
         self.db.renew_versions();
         // (no write comes between the new history and the record of it)
         let _all = self.db.lock_all();

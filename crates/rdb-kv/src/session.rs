@@ -1937,6 +1937,7 @@ impl Session {
                 }
                 // (in a transaction it says how many there are and does not wait)
                 "wait" => wait(&self.kv, &a, Some(Duration::ZERO), &|| false),
+                "waitaof" => waitaof(&self.kv, &a, &|| true),
                 "subscribe" | "psubscribe" | "unsubscribe" | "punsubscribe" => self.pubsub_queued(name, a),
                 "bgsave" | "bgrewriteaof" if self.kv.aof.is_some() => {
                     snapshot = Some(a);

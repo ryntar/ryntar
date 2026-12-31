@@ -6478,6 +6478,7 @@ fn scrolled(srv: &Server, p: &Plan, mut search: J, ex: &mut Exec) -> EsResult<(u
         srv,
         index,
         &[],
+        None,
         search,
         whole,
         |_| true,

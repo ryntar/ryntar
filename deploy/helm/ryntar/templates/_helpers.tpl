@@ -137,7 +137,9 @@ would share the pods of the first. */}}
 {{/* The service account of the pods, for Workload Identity. The server itself never calls the API of Kubernetes. */}}
 {{- define "ryntar.serviceAccount" -}}
 automountServiceAccountToken: false
-{{- with .Values.serviceAccount.name | default (ternary .Release.Name "" .Values.serviceAccount.create) }}
+{{- /* (none with the values of an earlier chart) */}}
+{{- $sa := .Values.serviceAccount | default dict }}
+{{- with $sa.name | default (ternary .Release.Name "" ($sa.create | default false)) }}
 serviceAccountName: {{ . }}
 {{- end }}
 {{- end }}

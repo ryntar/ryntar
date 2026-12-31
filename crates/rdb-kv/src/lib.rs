@@ -675,9 +675,12 @@ impl Kv {
         if let Some(r) = replay {
             refuse::stored(|| r.each(&mut apply))?;
         }
-        if kv.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(HALF) {
+        if kv.is_half() {
             rdb_log("kv: the process ended while a snapshot was being restored: the keys it had read by then are dropped, restore it again");
-            kv.drop_half(&o);
+            kv.forget_half();
+            // (the records after `roff` are no use without the keys before them: a history of its own begins)
+            (rid, roff, prev) = (None, 0, Default::default());
+            kv.repl.on.store(false, Ordering::Relaxed);
         }
         kv.repl.load(&rid.clone().unwrap_or_else(|| kv.repl.id()), roff);
         kv.repl.load_prev(&prev.0, prev.1);
@@ -1683,7 +1686,7 @@ impl Kv {
         // (there may be less memory by now than it seemed. Half of the keys would pass for all of them)
         match &done {
             Err(_) if o.loading => self.give_up_copy(),
-            Err(_) if self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(HALF) => self.drop_half(o),
+            Err(_) if self.is_half() => self.drop_half(o),
             // (nothing of the keys before has gone)
             Err(_) => {}
             Ok(_) => {}
@@ -1809,16 +1812,30 @@ impl Kv {
                 return;
             }
         }
-        // (the journal cannot be written, or this node is no primary any more: they go from here all the same, and the
-        // files are written anew once that is possible. Until then they say that they are half)
+        // (the journal cannot be written, or this node is no primary any more: they go from here all the same)
+        self.forget_half();
+    }
+
+    /// Takes the keys of half a snapshot away without a record of that, and with them the history they are of: no replica
+    /// goes on from what is left. The files are written anew once that is possible; until then they say that they are half.
+    fn forget_half(&self) {
         let o = Opts {
             loading: true,
             over_limit: true,
             ..Default::default()
         };
+        // (first, as in `give_up_copy`)
+        self.leave_history();
         let _ = self.run(&[b"FLUSHALL".to_vec()], &o);
         self.meta_local(HALF, None);
-        self.outdated();
+        if !self.repl.replica.load(Ordering::SeqCst) {
+            self.repl.reset(&repl::new_id(), 0);
+        }
+    }
+
+    /// Whether the keys here are half of a snapshot: the primary was restoring it when the last record came.
+    fn is_half(&self) -> bool {
+        self.meta.read().unwrap_or_else(|p| p.into_inner()).contains_key(HALF)
     }
 
     /// The keys are about to be of no history, and the files stay with the one they have: no snapshot sees one of the two

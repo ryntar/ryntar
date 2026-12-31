@@ -525,13 +525,28 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
         srv.meta_replace(SECTION, &id, Some(&k), None)?;
     }
     // (those that nobody can use any more make room, the oldest first)
-    while has_room(srv, size).is_err() {
+    let of_user = |k: &J| k["username"] == key["username"] && k["realm"] == key["realm"];
+    let mine = || {
+        srv.with_meta(SECTION, |m| {
+            let keys = m.into_iter().flat_map(|m| m.iter()).map(|(_, k)| k);
+            let keys = keys.filter(|k| of_user(k));
+            keys.map(|k| k["size"].as_u64().unwrap_or(0) as usize).sum::<usize>()
+        })
+    };
+    let share = most_of_all() / 4 * 3;
+    loop {
+        let full = has_room(srv, size).is_err();
+        if !full && mine() + size <= share {
+            break;
+        }
         let last = |k: &J| {
             let over = |f: &str| k[f].as_i64().filter(|t| *t <= made);
             over("invalidation").or_else(|| over("expiration"))
         };
         let gone = srv.with_meta(SECTION, |m| {
             let keys = m.into_iter().flat_map(|m| m.iter());
+            // (those of others are not in the way of the share)
+            let keys = keys.filter(|(_, k)| full || of_user(k));
             let gone = keys.filter_map(|(id, k)| Some((last(k)?, id, k)));
             gone.min_by_key(|(t, id, _)| (*t, id.to_string()))
                 .map(|(_, id, k)| (id.to_string(), k.clone()))
@@ -540,15 +555,10 @@ fn store(srv: &Server, asked: Asked, owner: J) -> EsResult<J> {
         srv.meta_replace(SECTION, &id, Some(&k), None)?;
     }
     has_room(srv, size)?;
-    let mine = srv.with_meta(SECTION, |m| {
-        let keys = m.into_iter().flat_map(|m| m.iter()).map(|(_, k)| k);
-        let keys = keys.filter(|k| k["username"] == key["username"] && k["realm"] == key["realm"]);
-        keys.map(|k| k["size"].as_u64().unwrap_or(0) as usize).sum::<usize>()
-    });
-    if mine + size > most_of_all() / 4 * 3 {
+    let mine = mine();
+    if mine + size > share {
         return Err(EsError::illegal(format!(
-            "the API keys of this user take [{mine}] bytes, the limit is [{}]: invalidate those that are not used",
-            most_of_all() / 4 * 3
+            "the API keys of this user take [{mine}] bytes, the limit is [{share}]: invalidate those that are not used"
         )));
     }
     srv.meta_put(SECTION, &id, key)?;

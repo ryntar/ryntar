@@ -16,8 +16,8 @@ use std::time::Instant;
 
 /// Documents per scroll page and bulk request (`scroll_size`, `source.size`).
 const DEFAULT_BATCH: usize = 1000;
-/// How long the scroll context lives between batches; every batch renews it.
-const SCROLL_KEEP_ALIVE: &str = "5m";
+/// How many seconds the scroll context lives between batches; every batch renews it.
+const SCROLL_KEEP_ALIVE: u64 = 300;
 
 #[derive(Default)]
 struct Stats {
@@ -171,6 +171,13 @@ impl Options {
         })
     }
 
+    /// How long the scroll has to live between two pages: with what [`Options::wait`] may take after one.
+    fn keep(&self) -> String {
+        let waits = self.pace.map_or(0.0, |(most, _)| (self.batch as f64 / most).ceil());
+        let most = crate::util::MAX_KEEP_ALIVE.as_secs();
+        format!("{}s", (waits as u64).saturating_add(SCROLL_KEEP_ALIVE).min(most))
+    }
+
     /// Waits until as many documents as were written may be.
     fn wait(&self, s: &mut Stats) -> EsResult<()> {
         let Some((most, since)) = self.pace else { return Ok(()) };
@@ -313,16 +320,19 @@ fn whole_source(asked: Option<&J>) -> J {
 /// Scrolls over the documents matching `search` in `index` and hands every page of hits to `batch`, which
 /// returns `false` to stop early. The scroll context is released on every exit path. `as_written`: a `_source` is the
 /// text it was sent as (see [`crate::util::raw_json`]). `search` has the `size` of a page.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn scan(
     srv: &Server,
     index: &str,
     which: &[(String, String)],
+    keep: Option<String>,
     mut search: J,
     as_written: bool,
     takes: impl Fn(&J) -> bool,
     mut batch: impl FnMut(&[J]) -> EsResult<bool>,
 ) -> EsResult<()> {
     let size = search["size"].as_u64().unwrap_or(0) as usize;
+    let keep = keep.unwrap_or_else(|| format!("{SCROLL_KEEP_ALIVE}s"));
     search["sort"] = json!(["_doc"]);
     let wants = search.get("_source") != Some(&J::Bool(false));
     // (the vectors of a semantic text come with the others. They are made anew where it is written: a script may have
@@ -346,7 +356,7 @@ pub(crate) fn scan(
         "POST",
         &format!("/{}/_search", crate::util::url_encode(index)),
         [
-            ("scroll".to_string(), SCROLL_KEEP_ALIVE.to_string()),
+            ("scroll".to_string(), keep.clone()),
             ("allow_partial_search_results".to_string(), "false".to_string()),
         ]
         .into_iter()
@@ -408,7 +418,7 @@ pub(crate) fn scan(
             "POST",
             "/_search/scroll",
             vec![],
-            &json!({"scroll": SCROLL_KEEP_ALIVE, "scroll_id": id}),
+            &json!({"scroll": keep, "scroll_id": id}),
         )?;
         if let Some(next) = page["_scroll_id"].as_str() {
             scroll_id = Some(next.to_string());
@@ -670,6 +680,7 @@ pub fn delete_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
+        Some(o.keep()),
         json!({"query": query, "_source": false, "size": o.batch}),
         false,
         |h| o.takes(h),
@@ -713,6 +724,7 @@ pub fn update_by_query(srv: &Server, req: &Request, index: &str) -> EsResult<Res
         srv,
         index,
         &which(req),
+        Some(o.keep()),
         json!({"query": query, "_source": whole_source(None), "size": o.batch}),
         script.is_none(),
         takes,
@@ -976,13 +988,14 @@ pub fn reindex(srv: &Server, req: &Request) -> EsResult<Response> {
         Ok(go_on && o.max_docs.is_none_or(|m| seen < m))
     };
     let ended = match &remote {
-        None => scan(srv, &from, &[], search, script.is_none(), takes, write),
+        None => scan(srv, &from, &[], Some(o.keep()), search, script.is_none(), takes, write),
         Some(r) => {
             let want = crate::remote::Wanted {
                 index: &from,
                 query: source.get("query"),
                 source: source.get("_source"),
                 size: o.batch,
+                keep: o.keep(),
                 max_docs: o.max_docs,
                 as_written: script.is_none(),
             };
@@ -1016,6 +1029,7 @@ pub(crate) fn copy(srv: &Server, from: &str, shard: u32, mut search: J, to: &str
         srv,
         from,
         &[("preference".to_string(), format!("_shards:{shard}"))],
+        None,
         search,
         false,
         |_| true,

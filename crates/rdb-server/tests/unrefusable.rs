@@ -178,8 +178,9 @@ const THREADS: &[(&str, usize, &str)] = &[
     ),
     (
         "rdb-server/src/cluster.rs",
-        4,
-        "loops whose steps are jobs; the recovery of a shard; what is released",
+        5,
+        "loops whose steps are jobs; the recovery of a shard; what is released; the wait for another node, whose answer is \
+         read by the search",
     ),
     (
         "rdb-server/src/embed.rs",

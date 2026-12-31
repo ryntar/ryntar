@@ -4787,15 +4787,35 @@ impl Index {
 
     /// The value of the `constant_keyword` field `path` is `value`, unless it has one.
     fn first_constant(&self, path: &str, value: &str) -> EsResult<()> {
-        if self.mapping_brief().get(path).is_none_or(|f| f.constant.is_some()) {
+        // (what was accepted before stays as it is, and tells nothing: an older version took different values)
+        if crate::memgov::is_acknowledged() {
             return Ok(());
+        }
+        let known = self
+            .mapping_brief()
+            .get(path)
+            .map(|f| (f.col, f.constant.clone().map(|c| *c == *value)));
+        match known {
+            // (it came while this document was read)
+            Some((_, Some(false))) => return Err(crate::mapping::not_agreed(path)),
+            None | Some((_, Some(true))) => return Ok(()),
+            Some((col, None)) => {
+                let has = |s: &SegState| s.seg.reader.column_type(col).is_some();
+                if self.shards.iter().any(|s| s.snapshot().segs.iter().any(has)) {
+                    return Ok(());
+                }
+            }
         }
         if !self.learns && !crate::mapping::learns_constants() {
             return Ok(());
         }
         self.learn_of(path, |m| {
             m.set_constant(path, value);
-            Ok(())
+            // (another document may have been the first)
+            match m.get(path).and_then(|f| f.constant.as_deref()) {
+                Some(c) if c != value => Err(crate::mapping::not_agreed(path)),
+                _ => Ok(()),
+            }
         })
     }
 
@@ -4905,6 +4925,7 @@ impl Index {
                 match given.find(|(_, v)| !matches!(v, Val::S(s) if s == value)) {
                     None if none => out.vals.push((*col, Val::S(value.clone()))),
                     None => {}
+                    Some(_) if crate::memgov::is_acknowledged() => {}
                     Some((_, got)) => {
                         let shown = match got {
                             Val::S(s) => s.clone(),
@@ -8560,10 +8581,21 @@ impl Index {
             .collect();
         drop(snap);
         // (one that fills the disk ends nothing but the writes of all)
-        let takes: u64 = (jobs.iter().flat_map(|j| &j.0)).map(|s| s.seg.store_bytes(None)).sum();
-        let merged: Vec<EsResult<Option<Seg>>> = if crate::obs::disk_space().is_some_and(|(_, free)| free < takes) {
-            let e = EsError::new(500, "exception", "there is no room on the disk for a merge");
-            jobs.iter().map(|_| Err(e.clone())).collect()
+        let takes = |j: &(Vec<SegState>, u64)| j.0.iter().map(|s| s.seg.store_bytes(None)).sum::<u64>();
+        let mut jobs: Vec<_> = jobs.into_iter().map(|j| (takes(&j), j)).collect();
+        jobs.sort_by_key(|(bytes, _)| *bytes);
+        let mut free = crate::obs::disk_space().map_or(u64::MAX, |(_, free)| free);
+        let fit = jobs.iter().take_while(|(bytes, _)| {
+            let fits = *bytes <= free;
+            free = free.saturating_sub(*bytes);
+            fits
+        });
+        let fit = fit.count();
+        let no_room = fit < jobs.len();
+        jobs.truncate(fit);
+        let jobs: Vec<_> = jobs.into_iter().map(|(_, j)| j).collect();
+        let merged: Vec<EsResult<Option<Seg>>> = if jobs.is_empty() {
+            Vec::new()
         } else {
             rdb_common::thread::scope(|sc| {
                 let hs: Vec<_> = jobs
@@ -8612,9 +8644,13 @@ impl Index {
                 }
             }
         }
+        if no_room {
+            let e = || EsError::new(500, "exception", "there is no room on the disk for a merge");
+            first_err.get_or_insert_with(e);
+        }
         match first_err {
             Some(e) => {
-                if e.status == 429 {
+                if e.status == 429 || no_room {
                     pause(Some(std::time::Instant::now() + MERGE_AGAIN));
                     // (the same one again would be refused again, and all it had read would be read for nothing)
                     // (memory may have been short for any other reason: small ones go on, or segments would pile up)
@@ -8622,7 +8658,9 @@ impl Index {
                     *shard.fewer.lock().unwrap_or_else(|p| p.into_inner()) = Some(less);
                 } else {
                     // (a full disk, a damaged block: at once it would fail again, after all that work)
-                    let n = shard.merge_fails.fetch_add(1, Ordering::Relaxed).min(6);
+                    // (the others that went well are not held up for long)
+                    let n = shard.merge_fails.fetch_add(1, Ordering::Relaxed);
+                    let n = n.min(if any { 2 } else { 6 });
                     pause(Some(std::time::Instant::now() + std::time::Duration::from_secs(5 << n)));
                 }
                 Err(e)

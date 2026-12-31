@@ -993,6 +993,22 @@ fn the_kv_module_speaks_redis_and_feeds_the_search() {
         (400, &json!("invalid_index_name_exception")),
         "{r}"
     );
+    // a hash its index refuses is not found as what it was before
+    let long = r#"{"mappings":{"properties":{"n":{"type":"long"}}}}"#;
+    assert_eq!(call(&server, Some("root"), "PUT", "/nums", long).0, 200);
+    call(&server, Some("root"), "PUT", "/_kv/_index/nums", r#"{"prefix":"num:"}"#);
+    let is = |st: u16| {
+        let t0 = Instant::now();
+        while call(&server, Some("root"), "GET", "/nums/_doc/num:1", "").0 != st {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{st}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    resp(&mut c, &["HSET", "num:1", "n", "5"]);
+    is(200);
+    resp(&mut c, &["HSET", "num:1", "n", "abc"]);
+    is(404);
+    assert_eq!(call(&server, Some("root"), "DELETE", "/_kv/_index/nums", "").0, 200);
     // (what a crash leaves: a document whose hash was deleted, and no mark that all was indexed)
     call(
         &server,

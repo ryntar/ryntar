@@ -426,7 +426,7 @@ impl GridDef {
         }
         // (each part by its own bounds: those of all may take in half of the world, as for a shape over the date line)
         let mut out = Vec::new();
-        let mut looked = 0;
+        let mut looked = std::collections::HashSet::new();
         for part in shape {
             self.cells_around(geo::bbox(std::slice::from_ref(part)), &meets, &mut looked, &mut out)?;
         }
@@ -435,21 +435,24 @@ impl GridDef {
         Ok(out)
     }
 
-    /// The cells within these bounds (south, north, west, east) that `meets` takes. `looked`: how many were looked at for
-    /// the shape so far.
+    /// The cells within these bounds (south, north, west, east) that `meets` takes. `looked`: the columns and rows of those
+    /// that were looked at for the shape so far, by its other parts.
     fn cells_around(
         &self,
         (mut min_lat, mut max_lat, mut min_lon, mut max_lon): (f64, f64, f64, f64),
         meets: &dyn Fn(&[Vec<Vec<(f64, f64)>>]) -> bool,
-        looked: &mut u64,
+        looked: &mut std::collections::HashSet<(i64, i64)>,
         out: &mut Vec<i64>,
     ) -> EsResult<()> {
-        let mut look = |n: u64| {
-            *looked = looked.saturating_add(n);
-            match *looked > MAX_SHAPE_CELLS {
-                true => Err(Self::too_many()),
-                false => Ok(()),
-            }
+        let most = |n: u64| match n > MAX_SHAPE_CELLS {
+            true => Err(Self::too_many()),
+            false => Ok(()),
+        };
+        // (whether the cell is a new one)
+        let mut look = |x: i64, y: i64| {
+            crate::util::paced(1);
+            let new = looked.insert((x, y));
+            most(looked.len() as u64).map(|()| new)
         };
         // only the cells the bounds take in (a box across the date line is left whole)
         if let Some([top, left, bottom, right]) = self.bounds {
@@ -477,9 +480,12 @@ impl GridDef {
             let n = 1u32 << self.precision;
             let (x0, x1) = (geo::tile_x(min_lon, n), geo::tile_x(max_lon, n));
             let (y0, y1) = (geo::tile_y(max_lat, n), geo::tile_y(min_lat, n));
-            look((x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64)?;
+            most((x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64)?;
             for x in x0..=x1 {
                 for y in y0..=y1 {
+                    if !look(x as i64, y as i64)? {
+                        continue;
+                    }
                     let (north, west, south, east) = geo::tile_rect(self.precision, x, y);
                     take(south, north, west, east, out);
                 }
@@ -494,14 +500,14 @@ impl GridDef {
                 ((max_lon - min_lon) / w).floor() as u64 + 2,
                 ((max_lat - min_lat) / h).floor() as u64 + 2,
             );
-            look(nx.saturating_mul(ny))?;
+            most(nx.saturating_mul(ny))?;
             let col0 = ((min_lon + 180.0) / w).floor();
             let row0 = ((min_lat + 90.0) / h).floor();
             for i in 0..nx {
                 for j in 0..ny {
                     let west = -180.0 + (col0 + i as f64) * w;
                     let south = -90.0 + (row0 + j as f64) * h;
-                    if west >= 180.0 || south >= 90.0 {
+                    if west >= 180.0 || south >= 90.0 || !look(col0 as i64 + i as i64, row0 as i64 + j as i64)? {
                         continue;
                     }
                     take(south, south + h, west, west + w, out);

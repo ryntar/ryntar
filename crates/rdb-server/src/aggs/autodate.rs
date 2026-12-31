@@ -176,6 +176,8 @@ impl AutoDef {
     /// The key at the rounding `idx` of a key at a finer one.
     fn coarser(&self, idx: usize, key: i64) -> i64 {
         match self.changing() {
+            // (a day begins once, also where its first hour comes twice)
+            Some(z) if idx >= DAYS => z.to_utc(round(idx, z.to_local(key))).min(key),
             Some(z) => z.begin(round(idx, z.to_local(key)), key),
             None => round(idx, key),
         }

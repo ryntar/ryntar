@@ -691,7 +691,7 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
                     refused.push(&c, || item["error"].to_string());
                     // (what the hash was before is not what it is)
                     if !c.gone {
-                        old.push(HashChange { gone: true, ..c });
+                        old.push(c);
                     }
                 }
             }
@@ -699,9 +699,18 @@ fn index_hashes(core: &Core, kv: &rdb_kv::Kv, changes: Vec<HashChange>) -> NotIn
     }
     again.append(&mut held);
     for part in old.chunks(1000) {
-        let done = hash_lines(kv, part)
-            .map_err(|e| e.reason)
-            .and_then(|(lines, _)| bulk(core, lines).map_err(|(_, e)| e));
+        let mut lines = Vec::new();
+        for c in part {
+            let delete = json!({"delete": {"_index": *c.index, "_id": text(&c.key)}});
+            lines.extend(delete.to_string().into_bytes());
+            lines.push(b'\n');
+        }
+        // (404: there was none)
+        let stays = |i: &J| !i["delete"]["error"].is_null();
+        let done = bulk(core, lines).map_err(|(_, e)| e).and_then(|r| {
+            let failed = r["items"].as_array().into_iter().flatten().find(|i| stays(i));
+            failed.map_or(Ok(()), |i| Err(i["delete"]["error"].to_string()))
+        });
         if let Err(e) = done {
             rdb_common::log!(Module::Ingest, Level::Warn, "kv: the documents of hashes that an index refused stay as they were"; error = e.as_str());
         }

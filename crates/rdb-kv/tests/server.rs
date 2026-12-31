@@ -4089,6 +4089,13 @@ fn what_is_on_disk_is_told_and_unknown_clients_leave() {
     assert_eq!(c.cmd(&["WAITAOF", "1", "0", "5000"]), V::A(vec![V::I(1), V::I(0)]));
     assert_eq!(c.cmd(&["WAITAOF", "0", "0", "0"]), V::A(vec![V::I(1), V::I(0)]));
     assert!(matches!(c.cmd(&["WAITAOF", "2", "0", "0"]), V::E(_)));
+    // (in a transaction it does not wait: the keys of all are locked)
+    for q in [&["MULTI"][..], &["SET", "a", "2"], &["WAITAOF", "1", "0", "0"]] {
+        c.cmd(q);
+    }
+    let t0 = std::time::Instant::now();
+    assert!(matches!(c.cmd(&["EXEC"]), V::A(_)));
+    assert!(t0.elapsed() < Duration::from_secs(5));
     s.stop();
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -4113,4 +4120,27 @@ fn what_is_on_disk_is_told_and_unknown_clients_leave() {
     });
     assert_eq!(known.cmd(&["PING"]), V::S("PONG".into()));
     s.stop();
+}
+
+/// A replica whose primary went while it restored a snapshot has half of its keys: they are gone once it is the primary,
+/// and what it takes then is not dropped by its next start.
+#[test]
+fn half_a_restore_does_not_outlive_the_primary() {
+    let d = tmpdir("half-primary");
+    let s = start(Some(d.clone()));
+    s.kv.set_meta("restore:half", b"1");
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["SET", "a", "1"]);
+    let old = s.kv.repl.id();
+    s.kv.repl.demote();
+    s.kv.promote();
+    assert_eq!(c.cmd(&["DBSIZE"]), V::I(0));
+    // (no replica goes on from the records of before)
+    assert!(!s.kv.repl.can_continue(&old, s.kv.repl.end()));
+    until("writes are taken", || matches!(c.cmd(&["SET", "b", "1"]), V::S(_)));
+    s.stop();
+    let s = start(Some(d.clone()));
+    assert_eq!(Cli::new(s.addr).cmd(&["GET", "b"]), V::B(b"1".to_vec()));
+    s.stop();
+    let _ = std::fs::remove_dir_all(&d);
 }

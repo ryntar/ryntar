@@ -35,39 +35,57 @@ fn mentions(v: &J) -> bool {
     }
 }
 
-/// The names of the `children` and `parent` aggregations in `aggs`.
-fn names_of<'a>(aggs: &'a J, out: &mut Vec<&'a str>) {
-    for (name, def) in aggs.as_object().into_iter().flatten() {
+/// The aggregation of `level` that an element of a path begins with: the longest name that it is, or that a property (`.x`,
+/// `[x]`) follows.
+fn first_of<'a>(level: &'a J, element: &str) -> Option<&'a J> {
+    let level = level.as_object()?;
+    let ends = element
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '['))
+        .map(|(i, _)| i);
+    let ends = ends.chain([element.len()]).collect::<Vec<_>>();
+    ends.into_iter().rev().find_map(|n| level.get(&element[..n]))
+}
+
+/// Whether `path`, from the aggregations `level` on, leads into a `children` or `parent` aggregation.
+fn into_join(mut level: &J, path: &str) -> bool {
+    for element in path.split('>') {
+        let Some(def) = first_of(level, element.trim()) else {
+            return false;
+        };
         if def.get("children").is_some() || def.get("parent").is_some() {
-            out.push(name);
+            return true;
         }
-        for key in ["aggs", "aggregations"] {
-            if let Some(a) = def.get(key) {
-                names_of(a, out);
-            }
-        }
+        level = below(def);
     }
+    false
+}
+
+fn below(def: &J) -> &J {
+    def.get("aggs").or_else(|| def.get("aggregations")).unwrap_or(&J::Null)
 }
 
 /// An error where a pipeline or the order of buckets asks for what is in one of these aggregations: its documents are
 /// counted when all buckets are there already.
-fn goes_through(aggs: &J, joins: &[&str]) -> EsResult<()> {
-    let refuse = |path: &str| match path.split(['>', '.']).any(|p| joins.contains(&p.trim())) {
+fn goes_through(aggs: &J) -> EsResult<()> {
+    let refuse = |level: &J, path: &str| match into_join(level, path) {
         true => Err(EsError::unsupported(format!(
             "the path [{path}] through a [children] or [parent] aggregation"
         ))),
         false => Ok(()),
     };
     for def in aggs.as_object().into_iter().flatten().map(|(_, d)| d) {
+        goes_through(below(def))?;
         for (kind, body) in def.as_object().into_iter().flatten() {
             if matches!(kind.as_str(), "aggs" | "aggregations") {
-                goes_through(body, joins)?;
                 continue;
             }
+            // (a pipeline names those beside it, an order those within its buckets)
+            let beside = |p: &str| refuse(aggs, p);
             match &body["buckets_path"] {
-                J::String(p) => refuse(p)?,
-                J::Array(a) => a.iter().filter_map(|p| p.as_str()).try_for_each(refuse)?,
-                J::Object(o) => o.values().filter_map(|p| p.as_str()).try_for_each(refuse)?,
+                J::String(p) => beside(p)?,
+                J::Array(a) => a.iter().filter_map(|p| p.as_str()).try_for_each(beside)?,
+                J::Object(o) => o.values().filter_map(|p| p.as_str()).try_for_each(beside)?,
                 _ => {}
             }
             let orders = match &body["order"] {
@@ -75,7 +93,7 @@ fn goes_through(aggs: &J, joins: &[&str]) -> EsResult<()> {
                 o => std::slice::from_ref(o),
             };
             for (path, _) in orders.iter().filter_map(|o| o.as_object()).flatten() {
-                refuse(path)?;
+                refuse(below(def), path)?;
             }
         }
     }
@@ -87,9 +105,7 @@ pub fn rewrite(srv: &Server, body: &mut J, target: &str) -> EsResult<Vec<JoinAgg
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             if mentions(a) {
-                let mut joins = Vec::new();
-                names_of(a, &mut joins);
-                goes_through(a, &joins)?;
+                goes_through(a)?;
                 walk(srv, a, target, &mut out, 0)?;
             }
         }

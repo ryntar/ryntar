@@ -308,6 +308,18 @@ fn first_step(action: &str) -> &'static str {
 /// Merges that the loop does not wait for, by the index: `None` while one goes on.
 static MERGES: LazyLock<Mutex<HashMap<String, Option<EsResult<()>>>>> = LazyLock::new(Mutex::default);
 
+/// The indices whose merge found no place: they are looked at again as soon as there is one.
+static WAITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn waiting() -> rdb_common::sync::MutexGuard<'static, HashSet<String>> {
+    WAITING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether so many merges run as may.
+fn all_merge(all: &HashMap<String, Option<EsResult<()>>>) -> bool {
+    all.values().filter(|m| m.is_none()).count() >= MERGES_AT_ONCE
+}
+
 /// So many of them at once.
 const MERGES_AT_ONCE: usize = 2;
 
@@ -341,7 +353,10 @@ fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
         match all.get(&i.uuid) {
             Some(None) => return Ok(false),
             Some(Some(_)) => return all.remove(&i.uuid).flatten().unwrap_or(Ok(())).map(|()| true),
-            None if all.values().filter(|m| m.is_none()).count() >= MERGES_AT_ONCE => return Ok(false),
+            None if all_merge(&all) => {
+                waiting().insert(i.uuid.clone());
+                return Ok(false);
+            }
             None => drop(all.insert(i.uuid.clone(), None)),
         }
     }
@@ -864,7 +879,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 .get(&i.name)
                 .is_none_or(|(t, a)| t.elapsed() >= poll || (!asked.is_null() && *a != asked));
             let merged = merges().get(&i.uuid).is_some_and(Option::is_some);
-            if fresh || due || merged {
+            let placed = !all_merge(&merges()) && waiting().remove(&i.uuid);
+            if fresh || due || merged || placed {
                 checked.insert(i.name.clone(), (Instant::now(), asked));
                 let go = || crate::embed::unpanicked(|| advance_some(&srv, &i));
                 let mut more = go();
@@ -884,6 +900,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         checked.retain(|n, _| names.contains(n));
         let uuids: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
         merges().retain(|u, m| m.is_none() || uuids.contains(u));
+        waiting().retain(|u| uuids.contains(u));
         // definitions of phases that no index is in any more (one is kept a moment before the state that names it)
         let defs = srv.meta(DEFS);
         if !defs.is_empty() || !idle.is_empty() {

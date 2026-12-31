@@ -1595,9 +1595,49 @@ impl Node {
         }
     }
 
+    /// Whether the masters see the node at this address.
+    fn is_seen(&self, addr: &str) -> bool {
+        self.sm.get().nodes.values().any(|n| n.alive && n.addr == addr)
+    }
+
+    /// Asks another node for its part of a search, which may take `time`. A node that is silent keeps the connection, and
+    /// nothing tells it from one that is at work but the masters: after a minute the part is asked for again, by a thread
+    /// that is left behind once they do not see the node any more.
+    #[allow(clippy::result_large_err)]
+    fn ask_part(&self, addr: &str, path: &str, text: &str, time: Duration) -> Result<ureq::Response, ureq::Error> {
+        const FIRST: Duration = Duration::from_secs(60);
+        let t = Instant::now();
+        let r = self.req(addr, path).timeout(time.min(FIRST)).send_string(text);
+        let late = matches!(&r, Err(ureq::Error::Transport(_))) && t.elapsed() >= FIRST;
+        if !late || time <= FIRST || !self.is_seen(addr) {
+            return r;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (q, text) = (self.req(addr, path).timeout(time - FIRST), text.to_string());
+        let asked = rdb_common::thread::Builder::new()
+            .name("search-part".into())
+            .spawn(move || drop(tx.send(q.send_string(&text))));
+        if asked.is_err() {
+            return r;
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(r) => return r,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if self.is_seen(addr) && !self.stop.load(Ordering::Relaxed) => {}
+                Err(_) => return r,
+            }
+        }
+    }
+
+    /// [`Self::ask_part`] with an answer in JSON.
+    fn post_part(&self, addr: &str, path: &str, body: &J, time: Duration) -> EsResult<J> {
+        answer_of(addr, self.ask_part(addr, path, &body.to_string(), time))
+    }
+
     fn post_bin<T: Serialize>(&self, addr: &str, path: &str, body: &T) -> EsResult<Vec<u8>> {
         let text = crate::api::guarded_reading(|| serde_json::to_string(body).map_err(err500))?;
-        match self.req(addr, path).timeout(search_time(None)).send_string(&text) {
+        match self.ask_part(addr, path, &text, search_time(None)) {
             Ok(r) => bytes_of(r),
             Err(ureq::Error::Status(MISDIRECTED, _)) => Err(another_node(addr)),
             Err(ureq::Error::Status(code, resp)) => {
@@ -3039,14 +3079,25 @@ impl Node {
             // its manifest names stays. One that begins later names only segments the index has, which are not among these)
             let lock = self.shard_lock(&index.uuid, shard);
             let _held = lock.wait();
-            if self.base_of(&index.uuid, shard).is_none_or(|b| !names.contains(&b)) {
-                return;
-            }
-            let has: HashSet<String> = index
+            let mut has: HashSet<String> = index
                 .shard_segments(shard)
                 .into_iter()
                 .map(|(s, _)| s.base.clone())
                 .collect();
+            // (the manifests that came since the listing: a shard that is written all the time always has some)
+            let Ok(now) = self.store.list(&format!("{prefix}manifest-")) else {
+                return;
+            };
+            if self.base_of(&index.uuid, shard).is_none_or(|b| !now.contains(&b)) {
+                return;
+            }
+            for m in now.iter().filter(|m| !names.contains(m)) {
+                let read = self.store.get(m).ok().flatten();
+                let Some(v) = read.and_then(|b| crate::jsonin::from_slice::<Manifest>(&b).ok()) else {
+                    return;
+                };
+                has.extend(v.segs.into_iter().map(|s| s.base));
+            }
             unused.retain(|n| {
                 let rel = n.strip_prefix("idx/").unwrap_or(n);
                 !has.contains(rel.rsplit_once('.').map(|x| x.0).unwrap_or(rel))
@@ -3588,8 +3639,8 @@ impl Remote<'_> {
                 } else {
                     match self.node.node_addr(&n) {
                         Some(addr) => {
-                            let time = Some(search_time(None));
-                            self.node.post_timeout(&addr, "/_internal/shard/suggest", &body, time)
+                            let time = search_time(None);
+                            self.node.post_part(&addr, "/_internal/shard/suggest", &body, time)
                         }
                         None => continue,
                     }
@@ -3628,7 +3679,7 @@ impl Remote<'_> {
                                 match self.node.node_addr(&n) {
                                     Some(addr) => self
                                         .node
-                                        .post_timeout(&addr, "/_internal/shard/dfs", &body, Some(search_time(None)))
+                                        .post_part(&addr, "/_internal/shard/dfs", &body, search_time(None))
                                         .and_then(|v| serde_json::from_value(v).map_err(err500)),
                                     None => continue,
                                 }
@@ -3848,8 +3899,8 @@ impl ShardExec for Remote<'_> {
         let ask = |p: &Part| -> EsResult<Vec<J>> {
             let addr = self.node.node_addr(&p.node);
             let addr = addr.ok_or_else(|| EsError::new(503, "node_not_connected_exception", "node left"))?;
-            let time = Some(search_time(req.until));
-            let found = self.node.post_timeout(&addr, "/_internal/shard/fetch", &p.body, time)?;
+            let time = search_time(req.until);
+            let found = self.node.post_part(&addr, "/_internal/shard/fetch", &p.body, time)?;
             serde_json::from_value(found).map_err(err500)
         };
         let others = || beside(there.iter().collect(), "fetch panicked", ask);
@@ -7655,8 +7706,8 @@ fn get_source(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Response
 /// Overall timeout of an internal shard refresh or force merge.
 const SHARD_OP_TIMEOUT: Duration = Duration::from_secs(3600);
 
-/// How long another node may take for its part of a search: as long as the search may, whose end it knows (a node that is
-/// gone is noticed by the connection).
+/// How long another node may take for its part of a search: as long as the search may, whose end it knows (for a node that
+/// is gone see [`Node::ask_part`]).
 fn search_time(until: Option<Instant>) -> Duration {
     let left = until.map(|t| t.saturating_duration_since(Instant::now()));
     let left = left.into_iter().chain(crate::search::time_left()).min();

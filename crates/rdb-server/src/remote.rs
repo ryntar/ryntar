@@ -14,8 +14,6 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
-/// How long the source keeps what we read from, between two pages.
-const KEEP_ALIVE: &str = "5m";
 /// The largest answer that is read.
 const MOST: usize = 100 << 20;
 /// The seconds before a request is sent again.
@@ -376,6 +374,8 @@ pub(crate) fn exchange(
 struct Client<'r> {
     remote: &'r Remote,
     agent: ureq::Agent,
+    /// see [`Wanted::keep`]
+    keep: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -412,6 +412,8 @@ pub(crate) struct Wanted<'a> {
     pub source: Option<&'a J>,
     /// documents in a page
     pub size: usize,
+    /// how long the source keeps what we read from, between two pages
+    pub keep: String,
     pub max_docs: Option<u64>,
     /// a `_source` is given as its text (see [`crate::util::raw_json`])
     pub as_written: bool,
@@ -465,7 +467,9 @@ impl Remote {
     /// Hands the documents of the source to `batch`, page by page, until it returns `false`.
     pub(crate) fn scan(&self, want: &Wanted, batch: impl FnMut(&[J]) -> EsResult<bool>) -> EsResult<()> {
         let _one = Reading::start()?;
-        Client::new(self)?.scan(want, batch)
+        let mut c = Client::new(self)?;
+        c.keep.clone_from(&want.keep);
+        c.scan(want, batch)
     }
 }
 
@@ -486,6 +490,7 @@ impl<'r> Client<'r> {
         Ok(Client {
             remote,
             agent: agent(remote.connect_timeout, remote.socket_timeout, a.tls.as_ref()),
+            keep: "5m".into(),
         })
     }
 
@@ -548,7 +553,7 @@ impl<'r> Client<'r> {
     }
 
     fn open(&self, index: &str) -> EsResult<Place> {
-        let path = format!("/{}/_pit?keep_alive={KEEP_ALIVE}", named(index)?);
+        let path = format!("/{}/_pit?keep_alive={}", named(index)?, self.keep);
         match self.call(Again::Yes, "POST", &path, None, 1 << 20) {
             Ok(b) => match self.json(&b)?["id"].as_str() {
                 Some(id) => Ok(Place::Pit {
@@ -579,7 +584,7 @@ impl<'r> Client<'r> {
         let whole = "allow_partial_search_results=false";
         let (again, path) = match from {
             Place::Pit { id, after } => {
-                body["pit"] = json!({"id": id, "keep_alive": KEEP_ALIVE});
+                body["pit"] = json!({"id": id, "keep_alive": self.keep});
                 body["sort"] = json!(["_shard_doc"]);
                 body["track_total_hits"] = json!(after.is_none());
                 if let Some(after) = after {
@@ -591,11 +596,11 @@ impl<'r> Client<'r> {
                 body["sort"] = json!(["_doc"]);
                 body["track_total_hits"] = json!(true);
                 let index = named(index).map_err(|e| Failed::Status(400, e.reason))?;
-                (Again::Yes, format!("/{index}/_search?scroll={KEEP_ALIVE}&{whole}"))
+                (Again::Yes, format!("/{index}/_search?scroll={}&{whole}", self.keep))
             }
             // (one that was carried out has gone on to the next page)
             Place::Scroll { id: Some(id) } => {
-                body = json!({"scroll": KEEP_ALIVE, "scroll_id": id});
+                body = json!({"scroll": self.keep, "scroll_id": id});
                 (Again::Unsent, "/_search/scroll".to_string())
             }
         };
