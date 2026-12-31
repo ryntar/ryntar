@@ -628,12 +628,14 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
         skipped: true,
         ..Default::default()
     };
-    let mut used = HashSet::new();
-    /// What a file says: nothing (it is gone), the marker of a creator that died, the blobs of a snapshot.
+    // (snapshots share most of their files: the names are kept once, not once for each)
+    let used = rdb_common::sync::Mutex::new(HashSet::new());
+    /// What a file says: nothing (it is gone), the marker of a creator that died, the blobs of a snapshot (or that it
+    /// cannot be read).
     enum Said {
         Gone,
         Dead(Vec<u8>),
-        Uses(Option<HashSet<String>>),
+        Uses(bool),
     }
     let names = st.list_replaced("snap-")?;
     // the file may have been deleted between list and get; every other failure aborts the collection
@@ -641,30 +643,33 @@ fn collect_blobs(st: &dyn ObjectStore, lock: &Claim) -> EsResult<Collected> {
         guarded_reading(|| {
             let Some(b) = st.get(name)? else { return Ok(Said::Gone) };
             let Ok(doc) = Doc::new(b) else {
-                return Ok(Said::Uses(None));
+                return Ok(Said::Uses(false));
             };
             if in_progress(&doc.head) && is_stale(&doc.head) {
                 return Ok(Said::Dead(doc.text));
             }
             let mut of = HashSet::new();
-            Ok(Said::Uses(referenced(&doc, &mut of).map(|_| of)))
+            let read = referenced(&doc, &mut of).is_some();
+            if read {
+                used.lock().unwrap_or_else(|p| p.into_inner()).extend(of);
+            }
+            Ok(Said::Uses(read))
         })
     })?;
     for (name, said) in names.iter().zip(said) {
-        let blobs = match said {
+        let read = match said {
             Said::Gone => continue,
             // it references nothing and would block collection forever
             Said::Dead(b) if remove_dead(st, name, &b)? => continue,
-            Said::Dead(_) => None,
-            Said::Uses(b) => b,
+            Said::Dead(_) => false,
+            Said::Uses(read) => read,
         };
-        if let Some(b) = blobs {
-            used.extend(b);
-        } else {
+        if !read {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "blob collection skipped: a snapshot is in progress or unreadable"; file = name.as_str());
             return Ok(skipped);
         }
     }
+    let used = used.into_inner().unwrap_or_else(|p| p.into_inner());
     blobs.retain(|(b, _)| !used.contains(b));
     side_by_side(&blobs, |(b, _)| {
         lock.check()?;

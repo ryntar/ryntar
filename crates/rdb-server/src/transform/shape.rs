@@ -568,9 +568,13 @@ fn check_request(id: &str, doc: &Map<String, J>, preview: bool) -> EsResult<()> 
         }
     }
     let inner = |n: &str| {
-        names
-            .iter()
-            .any(|m| m.strip_prefix(n).is_some_and(|r| r.starts_with('.')))
+        crate::util::paced(1);
+        let below = format!("{n}.");
+        // (in order: what begins with it comes at once)
+        let after = (std::ops::Bound::Included(below.as_str()), std::ops::Bound::Unbounded);
+        seen.range::<str, _>(after)
+            .next()
+            .is_some_and(|m| m.starts_with(&below))
     };
     why.extend(
         seen.iter()

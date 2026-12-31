@@ -486,7 +486,7 @@ pub fn extract(e: &Extractor, s: &V) -> EsResult<V> {
                 return Ok(V::Null);
             };
             for (k, v) in found {
-                t.insert(k.as_str(), V::from_json(&v));
+                t.insert(k.as_str(), V::read_json(&v)?);
             }
         }
         Extractor::Dissect(p, sep) => {
@@ -987,22 +987,22 @@ pub fn processor(name: &str, a: &[V]) -> EsResult<Option<V>> {
         "bytes" => V::Int(run("bytes", &a[0], none)?.as_i64().unwrap_or(0)),
         "lowercase" => V::str(text::seq(a, 0)?.to_lowercase()),
         "uppercase" => V::str(text::seq(a, 0)?.to_uppercase()),
-        "urlDecode" => V::from_json(&run("urldecode", &a[0], none)?),
-        "uriParts" => V::from_json(&run("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?),
+        "urlDecode" => V::read_json(&run("urldecode", &a[0], none)?)?,
+        "uriParts" => V::read_json(&run("uri_parts", &a[0], serde_json::json!({"keep_original": false}))?)?,
         "json" | "jsonLenient" => {
             let mut cfg = serde_json::json!({"target_field": "f"});
             if name == "jsonLenient" {
                 cfg["strict_json_parsing"] = J::Bool(false);
             }
             match a {
-                [v] => V::from_json(&run("json", v, cfg)?),
+                [v] => V::read_json(&run("json", v, cfg)?)?,
                 [V::Map(m), f] => {
                     let f = f.text()?;
                     let Some(V::Map(new)) = m
                         .borrow()
                         .get(&f)
                         .cloned()
-                        .map(|v| run("json", &v, cfg).map(|j| V::from_json(&j)))
+                        .map(|v| run("json", &v, cfg).and_then(|j| V::read_json(&j)))
                         .transpose()?
                     else {
                         return Err(wrong("cannot add non-map fields to root of document"));

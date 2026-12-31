@@ -105,6 +105,7 @@ impl RsDef {
         let mut doc: i32 = -1;
         loop {
             // (an `int` that wraps, as in Java: a gap past the largest one ends the walk)
+            crate::util::paced(1);
             doc = doc.wrapping_add(geo.next(&mut || rng.next_int()));
             if doc < 0 || doc as u32 >= max_doc {
                 break;

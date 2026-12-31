@@ -872,8 +872,7 @@ impl ObjectStore for GcsStore {
         let mut calls = 0u32;
         let created = self.retry("put", || {
             calls += 1;
-            match self
-                .auth(self.agent.post(&url))?
+            match ending(self.auth(self.agent.post(&url))?, self.step, body.len())
                 .set("Content-Type", &ctype)
                 .send_bytes(&body)
             {

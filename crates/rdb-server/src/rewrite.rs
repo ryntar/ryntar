@@ -363,6 +363,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
         {
             let (k, x) = o.iter().next().map(|(k, x)| (k.clone(), x.clone())).unwrap_or_default();
             let target = default_index.unwrap_or("_all");
+            one_more()?;
             *v = match k.as_str() {
                 "has_child" => crate::join::has_child(srv, target, &x)?,
                 "has_parent" => crate::join::has_parent(srv, target, &x)?,
@@ -373,6 +374,7 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
         // Elasticsearch)
         J::Object(o) if o.len() == 1 && o.contains_key("percolate") => {
             let mut unused = crate::percolate::Slots::default();
+            one_more()?;
             *v = crate::percolate::rewrite(srv, default_index.unwrap_or("_all"), &o["percolate"], &mut unused)?;
         }
         // (a field may be called so too)
@@ -459,6 +461,15 @@ fn fetched(srv: &Server, index: &str, id: &str, routing: Option<&str>) -> EsResu
 
 fn forget() {
     FETCHED.take();
+}
+
+/// Counts a search that is a part of the request, with its lookups: each is a clause at least.
+fn one_more() -> EsResult<()> {
+    crate::util::in_time();
+    crate::query::limits::check_clauses(FETCHED.with_borrow_mut(|f| {
+        f.lookups += 1;
+        f.lookups
+    }))
 }
 
 /// The searches on this thread are parts of one request while it lives, as those of an `_msearch` and those within a

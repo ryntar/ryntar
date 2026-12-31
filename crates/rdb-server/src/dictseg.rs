@@ -377,6 +377,8 @@ pub fn thai_breaks(text: &[char]) -> Vec<usize> {
 /// Word ranges (bytes) of a run of text that the dictionaries segment: Chinese / Japanese, or Thai; other
 /// Southeast Asian scripts go to the generic dictionary segmenter.
 pub fn words(run: &str) -> Vec<(usize, usize)> {
+    // (the characters with their places, without them, and the words)
+    crate::memgov::made(18 * run.len(), "<dictionary>");
     let chars: Vec<(usize, char)> = run.char_indices().collect();
     let byte_at = |i: usize| chars.get(i).map_or(run.len(), |c| c.0);
     let text: Vec<char> = chars.iter().map(|c| c.1).collect();

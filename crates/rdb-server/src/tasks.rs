@@ -75,6 +75,7 @@ pub fn spawn(
     let run = move || {
         let _scope = crate::scope::enter(caller);
         MINE.set(Some(id));
+        let _one = crate::rewrite::OneRequest::new();
         // a panic of the operation must not leave the task running forever
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::memgov::job(work)))
             .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the operation panicked")))

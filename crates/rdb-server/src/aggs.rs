@@ -218,6 +218,7 @@ impl TermFilter {
                 Some(TermSet::Exact(values)) => {
                     let mut out = std::collections::HashSet::with_capacity(values.len());
                     for v in values {
+                        crate::util::paced(1);
                         let a = crate::ip::parse(v).ok_or_else(|| EsError::illegal(crate::ip::not_literal(v)))?;
                         out.insert(crate::ip::key(&a));
                     }
@@ -248,7 +249,11 @@ impl TermFilter {
                      can only be applied to string fields. Use an array of values for include/exclude clauses"
                 ))),
                 Some(TermSet::Exact(values)) => Ok(Some(TermSet::Exact(
-                    values.iter().map(|v| crate::version::key(v)).collect(),
+                    values
+                        .iter()
+                        .inspect(|v| crate::util::paced(1 + v.len()))
+                        .map(|v| crate::version::key(v))
+                        .collect(),
                 ))),
             }
         };
@@ -319,7 +324,12 @@ impl TermFilter {
                     )))
                 }
                 Some(TermSet::Exact(values)) => {
-                    Some(TermSet::Keys(values.iter().map(|v| read(v)).collect::<EsResult<_>>()?))
+                    // (a date may have many formats to try)
+                    let one = |v: &String| {
+                        crate::util::paced(64);
+                        read(v)
+                    };
+                    Some(TermSet::Keys(values.iter().map(one).collect::<EsResult<_>>()?))
                 }
                 Some(TermSet::Keys(k)) => Some(TermSet::Keys(k.clone())),
             })
@@ -2703,6 +2713,7 @@ fn check_order_path(subs: &[AggDef], path: &str, index: &str) -> EsResult<()> {
     let mut steps = path.split('>').peekable();
     while let Some(step) = steps.next() {
         let (name, key) = order_step(step);
+        crate::util::paced(1 + subs.len());
         let Some(sub) = subs.iter().find(|s| s.name == name && !is_pipeline(&s.kind)) else {
             return bad(format!("Cannot find aggregation named [{name}]"));
         };
@@ -6229,6 +6240,7 @@ fn read_top<'d>(
             found.sort_by(|a, b| top_order(sort, (&a.keys, a.score), (&b.keys, b.score)));
             found.truncate(from + size);
             for hit in found {
+                crate::util::in_time();
                 let Some(root) = ctx.snap.segs.iter().find(|s| s.seg.id == hit.seg) else {
                     continue;
                 };
@@ -6631,9 +6643,9 @@ fn collect_range(
                 m.count += 1;
             }
         }
-        (Kind::Cardinality { .. }, St::Card(Card { keys: set, .. })) => {
+        (Kind::Cardinality { precision, .. }, St::Card(c)) => {
             if let Some(key) = range.cols.row_key(row) {
-                set.insert(TKey::S(key));
+                c.add_arc(*precision, &key);
             }
         }
         (
@@ -6659,6 +6671,7 @@ fn collect_range(
             // the bucket keys of the document, each once
             let mut keys: Vec<i64> = Vec::new();
             for (from, to) in spans {
+                crate::util::paced(1);
                 let from = hard_bounds.0.map_or(from, |min| from.max(min));
                 let to = hard_bounds.1.map_or(to, |max| to.min(max));
                 if from > to {
@@ -6701,9 +6714,11 @@ fn collect_range(
                     }
                 }
             }
+            crate::util::paced(keys.len());
             keys.sort_unstable();
             keys.dedup();
             for key in keys {
+                crate::util::paced(1 + d.subs.len());
                 if h.len() >= max && !h.contains_key(&key) {
                     return Err(limits::too_many_buckets(max));
                 }
@@ -6739,6 +6754,7 @@ fn collect_extra(
     range: std::ops::Range<usize>,
 ) -> EsResult<()> {
     use crate::index::MvVals;
+    crate::util::paced(range.len());
     let r = row as usize;
     let num = |i: usize| match m.vals() {
         MvVals::I(v) => Some(v.get(i) as f64),
@@ -8143,6 +8159,7 @@ fn has_path(order: &[(OrderKey, bool)]) -> bool {
 
 /// Per order criterion the sub-aggregation value of a bucket (`None` for a non-path criterion or no value).
 fn path_keys(subs: &[AggDef], b: &Bucket, order: &[(OrderKey, bool)]) -> Vec<Option<f64>> {
+    crate::util::paced(order.len());
     order
         .iter()
         .map(|(k, _)| match k {
@@ -8570,8 +8587,9 @@ pub(crate) fn moving_percentiles(
         let Some(mut state) = merged else { continue };
         let mut map = Map::new();
         let mut list = Vec::new();
+        state.settle();
         for p in &points {
-            let v = state.quantile(*p / 100.0);
+            let v = state.quantile_of(*p / 100.0);
             let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
             if keyed {
                 map.insert(crate::util_fmt::java_double_string(*p), value);
@@ -8589,32 +8607,44 @@ pub(crate) fn moving_percentiles(
 
 /// The union of the sets of cardinalities, bucket after bucket.
 pub(crate) struct CardUnion {
-    card: Card,
-    precision: u32,
+    all: crate::hll::Sketch,
     ip: bool,
 }
 
 impl CardUnion {
     pub(crate) fn new(first: &(Card, u32, bool)) -> CardUnion {
         CardUnion {
-            card: Card::default(),
-            precision: first.1,
+            all: crate::hll::Sketch::new(first.1),
             ip: first.2,
         }
     }
 
     pub(crate) fn add(&mut self, (c, ..): (Card, u32, bool)) {
-        self.card.keys.extend(c.keys);
+        for k in &c.keys {
+            crate::util::paced(1);
+            self.all.add(card_hash(k, self.ip));
+        }
         if let Some(h) = c.hll {
-            match &mut self.card.hll {
-                Some(mine) => mine.merge(*h),
-                None => self.card.hll = Some(h),
-            }
+            self.all.merge(*h);
         }
     }
 
     pub(crate) fn estimate(&self) -> u64 {
-        card_estimate(&self.card, self.precision, self.ip)
+        self.all.estimate()
+    }
+}
+
+/// The hash of a value, of which `cardinality` counts how many there are.
+fn card_hash(k: &TKey, ip: bool) -> u64 {
+    match k {
+        // an address is hashed as its 16 bytes
+        TKey::S(s) if ip => match crate::ip::key_addr(s) {
+            Some(a) => crate::hll::murmur3_128_h1(&a),
+            None => crate::hll::murmur3_128_h1(s.as_bytes()),
+        },
+        TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
+        TKey::I(i) => crate::hll::mix64(*i as u64),
+        TKey::F(bits) => crate::hll::mix64(*bits),
     }
 }
 
@@ -8647,16 +8677,7 @@ fn card_estimate(card: &Card, precision: u32, ip: bool) -> u64 {
 /// function of the set of value hashes, and a value in several parts only repeats its hash (the encoded
 /// hashes are counted distinct, a register keeps the maximum). Large inputs are hashed in parallel.
 fn card_estimate_parts(parts: &[Card], precision: u32, ip: bool) -> u64 {
-    let hash = |k: &TKey| match k {
-        // an address is hashed as its 16 bytes
-        TKey::S(s) if ip => match crate::ip::key_addr(s) {
-            Some(a) => crate::hll::murmur3_128_h1(&a),
-            None => crate::hll::murmur3_128_h1(s.as_bytes()),
-        },
-        TKey::S(s) => crate::hll::murmur3_128_h1(s.as_bytes()),
-        TKey::I(i) => crate::hll::mix64(*i as u64),
-        TKey::F(bits) => crate::hll::mix64(*bits),
-    };
+    let hash = |k: &TKey| card_hash(k, ip);
     let n: usize = parts.iter().map(|p| p.keys.len()).sum();
     let hashes: Vec<u64> = if n >= 1 << 16 {
         use rayon::prelude::*;
@@ -9305,11 +9326,12 @@ fn render_kind(d: &AggDef, s: St, cx: &RenderCx<'_>) -> EsResult<J> {
             let format = date_format(d.format.as_deref(), fty.as_ref());
             let mut map = Map::new();
             let mut list = Vec::new();
+            dg.settle();
             for p in points {
                 let v = if *ranks {
-                    dg.cdf(*p).map(|c| c * 100.0)
+                    dg.cdf_of(*p).map(|c| c * 100.0)
                 } else {
-                    dg.quantile(*p / 100.0)
+                    dg.quantile_of(*p / 100.0)
                 };
                 let value = v.filter(|x| x.is_finite()).map_or(J::Null, num_json);
                 let text = v.filter(|_| date).map(|x| match flags {
@@ -10026,6 +10048,7 @@ fn sibling_pipelines(defs: &[AggDef], o: &mut Map<String, J>) -> EsResult<()> {
     for d in defs {
         if let Kind::Pipe(p) = &d.kind {
             if p.is_sibling() {
+                crate::util::in_time();
                 let mut v = crate::pipeline::apply_sibling(p, o)?;
                 if let Some(f) = pipeline_format(d)? {
                     add_number_strings(&mut v, &f, false);
@@ -10100,6 +10123,7 @@ fn apply_pipelines(subs: &[AggDef], buckets: &mut Vec<Map<String, J>>) -> EsResu
         return Ok(());
     }
     for d in subs {
+        crate::util::paced(1 + buckets.len());
         apply_pipeline(d, buckets)?;
         if !matches!(d.kind, Kind::Pipe(_) | Kind::BucketScript { .. }) {
             continue;

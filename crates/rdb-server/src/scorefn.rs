@@ -770,7 +770,9 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
     }
     let rows = st.seg.rows as usize;
     let mut bound = Vec::with_capacity(fs.functions.len());
+    crate::memgov::check_search("<function_score>")?;
     for f in fs.functions.iter() {
+        crate::util::in_time();
         let filter = match &f.filter {
             Some(q) => Some(among(st, &base.docs, || ctx.eval(q, st, false))?.docs),
             None => None,
@@ -821,6 +823,7 @@ pub fn eval_function_score(ctx: &ShardCtx<'_>, fs: &FunctionScore, st: &SegState
             })
             .collect();
         for &row in chunk {
+            crate::util::paced(bound.len());
             let qs = base.scores.as_ref().map_or(1.0, |s| s[row as usize]);
             // values of the functions whose filter admits the row, combined by score_mode
             let (mut acc, mut weights, mut n) = (None::<f64>, 0f64, 0usize);

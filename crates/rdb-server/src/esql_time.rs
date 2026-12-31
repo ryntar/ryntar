@@ -232,6 +232,7 @@ impl Unit {
             let mut turns = 0;
             while at < to {
                 turns += 1;
+                crate::util::paced(1);
                 if turns > MOST {
                     return about(width);
                 }
@@ -262,6 +263,7 @@ impl Unit {
                     Unit::Fixed(ms) => ms,
                 });
             }
+            crate::util::paced(1);
             at = self.next(at, zone);
             if at >= to {
                 return true;

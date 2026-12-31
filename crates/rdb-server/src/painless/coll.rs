@@ -1952,7 +1952,7 @@ pub fn fixed(run: &mut Run, class: &str, name: &str, a: &[V]) -> EsResult<Option
                 })
             }
             ("requireNonNull", [x, ..]) => x.clone(),
-            ("compare", [x, y, by]) => match call::identical(x, y) {
+            ("compare", [x, y, by]) => match call::identical(x, y)? {
                 true => V::I32(0),
                 false => V::I32(run.int_of(by, &[x.clone(), y.clone()])?),
             },

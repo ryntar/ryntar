@@ -509,6 +509,7 @@ impl ColLeaf {
             if m.null_count >= n {
                 continue;
             }
+            crate::util::paced(16);
             let Some((lo, hi)) = block_keys(ty, m) else { continue };
             if !overlaps(&self.ivs, lo, hi) {
                 continue;

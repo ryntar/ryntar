@@ -164,9 +164,11 @@ pub fn spelled_out(m: &Mapping, root: &Map<String, J>) -> EsResult<Option<Map<St
     if m.nested.is_empty() && m.disabled.is_empty() && m.flattened.is_empty() {
         return Ok(None);
     }
-    let mut path = Vec::new();
-    match has_any(m, &mut path, root) {
-        true => spell(m, "", root).map(Some),
+    // (no name that is longer names one of them)
+    let most = Longest::new();
+    let mut path = String::new();
+    match has_any(m, &most, &mut path, root) {
+        true => spell(m, longest(m, &most), "", root).map(Some),
         false => Ok(None),
     }
 }
@@ -181,19 +183,49 @@ fn objects(v: &J) -> impl Iterator<Item = &Map<String, J>> {
         .chain(many.into_iter().flatten().filter_map(J::as_object))
 }
 
-fn has_any<'d>(m: &Mapping, path: &mut Vec<&'d str>, o: &'d Map<String, J>) -> bool {
-    o.iter().any(|(k, v)| {
-        if k.contains('.') && special_above(m, &path.join("."), k).is_some() {
-            return true;
-        }
-        path.push(k);
-        let found = objects(v).any(|o| has_any(m, path, o));
-        path.pop();
-        found
+type Longest = std::cell::OnceCell<usize>;
+
+/// The length of the longest name of what has rules of its own; it is not looked for before it is needed.
+fn longest(m: &Mapping, known: &Longest) -> usize {
+    *known.get_or_init(|| {
+        let all = m.nested.keys().chain(&m.disabled).chain(&m.flattened);
+        all.map(String::len).max().unwrap_or(0)
     })
 }
 
-fn spell(m: &Mapping, within: &str, o: &Map<String, J>) -> EsResult<Map<String, J>> {
+/// Whether a key with dots names something within one of them; `path`: that of `o`.
+fn has_any(m: &Mapping, most: &Longest, path: &mut String, o: &Map<String, J>) -> bool {
+    let start = path.len();
+    for (k, v) in o {
+        let dotted = k.contains('.');
+        if !dotted && objects(v).next().is_none() {
+            continue;
+        }
+        if start > 0 {
+            path.push('.');
+        }
+        let from = path.len();
+        path.push_str(k);
+        let most_long = longest(m, most);
+        let dots = k
+            .match_indices('.')
+            .map(|(i, _)| from + i)
+            .take_while(|e| *e <= most_long);
+        let special = |p: &str| m.nested.contains_key(p) || m.disabled.contains(p) || m.flattened.contains(p);
+        let found = dots.into_iter().any(|e| special(&path[..e]))
+            || path.len() < most_long && objects(v).any(|o| has_any(m, most, path, o));
+        path.truncate(start);
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn spell(m: &Mapping, most: usize, within: &str, o: &Map<String, J>) -> EsResult<Map<String, J>> {
+    if within.len() >= most {
+        return Ok(o.clone());
+    }
     let mut out = Map::new();
     for (k, v) in o {
         let dot = special_above(m, within, k);
@@ -214,10 +246,10 @@ fn spell(m: &Mapping, within: &str, o: &Map<String, J>) -> EsResult<Map<String, 
         };
         if !m.disabled.contains(&path) && !m.flattened.contains(&path) {
             match &mut v {
-                J::Object(o) => *o = spell(m, &path, o)?,
+                J::Object(o) => *o = spell(m, most, &path, o)?,
                 J::Array(a) => {
                     for o in a.iter_mut().filter_map(J::as_object_mut) {
-                        *o = spell(m, &path, o)?;
+                        *o = spell(m, most, &path, o)?;
                     }
                 }
                 _ => {}

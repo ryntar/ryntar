@@ -278,11 +278,19 @@ fn quoted(src: &str, at: usize) -> EsResult<(String, usize)> {
     let bad = |at: usize, what: &str| parsing(src, at, format!("token recognition error at: '{what}'"));
     let line = |i: usize| src[i..].find(['\n', '\r']).map_or(src.len(), |n| i + n);
     if src[at..].starts_with("\"\"\"") {
-        let end = line(at);
-        let rest = &src[at + 3..end.max(at + 3)];
-        let Some(n) = rest.find("\"\"\"") else {
-            return Err(bad(at, &src[at..end]));
-        };
+        let rest = &src[at + 3..];
+        // (up to its end or that of the line, not further: there may be many texts in a line)
+        let mut n = 0;
+        loop {
+            match rest[n..].find(['"', '\n', '\r']).map(|i| n + i) {
+                Some(i) if rest[i..].starts_with("\"\"\"") => {
+                    n = i;
+                    break;
+                }
+                Some(i) if rest[i..].starts_with('"') => n = i + 1,
+                _ => return Err(bad(at, &src[at..line(at)])),
+            }
+        }
         // (two more quotes belong to the text)
         let more = rest[n + 3..].bytes().take(2).take_while(|c| *c == b'"').count();
         return Ok((rest[..n + more].to_string(), at + 6 + n + more));
@@ -865,6 +873,7 @@ impl<'a> Parser<'a> {
                         self.back(l.at);
                         return Err(self.unexpected("UNQUOTED_SOURCE"));
                     };
+                    crate::util::paced(1 + meta.len());
                     if let Some((_, at)) = meta.iter().find(|m| m.0 == name) {
                         let (line, Column(col, _)) = line_col(self.src, *at);
                         return Err(parsing(
@@ -1242,6 +1251,7 @@ impl<'a> Parser<'a> {
                 }
             };
         }
+        crate::util::paced(1 + p.all.len());
         if let Some((_, g)) = p.all.iter().find(|(n, _)| p.named && n == which) {
             return Ok(g.clone());
         }
@@ -1852,6 +1862,7 @@ impl<'a> Parser<'a> {
                     ),
                 ));
             }
+            crate::util::paced(1 + all.len());
             if all.iter().any(|o| o.0 == name) {
                 return Err(parsing(
                     self.src,

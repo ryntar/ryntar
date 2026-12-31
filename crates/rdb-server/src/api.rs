@@ -2165,6 +2165,13 @@ impl Server {
     }
 
     fn health(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+        // (as in Elasticsearch; and there may be many that wait here, each with what it sent)
+        if !req.body.is_empty() {
+            return Err(EsError::illegal(format!(
+                "request [{} {}] does not support having a body",
+                req.method, req.path
+            )));
+        }
         let wait = req.param("wait_for_status");
         let end = Instant::now() + health_timeout(req)?;
         let rank = |s: &str| match s {
@@ -4591,6 +4598,8 @@ impl Server {
             .map(|i| dropped.get(i) == Some(&true) || ingest_errors.get(i).is_some_and(|e| e.is_some()))
             .collect();
         let skipped = |i: usize| skip[i];
+        // the operations of each name, once a stream may have to be made
+        let mut by_name = None;
         // a delete makes no index, unless its version has to be kept
         let is_plain_delete = |action: &str, idx: &str, cas: &Option<(u64, u64)>| {
             action == "delete"
@@ -4627,7 +4636,15 @@ impl Server {
             };
             // (streams are created here: it may have to wait, which the threads below must not)
             if target.is_none() {
-                let docs = ops.iter().filter(|op| op.1 == *idx);
+                crate::util::in_time();
+                let of = by_name.get_or_insert_with(|| {
+                    let mut all: HashMap<&str, Vec<usize>> = HashMap::new();
+                    for (i, op) in ops.iter().enumerate() {
+                        all.entry(op.1.as_str()).or_default().push(i);
+                    }
+                    all
+                });
+                let docs = of.get(idx.as_str()).into_iter().flatten().map(|i| &ops[*i]);
                 failed.create(self, idx, docs.map(|op| (op.0 == "create", op.3)));
             }
             targets.insert(idx.as_str(), target);

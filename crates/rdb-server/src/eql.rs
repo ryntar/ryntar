@@ -231,7 +231,7 @@ enum Ex {
     In(Box<Ex>, Vec<J>),
     IsNull(Box<Ex>),
     /// `:`: whether a text is like a pattern, in either case
-    Like(Box<Ex>, String),
+    Like(Box<Ex>, Vec<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -340,7 +340,10 @@ impl Ex {
             Ex::Cmp(op, ..) => json!({"compare": OPS.iter().find(|x| x.1 == *op).map_or("", |x| x.0)}),
             Ex::In(_, list) => json!({"in": list}),
             Ex::IsNull(_) => json!({"is_null": true}),
-            Ex::Like(_, p) => json!({"like": p}),
+            Ex::Like(_, p) => match &p[..] {
+                [one] => json!({"like": one}),
+                all => json!({"like": all}),
+            },
         });
     }
 
@@ -376,7 +379,16 @@ impl Ex {
                     Ex::Cmp(OPS.iter().find(|x| *v == x.0)?.1, a, b)
                 }
                 "in" => Ex::In(last()?, v.as_array()?.clone()),
-                "like" => Ex::Like(last()?, v.as_str()?.to_string()),
+                "like" => Ex::Like(
+                    last()?,
+                    match v {
+                        J::String(one) => vec![one.clone()],
+                        all => {
+                            let all = all.as_array()?.iter();
+                            all.map(|p| p.as_str().map(String::from)).collect::<Option<_>>()?
+                        }
+                    },
+                ),
                 "is_null" => Ex::IsNull(last()?),
                 "function" => {
                     let f = FUNCTIONS.iter().find(|x| *v == x.0)?.1;
@@ -685,8 +697,14 @@ impl Ex {
                 J::Bool(list.iter().any(|y| order(&x, y) == Some(std::cmp::Ordering::Equal)))
             }
             Ex::IsNull(a) => J::Bool(a.eval(vals).is_null()),
-            Ex::Like(a, pattern) => J::Bool(match &*a.eval(vals) {
-                J::String(s) => like(&s.to_lowercase(), pattern),
+            Ex::Like(a, patterns) => J::Bool(match &*a.eval(vals) {
+                J::String(s) => {
+                    let s = s.to_lowercase();
+                    patterns.iter().any(|p| {
+                        crate::util::paced(1);
+                        like(&s, p)
+                    })
+                }
                 _ => false,
             }),
             Ex::Call(Fun::Concat, args, _) => {
@@ -1230,6 +1248,8 @@ impl Parser {
             _ => vec![self.value()?],
         };
         let mut any = Vec::with_capacity(patterns.len());
+        // (those of an expression stand together: it may be long)
+        let mut likes = Vec::new();
         for p in patterns {
             let J::String(p) = p else {
                 return Err(self.wrong(
@@ -1237,14 +1257,19 @@ impl Parser {
                     format!("second argument of [:] must be [string], found value [{p}]; consider using [==] instead"),
                 ));
             };
-            any.push(match &e {
+            match &e {
                 // (`\` is a character like any other here)
                 Ex::Field(f, _) => {
                     let p = p.replace('\\', "\\\\");
-                    Cond::Q(json!({"wildcard": {f.clone(): {"value": p, "case_insensitive": true}}}))
+                    any.push(Cond::Q(
+                        json!({"wildcard": {f.clone(): {"value": p, "case_insensitive": true}}}),
+                    ));
                 }
-                e => Cond::F(Ex::Like(Box::new(e.clone()), p.to_lowercase())),
-            });
+                _ => likes.push(p.to_lowercase()),
+            }
+        }
+        if !likes.is_empty() {
+            return Ok(Cond::F(Ex::Like(Box::new(e), likes)));
         }
         Ok(match any.pop() {
             Some(one) if any.is_empty() => one,
@@ -1610,6 +1635,12 @@ fn sequence(
         if is_until {
             p.bump();
         }
+        // (before the keys of all are copied once more)
+        if !is_until && stages.len() == MAX_STAGES {
+            return Err(EsError::parsing(format!(
+                "a sequence of more than [{MAX_STAGES}] events"
+            )));
+        }
         let q = stage(p, cat_field)?;
         let mut k = common.clone();
         k.extend(keys(p)?);
@@ -1618,12 +1649,6 @@ fn sequence(
             break;
         }
         stages.push((q, k));
-    }
-    if stages.len() > MAX_STAGES {
-        return Err(EsError::parsing(format!(
-            "a sequence of [{}] events: the most is [{MAX_STAGES}]",
-            stages.len()
-        )));
     }
     if stages.len() < 2 {
         return Err(p.fail("mismatched input"));

@@ -348,6 +348,7 @@ impl Collapse {
                 return Err(refused(e).at_end(&["collapse", "inner_hits"]));
             };
             // (the last one of a name counts)
+            crate::util::paced(1 + inner_hits.len());
             inner_hits.retain(|(n, _)| n != name);
             inner_hits.push((name.to_string(), d.clone()));
         }
@@ -2526,6 +2527,7 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
         segs.sort_unstable();
         segs.dedup();
         for si in segs {
+            crate::util::in_time();
             let st = &t.snap.segs[si];
             let rows = window.iter().filter(|c| c.seg == si).map(|c| c.row).collect();
             let res = crate::scorefn::among(st, &rows, || ctx.eval(&r.query, st, true))?;
@@ -3758,6 +3760,7 @@ fn legacy_rank(
         let mut sel: Vec<(u32, f32)> = Vec::new();
         let mut thr: Option<(u32, f32)> = None;
         for row in docs {
+            crate::util::paced(specs.len());
             let score = scores.map_or(f32::NAN, |s| s[row as usize]);
             if score > *max_score {
                 *max_score = score;
@@ -3803,8 +3806,9 @@ fn legacy_rank(
         if presorted && taken >= k {
             break;
         }
-        if any_costly {
-            crate::util::in_time();
+        match any_costly {
+            true => crate::util::in_time(),
+            false => crate::util::paced(srcs.len()),
         }
         let score = scores.map_or(f32::NAN, |s| s[row as usize]);
         if score > *max_score {
@@ -5144,6 +5148,7 @@ fn collapse_inner_hits(
     body.shift_remove("ignore_unmapped");
     body.entry("size").or_insert(json!(3));
     crate::memgov::check_search("<inner_hits>")?;
+    crate::util::in_time();
     let body = J::Object(body);
     let mut inner = SearchReq::parse(&body, &[])?;
     let window = inner.from.saturating_add(inner.size);

@@ -658,8 +658,9 @@ impl Log {
         for s in self.cold.drain(..whole) {
             self.cold_len -= s.ids.len();
         }
-        if let Some(s) = self.cold.first_mut().map(Arc::make_mut) {
-            let n = s.ids.partition_point(|i| *i <= last);
+        let n = self.cold.first().map_or(0, |s| s.ids.partition_point(|i| *i <= last));
+        // (one that a snapshot has too is copied only when it changes)
+        if let Some(s) = self.cold.first_mut().filter(|_| n > 0).map(Arc::make_mut) {
             s.ids.cut(n);
             s.at.cut(n);
             s.len.cut(n);
@@ -697,6 +698,8 @@ impl Log {
         for id in ids {
             if let Some((bi, Ok(_))) = self.hot_at(id) {
                 Arc::make_mut(&mut self.hot[bi]);
+            } else if let Some((s, _)) = self.seg_of(id) {
+                Arc::make_mut(&mut self.cold[s]);
             }
         }
     }

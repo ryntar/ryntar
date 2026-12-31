@@ -1331,6 +1331,7 @@ impl Keyer {
                 let clean = m.null_count == 0 && !m.has_nan && m.has_minmax;
                 let mut loaded = false;
                 for (j, (from, to)) in ranges.iter().enumerate() {
+                    crate::util::paced(1 + sel.rows.len() / 8);
                     // (the rows of the block once for every bucket)
                     crate::memgov::tick("<agg>");
                     let inside = |v: f64| from.is_none_or(|f| v >= f) && to.is_none_or(|t| v < t);
@@ -1368,14 +1369,17 @@ impl Keyer {
                     // (the rows of the block once for every bucket)
                     crate::memgov::tick("<agg>");
                     let start = sc.grows.len();
-                    let have = f.range_cardinality(lo..hi);
-                    if have == 0 {
-                        continue;
-                    }
-                    if have == (hi - lo) as u64 {
-                        sc.grows.extend_from_slice(sel.rows);
-                        sc.groups.push((j as u32, start..sc.grows.len(), sel.all));
-                        continue;
+                    // (a group of a few rows, of which there may be many, asks for each of them)
+                    if sel.rows.len() > 64 {
+                        let have = f.range_cardinality(lo..hi);
+                        if have == 0 {
+                            continue;
+                        }
+                        if have == (hi - lo) as u64 {
+                            sc.grows.extend_from_slice(sel.rows);
+                            sc.groups.push((j as u32, start..sc.grows.len(), sel.all));
+                            continue;
+                        }
                     }
                     for &i in sel.rows {
                         if f.contains(lo + i) {
@@ -1468,6 +1472,7 @@ impl Pieces {
             if p.starts.len() >= cap {
                 return None;
             }
+            crate::util::paced(16);
             let key = k.key(t);
             let next = by_key.len() as u32;
             let o = *by_key.entry(key).or_insert(next);
@@ -2148,6 +2153,7 @@ impl Table {
             }
             let keyer = keyer.as_ref();
             for (j, acc) in accs.iter_mut().enumerate() {
+                crate::util::paced(1 + sel.rows.len() / 8);
                 let carry = |o: u32| carry_met(*first + j, keyer, o, base, &known);
                 match &a {
                     Assign::Nothing => {}
@@ -3095,6 +3101,7 @@ impl Tree {
             }
         }
         for (o, rows, all) in groups {
+            crate::util::paced(1 + rows.len() * self.subs.len());
             let key = self.keyer.key(o)?;
             let bucket = bucket_mut(d, s, key)?;
             bucket.count += rows.len() as u64;

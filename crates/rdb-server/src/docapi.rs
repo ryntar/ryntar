@@ -759,22 +759,18 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             }
             if !no_parent {
                 // an object is listed when it matches, or when a field below it does
-                let below = |o: &str| {
-                    m.fields.values().any(|f| {
-                        f.shingle == 0
-                            && !f.hidden
-                            && f.path.starts_with(o)
-                            && f.path[o.len()..].starts_with('.')
-                            && wanted(&f.path)
-                            && is_full(&f.path)
-                    })
-                };
+                let mut above = std::collections::HashSet::new();
+                for f in m.fields.values() {
+                    if f.shingle == 0 && !f.hidden && f.path.contains('.') && wanted(&f.path) && is_full(&f.path) {
+                        above.extend(f.path.match_indices('.').map(|(i, _)| &f.path[..i]));
+                    }
+                }
                 let parents: crate::btree::BTreeSet<&String> = m.objects.iter().chain(m.nested.keys()).collect();
                 let parents = parents.into_iter().filter(|p| !crate::semantic::is_chunks(&m, p));
                 for o in parents {
                     let in_nested = m.nested.keys().any(|n| o == n || o.starts_with(&format!("{n}.")));
                     // (without the empty ones only what holds a field that is told of)
-                    let told = below(o) || with_empty && wanted(o);
+                    let told = above.contains(o.as_str()) || with_empty && wanted(o);
                     if told && !(no_nested && in_nested) {
                         let ty = if m.nested.contains_key(o) { "nested" } else { "object" };
                         add(o, ty, false, false, false, &i.name);
@@ -792,10 +788,12 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     }
     let mut out = Map::new();
     for (field, by_type) in fields {
+        crate::util::in_time();
         let mapped: usize = by_type.values().map(|v| v.3.len()).sum();
         let unmapped = include_unmapped && mapped < names.len();
         // the indices are listed when the field is not the same everywhere
-        let seen: Vec<String> = by_type.values().flat_map(|v| v.3.iter().cloned()).collect();
+        let all = by_type.values().filter(|_| unmapped).flat_map(|v| v.3.iter().cloned());
+        let seen: std::collections::HashSet<String> = all.collect();
         let by_type: Vec<_> = by_type
             .into_iter()
             .filter(|(ty, _)| types.as_ref().is_none_or(|t| t.contains(ty)))
@@ -818,7 +816,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
             entry.insert(ty.to_string(), c);
         }
         if unmapped && !entry.is_empty() {
-            let mut rest: Vec<&String> = names.iter().filter(|n| !seen.contains(n)).collect();
+            let mut rest: Vec<&String> = names.iter().filter(|n| !seen.contains(n.as_str())).collect();
             rest.sort();
             entry.insert(
                 "unmapped".into(),

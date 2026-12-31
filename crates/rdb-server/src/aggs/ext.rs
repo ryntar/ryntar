@@ -1885,6 +1885,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
             None if filtered || !from_dictionary => live(all.clone()),
             None => all.clone(),
         };
+        crate::util::in_time();
         bg.superset += if filtered { counted.len() } else { st.seg.rows as u64 };
         let Some(f) = field else { continue };
         if def.text.is_some() {
@@ -1904,6 +1905,7 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                         crate::memgov::check_search("<agg>")?;
                     }
                     let mut keys = row_terms(&dv, multi.as_deref(), row);
+                    crate::util::paced(keys.len());
                     keys.dedup();
                     for k in keys {
                         *bg.freq.entry(k).or_default() += 1;
@@ -1927,7 +1929,9 @@ fn background(def: &SigDef, ctx: &ShardCtx<'_>) -> EsResult<Background> {
                     let mut keys = Vec::new();
                     for object in crate::nested::children(&level.join, row) {
                         keys.extend(row_terms(&dv, multi.as_deref(), object as u32));
+                        crate::util::paced(1);
                     }
+                    crate::util::paced(keys.len());
                     keys.sort();
                     keys.dedup();
                     for k in keys {

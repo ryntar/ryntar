@@ -667,6 +667,7 @@ impl Node<'_> {
                 for p in lists {
                     if let Ok(i) = p.docs.binary_search(&doc) {
                         let range = p.pos_start[i] as usize..p.pos_start[i + 1] as usize;
+                        crate::util::paced(1 + range.len());
                         out.extend(p.positions[range].iter().map(|&pos| Span {
                             start: pos,
                             end: pos + 1,
@@ -707,6 +708,9 @@ impl Node<'_> {
             }
             Node::Containing(big, little) => {
                 let little = little.spans(doc);
+                if little.is_empty() {
+                    return little;
+                }
                 let mut at = 0;
                 let mut out = Vec::new();
                 for b in big.spans(doc) {
@@ -723,6 +727,9 @@ impl Node<'_> {
             }
             Node::Within(little, big) => {
                 let big = big.spans(doc);
+                if big.is_empty() {
+                    return big;
+                }
                 let mut at = 0;
                 let mut out = Vec::new();
                 for l in little.spans(doc) {
@@ -774,6 +781,7 @@ fn merged(mut lists: Vec<Vec<Span>>) -> Vec<Span> {
         .map(|(i, l)| Reverse(((l[0].start, l[0].end), i)))
         .collect();
     while let Some(Reverse((_, i))) = next.pop() {
+        crate::util::paced(1);
         out.push(lists[i][at[i]]);
         at[i] += 1;
         if let Some(s) = lists[i].get(at[i]) {
@@ -793,6 +801,7 @@ fn ordered(lists: &[(u32, Vec<Span>)], slop: i64) -> Vec<Span> {
     };
     let mut at = vec![0usize; rest.len()];
     for s in first.iter().filter(|s| s.start >= *gap) {
+        crate::util::paced(1 + rest.len());
         let (mut end, mut width) = (s.end, 0u32);
         for ((gap, l), i) in rest.iter().zip(at.iter_mut()) {
             while l.get(*i).is_some_and(|n| n.start < end + gap) {
@@ -835,6 +844,7 @@ fn near_unordered(lists: Vec<(u32, Vec<Span>)>, slop: i64) -> Vec<Span> {
         heap[k] = i;
     }
     while heap.len() > 1 {
+        crate::util::paced(1);
         let i = heap[1];
         let top = cur(&at, i);
         let width = end - top.0;

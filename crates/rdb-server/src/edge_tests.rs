@@ -1513,3 +1513,157 @@ fn a_transform_does_not_read_what_it_writes() {
     let (st, why) = bad(&s, "PUT /_transform/own", t);
     assert!(st == 400 && why.contains("is included in source expression"), "{why}");
 }
+
+/// Keys with dots become objects in the order they had, whatever happens to one of them.
+#[test]
+fn dots_are_expanded_all_at_once() {
+    let s = server();
+    let run = |source: J, more: J| {
+        let mut how = json!({"field": "*"});
+        for (k, v) in more.as_object().into_iter().flatten() {
+            how[k] = v.clone();
+        }
+        let p = json!({"processors": [{"dot_expander": how}]});
+        let r = good(
+            &s,
+            "POST /_ingest/pipeline/_simulate",
+            json!({"pipeline": p, "docs": [{"_source": source}]}),
+        );
+        r["docs"][0]["doc"]["_source"].clone()
+    };
+    let one = json!({"a.b": 1, "x": 2, "a.c": 3, "d.e.f": null});
+    assert_eq!(
+        run(one, J::Null),
+        json!({"x": 2, "a": {"b": 1, "c": 3}, "d": {"e": {"f": null}}})
+    );
+    // (what comes after the one that fails is left as it is)
+    let two = json!({"a.b": 1, "x": 2, "x.y": 3, "z.z": 4});
+    assert_eq!(
+        run(two, json!({"ignore_failure": true})),
+        json!({"x": 2, "x.y": 3, "z.z": 4, "a": {"b": 1}})
+    );
+}
+
+/// Several patterns after `:` are one condition on an expression.
+#[test]
+fn eql_compares_an_expression_with_many_patterns() {
+    let s = server();
+    for (i, n) in ["Cmd.exe", "bash", "zsh"].iter().enumerate() {
+        let d = json!({"@timestamp": i, "event": {"category": "process"}, "p": {"n": n}});
+        good(&s, &format!("PUT /ev/_doc/{i}?refresh=true"), d);
+    }
+    let found = |of: &str| {
+        let q = format!("process where {of}");
+        good(&s, "POST /ev/_eql/search", json!({"query": q}))["hits"]["total"]["value"].clone()
+    };
+    assert_eq!(found("concat(p.n.keyword, \"!\") : (\"cmd*\", \"Z?H!\", \"zsh!\")"), 2);
+    assert_eq!(found("concat(p.n.keyword, \"!\") : \"BASH!\""), 1);
+    assert_eq!(found("not concat(p.n.keyword, \"!\") : (\"b*\", \"c*\")"), 1);
+}
+
+/// The points of a document are read one by one, or all.
+#[test]
+fn scripts_read_every_point() {
+    let s = server();
+    good(
+        &s,
+        "PUT /pts",
+        json!({"mappings": {"properties": {"p": {"type": "geo_point"}}}}),
+    );
+    good(
+        &s,
+        "PUT /pts/_doc/1?refresh=true",
+        json!({"p": [[1, 10], [2, 20], [3, 30]]}),
+    );
+    good(&s, "PUT /pts/_doc/2?refresh=true", json!({"p": [4, 40]}));
+    let script = "double n = 0; for (int i = 0; i < doc['p'].size(); ++i) { n += doc['p'].get(i).lat } \
+                  for (def x : doc['p']) { n += 100 * x.lon } Math.round(n)";
+    let r = good(
+        &s,
+        "POST /pts/_search",
+        json!({"sort": "_doc", "script_fields": {"n": {"script": script}}}),
+    );
+    let of = |i: usize| r["hits"]["hits"][i]["fields"]["n"][0].clone();
+    assert_eq!((of(0), of(1)), (json!(660), json!(440)));
+}
+
+/// `include_unmapped` tells of the indices without the field, and objects are told of by what is in them.
+#[test]
+fn field_caps_tell_of_indices_without_the_field() {
+    let s = server();
+    let m = |p: J| json!({"mappings": {"properties": p}});
+    good(
+        &s,
+        "PUT /fc1",
+        m(json!({"o": {"properties": {"in": {"properties": {"k": {"type": "long"}}}}}})),
+    );
+    good(&s, "PUT /fc2", m(json!({"z": {"type": "long"}})));
+    good(
+        &s,
+        "PUT /fc3",
+        m(json!({"o": {"properties": {"in": {"properties": {"k": {"type": "long"}}}}}})),
+    );
+    let r = good(&s, "GET /fc*/_field_caps?fields=o.in.k&include_unmapped=true", J::Null);
+    let f = &r["fields"];
+    assert_eq!(f["o.in.k"]["unmapped"]["indices"], json!(["fc2"]));
+    assert_eq!(f["o.in.k"]["long"]["indices"], json!(["fc1", "fc3"]));
+    assert!(f["o"]["object"].is_object() && f["o.in"]["object"].is_object(), "{f}");
+}
+
+/// The holes of a polygon over the 180th meridian stay in its parts, and points are in one of many parts.
+#[test]
+fn holes_beyond_the_date_line() {
+    let s = server();
+    good(
+        &s,
+        "PUT /far",
+        json!({"mappings": {"properties": {"p": {"type": "geo_point"}}}}),
+    );
+    for (i, p) in [[175, 0], [-175, 0], [177, 0], [-177, 5], [0, 0]].iter().enumerate() {
+        good(&s, &format!("PUT /far/_doc/{i}?refresh=true"), json!({ "p": p }));
+    }
+    let ring = |a: i32, b: i32, h: i32| json!([[a, -h], [b, -h], [b, h], [a, h], [a, -h]]);
+    let shape = json!({"type": "polygon", "coordinates": [ring(170, 190, 10), ring(176, 178, 1)]});
+    let q = json!({"geo_shape": {"p": {"shape": shape}}});
+    assert_eq!(ids(&s, "far", q), ["0", "1", "3"]);
+}
+
+/// Texts in three quotes end where they end, however many are in a line.
+#[test]
+fn esql_reads_texts_in_three_quotes() {
+    let s = server();
+    let all = r#"ROW a = """x"y""", b = """""", c = """q""""" | EVAL d = CONCAT(a, b, c)"#;
+    let r = good(&s, "POST /_query", json!({ "query": all }));
+    assert_eq!(r["values"][0][3], json!("x\"yq\"\""));
+    let (st, why) = bad(&s, "POST /_query", json!({"query": "ROW a = \"\"\"x\ny\"\"\""}));
+    assert!(st == 400 && why.contains("token recognition error"), "{why}");
+    let case = "ROW a = CASE(false, 1, null, 2, false, 3, true, 4, 5), b = CASE(false, 1, false, 2)";
+    assert_eq!(
+        good(&s, "POST /_query", json!({"query": case}))["values"],
+        json!([[4, null]])
+    );
+}
+
+/// What a script reads and writes as JSON is what it makes.
+#[test]
+fn a_json_of_a_script_counts() {
+    let s = server();
+    let run = |source: &str| {
+        call(
+            &s,
+            "POST /_scripts/painless/_execute",
+            json!({"script": {"source": source}}),
+        )
+    };
+    assert_eq!(
+        run("Json.load('{\"a\": [1, {\"b\": \"c\"}]}').a[1].b").1["result"],
+        json!("c")
+    );
+    assert_eq!(
+        run("Json.dump(['a': [1, 2]], true)").1["result"],
+        json!("{\n  \"a\": [\n    1,\n    2\n  ]\n}")
+    );
+    let deep = "def l = []; for (int i = 0; i < 90000; ++i) l.add(1); for (int i = 0; i < 900; ++i) l = [l]; Json.dump(l, true).length()";
+    let (st, r) = run(deep);
+    assert!(st == 400 && r.to_string().contains("larger than the limit"), "{st} {r}");
+}

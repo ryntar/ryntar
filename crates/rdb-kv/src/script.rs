@@ -181,6 +181,10 @@ fn shebang(code: &[u8], need_name: bool) -> Result<(u32, Option<String>, &[u8]),
         return Ok((0, None, code));
     }
     let end = code.iter().position(|&b| b == b'\n').unwrap_or(code.len());
+    // (it is told of in errors, more than once)
+    if end > 64 << 10 {
+        return Err("ERR The first line of a script is too long".into());
+    }
     let line = s(&code[2..end]);
     let (engine, opts) = line.split_once(' ').unwrap_or((line.as_str(), ""));
     let parts = opts.split_whitespace();
@@ -2848,6 +2852,15 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
         if r.kv.repl.replica.load(Ordering::Relaxed) {
             return Some(Reply::err("READONLY You can't write against a read only replica."));
         }
+    }
+    // (not in the middle of what it writes)
+    if spec.flags & cmd::DENYOOM != 0
+        && !r.o.loading
+        && !r.o.over_limit
+        && r.kv.crowded.load(Ordering::Relaxed)
+        && !r.kv.script_wrote.load(Ordering::Relaxed)
+    {
+        return Some(crate::behind());
     }
     if spec.flags & cmd::DENYOOM != 0
         && r.flags & ALLOW_OOM == 0

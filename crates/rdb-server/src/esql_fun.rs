@@ -2198,10 +2198,11 @@ fn java_regex(pattern: &str) -> EsResult<Option<regex::Regex>> {
                 i += 1;
                 match e {
                     'Q' => {
-                        let rest: String = c[i + 1..].iter().collect();
-                        let end = rest.find("\\E").unwrap_or(rest.len());
-                        out.push_str(&regex::escape(&rest[..end]));
-                        i += rest[..end].chars().count() + if end < rest.len() { 2 } else { 0 };
+                        let rest = &c[i + 1..];
+                        let end = rest.windows(2).position(|w| w == ['\\', 'E']);
+                        let n = end.unwrap_or(rest.len());
+                        out.push_str(&regex::escape(&rest[..n].iter().collect::<String>()));
+                        i += n + if end.is_some() { 2 } else { 0 };
                     }
                     'd' if class > 0 => out.push_str("0-9"),
                     'd' => out.push_str("[0-9]"),

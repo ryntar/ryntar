@@ -242,6 +242,10 @@ fn resume<const FOLD: bool>(next: Option<&Tok>, s: &[u8], from: usize) -> Option
 #[inline]
 fn find_folded(l: &[u8], s: &[u8]) -> Option<usize> {
     let (first, rest) = l.split_first()?;
+    // (a long one could be compared in full at each place)
+    if rest.len() > 64 {
+        return memchr::memmem::find(&s.to_ascii_lowercase(), l);
+    }
     let up = first.to_ascii_uppercase();
     let mut at = 0;
     while at + l.len() <= s.len() {

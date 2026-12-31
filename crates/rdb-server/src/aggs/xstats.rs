@@ -1247,6 +1247,7 @@ fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
                 }
                 let units: Vec<u16> = v.encode_utf16().collect();
                 let len = units.len() as i32;
+                crate::util::paced(units.len());
                 st.total += len as u64;
                 st.min = st.min.min(len);
                 st.max = st.max.max(len);
@@ -1279,6 +1280,7 @@ fn collect_plain(x: &SDef, s: &mut SSt, cols: &[Option<Col>], row: u32) {
                 vals.push(pick(&mut nums, *mode));
             }
             if !names.is_empty() {
+                crate::util::paced(1 + names.len() * names.len() / 2);
                 run.add(&names, &vals);
             }
         }

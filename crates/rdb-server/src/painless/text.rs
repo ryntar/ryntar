@@ -598,6 +598,7 @@ pub fn valued(v: &V) -> EsResult<String> {
     match v {
         V::Arr(l, t) if *t == table().of_prim(types::Prim::Char).array() => {
             let l = l.borrow();
+            work_checked(l.len())?;
             let u: Vec<u16> = l.iter().filter_map(num::int).map(|c| c as u16).collect();
             Ok(String::from_utf16_lossy(&u))
         }
@@ -762,6 +763,7 @@ pub fn build(of: &Shared<Obj>, name: &str, a: &[V], this: &V) -> EsResult<Option
         "substring" | "subSequence" => {
             let to = if a.len() > 1 { int(a, 1) } else { n as i64 };
             let (from, to) = range(int(a, 0), to, n)?;
+            work_checked((to - from) / PIECE)?;
             return Ok(Some(said(&u[from..to])));
         }
         "indexOf" => return Ok(Some(V::I32(find_units(u, &g, int(a, 1).max(0) as usize) as i32))),

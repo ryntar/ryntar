@@ -235,7 +235,11 @@ fn fields(all: Option<&J>, within: &str, multi: Option<&str>) -> EsResult<()> {
     };
     for (name, f) in all {
         match multi {
-            None => crate::fieldnames::check_mapped(name, within, all)?,
+            None => {
+                // (more than there may be are not looked at one by one)
+                crate::mapping::check_levels(name, crate::mapping::MAX_LEVELS)?;
+                crate::fieldnames::check_mapped(name, within, all)?
+            }
             Some(of) if name.contains('.') => {
                 return Err(parsing(format!(
                     "Field name [{name}] which is a multi field of [{of}] cannot contain '.'"

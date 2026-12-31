@@ -2432,6 +2432,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             let have = &d.tags[*field];
             let mut m = Vec::new();
             let mut seen: WordSet<&String> = WordSet::default();
+            cost.step(1 + have.len() + vals.len())?;
             // (many values asked for, or there: each is looked up)
             let set: Option<WordSet<&String>> = (have.len() > 16 && vals.len() > 4).then(|| have.iter().collect());
             for (v, prefix) in vals {
@@ -2468,6 +2469,7 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
             hi,
             hi_ex,
         } => {
+            cost.step(1 + d.nums[*field].len() / 8)?;
             let ok = d.nums[*field]
                 .iter()
                 .any(|&x| (if *lo_ex { x > *lo } else { x >= *lo }) && (if *hi_ex { x < *hi } else { x <= *hi }));
@@ -2475,6 +2477,8 @@ fn eval<'a>(n: &Node, d: &'a Doc, st: &Stats, cost: &Until) -> Result<Option<R<'
         }
         Node::Geo { field, lon, lat, r } => {
             let v = &d.nums[*field];
+            // (a distance takes as long as many comparisons)
+            cost.step(1 + 4 * v.len())?;
             let ok = v
                 .chunks(2)
                 .any(|p| p.len() == 2 && crate::cmd::geo::distance(*lon, *lat, p[0], p[1]) <= *r);
@@ -3906,6 +3910,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 }
             }
             Step::Limit(o, n) => {
+                tryr!(cost.step(1 + rows.len()));
                 rows = rows.into_iter().skip(*o).take(*n).collect();
             }
         }

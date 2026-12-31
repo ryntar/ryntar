@@ -17,7 +17,7 @@
 //!   windows gets the full bitmap instead), candidate sets are tested row by row when small;
 //! - verifier: point reads of both columns and, for a multi-valued row, its further points.
 
-use super::clause::{restrict, score_of, Clause, Est, Verifier, Within};
+use super::clause::{score_of, Clause, Est, Verifier, Within};
 use super::leaf_basic::MatchNone;
 use crate::col::{Col, ColCursor};
 use crate::error::EsResult;
@@ -585,9 +585,15 @@ impl Clause for GeoLeaf {
 
     fn bitmap(&self, within: Option<&Within>) -> EsResult<RoaringBitmap> {
         if let Some(b) = self.full.get() {
-            let mut b = b.clone();
-            restrict(&mut b, within);
-            return Ok(b);
+            return Ok(match within {
+                Some(Within::Rows(w)) => {
+                    let mut of = RoaringBitmap::new();
+                    of.insert_range(w.clone());
+                    of & b
+                }
+                Some(Within::Set(s)) => b & *s,
+                None => b.clone(),
+            });
         }
         match within {
             None => self.full().cloned(),
@@ -598,8 +604,10 @@ impl Clause for GeoLeaf {
                     bump!(WINDOW_SCANS);
                     self.scan(w.clone(), None)
                 } else {
-                    let mut b = self.full()?.clone();
-                    restrict(&mut b, within);
+                    // (the rows of the window, not a copy of all)
+                    let mut b = RoaringBitmap::new();
+                    b.insert_range(w.clone());
+                    b &= self.full()?;
                     Ok(b)
                 }
             }
@@ -615,9 +623,7 @@ impl Clause for GeoLeaf {
                     }
                     Ok(RoaringBitmap::from_sorted_iter(out).unwrap_or_default())
                 } else if self.vx.is_some() {
-                    let mut b = self.full()?.clone();
-                    b &= *s;
-                    Ok(b)
+                    Ok(self.full()? & *s)
                 } else {
                     let (lo, hi) = (s.min().unwrap_or(0), s.max().map_or(0, |m| m + 1));
                     self.scan(lo..hi, Some(s))

@@ -163,7 +163,10 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
     let mut others: Vec<String> = Vec::new();
     // (whether any name is that of a view or of nothing at all)
     let mut any = false;
+    let mut known = std::collections::HashSet::new();
+    let views = srv.with_meta(SECTION, |m| m.map_or(0, |m| m.len()));
     for name in names.iter().flat_map(|n| n.split(',')).map(str::trim) {
+        crate::util::paced(1 + if name.contains('*') { views } else { 0 });
         let pattern = name.strip_prefix('-').unwrap_or(name);
         let all: Vec<String> = srv.with_meta(SECTION, |m| match pattern.contains('*') {
             true => (m.into_iter().flat_map(|m| m.keys()))
@@ -177,7 +180,9 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
                 .collect(),
         });
         if name.starts_with('-') {
-            found.retain(|v| !all.contains(v));
+            let all_of: std::collections::HashSet<&String> = all.iter().collect();
+            found.retain(|v| !all_of.contains(v));
+            known.retain(|v| !all_of.contains(v));
             if all.is_empty() || pattern.contains('*') {
                 others.push(name.into());
             }
@@ -190,7 +195,7 @@ fn named(srv: &Server, names: &[String]) -> EsResult<Option<(Vec<String>, Vec<St
             others.push(name.into());
         }
         for v in all {
-            if !found.contains(&v) {
+            if known.insert(v.clone()) {
                 found.push(v);
             }
         }

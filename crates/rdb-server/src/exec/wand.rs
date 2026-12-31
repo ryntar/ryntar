@@ -1237,6 +1237,7 @@ fn blend(
     let file = st.seg.reader.file_id();
     for (n, ti) in exp.entries.get(&file).into_iter().flatten() {
         let sim = &sims[*n as usize];
+        crate::util::paced(1 + ti.df as usize);
         let mut c = tf.postings(ti)?;
         hits.reserve(ti.df as usize);
         while c.doc() != NO_MORE {
@@ -1347,6 +1348,7 @@ fn dis_max_bound0(m: f32, boost: f32) -> f32 {
 /// `dis_max` (`eval` of `Q::DisMax`): per row the maximum `m` of the parts' scores (from 0) and the sum of the
 /// others, over the parts on the row in clause order; score `scoreform::best * boost`.
 struct DisMaxScorer<'a> {
+    pace: crate::util::Pace,
     ps: Vec<Box<dyn DocScorer + 'a>>,
     tie: f32,
     boost: f32,
@@ -1376,6 +1378,7 @@ impl<'a> DisMaxScorer<'a> {
             f32::INFINITY
         };
         let mut s = DisMaxScorer {
+            pace: Default::default(),
             ps,
             tie,
             boost,
@@ -1393,6 +1396,7 @@ impl<'a> DisMaxScorer<'a> {
             return NO_MORE;
         }
         let mut cand = NO_MORE;
+        self.pace.step(self.ps.len());
         for p in self.ps.iter_mut() {
             cand = cand.min(p.advance(target));
         }
@@ -1483,6 +1487,7 @@ pub(crate) fn loose(b: f64) -> f32 {
 /// rows where what is known of the parts read so far and the bounds of the others do not. Optional parts (the `should`
 /// of a `bool`) only add to the score; where the others alone cannot beat the threshold, one of them has to be there.
 struct ConjScorer<'a> {
+    pace: crate::util::Pace,
     /// in the order of the query
     ps: Vec<Box<dyn DocScorer + 'a>>,
     /// parts, the cheapest first
@@ -1516,6 +1521,7 @@ impl<'a> ConjScorer<'a> {
         order.sort_by_key(|&i| (ps[i].cost(), i));
         let n = ps.len();
         let mut s = ConjScorer {
+            pace: Default::default(),
             ps,
             order,
             doc: 0,
@@ -1607,6 +1613,7 @@ impl<'a> ConjScorer<'a> {
             return NO_MORE;
         }
         'outer: loop {
+            self.pace.step(self.ps.len());
             if let Some(thr) = self.thr {
                 target = self.in_range(target, thr);
             }
@@ -2114,6 +2121,7 @@ enum Lead {
 /// A `bool` (`eval_bool`): rows of every `must` part and filter, none of the `must_not` clauses, and at least
 /// `min_should` of the `should` parts; score `(f64 sum of must then should scores) as f32 * boost`.
 struct BoolScorer<'a> {
+    pace: crate::util::Pace,
     must: Vec<Box<dyn DocScorer + 'a>>,
     should: Vec<Box<dyn DocScorer + 'a>>,
     filter: Vec<Check<'a>>,
@@ -2202,6 +2210,7 @@ impl<'a> BoolScorer<'a> {
             }
         };
         let mut s = BoolScorer {
+            pace: Default::default(),
             must,
             should,
             filter,
@@ -2258,6 +2267,8 @@ impl<'a> BoolScorer<'a> {
             if target == NO_MORE {
                 return NO_MORE;
             }
+            self.pace
+                .step(self.must.len() + self.should.len() + self.filter.len() + self.must_not.len());
             let cand = self.candidate(target);
             if cand == NO_MORE {
                 return NO_MORE;
@@ -2863,6 +2874,7 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
         return Ok(df);
     };
     let mut dead = 0u64;
+    crate::util::paced(d.len().min(df) as usize);
     if d.len() < df {
         let mut v = CursorVerifier::new(t)?;
         for r in d.iter() {
@@ -2916,6 +2928,7 @@ fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<
     req.extend(filter.iter().map(|c| &**c));
     let mut base: Option<RoaringBitmap> = None;
     for c in req {
+        crate::util::in_time();
         let r = c.bitmap(None)?;
         let x = match base.take() {
             None => r,
@@ -3139,7 +3152,9 @@ fn scored_topk_run(
             s.set_min_competitive(t);
         }
         let mut d = s.doc();
+        let mut pace = crate::util::Pace::default();
         while d != NO_MORE {
+            pace.step(1);
             if dels.is_some_and(|x| x.contains(d)) {
                 d = s.next();
                 continue;

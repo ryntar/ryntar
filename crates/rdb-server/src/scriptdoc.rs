@@ -352,11 +352,7 @@ impl Row for SegDoc {
                 true => 1 + multi.as_ref().map_or(0, |m| m.range(row).len()),
                 false => self.plain as usize,
             },
-            Col::Geo(pts) => {
-                let mut n = 0;
-                pts.each(row, |_, _| n += 1);
-                n
-            }
+            Col::Geo(pts) => pts.len(row),
             Col::One(_) | Col::Written(..) => 1,
             Col::Vector(v) => v.has(row) as usize,
             Col::Range(r) => r.has(row) as usize,
@@ -392,10 +388,11 @@ impl Row for SegDoc {
                 .map_or(V::Null, |(v, elem)| painless::vector_value(v, elem)),
             Col::Range(_) => V::Null,
             Col::Geo(pts) => {
-                let mut all = Vec::new();
-                pts.each(row, |lat, lon| all.push(crate::geo::quantize(lat, lon)));
-                let Some((lat, lon)) = all.get(i) else { return V::Null };
-                painless::point_of(*lat, *lon)
+                let Some((lat, lon)) = pts.at(row, i) else {
+                    return V::Null;
+                };
+                let (lat, lon) = crate::geo::quantize(lat, lon);
+                painless::point_of(lat, lon)
             }
             Col::One(s) => V::read(Rc::from(&**s)),
             Col::Written(seg, seq) => {

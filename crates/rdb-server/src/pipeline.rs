@@ -354,6 +354,7 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
     if let Op::CumulativeCardinality = p.op {
         let mut union: Option<crate::aggs::CardUnion> = None;
         for b in buckets.iter_mut() {
+            crate::util::in_time();
             let card = crate::aggs::kept_card(b, &p.path)?;
             let u = union.get_or_insert_with(|| crate::aggs::CardUnion::new(&card));
             u.add(card);
@@ -367,7 +368,11 @@ pub fn apply_parent(p: &Pipe, name: &str, buckets: &mut Vec<Map<String, J>>) -> 
         Op::Normalize(_) => Gap::Skip,
         _ => p.gap,
     };
-    let values: Vec<Option<f64>> = buckets.iter().map(|b| gap.value(b, &p.path)).collect();
+    let value = |b: &Map<String, J>| {
+        crate::util::paced(4);
+        gap.value(b, &p.path)
+    };
+    let values: Vec<Option<f64>> = buckets.iter().map(value).collect();
     let keys: Vec<Option<f64>> = buckets.iter().map(|b| b.get("key").and_then(|k| k.as_f64())).collect();
     let mut set = |i: usize, v: J| {
         put(&mut buckets[i], name, v);
@@ -521,6 +526,7 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             .iter()
             .filter_map(|b| b.as_object())
             .inspect(|b| {
+                crate::util::paced(4);
                 let len = |k: &str| b.get(k).and_then(|k| k.as_str()).map_or(0, str::len);
                 crate::memgov::made(len("key") + len("key_as_string") + 64, "<reduce_aggs>");
             })
@@ -536,7 +542,10 @@ fn sibling_values(siblings: &Map<String, J>, path: &str, gap: Gap) -> EsResult<V
             .collect(),
         Some(J::Object(m)) => m
             .iter()
-            .inspect(|(k, _)| crate::memgov::made(k.len() + 64, "<reduce_aggs>"))
+            .inspect(|(k, _)| {
+                crate::util::paced(4);
+                crate::memgov::made(k.len() + 64, "<reduce_aggs>")
+            })
             .filter_map(|(k, b)| b.as_object().map(|b| (k.clone(), b)))
             .collect(),
         _ => {

@@ -440,6 +440,26 @@ impl V {
         }
     }
 
+    /// [`V::from_json`] for a value that the script asks for: it counts as what the script makes.
+    fn read_json(j: &J) -> EsResult<V> {
+        Ok(match j {
+            J::String(s) => {
+                made(STR + s.len());
+                V::from_json(j)
+            }
+            J::Array(a) => {
+                copied(a.len())?;
+                V::list(a.iter().map(V::read_json).collect::<EsResult<_>>()?)
+            }
+            J::Object(o) => {
+                copied(o.iter().map(|(k, _)| 5 + k.len() / PIECE).sum())?;
+                let all = o.iter().map(|(k, v)| Ok((k.as_str().into(), V::read_json(v)?)));
+                V::map(all.collect::<EsResult<_>>()?)
+            }
+            j => V::from_json(j),
+        })
+    }
+
     /// The parameters of a script: their maps have no order but that of Java.
     pub fn params(j: &J) -> V {
         match j {

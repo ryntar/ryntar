@@ -831,6 +831,9 @@ impl Schema {
                 let mut scored: Vec<(f64, &String)> = self
                     .fields
                     .keys()
+                    // (a name that long is no slip of the pen)
+                    .filter(|k| name.len() <= 100 && k.len() <= 200)
+                    .take(10_000)
                     .map(|k| (similarity(name, k), k))
                     .filter(|(d, _)| *d >= 0.5)
                     .collect();
@@ -2486,6 +2489,7 @@ fn type_of(
             let Some(kind) = scalar_type(f) else {
                 let mut scored: Vec<(f64, &str)> = ES_FUNCTIONS
                     .iter()
+                    .filter(|_| f.len() <= 100)
                     .map(|k| (similarity(f, k), *k))
                     .filter(|(d, _)| *d >= 0.5)
                     .collect();
@@ -2798,6 +2802,7 @@ fn makes(n: usize) -> EsResult<()> {
 }
 
 fn scalar_call(f: &str, a: &[J], t: &str, t0: &str) -> EsResult<J> {
+    crate::util::paced(a.iter().map(|x| 1 + x.as_str().map_or(0, str::len) / 8).sum());
     let arg = |i: usize| a.get(i).cloned().unwrap_or(J::Null);
     let n = |i: usize| a.get(i).and_then(num);
     let s = |i: usize| a.get(i).and_then(text_of);

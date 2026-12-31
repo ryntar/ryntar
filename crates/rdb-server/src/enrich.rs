@@ -1235,10 +1235,11 @@ fn texts_at<'a>(source: &'a J, field: &str, out: &mut Vec<&'a str>) -> bool {
     match at {
         J::String(s) => out.push(s),
         J::Array(a) => {
+            let mut known: std::collections::HashSet<&str> = out.iter().copied().collect();
             for v in a {
                 match v {
                     // (a text that is there twice finds its document once)
-                    J::String(s) if out.contains(&s.as_str()) => {}
+                    J::String(s) if !known.insert(s) => {}
                     J::String(s) => out.push(s),
                     _ => return false,
                 }

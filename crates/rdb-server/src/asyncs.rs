@@ -436,10 +436,12 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked) -> EsResult<Respo
         let holder = rdb_common::holders::Holder::of(|| {}, move || c.cancelled.load(Ordering::Relaxed));
         let _serving = holder.serve();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::memgov::job(|| srv.route_own(&req))
+            // (an error quotes what was sent, more than once: where there is no room for that, the answer says so)
+            let _one = crate::rewrite::OneRequest::new();
+            crate::memgov::job(|| Ok(outcome(kind, &req, srv.route_own(&req))))
         }))
         .unwrap_or_else(|_| Err(EsError::new(500, "exception", "the search panicked")));
-        j.finish(outcome(kind, &req, r));
+        j.finish(r.unwrap_or_else(|e| outcome(kind, &req, Err(e))));
     };
     let spawned = rdb_common::thread::Builder::new()
         .name("async-search".into())

@@ -295,6 +295,14 @@ impl Rename {
         let (Some(p), Some(repl)) = (text("rename_pattern")?, text("rename_replacement")?) else {
             return Ok(None);
         };
+        // (it is gone through for each match in each name)
+        const MOST: usize = 4096;
+        if repl.len() > MOST {
+            return Err(EsError::illegal(format!(
+                "rename_replacement of [{}] characters is longer than the limit of [{MOST}]",
+                repl.len()
+            )));
+        }
         Ok(Some(Rename { re: compile(&p)?, repl }))
     }
 

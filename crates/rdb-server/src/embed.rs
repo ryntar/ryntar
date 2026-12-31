@@ -121,6 +121,7 @@ impl Core {
         if let Err(r) = self.joined(req) {
             return r;
         }
+        let _one = crate::rewrite::OneRequest::new();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.sound(|| self.api.handle(req))))
             .unwrap_or_else(http::panicked)
     }
@@ -162,7 +163,8 @@ impl Core {
             _ => {}
         }
         // (a message of another node may be a part of a write that has begun: its handler says itself what may end)
-        if req.path.starts_with("/_internal") {
+        // (the whole of the first part, as `auth::check` has it: `/_internal*,x/_search` asks for indices)
+        if req.path.split('/').find(|p| !p.is_empty()) == Some("_internal") {
             return self.sound(|| self.answer(req));
         }
         if let Err(r) = self.joined(req) {

@@ -3091,16 +3091,15 @@ fn folded(e: E) -> E {
             (a, b) => constant(E::Or(Box::new(a), Box::new(b))),
         },
         E::Case(mut all, at) => {
-            while all.len() > 1 {
-                match &all[0] {
-                    E::Lit(V::B(true)) => return all.swap_remove(1),
-                    E::Lit(V::B(false) | V::Null) => {
-                        all.drain(..2);
-                    }
-                    _ => return constant(E::Case(all, at)),
-                }
+            // (the conditions that never hold go at once)
+            let never = |c: &[E]| c.len() == 2 && matches!(c[0], E::Lit(V::B(false) | V::Null));
+            let n = 2 * all.chunks(2).take_while(|c| never(c)).count();
+            all.drain(..n);
+            match &all[..] {
+                [] | [_] => all.pop().unwrap_or(E::Lit(V::Null)),
+                [E::Lit(V::B(true)), ..] => all.swap_remove(1),
+                _ => constant(E::Case(all, at)),
             }
-            all.pop().unwrap_or(E::Lit(V::Null))
         }
         E::Coalesce(mut all) => {
             all.retain(|e| !matches!(e, E::Lit(V::Null)));
@@ -3773,7 +3772,8 @@ impl Dug {
                 }
             }
             Dug::Grok(all, names) => {
-                let Some(found) = all.iter().find_map(|g| g.texts(s)) else {
+                let mut all = all.iter().inspect(|_| crate::util::paced(1 + s.len() / 16));
+                let Some(found) = all.find_map(|g| g.texts(s)) else {
                     return Ok(());
                 };
                 crate::memgov::made(found.iter().map(|f| f.2.len() + 64).sum(), "esql");
@@ -5082,7 +5082,11 @@ fn planned(
         match (&cmd, last_limit) {
             (Cmd::Limit(_) | Cmd::LimitBy(..), _) => last_limit = Some(span),
             (Cmd::InlineStats(..), Some(limit)) => {
-                let text = |s: Src| &src[s.at as usize..s.end as usize];
+                // (it is told of once for each of these: a long one in part)
+                let text = |s: Src| {
+                    let t = &src[s.at as usize..s.end as usize];
+                    t.char_indices().nth(Warnings::SHOWN).map_or(t, |(i, _)| &t[..i])
+                };
                 let (l, c) = line_col(src, span.at as usize);
                 let (ll, Column(lc, _)) = line_col(src, limit.at as usize);
                 late.push(format!(

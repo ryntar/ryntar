@@ -260,20 +260,32 @@ impl Digest {
 
     /// The value at quantile `q` (0..=1); `None` for an empty sketch.
     pub fn quantile(&mut self, q: f64) -> Option<f64> {
+        self.settle();
+        self.quantile_of(q)
+    }
+
+    /// Puts what it holds in order, once for all the points that are asked of it then.
+    pub fn settle(&mut self) {
+        if self.centroids.is_empty() {
+            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
+        } else if self.is_loose() {
+            self.compress();
+        }
+    }
+
+    /// [`Digest::quantile`] of a sketch that is in order ([`Digest::settle`]).
+    pub fn quantile_of(&self, q: f64) -> Option<f64> {
+        crate::util::paced(1 + self.centroids.len());
         let q = q.clamp(0.0, 1.0);
         if self.centroids.is_empty() {
             if self.vals.is_empty() {
                 return None;
             }
-            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
             let index = q * (self.vals.len() - 1) as f64;
             let low = index.floor() as usize;
             let high = index.ceil() as usize;
             let w = index - low as f64;
             return Some(self.vals[low] + (self.vals[high] - self.vals[low]) * w);
-        }
-        if self.is_loose() {
-            self.compress();
         }
         let c = &self.centroids;
         let n = c.len();
@@ -330,11 +342,17 @@ impl Digest {
     /// The fraction of values below `x`, interpolated between the values as Elasticsearch does (those equal to the
     /// smallest or the largest count half); `None` for an empty sketch.
     pub fn cdf(&mut self, x: f64) -> Option<f64> {
+        self.settle();
+        self.cdf_of(x)
+    }
+
+    /// [`Digest::cdf`] of a sketch that is in order ([`Digest::settle`]).
+    pub fn cdf_of(&self, x: f64) -> Option<f64> {
+        crate::util::paced(1 + self.centroids.len());
         if self.centroids.is_empty() {
             if self.vals.is_empty() {
                 return None;
             }
-            self.vals.sort_unstable_by(|a, b| a.total_cmp(b));
             let v = &self.vals;
             let below = v.partition_point(|v| *v < x);
             let not_above = v.partition_point(|v| *v <= x);
@@ -351,9 +369,6 @@ impl Digest {
             let left = if i == 0 { right } else { half(i - 1) };
             let part = (x - (v[i] - left)) / (v[i] + right - (v[i] - left));
             return Some(((i as f64 + part) / v.len() as f64).max(0.0));
-        }
-        if self.is_loose() {
-            self.compress();
         }
         if x < self.min {
             return Some(0.0);

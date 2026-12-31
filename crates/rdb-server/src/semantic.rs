@@ -220,11 +220,25 @@ pub(crate) fn hidden_parts(m: &mut Mapping, path: &str, o: &Map<String, J>) -> E
     Ok(())
 }
 
+/// What is kept of the settings of a model: a document may bring them, with whatever else is in them.
+fn known_of(settings: &J) -> J {
+    let one = |k: &str| {
+        let v = settings.get(k)?;
+        let fits = match v {
+            J::String(s) => s.len() <= 256,
+            v => !v.is_object() && !v.is_array(),
+        };
+        fits.then(|| (k.to_string(), v.clone()))
+    };
+    let known = ["service", "task_type", "dimensions", "similarity", "element_type"];
+    J::Object(known.into_iter().filter_map(one).collect())
+}
+
 fn set_model(f: &mut FieldDef, def: &J, settings: Option<&J>) -> EsResult<()> {
     let (path, o) = (f.path.clone(), def.as_object().cloned().unwrap_or_default());
     f.extra.clear();
     crate::vectors::mapping_options(&path, &o, f)?;
-    f.extra.extend(settings.map(|s| (MODEL.to_string(), s.clone())));
+    f.extra.extend(settings.map(|s| (MODEL.to_string(), known_of(s))));
     Ok(())
 }
 
@@ -1189,6 +1203,8 @@ type Known = HashMap<(String, String), J>;
 fn vector(srv: &Server, id: &str, text: &str, made: &mut Known) -> EsResult<J> {
     let key = (id.to_string(), text.to_string());
     if let Some(v) = made.get(&key) {
+        // (every condition has a copy of its own)
+        crate::memgov::made(crate::util::json_heap(v), "semantic");
         return Ok(v.clone());
     }
     crate::query::limits::check_clauses(made.len())?;

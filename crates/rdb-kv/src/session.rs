@@ -1663,7 +1663,10 @@ impl Session {
                     "blmove" | "brpoplpush" => 1,
                     _ => usize::MAX,
                 };
-                let keys: Vec<Bytes> = spec.keys(&argv).take(all).map(|i| argv[i].clone()).collect();
+                // (a key that is there twice is waited for once: each stands in a line of its own)
+                let mut known = std::collections::HashSet::new();
+                let keys = spec.keys(&argv).take(all).filter(|i| known.insert(argv[*i].as_slice()));
+                let keys: Vec<Bytes> = keys.map(|i| argv[i].clone()).collect();
                 let nokey = name == "xreadgroup";
                 let line = match name {
                     "xread" => Line::READERS,
@@ -2665,10 +2668,13 @@ impl Session {
                 Reply::Ok
             }
             "list" => {
-                let mut s = String::new();
+                let (mut s, most, mut fits) = (String::new(), cmd::max_reply(), true);
                 let mut tell = |id: u64, c: &ClientInfo| {
-                    s.push_str(&line(id, c));
-                    s.push('\n');
+                    fits &= s.len() <= most;
+                    if fits {
+                        s.push_str(&line(id, c));
+                        s.push('\n');
+                    }
                 };
                 match a.get(2).map(|x| cmd::word(x)).as_deref() {
                     None => clients.iter().for_each(|(id, c)| tell(*id, c)),
@@ -2692,6 +2698,9 @@ impl Session {
                         }
                     }
                     _ => return cmd::syntax(),
+                }
+                if !fits {
+                    return cmd::too_large();
                 }
                 Reply::Verbatim(s)
             }

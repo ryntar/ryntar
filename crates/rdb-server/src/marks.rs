@@ -376,6 +376,19 @@ impl Marker<'_, '_> {
             Ok(toks.into_iter().map(|t| t.term).collect())
         };
         crate::spans::wanted(&p.query, &mut analyze, &mut words)?;
+        // (in order and apart from each other: there may be as many as words)
+        let places = places.map(|p| {
+            let mut all = p.to_vec();
+            all.sort_unstable();
+            let mut apart: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+            for (a, b) in all {
+                match apart.last_mut().filter(|l| a <= l.1) {
+                    Some(l) => l.1 = l.1.max(b),
+                    None => apart.push((a, b)),
+                }
+            }
+            apart
+        });
         let from = self.marks.len();
         // (the values of a field stand one after another, as in the index)
         let mut at = 0u32;
@@ -386,10 +399,13 @@ impl Marker<'_, '_> {
         for (base, toks) in self.values {
             crate::util::in_time();
             for t in toks {
+                crate::util::paced(1 + words.len());
                 let pos = at.saturating_add(t.pos);
-                if places.is_none_or(|p| p.iter().any(|(a, b)| (*a..*b).contains(&pos)))
-                    && words.iter().any(|w| w.fits(&t.term))
-                {
+                let within = |p: &Vec<(u32, u32)>| {
+                    let i = p.partition_point(|x| x.1 <= pos);
+                    p.get(i).is_some_and(|x| x.0 <= pos)
+                };
+                if places.as_ref().is_none_or(within) && words.iter().any(|w| w.fits(&t.term)) {
                     let span = (base + t.start as usize, base + t.end as usize);
                     self.marks.push((span.0, span.1, t.term.as_str().into()));
                 }
@@ -417,7 +433,10 @@ impl Marker<'_, '_> {
                 let words: std::collections::HashSet<String> = values.iter().map(crate::mapping::json_word).collect();
                 self.tokens(|t| words.contains(&t.term))
             }
-            Q::TermsSet { terms, .. } => self.tokens(|t| terms.iter().any(|x| x.as_str() == Some(&t.term))),
+            Q::TermsSet { terms, .. } => {
+                let words: std::collections::HashSet<&str> = terms.iter().filter_map(|x| x.as_str()).collect();
+                self.tokens(|t| words.contains(t.term.as_str()))
+            }
             Q::Range { gt, gte, lt, lte, .. } => {
                 let word = |b: &Option<J>| b.as_ref().filter(|b| !b.is_null()).map(crate::mapping::json_word);
                 let (gt, gte, lt, lte) = (word(gt), word(gte), word(lt), word(lte));
@@ -454,7 +473,10 @@ impl Marker<'_, '_> {
     fn tokens(&mut self, fits: impl Fn(&Token) -> bool) -> bool {
         let from = self.marks.len();
         for (base, toks) in self.values {
-            let hits = toks.iter().filter(|t| fits(t));
+            let hits = toks.iter().filter(|t| {
+                crate::util::paced(1);
+                fits(t)
+            });
             self.marks
                 .extend(hits.map(|t| (base + t.start as usize, base + t.end as usize, t.term.as_str().into())));
         }
@@ -522,7 +544,10 @@ impl Marker<'_, '_> {
             if words.len() > toks.len() {
                 continue;
             }
-            let fits = |k: usize, t: &Token| words[k].iter().any(|w| w.fits(&t.term));
+            let fits = |k: usize, t: &Token| {
+                crate::util::paced(words[k].len());
+                words[k].iter().any(|w| w.fits(&t.term))
+            };
             let mut lists: Vec<Vec<u32>> = Vec::with_capacity(distinct.len());
             // (for many words: where each term is, instead of a pass over the text for every word)
             let mut terms: std::collections::HashMap<&str, Vec<u32>> = Default::default();

@@ -318,6 +318,7 @@ fn source(
     };
     out.scores |= script.source_text().contains("_score");
     // (the same script twice is one field)
+    crate::util::paced(1 + out.scripts.len());
     let at = out.scripts.iter().position(|s| *s == script).unwrap_or_else(|| {
         out.scripts.push(script);
         out.scripts.len() - 1
@@ -616,7 +617,8 @@ enum Values {
         codes: Vec<u32>,
         more: Vec<(u32, u32)>,
         dict: Vec<Arc<str>>,
-        known: rustc_hash::FxHashMap<Arc<str>, u32>,
+        // (the texts are chosen by who sends the script: their places are not to be foreseen)
+        known: std::collections::HashMap<Arc<str>, u32>,
     },
 }
 
@@ -820,7 +822,7 @@ fn spread(v: V, text: bool, out: &mut Vec<V>) -> EsResult<()> {
 }
 
 /// The code of a text, which may be a new one.
-fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut rustc_hash::FxHashMap<Arc<str>, u32>) -> EsResult<u32> {
+fn coded(text: &str, dict: &mut Vec<Arc<str>>, known: &mut std::collections::HashMap<Arc<str>, u32>) -> EsResult<u32> {
     if let Some(c) = known.get(text) {
         return Ok(*c);
     }

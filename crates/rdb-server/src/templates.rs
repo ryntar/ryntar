@@ -797,6 +797,7 @@ impl Templates {
                 }
             }
             let may_miss = names(body.get("ignore_missing_component_templates"));
+            let may_miss: std::collections::HashSet<String> = may_miss.into_iter().collect();
             let mut missing = names(body.get("composed_of"));
             missing.retain(|c| !self.component.contains_key(c) && !may_miss.contains(c));
             if !missing.is_empty() {
@@ -984,7 +985,13 @@ impl Templates {
     /// What a composable template and its components give.
     fn composed(&self, t: &J) -> Layers {
         let mut out = Layers::new(false);
-        for c in names(t.get("composed_of")) {
+        // (one that is named again is laid over the others once, where it comes last)
+        let mut of = names(t.get("composed_of"));
+        let mut seen = std::collections::HashSet::new();
+        of.reverse();
+        of.retain(|c| seen.insert(c.clone()));
+        for c in of.into_iter().rev() {
+            crate::util::in_time();
             if let Some(part) = self.component.get(&c).and_then(|c| c.get("template")) {
                 out.add(part);
             }

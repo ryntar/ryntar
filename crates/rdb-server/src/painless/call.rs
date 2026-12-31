@@ -342,10 +342,10 @@ fn null_def(name: &str) -> EsError {
 }
 
 /// `===`
-pub fn identical(a: &V, b: &V) -> bool {
+pub fn identical(a: &V, b: &V) -> EsResult<bool> {
     // (Java keeps one object of each small number)
     let small = |i: i64| (-128..128).contains(&i);
-    match (a, b) {
+    Ok(match (a, b) {
         (V::Null, V::Null) => true,
         (V::Bool(x), V::Bool(y)) => x == y,
         (V::I32(x), V::I32(y)) => x == y && small(*x as i64),
@@ -353,12 +353,17 @@ pub fn identical(a: &V, b: &V) -> bool {
         (V::I16(x), V::I16(y)) => x == y && small(*x as i64),
         (V::I8(x), V::I8(y)) => x == y,
         (V::Char(x), V::Char(y)) => x == y && *x < 128,
-        (V::Str(x), V::Str(y)) => Rc::ptr_eq(x, y) || x == y,
+        (V::Str(x), V::Str(y)) if Rc::ptr_eq(x, y) => true,
+        (V::Str(x), V::Str(y)) if x.len() == y.len() => {
+            work_checked(1 + x.len() / PIECE)?;
+            x == y
+        }
+        (V::Str(_), V::Str(_)) => false,
         (V::Time(x), V::Time(y)) => Rc::ptr_eq(x, y),
         (V::Fn(x), V::Fn(y)) => x.same(y),
         (V::View(..), _) | (_, V::View(..)) => false,
         _ => a.home().is_some() && a.home() == b.home(),
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------

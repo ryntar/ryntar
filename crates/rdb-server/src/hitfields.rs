@@ -227,7 +227,23 @@ pub fn parse_field_list(name: &str, v: &J) -> EsResult<Vec<FieldReq>> {
         }
     };
     match v {
-        J::Array(a) => a.iter().map(one).collect(),
+        J::Array(a) => {
+            let mut out: Vec<FieldReq> = Vec::with_capacity(a.len());
+            // (the last format of each name: one that repeats it changes nothing. A pattern may name any of them)
+            let mut last: std::collections::HashMap<String, Option<String>> = Default::default();
+            for x in a {
+                let r = one(x)?;
+                if last.get(&r.pattern) == Some(&r.format) {
+                    continue;
+                }
+                if r.pattern.contains('*') {
+                    last.clear();
+                }
+                last.insert(r.pattern.clone(), r.format.clone());
+                out.push(r);
+            }
+            Ok(out)
+        }
         x => Ok(vec![one(x)?]),
     }
 }
@@ -347,6 +363,7 @@ pub fn source_fields_at(
     };
     let mut grouped: Vec<(&FieldDef, Option<&str>)> = Vec::new();
     for r in reqs {
+        crate::util::in_time();
         for f in binaries.iter().filter(|f| crate::util::named(&r.pattern, &f.path)) {
             grouped.push((f, None));
         }
@@ -491,6 +508,10 @@ impl HitFields {
             .flat_map(|n| reader.mapping.matching(n))
             .filter(|f| f.is_stored())
         {
+            crate::util::in_time();
+            if self.direct.contains_key(&f.path) {
+                continue;
+            }
             let vals = crate::present::stored(reader, f, whole);
             if !vals.is_empty() {
                 self.direct(&f.path, J::Array(vals));

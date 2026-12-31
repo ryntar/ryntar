@@ -113,6 +113,7 @@ impl IdsLeaf {
     pub(crate) fn new(st: &SegState, ids: impl Iterator<Item = String>, score: Option<f32>) -> IdsLeaf {
         let mut rows = RoaringBitmap::new();
         for id in ids {
+            crate::util::paced(16);
             if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                 rows.insert(r);
             }

@@ -180,6 +180,7 @@ fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResul
     }
     let mut out = RoaringBitmap::new();
     for r in acc {
+        crate::util::paced(1);
         if v.matches(r)? == keep {
             out.push(r);
         }
@@ -190,6 +191,7 @@ fn filter_rows(acc: &RoaringBitmap, v: &mut dyn Verifier, keep: bool) -> EsResul
 impl BoolClause {
     /// `acc ∩ c`.
     fn and(&self, c: &dyn Clause, acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
+        crate::util::in_time();
         if acc.len().saturating_mul(8) < c.est().rows {
             if let Some(mut v) = c.verifier() {
                 return filter_rows(&acc, &mut *v, true);
@@ -200,6 +202,7 @@ impl BoolClause {
 
     /// `acc − c`.
     fn minus(&self, c: &dyn Clause, mut acc: RoaringBitmap) -> EsResult<RoaringBitmap> {
+        crate::util::in_time();
         if acc.len().saturating_mul(8) < c.est().rows {
             if let Some(mut v) = c.verifier() {
                 return filter_rows(&acc, &mut *v, false);
@@ -220,6 +223,7 @@ impl BoolClause {
                 if let Some(mut vs) = vs {
                     let mut out = RoaringBitmap::new();
                     for r in s.iter().take_while(|&r| r < self.rows) {
+                        crate::util::paced(vs.len());
                         let mut n = 0;
                         for v in vs.iter_mut() {
                             if v.matches(r)? {
@@ -240,6 +244,7 @@ impl BoolClause {
         if self.msm == 1 {
             let mut out = RoaringBitmap::new();
             for c in &self.opt {
+                crate::util::in_time();
                 out |= c.bitmap(base)?;
             }
             return Ok(out);
@@ -263,6 +268,7 @@ impl BoolClause {
             };
             let mut n = vec![0u16; set.as_ref().map_or(window.len(), Vec::len)];
             for c in &self.opt {
+                crate::util::in_time();
                 let b = c.bitmap(base)?;
                 match &set {
                     // (both are in order)
@@ -292,6 +298,7 @@ impl BoolClause {
         // level k: rows matched by at least k + 1 of the clauses so far
         let mut lv: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); self.msm];
         for c in &self.opt {
+            crate::util::in_time();
             let b = c.bitmap(base)?;
             for k in (1..self.msm).rev() {
                 let up = &lv[k - 1] & &b;
@@ -369,6 +376,7 @@ impl Verifier for BoolVerifier<'_> {
         }
         let mut kept = RoaringBitmap::new();
         'rows: for r in &out {
+            crate::util::paced(1 + self.opt.len());
             for (v, m) in self.req.iter_mut().zip(&req) {
                 if !*m && !v.matches(r)? {
                     continue 'rows;

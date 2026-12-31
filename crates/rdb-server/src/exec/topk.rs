@@ -333,6 +333,7 @@ impl<'a> SegRank<'a> {
     /// The candidates of `rows` (keys, score, doc).
     pub(crate) fn cands(&mut self, rows: &[u32], si: usize, out: &mut Vec<Cand>) -> EsResult<()> {
         for &row in rows {
+            crate::util::paced(self.specs.len());
             out.push(Cand {
                 keys: self.keys.keys_from(0, row)?,
                 shard_idx: self.shard_idx,
@@ -369,6 +370,7 @@ impl<'a> SegRank<'a> {
                 out.extend(keyed.drain(keep..).map(|k| k.0));
                 crate::memgov::check_search("<sort>")?;
             }
+            crate::util::paced(rest.len());
             keyed.push((x, self.keys.keys_from(1, x.1)?));
         }
         keyed.sort_by(order);
@@ -434,6 +436,7 @@ impl<'a> SegRank<'a> {
             if n_in == 0 {
                 continue;
             }
+            crate::util::paced(n_in as usize);
             // the block's values decoded at once, or read row by row when few of its rows match
             let dense = decode && n_in * 16 >= (z - a) as u64;
             if dense {
@@ -534,6 +537,9 @@ impl<'a> SegRank<'a> {
         w.visited += 1;
         if w.visited > w.budget {
             return Ok(Flow::Abandon);
+        }
+        if w.visited.is_multiple_of(1024) {
+            crate::util::paced(1024);
         }
         if !self.st.live(row) {
             return Ok(Flow::More);

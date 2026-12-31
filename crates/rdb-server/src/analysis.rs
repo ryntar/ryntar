@@ -148,6 +148,7 @@ fn fits(bytes: usize) {
 fn next_pass(toks: &[Token], in_place: bool) {
     UNSEEN.set(0);
     SO_FAR.set(0);
+    crate::util::paced(1 + toks.len());
     if LEFT.get() == usize::MAX {
         return;
     }
@@ -446,7 +447,7 @@ pub enum Filter {
     /// `keyword_marker`: stemmers leave these words alone
     KeywordMarker(WordSet),
     /// `stemmer_override`: words with their stems
-    StemOverride(Arc<HashMap<String, String>>),
+    StemOverride(Arc<HashMap<String, Arc<str>>>),
     /// `keep`
     Keep(WordSet),
     /// `stop` with `ignore_case`
@@ -1065,7 +1066,10 @@ impl Tokenizer {
                 };
                 for (i, c) in text.char_indices() {
                     if ok(c) {
-                        run.push((i, c));
+                        // (nothing is made of what is longer)
+                        if run.len() < *max {
+                            run.push((i, c));
+                        }
                     } else {
                         flush(&mut run, &mut pos, out);
                     }
@@ -1373,6 +1377,7 @@ impl Filter {
                 let mut out = Vec::new();
                 for t in toks {
                     // where the characters begin, and the end
+                    charge(std::mem::size_of::<usize>() * t.term.len());
                     let at: Vec<usize> = t.term.char_indices().map(|c| c.0).chain([t.term.len()]).collect();
                     let n = at.len() - 1;
                     for len in (*min).max(1)..=(*max).min(n) {
@@ -1415,7 +1420,7 @@ impl Filter {
                 .map(|mut t| {
                     if let Some(stem) = stems.get(&t.term).filter(|_| !t.keyword) {
                         charge(stem.len());
-                        t.term.clone_from(stem);
+                        t.term = stem.to_string();
                         t.keyword = true;
                     }
                     t
@@ -2721,7 +2726,7 @@ fn word_delimiter_options(d: &J, cx: Cx) -> EsResult<Arc<WordDelimiter>> {
 }
 
 /// `stemmer_override`: rules `a, b => stem`.
-fn stem_overrides(rules: &[String]) -> EsResult<HashMap<String, String>> {
+fn stem_overrides(rules: &[String]) -> EsResult<HashMap<String, Arc<str>>> {
     let mut out = HashMap::new();
     for rule in rules {
         let invalid = || runtime(format!("Invalid Keyword override Rule:{rule}"));
@@ -2733,13 +2738,16 @@ fn stem_overrides(rules: &[String]) -> EsResult<HashMap<String, String>> {
         if stem.is_empty() || stem.contains(',') {
             return Err(invalid());
         }
+        // (one for all of its words)
+        let stem: Arc<str> = stem.into();
         for w in words.split(',') {
             let w = java_trim(w);
             if w.is_empty() {
                 return Err(invalid());
             }
+            charge(w.len() + 64);
             // (the first rule of a word holds)
-            out.entry(w.to_string()).or_insert_with(|| stem.to_string());
+            out.entry(w.to_string()).or_insert_with(|| stem.clone());
         }
     }
     Ok(out)

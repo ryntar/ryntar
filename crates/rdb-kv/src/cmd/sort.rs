@@ -19,6 +19,9 @@ fn lookup(c: &mut Ctx, pat: &[u8], elem: &[u8]) -> Option<Bytes> {
     lookup_ref(c, pat, elem).map(<[u8]>::to_vec)
 }
 
+/// The longest pattern of `BY` and `GET`: it is put together with each element, and no key is meant to be that long.
+const MAX_PATTERN: usize = 64 << 10;
+
 /// The longest text of a number to sort by.
 const MAX_NUMBER: usize = 1024;
 
@@ -80,6 +83,11 @@ fn run(c: &mut Ctx, a: &[Bytes], read_only: bool) -> Reply {
             _ => return syntax(),
         }
         i += 1;
+    }
+    if by.iter().chain(&gets).any(|p| p.len() > MAX_PATTERN) {
+        return Reply::err(format!(
+            "ERR a pattern of SORT is longer than the limit of {MAX_PATTERN} bytes"
+        ));
     }
     // (a BY pattern without `*` names one key for every element: nothing to sort by; but a script gets the
     // elements of a set in order, as from Redis, whose sets have no order of their own)

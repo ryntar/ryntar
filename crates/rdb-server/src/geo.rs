@@ -256,10 +256,17 @@ fn beside(p: &Rings, x: f64, east: bool) -> Vec<Rings> {
         }
     }
     let mut parts: Vec<Rings> = shells.into_iter().map(|s| vec![s]).collect();
+    let around: Vec<_> = parts.iter().map(|p| bbox(std::slice::from_ref(p))).collect();
     for h in holes {
-        let of = parts
-            .iter()
-            .position(|s| h.iter().any(|c| point_in_ring(c.0, c.1, &s[0])));
+        let of = parts.iter().zip(&around).position(|(s, (south, north, west, east))| {
+            crate::util::paced(h.len());
+            h.iter()
+                .filter(|(x, y)| x >= west && x <= east && y >= south && y <= north)
+                .any(|(x, y)| {
+                    crate::util::paced(s[0].len());
+                    point_in_ring(*x, *y, &s[0])
+                })
+        });
         if let Some(i) = of {
             parts[i].push(h);
         }
@@ -774,7 +781,7 @@ impl Outline {
             return point_in_shape(lat, lon, shape);
         }
         // the rings the point is on, and those it is in, as `point_in_ring` finds it: an odd number of edges beside it
-        let mut odd: Vec<u32> = Vec::new();
+        let mut passes: Vec<u32> = Vec::new();
         let mut on: Vec<u32> = Vec::new();
         for e in self.near(lat, lat) {
             let side = passed(e.a, e.b, lon, lat);
@@ -782,20 +789,20 @@ impl Outline {
                 on.push(e.ring);
             }
             if side == Beside::East && self.rings[e.ring as usize].2 {
-                match odd.iter().position(|r| *r == e.ring) {
-                    Some(at) => {
-                        odd.swap_remove(at);
-                    }
-                    None => odd.push(e.ring),
-                }
+                passes.push(e.ring);
             }
         }
-        let of = |r: &u32| self.rings[*r as usize];
-        let held = || odd.iter().chain(&on);
-        held().any(|r| {
-            let (part, hole, _) = of(r);
-            !hole && !held().any(|h| of(h).0 == part && of(h).1)
-        })
+        passes.sort_unstable();
+        let odd = passes
+            .chunk_by(|a, b| a == b)
+            .filter(|c| c.len() % 2 == 1)
+            .map(|c| &c[0]);
+        let held: Vec<_> = odd.chain(&on).map(|r| self.rings[*r as usize]).collect();
+        crate::util::paced(held.len());
+        // (the parts with a hole there; there may be many parts, one over the other)
+        let mut holed: Vec<_> = held.iter().filter(|r| r.1).map(|r| r.0).collect();
+        holed.sort_unstable();
+        held.iter().any(|r| !r.1 && holed.binary_search(&r.0).is_err())
     }
 }
 

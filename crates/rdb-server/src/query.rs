@@ -3958,9 +3958,11 @@ impl<'a> ShardCtx<'a> {
             Q::Exists { field, boost } => {
                 let mut docs = RoaringBitmap::new();
                 for f in self.exists_fields(field) {
+                    crate::util::in_time();
                     if f.ty.is_text() {
                         let tf = st.seg.text_field(f, &self.index.analyzers)?;
                         for r in tf.present.iter() {
+                            crate::util::paced(1);
                             if r < rows && st.live(r) {
                                 docs.insert(r);
                             }
@@ -3977,6 +3979,7 @@ impl<'a> ShardCtx<'a> {
                 }
                 let mut docs = RoaringBitmap::new();
                 for id in ids {
+                    crate::util::paced(16);
                     if let Some(r) = st.seg.idt.row_of(id.as_str()) {
                         if st.live(r) {
                             docs.insert(r);
@@ -8382,6 +8385,15 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             for (i, (terms, _)) in positions.iter().enumerate() {
                 let room = 1024 / phrases.len();
                 let sep = if i == 0 { "" } else { PHRASE_SEP };
+                crate::util::paced(phrases.len());
+                crate::memgov::made(phrases.len() * terms.first().map_or(0, |t| t.len() + 1), "highlight");
+                if let ([one], _) | ([one, ..], 0 | 1) = (&terms[..], room) {
+                    for p in &mut phrases {
+                        p.push_str(sep);
+                        p.push_str(one);
+                    }
+                    continue;
+                }
                 phrases = phrases
                     .iter()
                     .flat_map(|p| terms.iter().take(room.max(1)).map(move |t| format!("{p}{sep}{t}")))

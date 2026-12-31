@@ -798,7 +798,7 @@ pub fn rewrite(body: &mut J) -> EsResult<bool> {
                 .as_str()
                 .or_else(|| f.get("field").and_then(|x| x.as_str()))
                 .unwrap_or("");
-            let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::wildcard(pat, n)).collect();
+            let hits: Vec<&String> = parsed.iter().filter(|n| crate::util::named(pat, n)).collect();
             for n in &hits {
                 let format = f.get("format").cloned().unwrap_or(J::Null);
                 wanted

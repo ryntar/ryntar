@@ -1086,6 +1086,7 @@ impl ValueIndex {
             Acc::Sparse(Vec::with_capacity((leaf_n as usize).min(SPARSE_CHUNK)))
         };
         for b in s.b..last {
+            crate::util::paced(1 + ix.n(b) / 8);
             if ix.is_run(b) {
                 match &mut acc {
                     Acc::Dense(d) if runs > 1 => ix.run(b).or_dense(d),
@@ -1144,6 +1145,7 @@ impl ValueIndex {
             }
             let last = if e.j == 0 { e.b } else { e.b + 1 };
             for b in s.b..last {
+                crate::util::paced(1 + ix.n(b) / 8);
                 if ix.is_run(b) {
                     match &mut acc {
                         Acc::Dense(d) => ix.run(b).or_dense(d),
@@ -1197,6 +1199,7 @@ impl ValueIndex {
             }
             let last = if e.j == 0 { e.b } else { e.b + 1 };
             for b in s.b..last {
+                crate::util::paced(1 + ix.n(b) / 8);
                 if ix.is_run(b) {
                     ix.run(b).or_dense(&mut d);
                     continue;
@@ -1224,6 +1227,7 @@ impl ValueIndex {
         }
         let last = if e.j == 0 { e.b } else { e.b + 1 };
         for b in s.b..last {
+            crate::util::paced(1 + ix.n(b));
             if ix.is_run(b) {
                 let k = ix.kmin(b);
                 for r in ix.run(b).iter() {

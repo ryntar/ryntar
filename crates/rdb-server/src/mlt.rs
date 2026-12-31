@@ -247,7 +247,8 @@ impl Mlt {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        for name in names {
+        let mut seen = std::collections::HashSet::new();
+        for name in names.iter().filter(|n| seen.insert(n.as_str())) {
             crate::util::in_time();
             let f = ctx.mapping.fields.get(name);
             match f {
@@ -387,6 +388,7 @@ impl Mlt {
             };
             let mut top: Option<(u64, &FieldDef)> = None;
             for f in fields {
+                crate::util::paced(16);
                 let df = Self::doc_freq(ctx, f, term)?;
                 if df > top.map_or(0, |t| t.0) {
                     top = Some((df, f));

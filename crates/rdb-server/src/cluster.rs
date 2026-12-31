@@ -1167,6 +1167,8 @@ pub struct Node {
     pub sm: Arc<Sm>,
     pub store: Arc<dyn ObjectStore>,
     agent: ureq::Agent,
+    /// asks the masters for the state of the cluster
+    news: ureq::Agent,
     /// what the indices of this node were made of, by uuid (see [`Node::apply_local`])
     in_place: Mutex<HashMap<String, InPlace>>,
     copies: Mutex<HashMap<(String, u32), Copy>>,
@@ -1392,6 +1394,14 @@ impl Node {
             .timeout(Duration::from_secs(60))
             .max_idle_connections_per_host(32)
             .build();
+        // (a master answers within two seconds, news or not, and one that is silent for long is not waited for; a large
+        // state may take its time, as long as it comes)
+        let news = crate::tls::peer_agent(ureq::AgentBuilder::new())
+            .timeout_connect(Duration::from_secs(1))
+            .timeout_read(Duration::from_secs(6))
+            .timeout_write(Duration::from_secs(6))
+            .max_idle_connections_per_host(1)
+            .build();
         let node = Arc::new(Node {
             conf,
             server,
@@ -1399,6 +1409,7 @@ impl Node {
             sm,
             store,
             agent,
+            news,
             copies: Mutex::new(HashMap::new()),
             all_know: AtomicBool::new(false),
             asked_know: Mutex::new(None),
@@ -1969,7 +1980,8 @@ impl Node {
                     let (_, addr) = &self.conf.masters[at % self.conf.masters.len()];
                     let have = self.sm.version();
                     let path = format!("/_internal/state?since={have}&brief=true");
-                    let r = self.internal_get(addr, &path).timeout(Duration::from_secs(30)).call();
+                    let r = crate::auth::sign(self.news.get(&crate::tls::peer_url(addr, &path)));
+                    let r = meant_for(r, self.name_at(addr).as_deref(), addr).call();
                     if let Ok(r) = r.map_err(|_| ()).and_then(|r| match r.status() {
                         204 => Err(()),
                         _ => Ok(r),
@@ -3629,7 +3641,11 @@ impl ShardExec for Remote<'_> {
                 .as_ref()
                 .and_then(|c| bincode::serialize(c).ok())
                 .map(|b| hex(&b));
-            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs, "wire": WIRE, "script_values": true, "keep_alive_ms": self.keep});
+            // (what the search is a part of has an end of its own)
+            let left = req
+                .until
+                .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64);
+            let body = json!({"uuid": rs.uuid, "shard": rs.shard, "idx": i, "body": self.body, "params": self.params, "k": k, "ctx": rs.ctx.as_ref().map(|c| c.1.clone()), "cursor": cursor, "dfs": self.dfs, "wire": WIRE, "script_values": true, "keep_alive_ms": self.keep, "left_ms": left});
             let res = if n == self.node.conf.id {
                 // (ended for want of memory, it is asked of the next copy)
                 crate::memgov::guarded(|| self.node.shard_query(&body))
@@ -4136,7 +4152,12 @@ fn unhex(s: &str) -> Vec<u8> {
 impl Node {
     /// Query phase on a shard of this node: snapshot (current or pinned) → shard result + snapshot token.
     pub fn shard_query(&self, b: &J) -> EsResult<(ShardResult, String)> {
-        self.shard_query_with(b, None)
+        match b["left_ms"].as_u64() {
+            Some(ms) => search::until(Instant::now() + Duration::from_millis(ms), || {
+                self.shard_query_with(b, None)
+            }),
+            None => self.shard_query_with(b, None),
+        }
     }
 
     /// The documents, size and segments of one shard copy of this node.

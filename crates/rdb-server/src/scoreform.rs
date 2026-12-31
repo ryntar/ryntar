@@ -92,12 +92,22 @@ fn only(q: &Q) -> Q {
 
 /// Whether two lists hold the same clauses with the same boosts, in any order.
 fn same_set(a: &[Q], b: &[Q]) -> bool {
-    let mut left: Vec<&Q> = b.iter().collect();
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            let at = left.iter().position(|y| same(x, y).is_some_and(|(i, j)| i == j));
-            at.map(|i| left.swap_remove(i)).is_some()
-        })
+    if a.len() != b.len() {
+        return false;
+    }
+    // (only those with the same print can be the same)
+    let mut left: HashMap<u64, Vec<&Q>> = HashMap::new();
+    for y in b {
+        left.entry(print_of(y)).or_default().push(y);
+    }
+    a.iter().all(|x| {
+        let Some(l) = left.get_mut(&print_of(x)) else {
+            return false;
+        };
+        crate::util::paced(1 + l.len());
+        let at = l.iter().position(|y| same(x, y).is_some_and(|(i, j)| i == j));
+        at.map(|i| l.swap_remove(i)).is_some()
+    })
 }
 
 /// The clauses with their boosts multiplied by `by`; `None` when one of them has none.

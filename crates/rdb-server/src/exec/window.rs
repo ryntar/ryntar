@@ -151,6 +151,7 @@ impl<'a> Matches<'a> {
             if b.is_empty() {
                 break;
             }
+            crate::util::in_time();
             b = c.bitmap(Some(&Within::Set(&b)))?;
         }
         Ok(b)

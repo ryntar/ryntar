@@ -352,6 +352,10 @@ impl Kv {
                 }
             }
             buf.drain(..at);
+            // (as large as it was for a long record, it would stay so for as long as the link does)
+            if buf.capacity() > 4 * LONG && buf.capacity() > 2 * buf.len() {
+                buf.shrink_to(LONG);
+            }
             // acknowledged at once in `always` (the primary may be waiting), else every 100 ms
             let always = self
                 .aof

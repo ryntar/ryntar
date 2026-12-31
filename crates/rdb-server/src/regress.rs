@@ -523,7 +523,7 @@ fn small_requests_do_not_grow_without_end() {
         "maximum number of values allowed is [100]",
     );
     let q = json!({"query": format!("sequence {}", "[any where true]".repeat(300)), "timestamp_field": "d"});
-    refused("POST", "/m/_eql/search", &q.to_string(), "the most is");
+    refused("POST", "/m/_eql/search", &q.to_string(), "more than [256]");
 
     // long keys
     let key = "k".repeat(100_000);

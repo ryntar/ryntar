@@ -651,6 +651,7 @@ impl Pts {
                 unreachable!("dense columns are of doubles");
             };
             for r in docs.range(rows) {
+                crate::util::paced(1);
                 let i = r as usize;
                 let ok = i < la.len()
                     && i < lo.len()
@@ -678,6 +679,7 @@ impl Pts {
             if k == 0 {
                 continue;
             }
+            crate::util::paced(k as usize);
             if k * 16 < n as u64 {
                 for r in docs.range(range) {
                     let pt = match (ca.f64(r)?, co.f64(r)?) {
@@ -1096,7 +1098,7 @@ fn stats(src: &Src, p: &Plan, an: &Analysis) -> EsResult<Option<Out>> {
 /// One cell's rows in a shard: count, first row (shard-local doc), a point of it.
 type CellAcc = (u64, u64, (f64, f64));
 
-/// A hasher of cell keys (one multiply; the keys are not chosen by clients beyond their points).
+/// A hasher of cell keys. Whoever sends the points chooses the keys: where they go in a map is not to be foreseen.
 #[derive(Default, Clone, Copy)]
 struct CellHash;
 
@@ -1105,13 +1107,15 @@ struct CellHasher(u64);
 impl std::hash::BuildHasher for CellHash {
     type Hasher = CellHasher;
     fn build_hasher(&self) -> CellHasher {
-        CellHasher(0)
+        static SEED: rdb_common::sync::LazyLock<u64> =
+            rdb_common::sync::LazyLock::new(|| std::collections::hash_map::RandomState::new().hash_one(0));
+        CellHasher(*SEED)
     }
 }
 
 impl std::hash::Hasher for CellHasher {
     fn finish(&self) -> u64 {
-        self.0 ^ self.0 >> 29
+        self.0
     }
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
@@ -1119,7 +1123,7 @@ impl std::hash::Hasher for CellHasher {
         }
     }
     fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = crate::hll::mix64(self.0 ^ v);
     }
     fn write_u8(&mut self, v: u8) {
         self.write_u64(v as u64);
@@ -1744,6 +1748,7 @@ impl<'a> ShardRows<'a> {
                         };
                         let mut keep = Vec::with_capacity(b.len() as usize);
                         for r in b.iter() {
+                            crate::util::paced(1);
                             if blk.point(r)?.is_some_and(|(la, lo)| l.test_point(la, lo)) {
                                 keep.push(r);
                             }
@@ -1767,6 +1772,7 @@ impl<'a> ShardRows<'a> {
                     let reg = DistRegion::new(d);
                     let mut keep = Vec::with_capacity(b.len() as usize);
                     for r in b.iter() {
+                        crate::util::paced(1);
                         if let Some((la, lo)) = blk.point(r)? {
                             let (qa, qo) = quantized(la, lo);
                             if reg.ok(reg.dist(qa, qo)) {

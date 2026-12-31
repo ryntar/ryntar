@@ -379,6 +379,29 @@ impl GeoPts {
         Some((self.lat.f64(row as usize)?, self.lon.f64(row as usize)?))
     }
 
+    /// How many points a row has.
+    pub fn len(&self, row: u32) -> usize {
+        match (self.first(row), &self.more) {
+            (None, _) => 0,
+            (_, None) => 1,
+            (_, Some((a, _))) => 1 + a.range(row).len(),
+        }
+    }
+
+    /// The point `i` of a row, as [`GeoPts::each`] counts them.
+    pub fn at(&self, row: u32, i: usize) -> Option<(f64, f64)> {
+        let first = self.first(row)?;
+        if i == 0 {
+            return Some(first);
+        }
+        let (a, b) = self.more.as_ref()?;
+        let k = a.range(row).nth(i - 1)?;
+        match (a.vals(), b.vals()) {
+            (MvVals::F(la), MvVals::F(lo)) => Some((la.get(k), lo.get(k))),
+            _ => None,
+        }
+    }
+
     /// All points of a row, the first one first.
     pub fn each(&self, row: u32, mut f: impl FnMut(f64, f64)) {
         let Some((lat, lon)) = self.first(row) else { return };
@@ -2782,8 +2805,10 @@ impl ShardWrite {
             // (a row whose delete waits would be the document again)
             return;
         }
+        // (nothing waits to be published: what was deleted was not there)
+        let all = self.pending.is_empty() && self.inflight.is_empty() && self.flushed.is_empty();
         while let Some((at, seq, _)) = self.tombs.front() {
-            if *seq > self.published_seq || (at.elapsed() < GC_DELETES && self.tombs.len() <= MAX_TOMBS) {
+            if (*seq > self.published_seq && !all) || (at.elapsed() < GC_DELETES && self.tombs.len() <= MAX_TOMBS) {
                 break;
             }
             if let Some((_, seq, id)) = self.tombs.pop_front() {
@@ -10058,6 +10083,14 @@ mod tests {
         i.delete_doc_cas("b", None, None).expect("delete");
         i.refresh().expect("refresh");
         assert_eq!(count(), (1, 1));
+        // one that was not there leaves nothing to publish, and is forgotten all the same
+        let _ = i.delete_doc_cas("nobody", None, None);
+        assert_eq!(count(), (2, 2));
+        if let Ok(mut w) = i.shards[0].write.lock() {
+            w.tombs.iter_mut().for_each(|t| t.0 = old);
+        }
+        i.refresh().expect("refresh");
+        assert_eq!(count(), (0, 0));
         drop(i);
         let _ = std::fs::remove_dir_all(&dir);
     }

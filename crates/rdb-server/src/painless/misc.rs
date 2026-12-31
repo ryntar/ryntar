@@ -971,6 +971,8 @@ fn on_matcher(run: &mut Run, of: &Shared<Obj>, name: &str, a: &[V], this: &V) ->
             while m.find()? {
                 let (from, to) = m.group(0)?.unwrap_or_default();
                 out.push_str(&m.piece(end, from));
+                // (groups that are not there leave nothing of a long replacement)
+                work_checked(1 + with.len() / PIECE)?;
                 expand(m, &with, &mut out)?;
                 check_len(out.len())?;
                 work_checked(1 + out.len() / 4096)?;
@@ -1131,7 +1133,10 @@ pub fn method(run: &mut Run, this: &V, of: &Shared<Obj>, name: &str, a: &[V]) ->
                 return Ok(Some(this.clone()));
             }
             "setEmptyValue" => {
-                *empty = Some(text::seq(a, 0)?.to_string());
+                let text = text::seq(a, 0)?;
+                made(text.len());
+                check_made()?;
+                *empty = Some(text.to_string());
                 return Ok(Some(this.clone()));
             }
             _ => {}
@@ -1530,11 +1535,18 @@ fn on_bits(b: &mut Vec<u64>, name: &str, a: &[V], this: &V) -> EsResult<Option<V
             let n = int(0) as usize;
             V::I32((0..=n).rev().find(|i| !get(b, *i)).map_or(-1, |i| i as i32))
         }
-        "clone" => V::obj(Obj::Bits(b.clone())),
-        "toLongArray" => V::arr(
-            b.iter().map(|w| V::Int(*w as i64)).collect(),
-            table().of_prim(Prim::Long).array(),
-        ),
+        "clone" => {
+            made(8 * b.len());
+            check_made()?;
+            V::obj(Obj::Bits(b.clone()))
+        }
+        "toLongArray" => {
+            copied(b.len())?;
+            V::arr(
+                b.iter().map(|w| V::Int(*w as i64)).collect(),
+                table().of_prim(Prim::Long).array(),
+            )
+        }
         "toByteArray" => {
             let mut l: Vec<u8> = b.iter().flat_map(|w| w.to_le_bytes()).collect();
             while l.last() == Some(&0) {

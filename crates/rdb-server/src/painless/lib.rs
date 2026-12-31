@@ -687,6 +687,29 @@ fn comparator(name: &str, a: &[V]) -> Option<V> {
     }))
 }
 
+/// `j` with the levels set in. (Those may take many times what the values do.)
+fn pretty(j: &J) -> EsResult<String> {
+    struct Out(Vec<u8>);
+    impl std::io::Write for Out {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + b.len() > MAX_STRING_LEN || work_checked(b.len() / PIECE).is_err() {
+                return Err(std::io::ErrorKind::OutOfMemory.into());
+            }
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Out(Vec::new());
+    if serde_json::to_writer_pretty(&mut out, j).is_err() {
+        work_checked(0)?;
+        check_len(MAX_STRING_LEN + 1)?;
+    }
+    Ok(String::from_utf8(out.0).unwrap_or_default())
+}
+
 fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
     Ok(Some(match name {
         "load" => {
@@ -694,12 +717,12 @@ fn json(name: &str, a: &[V]) -> EsResult<Option<V>> {
             work_checked(s.len() / PIECE)?;
             let j: J = crate::jsonin::from_str(&s)
                 .map_err(|e| thrown("illegal_argument_exception", format!("Unable to parse JSON: {e}")))?;
-            V::from_json(&j)
+            V::read_json(&j)?
         }
         _ => {
             let j = a[0].checked_json()?;
             let s = match a.get(1) {
-                Some(V::Bool(true)) => serde_json::to_string_pretty(&j).unwrap_or_default(),
+                Some(V::Bool(true)) => pretty(&j)?,
                 _ => j.to_string(),
             };
             check_len(s.len())?;

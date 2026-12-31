@@ -1084,6 +1084,8 @@ impl Simple {
         // not known here: it counts as another one than `+` and `|` are)
         let (mut height, mut last, mut current) = (0usize, None::<Option<Occur>>, None::<Occur>);
         while self.at < end {
+            crate::util::paced(1);
+            crate::memgov::check_growth(&items, 1, "query")?;
             let c = self.s[self.at];
             let clause = match c {
                 '(' if self.has(flag::PRECEDENCE) => {
@@ -1115,7 +1117,10 @@ impl Simple {
                     if last.is_some() || height > 0 {
                         current = current.or(Some(op));
                     }
-                    items.push(Item::Op(op));
+                    // (the first of several counts)
+                    if !matches!(items.last(), Some(Item::Op(_))) {
+                        items.push(Item::Op(op));
+                    }
                     None
                 }
                 '-' if self.has(flag::NOT) => {
@@ -1432,6 +1437,7 @@ impl<'a> Expander<'a> {
         let mut queries: Vec<Out> = Vec::new();
         let mut misfit = fields.is_empty();
         for (f, boost) in fields.iter() {
+            crate::util::paced(256);
             let (q, boolean) = match leaf(f)? {
                 Leaf::Misfit => {
                     misfit = true;

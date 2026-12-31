@@ -604,10 +604,11 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
         (to_utc(&p, o), "")
     };
     let bad = || format!("failed to parse date math expression [{s}]");
-    let m: Vec<char> = math.chars().collect();
+    let m = math.as_bytes();
     let mut i = 0;
     while i < m.len() {
-        let op = m[i];
+        crate::util::paced(1);
+        let op = m[i] as char;
         i += 1;
         match op {
             // (each of them rounds as the bound does, wherever it is; `/1d` is `/d`)
@@ -619,12 +620,12 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 let n: i32 = if i == start {
                     1
                 } else {
-                    m[start..i].iter().collect::<String>().parse().map_err(|_| bad())?
+                    math[start..i].parse().map_err(|_| bad())?
                 };
                 if op == '/' && n != 1 {
                     return Err(format!("rounding `/` can only be used on single unit types [{math}]"));
                 }
-                let u = m.get(i).copied().and_then(Unit::of).ok_or_else(bad)?;
+                let u = m.get(i).and_then(|c| Unit::of(*c as char)).ok_or_else(bad)?;
                 i += 1;
                 let there = match op {
                     '/' => u.round_in(utc, round_up, &o.zone),

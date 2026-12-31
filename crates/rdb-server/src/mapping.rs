@@ -615,6 +615,7 @@ fn def_bytes(f: &FieldDef) -> usize {
         + list(&f.copy_to)
         + list(&f.copy_from)
         + list(&f.also)
+        + f.norm_ops.len()
         + f.nested.as_ref().map_or(0, |n| n.len())
 }
 
@@ -652,6 +653,15 @@ fn normalize_with(f: &mut FieldDef, analysis: &J, version: u32) -> EsResult<()> 
                         )))
                     }
                 });
+            }
+            // (once more changes nothing)
+            ops.dedup();
+            const MOST: usize = 64;
+            if ops.len() > MOST && !crate::memgov::is_acknowledged() {
+                return Err(EsError::illegal(format!(
+                    "Custom normalizer [{name}] has [{}] filters, more than the limit of [{MOST}]",
+                    ops.len()
+                )));
             }
             ops
         }
@@ -2222,11 +2232,16 @@ impl Mapping {
     fn weigh(&self) -> usize {
         use crate::util::json_heap;
         let named = |k: &String, v: &J| 128 + 2 * k.len() + json_heap(v);
+        let texts = |l: &[String]| l.iter().map(|s| 24 + s.len()).sum::<usize>();
         self.fields.values().map(def_bytes).sum::<usize>()
             + self.objects.iter().map(|o| 48 + o.len()).sum::<usize>()
             + self.dynamic_templates.iter().map(|(k, v)| named(k, v)).sum::<usize>()
             + self.declared.iter().map(|(k, v)| named(k, v)).sum::<usize>()
             + self.meta.as_ref().map_or(0, json_heap)
+            + self.dynamic_date_formats.as_deref().map_or(0, texts)
+            + texts(&self.source.includes)
+            + texts(&self.source.excludes)
+            + self.constants.iter().map(|c| 56 + c.0.len() + c.2.len()).sum::<usize>()
     }
 
     /// Whether the definitions may take `weight` bytes, `before` until now. A mapping is copied while it is changed, for
@@ -2537,13 +2552,7 @@ impl Mapping {
             }
             let mut def = f.shown();
             crate::semantic::shown(self, f, &mut def);
-            let subs: Vec<&FieldDef> = self
-                .fields
-                .values()
-                .filter(|s| {
-                    s.source_path == f.path && s.path != f.path && s.shingle == 0 && !s.hidden && s.alias_of.is_none()
-                })
-                .collect();
+            let subs: Vec<&FieldDef> = self.subs(&f.path).filter(|s| s.shingle == 0).collect();
             if !subs.is_empty() {
                 let mut fs = Map::new();
                 for s in subs {
@@ -2643,9 +2652,7 @@ fn merge_declared(root: &mut Map<String, J>, path: &str, opts: &J) {
         None => {
             // options first, then the properties already collected
             let mut merged = opts.as_object().cloned().unwrap_or_default();
-            for (k, v) in o.iter() {
-                merged.insert(k.clone(), v.clone());
-            }
+            merged.extend(std::mem::take(o));
             *o = merged;
         }
     }

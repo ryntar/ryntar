@@ -1722,7 +1722,10 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                 o.keys().filter(|k| *k == field).cloned().collect()
             };
             let replace = flag(cfg, "override", false);
-            for f in fields {
+            // (they are taken out of the object at once: one by one, each would move all that come after it)
+            let mut gone = std::collections::HashSet::new();
+            let mut one = |doc: &mut J, f: String| -> EsResult<()> {
+                on_time(cx.run.until)?;
                 let path = format!("{before}{f}");
                 let there = get(doc, &path).is_some();
                 if !there {
@@ -1745,15 +1748,25 @@ fn run_one(kind: &str, cfg: &J, doc: &mut J, cx: &Cx<'_>) -> EsResult<Step> {
                     Some(p) => get_mut(doc, p),
                     None => doc.get_mut("_source"),
                 };
-                let Some(v) = holder.and_then(|h| h.as_object_mut()).and_then(|o| o.shift_remove(&f)) else {
-                    continue;
+                let Some(v) = holder.and_then(|h| h.as_object_mut()).and_then(|o| o.get_mut(&f)) else {
+                    return Ok(());
                 };
-                if !there || replace {
-                    set(doc, &path, v)?;
-                } else {
-                    append(doc, &path, v)?;
+                let v = v.take();
+                gone.insert(f);
+                match !there || replace {
+                    true => set(doc, &path, v),
+                    false => append(doc, &path, v),
                 }
+            };
+            let done = fields.into_iter().try_for_each(|f| one(doc, f));
+            let holder = match within {
+                Some(p) => get_mut(doc, p),
+                None => doc.get_mut("_source"),
+            };
+            if let Some(o) = holder.and_then(|h| h.as_object_mut()) {
+                o.retain(|k, _| !gone.contains(k));
             }
+            done?;
         }
         "sort" => {
             let field = need_str(kind, cfg, "field")?;

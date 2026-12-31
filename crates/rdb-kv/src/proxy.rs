@@ -16,6 +16,8 @@ use std::time::Duration;
 struct Scan {
     /// Where the next value of those `left` begins.
     at: usize,
+    /// How far its first line was looked through: there is no end of it before.
+    seen: usize,
     left: u64,
     begun: bool,
 }
@@ -24,11 +26,16 @@ impl Scan {
     /// The length of the first whole value of `b`; None: not all there yet.
     fn end(&mut self, b: &[u8]) -> Option<usize> {
         if !self.begun {
-            (self.begun, self.left, self.at) = (true, 1, 0);
+            (self.begun, self.left, self.at, self.seen) = (true, 1, 0, 0);
         }
         while self.left > 0 {
             let line = b.get(self.at..)?;
-            let e = line.windows(2).position(|w| w == b"\r\n")?;
+            let from = self.seen.max(self.at);
+            let Some(e) = b.get(from..)?.windows(2).position(|w| w == b"\r\n") else {
+                self.seen = from.max(b.len().saturating_sub(1));
+                return None;
+            };
+            let e = from + e - self.at;
             let n = || std::str::from_utf8(&line[1..e]).ok()?.parse::<i64>().ok();
             let mut next = self.at + e + 2;
             let mut more = 0u64;
@@ -401,6 +408,25 @@ mod tests {
         crate::resp::write(&mut b, &r, false);
         assert_eq!(format!("{:?}", reply(&b)), format!("{:?}", Some(r)));
         assert!(reply(b"$5\r\nab\r\n").is_none());
+    }
+
+    /// A value that comes in pieces ends where one that comes at once does.
+    #[test]
+    fn values_come_in_pieces() {
+        let all: &[u8] = b"*3\r\n+a long line\r\n$4\r\na\r\nb\r\n:7\r\n+next\r\n";
+        let end = value_len(all).unwrap();
+        for step in 1..9 {
+            let (mut scan, mut n) = (super::Scan::default(), 0);
+            let got = loop {
+                n = (n + step).min(all.len());
+                match scan.end(&all[..n]) {
+                    Some(e) => break e,
+                    None => assert!(n < end),
+                }
+            };
+            assert_eq!(got, end, "{step}");
+            assert_eq!(scan.end(&all[got..]), Some(all.len() - got));
+        }
     }
 
     #[test]

@@ -701,7 +701,11 @@ impl<'a> Expander<'a> {
     }
 
     fn is_key(&self, name: &str) -> bool {
+        if self.mapping.flattened.is_empty() {
+            return false;
+        }
         name.match_indices('.').any(|(i, _)| {
+            crate::util::paced(1 + i / 64);
             let of = self.mapping.get(&name[..i]);
             of.is_some_and(|d| d.type_name() == "flattened")
         })
@@ -722,6 +726,8 @@ impl<'a> Expander<'a> {
     fn is(&self, f: &Field<'_>, v: &Value, lenient: bool) -> J {
         let keyword = !f.keys && f.def.is_some_and(|d| d.type_name() == "keyword");
         let field = &f.name;
+        // (the text once here, and once where this is read)
+        crate::memgov::made(2 * (v.text.len() + field.len()), "kql");
         if !v.stars.is_empty() {
             if keyword || f.keys || field == "_index" {
                 let pattern = pattern_of(v);

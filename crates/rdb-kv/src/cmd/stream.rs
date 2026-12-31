@@ -250,13 +250,19 @@ fn xrange_generic(c: &mut Ctx, a: &[Bytes], rev: bool) -> Reply {
 /// About what an entry takes that waits for its acknowledgement, at the group and at its consumer.
 const PENDING: usize = 200;
 
-fn some_entries(room: &mut super::Room, any: bool, it: impl Iterator<Item = Reply>) -> Vec<Reply> {
+fn some_entries<F: std::ops::Deref<Target = [u8]>>(
+    room: &mut super::Room,
+    any: bool,
+    it: impl Iterator<Item = (Sid, Option<F>)>,
+) -> Vec<Reply> {
     let mut v = Vec::new();
-    for r in it {
-        if room.take(r.mem()).is_err() && (any || !v.is_empty()) {
+    for (id, f) in it {
+        // (before it is copied: a large one may be asked for under many names)
+        let f = f.as_deref();
+        if room.take(f.map_or(64, |f| entry_mem(id, f))).is_err() && (any || !v.is_empty()) {
             break;
         }
-        v.push(r);
+        v.push(entry(id, f));
     }
     v
 }
@@ -438,10 +444,7 @@ pub fn xread(c: &mut Ctx, a: &[Bytes]) -> Reply {
         let v = some_entries(
             &mut room,
             !out.is_empty(),
-            st.entries
-                .range(start..)
-                .take(take)
-                .map(|(id, f)| entry(id, Some(&f[..]))),
+            st.entries.range(start..).take(take).map(|(id, f)| (id, Some(f))),
         );
         if !v.is_empty() {
             out.push((k.clone(), v));
@@ -592,7 +595,7 @@ pub fn xreadgroup(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 let v = some_entries(
                     &mut room,
                     !out.is_empty(),
-                    ids.iter().map(|id| entry(*id, st.entries.get(id).as_deref())),
+                    ids.iter().map(|id| (*id, st.entries.get(id))),
                 );
                 // (no entries at all say that nothing is pending any more: a stream that did not fit is left out)
                 let cut = v.is_empty() && !ids.is_empty();

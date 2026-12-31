@@ -141,20 +141,6 @@ pub trait Clause: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-/// `b ∩ within`.
-pub(crate) fn restrict(b: &mut RoaringBitmap, within: Option<&Within>) {
-    match within {
-        None => {}
-        Some(Within::Rows(w)) => {
-            if w.start > 0 {
-                b.remove_range(..w.start);
-            }
-            b.remove_range(w.end..);
-        }
-        Some(Within::Set(s)) => *b &= *s,
-    }
-}
-
 /// All rows of a segment of `rows` rows inside `within`.
 pub(crate) fn universe(rows: u32, within: Option<&Within>) -> RoaringBitmap {
     match within {

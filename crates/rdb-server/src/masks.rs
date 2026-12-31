@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 /// So many patterns are compared one after another.
 const FEW: usize = 32;
+/// Those that are longer are read as an automaton, however few they are.
+const LONG: usize = 256;
 /// The most patterns of a filter, and the bytes of all of them.
 const MOST: usize = 4_096;
 const MOST_BYTES: usize = 256 << 10;
@@ -84,7 +86,12 @@ pub fn pair(includes: Vec<String>, excludes: Vec<String>, tree: bool) -> EsResul
         true => Reading::Tree,
         false => Reading::Text,
     };
-    let many = n > FEW;
+    let patterns = || includes.iter().chain(&excludes).filter(|p| p.contains('*'));
+    if patterns().map(String::len).sum::<usize>() > MOST_BYTES {
+        return Err(too_complex());
+    }
+    // (a long one is compared with every name of every document, too)
+    let many = n > FEW || patterns().any(|p| p.len() > LONG);
     Ok((
         Masks::new(includes, reading, many)?,
         Masks::new(excludes, reading, many)?,

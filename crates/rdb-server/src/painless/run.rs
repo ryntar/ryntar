@@ -595,7 +595,7 @@ impl Run<'_> {
             }
             Xk::Same(not, a, b) => {
                 let (a, b) = (self.eval(a)?, self.eval(b)?);
-                V::Bool(call::identical(&a, &b) != *not)
+                V::Bool(call::identical(&a, &b)? != *not)
             }
             Xk::And(a, b) => V::Bool(self.truth(a)? && self.truth(b)?),
             Xk::Or(a, b) => V::Bool(self.truth(a)? || self.truth(b)?),
@@ -786,6 +786,11 @@ impl Run<'_> {
         self.stack()?;
         self.tick()?;
         let (base, top) = (self.base, self.vars.len());
+        // (few are part of the step; those of functions within each other are there together)
+        let many = Some(slots as usize).filter(|n| *n > 64);
+        if let Some(n) = many {
+            copied(n)?;
+        }
         self.vars.resize(top + slots as usize, V::Null);
         fill(&mut self.vars, top);
         self.base = top;
@@ -801,6 +806,9 @@ impl Run<'_> {
         }
         self.base = base;
         self.vars.truncate(top);
+        if let Some(n) = many {
+            dropped(n);
+        }
         Ok(match out? {
             Flow::Return(v) => v,
             _ => V::Null,

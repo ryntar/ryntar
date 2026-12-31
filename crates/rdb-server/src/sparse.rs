@@ -606,7 +606,12 @@ pub fn form(ctx: &ShardCtx<'_>, q: &Q) -> Option<Q> {
         Q::Terms { field, values, boost } if ctx.mapping.get(field).is_some_and(is_sparse) => Some(Q::ConstantScore {
             filter: Box::new(query(
                 field.clone(),
-                values.iter().map(|v| (crate::query::value_text(v), 1.0)).collect(),
+                {
+                    // (a token twice is the same condition)
+                    let mut seen = std::collections::HashSet::new();
+                    let of = values.iter().map(crate::query::value_text);
+                    of.filter(|t| seen.insert(t.clone())).map(|t| (t, 1.0)).collect()
+                },
                 1.0,
             )),
             boost: *boost,
@@ -690,6 +695,7 @@ pub fn eval(ctx: &ShardCtx<'_>, st: &SegState, q: &SparseQ, need: bool) -> EsRes
             continue;
         }
         let (list, bits) = col.postings(token);
+        crate::util::paced(1 + list.len());
         for (&r, &b) in list.iter().zip(bits) {
             hit[r as usize / 64] |= 1 << (r % 64);
             if need {
