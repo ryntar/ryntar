@@ -962,40 +962,61 @@ impl Groups {
 
 /// The time a parameter of a request gives (`-1` gives none).
 pub fn time_param(req: &crate::http::Request, name: &str) -> crate::error::EsResult<Option<std::time::Duration>> {
-    let Some(text) = req.param(name).filter(|t| *t != "-1") else {
-        return Ok(None);
-    };
-    parse_duration(text).map(Some).ok_or_else(|| {
-        crate::error::EsError::illegal(format!(
-            "failed to parse setting [{name}] with value [{text}] as a time value: unit is missing or unrecognized"
-        ))
-    })
+    Ok(req.param(name).map(|t| time_value(name, t)).transpose()?.flatten())
 }
 
-/// Parse an ES duration ("1s", "500ms", "1m", "400 D", "0"; an `M` is no unit); "-1" and garbage → None.
+/// A time as Elasticsearch reads one (`1s`, `500ms`, `1 D`, `0`); "-1" and garbage → None.
 pub fn parse_duration(s: &str) -> Option<std::time::Duration> {
-    let s = s.trim();
-    let Some(pos) = s.find(|c: char| !c.is_ascii_digit()) else {
-        // (nothing lasts as long in every unit)
-        return (!s.is_empty() && s.bytes().all(|b| b == b'0')).then_some(std::time::Duration::ZERO);
+    time_value("", s).ok().flatten()
+}
+
+/// The time that `setting` is given; `None` for -1, which stands for no limit.
+pub fn time_value(setting: &str, text: &str) -> crate::error::EsResult<Option<std::time::Duration>> {
+    use std::time::Duration;
+    let wrong = |why: &str| {
+        Err(crate::error::EsError::illegal(format!(
+            "failed to parse setting [{setting}] with value [{text}] as a time value: {why}"
+        )))
     };
-    let (n, u) = s.split_at(pos);
-    let n: u64 = n.parse().ok()?;
-    let u = match u.trim_start() {
-        "M" => return None,
-        u => u.to_ascii_lowercase(),
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let units = [
+        ("nanos", 1),
+        ("micros", 1_000),
+        ("ms", 1_000_000),
+        ("s", 1_000_000_000),
+        ("m", 60 * 1_000_000_000),
+        ("h", 3600 * 1_000_000_000),
+        ("d", 86_400 * 1_000_000_000u128),
+    ];
+    // (`M` is none: it is told apart from a month)
+    let unit = units
+        .iter()
+        .find(|(u, _)| lower.ends_with(u) && (*u != "m" || trimmed.ends_with('m')));
+    let Some((unit, nanos)) = unit else {
+        let digits = lower.trim_start_matches('-');
+        return match digits.trim_start_matches('0') {
+            "" if !digits.is_empty() && digits.len() == lower.len() => Ok(Some(Duration::ZERO)),
+            "1" if lower.starts_with('-') => Ok(None),
+            _ => wrong("unit is missing or unrecognized"),
+        };
     };
-    let ms = match &u[..] {
-        "nanos" => return Some(std::time::Duration::from_nanos(n)),
-        "micros" => return Some(std::time::Duration::from_micros(n)),
-        "ms" => n,
-        "s" => n.checked_mul(1000)?,
-        "m" => n.checked_mul(60_000)?,
-        "h" => n.checked_mul(3_600_000)?,
-        "d" => n.checked_mul(86_400_000)?,
-        _ => return None,
-    };
-    Some(std::time::Duration::from_millis(ms))
+    match lower[..lower.len() - unit.len()].trim().parse::<i64>() {
+        Ok(-1) => Ok(None),
+        Ok(n) if n < 0 => wrong("negative durations are not supported"),
+        Ok(n) => {
+            let all = n as u128 * nanos;
+            let secs = u64::try_from(all / 1_000_000_000).unwrap_or(u64::MAX);
+            // (what does not fit in the numbers of Java is as good as for ever)
+            let secs = secs.min(i64::MAX as u64 / 1_000_000_000);
+            Ok(Some(Duration::new(secs, (all % 1_000_000_000) as u32)))
+        }
+        Err(_) => {
+            let number = lower[..lower.len() - unit.len()].trim().parse::<f64>();
+            let why = number.map_or("", |_| ", fractional time values are not supported");
+            Err(crate::error::EsError::illegal(format!("failed to parse [{text}]{why}")))
+        }
+    }
 }
 
 /// `retry_on_conflict` of an update.

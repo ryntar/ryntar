@@ -346,14 +346,6 @@ pub(crate) fn route(srv: &Server, req: &Request, name: Option<&str>) -> EsResult
             }
             Ok(answer(json!({"acknowledged": true})))
         }
-        (_, name) => {
-            let allowed = if name.is_some() { "GET, PUT, DELETE" } else { "GET" };
-            let error = format!(
-                "Incorrect HTTP method for uri [{}] and method [{}], allowed: [{allowed}]",
-                req.path, req.method
-            );
-            let body = json!({"error": error, "status": 405});
-            Ok(Response::json(405, crate::util_fmt::to_vec(&body)))
-        }
+        _ => Ok(crate::methods::no_handler(req)),
     }
 }

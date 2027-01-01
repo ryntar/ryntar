@@ -4130,6 +4130,12 @@ impl Index {
         self.check_blocks(&Self::KEEP)
     }
 
+    /// Changes of the aliases and of the state (open or closed) are refused under a read-only or metadata block; the one
+    /// that a full disk sets does not hold them back.
+    pub(crate) fn check_kept(&self) -> EsResult<()> {
+        self.check_blocks(&Self::KEEP)
+    }
+
     /// Changes of settings are refused under a read-only or metadata block.
     pub fn check_metadata_block(&self) -> EsResult<()> {
         self.check_whole()?;

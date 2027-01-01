@@ -155,7 +155,7 @@ fn defaults(method: &str, parts: &[&str]) -> Option<IndicesOptions> {
         (_, [.., "_recovery"]) => open_closed,
         (_, ["_cat", "indices", ..]) => open_closed,
         ("PUT" | "POST", [_, "_mapping" | "_settings"] | ["_settings"]) => some,
-        ("GET", [.., "_settings"] | [_, "_settings", _]) => about,
+        ("GET", [.., "_settings"] | [_, "_settings", _] | ["_settings", _]) => about,
         ("PUT" | "DELETE", [_, "_block", _]) => open_closed,
         ("DELETE", [i]) if !i.starts_with('_') || *i == "_all" => open_closed,
         ("PUT", [_]) => return None,

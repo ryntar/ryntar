@@ -221,13 +221,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
             })?;
             json!({"acknowledged": true})
         }
-        (m, _) => {
-            return Err(EsError::new(
-                405,
-                "illegal_argument_exception",
-                format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
-            ))
-        }
+        _ => return Ok(crate::methods::no_handler(req)),
     };
     Ok(Response::json(200, crate::util_fmt::to_vec(&out)))
 }

@@ -9,7 +9,6 @@
 use crate::api::{body_json, ok, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::{Request, Response};
-use crate::util::parse_duration;
 use rdb_common::sync::Arc;
 use serde_json::{json, Map, Value as J};
 use std::time::{Duration, Instant};
@@ -133,29 +132,7 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             }
             done()
         }
-        (m, _) => {
-            let allowed = match parts {
-                [] | [_, "_stats"] => Some("GET"),
-                [_] => Some("GET, PUT, DELETE"),
-                [_, "_start" | "_stop" | "_update" | "_reset" | "_schedule_now"] => Some("POST"),
-                [_, "_preview"] => Some("GET, POST"),
-                _ => None,
-            };
-            let (status, body) = match allowed {
-                Some(a) => {
-                    let why = format!(
-                        "Incorrect HTTP method for uri [{}] and method [{m}], allowed: [{a}]",
-                        req.path
-                    );
-                    (405, json!({"error": why, "status": 405}))
-                }
-                None => {
-                    let why = format!("no handler found for uri [{}] and method [{m}]", req.path);
-                    (400, json!({ "error": why }))
-                }
-            };
-            Ok(Response::json(status, crate::util_fmt::to_vec(&body)))
-        }
+        _ => Ok(crate::methods::no_handler(req)),
     }
 }
 
@@ -577,12 +554,8 @@ fn stop(srv: &Server, req: &Request, ids: &str) -> EsResult<()> {
     if !req.flag("wait_for_completion") {
         return Ok(());
     }
-    let text = req.param("timeout").unwrap_or("30s");
-    let time = parse_duration(text).ok_or_else(|| {
-        EsError::illegal(format!(
-            "failed to parse setting [timeout] with value [{text}] as a time value: unit is missing or unrecognized"
-        ))
-    })?;
+    let secs = std::time::Duration::from_secs;
+    let time = crate::params::timeout(req, secs(30), secs(86_400))?;
     let runs = |s: Arc<J>| s["busy"] == true || s["started"] == true;
     match until(time, || !names.iter().any(|n| srv.meta_doc(STATE, n).is_some_and(runs))) {
         true => Ok(()),
@@ -590,8 +563,9 @@ fn stop(srv: &Server, req: &Request, ids: &str) -> EsResult<()> {
             408,
             "status_exception",
             format!(
-                "Could not stop the transforms [{}] as they timed out [{text}].",
-                names.join(",")
+                "Could not stop the transforms [{}] as they timed out [{}].",
+                names.join(","),
+                req.param("timeout").unwrap_or("30s")
             ),
         )),
     }

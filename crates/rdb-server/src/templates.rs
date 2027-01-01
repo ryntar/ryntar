@@ -34,6 +34,48 @@ pub struct Templates {
     pub legacy: Docs,
 }
 
+/// The field of the time of a data stream has to be a date that is indexed, and of every document.
+fn check_time(def: &J) -> EsResult<()> {
+    let wrong = |what: String| {
+        Err(EsError::illegal(format!(
+            "data stream timestamp field [@timestamp] {what}"
+        )))
+    };
+    let Some(def) = def.as_object() else { return Ok(()) };
+    let is = |k: &str, v: bool| def.get(k).and_then(crate::sparse::boolean) == Some(v);
+    match def.get("type").and_then(J::as_str) {
+        None | Some("object" | "nested") => return wrong("does not exist".into()),
+        Some("date" | "date_nanos") => {}
+        Some(t) => return wrong(format!("is of type [{t}], but [date,date_nanos] is expected")),
+    }
+    if is("index", false) {
+        return wrong("indexing can't be explicitly disabled".into());
+    }
+    if is("doc_values", false) {
+        return wrong("doesn't have doc values".into());
+    }
+    if is("ignore_malformed", true) {
+        return wrong("has disallowed [ignore_malformed] attribute specified".into());
+    }
+    if def.contains_key("null_value") {
+        return wrong("has disallowed [null_value] attribute specified".into());
+    }
+    const MAY: [&str; 7] = [
+        "type",
+        "meta",
+        "format",
+        "locale",
+        "index",
+        "doc_values",
+        "ignore_malformed",
+    ];
+    let more: Vec<&str> = def.keys().map(String::as_str).filter(|k| !MAY.contains(k)).collect();
+    match more.is_empty() {
+        true => Ok(()),
+        false => wrong(format!("has disallowed attributes: [{}]", more.join(", "))),
+    }
+}
+
 impl Templates {
     /// Stands for all of them, the same on every node.
     pub fn digest(&self) -> String {
@@ -1064,6 +1106,16 @@ impl Templates {
         (out, None)
     }
 
+    /// The template from which a new index of this name gets the alias.
+    pub(crate) fn giving_alias(&self, index: &str, alias: &str) -> Option<String> {
+        let (all, winner) = self.resolve(index);
+        all.aliases.get(alias)?;
+        let of = |(_, b): &(&String, &Arc<J>)| {
+            b["aliases"].get(alias).is_some() && patterns(b).iter().any(|p| crate::util::wildcard(p, index))
+        };
+        winner.or_else(|| self.legacy.iter().find(of).map(|(n, _)| n.clone()))
+    }
+
     /// Whether what `body` of this kind and name gives can make an index, alone and, for a component, with the index
     /// templates that are composed of it.
     pub fn check(&self, kind: Kind, name: &str, body: &J) -> EsResult<()> {
@@ -1100,21 +1152,28 @@ impl Templates {
     }
 
     fn check_composed(&self, name: &str, t: &J, own: &J) -> EsResult<()> {
-        crate::api::check_index_body(&self.composed(t).body(), own).map_err(|(of_mapping, e)| {
-            let e = match of_mapping {
-                true => because(format!("invalid composite mappings for [{name}]"), &e),
-                false => *e,
-            };
-            let of = names(t.get("composed_of"));
-            let of = match of.is_empty() {
-                true => String::new(),
-                false => format!(" with component templates [{}]", of.join(", ")),
-            };
-            because(
-                format!("composable template [{name}] template after composition{of} is invalid"),
-                &e,
-            )
-        })
+        let body = self.composed(t).body();
+        let time = || match t.get("data_stream") {
+            Some(_) => check_time(&body["mappings"]["properties"]["@timestamp"]).map_err(|e| (true, Box::new(e))),
+            None => Ok(()),
+        };
+        crate::api::check_index_body(&body, own)
+            .and_then(|()| time())
+            .map_err(|(of_mapping, e)| {
+                let e = match of_mapping {
+                    true => because(format!("invalid composite mappings for [{name}]"), &e),
+                    false => *e,
+                };
+                let of = names(t.get("composed_of"));
+                let of = match of.is_empty() {
+                    true => String::new(),
+                    false => format!(" with component templates [{}]", of.join(", ")),
+                };
+                because(
+                    format!("composable template [{name}] template after composition{of} is invalid"),
+                    &e,
+                )
+            })
     }
 
     /// Those of the data streams that no template makes.

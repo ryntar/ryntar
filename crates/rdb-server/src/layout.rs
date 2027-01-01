@@ -457,7 +457,7 @@ pub(crate) fn recovery(srv: &Server, req: &Request, expr: Option<&str>) -> EsRes
 /// `GET|POST /{index}/_search_shards`.
 pub(crate) fn search_shards(srv: &Server, req: &Request, expr: Option<&str>) -> EsResult<Response> {
     let l = Layout::of(srv, expr, false)?;
-    let routes = srv.search_routes(expr.unwrap_or("_all"), req)?;
+    let routes = Server::search_routes(&srv.catalog(), expr.unwrap_or("_all"), req)?;
     let mut chosen: std::collections::HashMap<&str, Vec<u32>> = Default::default();
     for i in &l.indices {
         let index = srv.cat().indices.get(&i.name).cloned();

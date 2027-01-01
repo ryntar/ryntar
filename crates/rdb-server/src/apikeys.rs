@@ -893,12 +893,17 @@ struct Which {
 }
 
 impl Which {
-    /// Whether these are keys of the caller only: for them `manage_own_api_key` is enough. (A key may ask for itself.)
+    /// Whether these are keys of the caller only: for them `manage_own_api_key` is enough.
     fn own(&self, me: &Me) -> bool {
-        match &me.key {
-            Some(k) => self.ids.as_ref().is_some_and(|ids| ids.iter().all(|i| i == k)),
-            None => self.owner || self.username.as_ref() == Some(&me.name) && self.realm.as_ref() == Some(&me.realm),
-        }
+        let by_name = || self.username.as_ref() == Some(&me.name) && self.realm.as_ref() == Some(&me.realm);
+        // (whose keys those of a user are, a key does not say: it asks for those of its `owner`)
+        self.owner || self.itself(me) || me.key.is_none() && by_name()
+    }
+
+    /// Whether a key asks for itself alone.
+    fn itself(&self, me: &Me) -> bool {
+        let ids = self.ids.as_ref().zip(me.key.as_ref());
+        ids.is_some_and(|(ids, k)| ids.iter().all(|i| i == k))
     }
 
     fn keys(&self, srv: &Server, me: &Me) -> Vec<(String, Arc<J>)> {
@@ -1009,9 +1014,9 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
     }
     let me = me(srv);
     // (a key may always ask for itself, but not for the rights of its owner)
-    let own = which.own(&me) && !(me.key.is_some() && req.flag("with_limited_by"));
-    if !own || me.key.is_none() {
-        allowed(srv, "get", own)?;
+    let limits = me.key.is_some() && req.flag("with_limited_by");
+    if limits || !which.itself(&me) {
+        allowed(srv, "get", which.own(&me) && !limits)?;
     }
     let mut keys = which.keys(srv, &me);
     if req.flag("active_only") {
@@ -1026,6 +1031,15 @@ fn get(srv: &Server, req: &Request) -> EsResult<(u16, J)> {
         200
     };
     Ok((status, json!({"api_keys": list})))
+}
+
+/// The record of a live key as it is once it is invalidated.
+fn ended(key: &J) -> J {
+    let mut k = key.clone();
+    k["invalidated"] = true.into();
+    k["invalidation"] = now().into();
+    k["stamp"] = crate::util::uuid().into();
+    k
 }
 
 fn invalidate(srv: &Server, req: &Request) -> EsResult<J> {
@@ -1098,25 +1112,46 @@ fn invalidate(srv: &Server, req: &Request) -> EsResult<J> {
     allowed(srv, "invalidate", which.own(&me))?;
     let mut done = Vec::new();
     let keys = which.keys(srv, &me);
-    for (id, _) in keys.iter().filter(|(_, k)| k["invalidated"] == J::Bool(false)) {
+    let live = keys.iter().filter(|(_, k)| k["invalidated"] == J::Bool(false));
+    let mut live: Vec<&str> = live.map(|(id, _)| id.as_str()).collect();
+    // (many in one step: each step copies the names of all keys there are)
+    const AT_ONCE: usize = 500;
+    while live.len() > 1 {
+        crate::search::check_time("the keys from here on were not invalidated")?;
+        let some = &live[..live.len().min(AT_ONCE)];
+        let mine = std::cell::RefCell::new(vec![false; some.len()]);
+        let all = srv.meta_change_all(SECTION, some, |at, old| {
+            let old = old.ok_or_else(|| EsError::new(404, "resource_not_found_exception", "a key has gone"))?;
+            let live = old["invalidated"] == J::Bool(false);
+            mine.borrow_mut()[at] = live;
+            Ok(if live { ended(old) } else { old.clone() })
+        });
+        match all {
+            Ok(()) => {
+                done.extend(
+                    some.iter()
+                        .zip(mine.take())
+                        .filter(|(_, mine)| *mine)
+                        .map(|(id, _)| *id),
+                );
+                live.drain(..live.len().min(AT_ONCE));
+            }
+            // (one was removed meanwhile: each for itself)
+            Err(e) if e.status == 404 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    for id in live {
+        crate::search::check_time("the keys from here on were not invalidated")?;
         let mine = std::cell::Cell::new(false);
         changed(srv, SECTION, id, |old| {
             // (another request may have been faster)
             let live = old.filter(|k| k["invalidated"] == J::Bool(false));
             mine.set(live.is_some());
-            Ok(match live {
-                None => old.cloned(),
-                Some(k) => {
-                    let mut k = k.clone();
-                    k["invalidated"] = true.into();
-                    k["invalidation"] = now().into();
-                    k["stamp"] = crate::util::uuid().into();
-                    Some(k)
-                }
-            })
+            Ok(live.map(ended).or_else(|| old.cloned()))
         })?;
         if mine.get() {
-            done.push(id.as_str());
+            done.push(id);
         }
     }
     Ok(json!({"invalidated_api_keys": done, "previously_invalidated_api_keys": [], "error_count": 0}))
@@ -1391,10 +1426,8 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
             ..Which::default()
         },
     };
-    let keys = which.keys(srv, &me);
-    let targets = searched(srv, &keys)?;
     let sreq = crate::search::SearchReq::parse(&body, &[])?;
-    if sreq.from + sreq.size > 10_000 {
+    if sreq.from.saturating_add(sreq.size) > 10_000 {
         let e = EsError::illegal(format!(
             "Result window is too large, from + size must be less than or equal to: [10000] but was [{}]. See the scroll api for a more efficient way to request large data sets. This limit can be set by changing the [index.max_result_window] index level setting.",
             sreq.from + sreq.size
@@ -1402,6 +1435,9 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
         let why = "all shards failed".to_string();
         return Err(because(400, "search_phase_execution_exception", why, e, false));
     }
+    // (all keys are indexed for it: only for a request that can be answered)
+    let keys = which.keys(srv, &me);
+    let targets = searched(srv, &keys)?;
     let (mut found, _) = crate::search::search_cached(&targets, &sreq, &srv.pool, None, false)?;
     let by_id: HashMap<&str, &Arc<J>> = keys.iter().map(|(i, k)| (i.as_str(), k)).collect();
     let shown = Shown::of(req);
@@ -1483,7 +1519,9 @@ pub(crate) fn route(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsResu
                 req.path
             );
             let body = json!({"error": why, "status": 405});
-            Ok(Response::json(405, crate::util_fmt::to_vec(&body)))
+            let mut r = Response::json(405, crate::util_fmt::to_vec(&body));
+            r.headers.push(("Allow".into(), allowed.replace(", ", ",")));
+            Ok(r)
         }
         _ => return None,
     })
@@ -1552,6 +1590,44 @@ mod tests {
 
     fn why_not(s: &Server, k: &(String, String)) -> String {
         s.key(&k.0, k.1.as_bytes()).err().unwrap()
+    }
+
+    /// Whose keys those of a user are a key does not say: it asks for those of its `owner`, or for itself.
+    #[test]
+    fn a_key_asks_for_its_own() {
+        let s = crate::oracle::server();
+        let ann = user(&s, "ann", &["manage_own_api_key"]);
+        let k = key(&s, &ann, json!({"name": "k"}));
+        let who = signed(&s, &k);
+        for (q, status) in [
+            (format!("id={}", k.0), 200),
+            ("owner=true".into(), 200),
+            (format!("id={}&with_limited_by=true", k.0), 403),
+            ("username=ann&realm_name=native".into(), 403),
+            (String::new(), 403),
+        ] {
+            let (st, r) = call(&s, &who, &format!("GET /_security/api_key?{q}"), J::Null);
+            assert_eq!(st, status, "{q}: {r}");
+        }
+        // (the numbers are judged before the keys are indexed)
+        let much = json!({"from": u64::MAX, "size": 1});
+        assert_eq!(call(&s, &None, "POST /_security/_query/api_key", much).0, 400);
+    }
+
+    /// Many keys go in few steps, and each is told of once.
+    #[test]
+    fn many_keys_are_invalidated_together() {
+        let s = crate::oracle::server();
+        let ids: Vec<J> = (0..5).map(|_| key(&s, &None, json!({"name": "k"})).0.into()).collect();
+        good(&s, &None, "DELETE /_security/api_key", json!({"ids": [ids[0]]}));
+        let r = good(&s, &None, "DELETE /_security/api_key", json!({"name": "k"}));
+        let sorted = |v: &[J]| {
+            let mut v: Vec<String> = v.iter().map(J::to_string).collect();
+            v.sort();
+            v
+        };
+        let of = |k: &str| sorted(r[k].as_array().unwrap());
+        assert_eq!(of("invalidated_api_keys"), sorted(&ids[1..]), "{r}");
     }
 
     /// A key gives what both it and its owner have, as the owner was when it was made.

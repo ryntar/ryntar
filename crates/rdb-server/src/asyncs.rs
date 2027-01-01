@@ -87,6 +87,16 @@ struct Job {
     cancelled: AtomicBool,
     /// the client waits for the answer, and nothing is kept after it: it counts for no limit of what is kept
     passes: AtomicBool,
+    /// what of [`SHAPES`] the answer was asked for with
+    shaped: Vec<&'static str>,
+}
+
+/// The parameters that give an answer another shape. It is made once: who reads it can have no other. (Only the names of
+/// aggregations may be typed, or not, for each who reads it: [`Done::names`].)
+const SHAPES: [&str; 1] = ["rest_total_hits_as_int"];
+
+fn shapes(req: &Request) -> Vec<&'static str> {
+    SHAPES.into_iter().filter(|k| req.flag(k)).collect()
 }
 
 static JOBS: LazyLock<Mutex<HashMap<String, Arc<Job>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -377,6 +387,12 @@ pub(crate) fn esql(srv: &Server, req: &Request) -> EsResult<Response> {
         }
         if let Some(v) = o.remove("keep_alive") {
             asked.keep = duration("keep_alive", &text(&v))?;
+            if asked.keep.is_zero() || asked.keep == Duration::MAX {
+                let v = text(&v);
+                return Err(EsError::illegal(format!(
+                    "[keep_alive] must be greater than 0, got:{v}"
+                )));
+            }
         }
         if let Some(v) = o.remove("keep_on_completion") {
             asked.keep_done = crate::snapshot::boolean(&text(&v))?;
@@ -423,6 +439,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<St
         told: Condvar::new(),
         cancelled: AtomicBool::new(false),
         passes: AtomicBool::new(!asked.keep_done),
+        shaped: shapes(&req),
     });
     let own = format!("{}:{}", crate::util::uuid(), srv.node_name_of_ids());
     let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
@@ -597,8 +614,13 @@ pub(crate) enum Op {
 pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> EsResult<Response> {
     let time = |name: &str| req.param(name).map(|v| duration(name, v)).transpose();
     let wait = time("wait_for_completion_timeout")?.unwrap_or(Duration::ZERO);
-    let keep = time("keep_alive")?;
+    // (with no time, or an endless one, it is kept as it was)
+    let keep = time("keep_alive")?.filter(|k| !k.is_zero() && *k != Duration::MAX);
     let typed = crate::typedkeys::wanted(&req.query);
+    let shaped = match (kind, op) {
+        (Kind::Search, Op::Get) => shapes(req),
+        _ => Vec::new(),
+    };
     let missing = || EsError::new(404, "resource_not_found_exception", id);
     let owner = crate::scope::owner();
     let owner = owner.as_deref();
@@ -615,13 +637,13 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
         return Err(EsError::illegal(format!("invalid id: [{id}]")));
     };
     if node == srv.node_name_of_ids() {
-        return act_here(kind, op, id, (owner, any), (wait, keep), typed);
+        return act_here(kind, op, id, (owner, any), &shaped, (wait, keep), typed);
     }
     let Some(n) = srv.node.get() else { return Err(missing()) };
     let wait = wait.min(Duration::from_secs(3600));
     let body = json!({
         "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
-        "keep": keep.map(millis), "any": any, "typed": typed
+        "keep": keep.map(millis), "any": any, "shaped": shaped, "typed": typed
     });
     let r = crate::cluster::async_search_of(n, node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
     let mut out = Response::json(
@@ -650,6 +672,12 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
         op,
         b["id"].as_str().unwrap_or(""),
         (b["owner"].as_str(), b["any"] == true),
+        &b["shaped"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(J::as_str)
+            .collect::<Vec<_>>(),
         (wait, b["keep"].as_u64().map(Duration::from_millis)),
         // (a node of 1.6 does not say)
         b["typed"] == true,
@@ -663,6 +691,7 @@ fn act_here(
     op: Op,
     id: &str,
     (owner, any): (Option<&str>, bool),
+    shaped: &[&str],
     (wait, keep): (Duration, Option<Duration>),
     typed: bool,
 ) -> EsResult<Response> {
@@ -673,7 +702,12 @@ fn act_here(
         .filter(|j| j.kind == kind && (any || j.owner.as_deref() == owner))
         .cloned()
         .ok_or_else(missing)?;
-    if let Some(k) = keep.filter(|k| op != Op::Delete && !k.is_zero() && *k != Duration::MAX) {
+    if let Some(k) = shaped.iter().find(|k| !job.shaped.contains(k)) {
+        return Err(EsError::illegal(format!(
+            "[{k}] has to be a parameter of the request that submits the search: its answer is made once"
+        )));
+    }
+    if let Some(k) = keep.filter(|_| op != Op::Delete) {
         job.expires.store(now().saturating_add(millis(k)), Ordering::Relaxed);
     }
     match op {
@@ -724,6 +758,7 @@ mod tests {
     fn job(id: &str) -> Arc<Job> {
         let j = Arc::new(Job {
             kind: Kind::Search,
+            shaped: vec![],
             owner: None,
             start: now(),
             expires: AtomicU64::new(u64::MAX),

@@ -1,4 +1,4 @@
-//! Raft for cluster metadata (ADR-0014): leader election, log replication, state snapshot.
+//! Raft for cluster metadata: leader election, log replication, state snapshot.
 //! Only master nodes vote (a static membership from settings). Transport — JSON over the internal HTTP API.
 //! Persistent state (term, vote, snapshot, log tail) is written durably (temp file + fsync + atomic rename +
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
@@ -304,6 +304,8 @@ struct Inner {
     /// the entries (index, term) whose apply result a local `propose` call is waiting for
     waiting: HashMap<u64, u64>,
     results: HashMap<u64, J>,
+    /// the last entries that the snapshot has: their indices end with its own
+    kept: std::collections::VecDeque<Entry>,
 }
 
 impl Inner {
@@ -325,6 +327,35 @@ impl Inner {
         self.p = p;
         self.dirty = false;
         self.journal = journal;
+    }
+    /// For a follower that lacks the entries from `next` on, which are in the snapshot already: the term of the one before
+    /// them, and the next of them.
+    fn kept_from(&self, next: u64) -> Option<(u64, Vec<Entry>)> {
+        let first = self.p.snap_index + 1 - self.kept.len() as u64;
+        // (the one before has to be there, too)
+        let at = (next <= self.p.snap_index).then(|| next.checked_sub(first + 1))??;
+        let prev = self.kept.get(at as usize)?.term;
+        let mut bytes = 0;
+        let few = |e: &&Entry| {
+            let first = bytes == 0;
+            bytes += e.cmd.get().len();
+            first || bytes <= BATCH_BYTES
+        };
+        let from = self.kept.iter().skip(at as usize + 1).take(BATCH);
+        Some((prev, from.take_while(few).cloned().collect()))
+    }
+    /// The last entries of the log that go into the snapshot up to `index` stay in the memory: a follower that is behind by
+    /// a few is not sent the whole state.
+    fn keep(&mut self, index: u64) {
+        const MOST: usize = 256;
+        const MOST_BYTES: usize = 4 << 20;
+        let n = (index.saturating_sub(self.p.snap_index) as usize).min(self.p.log.len());
+        self.kept.extend(self.p.log[..n].iter().cloned());
+        let mut bytes: usize = self.kept.iter().map(|e| e.cmd.get().len()).sum();
+        while self.kept.len() > MOST || bytes > MOST_BYTES {
+            let Some(e) = self.kept.pop_front() else { break };
+            bytes -= e.cmd.get().len();
+        }
     }
     /// Position of log index `i` (> snap_index) in `p.log`.
     fn pos(&self, i: u64) -> usize {
@@ -567,6 +598,7 @@ impl Raft {
                 heard: HashMap::new(),
                 waiting: HashMap::new(),
                 results: HashMap::new(),
+                kept: Default::default(),
             }),
             cv: Condvar::new(),
             sm,
@@ -1053,7 +1085,9 @@ impl Raft {
                 entries: Vec::new(),
                 snapshot: None,
             };
-            if next <= i.p.snap_index {
+            if let Some((prev_term, entries)) = i.kept_from(next) {
+                (req.prev_index, req.prev_term, req.entries) = (next - 1, prev_term, entries);
+            } else if next <= i.p.snap_index {
                 let Snap::Text(state) = &i.p.snap else {
                     // (it gets the state as soon as there is a text of it)
                     drop(i);
@@ -1321,6 +1355,7 @@ impl Raft {
             return Err(e);
         }
         self.end_journals(Some(&journal));
+        i.keep(p.snap_index);
         i.replace(p, Some(journal));
         i.compact_after = None;
         Ok(())
@@ -1493,8 +1528,17 @@ impl Raft {
                     false => None,
                 };
                 match self.write(&np, i.closed) {
-                    Ok(journal) => i.replace(np, journal),
-                    Err(_) => return retry(&i),
+                    Ok(journal) => {
+                        // (they are not those before this snapshot)
+                        i.kept.clear();
+                        i.replace(np, journal)
+                    }
+                    Err(_) => {
+                        // (the state file may name another journal already: what comes next goes into a new one)
+                        i.journal = None;
+                        i.dirty = true;
+                        return retry(&i);
+                    }
                 }
                 if let Some(f) = restored {
                     f();
@@ -1643,9 +1687,12 @@ impl Raft {
             let leader = i.leader.clone();
             drop(i);
             if let Some(addr) = leader.and_then(|l| self.peers.iter().find(|p| p.0 == l).map(|p| p.1.clone())) {
+                // (the leader waits as long as this request would, and then for the others to have the command)
+                let left = found_by.saturating_duration_since(Instant::now());
                 match self
                     .request(&addr, "propose")
-                    .timeout(Duration::from_secs(20))
+                    .set(crate::cluster::MASTER_WAIT, &left.as_millis().to_string())
+                    .timeout(left.min(AT_MOST) + AT_MOST + time_for(cmd.get().len()))
                     .send_string(cmd.get())
                 {
                     Ok(r) => {
@@ -1733,6 +1780,71 @@ mod tests {
         )
         .unwrap();
         (r, sm, dir)
+    }
+
+    /// A follower that lacks entries which the leader has compacted away gets them, and not the whole state.
+    #[test]
+    fn a_follower_a_little_behind_gets_entries_and_no_state() {
+        let (r, _, dir) = node("kept");
+        let mut i = r.lock();
+        let log = |v: std::ops::Range<u64>| {
+            v.map(|v| Entry {
+                term: v,
+                cmd: serde_json::value::to_raw_value(&v).unwrap().into(),
+            })
+        };
+        i.p.log = log(1..11).collect();
+        i.keep(6);
+        i.p.log.drain(..6);
+        i.p.snap_index = 6;
+        let terms = |next: u64| {
+            let (prev, l) = i.kept_from(next)?;
+            Some((prev, l.iter().map(|e| e.term).collect::<Vec<_>>()))
+        };
+        assert_eq!(terms(3), Some((2, vec![3, 4, 5, 6])));
+        assert_eq!(terms(6), Some((5, vec![6])));
+        // (nobody knows the term of the entry before the first, and what is in the log is sent from there)
+        assert_eq!((terms(1), terms(7)), (None, None));
+        let mut i = i;
+        // (a few hundred of them)
+        i.p.log = log(7..1007).collect();
+        i.keep(1006);
+        assert_eq!((i.kept.len(), i.kept.back().unwrap().term), (256, 1006));
+        drop(i);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A master that hands a command on says how long its client waits.
+    #[test]
+    fn the_leader_is_told_how_long_the_client_waits() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut r, _, dir) = node("wait");
+        r.peers[1].1 = l.local_addr().unwrap().to_string();
+        r.lock().leader = Some("b".into());
+        let asked = rdb_common::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let (mut got, mut b) = (String::new(), [0u8; 4096]);
+            while !got.ends_with("{\"op\":1}") {
+                let n = c.read(&mut b).unwrap();
+                assert!(n > 0, "{got}");
+                got.push_str(std::str::from_utf8(&b[..n]).unwrap());
+            }
+            c.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"result\":7}")
+                .unwrap();
+            got.to_ascii_lowercase()
+        });
+        let cmd: Arc<RawValue> = RawValue::from_string("{\"op\":1}".into()).unwrap().into();
+        let done = patient(Some(Duration::from_secs(4)), || r.propose(cmd)).unwrap();
+        assert_eq!(done, 7);
+        let asked = asked.join().unwrap();
+        let wait = asked
+            .lines()
+            .find_map(|l| l.strip_prefix(crate::cluster::MASTER_WAIT))
+            .expect("told");
+        let ms: u64 = wait.trim_start_matches(':').trim().parse().unwrap();
+        assert!((1..=4000).contains(&ms), "{ms}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn reopen(dir: &std::path::Path) -> Raft {

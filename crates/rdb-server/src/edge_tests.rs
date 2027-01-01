@@ -456,7 +456,7 @@ fn a_stream_takes_the_index_that_was_left_without_it() {
     let ds = crate::datastream::get(&s, "st-a").unwrap();
     let first = ds["indices"][0].as_str().unwrap().to_string();
     let next = first.replace("-000001", "-000002");
-    s.create_index_shared(&next, &J::Null).unwrap();
+    s.create_index_inner(&next, &J::Null).unwrap();
     let r = good(&s, "POST /st-a/_rollover", J::Null);
     assert_eq!(r["new_index"], json!(next), "{r}");
     assert_eq!(good(&s, "POST /st-a/_doc?op_type=create", doc)["_index"], json!(next));
@@ -2364,8 +2364,9 @@ fn addresses_choices_and_names_are_read_as_elasticsearch_does() {
         "POST /_aliases",
         json!({"actions": [{"add": {"index": "i-*", "alias": "both"}}]}),
     );
-    let v = good(&s, "GET /both/_termvectors/2", J::Null);
-    assert_eq!(v["_index"], "i-2", "{v}");
+    // (one document is of one index, as for a GET of it)
+    let (st, why) = bad(&s, "GET /both/_termvectors/2", J::Null);
+    assert!(st == 400 && why.contains("more than one index"), "{st} {why}");
     let count = |q: J| good(&s, "POST /both/_count", json!({"query": {"query_string": q}}))["count"].clone();
     assert_eq!(count(json!({"query": "w:roam~AUTO"})), 2);
     assert_eq!(count(json!({"query": "w:roam~1"})), 2);

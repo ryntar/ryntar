@@ -656,11 +656,11 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     let with_empty = req.param("include_empty_fields") != Some("false");
     let mut indices = srv.cat().resolve(index.unwrap_or("_all"), true)?;
     if let Some(filter) = body.get("index_filter").filter(|f| !f.is_null()) {
-        indices = with_matches(srv, index, indices, filter)?;
+        indices = filtered(srv, index.unwrap_or("_all"), indices, filter)?;
     }
     let names: Vec<String> = indices.iter().map(|i| i.name.clone()).collect();
     // field → type → (searchable, aggregatable, metadata, indices that map it so)
-    type Caps = (bool, bool, bool, Vec<String>);
+    type Caps = (bool, bool, bool, Vec<(String, bool, bool)>);
     // (field, type) → the `meta` of its mappings: every value a key has
     let mut told: crate::btree::BTreeMap<
         (String, &str),
@@ -676,7 +676,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         ));
         e.0 &= searchable;
         e.1 &= aggregatable;
-        e.3.push(index.to_string());
+        e.3.push((index.to_string(), searchable, aggregatable));
     };
     // the metadata fields of Elasticsearch 9.5.7: (name, type, searchable, aggregatable)
     const META: [(&str, &str, bool, bool); 16] = [
@@ -703,7 +703,7 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         // (looked up once a field: an object may ask for it again)
         let full = match with_empty {
             true => None,
-            false => Some(full_fields(srv, i, &m, &wanted)?),
+            false => Some(full_fields(srv, i, index.unwrap_or("_all"), &m, &wanted)?),
         };
         let is_full = |name: &str| full.as_ref().is_none_or(|f| f.contains(name));
         if !only_meta {
@@ -783,7 +783,10 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
         let mapped: usize = by_type.values().map(|v| v.3.len()).sum();
         let unmapped = include_unmapped && mapped < names.len();
         // the indices are listed when the field is not the same everywhere
-        let all = by_type.values().filter(|_| unmapped).flat_map(|v| v.3.iter().cloned());
+        let all = by_type
+            .values()
+            .filter(|_| unmapped)
+            .flat_map(|v| v.3.iter().map(|i| i.0.clone()));
         let seen: std::collections::HashSet<String> = all.collect();
         let by_type: Vec<_> = by_type
             .into_iter()
@@ -797,10 +800,19 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
                 "searchable": searchable, "aggregatable": aggregatable,
                 "inference": ty == "text" && inference.contains(&field),
             });
+            in_indices.sort();
             if listed {
-                in_indices.sort();
-                c["indices"] = json!(in_indices);
+                c["indices"] = in_indices.iter().map(|i| i.0.as_str()).collect();
             }
+            // (where some indices differ from the others it is said which)
+            let differ = |k: &str, can: &dyn Fn(&(String, bool, bool)) -> bool, c: &mut J| {
+                let not: Vec<&str> = in_indices.iter().filter(|i| !can(i)).map(|i| i.0.as_str()).collect();
+                if !not.is_empty() && not.len() < in_indices.len() {
+                    c[k] = json!(not);
+                }
+            };
+            differ("non_searchable_indices", &|i| i.1, &mut c);
+            differ("non_aggregatable_indices", &|i| i.2, &mut c);
             if let Some(meta) = told.get(&(field.clone(), ty)).filter(|m| !m.is_empty()) {
                 c["meta"] = json!(meta);
             }
@@ -822,10 +834,57 @@ pub fn field_caps(srv: &Server, req: &Request, index: Option<&str>) -> EsResult<
     ok(json!({"indices": names, "fields": out}))
 }
 
+/// Searches `i` for a request that names it by `named`. (The index may be permitted only through an alias: it is then searched
+/// by the names of the request, with the filter of the alias.)
+fn search_one(srv: &Server, i: &crate::index::Index, named: &str, mut search: J) -> (u16, J) {
+    let mut target = i.name.as_str();
+    if crate::scope::is_limited() {
+        let query = search["query"].take();
+        search["query"] = json!({"bool": {"filter": [query, {"term": {"_index": i.name}}]}});
+        target = named;
+    }
+    let all = vec![("expand_wildcards".to_string(), "all".to_string())];
+    srv.call(
+        "POST",
+        &format!("/{}/_search", crate::util::url_encode(target)),
+        all,
+        &search,
+    )
+}
+
+/// Those of the indices in which the filter of the request finds something.
+fn filtered(
+    srv: &Server,
+    named: &str,
+    indices: Vec<std::sync::Arc<crate::index::Index>>,
+    filter: &J,
+) -> EsResult<Vec<std::sync::Arc<crate::index::Index>>> {
+    let mut kept = Vec::new();
+    for i in indices {
+        crate::util::in_time();
+        let search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
+        let (status, r) = search_one(srv, &i, named, search);
+        // (a value the fields of this index cannot hold does not leave it out, as in Elasticsearch)
+        if status == 400 && error_of(status, &r).typ == "query_shard_exception" {
+            kept.push(i);
+            continue;
+        }
+        if status >= 400 {
+            return Err(error_of(status, &r));
+        }
+        let r = crate::join::whole(r)?;
+        if r["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0 {
+            kept.push(i);
+        }
+    }
+    Ok(kept)
+}
+
 /// The fields of `i` among the `wanted` ones that some document has a value of, the metadata fields with them.
 fn full_fields(
     srv: &Server,
     i: &crate::index::Index,
+    named: &str,
     m: &crate::mapping::Mapping,
     wanted: &dyn Fn(&str) -> bool,
 ) -> EsResult<crate::btree::BTreeSet<String>> {
@@ -880,7 +939,7 @@ fn full_fields(
     };
     let (mut found, left): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(f, level)| here(f, *level));
     for some in left.chunks(FIELDS_AT_ONCE) {
-        with_values(srv, &crate::util::url_encode(&i.name), some, &mut found)?;
+        with_values(srv, i, named, some, &mut found)?;
     }
     if found.iter().any(|(_, level)| level.is_some()) {
         full.insert("_nested_path".to_string());
@@ -904,7 +963,8 @@ fn exists(field: &str, level: Option<&str>) -> J {
 /// Adds those of the fields that a document of the index has a value of: asked for with one search.
 fn with_values<'a>(
     srv: &Server,
-    index: &str,
+    i: &crate::index::Index,
+    named: &str,
     fields: &[(&'a str, Option<&'a str>)],
     found: &mut Vec<(&'a str, Option<&'a str>)>,
 ) -> EsResult<()> {
@@ -914,16 +974,16 @@ fn with_values<'a>(
         .enumerate()
         .map(|(at, (f, level))| (at.to_string(), exists(f, *level)))
         .collect();
-    let q = json!({"size": 0, "track_total_hits": false, "aggs": {"f": {"filters": {"filters": filters}}}});
-    let (status, r) = srv.call("POST", &format!("/{index}/_search"), vec![], &q);
+    let q = json!({"query": {"match_all": {}}, "size": 0, "track_total_hits": false, "aggs": {"f": {"filters": {"filters": filters}}}});
+    let (status, r) = search_one(srv, i, named, q);
     match status {
         400 => match fields {
             // (a type that has no such query: it is not said to be empty)
             [one] => found.push(*one),
             _ => {
                 let (a, b) = fields.split_at(fields.len() / 2);
-                with_values(srv, index, a, found)?;
-                with_values(srv, index, b, found)?;
+                with_values(srv, i, named, a, found)?;
+                with_values(srv, i, named, b, found)?;
             }
         },
         s if s >= 400 => return Err(error_of(s, &r)),
@@ -999,44 +1059,6 @@ pub fn field_mapping(srv: &Server, req: &Request, expr: &str, fields: &str) -> E
     ok(J::Object(out))
 }
 
-/// `index_filter`: those of the indices where the query matches something. `index`: the names of the request.
-fn with_matches(
-    srv: &Server,
-    index: Option<&str>,
-    indices: Vec<std::sync::Arc<crate::index::Index>>,
-    filter: &J,
-) -> EsResult<Vec<std::sync::Arc<crate::index::Index>>> {
-    let mut kept = Vec::new();
-    for i in indices {
-        let mut search = json!({"query": filter, "size": 0, "terminate_after": 1, "track_total_hits": 1});
-        let mut target = i.name.clone();
-        // (the index may be permitted only through an alias: it is searched by the names of the request)
-        if let (true, Some(named)) = (crate::scope::is_limited(), index) {
-            search["query"] = json!({"bool": {"filter": [filter, {"term": {"_index": i.name}}]}});
-            target = named.to_string();
-        }
-        let (status, r) = srv.call(
-            "POST",
-            &format!("/{}/_search", crate::util::url_encode(&target)),
-            vec![],
-            &search,
-        );
-        // (a value the fields of this index cannot hold does not leave it out, as in Elasticsearch)
-        if status == 400 && error_of(status, &r).typ == "query_shard_exception" {
-            kept.push(i);
-            continue;
-        }
-        if status >= 400 {
-            return Err(error_of(status, &r));
-        }
-        let r = crate::join::whole(r)?;
-        if r["hits"]["total"]["value"].as_u64().unwrap_or(0) > 0 {
-            kept.push(i);
-        }
-    }
-    Ok(kept)
-}
-
 /// `GET|POST /{index}/_terms_enum`: terms of a keyword field that start with a string.
 pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response> {
     if !matches!(req.method.as_str(), "GET" | "POST") {
@@ -1061,6 +1083,46 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
             "[{line}:{col}] [terms_enum_request] unknown field [{k}]"
         )));
     }
+    for (k, v) in body.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+        let kind = match v {
+            J::Bool(_) => "VALUE_BOOLEAN",
+            J::Number(_) => "VALUE_NUMBER",
+            J::String(_) | J::Null => "VALUE_STRING",
+            J::Array(_) => "START_ARRAY",
+            J::Object(_) => "START_OBJECT",
+        };
+        let fits = match k.as_str() {
+            "field" | "string" | "search_after" | "timeout" => v.is_string(),
+            "case_insensitive" => v.is_string() || v.is_boolean(),
+            _ => true,
+        };
+        if !fits {
+            let why = format!("[{{pos}}] [terms_enum_request] {k} doesn't support values of type: {kind}");
+            return Err(EsError::x_content(why).at_value(k));
+        }
+        let wrong = match (k.as_str(), v.as_str()) {
+            ("case_insensitive", Some(t)) if !matches!(t, "true" | "false") => Some(EsError::illegal(format!(
+                "Failed to parse value [{t}] as only [true] or [false] are allowed."
+            ))),
+            ("timeout", Some(t)) => crate::util::time_value("timeout", t).err(),
+            _ => None,
+        };
+        if let Some(why) = wrong {
+            let mut e = EsError::x_content(format!("[{{pos}}] [terms_enum_request] failed to parse field [{k}]"));
+            e.extra.push(("caused_by".into(), J::Object(why.cause())));
+            return Err(e.at_value(k));
+        }
+    }
+    let timeout = body["timeout"]
+        .as_str()
+        .and_then(|t| crate::util::time_value("timeout", t).ok()?);
+    if timeout.is_some_and(|t| t > std::time::Duration::from_secs(60)) {
+        return Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: Timeout cannot be > 1 minute;",
+        ));
+    }
     let field = body.get("field").and_then(|x| x.as_str()).ok_or_else(|| {
         EsError::new(
             400,
@@ -1077,7 +1139,7 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
             .ok_or_else(|| EsError::parsing("[terms_enum] failed to parse field [size]").at_value("size"))?,
     };
     let size = size.max(1);
-    let case_insensitive = body.get("case_insensitive").and_then(|x| x.as_bool()).unwrap_or(false);
+    let case_insensitive = body.get("case_insensitive").and_then(crate::sparse::boolean) == Some(true);
     let after = body.get("search_after").and_then(|x| x.as_str());
     // the prefix as a regular expression over whole terms
     let mut pattern = String::new();
@@ -1105,21 +1167,15 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
     // (a field without terms of its own, a number or a text, enumerates none)
     let has_terms = |t: &FType| !(t.is_numeric() || t.is_text() || matches!(t, FType::GeoPoint | FType::GeoShape));
     let mut mapped = srv.cat().resolve(index, true)?;
-    let filter = body.get("index_filter").filter(|f| !f.is_null());
-    if let Some(f) = filter {
-        mapped = with_matches(srv, Some(index), mapped, f)?;
-        if mapped.is_empty() {
-            return ok(json!({
-                "_shards": {"total": 0, "successful": 0, "failed": 0}, "terms": [], "complete": true,
-            }));
-        }
+    let all = mapped.len();
+    // (the filter leaves out whole indices, not documents, and they are not counted)
+    if let Some(f) = body.get("index_filter").filter(|f| !f.is_null()) {
+        mapped = filtered(srv, index, mapped, f)?;
     }
-    let fields: Vec<bool> = mapped
-        .iter()
-        .filter_map(|i| i.mapping().get(field).map(|f| has_terms(&f.ty)))
-        .collect();
-    if !fields.is_empty() && !fields.contains(&true) {
-        let shards: usize = mapped.iter().map(|i| i.shards.len()).sum();
+    let shards: usize = mapped.iter().map(|i| i.shards.len()).sum();
+    let mut with = mapped.clone();
+    with.retain(|i| i.mapping().get(field).is_some_and(|f| has_terms(&f.ty)));
+    if with.is_empty() {
         return ok(json!({
             "_shards": {"total": shards, "successful": shards, "failed": 0}, "terms": [], "complete": true,
         }));
@@ -1166,8 +1222,14 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         };
         query = json!({"range": {field: {"gt": a}}});
     }
-    if filter.is_some() {
-        let names: Vec<&str> = mapped.iter().map(|i| i.name.as_str()).collect();
+    // (the others have no such terms, or refuse to look for them. Who may see them only through an alias asks by that name)
+    let some = with.len() < all;
+    let names: Vec<&str> = with.iter().map(|i| i.name.as_str()).collect();
+    let target = match some && !crate::scope::is_limited() {
+        true => names.join(","),
+        false => index.to_string(),
+    };
+    if some {
         query = json!({"bool": {"filter": [query, {"terms": {"_index": names}}]}});
     }
     // with search_after the range admits documents that also hold earlier terms, and a prefix may be that of few: more are
@@ -1188,7 +1250,7 @@ pub fn terms_enum(srv: &Server, req: &Request, index: &str) -> EsResult<Response
         });
         let (status, r) = srv.call(
             "POST",
-            &format!("/{}/_search", crate::util::url_encode(index)),
+            &format!("/{}/_search", crate::util::url_encode(&target)),
             vec![],
             &search,
         );

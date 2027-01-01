@@ -89,6 +89,7 @@ mod audit17_tests;
 mod auth;
 mod brstem;
 mod btree;
+mod bulkline;
 mod byquery;
 mod cat;
 mod charfilter;
@@ -178,6 +179,8 @@ mod longest;
 #[cfg(test)]
 mod low_agg_tests;
 #[cfg(test)]
+mod low_api_tests;
+#[cfg(test)]
 mod low_index_tests;
 #[cfg(test)]
 mod low_search_tests;
@@ -199,6 +202,7 @@ mod mcp;
 mod medium_tests;
 mod memgov;
 mod merge_policy;
+mod methods;
 mod mlt;
 mod mmdb;
 mod multiterm;
@@ -216,6 +220,7 @@ mod openclose_tests;
 #[cfg(test)]
 mod oracle;
 mod painless;
+mod params;
 mod patterns;
 mod percolate;
 mod phrase;

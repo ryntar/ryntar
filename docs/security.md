@@ -87,6 +87,7 @@ Optional. Without credentials the client API is open — the same as Elasticsear
   * `write` — `read` plus document writes (index, bulk, update, delete, by-query, refresh); a write may create its
     index;
   * `admin` — everything: index and alias management, mappings, settings, snapshots, cluster APIs.
+  A blank beside a name or at the end of a secret is an error at the start: nobody could log in with it.
   The file is read once, at the start: after a change of it the nodes have to be restarted (with the Helm chart: change
   `podAnnotations`). Users that come and go are better kept in the database, see below.
 * `RYNTAR_PASSWORD` (or `RYNTAR_PASSWORD_FILE`): password of the built-in `elastic` user with the `admin` role,
@@ -161,8 +162,9 @@ Without client authentication these paths do not exist.
 
 * Passwords are kept as PBKDF2-HMAC-SHA256 with 10,000 iterations and a salt of their own, are never returned or
   logged, and have at least 6 characters. Names of the credentials file cannot be taken.
-* The privileges of a role are turned into the rights of this server (see above), never into more than Elasticsearch
-  would allow: cluster `monitor` and up — monitoring, index `read` — reading, `write` together with `read` — reading and
+* The privileges of a role are turned into the rights of this server (see above), with one exception never into more than
+  Elasticsearch would allow (`write` together with `read` may create an index by writing to it, which takes
+  `auto_configure` or `create_index` there): cluster `monitor` and up — monitoring, index `read` — reading, `write` together with `read` — reading and
   writing, `all` on indices — their administration, cluster `all` with index `all` on `*` (or the role `superuser`) —
   administration. A privilege with no right of its own here gives nothing: `write` without `read` is an example.
   `_has_privileges` answers by the privileges as they are written in the roles, with Elasticsearch's table of which
@@ -196,7 +198,8 @@ POST /_security/api_key
   invalidate the keys of who leaves (`DELETE /_security/api_key` with `username` and `realm_name`).
 * The secret (128 random bits) is shown once. The server keeps its hash with SHA-256 and a salt of its own.
 * An invalidated or expired key is refused from the next request on; in a cluster, on a node that is behind the others, a
-  moment later. A week after its end it is removed when another key is made, and earlier if that key needs the room.
+  moment later. A node that is cut off from the masters goes on taking a key that was revoked meanwhile until it is
+  connected again: shut off such a node when a key has leaked. A week after its end it is removed when another key is made, and earlier if that key needs the room.
 * Every user of the credentials file and of the API can own keys. Who may manage which is decided by the cluster
   privileges `manage_own_api_key`, `manage_api_key`, `read_security`, `grant_api_key` and `clone_api_key`, as in
   Elasticsearch. An administrator of the credentials file has them all; the other roles of that file have none.

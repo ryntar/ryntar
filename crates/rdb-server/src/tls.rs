@@ -401,10 +401,15 @@ impl Conn {
     }
 
     /// Writes what the protocol has to send.
+    /// (A client that takes a few bytes now and then does not keep what there is for long.)
     fn send(&mut self) -> std::io::Result<()> {
+        let end = Instant::now() + std::time::Duration::from_secs(60);
         while self.tls.wants_write() {
             if self.tls.write_tls(&mut self.sock)? == 0 {
                 return Err(ErrorKind::WriteZero.into());
+            }
+            if Instant::now() > end {
+                return Err(ErrorKind::TimedOut.into());
             }
         }
         Ok(())

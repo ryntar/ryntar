@@ -645,6 +645,13 @@ impl Config {
         let num = |name: &str, env: &str, default: u64| {
             read(name, env, "an integer ≥ 0", &|v| v.parse().ok()).unwrap_or(default as usize)
         };
+        const MOST: u64 = 10 * 365 * 86_400;
+        // (none of these works with nothing, and a time without an end is one that no clock can show)
+        let some = |name: &str, env: &str, default: u64| {
+            let what = "an integer from 1 to 315360000";
+            let n = read(name, env, what, &|v| v.parse().ok().filter(|n| (1..=MOST).contains(n)));
+            n.unwrap_or(default as usize)
+        };
         let size_of = |name: &str, env: &str| read(name, env, "a size such as 512MB", &|v| parse_size(v));
         let size = |name: &str, env: &str, default: usize| size_of(name, env).unwrap_or(default);
         let on = |name: &str, env: &str, default: bool| {
@@ -666,17 +673,19 @@ impl Config {
         let d = Config::default();
         let http = Limits {
             max_body: size("http-max-body", "RYNTAR_HTTP_MAX_BODY", d.http.max_body),
-            max_inflight: num("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", 64),
+            max_inflight: some("http-max-inflight", "RYNTAR_HTTP_MAX_INFLIGHT", 64),
             max_queue: num("http-queue", "RYNTAR_HTTP_QUEUE", 1000),
             queue_timeout: Duration::from_millis(
-                num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64
+                (num("http-queue-timeout-ms", "RYNTAR_HTTP_QUEUE_TIMEOUT_MS", 30_000) as u64).min(MOST * 1000),
             ),
-            idle_timeout: Duration::from_secs(num("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 3600) as u64),
-            max_connections: num("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
-            header_timeout: Duration::from_secs(num("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64),
-            body_timeout: Duration::from_secs(num("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
+            idle_timeout: Duration::from_secs(some("http-idle-timeout-s", "RYNTAR_HTTP_IDLE_TIMEOUT_S", 3600) as u64),
+            max_connections: some("http-max-connections", "RYNTAR_HTTP_MAX_CONNECTIONS", 4096),
+            header_timeout: Duration::from_secs(
+                some("http-header-timeout-s", "RYNTAR_HTTP_HEADER_TIMEOUT_S", 30) as u64
+            ),
+            body_timeout: Duration::from_secs(some("http-body-timeout-s", "RYNTAR_HTTP_BODY_TIMEOUT_S", 30) as u64),
             min_body_rate: size("http-min-body-rate", "RYNTAR_HTTP_MIN_BODY_RATE", d.http.min_body_rate),
-            write_timeout: Duration::from_secs(num("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
+            write_timeout: Duration::from_secs(some("http-write-timeout-s", "RYNTAR_HTTP_WRITE_TIMEOUT_S", 60) as u64),
         };
         let masters = get("masters", "RYNTAR_MASTERS", "");
         let cluster_secret = secret(args, "cluster-secret", "RYNTAR_CLUSTER_SECRET").map_err(Error::Config)?;
@@ -982,6 +991,9 @@ mod tests {
             (&["--mcp", "maybe"], "true or false"),
             (&["--kv-addr=x:1", "--kv-persist=never"], "true or false"),
             (&["--http-idle-timeout-s=bad"][..], "expected an integer"),
+            (&["--http-max-inflight=0"][..], "from 1"),
+            (&["--http-body-timeout-s=0"][..], "from 1"),
+            (&["--http-idle-timeout-s=99999999999"][..], "from 1"),
             (&["--http-max-body", "10 apples"], "expected a size"),
             (&["--memory-limt", "4GB"], "unknown option --memory-limt"),
             (&["--auth-fle=/x"], "unknown option --auth-fle"),

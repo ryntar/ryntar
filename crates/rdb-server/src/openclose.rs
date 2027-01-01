@@ -35,6 +35,7 @@ pub(crate) fn route(srv: &Server, req: &Request, names: Option<&str>, close: boo
     }
     crate::util::check_destructive(names)?;
     let list = these(srv, names)?;
+    list.iter().try_for_each(|i| i.check_kept())?;
     let list: Vec<Arc<Index>> = list.into_iter().filter(|i| i.is_closed() != close).collect();
     if !list.is_empty() {
         if let Some(n) = srv.node.get().filter(|_| close) {

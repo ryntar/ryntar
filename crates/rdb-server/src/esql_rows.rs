@@ -860,7 +860,8 @@ pub(super) fn open<'a>(srv: &'a Server, expr: &str, mut asked: Asked) -> EsResul
     let (metas, width) = (asked.metas, asked.fields.len());
     let main = std::mem::take(&mut asked.search);
     asked.search = prepared(srv, expr, main)?;
-    srv.cat().apply_alias_filters(expr, &mut asked.search);
+    let cat = srv.catalog();
+    cat.apply_alias_filters(expr, &mut asked.search);
     for q in &mut asked.questions {
         let body = std::mem::take(&mut q.0);
         q.0 = prepared(srv, expr, body)?;
@@ -873,12 +874,12 @@ pub(super) fn open<'a>(srv: &'a Server, expr: &str, mut asked: Asked) -> EsResul
         body: vec![],
     };
     let from = match srv.node.get() {
-        Some(n) => match crate::cluster::shard_pages(n, expr, &req, &asked)? {
+        Some(n) => match crate::cluster::shard_pages(n, &cat, expr, &req, &asked)? {
             Some(p) => Shards::There(p),
             None => return Ok(None),
         },
         None => {
-            let targets = srv.routed_targets(expr, &req)?;
+            let targets = srv.routed_targets(&cat, expr, &req)?;
             let of = |t: Target| {
                 let r = Reader::new(t.index.clone(), t.shard, t.snap.clone(), asked.clone())?;
                 Ok((t, Parked::new(r)))

@@ -922,11 +922,7 @@ pub(crate) fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Res
         ("POST", [task, id]) => infer(srv, req, Some(task), id),
         ("DELETE", [id]) if *id != "_all" => delete(srv, req, None, id),
         ("DELETE", [task, id]) => delete(srv, req, Some(task), id),
-        (m, _) => Err(EsError::new(
-            405,
-            "method_not_allowed_exception",
-            format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
-        )),
+        _ => Ok(crate::methods::no_handler(req)),
     }
 }
 

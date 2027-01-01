@@ -916,7 +916,9 @@ fn deleted_indices_leave_no_folders() {
     let folders = || {
         std::fs::read_dir(&dir.0)
             .unwrap()
-            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .map(|e| e.unwrap().path())
+            // (the folder of the notes stays, the notes do not)
+            .filter(|p| p.is_dir() && (!p.ends_with("restoring") || std::fs::read_dir(p).unwrap().next().is_some()))
             .count()
     };
     let before = folders();

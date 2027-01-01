@@ -249,6 +249,11 @@ pub(crate) fn role_of(name: &str, body: &J) -> EsResult<J> {
     let cluster = string_list(name, "cluster", o.get("cluster"))?;
     check_names(cluster_kind(), "cluster", &cluster)?;
     let wrong = |why: String| unreadable(format!("failed to parse indices privileges for role [{name}]. {why}"));
+    if o.contains_key("indices") && o.contains_key("index") {
+        return Err(wrong(
+            "[index] and [indices] are the same field: only one of them may be there".into(),
+        ));
+    }
     let groups = match o.get("indices").or(o.get("index")) {
         None => &[][..],
         Some(J::Array(a)) => a,
@@ -336,8 +341,20 @@ pub(crate) fn role_of(name: &str, body: &J) -> EsResult<J> {
         "metadata": metadata,
         "transient_metadata": {"enabled": true},
     });
-    if let Some(d) = o.get("description") {
-        out["description"] = d.clone();
+    match o.get("description") {
+        None => {}
+        Some(J::String(d)) if d.chars().count() > 1000 => {
+            return Err(validation(
+                "Role description must be less than or equal to 1000 characters.",
+            ))
+        }
+        Some(d @ J::String(_)) => out["description"] = d.clone(),
+        Some(v) => {
+            return Err(unreadable(format!(
+                "failed to parse role [{name}]. expected field [description] to be a string, but found [{}] instead",
+                token_name(v)
+            )))
+        }
     }
     Ok(out)
 }
@@ -751,9 +768,13 @@ pub(crate) fn roles_of_name(srv: &Server, name: &str) -> Vec<J> {
         Role::Read => json!(["read", "view_index_metadata", "monitor"]),
         _ => json!([]),
     };
-    let mut indices = vec![json!({"names": ["*"], "privileges": privileges(c.role)})];
+    let mut indices = Vec::new();
+    // (who has nothing on all indices has no group of them)
+    if c.role >= Role::Read {
+        indices.push(json!({"names": ["*"], "privileges": privileges(c.role), "allow_restricted_indices": false}));
+    }
     for i in &c.indices {
-        indices.push(json!({"names": i.patterns, "privileges": privileges(i.role)}));
+        indices.push(json!({"names": i.patterns, "privileges": privileges(i.role), "allow_restricted_indices": false}));
     }
     let cluster = if c.role >= Role::Monitor {
         json!(["monitor"])
@@ -1066,11 +1087,29 @@ fn own_privileges(srv: &Server) -> EsResult<J> {
 }
 
 fn all_roles(srv: &Server) -> Vec<(String, J)> {
-    let stored = srv.meta(ROLES);
-    let mut out: Vec<(String, J)> = stored.iter().map(|(n, r)| (n.to_string(), r["role"].clone())).collect();
+    roles_named(srv, None)
+}
+
+/// The documents of a section that are in a list of names, or all of them.
+fn docs_named(srv: &Server, section: &str, names: Option<&&str>) -> Vec<(String, Arc<J>)> {
+    match names {
+        None => srv.meta(section).into_iter().collect(),
+        Some(l) => {
+            let asked: crate::btree::BTreeSet<&str> = l.split(',').collect();
+            let doc = |n: &str| Some((n.to_string(), srv.meta_doc(section, n)?));
+            asked.into_iter().filter_map(doc).collect()
+        }
+    }
+}
+
+fn roles_named(srv: &Server, names: Option<&&str>) -> Vec<(String, J)> {
+    let stored = docs_named(srv, ROLES, names);
+    let mut out: Vec<(String, J)> = stored.into_iter().map(|(n, r)| (n, r["role"].clone())).collect();
     for n in [SUPERUSER, KIBANA_ADMIN] {
         out.retain(|(o, _)| o != n);
-        out.extend(built_in(n).map(|r| (n.to_string(), r)));
+        if names.is_none_or(|l| l.split(',').any(|x| x == n)) {
+            out.extend(built_in(n).map(|r| (n.to_string(), r)));
+        }
     }
     out
 }
@@ -1240,11 +1279,9 @@ fn answer(status: u16, v: &J) -> EsResult<Response> {
     Ok(Response::json(status, crate::util_fmt::to_vec(v)))
 }
 
-/// Those of `all` that were asked for by name (a list), or all of them.
-fn picked(all: impl Iterator<Item = (String, J)>, names: Option<&&str>) -> EsResult<Response> {
-    let found: Map<String, J> = all
-        .filter(|(n, _)| names.is_none_or(|l| l.split(',').any(|x| x == n)))
-        .collect();
+/// The answer with those that were asked for by name (a list), or with all of them.
+fn picked(all: impl IntoIterator<Item = (String, J)>, names: Option<&&str>) -> EsResult<Response> {
+    let found: Map<String, J> = all.into_iter().collect();
     answer(
         if found.is_empty() && names.is_some() { 404 } else { 200 },
         &J::Object(found),
@@ -1314,13 +1351,16 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
                 return Err(validation(&format!("Role [{name}] is reserved and may not be used.")));
             }
             let role = role_of(name, &body_json(req)?)?;
-            let created = !srv.with_meta(ROLES, |m| m.is_some_and(|m| m.contains_key(*name)));
-            srv.meta_put(ROLES, name, json!({"role": role, "stamp": crate::util::uuid()}))?;
-            Ok(json!({"role": {"created": created}}))
+            let created = std::cell::Cell::new(false);
+            changed(srv, ROLES, name, |old| {
+                created.set(old.is_none());
+                Ok(Some(json!({"role": role, "stamp": crate::util::uuid()})))
+            })?;
+            Ok(json!({"role": {"created": created.get()}}))
         }),
-        ("GET", ["role", names @ ..]) if names.len() < 2 => picked(all_roles(srv).into_iter(), names.first()),
-        ("GET", ["user", names @ ..]) if names.len() < 2 => picked(
-            srv.meta(USERS).into_iter().map(|(n, u)| {
+        ("GET", ["role", names @ ..]) if names.len() < 2 => picked(roles_named(srv, names.first()), names.first()),
+        ("GET", ["user", names @ ..]) if names.len() < 2 => {
+            let users = docs_named(srv, USERS, names.first()).into_iter().map(|(n, u)| {
                 let mut shown = shown_user(&n, &u);
                 if req.param("with_profile_uid").is_some_and(|v| v != "false") {
                     if let Some(uid) = profiles::uid_of_user(srv, &n) {
@@ -1328,9 +1368,9 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
                     }
                 }
                 (n, shown)
-            }),
-            names.first(),
-        ),
+            });
+            picked(users, names.first())
+        }
         ("DELETE", [what @ ("role" | "user"), name]) => srv
             .meta_delete(if *what == "role" { ROLES } else { USERS }, name)
             .and_then(|found| answer(if found { 200 } else { 404 }, &json!({ "found": found }))),
@@ -1488,6 +1528,48 @@ mod tests {
         let old = user(derive_as_1_3(&over, "salt").unwrap());
         assert!(right_password(&old, &over));
         assert!(!right_password(&old, &[b'p'; 66]) && !right_password(&old, &at));
+    }
+
+    #[test]
+    fn a_role_is_read_whole_and_made_once() {
+        let s = crate::oracle::server();
+        for (bad, why) in [
+            (json!({"description": {"a": 1}}), "[description] to be a string"),
+            (json!({"description": "x".repeat(1001)}), "less than or equal to 1000"),
+            (
+                json!({"indices": [], "index": [{"names": ["a"], "privileges": ["read"]}]}),
+                "the same field",
+            ),
+        ] {
+            let e = role_of("r", &bad).unwrap_err();
+            assert!(e.status == 400 && e.reason.contains(why), "{}", e.reason);
+        }
+        let ask = |method: &str, path: &str, body: &str| {
+            let req = Request {
+                method: method.into(),
+                path: format!("/_security/{path}"),
+                query: vec![],
+                headers: vec![],
+                body: body.as_bytes().to_vec(),
+            };
+            let parts: Vec<&str> = path.split('/').collect();
+            let r = routed(&s, &req, &parts).unwrap().unwrap();
+            (r.status, crate::jsonin::from_slice::<J>(&r.body).unwrap())
+        };
+        let made = rdb_common::thread::side_by_side((0..8).collect::<Vec<u32>>(), |_| {
+            ask("PUT", "role/r", r#"{"description":"d"}"#).1["role"]["created"] == true
+        });
+        assert_eq!(made.into_iter().filter(|m| matches!(m, Ok(true))).count(), 1);
+        let names = |path: &str| {
+            let (status, r) = ask("GET", path, "");
+            (status, r.as_object().unwrap().keys().cloned().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            names("role/r,superuser,none"),
+            (200, vec!["r".to_string(), "superuser".into()])
+        );
+        assert_eq!(names("role/none"), (404, vec![]));
+        assert_eq!(names("role").1.len(), 3);
     }
 
     /// (as Elasticsearch 9.5.7 answers)

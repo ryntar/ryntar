@@ -55,6 +55,17 @@ pub fn all(srv: &Server) -> crate::index::Docs {
     srv.cat().meta.get(SECTION).cloned().unwrap_or_default()
 }
 
+/// The stream that has the index, how many indices it has, and whether it writes to this one.
+pub(crate) fn stream_of(srv: &Server, index: &str) -> Option<(String, usize, bool)> {
+    let cat = srv.cat();
+    let found = cat.meta.get(SECTION)?.iter().find_map(|(name, ds)| {
+        let list = ds["indices"].as_array()?;
+        let at = list.iter().position(|i| i == index)?;
+        Some((name.clone(), list.len(), at + 1 == list.len()))
+    });
+    found
+}
+
 /// Whether wildcards leave out the stream `name`: its template says so, or its name begins with a dot.
 pub(crate) fn is_hidden(name: &str, ds: &J) -> bool {
     ds["hidden"].as_bool().unwrap_or_else(|| name.starts_with('.'))
@@ -187,9 +198,17 @@ fn add_backing(srv: &Server, name: &str, index: &str, doc: J, old: Option<&str>)
 }
 
 fn valid_stream_name(name: &str) -> EsResult<()> {
-    const BAD: [char; 11] = [' ', '"', '*', ',', '/', '<', '>', '?', '\\', '|', '#'];
-    if name.chars().any(char::is_uppercase) {
-        return Err(EsError::illegal(format!("data_stream [{name}] must be lowercase")));
+    const BAD: [char; 10] = [' ', '"', '*', ',', '/', '<', '>', '?', '\\', '|'];
+    let wrong = |what: &str| Err(EsError::illegal(format!("data_stream [{name}] {what}")));
+    match name {
+        _ if name.chars().any(char::is_uppercase) => return wrong("must be lowercase"),
+        "." | ".." => return wrong("must not be '.' or '..'"),
+        _ if name.contains('#') => return wrong("must not contain '#'"),
+        _ if name.contains(':') => return wrong("must not contain ':'"),
+        _ if name.starts_with(['_', '-', '+']) => return wrong("must not start with '_', '-', or '+'"),
+        _ if name.starts_with(".ds-") => return wrong("must not start with '.ds-'"),
+        _ if name.len() > 255 => return wrong(&format!("index name is too long, ({} > 255)", name.len())),
+        _ => {}
     }
     if name.contains(BAD) {
         return Err(EsError::illegal(format!(
@@ -241,10 +260,9 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
     if get(srv, name).is_some() {
         return Err(exists());
     }
+    let no_template = || EsError::illegal(format!("no matching index template found for data stream [{name}]"));
     let Some(template) = srv.with_templates(|t| t.data_stream_template(name)) else {
-        return Err(EsError::illegal(format!(
-            "no matching index template found for data stream [{name}]"
-        )));
+        return Err(no_template());
     };
     valid_stream_name(name)?;
     name_is_free(&srv.cat(), name)?;
@@ -260,7 +278,13 @@ pub fn create(srv: &Server, name: &str) -> EsResult<Arc<Index>> {
     })?;
     // (an index or an alias made meanwhile; one made from here on is refused for the stream. The masters look at both
     // at once)
+    // (its template may have gone meanwhile: it is kept only for the streams that there are)
+    let templated = || match srv.with_templates(|t| t.data_stream_template(name)) {
+        Some(_) => Ok(()),
+        None => Err(no_template()),
+    };
     let taken = name_is_free(&srv.cat(), name);
+    let taken = taken.and_then(|()| templated());
     if taken.is_err() && srv.meta_replace(SECTION, name, Some(&doc), None)? {
         srv.delete_this_index(&made)?;
         return taken.map(|()| made);
@@ -471,6 +495,8 @@ impl Failed {
 pub struct Condition {
     name: String,
     limit: u64,
+    /// `-1`: no limit, which every index has reached
+    none: bool,
 }
 
 const COUNT: [&str; 4] = [
@@ -510,19 +536,41 @@ pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
     let mut out = Vec::new();
     for (k, v) in c {
         let text = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+        let given = match k.as_str() {
+            k if AGE.contains(&k) => limit_of(&text, false),
+            k if SIZE.contains(&k) => limit_of(&text, true),
+            _ => None,
+        };
+        let none = given == Some(None);
+        let given = given.map(Option::unwrap_or_default);
+        // (a number of documents may be a text, and less than none is what every index has)
+        let count = || {
+            let n = v.as_f64().or_else(|| v.as_str()?.trim().parse().ok())?;
+            let whole = v.as_i64().or_else(|| v.as_str()?.trim().parse().ok());
+            whole.or((n.abs() < 9e15).then_some(n as i64))
+        };
+        if let Some(n) = count().filter(|n| *n < 0 && COUNT.contains(&k.as_str())) {
+            out.push(Condition {
+                name: k.clone(),
+                limit: n.unsigned_abs(),
+                none: true,
+            });
+            continue;
+        }
         let limit = if COUNT.contains(&k.as_str()) {
-            v.as_u64()
+            count()
+                .map(|n| n as u64)
                 .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
                 .ok_or_else(|| fail(k, format!("For input string: \"{text}\"")))?
         } else if AGE.contains(&k.as_str()) {
-            crate::util::parse_duration(&text).map(|d| d.as_millis() as u64).ok_or_else(|| {
+            given.ok_or_else(|| {
                 fail(
                     k,
                     format!("failed to parse setting [{k}] with value [{text}] as a time value: unit is missing or unrecognized"),
                 )
             })?
         } else if SIZE.contains(&k.as_str()) {
-            byte_size(&text).ok_or_else(|| {
+            given.ok_or_else(|| {
                 fail(
                     k,
                     format!("failed to parse setting [{k}] with value [{text}] as a size in bytes: unit is missing or unrecognized"),
@@ -535,7 +583,11 @@ pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
             // (the parser has moved on to the value when the field is reported)
             return Err(EsError::wrapped(e, "[rollover] failed to parse field [conditions]").at_value(k));
         };
-        out.push(Condition { name: k.clone(), limit });
+        out.push(Condition {
+            name: k.clone(),
+            limit,
+            none,
+        });
     }
     if out.iter().any(|c| c.name.starts_with("min_")) && !out.iter().any(|c| c.name.starts_with("max_")) {
         return Err(EsError::new(
@@ -545,6 +597,17 @@ pub fn parse_conditions(body: &J) -> EsResult<Vec<Condition>> {
         ));
     }
     Ok(out)
+}
+
+/// A limit of a rollover in milliseconds, or in bytes if it is one of `size`; `Some(None)`: `-1`, which is no limit.
+pub(crate) fn limit_of(text: &str, size: bool) -> Option<Option<u64>> {
+    match text.trim() {
+        "0" => Some(Some(0)),
+        "-1" => Some(None),
+        "-1b" if size => Some(None),
+        t if size => byte_size(t).map(Some),
+        t => crate::util::parse_duration(t).map(|d| Some(d.as_millis() as u64)),
+    }
 }
 
 /// `1gb`, `10mb`, `512b`, ... in bytes.
@@ -580,7 +643,13 @@ fn human(v: u64, units: &[(&str, u64)]) -> String {
 
 impl Condition {
     fn key(&self) -> String {
-        let shown = if AGE.contains(&self.name.as_str()) {
+        let shown = if self.none {
+            match self.name.as_str() {
+                n if AGE.contains(&n) => "-1".to_string(),
+                n if COUNT.contains(&n) => format!("-{}", self.limit),
+                _ => "-1b".into(),
+            }
+        } else if AGE.contains(&self.name.as_str()) {
             if self.limit == 0 {
                 "0s".to_string()
             } else {
@@ -712,6 +781,11 @@ const MOVED_ON: &str = "rollover_conflict_exception";
 /// would be in the way of every later rollover, which wants the same name.
 pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool, body: &J) -> EsResult<()> {
     let at = crate::util::now_ms() as u64;
+    if let Some(t) = srv.with_templates(|t| t.giving_alias(new, alias)) {
+        return Err(EsError::illegal(format!(
+            "Rollover alias [{alias}] can point to multiple indices, found duplicated alias [[{alias}]] in index template [{t}]"
+        )));
+    }
     let i = match srv.node.get() {
         Some(n) if !n.masters_know(1) => crate::cluster::create_index_with(n, new, body, Default::default())?,
         Some(n) => {
@@ -747,7 +821,25 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
             // (this node is behind)
             i
         }
-        None => crate::index::more_changes(2, || srv.create_index_shared(new, body))?,
+        // (the index and its alias in one step, also on the disk)
+        None => {
+            let before = std::cell::RefCell::new(None);
+            let moves = |cat: &mut crate::index::Catalog| {
+                *before.borrow_mut() = cat.aliases.get(alias).cloned();
+                move_in(&mut cat.aliases, alias, old, new, explicit_write)?;
+                record_rollover(&mut cat.meta, old, alias, at);
+                Ok(())
+            };
+            let back = |cat: &mut crate::index::Catalog| {
+                if let Some(members) = before.take() {
+                    cat.aliases.insert(alias.to_string(), members);
+                }
+                if let Some(m) = cat.meta.get_mut(ROLLOVERS) {
+                    m.remove(old);
+                }
+            };
+            return crate::index::more_changes(1, || srv.keep_index_with(new, body, false, &moves, &back)).map(|_| ());
+        }
     };
     move_alias(srv, alias, old, new, explicit_write).inspect_err(|_| {
         let _ = srv.delete_this_index(&i);
@@ -768,39 +860,58 @@ fn note_rollover(srv: &Server, index: &str, target: &str, at: u64) -> EsResult<(
 pub fn move_alias(srv: &Server, alias: &str, old: &str, new: &str, explicit_write: bool) -> EsResult<()> {
     srv.change_aliases(|cat| {
         let mut aliases = cat.aliases.clone();
-        if let Some(members) = aliases.get_mut(alias) {
-            if written_to(members).is_none_or(|w| w.0 != old) {
-                return Err(moved_on());
-            }
-            let mut meta = members.get(old).cloned().unwrap_or_default();
-            if explicit_write {
-                if let Some(m) = members.get_mut(old) {
-                    m.is_write = Some(false);
-                }
-            } else {
-                members.remove(old);
-            }
-            meta.is_write = if explicit_write { Some(true) } else { None };
-            members.insert(new.to_string(), meta);
-        } else {
-            return Err(moved_on()); // (deleted meanwhile: the next look tells that)
-        }
+        move_in(&mut aliases, alias, old, new, explicit_write)?;
         Ok((aliases, Vec::new()))
     })
 }
 
-/// Takes a deleted index out of the list of its data stream.
-pub(crate) fn forget(meta: &mut crate::index::MetaDocs, index: &str) {
+fn move_in(aliases: &mut crate::api::Aliases, alias: &str, old: &str, new: &str, explicit_write: bool) -> EsResult<()> {
+    // (deleted meanwhile: the next look tells that)
+    let members = aliases.get_mut(alias).ok_or_else(moved_on)?;
+    if written_to(members).is_none_or(|w| w.0 != old) {
+        return Err(moved_on());
+    }
+    let mut meta = members.get(old).cloned().unwrap_or_default();
+    if explicit_write {
+        if let Some(m) = members.get_mut(old) {
+            m.is_write = Some(false);
+        }
+    } else {
+        members.remove(old);
+    }
+    meta.is_write = if explicit_write { Some(true) } else { None };
+    members.insert(new.to_string(), meta);
+    Ok(())
+}
+
+/// Takes deleted indices out of the lists of their data streams.
+pub(crate) fn forget<'a>(meta: &mut crate::index::MetaDocs, gone: impl IntoIterator<Item = &'a str>) {
+    let gone: std::collections::HashSet<&str> = gone.into_iter().collect();
+    let goes = |i: &J| i.as_str().is_some_and(|i| gone.contains(i));
     for ds in meta.get_mut(SECTION).into_iter().flat_map(|m| m.values_mut()) {
-        // (only the stream that has it: the body may be shared)
-        let has = ds["indices"].as_array().is_some_and(|l| l.iter().any(|i| i == index));
+        // (only the streams that have them: the body may be shared)
+        let has = ds["indices"].as_array().is_some_and(|l| l.iter().any(goes));
         if let Some(l) = has.then(|| Arc::make_mut(ds)["indices"].as_array_mut()).flatten() {
-            l.retain(|i| i != index);
+            l.retain(|i| !goes(i));
         }
     }
     if let Some(m) = meta.get_mut(ROLLOVERS) {
-        m.remove(index);
+        gone.iter().for_each(|i| drop(m.remove(*i)));
     }
+}
+
+/// The stream of each index that is of one, and whether the stream writes to it.
+pub(crate) fn streams_of(meta: &crate::index::MetaDocs) -> std::collections::HashMap<&str, (&String, bool)> {
+    let mut out = std::collections::HashMap::new();
+    for (name, ds) in meta.get(SECTION).into_iter().flatten() {
+        let list = ds["indices"].as_array().map_or(&[][..], |l| l);
+        for (k, i) in list.iter().enumerate() {
+            if let Some(i) = i.as_str() {
+                out.insert(i, (name, k + 1 == list.len()));
+            }
+        }
+    }
+    out
 }
 
 /// Notes that `index` was rolled over as the write index of `target` (a stream or an alias) at `at`.
@@ -815,22 +926,14 @@ pub(crate) fn rolled_over_at(srv: &Server, index: &str, target: &str) -> Option<
     srv.meta(ROLLOVERS).get(index)?.get(target)?.as_u64()
 }
 
-/// The data stream whose write index is `index`.
-fn stream_writing_to(meta: &crate::index::MetaDocs, index: &str) -> Option<String> {
-    let streams = meta.get(SECTION)?;
-    let found = streams.iter().find(|(_, ds)| {
-        ds["indices"]
-            .as_array()
-            .and_then(|l| l.last())
-            .is_some_and(|i| i == index)
-    });
-    found.map(|(n, _)| n.clone())
-}
-
 /// Refuses to delete the index a data stream writes to: every write to the stream would fail after it.
 pub(crate) fn check_no_write_index(cat: &crate::index::Catalog, gone: &[Arc<Index>]) -> EsResult<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let streams = streams_of(&cat.meta);
     for i in gone {
-        if let Some(ds) = stream_writing_to(&cat.meta, &i.name) {
+        if let Some((ds, true)) = streams.get(i.name.as_str()) {
             return Err(EsError::illegal(format!(
                 "index [{}] is the write index for data stream [{ds}] and cannot be deleted",
                 i.name
@@ -855,11 +958,11 @@ pub(crate) fn names_to_delete(srv: &Server, expr: &str) -> EsResult<Option<Strin
     }
     let mut list = cat.resolve_own(expr, true)?;
     let named: Vec<&str> = expr.split(',').map(str::trim).collect();
+    let streams = streams_of(&cat.meta);
+    let named: std::collections::HashSet<&str> = named.into_iter().collect();
     let wild = |i: &Index| {
-        let ds = cat.meta[SECTION]
-            .iter()
-            .find(|(_, ds)| ds["indices"].as_array().is_some_and(|l| l.iter().any(|x| *x == i.name)));
-        ds.is_some_and(|(n, _)| !named.contains(&i.name.as_str()) && !named.contains(&n.as_str()))
+        let ds = streams.get(i.name.as_str());
+        ds.is_some_and(|(n, _)| !named.contains(i.name.as_str()) && !named.contains(n.as_str()))
     };
     list.retain(|i| !wild(i));
     check_no_write_index(&cat, &list)?;
@@ -907,12 +1010,35 @@ pub fn rollover_alias(
 ) -> EsResult<J> {
     crate::mapcheck::settings(&body["settings"])?;
     crate::mapcheck::check(&body["mappings"])?;
+    rollover_alias_of(srv, alias, new_name, body, dry_run, conditions, None)
+}
+
+/// Rolls the alias over if it still writes to `old`; whether it did.
+pub(crate) fn rollover_alias_from(srv: &Server, alias: &str, old: &str) -> EsResult<bool> {
+    let r = rollover_alias_of(srv, alias, None, &J::Null, false, &[], Some(old))?;
+    Ok(r["rolled_over"] == true)
+}
+
+fn rollover_alias_of(
+    srv: &Server,
+    alias: &str,
+    new_name: Option<&str>,
+    body: &J,
+    dry_run: bool,
+    conditions: &[Condition],
+    from: Option<&str>,
+) -> EsResult<J> {
     // (as one after the other: when another rollover was first, this one looks again at the index that is written to now)
     const TRIES: usize = 50;
-    let catch_up = || srv.node.get().into_iter().for_each(|n| n.catch_up());
+    let catch_up = || {
+        srv.node.get().map(|n| n.catch_up());
+    };
     let alone = srv.node.get().is_none() && !dry_run;
     let _one = alone.then(|| srv.rollovers.wait());
     for _ in 0..TRIES {
+        if from.is_some_and(|old| write_of(srv, alias).is_ok_and(|w| w.0 != old)) {
+            return Ok(json!({"rolled_over": false}));
+        }
         match rollover_once(srv, alias, new_name, body, dry_run, conditions) {
             Err(e) if e.typ == MOVED_ON => catch_up(),
             r => return r,
@@ -951,13 +1077,17 @@ fn rollover_once(
                 create.insert(k.into(), v.clone());
             }
         }
+        // (the index gets it with the rollover)
+        if let Some(J::Object(aliases)) = create.get_mut("aliases") {
+            aliases.shift_remove(alias);
+        }
         let made = create_rolled(srv, alias, &old, &new, explicit_write, &J::Object(create));
         let exists = made
             .as_ref()
             .is_err_and(|e| e.typ == "resource_already_exists_exception");
         // (the other one took the next name, which was meant here, too)
         if exists && new_name.is_none() {
-            srv.node.get().into_iter().for_each(|n| n.catch_up());
+            srv.node.get().map(|n| n.catch_up());
             if write_of(srv, alias).is_ok_and(|w| w.0 != old) {
                 return Err(moved_on());
             }
@@ -985,6 +1115,50 @@ pub fn rollover_with(
     conditions: &[Condition],
     measure: &dyn Fn(&Index) -> EsResult<(u64, (u64, u64, u64))>,
 ) -> EsResult<J> {
+    rollover_stream_of(srv, name, dry_run, conditions, measure, None)
+}
+
+/// Rolls the stream over if it still writes to `old`; whether it did.
+pub(crate) fn rollover_from(srv: &Server, name: &str, old: &str) -> EsResult<bool> {
+    let measure = |w: &Index| srv.rollover_measure(w);
+    let r = rollover_stream_of(srv, name, false, &[], &measure, Some(old))?;
+    Ok(r["rolled_over"] == true)
+}
+
+#[allow(clippy::type_complexity)]
+fn rollover_stream_of(
+    srv: &Server,
+    name: &str,
+    dry_run: bool,
+    conditions: &[Condition],
+    measure: &dyn Fn(&Index) -> EsResult<(u64, (u64, u64, u64))>,
+    from: Option<&str>,
+) -> EsResult<J> {
+    // (as with an alias: one after the other, and when another was first, this one looks again)
+    const TRIES: usize = 50;
+    let alone = srv.node.get().is_none() && !dry_run;
+    let _one = alone.then(|| srv.rollovers.wait());
+    for _ in 0..TRIES {
+        let now = || get(srv, name).and_then(|ds| indices_of(&ds).pop());
+        if from.is_some_and(|old| now().as_deref() != Some(old)) {
+            return Ok(json!({"rolled_over": false}));
+        }
+        match rollover_stream(srv, name, dry_run, conditions, measure) {
+            Err(e) if e.typ == MOVED_ON => {}
+            r => return r,
+        }
+    }
+    Err(moved_on())
+}
+
+#[allow(clippy::type_complexity)]
+fn rollover_stream(
+    srv: &Server,
+    name: &str,
+    dry_run: bool,
+    conditions: &[Condition],
+    measure: &dyn Fn(&Index) -> EsResult<(u64, (u64, u64, u64))>,
+) -> EsResult<J> {
     let ds = get(srv, name).ok_or_else(|| EsError::index_not_found(name))?;
     let mut indices = indices_of(&ds);
     let old = indices.last().cloned().unwrap_or_default();
@@ -1004,7 +1178,17 @@ pub fn rollover_with(
         let mut next = (*ds).clone();
         next["generation"] = json!(generation);
         next["indices"] = json!(indices);
-        add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()))?;
+        let made = add_backing(srv, name, &new, next, write.is_some().then_some(old.as_str()));
+        if made
+            .as_ref()
+            .is_err_and(|e| e.typ == "resource_already_exists_exception")
+        {
+            srv.node.get().map(|n| n.catch_up());
+            if get(srv, name).is_some_and(|ds| indices_of(&ds).last() != Some(&old)) {
+                return Err(moved_on());
+            }
+        }
+        made?;
     }
     let done = !dry_run && go;
     Ok(json!({
@@ -1197,15 +1381,34 @@ pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) 
 
 pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
     let names = named(srv, expr)?;
-    for (name, ds) in names {
-        // (those that are still there)
-        let mut list = indices_of(&ds);
-        list.retain(|i| srv.cat().indices.contains_key(i));
-        let list = list.join(",");
-        if !list.is_empty() {
-            crate::index::more_changes(1, || srv.delete_index_shared(&list))?;
+    for (name, _) in names {
+        // (a rollover may add an index at any moment: the stream goes once it has none)
+        const TRIES: usize = 50;
+        let mut gone = false;
+        for _ in 0..TRIES {
+            let Some(ds) = get(srv, &name) else {
+                gone = true;
+                break;
+            };
+            // (those that are still there)
+            let mut list = indices_of(&ds);
+            list.retain(|i| srv.cat().indices.contains_key(i));
+            match list.is_empty() {
+                true => gone = srv.meta_replace(SECTION, &name, Some(&ds), None)?,
+                false => crate::index::more_changes(1, || srv.delete_index_shared(&list.join(",")))?,
+            }
+            if gone {
+                break;
+            }
+            srv.node.get().map(|n| n.catch_up());
         }
-        srv.meta_delete(SECTION, &name)?;
+        if !gone {
+            return Err(EsError::new(
+                503,
+                "process_cluster_event_timeout_exception",
+                format!("failed to process cluster event (remove-data-stream [{name}]): the stream gets new indices all the time"),
+            ));
+        }
     }
     Ok(json!({"acknowledged": true}))
 }

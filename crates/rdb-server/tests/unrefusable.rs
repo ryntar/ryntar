@@ -178,8 +178,8 @@ const THREADS: &[(&str, usize, &str)] = &[
     ),
     (
         "rdb-server/src/cluster.rs",
-        5,
-        "loops whose steps are jobs; the recovery of a shard; what is released; the wait for another node, whose answer is \
+        6,
+        "loops whose steps are jobs; the recovery of a shard; what is released; a copy that is emptied; the wait for another node, whose answer is \
          read by the search",
     ),
     (
@@ -187,7 +187,7 @@ const THREADS: &[(&str, usize, &str)] = &[
         1,
         "loops whose steps are jobs, and `http-accept`",
     ),
-    ("rdb-server/src/http.rs", 1, "connections: each request is one"),
+    ("rdb-server/src/http.rs", 2, "connections: each request is one; and the end of those there is no room for, with a buffer of 4 KiB"),
     (
         "rdb-server/src/transform/run.rs",
         1,

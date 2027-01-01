@@ -808,7 +808,9 @@ pub fn verify(st: &dyn ObjectStore, seed: &str) -> EsResult<()> {
 }
 
 pub fn end_verify(st: &dyn ObjectStore, seed: &str) -> EsResult<()> {
-    st.delete(&format!("tests-{seed}/master.dat"))
+    st.delete(&format!("tests-{seed}/master.dat"))?;
+    st.tidy(&format!("tests-{seed}"));
+    Ok(())
 }
 
 #[cfg(test)]

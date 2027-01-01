@@ -357,11 +357,12 @@ pub fn clients_enabled() -> bool {
 }
 
 /// Parses a credentials file: one `name:role:secret` per line (`role`: see [`parse_roles`]), `#` comments.
-/// The secret is everything after the second colon, so it may itself contain colons.
+/// The secret is everything after the second colon, so it may itself contain colons. Blanks around a name or at the end of a
+/// secret are refused: they are not seen, and nobody could sign in.
 pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
     let mut out: Vec<Credential> = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -372,6 +373,12 @@ pub fn parse_credentials(text: &str) -> Result<Vec<Credential>, String> {
         let (role, indices) = parse_roles(role).map_err(|e| format!("line {}: {e}", i + 1))?;
         if name.is_empty() || secret.is_empty() {
             return Err(format!("line {}: empty name or secret", i + 1));
+        }
+        if name.trim() != name {
+            return Err(format!("line {}: a blank beside the name [{name}]", i + 1));
+        }
+        if secret.trim_end() != secret {
+            return Err(format!("line {}: a blank at the end of the secret of [{name}]", i + 1));
         }
         if out.iter().any(|c| c.name == name) {
             return Err(format!("line {}: duplicate name [{name}]", i + 1));
@@ -532,6 +539,10 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
     ];
     // (runs a pipeline the request brings along, whatever the method)
     if endpoint == "_ingest" && parts.last() == Some(&"_simulate") {
+        return Role::Admin;
+    }
+    // (the same: a script)
+    if parts == ["_scripts", "painless", "_execute"] {
         return Role::Admin;
     }
     // (the same: the pipeline of its destination)
@@ -815,6 +826,7 @@ mod tests {
     fn roles_by_endpoint() {
         assert_eq!(required_role("GET", &["i", "_search"]), Role::Read);
         for m in ["GET", "POST"] {
+            assert_eq!(required_role(m, &["_scripts", "painless", "_execute"]), Role::Admin);
             assert_eq!(required_role(m, &["_transform", "_preview"]), Role::Admin);
             assert_eq!(required_role(m, &["_transform", "t", "_preview"]), Role::Admin);
         }
@@ -893,6 +905,9 @@ mod tests {
             "a:root=a:x",
             "a:read=a b:x",
             "a:read=a;:x",
+            // (blanks nobody sees, with which nobody could sign in)
+            "a :read:x",
+            "a:read:x ",
         ] {
             assert!(parse_credentials(bad).is_err(), "{bad}");
         }

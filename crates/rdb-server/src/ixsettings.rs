@@ -343,13 +343,26 @@ fn is_size(text: &str) -> bool {
 
 /// Whether `value` is one the setting takes.
 fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
+    let word = |v: &J| v.as_str().map_or_else(|| v.to_string(), String::from);
+    // (the settings of the order of the rows are lists. To the others a list is a text, which is none of their values)
+    let lists = name.starts_with("index.sort.") || !matches!(known.takes, b'b' | b't' | b'z' | b'n' | b'e' | b'r');
+    let (one, text);
     let list = match value {
         J::Null => return Ok(()),
-        J::Array(a) => a.as_slice(),
+        J::Array(a) if lists => a.as_slice(),
+        J::Array(a) => {
+            text = J::String(format!("[{}]", a.iter().map(word).collect::<Vec<_>>().join(", ")));
+            std::slice::from_ref(&text)
+        }
+        // (or one text with commas)
+        J::String(s) if lists && known.takes == b'e' => {
+            one = s.split(',').map(|s| J::from(s.trim())).collect::<Vec<_>>();
+            one.as_slice()
+        }
         one => std::slice::from_ref(one),
     };
     for v in list {
-        let text = v.as_str().map_or_else(|| v.to_string(), String::from);
+        let text = word(v);
         let bad = |why: &str| {
             Err(EsError::illegal(format!(
                 "Failed to parse value [{text}] for setting [{name}]{why}"
@@ -397,8 +410,7 @@ fn check_value(name: &str, value: &J, known: &Known) -> EsResult<()> {
             }
             b'e' => {
                 let all = known.more.first().copied().unwrap_or("");
-                let given: Vec<&str> = text.split(',').map(str::trim).collect();
-                if !given.iter().all(|g| all.split(',').any(|a| a.eq_ignore_ascii_case(g))) {
+                if !all.split(',').any(|a| a.eq_ignore_ascii_case(text.trim())) {
                     return Err(EsError::illegal(format!(
                         "unknown value for [{name}] must be one of [{}] but was: {text}",
                         all.replace(',', ", ")
@@ -618,7 +630,7 @@ pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate
     let all_closed = !indices.is_empty() && indices.iter().all(|i| i.is_closed());
     let reopen = reopen || all_closed;
     let removes = |name: &str, value: &J| value.is_null() && (name.contains('*') || name.starts_with("archived."));
-    let (mut fixed, mut closed) = (Vec::new(), Vec::new());
+    let (mut fixed, mut closed, mut all) = (Vec::new(), Vec::new(), Vec::new());
     for (name, value) in flat.iter().filter(|(n, v)| !removes(n, v)) {
         let k = match known(name) {
             Some(k) => k,
@@ -631,8 +643,14 @@ pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate
                     "can not update private setting [{name}]; this setting is managed by Elasticsearch"
                 )))
             }
-            b'f' => fixed.push(name.as_str()),
-            b's' if !reopen => closed.push(name.as_str()),
+            b'f' => {
+                fixed.push(name.as_str());
+                all.push(name.as_str())
+            }
+            b's' if !reopen => {
+                closed.push(name.as_str());
+                all.push(name.as_str())
+            }
             b's' if name.starts_with("index.analysis") || name.starts_with("index.similarity") => {
                 return Err(EsError::unsupported(format!(
                     "a change of [{name}] of an index that is there"
@@ -656,11 +674,7 @@ pub fn change(settings: &J, reopen: bool, indices: &[rdb_common::sync::Arc<crate
         .filter(|i| !i.is_closed())
         .map(|i| format!("[{}/{}]", i.name, i.uuid))
         .collect();
-    let all: Vec<&str> = flat
-        .keys()
-        .map(String::as_str)
-        .filter(|n| fixed.contains(n) || closed.contains(n))
-        .collect();
+
     let advice = if fixed.is_empty() {
         "You can either resubmit the update with `?reopen=true`, or create a new index with the desired setting(s) and reindex your data. See https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex".to_string()
     } else {

@@ -226,7 +226,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         // (they take no request without names)
         ["_close" | "_open"] => cluster,
         ["_stats" | "_segments" | "_recovery" | "_mapping" | "_settings"] => Insert(0, Any),
-        ["_stats", _] | ["_cache", "clear"] | ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
+        ["_stats" | "_settings", _] | ["_cache", "clear"] => Insert(0, Any),
+        ["_validate", "query"] | ["_mapping", "field", _] => Insert(0, Any),
         // ---- one expression in front (a name does not start with `_`)
         [first, ..] if first.starts_with('_') && *first != "_all" => return None,
         [_] => match method {
@@ -239,7 +240,8 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_bulk" | "_msearch" | "_mget"] => Handler,
         [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
-        [_, "_stats", _] | [_, "_cache", "clear"] | [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
+        [_, "_stats" | "_settings", _] | [_, "_cache", "clear"] => FIRST,
+        [_, "_validate", "query"] | [_, "_mapping", "field", _] => FIRST,
         [_, "_reload_search_analyzers"] => FIRST,
         [_, "_search", "template"] => FIRST,
         [_, "_terms_enum"] | [_, "_eql", "search"] | [_, "_ilm", "explain" | "retry" | "remove"] => FIRST,
@@ -261,14 +263,10 @@ fn permitted(cat: &Catalog, cred: &Caller, need: Role, name: &str) -> bool {
     if cred.role_on(name) >= need || OWN.with(|o| o.borrow().iter().any(|n| n == name)) {
         return true;
     }
-    // a backing index follows its data stream
-    name.starts_with(".ds-")
-        && cat.meta.get("data_streams").into_iter().flatten().any(|(stream, ds)| {
-            cred.role_on(stream) >= need
-                && ds["indices"]
-                    .as_array()
-                    .is_some_and(|l| l.iter().any(|i| i.as_str() == Some(name)))
-        })
+    // a backing index follows its data stream (one of the names it goes by: the aliases of it are no reason)
+    let streams = cat.meta.get("data_streams");
+    let of_stream = |n: &String| cred.role_on(n) >= need && streams.is_some_and(|s| s.contains_key(n));
+    name.starts_with(".ds-") && cat.indices.get(name).is_some_and(|i| i.names().iter().any(of_stream))
 }
 
 /// The request of `cred` is refused: the text of Elasticsearch.
@@ -743,7 +741,12 @@ pub(crate) fn check_doc(
             let (_, found) = srv.call("POST", &format!("/{own}/_search"), on, &find);
             let hit = &found["hits"]["hits"][0];
             let now = hit["_seq_no"].is_u64() && hit["_seq_no"] == doc["_seq_no"];
-            let shown = || hit["matched_queries"][0] == SHOWN && through.routes(id, hit["_routing"].as_str());
+            let named = || {
+                hit["matched_queries"]
+                    .as_array()
+                    .is_some_and(|q| q.iter().any(|q| *q == **SHOWN))
+            };
+            let shown = || named() && through.routes(id, hit["_routing"].as_str());
             now.then(shown)
         };
         let shown = with_names([index.clone()], || {
@@ -760,8 +763,9 @@ pub(crate) fn check_doc(
     Ok(())
 }
 
-/// The name of the filter of an alias in the search of [`check_doc`].
-const SHOWN: &str = "shown";
+/// The name of the filter of an alias in the search of [`check_doc`]. Nobody can know it: a part of the filter may have a
+/// name as well, and is not the whole.
+static SHOWN: rdb_common::sync::LazyLock<String> = rdb_common::sync::LazyLock::new(crate::util::uuid);
 
 /// What of an index an alias shows.
 struct Through {
@@ -775,7 +779,7 @@ fn shown_through(srv: &Server, alias: &str, index: &str) -> Through {
     let cat = srv.cat();
     let filters = cat.alias_filters(alias).remove(index).flatten().unwrap_or_default();
     Through {
-        filter: serde_json::json!({"bool": {"should": filters, "minimum_should_match": 1, "_name": SHOWN}}),
+        filter: serde_json::json!({"bool": {"should": filters, "minimum_should_match": 1, "_name": *SHOWN}}),
         index: cat.indices.get(index).cloned(),
         routings: cat.alias_routings(alias).remove(index).flatten(),
     }
@@ -1848,14 +1852,14 @@ mod tests {
                 .len(),
             10_000
         );
-        assert_eq!(call(&s, None, "POST /_analyze", &words(10_001)).0, 500);
+        assert_eq!(call(&s, None, "POST /_analyze", &words(10_001)).0, 400);
         good(
             &s,
             None,
             "PUT /open1/_settings",
             r#"{"index.analyze.max_token_count":3}"#,
         );
-        assert_eq!(call(&s, None, "POST /open1/_analyze", &words(4)).0, 500);
+        assert_eq!(call(&s, None, "POST /open1/_analyze", &words(4)).0, 400);
         good(&s, None, "POST /open1/_analyze", &words(3));
     }
 
@@ -1937,6 +1941,7 @@ mod tests {
         Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate
         Admin GET /_ingest/pipeline/x/_simulate
+        Admin GET /_scripts/painless/_execute
         Admin GET /_transform/_preview
         Admin GET /_transform/x/_preview
         Write GET /_refresh

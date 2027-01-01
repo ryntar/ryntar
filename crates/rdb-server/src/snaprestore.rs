@@ -1150,7 +1150,24 @@ fn remove_local(srv: &Server, uuid: &str) {
     let _ = gone.and_then(|()| srv.storage.delete(&format!("{NOTES}/{uuid}")));
 }
 
-/// At the start, with the catalog loaded: removes the files of restores that had not finished.
+/// Leaves a note of indices that are about to be deleted, for [`sweep_local`]. (A disk that is too full for it gets them
+/// deleted all the same.)
+pub(crate) fn note_going(srv: &Server, uuids: &[String]) {
+    for u in uuids {
+        let _ = srv.storage.put_atomic(&format!("{NOTES}/{u}"), b"{}");
+    }
+}
+
+/// Takes the notes of deleted indices away whose files are gone; the files of the others still have a user.
+pub(crate) fn forget_gone(srv: &Server, uuids: &[String]) {
+    for u in uuids {
+        if srv.storage.list(u).is_ok_and(|l| l.is_empty()) {
+            let _ = srv.storage.delete(&format!("{NOTES}/{u}"));
+        }
+    }
+}
+
+/// At the start, with the catalog loaded: removes the files of restores that had not finished, and of deleted indices.
 pub fn sweep_local(srv: &Server) -> EsResult<()> {
     let live: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
     for note in srv.storage.list(NOTES).unwrap_or_default() {
@@ -1160,7 +1177,7 @@ pub fn sweep_local(srv: &Server) -> EsResult<()> {
         if live.contains(uuid) {
             srv.storage.delete(&note)?;
         } else {
-            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removing the files of a restore that did not finish"; uuid = uuid);
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "removing the files of an index that was deleted, or whose restore did not finish"; uuid = uuid);
             remove_local(srv, uuid);
         }
     }
@@ -1425,7 +1442,7 @@ fn run_cluster(
             if crate::cluster::is_own(&r, &p.meta.uuid) {
                 // (nothing names the files of the index it took the place of)
                 if let Some(old) = &p.instead {
-                    crate::cluster::drop_objects(n, old);
+                    crate::cluster::drop_objects(n, vec![old.clone()]);
                 }
                 continue;
             }
@@ -1760,7 +1777,7 @@ fn restore_global(srv: &Server, g: &mut J) -> EsResult<()> {
     }
     // (over those there are by then: here when somebody else has just changed them)
     if over(&n.sm.get().templates).is_some_and(|all| all != n.sm.get().templates) {
-        srv.templates_update(|t| {
+        srv.templates_update(|t, _| {
             if let Some(all) = over(t) {
                 *t = all;
             }

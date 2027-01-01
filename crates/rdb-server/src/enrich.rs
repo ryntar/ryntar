@@ -87,11 +87,6 @@ pub fn route(srv: &Server, req: &Request, parts: &[&str]) -> EsResult<Response> 
             ok(json!({"status": {"phase": "COMPLETE"}}))
         }
         ("GET", ["_stats"]) => ok(stats(srv)),
-        (m, ["policy"] | ["policy", _] | ["policy", _, "_execute"] | ["_stats"]) => Err(EsError::new(
-            405,
-            "illegal_argument_exception",
-            format!("Incorrect HTTP method for uri [{}] and method [{m}]", req.path),
-        )),
         _ => Err(EsError::illegal(format!(
             "request [{}] contains unrecognized parameter or endpoint: not supported by this server",
             req.path

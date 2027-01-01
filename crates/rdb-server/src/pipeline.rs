@@ -187,7 +187,10 @@ pub fn parse(kind: &str, v: &J) -> EsResult<Option<Pipe>> {
                 None => None,
                 Some(J::String(u)) => Some(
                     crate::aggs::calendar_unit(u)
-                        .or_else(|| crate::util::parse_duration(u).map(|d| d.as_millis() as f64))
+                        .or_else(|| {
+                            let d = crate::util::parse_duration(u).filter(|d| !d.is_zero());
+                            d.map(|d| d.as_millis() as f64)
+                        })
                         .ok_or_else(|| {
                             EsError::illegal(format!(
                                 "failed to parse setting [DerivativePipelineAggregationBuilder.unit] with value [{u}] as a time value: unit is missing or unrecognized"

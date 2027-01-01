@@ -1219,7 +1219,7 @@ impl SearchReq {
             rank,
             exclude_vectors: match o.get("_source").and_then(|s| s.get("exclude_vectors")) {
                 Some(x) => Some(x == &J::Bool(true) || x.as_str() == Some("true")),
-                None => param("_source_exclude_vectors").map(|x| x == "true"),
+                None => param("_source_exclude_vectors").map(|x| x != "false"),
             },
             dfs: None,
             dfs_stats: None,
@@ -4369,6 +4369,12 @@ pub static REQ_CACHE: rdb_common::sync::LazyLock<rdb_common::sync::Mutex<ReqCach
     });
 
 impl ReqCache {
+    /// How many entries have `part` in their key: what tells those of one test from the others.
+    #[cfg(test)]
+    pub fn of(&self, part: &str) -> usize {
+        self.map.keys().filter(|k| k.contains(part)).count()
+    }
+
     pub fn get(&mut self, k: &str) -> Option<Arc<Vec<u8>>> {
         self.tick += 1;
         let t = self.tick;

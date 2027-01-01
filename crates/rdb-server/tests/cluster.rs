@@ -2349,7 +2349,7 @@ fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
     c.auth = Some("Basic cGFydDpwdw==");
     let mut tried = 0;
     for i in 0..12 {
-        for routing in [r#""routing":7"#, r#""routing":"7""#, r#""_routing":"7""#] {
+        for routing in [r#""routing":7"#, r#""routing":"7""#] {
             let meta = format!(r#""_index":"ax","_id":"r{i}",{routing}"#);
             let body = format!("{{\"index\":{{{meta}}}}}\n{{\"k\":\"x\",\"n\":5}}\n{{\"delete\":{{{meta}}}}}\n");
             let (_, r) = c.try_call(i % 3, "POST", "/_bulk", &body).unwrap();
@@ -2360,7 +2360,9 @@ fn a_filtered_alias_holds_for_routed_writes_and_suggestions() {
             }
         }
     }
-    assert_eq!(tried, 72);
+    assert_eq!(tried, 48);
+    let old = "{\"delete\":{\"_index\":\"ax\",\"_id\":\"r0\",\"_routing\":\"7\"}}\n";
+    assert_eq!(c.try_call(0, "POST", "/_bulk", old).unwrap().0, 400);
     let suggest = r#"{"suggest":{"s":{"text":"topsecre","term":{"field":"t"}}}}"#;
     let pit = c.call(1, "POST", "/ax/_pit?keep_alive=1m", "")["id"].clone();
     let on_pit = suggest.replacen('{', &format!("{{\"pit\":{{\"id\":{pit}}},"), 1);
