@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-kv"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Key-value store, pub/sub and queues of ryntar, spoken over the Redis protocol (RESP2 and RESP3)"
 
 [dependencies]

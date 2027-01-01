@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-common"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 toml.workspace = true

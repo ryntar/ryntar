@@ -26,24 +26,6 @@ impl Compression {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NodeRole {
-    All,
-    Data,
-    Query,
-    Ingest,
-}
-impl NodeRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Data => "data",
-            Self::Query => "query",
-            Self::Ingest => "ingest",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoMode {
     Pread,
     Mmap,
@@ -59,17 +41,14 @@ pub struct Config {
     pub query_memory: usize,
     pub ingest_memory: usize,
     pub default_shards: u32,
-    pub default_replicas: u32,
     pub compression: Compression,
     pub block_rows: u32,
     pub log_level: Level,
     pub log_format: Format,
     pub log_modules: Vec<(Module, Level)>,
-    pub node_role: NodeRole,
     pub slow_query_ms: u64,
     pub io_mode: IoMode,
     pub pin_threads: bool,
-    pub merge_threads: usize,
     pub merge_max_bytes_per_sec: u64,
     pub metrics_path: Option<PathBuf>,
 }
@@ -95,17 +74,14 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ("query_memory", "40%", "query memory quota: size or % of memory_limit"),
     ("ingest_memory", "30%", "ingest memory quota: size or % of memory_limit"),
     ("default_shards", "1", "default number of shards of a new table"),
-    ("default_replicas", "0", "default number of replicas"),
     ("compression", "lz4", "common block compression: none | lz4 | zstd"),
     ("block_rows", "8192", "rows per column block"),
     ("log_level", "info", "off | error | warn | info | debug | trace"),
     ("log_format", "text", "text | json"),
     ("log_modules", "", "levels per module: exec=debug,merge=warn"),
-    ("node_role", "all", "all | data | query | ingest"),
     ("slow_query_ms", "100", "slow-operation log threshold, ms"),
     ("io_mode", "pread", "pread | mmap"),
     ("pin_threads", "false", "pin threads to cores (Linux)"),
-    ("merge_threads", "1", "background merge threads"),
     (
         "merge_max_bytes_per_sec",
         "0",
@@ -113,6 +89,9 @@ pub const OPTIONS: &[(&str, &str, &str)] = &[
     ),
     ("metrics_path", "", "file for exporting Prometheus metrics"),
 ];
+
+/// Options of older versions that did nothing. A configuration file may still have them (`ryntar config` wrote them).
+const GONE: [&str; 3] = ["default_replicas", "node_role", "merge_threads"];
 
 /// Parsing "8GB", "512mb", "1048576".
 pub fn parse_size(s: &str) -> Option<u64> {
@@ -183,7 +162,9 @@ pub fn parse_cli(args: &[String]) -> Result<Cli> {
                 Some(v) => v,
                 None => {
                     i += 1;
+                    // (the next flag is none: `--data-dir --table=t` is not about a directory of this name)
                     args.get(i)
+                        .filter(|v| !v.starts_with("--"))
                         .cloned()
                         .ok_or_else(|| Error::Config(format!("flag --{k} requires a value")))?
                 }
@@ -220,6 +201,9 @@ impl Config {
                 .parse()
                 .map_err(|e| Error::Config(format!("{}: TOML error: {e}", path.display())))?;
             for (k, v) in table {
+                if GONE.contains(&k.as_str()) {
+                    continue;
+                }
                 if !raw.contains_key(&k) {
                     return Err(Error::Config(format!("{}: unknown option '{k}'", path.display())));
                 }
@@ -296,12 +280,6 @@ impl Config {
                 "default_shards: allowed 1..=4096, got {default_shards}"
             )));
         }
-        let default_replicas = num("default_replicas")?;
-        if default_replicas > 16 {
-            return Err(Error::Config(format!(
-                "default_replicas: allowed 0..=16, got {default_replicas}"
-            )));
-        }
         let block_rows = num("block_rows")?;
         if !(256..=1 << 20).contains(&block_rows) {
             return Err(Error::Config(format!(
@@ -332,17 +310,6 @@ impl Config {
                 Level::parse(l.trim()).ok_or_else(|| Error::Config(format!("log_modules: unknown level '{l}'")))?;
             log_modules.push((module, level));
         }
-        let node_role = match get("node_role") {
-            "all" => NodeRole::All,
-            "data" => NodeRole::Data,
-            "query" => NodeRole::Query,
-            "ingest" => NodeRole::Ingest,
-            v => {
-                return Err(Error::Config(format!(
-                    "node_role: expected all|data|query|ingest, got '{v}'"
-                )))
-            }
-        };
         let io_mode = match get("io_mode") {
             "pread" => IoMode::Pread,
             "mmap" => IoMode::Mmap,
@@ -350,13 +317,6 @@ impl Config {
         };
         if get("data_dir").is_empty() {
             return Err(Error::Config("data_dir: path must not be empty".into()));
-        }
-        let merge_threads = num("merge_threads")? as usize;
-        if merge_threads == 0 || merge_threads > threads.max(1) * 4 {
-            return Err(Error::Config(format!(
-                "merge_threads: allowed 1..={}, got {merge_threads}",
-                threads * 4
-            )));
         }
         Ok(Config {
             data_dir: PathBuf::from(get("data_dir")),
@@ -366,17 +326,14 @@ impl Config {
             query_memory: sub("query_memory")?,
             ingest_memory: sub("ingest_memory")?,
             default_shards: default_shards as u32,
-            default_replicas: default_replicas as u32,
             compression,
             block_rows: block_rows as u32,
             log_level,
             log_format,
             log_modules,
-            node_role,
             slow_query_ms: num("slow_query_ms")?,
             io_mode,
             pin_threads: boolean("pin_threads")?,
-            merge_threads,
             merge_max_bytes_per_sec: num("merge_max_bytes_per_sec")?,
             metrics_path: (!get("metrics_path").is_empty()).then(|| PathBuf::from(get("metrics_path"))),
         })
@@ -406,7 +363,6 @@ impl Config {
         let _ = writeln!(s, "query_memory = \"{}\"", self.query_memory);
         let _ = writeln!(s, "ingest_memory = \"{}\"", self.ingest_memory);
         let _ = writeln!(s, "default_shards = {}", self.default_shards);
-        let _ = writeln!(s, "default_replicas = {}", self.default_replicas);
         let _ = writeln!(s, "compression = \"{}\"", self.compression.as_str());
         let _ = writeln!(s, "block_rows = {}", self.block_rows);
         let _ = writeln!(s, "log_level = \"{}\"", self.log_level.as_str());
@@ -425,7 +381,6 @@ impl Config {
             .map(|(m, l)| format!("{}={}", m.name(), l.as_str()))
             .collect();
         let _ = writeln!(s, "log_modules = \"{}\"", mods.join(","));
-        let _ = writeln!(s, "node_role = \"{}\"", self.node_role.as_str());
         let _ = writeln!(s, "slow_query_ms = {}", self.slow_query_ms);
         let _ = writeln!(
             s,
@@ -433,7 +388,6 @@ impl Config {
             if self.io_mode == IoMode::Mmap { "mmap" } else { "pread" }
         );
         let _ = writeln!(s, "pin_threads = {}", self.pin_threads);
-        let _ = writeln!(s, "merge_threads = {}", self.merge_threads);
         let _ = writeln!(s, "merge_max_bytes_per_sec = {}", self.merge_max_bytes_per_sec);
         let _ = writeln!(s, "metrics_path = {}", q(self.metrics_path.clone().unwrap_or_default()));
         s
@@ -463,7 +417,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdb-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("c.toml");
-        std::fs::write(&f, "threads = 3\ndefault_shards = 5\ncompression = \"zstd\"\nmemory_limit = \"64MB\"\n[log_modules]\nexec = \"debug\"\n").unwrap();
+        std::fs::write(&f, "threads = 3\nmerge_threads = 1\nnode_role = \"all\"\ndefault_shards = 5\ncompression = \"zstd\"\nmemory_limit = \"64MB\"\n[log_modules]\nexec = \"debug\"\n").unwrap();
         let cli = parse_cli(&args(&[
             "serve",
             "--config",
@@ -484,7 +438,7 @@ mod tests {
         assert_eq!(c.default_shards, 9, "CLI takes precedence over env");
         assert_eq!(c.threads, 7, "env takes precedence over file");
         assert_eq!(c.compression, Compression::Zstd, "file takes precedence over default");
-        assert_eq!(c.default_replicas, 0, "default value");
+        assert_eq!(c.slow_query_ms, 100, "default value");
         assert_eq!(c.memory_limit, 64 << 20);
         assert_eq!(c.block_cache_size, (64usize << 20) * 40 / 100);
         assert_eq!(c.log_modules, vec![(Module::Exec, Level::Debug)]);
@@ -512,7 +466,17 @@ mod tests {
         assert!(bad(&["--log-modules", "nope=info"]).contains("unknown module"));
         assert!(bad(&["--block-cache-size", "9999TB"]).contains("exceeds memory_limit"));
         assert!(bad(&["--config", "/nonexistent/x.toml"]).contains("failed to read"));
-        assert!(parse_cli(&args(&["--threads"])).is_err());
+        for a in [
+            &["--threads"][..],
+            &["--data-dir", "--table=t"],
+            &["--data-dir", "--compact"],
+        ] {
+            assert!(parse_cli(&args(a)).is_err(), "{a:?}");
+        }
+        assert_eq!(
+            parse_cli(&args(&["--data-dir=--x"])).unwrap().overrides["data_dir"],
+            "--x"
+        );
         let d = Config::defaults().unwrap();
         assert!(d.threads >= 1 && d.memory_limit > 0);
     }

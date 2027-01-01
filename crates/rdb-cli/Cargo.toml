@@ -3,6 +3,7 @@ license.workspace = true
 name = "rdb-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "ryntar"

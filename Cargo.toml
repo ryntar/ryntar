@@ -6,6 +6,8 @@ exclude = ["vendor"]
 [workspace.package]
 version = "1.6.0"
 edition = "2021"
+# (the compiler that ci.yml and the images build with: older ones are not tried. docs/development.md names it too)
+rust-version = "1.100"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -62,7 +64,7 @@ needless_range_loop = "allow"
 declare_interior_mutable_const = "allow"
 # comparisons of the form `!(v < t)` are needed for NaN: an incomparable value must pass through, not be filtered out
 neg_cmp_op_on_partial_ord = "allow"
-# chunks_exact(8) with manual byte parsing is kept for compatibility with older compiler versions
+# chunks_exact(8) with manual byte parsing: the kernels were measured as they are
 chunks_exact_to_as_chunks = "allow"
 # Expr::add/sub/... and StrVec::from_iter are named constructors, not trait implementations
 should_implement_trait = "allow"

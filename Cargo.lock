@@ -2026,6 +2026,7 @@ version = "1.6.0"
 dependencies = [
  "axum",
  "bytes",
+ "http-body",
  "reqwest",
  "serde",
  "serde_json",
@@ -2114,7 +2115,6 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "h3o",
- "icu_collections",
  "icu_properties",
  "icu_provider",
  "icu_segmenter",
@@ -2152,7 +2152,6 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "ureq",
- "zerotrie",
 ]
 
 [[package]]
