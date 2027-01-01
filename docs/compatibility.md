@@ -1291,7 +1291,7 @@ BM25 with Lucene arithmetic (float, SmallFloat norms, k1 + 1 in the weight) — 
   `page_timeout` after each page, is that of the credential that asked (for another one it is not there) and can be read
   at any node. It keeps a point in time open and counts among them; `_sql/close` frees it. The rights are looked at again
   for every page. What is ordered by an aggregate is computed once, and its rows are kept like an asynchronous answer, on
-  one node: they are gone when that node is.
+  one node: they are gone when that node is, and after their last page (Elasticsearch gives that page again).
 * `_sql` with `wait_for_completion_timeout`: asynchronous, with `keep_on_completion` and `keep_alive`, under the limits of
   asynchronous searches. `GET _sql/async/{id}` and `_sql/async/status/{id}`; it is deleted with
   `DELETE _sql/async/delete/{id}`, the path Elasticsearch has.
