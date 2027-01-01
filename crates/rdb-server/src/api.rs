@@ -2566,6 +2566,14 @@ impl Server {
             ("DELETE", ["_data_stream", expr, "_lifecycle"]) => ok(crate::dslife::delete(self, expr)?),
             ("GET" | "POST", [expr, "_lifecycle", "explain"]) => ok(crate::dslife::explain(self, expr, req)?),
             ("DELETE", ["_data_stream", expr]) => ok(crate::datastream::delete(self, expr)?),
+            ("PUT" | "POST", [idx, how @ ("_clone" | "_shrink" | "_split"), new]) => {
+                let kind = match *how {
+                    "_clone" => crate::resize::Kind::Clone,
+                    "_shrink" => crate::resize::Kind::Shrink,
+                    _ => crate::resize::Kind::Split,
+                };
+                crate::resize::route(self, req, idx, kind, new)
+            }
             ("POST", [target, "_rollover"]) => self.rollover(req, target, None),
             ("POST", [target, "_rollover", new]) => self.rollover(req, target, Some(new)),
             (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),

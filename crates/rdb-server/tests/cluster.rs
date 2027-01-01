@@ -5974,3 +5974,127 @@ fn many_documents_are_asked_of_each_node_at_once() {
     );
     assert_eq!(got[303]["error"]["type"], "index_not_found_exception", "{}", got[303]);
 }
+
+/// `_id`, `_version`, `_seq_no`, routing and source of every document, as the search gives them.
+fn whole_docs(c: &Cluster, node: usize, index: &str) -> Vec<String> {
+    c.call(node, "POST", &format!("/{index}/_refresh"), "");
+    let path = format!("/{index}/_search?size=1000&version=true&seq_no_primary_term=true");
+    let r = c.call(node, "GET", &path, "");
+    assert_eq!(r["_shards"]["failed"], json!(0), "{r}");
+    let mut l: Vec<String> = hits(&r)
+        .map(|h| {
+            format!(
+                "{} {} {} {} {}",
+                h["_id"], h["_version"], h["_seq_no"], h["_routing"], h["_source"]
+            )
+        })
+        .collect();
+    l.sort();
+    l
+}
+
+/// An index is cloned, split and shrunk through every node, and a node that is killed while it copies leaves the source
+/// as it was and no half of a copy.
+#[test]
+fn an_index_is_copied_through_every_node() {
+    let mut c = Cluster::start("resize");
+    c.call(
+        0,
+        "PUT",
+        "/s",
+        r#"{"settings":{"number_of_shards":2,"number_of_replicas":1},"mappings":{"properties":{"n":{"type":"long"},"t":{"type":"text"}}}}"#,
+    );
+    let doc = |i: u32| format!("{{\"n\":{i},\"t\":\"word{} common\"}}", i % 7);
+    let body: String = (0..400)
+        .map(|i| {
+            let routing = if i % 5 == 0 {
+                format!(",\"routing\":\"r{}\"", i % 3)
+            } else {
+                String::new()
+            };
+            format!("{{\"index\":{{\"_id\":\"{i}\"{routing}}}}}\n{}\n", doc(i))
+        })
+        .collect();
+    assert_eq!(
+        c.call(1, "POST", "/s/_bulk?refresh=true", &body)["errors"],
+        json!(false)
+    );
+    // (versions and deleted documents, some of them in no refreshed segment)
+    for i in [1, 2, 3, 4, 6] {
+        c.call(2, "PUT", &format!("/s/_doc/{i}"), &doc(i + 1000));
+        c.call(0, "DELETE", &format!("/s/_doc/{}", i + 10), "");
+    }
+    let (status, r) = c.try_call(1, "PUT", "/s/_clone/early", "").expect("an answer");
+    assert_eq!(status, 500, "{r}");
+    c.call(0, "PUT", "/s/_settings", r#"{"index.blocks.write":true}"#);
+    wait_green(&c, 0, "s");
+    let was = whole_docs(&c, 0, "s");
+    assert_eq!(was.len(), 395);
+
+    for node in 0..3 {
+        for (what, shards) in [("_clone", 2), ("_split", 4), ("_shrink", 1)] {
+            let to = format!("c{node}{}", &what[1..]);
+            let body = format!(r#"{{"settings":{{"index.number_of_shards":{shards},"index.blocks.write":null}}}}"#);
+            let r = c.call(node, "POST", &format!("/s/{what}/{to}"), &body);
+            assert_eq!(r["acknowledged"], json!(true), "{r}");
+            for other in 0..3 {
+                let end = Instant::now() + Duration::from_secs(20);
+                while c
+                    .try_call(other, "GET", &format!("/{to}"), "")
+                    .is_none_or(|r| r.0 != 200)
+                {
+                    assert!(Instant::now() < end, "node {other} does not know [{to}]");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                assert_eq!(whole_docs(&c, other, &to), was, "{to} on node {other}");
+            }
+            // (each document is where a read by its id looks for it)
+            for i in [0, 1, 5, 20, 399] {
+                let routing = if i % 5 == 0 {
+                    format!("?routing=r{}", i % 3)
+                } else {
+                    String::new()
+                };
+                c.call((node + 1) % 3, "GET", &format!("/{to}/_doc/{i}{routing}"), "");
+            }
+            // a write into the copy is none into the source
+            c.call(node, "PUT", &format!("/{to}/_doc/1?refresh=true"), r#"{"n":-1}"#);
+            c.call(node, "DELETE", &format!("/{to}/_doc/2?refresh=true"), "");
+            c.call(node, "POST", &format!("/{to}/_forcemerge?max_num_segments=1"), "");
+            assert_eq!(whole_docs(&c, node, "s"), was);
+            c.call(node, "DELETE", &format!("/{to}"), "");
+            assert_eq!(whole_docs(&c, (node + 2) % 3, "s"), was);
+        }
+    }
+
+    for (round, wait) in [(0, 3), (1, 25), (2, 80)] {
+        let (p, to) = (2, format!("k{round}"));
+        let path = format!("/s/_split/{to}");
+        let body = r#"{"settings":{"index.number_of_shards":8}}"#;
+        rdb_common::thread::scope(|s| {
+            let c = &c;
+            let (path, pid) = (&path, c.nodes[p].id());
+            s.spawn(move || c.try_call(p, "POST", path, body));
+            std::thread::sleep(Duration::from_millis(wait));
+            let killed = Command::new("sh").args(["-c", &format!("kill -9 {pid}")]).status();
+            assert!(killed.is_ok_and(|s| s.success()));
+        });
+        let _ = c.nodes[p].wait();
+        c.nodes[p] = c.spawn(p);
+        wait_green(&c, 0, "s");
+        wait_green(&c, p, "s");
+        assert_eq!(whole_docs(&c, 0, "s"), was, "round {round}");
+        // the copy is whole, or is not there and can be made
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            let there = c.try_call(0, "GET", &format!("/{to}"), "").is_some_and(|r| r.0 == 200);
+            if there || c.try_call(0, "POST", &path, body).is_some_and(|r| r.0 == 200) {
+                break;
+            }
+            assert!(Instant::now() < end, "[{to}] cannot be made again");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        wait_green(&c, 0, &to);
+        assert_eq!(whole_docs(&c, 0, &to), was, "round {round}");
+    }
+}

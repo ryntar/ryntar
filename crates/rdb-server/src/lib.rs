@@ -249,6 +249,9 @@ mod regress;
 mod remote;
 #[cfg(test)]
 mod remote_tests;
+mod resize;
+#[cfg(test)]
+mod resize_tests;
 mod retrievers;
 mod rewrite;
 mod rights;

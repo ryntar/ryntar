@@ -112,6 +112,7 @@ ES format: `{"error":{"root_cause":[...],"type","reason",...},"status"}`.
 | `GET /_health_report`, `/_health_report/{indicator}` (`verbose`, `size`) | yes, see [health report](#health-report) below |
 | a search ends with its client | yes: when the client closes the connection, when an async search is deleted and when the server stops, with `task_cancelled_exception`. In a cluster the part another node works on goes on until the first node closes the connection, for 60 s at most. Searches are not listed as tasks, so `_tasks/_cancel` does not reach them |
 | `_async_search` (submit, get, status, delete) and `_query/async` | yes; the answers are kept in memory on the node that ran them until `keep_alive` ends (a second at least for `_async_search`, as in Elasticsearch), and are lost on restart; a search shows its result when it is done, not in parts; `POST _query/async/{id}/stop` is not there. One user takes at most three quarters of the room for kept answers and of the 256 searches that may run at once; who has the privilege `cancel_task` may delete those of others |
+| `/{index}/_clone/{target}`, `_split`, `_shrink` (`settings`, `aliases`, `max_primary_shard_size`, `wait_for_active_shards`, `timeout`) | yes, on a single node and in cluster mode: documents keep `_id`, `_version`, `_seq_no` and routing. The source must be blocked for writes and is checked again at the end. Its files are copied, never linked, so the copy takes the room of the source. The new index is there only when it is whole: a copy that fails or is killed leaves nothing. Differences: a request that runs out of its `timeout` answers `acknowledged: false` and the copy goes on, its index appears later (Elasticsearch shows a red one); a shrink in a cluster does not need a copy of every shard on one node; `index.number_of_routing_shards` is shown in the settings of the new index where it is not the default; `index.verified_before_close` of a closed source is not carried over |
 | data stream lifecycle (`lifecycle` of a template, `_data_stream/{name}/_lifecycle`, `_lifecycle/explain`), `_rollover?lazy` | yes: rollover and `data_retention`; `downsampling` — no |
 | `index.auto_expand_replicas` | yes |
 | parts this server does not have, asked what there is of them: `_remote/info`, `_xpack/usage`, `_streams/status`, `/{index}/_ccr/info`, `/{index}/_rollup/data`; `_monitoring/bulk` | an empty answer, as Elasticsearch has with none made; making one is refused |
@@ -1065,7 +1066,7 @@ Not implemented (a pipeline that uses one is refused): `inference`, `circle`, `g
 ## Not served
 
 Checked on 2026-12-19 against `develop` (`f467dde`), one request each: these Elasticsearch APIs, all in its free
-Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_script_context`, `_shrink`, `_split`, `_clone`, `_disk_usage` and
+Basic licence, have no endpoint here: `_mtermvectors`, `_rank_eval`, `_script_context`, `_disk_usage` and
 `_field_usage_stats` of an index, `_data_stream/_modify`, `_cluster/reroute`, `_nodes/hot_threads`, `_nodes/usage`,
 `_ingest/processor/grok`; the parts of `_security` not
 named in `security.md` (tokens, SAML, OIDC, role mappings, service accounts); `_ml/*` (this server runs no models; `_inference` calls services outside); `_synonyms`; cross-cluster search (`cluster:index` names are read as

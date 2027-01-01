@@ -3059,7 +3059,7 @@ impl Node {
         Ok(())
     }
 
-    fn index_by_uuid(&self, uuid: &str) -> EsResult<Arc<Index>> {
+    pub(crate) fn index_by_uuid(&self, uuid: &str) -> EsResult<Arc<Index>> {
         // (it is asked with every request of another node: the name is found at once, as long as it is that of the index)
         let known = self.names.read().ok().and_then(|n| n.get(uuid).cloned());
         let cat = self.server.cat();
@@ -5791,7 +5791,7 @@ fn wait_primaries(n: &Node, name: &str, timeout: Duration) -> bool {
 }
 
 /// Waits until each shard of an index has that many started copies, the primary one among them; whether they came.
-fn wait_copies(n: &Node, name: &str, copies: crate::params::Copies, timeout: Duration) -> bool {
+pub(crate) fn wait_copies(n: &Node, name: &str, copies: crate::params::Copies, timeout: Duration) -> bool {
     let end = Instant::now() + timeout;
     loop {
         let s = n.sm.get();
@@ -7044,9 +7044,13 @@ fn publish_everywhere(n: &Node, index: &Arc<Index>, shard: u32) -> EsResult<u64>
 
 /// Publishes the primaries of an index. Of every shard: the manifest its primary has then in the object store (None: the
 /// node is of a version that does not say it), or why there is none.
-pub(crate) fn publish_shards(n: &Node, i: &Index) -> Vec<Result<Option<String>, String>> {
+/// `version`: of the state the primaries must have by then.
+pub(crate) fn publish_shards(n: &Node, i: &Index, version: Option<u64>) -> Vec<Result<Option<String>, String>> {
     let publish = |sh: u32| {
-        let b = json!({"uuid": i.uuid, "shard": sh});
+        let mut b = json!({"uuid": i.uuid, "shard": sh});
+        if let Some(v) = version {
+            b["version"] = v.into();
+        }
         n.ask_primary(&i.uuid, sh, "/_internal/shard/publish", &b)
             .map(|r| r["manifest"].as_str().map(String::from))
             .map_err(|e| e.reason)

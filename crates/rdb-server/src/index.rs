@@ -674,6 +674,21 @@ fn decode_meta_r(raw: impl std::io::Read, size: u64, base: &str) -> EsResult<Dec
     Ok((meta, multi, vectors, nested, routing))
 }
 
+/// The ids of a segment whose files with them are at `base`, the `_routing` of its rows, and how many it has.
+pub(crate) fn ids_of(
+    storage: &Arc<dyn Storage>,
+    base: &str,
+) -> EsResult<(crate::idtable::IdTable, HashMap<u32, Arc<str>>, u32)> {
+    let (meta, .., routing) = read_meta(&**storage, format!("{base}.meta"), base)?;
+    let file = format!("{base}.ids");
+    let ids = match meta.ids.is_empty() && storage.exists(&file)? {
+        true => crate::idtable::IdTable::open(storage.clone(), &file)?,
+        // (written before the id file)
+        false => crate::idtable::IdTable::mem(meta.ids, meta.vers),
+    };
+    Ok((ids, routing, meta.rows))
+}
+
 /// The multi-value structures of a segment from its meta-file section: a marker opens the column's `.mv` file
 /// (`file` gives the path of a segment file by suffix), old data is converted into an owned buffer.
 fn open_multi(storage: &dyn Storage, file: &dyn Fn(&str) -> String, list: MetaMulti) -> EsResult<MultiCols> {

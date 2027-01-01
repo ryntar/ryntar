@@ -56,13 +56,13 @@ fn about(mut e: EsError, index: &str) -> EsError {
     e
 }
 
-fn invalid_name(n: &str, why: &str) -> EsError {
+pub(crate) fn invalid_name(n: &str, why: &str) -> EsError {
     let reason = format!("Invalid index name [{n}], {why}");
     about(EsError::new(400, "invalid_index_name_exception", reason), n)
 }
 
 /// The rules of Elasticsearch for the name of a new index.
-fn check_name(n: &str) -> EsResult<()> {
+pub(crate) fn check_name(n: &str) -> EsResult<()> {
     let why = if n.is_empty() {
         "must not be empty".into()
     } else if n.contains(INVALID_FILENAME_CHARS) {
@@ -602,20 +602,20 @@ fn select(have: &[&str], pats: Option<&[String]>, ignore: bool, allow_none: bool
 // ------------------------------------------------------------------ the plan
 
 /// One index of a restore, fully validated before anything is written.
-struct RestoreIndex {
-    target: String,
-    meta: IndexMeta,
+pub(crate) struct RestoreIndex {
+    pub target: String,
+    pub meta: IndexMeta,
     /// per shard: (sequence number, segments)
-    shards: Vec<(u64, Vec<SegFile>)>,
-    aliases: Vec<(String, AliasMeta)>,
+    pub shards: Vec<(u64, Vec<SegFile>)>,
+    pub aliases: Vec<(String, AliasMeta)>,
     /// restored segment base (under the new index uuid) -> segment base recorded in the snapshot
-    sources: HashMap<String, String>,
+    pub sources: HashMap<String, String>,
     /// shards the snapshot does not have
-    failed: usize,
+    pub failed: usize,
     /// the closed index it takes the place of
-    instead: Option<String>,
+    pub instead: Option<String>,
     /// it has the aliases of that index, whatever they are by then
-    keeps: bool,
+    pub keeps: bool,
 }
 
 /// Parses and validates one index of a snapshot payload. The payload is repository content — external,
@@ -722,20 +722,34 @@ fn plan_index(target: &str, text: &[u8]) -> EsResult<RestoreIndex> {
     })
 }
 
-/// Everything one restore does.
-struct Plan {
+/// Everything one restore does, or the copy of an index that is there ([`crate::resize`]).
+#[derive(Default)]
+pub(crate) struct Plan {
     /// `[default:repository:snapshot/uuid]`, for errors (`default` is the project)
-    at: String,
+    pub at: String,
     repo: String,
     repo_uuid: Option<String>,
     snap: String,
-    indices: Vec<RestoreIndex>,
+    pub indices: Vec<RestoreIndex>,
     /// data streams to register, with their new names
     streams: Vec<(String, rdb_common::sync::Arc<J>)>,
     global: Option<J>,
     failed_shards: usize,
     /// what the rest of the restore takes when the indices are there and it is too late to refuse it
     room: usize,
+    /// asked once the files are copied, before the indices can be seen
+    pub last: Option<Box<dyn Fn(&Server) -> EsResult<()> + Send + Sync>>,
+}
+
+impl Plan {
+    /// The copy of an index that is there.
+    pub(crate) fn of_copy(at: String, index: RestoreIndex) -> Plan {
+        Plan {
+            at,
+            indices: vec![index],
+            ..Plan::default()
+        }
+    }
 }
 
 /// `/_restore` takes only what Elasticsearch takes.
@@ -932,6 +946,7 @@ fn make_plan(srv: &Server, rname: &str, snap: &str, doc: &repo::Doc, b: &J) -> E
         global,
         failed_shards,
         room: 0,
+        last: None,
     };
     check_conflicts(srv, &plan, &srv.cat())?;
     Ok(plan)
@@ -977,7 +992,7 @@ fn check_target(at: &str, t: &str, cat: &crate::index::Catalog) -> EsResult<()> 
 
 /// The names the restore takes must be free. Checked before the copy and again, under the lock of the catalog,
 /// when the indices become visible.
-fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> EsResult<()> {
+pub(crate) fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> EsResult<()> {
     let err = |why: String| Err(restore_err(format!("{} {why}", plan.at)));
     let targets: HashSet<&str> = plan.indices.iter().map(|p| p.target.as_str()).collect();
     for p in &plan.indices {
@@ -1055,12 +1070,21 @@ fn check_conflicts(srv: &Server, plan: &Plan, cat: &crate::index::Catalog) -> Es
 
 // ------------------------------------------------------------------ the copy
 
-/// A file to copy: object in the repository, path of the restored file, size, crc32.
-struct Job {
-    blob: String,
-    path: String,
-    size: u64,
-    crc: u32,
+/// A file to copy: object in the repository, path of the restored file, size and crc32 (None: nobody noted them).
+pub(crate) struct Job {
+    pub blob: String,
+    pub path: String,
+    pub sum: Option<(u64, u32)>,
+}
+
+/// Opens what a file is copied from, by its name there.
+pub(crate) type Origin<'a> = dyn Fn(&str) -> EsResult<(u64, Box<dyn Read + Send>)> + Sync + 'a;
+
+fn from_repo<'a>(st: &'a Store) -> impl Fn(&str) -> EsResult<(u64, Box<dyn Read + Send>)> + Sync + 'a {
+    |blob| {
+        st.open(blob)?
+            .ok_or_else(|| restore_err(format!("missing blob [{blob}]")))
+    }
 }
 
 /// The files of a plan. Every one must be in the repository with the recorded size.
@@ -1080,8 +1104,7 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
                 out.push(Job {
                     blob: blob_name(src, ext),
                     path: format!("{}.{ext}", f.base),
-                    size: *size,
-                    crc: *crc,
+                    sum: Some((*size, *crc)),
                 });
             }
         }
@@ -1091,12 +1114,13 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
     }
     let have: HashMap<String, u64> = st.list_sized("blobs/")?.into_iter().collect();
     for j in &out {
+        let size = j.sum.map_or(0, |s| s.0);
         match have.get(&j.blob) {
-            Some(n) if *n == j.size => {}
+            Some(n) if *n == size => {}
             Some(n) => {
                 return Err(restore_err(format!(
-                    "{} blob [{}] has {n} bytes, the snapshot recorded {}",
-                    plan.at, j.blob, j.size
+                    "{} blob [{}] has {n} bytes, the snapshot recorded {size}",
+                    plan.at, j.blob
                 )))
             }
             None => return Err(restore_err(format!("{} missing blob [{}]", plan.at, j.blob))),
@@ -1106,7 +1130,7 @@ fn jobs(st: &dyn ObjectStore, plan: &Plan) -> EsResult<Vec<Job>> {
 }
 
 /// The local storage of a node as the destination of a copy.
-struct LocalStore<'a>(&'a dyn rdb_format::storage::Storage);
+pub(crate) struct LocalStore<'a>(pub &'a dyn rdb_format::storage::Storage);
 
 impl ObjectStore for LocalStore<'_> {
     fn put(&self, name: &str, data: &[u8]) -> EsResult<()> {
@@ -1148,15 +1172,17 @@ impl ObjectStore for LocalStore<'_> {
     }
 }
 
+/// Gives the sums of the files nobody had noted one of, by their paths.
 fn copy_files(
     srv: &Server,
-    st: &Store,
+    from: &Origin,
     def: &J,
     plan: &Plan,
     jobs: &[Job],
     dst: &dyn ObjectStore,
     stop: &(dyn Fn() -> bool + Sync),
-) -> EsResult<()> {
+) -> EsResult<HashMap<String, (u64, u32)>> {
+    let found: Mutex<HashMap<String, (u64, u32)>> = Mutex::default();
     let limit = limiter(
         srv,
         format!("restore/{}", plan.repo),
@@ -1178,12 +1204,13 @@ fn copy_files(
                 return;
             }
             crate::memgov::settle();
-            let source = || {
-                st.open(&j.blob)?
-                    .ok_or_else(|| restore_err(format!("{} missing blob [{}]", plan.at, j.blob)))
-            };
-            let err = match copy(&source, dst, &format!("{prefix}{}", j.path), &pace) {
-                Ok(got) if got == (j.size, j.crc) => continue,
+            let err = match copy(&|| from(&j.blob), dst, &format!("{prefix}{}", j.path), &pace) {
+                Ok(got) if j.sum == Some(got) => continue,
+                Ok(got) if j.sum.is_none() => {
+                    let mut found = found.lock().unwrap_or_else(|p| p.into_inner());
+                    found.insert(j.path.clone(), got);
+                    continue;
+                }
                 Ok(_) => {
                     rdb_common::metrics::METRICS.checksum_failures_total.inc();
                     restore_err(format!(
@@ -1208,7 +1235,7 @@ fn copy_files(
     match e {
         Some(e) => Err(e),
         None if stop() => Err(restore_err(format!("{} the restore was interrupted", plan.at))),
-        None => Ok(()),
+        None => Ok(found.into_inner().unwrap_or_else(|p| p.into_inner())),
     }
 }
 
@@ -1270,7 +1297,14 @@ impl Drop for StagedLocal<'_> {
     }
 }
 
-fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], global: Option<&mut J>) -> EsResult<()> {
+pub(crate) fn run_local(
+    srv: &Server,
+    from: &Origin,
+    def: &J,
+    plan: &mut Plan,
+    jobs: &[Job],
+    global: Option<&mut J>,
+) -> EsResult<()> {
     let storage = &srv.storage;
     let mut staged = StagedLocal {
         srv,
@@ -1280,7 +1314,20 @@ fn run_local(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], g
     for u in &staged.uuids {
         storage.put_atomic(&format!("{NOTES}/{u}"), b"{}")?;
     }
-    copy_files(srv, st, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
+    let found = copy_files(srv, from, def, plan, jobs, &LocalStore(&**storage), &|| closing(srv))?;
+    for f in plan
+        .indices
+        .iter_mut()
+        .flat_map(|p| &mut p.shards)
+        .flat_map(|s| &mut s.1)
+    {
+        for (ext, size, crc) in &mut f.files {
+            if let Some(sum) = found.get(&format!("{}.{ext}", f.base)) {
+                (*size, *crc) = *sum;
+            }
+        }
+    }
+    plan.last.as_ref().map_or(Ok(()), |last| last(srv))?;
     let mut open = Vec::new();
     for p in &mut plan.indices {
         for (sh, (seq, segs)) in p.shards.iter().enumerate() {
@@ -1423,7 +1470,7 @@ fn remove_prefix(st: &dyn ObjectStore, prefix: &str) -> EsResult<()> {
 
 /// The note of a restore in a cluster: what a dead node leaves is found by it, and no node deletes the snapshot
 /// while it is there.
-fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
+pub(crate) fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
     let Some(n) = srv.node.get() else { return Ok(None) };
     let uuids: Vec<&String> = plan.indices.iter().map(|p| &p.meta.uuid).collect();
     let id = util::uuid();
@@ -1435,10 +1482,10 @@ fn note(srv: &Server, plan: &Plan) -> EsResult<Option<Claim>> {
 }
 
 /// Gives `claim` back when the indices are there.
-fn run_cluster(
+pub(crate) fn run_cluster(
     srv: &Server,
     n: &Node,
-    st: &Store,
+    from: &Origin,
     def: &J,
     plan: &Plan,
     jobs: &[Job],
@@ -1488,9 +1535,10 @@ fn run_cluster(
     };
     let res = crate::memgov::guarded(|| {
         fits()?;
-        copy_files(srv, st, def, plan, jobs, &*n.store, &|| {
+        copy_files(srv, from, def, plan, jobs, &*n.store, &|| {
             closing(srv) || claim.check().is_err()
         })?;
+        plan.last.as_ref().map_or(Ok(()), |last| last(srv))?;
         for p in &plan.indices {
             for (sh, (seq, segs)) in p.shards.iter().enumerate() {
                 let manifest = Manifest {
@@ -2013,14 +2061,14 @@ pub(crate) fn restored_elsewhere(n: &Node, of: &dyn Fn(&str, Option<&str>) -> bo
 }
 
 /// Names being restored, so that two restores do not copy into the same name, and the repository stays.
-struct Reserved<'a> {
-    srv: &'a Server,
-    id: u64,
-    moved: bool,
+pub(crate) struct Reserved<'a> {
+    pub srv: &'a Server,
+    pub id: u64,
+    pub moved: bool,
 }
 
 impl<'a> Reserved<'a> {
-    fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
+    pub(crate) fn new(srv: &'a Server, rname: &str, snap: &str, plan: &Plan) -> EsResult<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let targets: Vec<String> = plan.indices.iter().map(|p| p.target.clone()).collect();
@@ -2153,14 +2201,14 @@ fn run(srv: &Server, st: &Store, def: &J, plan: &mut Plan, jobs: &[Job], note: O
     };
     let _note = match (srv.node.get(), note) {
         (Some(n), Some(note)) => {
-            let note = run_cluster(srv, n, st, def, plan, jobs, note)?;
+            let note = run_cluster(srv, n, &from_repo(st), def, plan, jobs, note)?;
             if let Some(g) = &mut global {
                 crate::memgov::step(|| restore_global(srv, n, g)).map_err(half)?;
             }
             Some(note)
         }
         _ => {
-            run_local(srv, st, def, plan, jobs, global.as_mut())?;
+            run_local(srv, &from_repo(st), def, plan, jobs, global.as_mut())?;
             None
         }
     };

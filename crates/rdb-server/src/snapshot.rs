@@ -389,6 +389,7 @@ pub fn janitor(srv: &Server, stop: &AtomicBool) {
     if let Err(e) = crate::embed::unpanicked(|| remove_own_dead(srv, stop)) {
         warn("cleaning up after the last run failed", &e);
     }
+    crate::resize::sweep(srv);
     while srv.node.get().is_some() {
         if let Err(e) = crate::embed::unpanicked(|| crate::snaprestore::sweep_cluster(srv)) {
             warn("cleaning up broken-off restores failed", &e);
@@ -1117,7 +1118,7 @@ pub(crate) fn dead_pin(name: &str, v: &Manifest) -> bool {
 }
 
 /// The pins of a snapshot, refreshed by a thread of their own and removed at the end.
-struct Pins {
+pub(crate) struct Pins {
     st: Store,
     names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>>,
     stop: Arc<(Mutex<bool>, Condvar)>,
@@ -1142,7 +1143,7 @@ fn refresh(st: &dyn ObjectStore, pins: &[(String, Arc<Manifest>)]) -> bool {
 }
 
 impl Pins {
-    fn new(st: Store) -> EsResult<Pins> {
+    pub(crate) fn new(st: Store) -> EsResult<Pins> {
         let names: Arc<Mutex<Vec<(String, Arc<Manifest>)>>> = Arc::default();
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let lost: Arc<AtomicBool> = Arc::default();
@@ -1180,7 +1181,7 @@ impl Pins {
     }
 
     /// An error when the files of the shards may have been collected meanwhile.
-    fn check(&self) -> EsResult<()> {
+    pub(crate) fn check(&self) -> EsResult<()> {
         match self.lost.load(Ordering::SeqCst) {
             false => Ok(()),
             true => Err(EsError::new(
@@ -1193,7 +1194,7 @@ impl Pins {
 
     /// Pins the latest manifest of a shard: its segments stay in the object store while the pin does.
     /// `since`: the manifest its primary has just published; an older one, or none, is not taken for the shard.
-    fn pin(&self, uuid: &str, shard: u32, snap: &str, since: Option<&str>) -> EsResult<(u64, Vec<SegFile>)> {
+    pub(crate) fn pin(&self, uuid: &str, shard: u32, snap: &str, since: Option<&str>) -> EsResult<(u64, Vec<SegFile>)> {
         let prefix = format!("idx/{uuid}/{shard}/manifest-");
         for _ in 0..20 {
             let last = self.st.list(&prefix)?.pop();
@@ -1395,7 +1396,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
         match (cluster, pins) {
             (Some(n), Some(pins)) => {
                 // the current state of the primaries goes to the object store first
-                let sent = crate::memgov::apart(|| crate::cluster::publish_shards(n, i));
+                let sent = crate::memgov::apart(|| crate::cluster::publish_shards(n, i, None));
                 for (sh, sent) in sent.into_iter().enumerate() {
                     let sh = sh as u32;
                     let sent = match has_primary(n, &i.name, sh) {
@@ -1491,7 +1492,7 @@ fn capture(srv: &Server, run: &Running, list: &[Arc<Index>], pins: Option<&Pins>
     Ok(out)
 }
 
-fn has_primary(n: &Node, index: &str, shard: u32) -> bool {
+pub(crate) fn has_primary(n: &Node, index: &str, shard: u32) -> bool {
     n.sm.get()
         .indices
         .get(index)
@@ -1596,7 +1597,7 @@ fn known_segments(st: &dyn ObjectStore, wanted: &HashSet<String>) -> EsResult<Kn
 
 /// A file of a local segment. Files are replaced by renames (a text index rebuilt in a newer form), never
 /// changed, so an open handle reads one version; the size is read around the opening to belong to it.
-fn open_local(i: &Index, path: &str) -> EsResult<(u64, Box<dyn Read + Send>)> {
+pub(crate) fn open_local(i: &Index, path: &str) -> EsResult<(u64, Box<dyn Read + Send>)> {
     struct Local {
         file: Arc<dyn rdb_format::storage::ReadAt>,
         pos: u64,
@@ -1774,37 +1775,41 @@ fn wanted_segments(src: &Source) -> EsResult<Vec<SegFile>> {
     match src {
         Source::Missing(_) => Ok(vec![]),
         Source::Shared(segs) => Ok(segs.clone()),
-        Source::Local(i, segs) => segs
-            .iter()
-            .map(|s| {
-                let deletes = match &s.deletes {
-                    Some(d) => {
-                        let mut b = Vec::new();
-                        d.serialize_into(&mut b)
-                            .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
-                        Some(b)
-                    }
-                    None => None,
-                };
-                let files = s
-                    .seg
-                    .carried_suffixes()?
-                    .into_iter()
-                    .map(|x| {
-                        let here = i.storage().size(&format!("{}.{x}", s.seg.base))?;
-                        let (len, crc) = s.seg.sum_of(&x).unwrap_or((here, 0));
-                        Ok((x, len, crc))
-                    })
-                    .collect::<EsResult<_>>()?;
-                Ok(SegFile {
-                    id: s.seg.id,
-                    base: s.seg.base.clone(),
-                    files,
-                    deletes,
-                })
-            })
-            .collect(),
+        Source::Local(i, segs) => local_segments(i, segs),
     }
+}
+
+/// The segments of a shard of this process, with the files they are made of. A file without a noted sum has 0 for it.
+pub(crate) fn local_segments(i: &Index, segs: &[SegState]) -> EsResult<Vec<SegFile>> {
+    segs.iter()
+        .map(|s| {
+            let deletes = match &s.deletes {
+                Some(d) => {
+                    let mut b = Vec::new();
+                    d.serialize_into(&mut b)
+                        .map_err(|e| EsError::new(500, "exception", e.to_string()))?;
+                    Some(b)
+                }
+                None => None,
+            };
+            let files = s
+                .seg
+                .carried_suffixes()?
+                .into_iter()
+                .map(|x| {
+                    let here = i.storage().size(&format!("{}.{x}", s.seg.base))?;
+                    let (len, crc) = s.seg.sum_of(&x).unwrap_or((here, 0));
+                    Ok((x, len, crc))
+                })
+                .collect::<EsResult<_>>()?;
+            Ok(SegFile {
+                id: s.seg.id,
+                base: s.seg.base.clone(),
+                files,
+                deletes,
+            })
+        })
+        .collect()
 }
 
 /// What a snapshot stores of the rest of the cluster state.

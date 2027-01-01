@@ -150,7 +150,7 @@ pub(crate) enum Place {
     AliasActions,
     /// The creation of an index, whose body may name aliases.
     Create,
-    /// A rollover: names in these segments of the path, and aliases of the new index in the body.
+    /// A rollover, or the copy of an index: names in these segments of the path, and aliases of the new index in the body.
     Rollover(&'static [(usize, Names)]),
     /// Aliases are listed: the handler leaves out those the caller may not see.
     AliasList,
@@ -255,6 +255,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
+        [_, "_clone" | "_shrink" | "_split", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
         [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Own), (2, Aliases)]),
         [_, "_alias" | "_aliases", _] => Path(&[(0, Own), (2, One)]),
@@ -376,6 +377,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_block" => ("indices:admin/block/add", MANAGE),
             "_close" => ("indices:admin/close", MANAGE),
             "_open" => ("indices:admin/open", MANAGE),
+            "_clone" | "_shrink" | "_split" => ("indices:admin/resize", MANAGE),
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
@@ -1834,6 +1836,33 @@ mod tests {
         assert_eq!(call(&s, None, "HEAD /_alias/openalias", "").0, 200);
         let o = cred(Credential::new("o", "x", Role::None).on(Role::Read, ["other*"]));
         assert_ne!(call(&s, o, "HEAD /_alias/openalias", "").0, 200);
+    }
+
+    /// Both names are checked, and an alias with a filter is no way to an index.
+    #[test]
+    fn a_copy_of_an_index_needs_the_rights_to_both() {
+        let s = seeded();
+        for i in ["open1", "secret"] {
+            good(
+                &s,
+                None,
+                &format!("PUT /{i}/_settings"),
+                r#"{"index.blocks.write":true}"#,
+            );
+        }
+        let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
+        let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
+        for how in ["_clone", "_split", "_shrink"] {
+            refused(&s, a, &format!("PUT /secret/{how}/openc"), "");
+            refused(&s, a, &format!("PUT /open1/{how}/stolen"), "");
+            refused(&s, w, &format!("PUT /open1/{how}/openc"), "");
+            refused(&s, reader(), &format!("PUT /open1/{how}/openc"), "");
+            let split = r#"{"settings":{"index.number_of_shards":1}}"#;
+            assert_eq!(call(&s, a, &format!("PUT /openalias/{how}/openc"), split).0, 404);
+        }
+        refused(&s, a, "PUT /open1/_clone/openc", r#"{"aliases":{"stolen":{}}}"#);
+        assert_eq!(call(&s, None, "HEAD /openc", "").0, 404);
+        good(&s, a, "PUT /open1/_clone/openc", r#"{"aliases":{"openx":{}}}"#);
     }
 
     #[test]
