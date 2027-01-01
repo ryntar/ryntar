@@ -2446,7 +2446,7 @@ fn load_nodes(
         })?;
     }
     for (at, addr) in nodes.iter().enumerate() {
-        let b = json!({ "names": names, "crc32": crcs, "slots": slots_in(&table, at) });
+        let b = json!({ "names": names, "crc32": crcs, "slots": slots_in(table, at) });
         node.post_long(addr, "/_internal/kv/restore", &b).map_err(|mut e| {
             if at > 0 {
                 e.reason = format!(
