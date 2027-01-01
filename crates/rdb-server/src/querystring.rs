@@ -2444,7 +2444,10 @@ mod tests {
         assert_eq!(boosted(json!(["t^3", "t"])), "(+a)^3");
         assert_eq!(boosted(json!(["t^2", "t*^3"])), "((+a)^6 | (+title:a)^3)");
         let infinite = "boost must be a positive float, got Infinity";
-        assert_eq!(boosted(json!(["t^1e30", "t*^1e30"])), infinite);
+        assert_eq!(
+            boosted(json!(["t^1e30", "t*^1e30"])),
+            format!("failed to create query: {infinite}")
+        );
         let big = format!("1{}", "0".repeat(30));
         assert_eq!(classic(&format!("((a^0 b)^{big})^{big}"), false), infinite);
     }
