@@ -4,8 +4,10 @@
 kill.py SERVER_BINARY DATA_DIR [ROUNDS] [PORT]
 
 Each client owns its documents, so the last acknowledged write of a document is what must be read back. A write that got no
-answer before the kill may be there or not."""
-import http.client, json, os, random, shutil, signal, subprocess, sys, threading, time
+answer before the kill may be there or not. DATA_DIR is emptied at the start: it has to be new, or of an earlier run."""
+import http.client, json, os, random, signal, subprocess, sys, threading, time
+
+from own import emptied
 
 binary, data = sys.argv[1], sys.argv[2]
 rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 12
@@ -100,7 +102,7 @@ class Client(threading.Thread):
         self.open = {}
 
 
-shutil.rmtree(data, ignore_errors=True)
+emptied(data)
 known = [{} for _ in range(CLIENTS)]
 server, _ = start()
 total = lost = 0

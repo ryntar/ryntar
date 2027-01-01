@@ -975,9 +975,7 @@ impl Storage for FaultyStorage {
         }
         // (many read at a time: the last one that is left is for one of them)
         let one_less = |n: i64| (n > 0).then_some(n - 1);
-        let left = self
-            .reads_left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        let left = self.reads_left.try_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
         if left == Err(0) {
             return Err(Error::io(
                 format!("read {path}"),

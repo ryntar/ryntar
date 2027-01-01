@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+crc32fast = "1"
 rdb-codec = { path = "../crates/rdb-codec" }
 rdb-format = { path = "../crates/rdb-format" }
 rdb-engine = { path = "../crates/rdb-engine" }
