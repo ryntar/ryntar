@@ -1968,6 +1968,7 @@ mod tests {
 
     /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
     const ODD_ROLES: &str = "Read DELETE /_async_search/x
+        Write DELETE /_kv/_command
         Write DELETE /_kv/x
         Read DELETE /_pit
         Read DELETE /_query/async/x
@@ -2071,6 +2072,7 @@ mod tests {
         Read POST /x/_validate/query
         Write PUT /_bulk
         Read PUT /_field_caps
+        Write PUT /_kv/_command
         Write PUT /_kv/x
         Read PUT /_mget
         Write PUT /_queue/x
