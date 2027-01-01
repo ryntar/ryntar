@@ -5,7 +5,7 @@
 //!
 //! Off by default (`--mcp`). At most four programs run at once. Each call has a wall-time limit (an interrupt handler of the interpreter, and a
 //! check before each operation), a memory limit of the interpreter and a limit of operations. The program has no
-//! file, network or clock access of its own: only the functions below, and they run with the caller's
+//! file, network or process access of its own: only the functions below, and they run with the caller's
 //! permissions (`routes::Database`; Redis commands with the caller's role, as `/_kv/_command`). Requests that do
 //! not go to `/_mcp` only pay a comparison of their path.
 //!
@@ -230,7 +230,7 @@ fn tools(cfg: &McpConfig) -> J {
         "name": "run",
         "description": format!(
     "Runs a JavaScript program (the body of a function: `return` gives the result, a JSON value) inside the \
-    database, in a sandbox with no file, network or clock access. Functions:\n\
+    database, in a sandbox with no file, network or process access (`Date` tells the time). Functions:\n\
     - es(method, path, body?) -> parsed response of the Elasticsearch API (throws on status >= 400; the error has \
     status and body)\n\
     - search(index, body) -> es('POST', '/' + index + '/_search', body)\n\

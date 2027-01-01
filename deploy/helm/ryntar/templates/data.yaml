@@ -39,7 +39,11 @@ spec:
   # recovered). With Parallel, not-ready pods are replaced without waiting — an update during a red cluster or
   # while copies recover deleted all data pods at once.
   podManagementPolicy: OrderedReady
-  updateStrategy: {type: RollingUpdate}
+  updateStrategy:
+    type: RollingUpdate
+    {{- with .Values.data.updatePartition }}
+    rollingUpdate: {partition: {{ int . }}}
+    {{- end }}
   selector: {matchLabels: {app: ryntar, role: data}}
   template:
     metadata:
@@ -54,6 +58,7 @@ spec:
         {{- end }}
     spec:
       {{- include "ryntar.serviceAccount" . | nindent 6 }}
+      {{- with include "ryntar.placement" (list . .Values.data) | trim }}{{ . | nindent 6 }}{{ end }}
       terminationGracePeriodSeconds: {{ .Values.data.terminationGracePeriodSeconds }}
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       affinity:
@@ -87,7 +92,7 @@ spec:
                  {{- if .Values.kv.maxmemory }}, "--kv-maxmemory", "{{ .Values.kv.maxmemory }}"{{- end }}
                  {{- end }}]
           env:
-{{ include "ryntar.env" . | indent 12 }}
+{{ include "ryntar.allEnv" . | indent 12 }}
           ports:
             - {name: http, containerPort: 9200}
             {{- if .Values.kv.enabled }}
@@ -103,7 +108,8 @@ spec:
 {{ include "ryntar.authVolume" . | indent 8 }}
   volumeClaimTemplates:
     - metadata: {name: data}
-      spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: {{ .Values.data.persistence.size }}}}}
+      spec:
+{{ include "ryntar.claim" .Values.data.persistence | indent 8 }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -132,6 +138,7 @@ spec:
         {{- end }}
     spec:
       {{- include "ryntar.serviceAccount" . | nindent 6 }}
+      {{- with include "ryntar.placement" (list . .Values.coordinator) | trim }}{{ . | nindent 6 }}{{ end }}
       terminationGracePeriodSeconds: {{ .Values.coordinator.terminationGracePeriodSeconds }}
       securityContext: {{ toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -146,7 +153,7 @@ spec:
           env:
             - name: POD_IP
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
-{{ include "ryntar.env" . | indent 12 }}
+{{ include "ryntar.allEnv" . | indent 12 }}
           ports:
             - {name: http, containerPort: 9200}
             {{- if and .Values.kv.enabled (gt (int .Values.kv.shards) 1) }}

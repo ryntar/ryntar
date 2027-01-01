@@ -520,7 +520,19 @@ pub(crate) fn nap(time: Duration, end: &AtomicBool) -> bool {
     true
 }
 
-/// `reached`: the state of the process if the start fails.
+/// Says that others on this machine can read the data directory. (One that the server makes is closed to them.)
+fn tell_open_dir(dir: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir).map_or(0, |m| m.permissions().mode() & 0o777);
+        if mode & 0o005 != 0 {
+            rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "every user of this machine can read the data directory";
+                dir = dir.display().to_string().as_str(), mode = format!("{mode:o}").as_str());
+        }
+    }
+}
+
 /// How long a server waits for the data directory to be released by the process before it.
 const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
 
@@ -531,6 +543,7 @@ const NODE_LOCK_WAIT: Duration = Duration::from_secs(300);
 fn lock_data_dir(
     storage: &dyn rdb_format::storage::Storage,
     data: &std::path::Path,
+    stop: Option<&AtomicBool>,
 ) -> Result<Box<dyn std::any::Any + Send + Sync>, Error> {
     let end = Instant::now() + NODE_LOCK_WAIT;
     let mut said = None::<Instant>;
@@ -538,6 +551,12 @@ fn lock_data_dir(
         match storage.lock_exclusive("node.lock") {
             Ok(l) => return Ok(l),
             Err(rdb_common::Error::Unavailable(_)) if Instant::now() < end => {
+                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                    return Err(Error::Start(format!(
+                        "stopped while it waited for the data dir {}",
+                        data.display()
+                    )));
+                }
                 if said.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
                     rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Warn, "data directory is locked by another process, waiting"; dir = data.display().to_string().as_str());
                     said = Some(Instant::now());
@@ -545,15 +564,17 @@ fn lock_data_dir(
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err(e) => {
-                return Err(Error::Start(format!(
-                    "data dir {}: {e} (another ryntar-server uses it)",
-                    data.display()
-                )))
+                let whose = match e {
+                    rdb_common::Error::Unavailable(_) => " (another ryntar-server uses it)",
+                    _ => "",
+                };
+                return Err(Error::Start(format!("data dir {}: {e}{whose}", data.display())));
             }
         }
     }
 }
 
+/// `reached`: the state of the process if the start fails.
 fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, Error> {
     crate::kvglue::carve_memory(&mut cfg)?;
     let memory = Memory::of(&cfg)?;
@@ -587,7 +608,8 @@ fn start(mut cfg: Config, routes: Routes, reached: &mut Slot) -> Result<Server, 
     let storage: Arc<dyn rdb_format::storage::Storage> = Arc::new(rdb_format::pack::PackFs::new(
         rdb_format::storage::LocalFs::new(&data).map_err(|e| Error::Start(format!("data dir: {e}")))?,
     ));
-    let node_lock = lock_data_dir(storage.as_ref(), &data)?;
+    tell_open_dir(&cfg.data_dir);
+    let node_lock = lock_data_dir(storage.as_ref(), &data, cfg.stop_waiting.as_deref())?;
     // server memory quotas (ADR-0030): the structure cache (columns, text indices) gets 45% of the limit,
     // the raw block cache at most 15% (it is needed mainly for _source and one-off decoding)
     index::STRUCTS.cap.store(memory.limit * 45 / 100, Ordering::Relaxed);
@@ -1189,12 +1211,21 @@ mod node_lock_tests {
         let dir = std::env::temp_dir().join(format!("ryntar-node-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let st = rdb_format::storage::LocalFs::new(&dir).unwrap();
-        let first = lock_data_dir(&st, &dir).unwrap();
+        let first = lock_data_dir(&st, &dir, None).unwrap();
+        // (only another server is one that uses it)
+        std::fs::create_dir_all(dir.join("no/node.lock")).unwrap();
+        let other = rdb_format::storage::LocalFs::new(dir.join("no")).unwrap();
+        let e = lock_data_dir(&other, &dir, None).map(|_| ()).unwrap_err();
+        assert!(!e.to_string().contains("another ryntar-server"), "{e}");
+        // (a signal to stop ends the wait)
+        let stop = AtomicBool::new(true);
+        let e = lock_data_dir(&st, &dir, Some(&stop)).map(|_| ()).unwrap_err();
+        assert!(e.to_string().contains("stopped while it waited"), "{e}");
         let (tx, rx) = rdb_common::sync::mpsc::channel();
         let d = dir.clone();
         let t = rdb_common::thread::spawn(move || {
             let st = rdb_format::storage::LocalFs::new(&d).unwrap();
-            let l = lock_data_dir(&st, &d);
+            let l = lock_data_dir(&st, &d, None);
             tx.send(()).unwrap();
             l.map(|_| ())
         });

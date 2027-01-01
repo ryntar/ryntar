@@ -32,6 +32,7 @@
 //! On systems without `/proc` nothing is measured, only the sizes apply.
 use crate::error::{EsError, EsResult};
 use rdb_common::sync::{Condvar, Mutex, RwLock};
+use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -439,8 +440,9 @@ pub fn end_requests() {
         let e = with_stop(false, || {
             let refused = REFUSED.replace(false);
             if !refused {
-                // (the process ends: say where)
-                eprintln!(
+                // (the process ends: say where, and do not panic where nobody reads it)
+                let _ = writeln!(
+                    std::io::stderr(),
                     "{} bytes in use of {}, within a part of a request that cannot be ended{}{}\n{}",
                     GOV.used(),
                     GOV.ceiling(),

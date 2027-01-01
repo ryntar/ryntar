@@ -14,7 +14,7 @@ const STAYS: &[(&str, &str)] = &[
     ("crates/rdb-common/tests/names.rs", ""),
 ];
 
-fn read(dir: &Path, root: &Path, found: &mut Vec<String>) {
+fn read(dir: &Path, root: &Path, adrs: &[String], found: &mut Vec<String>) {
     for e in std::fs::read_dir(dir).expect("a directory").flatten() {
         let p = e.path();
         let name = p
@@ -25,7 +25,7 @@ fn read(dir: &Path, root: &Path, found: &mut Vec<String>) {
         if p.is_dir() {
             let skipped = ["target", "vendor", ".git", "corpus", "data", "testdata", "node_modules"];
             if !skipped.iter().any(|s| e.file_name() == *s) {
-                read(&p, root, found);
+                read(&p, root, adrs, found);
             }
             continue;
         }
@@ -39,6 +39,12 @@ fn read(dir: &Path, root: &Path, found: &mut Vec<String>) {
                 let hex = |c: Option<char>| c.is_some_and(|c| c.is_ascii_hexdigit());
                 !hex(low[..i].chars().next_back()) && !hex(low[i + 3..].chars().next())
             });
+            for (i, _) in line.match_indices("ADR-") {
+                let number: String = line[i + 4..].chars().take_while(char::is_ascii_digit).collect();
+                if number.len() == 4 && !adrs.contains(&number) {
+                    found.push(format!("{name}:{}: there is no ADR-{number}", n + 1));
+                }
+            }
             let known = STAYS.iter().any(|(f, what)| *f == name && line.contains(what));
             if (old || low.contains("coredb")) && !known {
                 found.push(format!("{name}:{}: {}", n + 1, line.trim()));
@@ -48,12 +54,17 @@ fn read(dir: &Path, root: &Path, found: &mut Vec<String>) {
 }
 
 #[test]
-fn the_working_name_is_gone() {
+fn the_working_name_is_gone_and_every_decision_named_is_there() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
         .expect("the repository");
     let mut found = Vec::new();
-    read(&root, &root, &mut found);
+    let adrs = std::fs::read_dir(root.join("docs/adr")).expect("the decisions");
+    let adrs: Vec<String> = adrs
+        .flatten()
+        .filter_map(|e| Some(e.file_name().to_str()?.get(..4)?.to_string()))
+        .collect();
+    read(&root, &root, &adrs, &mut found);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

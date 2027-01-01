@@ -1,5 +1,8 @@
 # ADR-0033: multi-valued fields
 
+**Status (2027-01-01): accepted; "Not covered" is out of date.** Arrays of `geo_point` are ADR-0037, `nested` objects
+ADR-0035, and every sort `mode` is taken (docs/compatibility.md).
+
 ## Context
 
 Elasticsearch accepts an array wherever a field takes a value, and an array of objects is flattened into its

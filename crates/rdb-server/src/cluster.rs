@@ -1,4 +1,4 @@
-//! Cluster mode (ADR-0023..0025): metadata via Raft, shard copy placement, segment replication
+//! Cluster mode (ADR-0014, ADR-0032): metadata via Raft, shard copy placement, segment replication
 //! through the object store, operation journal on replicas, distributed search with retry on another copy.
 use crate::api::Server;
 use crate::btree::BTreeMap;
@@ -18,6 +18,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------------ cluster state
+
+/// How long a node that only coordinated may be dead before it is taken out of the cluster.
+const GONE: Duration = Duration::from_secs(3600);
+
+/// The nodes that are dead for [`GONE`] and had no data and no vote: nothing of the cluster is on them, and one of a
+/// Deployment never comes back under its name. (One that does come back joins again.)
+fn gone_for_good<'a>(s: &CState, dead: &'a HashMap<String, Instant>, now: Instant) -> Vec<&'a str> {
+    let long = dead
+        .iter()
+        .filter(|(_, since)| now.saturating_duration_since(**since) >= GONE);
+    let of_none = |id: &&str| s.nodes.get(*id).is_some_and(|n| !n.alive && !n.data && !n.master);
+    long.map(|(id, _)| id.as_str()).filter(of_none).collect()
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NodeInfo {
@@ -2423,11 +2436,14 @@ impl Node {
 
     fn leader_loop(self: Arc<Self>) {
         let mut misses: HashMap<String, u32> = HashMap::new();
+        // those that are dead, and since when this leader knows
+        let mut dead: HashMap<String, Instant> = HashMap::new();
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
             let Some(r) = &self.raft else { return };
             let Some(_led) = r.lead() else {
                 misses.clear();
+                dead.clear();
                 continue;
             };
             let s = self.sm.get();
@@ -2467,6 +2483,14 @@ impl Node {
                 }
             }
             let s = self.sm.get();
+            dead.retain(|id, _| s.nodes.get(id).is_some_and(|n| !n.alive));
+            for (id, _) in s.nodes.iter().filter(|(_, n)| !n.alive) {
+                dead.entry(id.clone()).or_insert_with(Instant::now);
+            }
+            for id in gone_for_good(&s, &dead, Instant::now()) {
+                rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "a node that coordinated only is gone for long: it is removed"; node = id);
+                let _ = self.propose(json!({"op": "node_remove", "name": id}));
+            }
             for (name, uuid, shard, old, routing) in allocate(&s) {
                 rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Info, "routing change";
                     index = name.as_str(), shard = shard as u64,
@@ -9609,6 +9633,32 @@ mod tests {
             }),
         );
         s
+    }
+
+    #[test]
+    fn a_coordinator_that_is_gone_for_long_is_taken_out() {
+        let mut s = state_with_shard();
+        let mut of = |name: &str, data: bool, master: bool, alive: bool| {
+            let info = NodeInfo {
+                data,
+                master,
+                alive,
+                ..s.nodes["a"].clone()
+            };
+            s.nodes.insert(name.into(), info);
+        };
+        of("gone", false, false, false);
+        of("there", false, false, true);
+        of("data", true, false, false);
+        of("master", false, true, false);
+        let since = Instant::now();
+        let dead: HashMap<String, Instant> = ["gone", "there", "data", "master", "unknown"]
+            .map(|n| (n.to_string(), since))
+            .into();
+        assert!(gone_for_good(&s, &dead, since + GONE / 2).is_empty());
+        assert_eq!(gone_for_good(&s, &dead, since + GONE), ["gone"]);
+        apply_cmd(&mut s, &json!({"op": "node_remove", "name": "gone"}));
+        assert!(gone_for_good(&s, &dead, since + GONE).is_empty());
     }
 
     fn apply_all(s: &mut CState) {

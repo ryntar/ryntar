@@ -635,7 +635,7 @@ different shard layout.
 
 Sums (`sum`, `avg`, `stats`, `extended_stats`, `weighted_avg`, `t_test`, `rate`, `geo_centroid`) are added as
 Elasticsearch adds them: one compensated sum per shard over its rows in order, then the plain results of the
-shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores, and
+shards in the order Elasticsearch reduces them. The last digit can still differ when the rows lie differently in the two stores (that of the value of a `t_test`, which comes out of series, anywhere), and
 where Elasticsearch searches a shard in several slices at once (two or more large segments, more than 50,000
 rows to a slice): it then reduces the slices first, which rounds once more and lists sibling aggregations in
 the order of a Java hash map. The slices depend on the merges, the processors and the load of the node, so
@@ -726,7 +726,8 @@ The language of the reference as a whole, in every context of a search (`script`
   references, ternaries, `?:`, `?.`;
 * the classes and methods each context allows (`painless/allow.txt`, taken from
   `GET _scripts/painless/_context`), streams, `String.format`, `StringBuilder`, `java.time`, `BigDecimal`, and
-  `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes;
+  `InternalSqlScriptUtils` / `InternalQlScriptUtils` that `_sql/translate` writes; those that compile and are not there
+  are listed below;
 * regular expressions (`=~`, `==~`, `/re/`, `Pattern`, `Matcher`) with the reference's `script.painless.regex.limit-factor`
   of 6; the work of a match is bounded too;
 * `HashMap` / `HashSet` in the order of Java; `position` and `script_stack` of an error.
@@ -741,7 +742,7 @@ About 1,300 scripts and 1,100 requests were compared (`testdata/es_recorded_pain
 reference gives their binary form); a lone half of a surrogate pair becomes U+FFFD where a string is cut there; the order
 in which a comparator is asked; lists that are views or cannot be changed in Java are copies here
 (`subList`, `Collections.unmodifiableList`); a stream is at most 500 steps long; `Spliterator`, `Calendar`,
-`Collator` and the rarer calendars of `java.time.chrono` are not there; the texts of some parse errors; and the frames of Java in a
+`Collator` and the rarer calendars of `java.time.chrono` are not there (see "Methods that are not there"); the texts of some parse errors; and the frames of Java in a
 `script_stack`. Also: a stored script without `lang` is accepted (the reference refuses it), as is
 `script` in an ordinary field of them, without a warning; a `BigDecimal` beyond the range of a double is
 `null` in the answer; and `too_many_buckets` that is found when the parts of an answer are put together is not wrapped in
@@ -750,6 +751,20 @@ another error.
 `"lang": "expression"` is one expression over numbers, where `doc['f']` is the value itself, a document without a value gives
 0, a condition counts as 1 or 0, and the functions are bare: `abs`, `ceil`, `exp`, `floor`, `ln`, `log10`, `max`, `min`, `pow`, `sqrt`; other
 functions of the expression language are refused.
+
+### Methods that are not there
+
+The list of what a script may call is that of Elasticsearch, so these compile; a script that gets to one of them ends
+with `not supported by this server: [class.method] in a script`:
+
+* `Matcher`: `hitEnd`, `requireEnd`, `usePattern`, `useAnchoringBounds`, `useTransparentBounds` and the questions about them;
+* `DecimalFormat` and `NumberFormat`: what changes one that was made or asks for its parts (`applyPattern`, `set…`, `get…`,
+  `is…`), and `NumberFormat.getCurrencyInstance`; the pattern given to `new DecimalFormat(…)` is followed;
+* `SimpleDateFormat` and `DateFormat`: `applyPattern`, `setLenient`, `setTimeZone`, `setCalendar` and the other `set…`;
+* `Base64`: `getMimeEncoder(int, byte[])`, and `encode` / `decode` into an array that is given;
+* whole classes: `Calendar`, `TimeZone`, `Collator`, `BreakIterator`, `Normalizer`, `Bidi`, `Currency`, `AttributedString`,
+  `ByteBuffer` beyond what the reference's own scripts use, `Spliterator`, `java.time.zone` and `java.time.chrono` beyond
+  the ISO calendar.
 
 ## Inference and `semantic_text`
 
@@ -819,6 +834,18 @@ configurations (88 agree; the rest are the processors listed below and the type 
 through indexing with every way of naming a pipeline. The newer processors have their own cases in
 `scripts/compat/ingest-*.txt`, all matching Elasticsearch 9.5.7. Date math index names (`<logs-{now/d}>`)
 resolve in request paths, bulk actions and the `_index` a pipeline sets.
+
+`grok` has the library Elasticsearch uses by default (without ECS), and the expressions of the `regex` crate, which takes
+time in proportion to the text whatever the pattern. So these differ:
+
+* look-around (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`), atomic groups (`(?>…)`), possessive quantifiers and references to
+  groups (`\1`) in a pattern are refused when the pipeline is put;
+* the library has the single patterns, not those of whole log lines (`COMMONAPACHELOG`, `COMBINEDAPACHELOG`,
+  `HTTPD_*`, `SYSLOGBASE`, those of Java, Redis, MongoDB, HAProxy, BIND, AWS, Cisco …), nor `BASE16FLOAT`: a pipeline that
+  names one is refused with `Unable to find pattern`. Put them into `pattern_definitions`, without look-around;
+* `IPV4`, `BASE10NUM` and with them `IP` and `NUMBER` do not ask what stands beside them: `%{IP:ip}` finds `234.5.6.7` in
+  `1234.5.6.7`, where Elasticsearch finds nothing, and after `%{GREEDYDATA}` a number is its last digit. A `\b` in front of
+  the pattern, or the text that is to be there, makes both answer alike. `redact` has the same patterns.
 
 As in Elasticsearch, `{{field}}` escapes the value for JSON; `{{{field}}}` or a `media_type` of `text/plain` does not.
 `html_strip` is a port of Lucene's `HTMLStripCharFilter`, `dissect` of Elasticsearch's parser. `date` reads names of

@@ -23,7 +23,7 @@ At most four programs run at once; a fifth call gets an error result and can be 
 
 With users configured, `/_mcp` needs credentials (Basic or API key, as every request). Every operation of a
 program runs with the caller's permissions: roles on some indices apply, a reader cannot write, Redis
-commands need the roles they need on `/_kv/_command`. The program itself has no file, network, process or clock
+commands need the roles they need on `/_kv/_command`. The program itself has no file, network or process
 access: QuickJS without its OS library, only the functions below.
 
 ## The program

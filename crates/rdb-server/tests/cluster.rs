@@ -146,7 +146,9 @@ impl Cluster {
             .append(true)
             .open(dir.join(format!("n{i}.log")))
             .expect("log");
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ryntar-server"));
+        // (another build of the same version may be tried: the one that is published, release.yml)
+        let program = std::env::var_os("RYNTAR_TEST_PROGRAM");
+        let mut cmd = Command::new(program.unwrap_or_else(|| env!("CARGO_BIN_EXE_ryntar-server").into()));
         if let Some(p) = kv.get(i) {
             cmd.args(["--kv-addr", &format!("127.0.0.1:{p}")]);
             if !self.kv_args.iter().any(|a| a == "--kv-appendfsync") {

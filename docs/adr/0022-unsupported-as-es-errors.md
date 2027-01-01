@@ -1,5 +1,8 @@
 # ADR-0022. Unsupported features fail with an ES-format error, not silently
 
+**Status (2027-01-01): the decision is valid, its examples are not.** Aliases with filters, arrays (ADR-0033) and time
+zones are supported since; what is not is in docs/compatibility.md.
+
 **Decision.** Any unsupported feature (query type, aggregation, parameter, painless construct,
 `calendar_interval` with a non-UTC time zone, filtered aliases, arrays in doc-valued fields) returns
 HTTP 400 `{"error":{"root_cause":[...],"type":"illegal_argument_exception","reason":"not supported by this server: ..."},"status":400}`.

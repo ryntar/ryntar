@@ -2,27 +2,41 @@
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/docker/Dockerfile.alpine -t ryntar/ryntar:latest .
 # The binary is cross-compiled on the build machine with cargo-zigbuild (no QEMU emulation),
 # so a multi-arch build costs about the same as a native one.
-ARG ALPINE_VERSION=3.24
-
-FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine${ALPINE_VERSION} AS build
+# The images are named with their digests, so that a release is built from what was tried. Renew them with the versions:
+#   docker buildx imagetools inspect alpine:3.24 --format '{{.Manifest.Digest}}'
+# (zig comes from the packages of this Alpine, which are signed: Alpine keeps the last build of a version only, so a
+# number here would stop the build on the day of the next one)
+FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
 RUN apk add --no-cache musl-dev zig && \
+    rustup component add llvm-tools && \
     rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo install cargo-zigbuild --version 0.25.1 --locked
+# (the names of the functions are taken out below, into a file of their own)
 ENV RYNTAR_REQUIRE_REFUSAL=1 \
     CARGO_PROFILE_RELEASE_DEBUG=false \
-    CARGO_PROFILE_RELEASE_STRIP=symbols \
+    CARGO_PROFILE_RELEASE_STRIP=none \
     CARGO_BUILD_JOBS=4
 WORKDIR /src
 COPY . .
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=ryntar-target-alpine-${TARGETARCH} \
-    T=$([ "$TARGETARCH" = "amd64" ] && echo x86_64-unknown-linux-musl || echo aarch64-unknown-linux-musl) && \
+    case "$TARGETARCH" in \
+      amd64) T=x86_64-unknown-linux-musl ;; \
+      arm64) T=aarch64-unknown-linux-musl ;; \
+      *) echo "no build for the architecture '$TARGETARCH': amd64 and arm64 only" >&2; exit 1 ;; \
+    esac && \
     cargo zigbuild --release --locked -p rdb-server --target $T && \
-    cp target/$T/release/ryntar-server /ryntar-server
+    OBJCOPY=$(find "$(rustc --print sysroot)" -name llvm-objcopy) && \
+    "$OBJCOPY" --only-keep-debug target/$T/release/ryntar-server /ryntar-server.debug && \
+    "$OBJCOPY" --strip-all --add-gnu-debuglink=/ryntar-server.debug target/$T/release/ryntar-server /ryntar-server
 
-FROM alpine:${ALPINE_VERSION}
+# The names of the functions, for a stack of addresses from a server: `--target symbols` (a file of each release)
+FROM scratch AS symbols
+COPY --from=build /ryntar-server.debug /
+
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN apk add --no-cache tini && \
     addgroup -S -g 65532 ryntar && adduser -S -D -H -u 65532 -G ryntar ryntar && \
     mkdir /data && chown ryntar:ryntar /data
@@ -31,9 +45,15 @@ COPY LICENSE NOTICE THIRD-PARTY.md THIRD-PARTY-CRATES.md /usr/share/licenses/ryn
 USER 65532:65532
 VOLUME /data
 EXPOSE 9200
-# (a server with TLS answers on https only. With another port or with client certificates give `docker run` its own
-# --health-cmd, or --no-healthcheck)
+# (variables, not arguments: what is given to `docker run` is added to them, and a variable or an option of the same name
+# takes their place)
+ENV RYNTAR_HTTP_ADDR=0.0.0.0:9200 \
+    RYNTAR_DATA_DIR=/data
+# (a server with TLS answers on https only, and http on its port would count as a handshake that failed: with
+# RYNTAR_TLS_CERT only https is asked. With the port given as an option, or with client certificates, give `docker run`
+# its own --health-cmd, or --no-healthcheck)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s \
-    CMD wget -Y off -q -O /dev/null http://127.0.0.1:9200/_health/live || wget -Y off -q -O /dev/null --no-check-certificate https://127.0.0.1:9200/_health/live
+    CMD at="127.0.0.1:${RYNTAR_HTTP_ADDR##*:}/_health/live"; \
+        { [ -z "$RYNTAR_TLS_CERT" ] && wget -Y off -q -O /dev/null "http://$at"; } || \
+        wget -Y off -q -O /dev/null --no-check-certificate "https://$at"
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ryntar-server"]
-CMD ["--http-addr", "0.0.0.0:9200", "--data-dir", "/data"]

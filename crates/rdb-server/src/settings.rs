@@ -4,6 +4,7 @@ use crate::auth::{self, Credential, Role};
 use crate::http::Limits;
 use crate::inference::OPENAI;
 use rdb_common::config::{parse_cli, parse_size};
+use rdb_common::sync::Arc;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -77,6 +78,9 @@ pub struct Config {
     /// [`crate::read_file`] when its first argument is [`crate::READ_FILE`]. Each file is then read by a process of its
     /// own, with a limit of memory and time. Default: none, files are read in this process.
     pub read_files_with: Option<PathBuf>,
+    /// The start waits up to five minutes for a data directory that another process still has; once this is true, it ends
+    /// with an error instead. Default: none.
+    pub stop_waiting: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Block cache in bytes; at most 15% of the memory limit is used. Default: 40% of the memory limit.
     pub block_cache_size: Option<usize>,
     /// Memory for what running searches hold, in bytes. Default: 40% of the memory limit.
@@ -221,6 +225,7 @@ impl Default for Config {
             memory_limit: None,
             release_memory: None,
             read_files_with: None,
+            stop_waiting: None,
             block_cache_size: None,
             query_memory: None,
             ingest_memory: None,
@@ -423,8 +428,11 @@ fn check_names(args: &[String]) -> Result<(), String> {
             match args.get(i) {
                 // (`--mcp` alone turns it on)
                 next if name == "mcp" && next.is_none_or(|v| v.starts_with("--")) => {}
-                None => return Err(format!("option --{name} requires a value")),
-                Some(_) => i += 1,
+                // (the next option is none: a server would start with a directory or a password of its name)
+                next if next.is_none_or(|v| v.starts_with("--")) => {
+                    return Err(format!("option --{name} requires a value"));
+                }
+                _ => i += 1,
             }
         }
     }
@@ -719,6 +727,7 @@ impl Config {
             memory_limit: Some(core.memory_limit),
             release_memory: None,
             read_files_with: None,
+            stop_waiting: None,
             block_cache_size: Some(core.block_cache_size),
             query_memory: Some(core.query_memory),
             ingest_memory: Some(core.ingest_memory),
@@ -978,6 +987,7 @@ mod tests {
             (&["--auth-fle=/x"], "unknown option --auth-fle"),
             (&["0.0.0.0:9200"], "unexpected argument"),
             (&["--node-name"], "requires a value"),
+            (&["--data-dir", "--auth-file=x"], "requires a value"),
         ] {
             assert!(
                 matches!(Config::from_args(&args(wrong)), Err(Error::Config(m)) if m.contains(says)),
@@ -1004,5 +1014,41 @@ mod tests {
         for half in ["--tls-cert=/c.pem", "--tls-key=/k.pem", "--tls-client-ca=/a.pem"] {
             assert!(Config::from_args(&args(&[half])).is_err());
         }
+    }
+
+    /// A flag the server does not know stops it, and a variable it does not know does nothing.
+    #[test]
+    fn the_chart_and_the_images_set_what_the_server_knows() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/");
+        let mut seen = 0;
+        for file in [
+            "helm/ryntar/templates/_helpers.tpl",
+            "helm/ryntar/templates/master.yaml",
+            "helm/ryntar/templates/data.yaml",
+            "helm/ryntar/values.yaml",
+            "docker/Dockerfile.alpine",
+            "docker/Dockerfile",
+        ] {
+            let text = std::fs::read_to_string(format!("{root}{file}")).unwrap();
+            let word = |s: &str, more: char| -> String {
+                let of = |c: &char| c.is_ascii_alphanumeric() || *c == more;
+                s.chars().take_while(of).collect()
+            };
+            for (i, _) in text.match_indices("\"--") {
+                let name = word(&text[i + 3..], '-');
+                let known = FLAGS.iter().any(|f| f.0 == name) || is_common(&name.replace('-', "_"));
+                // (the entry point of the image: `tini --`)
+                assert!(known || name.is_empty(), "{file}: --{name}");
+                seen += 1;
+            }
+            for (i, _) in text.match_indices("RYNTAR_") {
+                let name = word(&text[i..], '_');
+                // (read by the build: see build.rs)
+                let of_build = name == "RYNTAR_REQUIRE_REFUSAL";
+                assert!(of_build || !is_unknown_variable(&name), "{file}: {name}");
+                seen += 1;
+            }
+        }
+        assert!(seen > 50, "{seen}");
     }
 }

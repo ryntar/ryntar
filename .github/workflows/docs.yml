@@ -1,0 +1,22 @@
+name: docs
+# Changes of texts alone, which ci.yml leaves out: the tests that read them.
+on:
+  push:
+    branches: [develop]
+    paths: ["docs/**", "**/*.md"]
+  pull_request:
+    paths: ["docs/**", "**/*.md"]
+
+permissions:
+  contents: read
+
+jobs:
+  texts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo test --locked -p rdb-common --test names

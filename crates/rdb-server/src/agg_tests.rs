@@ -890,7 +890,13 @@ fn scripts_answer_as_elasticsearch_did() {
             200 => r["aggregations"].clone(),
             _ => said(&r["error"]),
         };
-        if json!(status) != case[1] || r != case[2] {
+        // (the chance of a `t_test` comes out of two series, and its last digit out of the order of their steps)
+        let p = |r: &J| r.pointer("/r/value").and_then(|v| v.as_f64());
+        let near = match (p(&r), p(&case[2])) {
+            (Some(a), Some(b)) if case[0].as_str().unwrap().contains("t_test") => (a - b).abs() <= b.abs() * 1e-14,
+            _ => r == case[2],
+        };
+        if json!(status) != case[1] || !near {
             wrong.push(format!("{}\n  ES {} {}\n  is {status} {r}", case[0], case[1], case[2]));
         }
     }
@@ -947,6 +953,93 @@ fn painless_answers_as_elasticsearch_did() {
         }
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What of the allowed methods is not there ends with an error that names it, and docs/compatibility.md names it too.
+#[test]
+fn methods_that_are_not_there_are_named() {
+    let s = crate::oracle::server();
+    let docs = include_str!("../../../docs/compatibility.md");
+    let begin = docs.find("## Painless").unwrap();
+    let docs = &docs[begin..begin + docs[begin + 5..].find("\n## ").unwrap()];
+    let m = "Matcher m = /a/.matcher('a');";
+    let f = "DecimalFormat f = new DecimalFormat('0.0');";
+    let d = "SimpleDateFormat f = new SimpleDateFormat('yyyy');";
+    for (script, class, method) in [
+        (format!("{m} return m.hitEnd()"), "Matcher", "hitEnd"),
+        (format!("{m} return m.requireEnd()"), "Matcher", "requireEnd"),
+        (format!("{m} return m.usePattern(/b/)"), "Matcher", "usePattern"),
+        (
+            format!("{m} return m.useAnchoringBounds(true)"),
+            "Matcher",
+            "useAnchoringBounds",
+        ),
+        (
+            format!("{m} return m.useTransparentBounds(true)"),
+            "Matcher",
+            "useTransparentBounds",
+        ),
+        (
+            format!("{f} f.applyPattern('0'); return 1"),
+            "DecimalFormat",
+            "applyPattern",
+        ),
+        (
+            format!("{f} return f.getMultiplier()"),
+            "DecimalFormat",
+            "getMultiplier",
+        ),
+        (
+            format!("{f} f.setMaximumFractionDigits(1); return 1"),
+            "NumberFormat",
+            "setMaximumFractionDigits",
+        ),
+        (
+            "return NumberFormat.getCurrencyInstance().format(1)".into(),
+            "NumberFormat",
+            "getCurrencyInstance",
+        ),
+        (
+            format!("{d} f.applyPattern('MM'); return 1"),
+            "SimpleDateFormat",
+            "applyPattern",
+        ),
+        (format!("{d} f.setLenient(false); return 1"), "DateFormat", "setLenient"),
+        (
+            format!("{d} f.setTimeZone(null); return 1"),
+            "DateFormat",
+            "setTimeZone",
+        ),
+        ("return TimeZone.getTimeZone('UTC')".into(), "TimeZone", "getTimeZone"),
+        (
+            "return Base64.getMimeEncoder(4, new byte[1])".into(),
+            "Base64",
+            "getMimeEncoder",
+        ),
+        ("return Calendar.getInstance()".into(), "Calendar", "getInstance"),
+        ("return Collator.getInstance()".into(), "Collator", "getInstance"),
+        (
+            "return Normalizer.normalize('a', Normalizer.Form.NFC)".into(),
+            "Normalizer",
+            "NFC",
+        ),
+        (
+            "return BreakIterator.getWordInstance()".into(),
+            "BreakIterator",
+            "getWordInstance",
+        ),
+        ("return Currency.getInstance('EUR')".into(), "Currency", "getInstance"),
+    ] {
+        let body = json!({"script": {"source": script}});
+        let (status, r) = call(&s, "POST /_scripts/painless/_execute", &body.to_string());
+        let said = r.to_string();
+        assert!(
+            status == 400 && said.contains("not supported by this server"),
+            "{script}: {status} {said}"
+        );
+        assert!(said.contains(&format!("{method}] in a script")), "{script}: {said}");
+        assert!(docs.contains(class), "docs/compatibility.md: {class}");
+    }
 }
 
 /// What would go on for ever, or take all memory or stack, ends with an error soon, and the server goes on.

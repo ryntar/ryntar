@@ -1627,6 +1627,10 @@ impl Server {
         if let Some(b) = crate::obs::disk_used() {
             g.push(("disk_used_bytes", vec![], b as f64));
         }
+        if let Some((all, free)) = crate::obs::disk_space() {
+            g.push(("disk_size_bytes", vec![], all as f64));
+            g.push(("disk_free_bytes", vec![], free as f64));
+        }
         if let Some(n) = self.node.get() {
             g.extend(n.metric_gauges());
         }

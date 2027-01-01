@@ -1,13 +1,14 @@
 name: ci
-# A push to develop and a pull request: format, clippy and all tests on x86-64 (`lint`, `test`). Once a week, or by hand
-# (Actions tab or `gh workflow run ci`): the rest as well. A merge into main is a release and runs its own tests
-# (release.yml).
+# A push to develop and a pull request: format, clippy, all tests on x86-64 (`lint`, `test`) and what is in deploy/. Once a
+# week on develop, the default branch, or by hand (Actions tab or `gh workflow run ci`): the rest as well. A merge into
+# main is a release and runs its own tests (release.yml); what runs weekly only is to be green before it.
+# Texts alone have a workflow of their own (docs.yml), but for the lists of licences, which tests of the server read.
 on:
   push:
     branches: [develop]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths: ["**", "!docs/**", "!**/*.md", "THIRD-PARTY*.md"]
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths: ["**", "!docs/**", "!**/*.md", "THIRD-PARTY*.md"]
   schedule:
     - cron: "17 2 * * 0"
   workflow_dispatch:
@@ -34,6 +35,7 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -59,6 +61,7 @@ jobs:
             args: --workspace --exclude rdb-server
     name: test (${{ matrix.part }})
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -71,6 +74,13 @@ jobs:
       - if: matrix.part == 'server'
         run: cargo test --locked -j 1 -p rdb-server --doc
 
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: scripts/check_deploy.sh
+
   check:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     strategy:
@@ -79,6 +89,7 @@ jobs:
         os: [ubuntu-latest, macos-latest] # x86-64 (AVX2 SIMD branch, cgroup, affinity) and ARM64 (Apple Silicon)
         profile: [dev, release]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -86,17 +97,17 @@ jobs:
           toolchain: 1.100.0
           components: clippy
       - if: matrix.profile == 'dev'
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # one compiler at a time on macOS: the server crate is built as a library, as its test harness and into several
       # programs, at gigabytes of memory each, and the runner has 7 GB. Without the link-time optimization of a release,
       # which takes an hour for all of them: the program that is shipped is built and tried by release.yml
       - if: matrix.profile == 'dev'
-        run: cargo test --workspace --no-fail-fast -- --skip no_request_ends
+        run: cargo test --locked --workspace --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-latest' && 1 || 2 }}
           CARGO_PROFILE_DEV_DEBUG: 0
       - if: matrix.profile == 'release'
-        run: cargo test --workspace --release --no-fail-fast -- --skip no_request_ends
+        run: cargo test --locked --workspace --release --no-fail-fast -- --skip no_request_ends
         env:
           CARGO_BUILD_JOBS: ${{ matrix.os == 'macos-latest' && 1 || 2 }}
           CARGO_PROFILE_RELEASE_LTO: "off"
@@ -110,6 +121,7 @@ jobs:
   miri:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -120,13 +132,15 @@ jobs:
         with:
           toolchain: nightly-2026-12-15
           components: miri, rust-src
-      # all unsafe code reachable by the interpreter; miri does not run tests that call external functions (zstd, sysctl, mmap)
+      # the unsafe code of these three crates; miri does not run tests that call external functions (zstd, sysctl, mmap), and
+      # the rest of the unsafe code (rdb-kv, rdb-server) is not run under it
       # the script exits non-zero if any step fails to build or any test fails (UB included)
       - run: scripts/sanitizers.sh miri-${{ matrix.crate }}
 
   sanitizers:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -137,12 +151,14 @@ jobs:
         with:
           toolchain: nightly-2026-12-15
           components: rust-src
-      # AddressSanitizer (+LeakSanitizer on Linux) and ThreadSanitizer on all tests, including soak and stress
+      # AddressSanitizer (+LeakSanitizer on Linux) and ThreadSanitizer on the tests of all crates but rdb-server, including
+      # soak and stress (scripts/sanitizers.sh says why not that one)
       - run: scripts/sanitizers.sh ${{ matrix.san }}
 
   fuzz-smoke:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -151,6 +167,7 @@ jobs:
       - run: cargo install cargo-fuzz --version 0.13.2 --locked
       - run: |
           cd fuzz
+          cargo metadata --locked --format-version 1 > /dev/null # (cargo-fuzz would bring a stale Cargo.lock up to date)
           for t in segment_read block_decode codec_decode expr_eval; do
             cargo fuzz run $t -- -max_total_time=90
           done
@@ -158,13 +175,14 @@ jobs:
   soak:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
       # long loop of load → queries → deletes → merges: memory, files and descriptors reach a plateau
-      - run: cargo test --release -p rdb-engine --test stability
+      - run: cargo test --locked --release -p rdb-engine --test stability
         env:
           RDB_SOAK_CYCLES: 3000
           RDB_STRESS_ROUNDS: 200
@@ -173,12 +191,13 @@ jobs:
     # Random requests answered by two executors and compared: other seeds each time, printed for a repetition
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.0
-      - run: cargo test --release -p rdb-server --lib oracle_ -- --ignored --nocapture --test-threads 1
+      - run: cargo test --locked --release -p rdb-server --lib oracle_ -- --ignored --nocapture --test-threads 1
         env:
           CARGO_BUILD_JOBS: 1
 
@@ -186,6 +205,7 @@ jobs:
     # Known advisories of the dependencies
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -194,6 +214,9 @@ jobs:
       - run: cargo install cargo-audit --version 0.23.0 --locked
       - run: cargo audit
       - run: cargo audit -f fuzz/Cargo.lock
+      # (the C code of vendor/, which cargo audit does not know)
+      - if: always()
+        run: scripts/vendored_advisories.py
 
   bench-regression:
     # Comparison with the base branch on the same runner: absolute numbers on shared machines are noisy,
@@ -201,6 +224,7 @@ jobs:
     # allowed.
     if: inputs.base != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -213,12 +237,12 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           git checkout --detach "$(git rev-parse --verify --end-of-options "origin/$BASE^{commit}" 2>/dev/null || git rev-parse --verify --end-of-options "$BASE^{commit}")"
-          cargo build --release --bin ryntar
+          cargo build --locked --release --bin ryntar
           cp target/release/ryntar /tmp/ryntar-base
       - name: head
         run: |
           git checkout ${{ github.sha }}
-          cargo build --release --bin ryntar
+          cargo build --locked --release --bin ryntar
           cp target/release/ryntar /tmp/ryntar-head
       - name: measure
         run: |

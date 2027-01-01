@@ -222,7 +222,8 @@ fn one(kind: &str, body: &mut J, out: &mut Computed) -> EsResult<()> {
                 let Some(part) = body.get_mut(key).filter(|p| p.is_object()) else {
                     continue;
                 };
-                both(kind, key, part)?;
+                // (found where the object ends)
+                both(kind, key, part).map_err(|e| e.at_end(&[kind, key]))?;
                 source(kind, part, Out::Double, all.as_ref(), false, false, out)?;
             }
             return Ok(());

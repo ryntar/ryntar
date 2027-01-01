@@ -1,5 +1,10 @@
 # ADR-0014. File-based replication; metadata consensus (Raft) — a design
 
+**Status (2027-01-01): superseded in part.** The server agrees on its metadata with a Raft of its own
+(`crates/rdb-server/src/raft.rs`, `cluster.rs`), with other log entries than the ones below; what an acknowledged write
+of a cluster is worth is ADR-0032. Still valid: only metadata goes through Raft, segments travel as files. The
+interfaces of `rdb-engine` below are of the engine alone.
+
 **Done.** A shard replica = a copy of its files. `replicate_shards`: read the source's published version,
 fetch the missing segments and deletion maps (into a temp file, check size and CRC32, rename), write the
 manifests, and as the last step atomically switch the replica's `CURRENT`. A break or corruption during transfer leaves the replica

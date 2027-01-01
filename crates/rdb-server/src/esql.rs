@@ -9,8 +9,8 @@
 //! Execution: the conditions of `WHERE` that a search can express are sent to the index as a filter that may match more
 //! documents than needed, and every condition is then evaluated on each row, so the result never depends on how much
 //! was pushed down. Documents are read in pages; `LIMIT` stops the read early, `STATS` aggregates as rows arrive and
-//! `SORT ... LIMIT n` keeps only the best `n` rows. Spatial values follow ES|QL: distances are Lucene's
-//! `haversinMeters` over the coordinates as doc values hold them (quantized to 32 bits), as are centroids and grid
+//! `SORT ... LIMIT n` keeps only the best `n` rows. Spatial values follow ES|QL: distances are those of `sloppy.rs`
+//! over the coordinates as doc values hold them (quantized to 32 bits), as are centroids and grid
 //! cells.
 
 use std::cell::Cell;

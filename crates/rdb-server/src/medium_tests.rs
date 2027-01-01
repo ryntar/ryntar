@@ -1608,6 +1608,38 @@ fn everything_of_others_is_named_with_its_licence() {
             assert!(known, "data/{file} is not in THIRD-PARTY.md");
         }
     }
+    // code after that of others says so at its top, and data that is not in `data/` is put in by name
+    for e in std::fs::read_dir(root.join("src")).unwrap() {
+        let path = e.unwrap().path();
+        let file = format!("src/{}", path.file_name().unwrap().to_str().unwrap());
+        if !file.ends_with(".rs") || named.contains(&file) {
+            continue;
+        }
+        let code = std::fs::read_to_string(&path).unwrap();
+        let top: Vec<&str> = code.lines().take_while(|l| l.starts_with("//!")).collect();
+        let top = top.join(" ").replace(" //! ", " ");
+        let after = [
+            "port of Lucene",
+            "orted from Apache Lucene",
+            "ported as they are",
+            "Lucene's `",
+            "Lucene stemmers",
+        ];
+        assert!(
+            !after.iter().any(|a| top.contains(a)),
+            "{file} is not in THIRD-PARTY.md"
+        );
+    }
+    for file in ["src/painless/allow.txt", "src/privileges.txt", "src/sloppy_cases.txt"] {
+        assert!(named.iter().any(|n| n == file), "{file} is not in THIRD-PARTY.md");
+    }
+    for words in [
+        "Center for Intelligent Information Retrieval",
+        "\"CLASSPATH\" EXCEPTION TO THE GPL",
+        "Rich Felker, et al.",
+    ] {
+        assert!(text.contains(words), "the text with {words:?} is not in THIRD-PARTY.md");
+    }
     let crates = read("THIRD-PARTY-CRATES.md");
     let lock = read("Cargo.lock");
     for p in lock.split("[[package]]").filter(|p| p.contains("source = ")) {
@@ -1617,6 +1649,26 @@ fn everything_of_others_is_named_with_its_licence() {
         let named = crates.contains(&format!("\n| {one} |")) || crates.contains(&format!("`{one}`"));
         assert!(named, "{one} is missing: run scripts/crate_licences.py");
     }
+    // the terms of a crate are in the file LICENSE, or its text is here
+    let with_text: std::collections::HashSet<&str> = crates
+        .lines()
+        .filter_map(|l| l.strip_prefix("## "))
+        .flat_map(|l| l.split(", "))
+        .collect();
+    let rows = crates
+        .lines()
+        .filter_map(|l| l.strip_prefix("| ")?.split_once(" | "))
+        .skip(1);
+    for (one, rest) in rows {
+        assert!(
+            rest.contains("Apache-2.0") || with_text.contains(one),
+            "{one} has no licence text"
+        );
+    }
+    assert!(
+        !crates.contains("GNU GENERAL PUBLIC LICENSE"),
+        "the licence of zstd that is not taken"
+    );
 }
 
 /// Values that Elasticsearch gave to the same requests.

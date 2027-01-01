@@ -40,7 +40,7 @@
   valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
 - name: RYNTAR_NODE_ID
   value: "$(POD_NAME)"
-# zone = Kubernetes node (analogous to host-level allocation awareness); set RYNTAR_ZONE for real zones
+# zone = Kubernetes node (analogous to host-level allocation awareness); real zones: extraEnv in values.yaml
 - name: RYNTAR_ZONE
   value: "$(NODE_NAME)"
 - name: RYNTAR_MASTERS
@@ -74,17 +74,55 @@
   value: /etc/ryntar/gcs/token
 {{- end }}
 {{- end -}}
+{{/* The variables of the chart, then those of extraEnv: a name of extraEnv takes the place of the chart's. */}}
+{{- define "ryntar.allEnv" -}}
+{{- $extra := .Values.extraEnv | default list -}}
+{{- $names := list -}}
+{{- range $extra }}{{ $names = append $names .name }}{{ end -}}
+{{- $all := list -}}
+{{- range fromYamlArray (include "ryntar.env" .) }}{{ if not (has .name $names) }}{{ $all = append $all . }}{{ end }}{{ end -}}
+{{- toYaml (concat $all $extra) -}}
+{{- end -}}
+{{/* Where the pods of a role run and what their images are pulled with: (list $ .Values.<role>) */}}
+{{- define "ryntar.placement" -}}
+{{- $root := index . 0 -}}
+{{- $role := index . 1 -}}
+{{- with $root.Values.imagePullSecrets }}
+imagePullSecrets: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with $role.nodeSelector }}
+nodeSelector: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with $role.tolerations }}
+tolerations: {{ toYaml . | nindent 2 }}
+{{- end }}
+{{- with $role.priorityClassName }}
+priorityClassName: {{ . }}
+{{- end }}
+{{- end -}}
+{{/* The claim of a volume: the values under `persistence` */}}
+{{- define "ryntar.claim" -}}
+accessModes: [ReadWriteOnce]
+resources: {requests: {storage: {{ .size }}}}
+{{- with .storageClassName }}
+storageClassName: {{ . | quote }}
+{{- end }}
+{{- end -}}
 {{- define "ryntar.probeScheme" -}}
 {{- if .Values.tls.existingSecret }}, scheme: HTTPS{{ end -}}
 {{- end -}}
 {{- define "ryntar.scrapeScheme" -}}
 {{- if .Values.tls.existingSecret }}https{{ else }}http{{ end -}}
 {{- end -}}
-{{- define "ryntar.probes" -}}
+{{/* A server whose data directory is still held by the one before it waits up to 300 s for it, before it listens */}}
+{{- define "ryntar.startupProbe" -}}
 startupProbe:
   httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
   periodSeconds: 2
-  failureThreshold: 60
+  failureThreshold: 180
+{{- end -}}
+{{- define "ryntar.probes" -}}
+{{ include "ryntar.startupProbe" . }}
 livenessProbe:
   httpGet: {path: /_health/live, port: http{{ include "ryntar.probeScheme" . }}}
   periodSeconds: 10
@@ -107,6 +145,9 @@ readinessProbe:
 {{- if .Values.storage.tokenSecret }}
 - {name: gcs-token, mountPath: /etc/ryntar/gcs, readOnly: true}
 {{- end }}
+{{- with .Values.extraVolumeMounts }}
+{{ toYaml . }}
+{{- end }}
 {{- end -}}
 {{- define "ryntar.authVolume" -}}
 {{- if .Values.auth.existingSecret }}
@@ -120,6 +161,9 @@ readinessProbe:
 {{- if .Values.storage.tokenSecret }}
 - name: gcs-token
   secret: {secretName: {{ .Values.storage.tokenSecret }}, defaultMode: 0440}
+{{- end }}
+{{- with .Values.extraVolumes }}
+{{ toYaml . }}
 {{- end }}
 {{- end -}}
 
