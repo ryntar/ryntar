@@ -44,7 +44,8 @@ run the cluster over an encrypted transport (service-mesh mTLS, WireGuard).
 
 Off by default. With a certificate the port speaks HTTPS only (HTTP/1.1 over TLS 1.2 or 1.3); there is no second
 plain port for it. The Redis port (`--kv-addr`, off by default) has no TLS: passwords and data go over it in clear, also
-between the nodes (see [kv.md](kv.md)). Its files in `<data dir>/kv` are for the user of the server alone (mode 600, the
+between the nodes (see [kv.md](kv.md)). Who signs in there needs the role `read` at least, and after ten wrong passwords the
+connection is closed. Its files in `<data dir>/kv` are for the user of the server alone (mode 600, the
 directory 700).
 
 | flag | variable | |

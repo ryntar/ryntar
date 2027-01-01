@@ -247,9 +247,13 @@ pub fn object(c: &mut Ctx, a: &[Bytes]) -> Reply {
             .collect(),
         );
     }
-    if a.len() != 3 || !matches!(sub.as_str(), "encoding" | "refcount" | "idletime" | "freq") {
+    let known = matches!(sub.as_str(), "encoding" | "refcount" | "idletime" | "freq");
+    if known && a.len() != 3 {
+        return super::wrong_args(&format!("object|{sub}"));
+    }
+    if !known {
         return Reply::err(format!(
-            "ERR unknown subcommand or wrong number of arguments for '{}'. Try OBJECT HELP.",
+            "ERR unknown subcommand '{}'. Try OBJECT HELP.",
             String::from_utf8_lossy(&a[1])
         ));
     }

@@ -3085,10 +3085,7 @@ impl Session {
             | "setinfo" | "unblock" | "reply" | "no-evict" | "no-touch" => {
                 Reply::err(format!("ERR wrong number of arguments for 'client|{sub}' command"))
             }
-            _ => Reply::err(format!(
-                "ERR unknown subcommand or wrong number of arguments for '{}'. Try CLIENT HELP.",
-                text(&a[1])
-            )),
+            _ => Reply::err(format!("ERR unknown subcommand '{}'. Try CLIENT HELP.", text(&a[1]))),
         }
     }
 }
@@ -4030,8 +4027,9 @@ fn admin_in(kv: &Arc<Kv>, a: &[Bytes], _client: bool) -> Option<Reply> {
                     "RESETSTAT",
                     "HELP",
                 ]),
+                "get" | "set" => cmd::wrong_args(&format!("config|{sub}")),
                 _ => Reply::err(format!(
-                    "ERR unknown subcommand or wrong number of arguments for '{}'. Try CONFIG HELP.",
+                    "ERR unknown subcommand '{}'. Try CONFIG HELP.",
                     a.get(1).map(|x| s(x)).unwrap_or_default()
                 )),
             }
