@@ -1353,6 +1353,7 @@ fn register_local(
                     .or_default()
                     .insert(p.target.clone(), m.clone());
             }
+            i.listed();
             cat.indices.insert(p.target.clone(), i);
         }
         srv.cat().check_aliases(&cat.aliases)?;

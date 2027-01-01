@@ -432,7 +432,10 @@ nothing for a broken pattern.
 one is refused. Without a default field a word is searched in every field it can be a value of; a pattern of some
 fields (`price*`) is an error for a value that one of them cannot hold, unless the query is `lenient`. A word the
 analyzer drops is no clause. A syntax error is 400 `query_shard_exception`. `analyze_wildcard`, `rewrite` and
-`fuzzy_rewrite` (a name there is) are taken and change nothing: the words of a pattern are lower-cased (text) or go through the
+`fuzzy_rewrite` (a name there is) are taken and change nothing. The same holds for `rewrite` of `prefix`, `wildcard`,
+`regexp`: every word that fits is looked for, where the `top_terms_N` ways of ES keep the best `N` words and find fewer
+documents, and the score is the constant one, where `scoring_boolean` and the `top_terms` ways count the words. A `fuzzy`
+query has the constant score with the `constant_score` ways, and its own with all others. In a `query_string` the words of a pattern are lower-cased (text) or go through the
 normalizer (keyword), they are not analyzed.
 
 `kql`: the language of Kibana's search box (`field:value`, `field:(a or b)`, ranges, `*`, `nested:{ .. }`, names with
@@ -451,6 +454,8 @@ error. Groups nest up to 256 levels.
   `percolator` field a query or an aggregation names has no hits, where ES reports its shards as failed. `parent_id` scores
   by the children alone (in ES the parent's own document counts as one of them). A `has_child`
   or `has_parent` whose inner query matches more than 10,000 documents is refused.
+* A stored query with a `more_like_this` of documents (`like` or `unlike` with an `_id`) is refused when it is
+  stored.
 * `percolate` reads the document as each index maps it. `boost` of the query has no effect, as in ES.
 
 Not supported — a "not supported" error: `field_masking_span`, `span_multi` over `fuzzy`, intervals `fuzzy`
@@ -484,7 +489,7 @@ deletes, after a force merge and after a restart (`scripts/bench_nested.py` meas
 * Mapping: `type: nested` with `properties`, `include_in_parent`, `include_in_root` (the fields are indexed
   with the enclosing object or the document too, level by level as in Elasticsearch), `dynamic` (`true`,
   `false`, `strict`), `enabled: false`; nested inside nested; a dynamic template may map an object as nested.
-  `index.mapping.nested_fields.limit` (50) and `index.mapping.nested_objects.limit` (10000) with the ES errors.
+  `index.mapping.nested_fields.limit` (100), `index.mapping.nested_parents.limit` (50) and `index.mapping.nested_objects.limit` (10000) with the ES errors.
   An object cannot become nested or the reverse, `include_in_parent` / `include_in_root` cannot change, and a
   `copy_to` may only go to the same nested object or to an enclosing level — refused as in ES.
 * Documents: an array of objects, a single object, `null` and empty arrays; `_source` is untouched. Updates,
@@ -1118,7 +1123,9 @@ multi-word synonym one by one when the phrase was searched as adjacent spans (`m
 Elasticsearch does. Only clauses that match the document are marked: the words of a `match` with `operator: and`, or
 of a `bool` inside `should` or `dis_max`, are left alone when the clause as a whole does not match; inside a filter,
 `constant_score` or a clause with `boost: 0` optional clauses beside required ones are not marked. A query with a
-`nested` or `knn` part is highlighted by its terms, whatever clause they are in. The words of
+`nested` or `knn` part is highlighted by its terms, whatever clause they are in, and the words of a phrase one by one. (Those of a
+`match_phrase` with a `slop` that stand in the other order are marked where the phrase matches, by ES also a little further
+apart.) The words of
 `span_*` queries and `intervals` are marked where the query matches (Elasticsearch marks the words of a `span_not` everywhere).
 
 `intervals` follow Lucene's interval iterators (minimal intervals, `max_gaps`, the choice of the next interval in an

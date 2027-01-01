@@ -9,7 +9,7 @@ use crate::graphquery::{toks_of, Graph, Tok};
 use crate::multiterm::TermMatcher;
 use crate::query::{limits, ShardCtx};
 use crate::rowscript::RowScript;
-use crate::spans::{postings_docs, Rel, SpanQ, UNBOUNDED};
+use crate::spans::{postings_docs, Rel, SpanQ, NEVER, UNBOUNDED};
 use crate::text::{Postings, TextField};
 use rdb_common::sync::Arc;
 use roaring::RoaringBitmap;
@@ -75,7 +75,9 @@ impl Source {
             Beside(s, before) => of(format!("beside {before}"), &[s.key()]),
             Script(s, code) => of(format!("script {:p}", Arc::as_ptr(code)), &[s.key()]),
             Related { a, b, rel, negate } => of(format!("{rel:?} {negate}"), &[a.key(), b.key()]),
-            Nothing | Term(_) | Multi(_) => of(format!("= {self:?}"), &[]),
+            // (the pattern, not the automaton made of it)
+            Multi(m) => of(format!("= {:?}", m.source()), &[]),
+            Nothing | Term(_) => of(format!("= {self:?}"), &[]),
         }
     }
 }
@@ -86,7 +88,7 @@ impl PartialEq for Source {
         match (self, other) {
             (Nothing, Nothing) => true,
             (Term(a), Term(b)) => a == b,
-            (Multi(a), Multi(b)) => Arc::ptr_eq(a, b) || format!("{a:?}") == format!("{b:?}"),
+            (Multi(a), Multi(b)) => Arc::ptr_eq(a, b) || a.source() == b.source(),
             // (a set)
             (Or(a), Or(b)) => a.len() == b.len() && self.key() == other.key(),
             (Block(a), Block(b)) | (Ordered(a), Ordered(b)) | (Unordered(a), Unordered(b)) => a == b,
@@ -263,6 +265,7 @@ fn combine(mut parts: Vec<Source>, slop: u32, in_order: bool) -> EsResult<Source
     match parts.len() {
         0 => return Ok(Source::Nothing),
         1 => return Ok(parts.remove(0)),
+        _ if slop == NEVER => return Ok(Source::Nothing),
         _ => {}
     }
     if slop == 0 && in_order {

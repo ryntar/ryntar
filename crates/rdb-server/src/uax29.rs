@@ -433,25 +433,44 @@ pub fn kind(term: &str) -> crate::analysis::Kind {
         matches!(c as u32, 0x1100..=0x11FF | 0x3131..=0x318E | 0xA960..=0xA97C | 0xAC00..=0xD7A3 | 0xD7B0..=0xD7FB
             | 0xFFA0..=0xFFDC)
     };
-    let mut all: Option<Kind> = None;
+    let goes_on = |c: char| matches!(class_of(c) & WORD_BREAK, EXTEND | FORMAT | ZWJ);
+    let mut rest = term.chars();
+    if let Some(c) = rest.next() {
+        let class = class_of(c);
+        // a keycap: a digit, `#` or `*` under it and nothing after it
+        let under = rest.as_str().trim_start_matches(SELECTOR_EMOJI);
+        if c.is_ascii() && under.chars().eq([KEYCAP]) {
+            return Kind::Emoji;
+        }
+        let emoji = !c.is_ascii() && class & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0;
+        // (a letter among them, as `ℹ`, may be the first of a word)
+        if class & WORD_BREAK == REGIONAL_INDICATOR || emoji && (class & WORD_BREAK != ALETTER || rest.all(goes_on)) {
+            return Kind::Emoji;
+        }
+        // a mark of a script that stands alone
+        if goes_on(c) && class & COMPLEX_CONTEXT != 0 {
+            return Kind::SoutheastAsian;
+        }
+    }
+    let (mut all, mut joined): (Option<Kind>, bool) = (None, false);
     for c in term.chars() {
         let class = class_of(c);
         let one = match class & WORD_BREAK {
-            _ if c == KEYCAP => return Kind::Emoji,
-            REGIONAL_INDICATOR => return Kind::Emoji,
             EXTEND | FORMAT | ZWJ => continue,
             // (what joins the digits of a number)
-            MIDNUM | MIDNUMLET | SINGLE_QUOTE | EXTENDNUMLET if all == Some(Kind::Num) => continue,
+            MIDNUM | MIDNUMLET | SINGLE_QUOTE if all == Some(Kind::Num) => continue,
+            EXTENDNUMLET => {
+                joined = true;
+                continue;
+            }
             NUMERIC => Kind::Num,
             KATAKANA => Kind::Katakana,
             ALETTER if hangul(c) => Kind::Hangul,
-            EXTENDNUMLET if all.is_none() => continue,
+            // (`々` is a letter for the rules of words)
+            ALETTER if class & HAN != 0 => return Kind::Alphanum,
             _ if class & HAN != 0 => Kind::Ideographic,
             _ if class & HIRAGANA != 0 => Kind::Hiragana,
             _ if class & COMPLEX_CONTEXT != 0 => Kind::SoutheastAsian,
-            _ if !c.is_ascii() && class & (EMOJI_CHAR | EMOJI_MODIFIER | EMOJI_MODIFIER_BASE) != 0 => {
-                return Kind::Emoji
-            }
             _ => return Kind::Alphanum,
         };
         if all.is_some_and(|k| k != one) {
@@ -459,7 +478,8 @@ pub fn kind(term: &str) -> crate::analysis::Kind {
         }
         all = Some(one);
     }
-    all.unwrap_or(Kind::Alphanum)
+    // (only a number may be joined by `_`)
+    all.filter(|k| !joined || *k == Kind::Num).unwrap_or(Kind::Alphanum)
 }
 
 /// UTF-16 length of a piece of text.

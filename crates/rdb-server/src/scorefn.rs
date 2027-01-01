@@ -152,26 +152,32 @@ fn bad(reason: impl Into<String>) -> EsError {
 
 /// `score_mode` or `boost_mode`.
 fn parse_mode(v: Option<&J>, default: Mode, boost_mode: bool) -> EsResult<Mode> {
-    let Some(name) = v.and_then(text) else {
-        return Ok(default);
-    };
-    let name = name.to_uppercase();
-    Ok(match name.as_str() {
-        "MULTIPLY" => Mode::Multiply,
-        "SUM" => Mode::Sum,
-        "AVG" => Mode::Avg,
-        "MAX" => Mode::Max,
-        "MIN" => Mode::Min,
-        "FIRST" if !boost_mode => Mode::First,
-        "REPLACE" if boost_mode => Mode::Replace,
-        _ => {
-            return Err(no_constant(
-                match boost_mode {
-                    true => "CombineFunction",
-                    false => "FunctionScoreQuery.ScoreMode",
-                },
-                &name,
+    let name = if boost_mode { "boost_mode" } else { "score_mode" };
+    let text = match v {
+        None | Some(J::Null) => return Ok(default),
+        Some(v @ (J::Array(_) | J::Object(_))) => {
+            let what = if v.is_array() { "array" } else { "object" };
+            return Err(bad(format!(
+                "failed to parse [function_score] query. {what} [{name}] is not supported"
             ))
+            .at_value(name));
+        }
+        Some(v) => crate::query::json_text(v),
+    };
+    Ok(match text.to_lowercase().as_str() {
+        "multiply" => Mode::Multiply,
+        "sum" => Mode::Sum,
+        "avg" => Mode::Avg,
+        "max" => Mode::Max,
+        "min" => Mode::Min,
+        "first" if !boost_mode => Mode::First,
+        "replace" if boost_mode => Mode::Replace,
+        _ => {
+            let of = match boost_mode {
+                true => "CombineFunction",
+                false => "FunctionScoreQuery.ScoreMode",
+            };
+            return Err(no_constant(of, &text.to_uppercase()));
         }
     })
 }
@@ -1498,7 +1504,7 @@ pub fn eval_pinned(
     // (right above the organic ones, the first of them highest)
     // (from the last: one that is there twice keeps its first place)
     for (i, (id, index)) in ids.iter().enumerate().rev() {
-        let score = f32::from_bits(MAX_ORGANIC_SCORE.to_bits() + (ids.len() - i) as u32);
+        let score = f32::from_bits(MAX_ORGANIC_SCORE.to_bits() + 1 + (ids.len() - i) as u32);
         let here = index.as_ref().is_none_or(|i| ctx.index.goes_by(i));
         if let Some(row) = here.then(|| st.seg.idt.row_of(id.as_str())).flatten() {
             if st.live(row) {

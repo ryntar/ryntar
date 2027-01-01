@@ -10,8 +10,7 @@
 //!   segment; with further keys, the group in which the `k`-th row falls is read whole and ordered by the further
 //!   keys. The walk also stops at the first group whose key is strictly worse than the bound (below). Rows
 //!   without a value form one more group at the rank of the `missing` key, merged with the group of equal rank;
-//!   the two zero keys of a double column form one group; a row of a multi-valued column is taken only in the
-//!   group of its own key. A `range` query on the sort column (`Clause::as_key_range`) becomes the walk's
+//!   a row of a multi-valued column is taken only in the group of its own key. A `range` query on the sort column (`Clause::as_key_range`) becomes the walk's
 //!   bounds, and what other clauses say of its keys alone ([`Clause::key_tests`]) passes over whole groups: the
 //!   rows of a value that a `must_not` names are not looked at one by one. A walk that visits more than
 //!   `2m + 4096` entries (`m` the filter's estimate: the filter and the sort order are correlated badly) is
@@ -70,6 +69,12 @@ pub(crate) mod cov {
     pub static NESTED_CLAUSES: AtomicU64 = AtomicU64::new(0);
     pub static NESTED_SORTED: AtomicU64 = AtomicU64::new(0);
     pub static INNER_CLAUSES: AtomicU64 = AtomicU64::new(0);
+    std::thread_local! {
+        /// the groups of a value index a walk of this thread came to
+        pub static GROUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// the most rows of several keys held after they were sorted out
+        pub static HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     pub fn bump(c: &AtomicU64) {
         c.fetch_add(1, Ordering::Relaxed);
     }
@@ -366,12 +371,43 @@ impl<'a> SegRank<'a> {
         self.keys.errors()
     }
 
+    /// Moves those of `rows` (equal by the first key) to the front that may be among the first `keep` by the second, the
+    /// column `c`, and gives their number: it is told from the ranks, without a key of any row.
+    fn best_by(c: &ColKey, rows: &mut [(u64, u32)], keep: usize) -> EsResult<usize> {
+        if keep == 0 {
+            return Ok(0);
+        }
+        crate::memgov::check_room(rows.len() * 8, "<sort>")?;
+        let mut cur = c.cursor();
+        let mut ranks = Vec::with_capacity(rows.len());
+        for x in rows.iter() {
+            crate::util::paced(1);
+            ranks.push(c.rank(&mut cur, x.1)?);
+        }
+        let most = *ranks.clone().select_nth_unstable(keep - 1).1;
+        let mut n = 0;
+        for (i, r) in ranks.into_iter().enumerate() {
+            if r <= most {
+                rows.swap(n, i);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     /// `rows` (ranked `rank` by the first key, all equal there) ordered by the further keys, then row.
     /// Only the first `keep` of them are wanted: the order of the others is left open.
     fn order_ties(&mut self, rows: &mut [(u64, u32)], keep: usize) -> EsResult<()> {
         if self.specs.len() == 1 || rows.len() < 2 {
             return Ok(());
         }
+        let rows = match &self.keys.ixs[1] {
+            KeyIx::Col(c) if keep < rows.len() => {
+                let n = Self::best_by(c, rows, keep)?;
+                &mut rows[..n]
+            }
+            _ => rows,
+        };
         // (the rows of one first key may be the whole segment: the keys of a part of them are held at a time)
         let most = keep.saturating_mul(2).max(TIED_AT_ONCE);
         let mut keyed: Vec<((u64, u32), Vec<SK>)> = Vec::with_capacity(rows.len().min(most));
@@ -522,6 +558,15 @@ impl<'a> SegRank<'a> {
                     let rk = sel[need - 1].0;
                     sel.retain(|x| x.0 <= rk);
                     cut = Some((rk, u32::MAX));
+                    // (the rows of one first key may be the whole segment: no more than the best of them are held)
+                    if sel.len() >= need.saturating_add(TIED_AT_ONCE) {
+                        sel.sort_unstable();
+                        let first = sel.partition_point(|x| x.0 < rk);
+                        self.order_ties(&mut sel[first..], need - first)?;
+                        sel.truncate(need);
+                    }
+                    #[cfg(test)]
+                    cov::HELD.set(cov::HELD.get().max(sel.len()));
                 }
                 next_compact = (2 * need + 64).max(2 * sel.len());
             }
@@ -588,6 +633,13 @@ impl<'a> SegRank<'a> {
             }
         } else {
             w.tied.push(row);
+            let left = w.need - w.out.len();
+            if w.tied.len() >= left.saturating_mul(2).saturating_add(2 * TIED_AT_ONCE) {
+                let mut t: Vec<(u64, u32)> = w.tied.iter().map(|row| (r, *row)).collect();
+                self.order_ties(&mut t, left)?;
+                w.tied.clear();
+                w.tied.extend(t[..left].iter().map(|x| x.1));
+            }
         }
         Ok(Flow::More)
     }
@@ -703,7 +755,12 @@ impl<'a> SegRank<'a> {
         // the group of the cursor's key, once it is entered after the cursor's document
         let mut entered: Option<i64> = None;
         let mut miss_pending = ck.has_missing && range.is_none() && floor.is_none_or(|f| ck.miss_rank >= f);
-        while let Some((key, rows)) = cur.next_group() {
+        // (a start among the rows without a value, behind all others: no group has any more)
+        let last = if ck.desc { vx.min() } else { vx.max() };
+        let over = floor.is_some_and(|f| last.is_some_and(|l| ck.rank_of_vix_key(l) < f));
+        while let Some((key, rows)) = if over { None } else { cur.next_group() } {
+            #[cfg(test)]
+            cov::GROUPS.set(cov::GROUPS.get() + 1);
             let r = ck.rank_of_vix_key(key);
             if let Some((lo, hi)) = range {
                 let (before, beyond) = if ck.desc {

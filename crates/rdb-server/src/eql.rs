@@ -291,7 +291,7 @@ impl Cond {
             Cond::F(e) => {
                 let mut steps = Vec::new();
                 e.steps(&mut steps);
-                json!({FILTER: {"steps": steps}})
+                json!({FILTER: {"steps": steps, crate::query::OWN: crate::query::own_word()}})
             }
             Cond::Null => json!({"match_none": {}}),
             Cond::And(v) => json!({"bool": {"filter": all(v)}}),

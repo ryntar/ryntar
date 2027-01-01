@@ -39,7 +39,7 @@ impl DateOpts {
         format.map_or(Ok(()), format_length)?;
         let zone = match time_zone {
             None => crate::tz::Zone::UTC,
-            Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| format!("unknown time-zone ID: {z}"))?,
+            Some(z) => crate::tz::Zone::parse(z).ok_or_else(|| crate::tz::why_unknown(z))?,
         };
         Ok(DateOpts {
             format: format.map(String::from),
@@ -47,6 +47,14 @@ impl DateOpts {
             now: crate::util::now_ms() as i64,
             texts: false,
         })
+    }
+}
+
+/// The error of a date that cannot be read: that its format is none is no fault of the date.
+pub fn no_date(why: String) -> crate::error::EsError {
+    match why.starts_with("Invalid format: [") {
+        true => crate::error::EsError::illegal(why),
+        false => crate::error::EsError::new(400, "parse_exception", why),
     }
 }
 
@@ -648,7 +656,12 @@ fn parse_absolute(s: &str, o: &DateOpts) -> Result<Parsed, String> {
             return Ok(p);
         }
     }
-    Err(format!("failed to parse date field [{s}] with format [{formats}]"))
+    if s.is_empty() {
+        return Err("cannot parse empty datetime".into());
+    }
+    // (the reason comes after it: one that names a part of the date is not known here)
+    let why = format!("failed to parse date field [{s}] with format [{formats}]");
+    Err(format!("{why}: [{why}]"))
 }
 
 /// The instant of a parsed date: by its own offset if it has one, otherwise in the zone of the query.
@@ -734,7 +747,7 @@ pub fn resolve(v: &J, round_up: bool, o: &DateOpts) -> Result<i64, String> {
                 };
                 utc = there.ok_or_else(bad)?;
             }
-            _ => return Err(bad()),
+            _ => return Err(format!("operator not supported for date math [{math}]")),
         }
     }
     Ok(utc)

@@ -3822,13 +3822,6 @@ pub fn parse(spec: &J) -> EsResult<Vec<AggDef>> {
                             })
                         });
                     let (size, from) = (num("size").unwrap_or(3), num("from").unwrap_or(0));
-                    let window = size.saturating_add(from);
-                    if window > limits::MAX_INNER_RESULT_WINDOW as u64 {
-                        return Err(EsError::illegal(format!(
-                            "Top hits result window is too large, the top hits aggregator [{name}]'s from + size must be less than or equal to: [{}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
-                            limits::MAX_INNER_RESULT_WINDOW
-                        )));
-                    }
                     Kind::TopHits {
                         size: size as usize,
                         from: from as usize,
@@ -6655,7 +6648,7 @@ fn top_row(d: &AggDef, hit: &TopRef, ctx: &ShardCtx<'_>, st: &SegState, binds: &
     crate::memgov::take(raw.len(), "<agg>");
     let nested_level = st.seg.child.is_some();
     let (id, nested, src) = if nested_level {
-        crate::nested::top_hit(ctx, st, row, &raw, source)?
+        crate::nested::top_hit(ctx, st, row, &raw, source, *exclude_vectors)?
     } else {
         let vectors = if ctx.index.has_vectors.load(std::sync::atomic::Ordering::Relaxed) {
             crate::vectors::hit_source(ctx.index, &raw, source, *exclude_vectors)?
@@ -7564,11 +7557,26 @@ fn field_type(ctx: &ShardCtx<'_>, name: &str) -> Option<FType> {
     }
 }
 
-/// The sorts of `top_hits` and `top_metrics`, built by every shard ([`crate::search::check_sorts`]).
+/// The sorts of `top_hits` and `top_metrics`, built by every shard ([`crate::search::check_sorts`]), and how large the
+/// filters are.
 fn check_top_sorts(defs: &[AggDef], ctx: &ShardCtx<'_>) -> EsResult<()> {
     for d in defs {
         match &d.kind {
-            Kind::TopHits { sort, .. } => crate::search::check_sorts(ctx, sort)?,
+            Kind::TopHits { sort, size, from, .. } => {
+                let (most, window) = (
+                    crate::nested::inner_window(&ctx.index.settings),
+                    size.saturating_add(*from),
+                );
+                if window as u64 > most {
+                    return Err(EsError::illegal(format!(
+                        "Top hits result window is too large, the top hits aggregator [{}]'s from + size must be less than or equal to: [{most}] but was [{window}]. This limit can be set by changing the [index.max_inner_result_window] index level setting.",
+                        d.name
+                    )));
+                }
+                crate::search::check_sorts(ctx, sort)?;
+            }
+            Kind::Filter(q) | Kind::Global(Some(q)) => ctx.check_sizes(q)?,
+            Kind::Filters { named, .. } => named.iter().try_for_each(|(_, q)| ctx.check_sizes(q))?,
             Kind::X(x) => {
                 if let ext::XDef::TopMetrics { sort, .. } = &**x {
                     crate::search::check_sorts(ctx, sort)?;
@@ -9468,17 +9476,16 @@ impl Buckets<'_> {
     #[inline]
     pub(crate) fn key(&self, v: f64) -> f64 {
         let Some(z) = self.zone else { return self.of_local(v) };
-        let local = self.of_local(z.to_local(v as i64) as f64);
         match self.by_instant() {
-            Some(z) => z.begin(local as i64, v as i64) as f64,
-            None => local,
+            Some(z) => z.begin_of(v as i64, |local| self.of_local(local as f64) as i64) as f64,
+            None => self.of_local(z.to_local(v as i64) as f64),
         }
     }
 
     /// The instant a key stands for.
     fn instant(&self, key: i64) -> i64 {
         match self.zone {
-            Some(z) if self.by_instant().is_none() => z.to_utc(key),
+            Some(z) if self.by_instant().is_none() => z.start_of(key),
             _ => key,
         }
     }
@@ -11381,8 +11388,7 @@ mod limit_tests {
         let top = |body: J| parse(&json!({"h": {"top_hits": body}}));
         assert!(top(json!({"size": 100})).is_ok());
         assert!(top(json!({"size": 90, "from": 10})).is_ok());
-        let e = top(json!({"size": 101})).unwrap_err();
-        assert!(e.reason.contains("[index.max_inner_result_window]"));
-        assert!(top(json!({"size": u64::MAX, "from": u64::MAX})).is_err());
+        // (the limit is that of each index)
+        assert!(top(json!({"size": 101})).is_ok());
     }
 }

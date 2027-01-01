@@ -452,6 +452,52 @@ mod tests {
         assert!(passed > 10, "{passed}");
     }
 
+    /// Rows that are all equal by the first key are not all held, and a page that starts among the rows without a value
+    /// comes to no value of the index.
+    #[test]
+    fn a_sort_holds_few_equal_rows_and_passes_over_values_before_the_start() {
+        use crate::exec::topk::cov::{GROUPS, HELD};
+        use crate::oracle::{http, server};
+        use serde_json::{json, Value as J};
+        let s = server();
+        let maps = json!({"settings": {"number_of_shards": 1}, "mappings": {"properties": {
+            "one": {"type": "long"}, "k": {"type": "long"}, "n": {"type": "integer"}}}});
+        let (st, r) = http(&s, "PUT", "/eq", maps.to_string().as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let mut bulk = String::new();
+        for i in 0..6000u32 {
+            let mut d = json!({"one": 1, "n": (i * 7919) % 6000});
+            if i % 3 != 0 {
+                d["k"] = json!(i);
+            }
+            bulk.push_str(&format!("{{\"index\":{{}}}}\n{d}\n"));
+        }
+        let (st, r) = http(&s, "POST", "/eq/_bulk?refresh=true", bulk.as_bytes());
+        assert_eq!(st, 200, "{r}");
+        let same = |b: J| {
+            let body = b.to_string();
+            let (st, new) = http(&s, "POST", "/eq/_search", body.as_bytes());
+            assert_eq!(st, 200, "{body}\n{new}");
+            let (_, old) = with_legacy(true, || http(&s, "POST", "/eq/_search", body.as_bytes()));
+            assert_eq!(new["hits"], old["hits"], "{body}");
+            new
+        };
+        HELD.set(0);
+        for order in ["asc", "desc"] {
+            for q in [json!({"match_all": {}}), json!({"range": {"n": {"gte": 50}}})] {
+                same(json!({"size": 7, "query": q, "sort": [{"one": "asc"}, {"n": order}]}));
+            }
+        }
+        assert!(HELD.get() < 500, "{}", HELD.get());
+        let by = json!([{"k": "asc"}, {"n": "asc"}]);
+        let first = same(json!({"size": 5, "from": 3998, "sort": by}));
+        let after = &first["hits"]["hits"][4]["sort"];
+        assert!(first["hits"]["hits"][4]["_source"]["k"].is_null(), "{first}");
+        GROUPS.set(0);
+        same(json!({"size": 5, "sort": by, "search_after": after, "track_total_hits": false}));
+        assert!(GROUPS.get() < 100, "{}", GROUPS.get());
+    }
+
     /// Row windows that stop compiling segments once no later segment can give hits or counts, and shards that
     /// stop counting once the request's shared count passes the limit: random queries of native leaves and
     /// keyword patterns, sizes and `track_total_hits` limits over many small segments give the hits, totals and

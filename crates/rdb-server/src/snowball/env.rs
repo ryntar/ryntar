@@ -39,15 +39,8 @@ impl<'a> SnowballEnv<'a> {
 
     fn replace_s(&mut self, bra: i32, ket: i32, s: &str) -> i32 {
         let adjustment = s.len() as i32 - (ket - bra);
-        let mut result = String::with_capacity(self.current.len());
-        {
-            let (lhs, _) = self.current.split_at(bra as usize);
-            let (_, rhs) = self.current.split_at(ket as usize);
-            result.push_str(lhs);
-            result.push_str(s);
-            result.push_str(rhs);
-        }
-        // ... not very nice...
+        // (in place: many a step replaces letter after letter)
+        self.current.to_mut().replace_range(bra as usize..ket as usize, s);
         let new_lim = self.limit + adjustment;
         self.limit = new_lim;
         if self.cursor >= ket {
@@ -56,7 +49,6 @@ impl<'a> SnowballEnv<'a> {
         } else if self.cursor > bra {
             self.cursor = bra
         }
-        self.current = Cow::from(result);
         adjustment
     }
 

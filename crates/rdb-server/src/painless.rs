@@ -2040,6 +2040,7 @@ pub fn has_params(o: &serde_json::Map<String, J>) -> bool {
 
 /// Refuses what only [`crate::api::Server::script_def`] says of a script, wherever in the part `v` of a request of a client
 /// one is. (What is a script otherwise is looked at where it is read.)
+/// (Nor are the queries the server makes for itself taken from one.)
 pub fn from_client(v: &J) -> EsResult<()> {
     match v {
         J::Object(o) => o.iter().try_for_each(|(k, v)| {
@@ -2049,6 +2050,9 @@ pub fn from_client(v: &J) -> EsResult<()> {
             let script = k == "script" || k.ends_with("_script");
             if script && (v.get(STORED).is_some() || v.get(OWN).is_some()) {
                 shape(v)?;
+            }
+            if k.starts_with('_') {
+                crate::query::not_own(k, v)?;
             }
             from_client(v)
         }),

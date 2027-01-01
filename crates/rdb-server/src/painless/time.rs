@@ -771,7 +771,9 @@ fn read(class: &str, s: &str, pattern: Option<&str>) -> EsResult<Time> {
             .filter(|_| p == RFC_1123)
             .map(|t| format!("{t} +0000"));
         let text = gmt.as_deref().unwrap_or(s);
-        let m = crate::datefmt::parse(&items, text, crate::datefmt::Widths::Exact, 1970).ok_or_else(|| bad(0))?;
+        let m = crate::datefmt::parse(&items, text, crate::datefmt::Widths::Exact, 1970)
+            .filter(|m| m.agrees)
+            .ok_or_else(|| bad(0))?;
         let (day, clock) = (m.day == Some(Unit::Day), m.clock);
         let has = match class {
             "LocalDate" => day,

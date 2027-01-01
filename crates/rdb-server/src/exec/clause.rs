@@ -341,10 +341,7 @@ pub fn compile(ctx: &ShardCtx, q: &Q, st: &SegState, scored: bool) -> EsResult<B
             must_not,
             msm,
             boost,
-        } => match conj::compile_bool(ctx, st, must, filter, should, must_not, msm.as_ref(), *boost, need)? {
-            Some(c) => c,
-            None => return legacy(),
-        },
+        } => conj::compile_bool(ctx, st, must, filter, should, must_not, msm.as_ref(), *boost, need)?,
         // `match` over a keyword, numeric, date or boolean field is a `term` query of the text (`eval_match`)
         Q::Match {
             field,

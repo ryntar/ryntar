@@ -680,6 +680,8 @@ pub struct Evaluated {
     parts: std::collections::HashMap<usize, Arc<crate::query::Res>>,
     /// what a `match` with synonyms stands for (kept, for its parts have places, too)
     graphs: std::collections::HashMap<usize, Option<Arc<Q>>>,
+    /// what the parts are described by
+    texts: std::collections::HashMap<usize, String>,
     /// the same of the nested objects of the segment, by the nested query
     pub nested: std::collections::HashMap<usize, Evaluated>,
 }
@@ -732,6 +734,24 @@ impl<'c, 'a> Explainer<'c, 'a> {
         Ok(Some(r.scores.as_ref().map_or(0.0, |s| s[row as usize])))
     }
 
+    /// [`describe`], made once for a segment: every hit has it. Of a long one (the values of a `terms`) the start.
+    fn text(&mut self, q: &Q) -> String {
+        const MOST: usize = 64 << 10;
+        let key = q as *const Q as usize;
+        let text = self.done.texts.entry(key).or_insert_with(|| {
+            let mut text = describe(q);
+            if text.len() > MOST {
+                text.truncate(text.floor_char_boundary(MOST));
+                text.push_str("...");
+                text.shrink_to_fit();
+            }
+            text
+        });
+        crate::util::paced(1 + text.len() / 64);
+        crate::memgov::made(text.len(), "<explain>");
+        text.clone()
+    }
+
     /// The explanation tree of a matching row; a non-matching one explains as `no matching clause`.
     pub fn explain(&mut self, q: &Q, st: &SegState, row: u32) -> EsResult<J> {
         if let Q::Named { query, .. } | Q::Tolerant { query, .. } = q {
@@ -740,7 +760,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
         let Some(score) = self.score(q, st, row)? else {
             return Ok(node(
                 0.0,
-                format!("no match on required clause ({})", describe(q)),
+                format!("no match on required clause ({})", self.text(q)),
                 vec![],
             ));
         };
@@ -763,7 +783,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                     details.push(node(
                         0.0,
                         "match on required clause, product of:",
-                        vec![node(0.0, "# clause", vec![]), node(1.0, describe(c), vec![])],
+                        vec![node(0.0, "# clause", vec![]), node(1.0, self.text(c), vec![])],
                     ));
                 }
                 if details.len() == 1 && filter.is_empty() && *boost == 1.0 {
@@ -785,13 +805,13 @@ impl<'c, 'a> Explainer<'c, 'a> {
                 };
                 node(score, how, details)
             }
-            Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", describe(filter)), vec![]),
+            Q::ConstantScore { filter, .. } => node(score, format!("ConstantScore({})", self.text(filter)), vec![]),
             Q::Match { .. } | Q::Semantic(_) | Q::Knn(_) if self.graph(q)?.is_some() => match self.graph(q)? {
                 Some(g) => return self.explain(&g, st, row),
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Match { fuzz, .. } if !matches!(fuzz, crate::query::Fuzz::None | crate::query::Fuzz::Fixed(0)) => {
-                node(score, describe(q), vec![])
+                node(score, self.text(q), vec![])
             }
             Q::Match {
                 field, boost, analyzer, ..
@@ -808,7 +828,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                     );
                     let simple = graph.iter().all(|alts| alts.len() == 1 && alts[0].len() == 1);
                     if !simple {
-                        return Ok(node(score, describe(q), vec![]));
+                        return Ok(node(score, self.text(q), vec![]));
                     }
                     let mut details = Vec::new();
                     for alts in &graph {
@@ -822,7 +842,7 @@ impl<'c, 'a> Explainer<'c, 'a> {
                         node(score, "sum of:", details)
                     }
                 }
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Term { field, value, boost } => match self.ctx.mapping.get(field).filter(|f| f.ty.is_text()) {
                 Some(f) => {
@@ -831,12 +851,12 @@ impl<'c, 'a> Explainer<'c, 'a> {
                         other => other.to_string(),
                     };
                     self.term_node(f, &term, *boost, st, row)?
-                        .unwrap_or_else(|| node(score, describe(q), vec![]))
+                        .unwrap_or_else(|| node(score, self.text(q), vec![]))
                 }
-                None => node(score, describe(q), vec![]),
+                None => node(score, self.text(q), vec![]),
             },
             Q::Nested(n) => crate::nested::explain(self.ctx, self.done, n, st, row, score)?,
-            other => node(score, describe(other), vec![]),
+            other => node(score, self.text(other), vec![]),
         })
     }
 

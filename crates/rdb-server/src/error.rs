@@ -365,7 +365,7 @@ impl EsError {
             }
         }
         // (a parser exception carries its place in the message only)
-        if self.typ == "x_content_parse_exception" {
+        if self.typ == "x_content_parse_exception" || self.reason.contains("{pos}") {
             self.reason = self.reason.replace("{pos}", &pos);
             return;
         }
@@ -386,6 +386,12 @@ impl EsError {
     }
     pub fn illegal(reason: impl Into<String>) -> Self {
         Self::new(400, "illegal_argument_exception", reason)
+    }
+    /// An object without a query where `key` is to have one.
+    pub(crate) fn empty_clause(key: &str) -> Self {
+        let mut e = Self::illegal("query malformed, empty clause found at [{pos}]");
+        e.at = Some(Box::new((key.to_string(), Spot::End)));
+        e
     }
     pub fn parsing(reason: impl Into<String>) -> Self {
         Self::new(400, "parsing_exception", reason)

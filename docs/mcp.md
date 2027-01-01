@@ -28,7 +28,8 @@ access: QuickJS without its OS library, only the functions below.
 
 ## The program
 
-The program is the body of a function: `return` gives the result, which must be a JSON value.
+The program is the body of a function: `return` gives the result, which must be a JSON value, or a promise of one (an
+`async` function works; its time is that of the call).
 
 | function | |
 |---|---|

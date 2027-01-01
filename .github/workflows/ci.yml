@@ -47,6 +47,8 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           CARGO_BUILD_JOBS: 2
+      # (the crates and their licences as they are now)
+      - run: python3 scripts/crate_licences.py && git diff --exit-code THIRD-PARTY-CRATES.md
 
   test:
     if: github.event_name == 'push' || github.event_name == 'pull_request'

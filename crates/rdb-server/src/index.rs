@@ -1742,6 +1742,39 @@ pub struct NestedDir {
     pub parent: Option<(u32, Vec<u32>)>,
 }
 
+impl NestedDir {
+    /// Whether its `n` objects are in the `docs` documents of the segment and in the objects of the tables `before` it, in
+    /// order: what reads them relies on it.
+    fn belongs(&self, n: u32, docs: u32, before: &[NestedTable]) -> bool {
+        let within = |rows: &[u32], of: u32| {
+            rows.len() == n as usize && rows.is_sorted() && rows.last().is_none_or(|last| *last < of)
+        };
+        within(&self.root, docs)
+            && self.parent.as_ref().is_none_or(|(table, rows)| {
+                let of = before.get(*table as usize);
+                of.is_some_and(|t| within(rows, t.seg.rows))
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn objects_belong_to_documents() {
+    let dir = |root: &[u32], parent: Option<(u32, Vec<u32>)>| NestedDir {
+        path: "a".into(),
+        tag: "n0".into(),
+        root: root.to_vec(),
+        parent,
+    };
+    assert!(dir(&[0, 0, 2], None).belongs(3, 3, &[]));
+    assert!(dir(&[], None).belongs(0, 3, &[]));
+    // (too few, one of no document, not in order, in a table that is not before it)
+    assert!(!dir(&[0, 0], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 0, 3], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 2, 1], None).belongs(3, 3, &[]));
+    assert!(!dir(&[0, 0, 2], Some((0, vec![0, 1, 2]))).belongs(3, 3, &[]));
+}
+
 /// The nested objects of one path of a segment: a segment of their own (columns, text indices, the objects
 /// themselves as `_source`) and where each object belongs.
 pub struct NestedTable {
@@ -2439,22 +2472,24 @@ impl Seg {
 
     /// String values of field `path` of row `row` from `_source` (None — no such field). `stored`: the field keeps its values
     /// itself (`store: true`), whatever the mapping leaves out of the source.
-    /// `read`: the source of the row once it is read, as it is seen and as it is stored.
+    /// The values of the row at any of the `paths`; `read`: the source of the row once it is read, as it is seen and as it
+    /// is stored.
     pub fn text_values(
         &self,
-        path: &str,
+        paths: &[&str],
         row: u32,
         stored: bool,
         read: &mut [Option<J>; 2],
     ) -> EsResult<Option<Vec<String>>> {
         // the source of a nested object is the object: paths inside it are relative to its own
-        let path = match &self.child {
-            None => path,
-            Some(c) => match path.strip_prefix(c.path.as_str()).and_then(|p| p.strip_prefix('.')) {
-                Some(rest) => rest,
-                None => return Ok(None),
-            },
+        let own = |path| match &self.child {
+            None => Some(path),
+            Some(c) => str::strip_prefix(path, c.path.as_str()).and_then(|p| p.strip_prefix('.')),
         };
+        let paths: Vec<&str> = paths.iter().copied().filter_map(own).collect();
+        if paths.is_empty() {
+            return Ok(None);
+        }
         let read = &mut read[usize::from(stored)];
         if read.is_none() {
             let src = if stored { self.source(row)? } else { self.seen(row)? };
@@ -2462,8 +2497,10 @@ impl Seg {
             *read = Some(v);
         }
         let mut out = Vec::new();
-        let parts: Vec<&str> = path.split('.').collect();
-        read.iter().for_each(|v| collect_path(v, &parts, &mut out));
+        for path in paths {
+            let parts: Vec<&str> = path.split('.').collect();
+            read.iter().for_each(|v| collect_path(v, &parts, &mut out));
+        }
         Ok(if out.is_empty() { None } else { Some(out) })
     }
 
@@ -3478,9 +3515,10 @@ pub(crate) fn write_json(storage: &dyn Storage, path: &str, v: &impl serde::Seri
 
 /// What a new mapping is checked for (an index that exists is opened as it is): its analyzers exist, and no
 /// field is indexed with one that is for searches only.
-/// The similarities a mapping names are those of the settings, `BM25` and `boolean`.
+/// The similarities a mapping names are those of the settings, `BM25` and `boolean`; it has one join field at most.
 /// (`now`: the mapping before the change. What it has already does not stand in the way of another one.)
 pub fn check_similarities(mapping: &Mapping, now: Option<&Mapping>, settings: &Settings) -> EsResult<()> {
+    crate::join::check_one(mapping, now)?;
     let mut flat = Default::default();
     crate::mapping::flatten_settings("", &settings.raw, &mut flat);
     let of_settings: std::collections::HashSet<String> = {
@@ -4036,6 +4074,28 @@ impl Forced {
 type NewerRow = (Arc<Seg>, u32, u64, u64);
 
 impl Index {
+    /// What `index.query.default_field` names: every field, unless it is set.
+    pub(crate) fn default_field_names(&self) -> Vec<String> {
+        let set = self
+            .settings
+            .read()
+            .map(|s| s.shown(&self.name, true))
+            .unwrap_or(J::Null);
+        match &set["index.query.default_field"] {
+            J::Array(a) => a.iter().map(crate::query::value_text).collect(),
+            J::String(s) => s.split(',').map(|f| f.trim().to_string()).collect(),
+            _ => vec!["*".into()],
+        }
+    }
+
+    /// [`Index::default_field_names`] with their boosts.
+    pub(crate) fn default_fields(&self) -> Vec<(String, f32)> {
+        let all = self.default_field_names().into_iter();
+        // (a boost that is none leaves the field without)
+        all.map(|f| crate::query::field_spec(&J::String(f.clone())).unwrap_or((f, 1.0)))
+            .collect()
+    }
+
     /// The memory budget of the node, where requests reserve what they materialize (`qmem`).
     pub(crate) fn query_budget(&self) -> Arc<rdb_common::mem::MemoryBudget> {
         self.cache.budget().clone()
@@ -4227,8 +4287,9 @@ impl Index {
         self.update_mapping(body, |generation, copy| self.adopt(generation, copy))
     }
 
-    /// Changes the settings of all these indices as `v` says, or of none.
-    pub fn change_settings(list: &[Arc<Index>], v: &J) -> EsResult<()> {
+    /// Changes the settings of all these indices as `v` says, or of none. `only`: of those that have this setting with
+    /// this value when it is done.
+    pub fn change_settings(list: &[Arc<Index>], v: &J, only: Option<(&str, &str)>) -> EsResult<()> {
         let failed = || EsError::new(500, "exception", "settings lock");
         let changed = |now: &Settings| {
             let mut s = now.clone();
@@ -4244,6 +4305,10 @@ impl Index {
         for (i, s, was) in new {
             let mut now = i.settings.write().map_err(|_| failed())?;
             // (another request may have changed them meanwhile)
+            let has = |(k, v): (&str, &str)| now.raw.get(k).is_some_and(|x| crate::mapping::json_word(x) == v);
+            if !only.is_none_or(has) {
+                continue;
+            }
             *now = if Arc::ptr_eq(&now, &was) { s } else { changed(&now)? };
         }
         Ok(())
@@ -4269,6 +4334,11 @@ impl Index {
                 return Ok(());
             }
         }
+    }
+
+    /// It is in the catalog: its metrics go when it does. (One that is made for a moment has none of its own.)
+    pub fn listed(&self) {
+        self._series.listed();
     }
 
     pub fn new(
@@ -4361,7 +4431,7 @@ impl Index {
             seg_ids: SegIds::new(),
             storage,
             cache,
-            _series: crate::obs::Series(series),
+            _series: crate::obs::Series::new(series),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(crate::util::now_ms() as u64),
             waking: Default::default(),
@@ -4393,7 +4463,7 @@ impl Index {
             storage: self.storage.clone(),
             cache: self.cache.clone(),
             // (the metrics are those of the index it stands for)
-            _series: crate::obs::Series(String::new()),
+            _series: crate::obs::Series::new(String::new()),
             last_refresh: Mutex::new(std::time::Instant::now()),
             last_search: AtomicU64::new(0),
             waking: Default::default(),
@@ -5059,7 +5129,7 @@ impl Index {
         };
         let Some((dot, f)) = found else { return Ok(false) };
         let field = &path[..start + dot];
-        let object = crate::fieldnames::below(k, dot, v);
+        let object = crate::fieldnames::below(k, dot, v.clone());
         let done = match f.alias_of.is_none() && (f.ty.is_text() || f.ty.is_keyword_column()) {
             true => {
                 let typ = f.declared.as_deref().unwrap_or(f.ty.name());
@@ -5198,8 +5268,17 @@ impl Index {
         let limit = self.settings.read().map(|s| s.total_fields_limit).unwrap_or(1000);
         self.change_own(|m| {
             let count = |m: &Mapping| (m.fields.len(), m.objects.len(), m.disabled.len());
-            let before = count(m);
+            let (before, nested) = (count(m), m.nested.len());
+            let join = |f: &&FieldDef| f.declared.as_deref() == Some("join");
+            let had = m.fields.values().find(join).map(|f| f.path.clone());
             let added = m.dynamic_field(path, probe)?;
+            if let (true, Some(had)) = (m.fields.get(path).is_some_and(|f| join(&f)), had) {
+                if added.is_some() && had != path {
+                    return Err(EsError::illegal(format!(
+                        "Only one [parent-join] field can be defined per index, got [{path}, {had}]"
+                    )));
+                }
+            }
             // (an object of a template brings fields of its own)
             if added.is_some() {
                 let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
@@ -5215,6 +5294,10 @@ impl Index {
                 return Err(EsError::illegal(format!(
                     "Limit of total fields [{limit}] has been exceeded while adding new fields [1]"
                 )));
+            }
+            if m.nested.len() > nested {
+                let settings = self.settings.read().map_err(|_| EsError::illegal("settings"))?;
+                crate::nested::check_nested_limits(m, &settings)?;
             }
             Ok(added.is_some())
         })
@@ -5424,13 +5507,27 @@ impl Index {
             Some("percolator") => {
                 // the query is kept in `_source`; one value marks the document for `exists`
                 crate::painless::from_client(v)?;
-                crate::percolate::check_query(self, root, v)?;
-                return self.index_value(root, &J::String(String::new()), out);
+                let col = self.mapping_brief().get(root).map(|f| f.col);
+                let all = v.as_array().map_or(std::slice::from_ref(v), |a| a);
+                for v in all {
+                    crate::percolate::check_query(self, root, v)?;
+                    if out.vals.iter().any(|(c, _)| Some(*c) == col) {
+                        // (one that is stored already stays)
+                        if crate::memgov::is_acknowledged() {
+                            continue;
+                        }
+                        return Err(crate::percolate::second_query(root, v));
+                    }
+                    self.index_value(root, &J::String(String::new()), out)?;
+                }
+                return Ok(());
             }
             Some("join") => {
                 let def = self.mapping_brief().get(root).cloned();
                 if let Some(def) = def {
-                    let (name, parent) = crate::join::values(&def, v)?;
+                    let Some((name, parent)) = crate::join::values(&def, v)? else {
+                        return Ok(());
+                    };
                     self.index_value(root, &J::String(name), out)?;
                     if let Some((field, id)) = parent {
                         self.index_value(&field, &J::String(id), out)?;
@@ -5785,7 +5882,7 @@ impl Index {
             values
                 .iter()
                 .filter_map(|v| v.as_str())
-                .any(|t| t.len() > crate::analysis::unchecked())
+                .any(|t| t.len() > crate::analysis::unchecked().min(MAX_TERM))
         };
         if crate::memgov::is_acknowledged() || !(self.analyzers.grows() || long()) {
             return Ok(());
@@ -5805,6 +5902,12 @@ impl Index {
                     "failed to parse field [{}] of type [text]: {}",
                     def.path, e.reason
                 )));
+            }
+            if an.may_exceed(text, MAX_TERM) {
+                let toks = an.analyze(text);
+                if let Some(t) = toks.iter().find(|t| t.term.len() > MAX_TERM) {
+                    return Err(immense_term(&def.path, &t.term));
+                }
             }
         }
         Ok(())
@@ -11538,6 +11641,13 @@ impl Index {
                 tag: dir.tag.clone(),
             };
             let seg = Arc::new(self.open_rows(id, base, Some(of), Sums::new())?);
+            if !dir.belongs(seg.rows, m.rows, &nested) {
+                return Err(EsError::new(
+                    500,
+                    "corrupt_index_exception",
+                    format!("the objects of [{}] in [{base}] are not in its documents", dir.path),
+                ));
+            }
             nested.push(NestedTable { dir, seg });
         }
         let reader = SegmentReader::open_one_zero(self.storage.clone(), &file("seg"), self.cache.clone())?;

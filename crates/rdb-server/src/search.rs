@@ -211,7 +211,7 @@ pub struct SearchReq {
     pub collapse: Option<Collapse>,
     pub rescore: Vec<Rescore>,
     /// `indices_boost`: (index name or pattern, boost); the first match applies
-    pub indices_boost: Vec<(String, f32)>,
+    pub indices_boost: Arc<Boosts>,
     pub profile: bool,
     /// runtime fields read by aggregations and sorting (see `runtime::RuntimeField::column`)
     pub runtime: Vec<Arc<crate::runtime::RuntimeField>>,
@@ -275,6 +275,38 @@ pub enum Stored {
     Listed { source: bool },
 }
 
+/// The entries of `indices_boost`, each with its place in the list: the names, and the patterns apart from them.
+#[derive(Clone, Debug, Default)]
+pub struct Boosts {
+    names: std::collections::HashMap<String, (usize, f32)>,
+    patterns: Vec<(usize, String, f32)>,
+}
+
+impl Boosts {
+    fn add(&mut self, name: &str, at: usize, boost: f32) {
+        match name.contains(['*', '?']) {
+            true => self.patterns.push((at, name.to_string(), boost)),
+            false => drop(self.names.entry(name.to_string()).or_insert((at, boost))),
+        }
+    }
+
+    /// The boost of the first entry that is the index or matches it.
+    fn of(&self, index: &str) -> f32 {
+        let named = self.names.get(index).copied();
+        let before = named.map_or(usize::MAX, |n| n.0);
+        for (at, p, b) in &self.patterns {
+            if *at >= before {
+                break;
+            }
+            crate::util::paced(1 + p.len() / 8);
+            if crate::util::wildcard(p, index) {
+                return *b;
+            }
+        }
+        named.map_or(1.0, |n| n.1)
+    }
+}
+
 /// `collapse`: one hit per distinct value of a field.
 #[derive(Clone, Debug)]
 pub struct Collapse {
@@ -316,6 +348,27 @@ impl Collapse {
             let hint = query::did_you_mean(k, &known);
             let e = EsError::x_content(format!("[{{pos}}] [collapse] unknown field [{k}]{hint}"));
             return Err(e.at_key(&format!("collapse\0{k}")));
+        }
+        let wrong = |k: &str, v: &J| {
+            let token = query::token_name(v);
+            let why = format!("[{{pos}}] [collapse] {k} doesn't support values of type: {token}");
+            EsError::x_content(why).at_value(&format!("collapse\0{k}"))
+        };
+        if let Some(v) = c.get("field").filter(|v| !v.is_string()) {
+            return Err(wrong("field", v));
+        }
+        // (the groups are searched one after another whatever it is)
+        let at_once = "max_concurrent_group_searches";
+        match c.get(at_once) {
+            None => {}
+            Some(J::Number(_) | J::String(_)) => {
+                let n = query::int_option("collapse", c, at_once, 0).and_then(|n| match n {
+                    1.. => Ok(()),
+                    _ => Err(EsError::illegal("maxConcurrentGroupRequests` must be positive")),
+                });
+                n.map_err(|e| bad_sort("collapse", at_once, e))?;
+            }
+            Some(v) => return Err(wrong(at_once, v)),
         }
         let field = c
             .get("field")
@@ -370,6 +423,74 @@ pub struct Rescore {
     pub mode: RescoreMode,
 }
 
+impl Rescore {
+    fn parse(d: &J) -> EsResult<Rescore> {
+        let o = d.as_object().ok_or_else(|| EsError::parsing("missing rescore type"))?;
+        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "window_size" | "query")) {
+            return Err(match matches!(k.as_str(), "learning_to_rank" | "script") {
+                true => EsError::unsupported(format!("a rescorer of the type [{k}]")),
+                false => EsError::parsing(format!("rescore doesn't support [{k}]")).at_value(k),
+            });
+        }
+        let qd = o.get("query").ok_or_else(|| EsError::parsing("missing rescore type"))?;
+        let q = qd
+            .as_object()
+            .ok_or_else(|| EsError::parsing("missing rescore type").at_value("query"))?;
+        let known = ["query_weight", "rescore_query", "rescore_query_weight", "score_mode"];
+        if let Some(k) = q.keys().find(|k| !known.contains(&k.as_str())) {
+            let near = query::did_you_mean(k, &known);
+            return Err(EsError::x_content(format!("[{{pos}}] [query] unknown field [{k}]{near}")).at_key(k));
+        }
+        let kind = |k: &str, v: &J| {
+            let token = query::token_name(v);
+            EsError::x_content(format!("[{{pos}}] [query] {k} doesn't support values of type: {token}")).at_value(k)
+        };
+        let failed = |k: &str| EsError::x_content(format!("[{{pos}}] [query] failed to parse field [{k}]")).at_value(k);
+        let weight = |k: &str| {
+            let w = match q.get(k) {
+                None => 1.0,
+                Some(J::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+                Some(J::String(s)) => s.trim().parse().map_err(|_| failed(k))?,
+                Some(v) => return Err(kind(k, v)),
+            } as f32;
+            match w.is_finite() {
+                true => Ok(w),
+                false => Err(EsError::illegal(format!("[{k}] must be a finite float, got {w}"))),
+            }
+        };
+        let window = match o.get("window_size") {
+            None => 10,
+            Some(v @ (J::Null | J::Array(_) | J::Object(_))) => {
+                let why = format!("unexpected token [{}] after [window_size]", query::token_name(v));
+                return Err(EsError::parsing(why).at_value("window_size"));
+            }
+            Some(_) => query::int_option("rescore", d, "window_size", 10)?,
+        };
+        Ok(Rescore {
+            window: usize::try_from(window)
+                .map_err(|_| EsError::illegal(format!("[window_size] must not be negative, got [{window}]")))?,
+            query: query::parse(
+                q.get("rescore_query")
+                    .ok_or_else(|| EsError::illegal("rescore_query cannot be null"))?,
+            )?,
+            query_weight: weight("query_weight")?,
+            rescore_weight: weight("rescore_query_weight")?,
+            mode: match q.get("score_mode") {
+                None => RescoreMode::Total,
+                Some(J::String(s)) => match s.to_lowercase().as_str() {
+                    "total" => RescoreMode::Total,
+                    "multiply" => RescoreMode::Multiply,
+                    "avg" => RescoreMode::Avg,
+                    "max" => RescoreMode::Max,
+                    "min" => RescoreMode::Min,
+                    _ => return Err(failed("score_mode")),
+                },
+                Some(v) => return Err(kind("score_mode", v)),
+            },
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum RescoreMode {
     Total,
@@ -379,50 +500,129 @@ pub enum RescoreMode {
     Min,
 }
 
-fn parse_sort_mode(m: &Map<String, J>) -> EsResult<Option<SortMode>> {
-    let mode = m.get("mode").and_then(J::as_str).map(str::to_lowercase);
-    Ok(match mode.as_deref() {
-        None => None,
-        Some("min") => Some(SortMode::Min),
-        Some("max") => Some(SortMode::Max),
-        Some("sum") => Some(SortMode::Sum),
-        Some("avg") => Some(SortMode::Avg),
-        Some("median") => Some(SortMode::Median),
-        Some(other) => return Err(EsError::illegal(format!("Illegal sort mode: {other}"))),
+/// The keys of the sort `name`, and its options that are a text: with anything else the sort would be another one
+/// without a word.
+fn check_sort(name: &str, m: &Map<String, J>, known: &[&str]) -> EsResult<()> {
+    for (k, v) in m {
+        if !known.contains(&k.as_str()) {
+            let hint = query::did_you_mean(k, known);
+            return Err(EsError::x_content(format!("[{{pos}}] [{name}] unknown field [{k}]{hint}")).at_key(k));
+        }
+        let fits = match k.as_str() {
+            "order" | "mode" | "unmapped_type" | "numeric_type" | "format" => v.is_string(),
+            "type" => v.is_string() || name != "_script",
+            "missing" => !v.is_array() && !v.is_object(),
+            _ => true,
+        };
+        if !fits {
+            let token = query::token_name(v);
+            let why = format!("[{{pos}}] [{name}] {k} doesn't support values of type: {token}");
+            return Err(EsError::x_content(why).at_value(k));
+        }
+    }
+    Ok(())
+}
+
+/// The error of an option of the sort or collapse `name` whose value is not one it can have.
+fn bad_sort(name: &str, key: &str, e: EsError) -> EsError {
+    let mut out = EsError::x_content(format!("[{{pos}}] [{name}] failed to parse field [{key}]"));
+    out.extra.push(("caused_by".into(), J::Object(e.cause())));
+    out.at_value(key)
+}
+
+fn sort_mode(mode: &str) -> Option<SortMode> {
+    Some(match mode.to_lowercase().as_str() {
+        "min" => SortMode::Min,
+        "max" => SortMode::Max,
+        "sum" => SortMode::Sum,
+        "avg" => SortMode::Avg,
+        "median" => SortMode::Median,
+        _ => return None,
     })
 }
 
-fn parse_order(m: &Map<String, J>, default_desc: bool) -> EsResult<bool> {
-    match m.get("order").and_then(|x| x.as_str()) {
-        None => Ok(default_desc),
-        Some(o) if o.eq_ignore_ascii_case("desc") => Ok(true),
-        Some(o) if o.eq_ignore_ascii_case("asc") => Ok(false),
-        Some(o) => Err(EsError::illegal(format!("Unknown SortOrder [{o}]"))),
+fn parse_sort_mode(name: &str, m: &Map<String, J>) -> EsResult<Option<SortMode>> {
+    let Some(mode) = m.get("mode").and_then(J::as_str) else {
+        return Ok(None);
+    };
+    let of = sort_mode(mode).ok_or_else(|| EsError::illegal(format!("Unknown SortMode [{mode}]")));
+    of.map(Some).map_err(|e| bad_sort(name, "mode", e))
+}
+
+/// Whether the order is a descending one.
+fn sort_order(o: &str) -> EsResult<bool> {
+    match o {
+        o if o.eq_ignore_ascii_case("desc") => Ok(true),
+        o if o.eq_ignore_ascii_case("asc") => Ok(false),
+        o => Err(EsError::illegal(format!(
+            "No enum constant org.elasticsearch.search.sort.SortOrder.{}",
+            o.to_uppercase()
+        ))),
     }
 }
 
+fn parse_order(name: &str, m: &Map<String, J>, default_desc: bool) -> EsResult<bool> {
+    match m.get("order").and_then(J::as_str) {
+        None => Ok(default_desc),
+        Some(o) => sort_order(o).map_err(|e| bad_sort(name, "order", e)),
+    }
+}
+
+fn no_points() -> EsError {
+    EsError::illegal("Geo distance sorting needs at least one point.")
+}
+
 fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
-    let mut field = None;
-    let method = Validation::parse(m.get("validation_method")).map_err(EsError::illegal)?;
+    let point = |v: &J| {
+        crate::geo::read_point(v).map_err(|e| match crate::geo::bad_hash(v) {
+            Some(why) => EsError::new(400, "parse_exception", why),
+            None => EsError::parsing(format!("[_geo_distance] malformed point: {e}")),
+        })
+    };
+    let mut field: Option<(String, Vec<(f64, f64)>)> = None;
+    let options = [
+        "order",
+        "unit",
+        "mode",
+        "distance_type",
+        "ignore_unmapped",
+        "validation_method",
+    ];
+    // (an array is the points of a field whatever its key is; the other values are read as texts, a null as nothing)
+    let option = |k: &str| -> Option<std::borrow::Cow<'_, str>> {
+        match m.get(k)? {
+            J::String(s) => Some(s.as_str().into()),
+            v @ (J::Number(_) | J::Bool(_)) => Some(v.to_string().into()),
+            _ => None,
+        }
+    };
+    let method = match option("validation_method") {
+        Some(v) => Validation::parse(Some(&J::String(v.into_owned()))).map_err(EsError::illegal)?,
+        None => Validation::parse(None).map_err(EsError::illegal)?,
+    };
     for (k, v) in m {
         match k.as_str() {
-            "order" | "unit" | "mode" | "distance_type" | "ignore_unmapped" | "validation_method" => {}
+            k if options.contains(&k) && !v.is_array() && !v.is_object() => {}
             "nested" | "nested_path" | "nested_filter" => {
                 return Err(EsError::unsupported(format!("sort option [{k}]")));
             }
             name => {
-                let bad_point = |why: String| EsError::parsing(format!("[_geo_distance] malformed point: {why}"));
+                if !(v.is_array() || v.is_object() || v.is_string()) {
+                    return Err(EsError::parsing(format!("[_geo_distance] does not support [{name}]")).at_value(name));
+                }
+                if let Some((there, _)) = field.as_ref().filter(|f| f.0 != name && !v.is_array()) {
+                    let why = format!("Trying to reset fieldName to [{name}], already set to [{there}].");
+                    return Err(EsError::parsing(why).at_value(name));
+                }
                 // one point, or an array of points; `[lon, lat]` is a single point
                 let mut pts: Vec<(f64, f64)> = match v {
-                    J::Array(a) if !(a.len() == 2 && a.iter().all(|x| x.is_number())) => a
-                        .iter()
-                        .map(crate::geo::read_point)
-                        .collect::<Result<_, _>>()
-                        .map_err(bad_point)?,
-                    one => vec![crate::geo::read_point(one).map_err(bad_point)?],
+                    J::Array(a) if !(a.len() == 2 && a.iter().all(|x| x.is_number())) => {
+                        a.iter().map(point).collect::<EsResult<_>>()?
+                    }
+                    one => vec![point(one)?],
                 };
                 if pts.is_empty() {
-                    return Err(EsError::parsing("[_geo_distance] requires at least one point"));
+                    return Err(no_points());
                 }
                 for (lat, lon) in pts.iter_mut() {
                     let bad = [
@@ -439,34 +639,56 @@ fn parse_geo_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
                         _ => {}
                     }
                 }
-                field = Some((name.to_string(), pts));
+                // (the points of all of them, in the field of the last)
+                let mut all = field.map(|f| f.1).unwrap_or_default();
+                all.extend(pts);
+                field = Some((name.to_string(), all));
             }
         }
     }
-    let (field, points) = field.ok_or_else(|| EsError::parsing("[_geo_distance] requires a field and a point"))?;
-    let unit = m.get("unit").and_then(|x| x.as_str()).unwrap_or("m");
-    let unit_m = crate::geo::unit_meters(unit)
-        .ok_or_else(|| EsError::illegal(format!("No matching distance unit found for [{unit}]")))?;
-    let plane = match m.get("distance_type").and_then(|x| x.as_str()) {
+    let (field, points) = field.ok_or_else(no_points)?;
+    let unit = option("unit").unwrap_or("m".into());
+    let unit_m =
+        crate::geo::unit_meters(&unit).ok_or_else(|| EsError::illegal(format!("No distance unit match [{unit}]")))?;
+    let plane = match option("distance_type").as_deref() {
         None | Some("arc") => false,
         Some("plane") => true,
-        Some(other) => return Err(EsError::illegal(format!("No GeoDistance defined for [{other}]"))),
+        Some(other) => return Err(EsError::illegal(format!("No geo distance for [{other}]"))),
     };
-    let mode = parse_sort_mode(m)?;
+    let mode = match option("mode") {
+        None => None,
+        Some(x) => Some(sort_mode(&x).ok_or_else(|| EsError::illegal(format!("Unknown SortMode [{x}]")))?),
+    };
     if matches!(mode, Some(SortMode::Sum)) {
         return Err(EsError::illegal(
             "sort_mode [sum] isn't supported for sorting by geo distance",
         ));
     }
+    let ignore_unmapped = match m.get("ignore_unmapped") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(J::String(s)) => match s.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => {
+                let why = format!("Failed to parse value [{s}] as only [true] or [false] are allowed.");
+                return Err(EsError::illegal(why));
+            }
+        },
+        Some(v) => {
+            let why = format!("[{{pos}}] Current token ({}) not of boolean type", query::lexed(v));
+            return Err(EsError::x_content(why).at_value("ignore_unmapped"));
+        }
+    };
     Ok(SortSpec {
         field: SortField::Geo(Arc::new(GeoSort {
             field,
             points,
             unit_m,
             plane,
-            ignore_unmapped: m.get("ignore_unmapped").and_then(|x| x.as_bool()).unwrap_or(false),
+            ignore_unmapped,
         })),
-        desc: parse_order(m, false)?,
+        desc: option("order").map_or(Ok(false), |o| sort_order(&o))?,
         missing_first: false,
         missing_value: None,
         mode,
@@ -480,12 +702,17 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
     if m.contains_key("nested") {
         return Err(EsError::unsupported("sort option [nested] of a [_script] sort"));
     }
+    check_sort("_script", m, &["script", "type", "order", "mode", "nested"])?;
+    parse_sort_mode("_script", m)?;
     let script = m.get("script").ok_or_else(|| EsError::illegal("Required [script]"))?;
     let kind = match m.get("type").and_then(|x| x.as_str()) {
         Some(t) if t.eq_ignore_ascii_case("number") => ScriptKey::Number,
         Some(t) if t.eq_ignore_ascii_case("string") => ScriptKey::Text,
         Some(t) if t.eq_ignore_ascii_case("version") => ScriptKey::Version,
-        Some(other) => return Err(EsError::illegal(format!("Unknown ScriptSortType [{other}]"))),
+        Some(other) => {
+            let e = EsError::illegal(format!("Unknown ScriptSortType [{other}]"));
+            return Err(bad_sort("_script", "type", e));
+        }
         None => return Err(EsError::illegal("Required [type]")),
     };
     let context = match kind {
@@ -497,7 +724,7 @@ fn parse_script_sort(m: &Map<String, J>) -> EsResult<SortSpec> {
         .map_err(|e| EsError::wrapped(e, "[_script] failed to parse field [script]"))?;
     Ok(SortSpec {
         field: SortField::Script(Arc::new(ScriptSort { script, kind })),
-        desc: parse_order(m, false)?,
+        desc: parse_order("_script", m, false)?,
         missing_first: false,
         missing_value: None,
         mode: None,
@@ -557,41 +784,47 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
         let default_desc = matches!(field, SortField::Score);
         let (mut desc, mut missing_first, mut missing_value, mut mode) = (default_desc, false, None, None);
         let mut numeric = None;
-        let unmapped = opts
-            .and_then(|o| o.get("unmapped_type"))
-            .and_then(|t| t.as_str())
-            .map(String::from);
-        let format = match opts.and_then(|o| o.get("format")) {
-            Some(_) if matches!(field, SortField::Score) => {
-                return Err(EsError::x_content("[_score] unknown field [format]"))
-            }
-            // (a document number has none to print it by)
-            Some(J::String(_)) if matches!(field, SortField::Doc | SortField::ShardDoc) => None,
-            Some(J::String(f)) => Some(f.clone()),
-            Some(v) => {
-                let what = crate::vectors::token_name(v);
+        let of = match field {
+            SortField::Score => "_score",
+            _ => "field_sort",
+        };
+        if let Some(J::Object(m)) = opts {
+            if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
                 return Err(EsError::x_content(format!(
-                    "[field_sort] format doesn't support values of type: {what}"
+                    "[field_sort] unknown field [{k}] did you mean [nested]?"
                 )));
             }
-            None => None,
-        };
+            let known: &[&str] = match field {
+                SortField::Score => &["order"],
+                _ => &[
+                    "order",
+                    "missing",
+                    "unmapped_type",
+                    "format",
+                    "numeric_type",
+                    "mode",
+                    "nested",
+                ],
+            };
+            check_sort(of, m, known)?;
+        }
+        let text = |k: &str| opts.and_then(|o| o.get(k)).and_then(J::as_str).map(String::from);
+        let unmapped = text("unmapped_type");
+        // (a document number has none to print it by)
+        let format = text("format").filter(|_| !matches!(field, SortField::Doc | SortField::ShardDoc));
         match opts {
             Some(J::String(o)) => {
-                desc = parse_order(
-                    &Map::from_iter([("order".to_string(), J::String(o.clone()))]),
-                    default_desc,
-                )?
+                desc = sort_order(o)?;
             }
             Some(J::Object(m)) => {
-                desc = parse_order(m, default_desc)?;
+                desc = parse_order(of, m, default_desc)?;
                 match m.get("missing") {
                     Some(J::String(s)) if s == "_first" => missing_first = true,
                     Some(J::String(s)) if s == "_last" => {}
                     Some(J::Null) | None => {}
                     Some(x) => missing_value = Some(x.clone()),
                 }
-                mode = parse_sort_mode(m)?;
+                mode = parse_sort_mode(of, m)?;
                 if let Some(n) = m.get("numeric_type") {
                     numeric = sortform::NumericType::parse(n)?;
                 }
@@ -608,21 +841,15 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
                         numeric,
                     });
                 }
-                if let Some(k) = m.keys().find(|k| matches!(k.as_str(), "nested_path" | "nested_filter")) {
-                    return Err(EsError::x_content(format!(
-                        "[field_sort] unknown field [{k}] did you mean [nested]?"
-                    )));
-                }
-                for k in m.keys() {
-                    if !matches!(
-                        k.as_str(),
-                        "order" | "missing" | "unmapped_type" | "format" | "numeric_type" | "mode"
-                    ) {
-                        return Err(EsError::unsupported(format!("sort option [{k}]")));
-                    }
-                }
             }
-            Some(_) => return Err(EsError::parsing("[sort] malformed")),
+            Some(v) => {
+                let token = match v {
+                    J::Array(a) => a.first().map_or("END_ARRAY", query::token_name),
+                    _ => "END_OBJECT",
+                };
+                let why = format!("[{{pos}}] [{of}] Expected START_OBJECT but was: {token}");
+                return Err(EsError::x_content(why).at_value(name));
+            }
             None => {}
         }
         Ok(SortSpec {
@@ -643,11 +870,17 @@ fn parse_sort_item(v: &J) -> EsResult<SortSpec> {
             match (k.as_str(), o) {
                 ("_geo_distance", J::Object(g)) => parse_geo_sort(g),
                 ("_script", J::Object(sc)) => parse_script_sort(sc),
-                ("_geo_distance" | "_script", _) => Err(EsError::parsing(format!("[{k}] malformed"))),
+                ("_geo_distance", _) => Err(no_points()),
+                ("_script", _) => {
+                    let why = "[{pos}] [_script] Expected START_OBJECT but was: END_OBJECT";
+                    Err(EsError::x_content(why).at_value(k))
+                }
                 _ => mk(k, Some(o)),
             }
         }
-        _ => Err(EsError::parsing("[sort] malformed")),
+        _ => Err(EsError::illegal(
+            "malformed sort format, within the sort array, an object, or an actual string are allowed",
+        )),
     }
 }
 
@@ -926,31 +1159,32 @@ impl SearchReq {
             ),
         };
         let terminate_after = num("terminate_after", 0)? as u64;
-        let stored = match o.get("stored_fields") {
-            None => match param("stored_fields").as_deref() {
-                None => Stored::Default,
-                Some("_none_") => Stored::Nothing,
-                Some(list) => Stored::Listed {
-                    source: list.split(',').any(|f| f == "_source"),
-                },
-            },
-            Some(J::String(x)) if x == "_none_" => Stored::Nothing,
-            Some(J::String(x)) => Stored::Listed { source: x == "_source" },
-            Some(J::Array(a)) => Stored::Listed {
-                source: a.iter().any(|x| x.as_str() == Some("_source")),
-            },
-            Some(_) => return Err(EsError::parsing("[stored_fields] malformed")),
+        let listed: Option<Vec<String>> = match (o.get("stored_fields"), param("stored_fields")) {
+            (Some(J::String(x)), _) => Some(vec![x.clone()]),
+            (Some(J::Array(a)), _) => Some(a.iter().map(query::json_text).collect()),
+            (Some(_), _) => return Err(EsError::parsing("[stored_fields] malformed")),
+            (None, Some(list)) => Some(list.split(',').map(String::from).collect()),
+            (None, None) => None,
         };
-        let mut stored_fields: Vec<String> = match (o.get("stored_fields"), param("stored_fields")) {
-            (Some(J::String(x)), _) => vec![x.clone()],
-            (Some(J::Array(a)), _) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
-            (None, Some(list)) => list.split(',').map(String::from).collect(),
-            _ => Vec::new(),
+        let stored = match listed.as_deref() {
+            None => Stored::Default,
+            Some([one]) if one == "_none_" => Stored::Nothing,
+            Some(list) if list.iter().any(|f| f == "_none_") => {
+                return Err(EsError::illegal("cannot combine _none_ with other fields"));
+            }
+            // (`_source` among them counts more than that it is not wanted)
+            Some(list) => Stored::Listed {
+                source: list.iter().any(|f| f == "_source")
+                    || !matches!(o.get("_source"), None | Some(J::Null | J::Bool(false))),
+            },
         };
+        let mut stored_fields = listed.unwrap_or_default();
         stored_fields.retain(|f| f != "_source" && f != "_none_");
         if stored == Stored::Nothing && o.get("_source").is_some_and(|x| x != &J::Bool(false)) {
-            return Err(EsError::illegal(
-                "[stored_fields] cannot be disabled if [_source] is requested",
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: [stored_fields] cannot be disabled if [_source] is requested;",
             ));
         }
         let field_list = |k: &str| -> EsResult<Vec<crate::hitfields::FieldReq>> {
@@ -968,26 +1202,6 @@ impl SearchReq {
                 (None, None) => Ok(vec![]),
             }
         };
-        // (`index.max_script_fields`, `index.max_docvalue_fields_search`)
-        let count = |key: &str, most: usize, setting: &str| {
-            let n = match o.get(key) {
-                Some(J::Object(m)) => m.len(),
-                Some(J::Array(a)) => a
-                    .iter()
-                    .filter_map(|f| f.as_str().or_else(|| f.get("field")?.as_str()))
-                    .collect::<std::collections::HashSet<_>>()
-                    .len(),
-                _ => 0,
-            };
-            match n > most {
-                true => Err(EsError::illegal(format!(
-                    "Trying to retrieve too many {key}. Must be less than or equal to: [{most}] but was [{n}]. This limit can be set by changing the [{setting}] index level setting."
-                ))),
-                false => Ok(()),
-            }
-        };
-        count("script_fields", 32, "index.max_script_fields")?;
-        count("docvalue_fields", 100, "index.max_docvalue_fields_search")?;
         let mut script_fields = Vec::new();
         for (name, def) in o.get("script_fields").and_then(|x| x.as_object()).into_iter().flatten() {
             let script = def
@@ -1011,30 +1225,7 @@ impl SearchReq {
             Some(one) => vec![one],
         };
         for d in rescore_defs {
-            let qd = d
-                .get("query")
-                .ok_or_else(|| EsError::parsing("[rescore] requires [query]: other rescorers are not supported"))?;
-            let weight = |k: &str| match qd.get(k).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32 {
-                w if w.is_finite() => Ok(w),
-                w => Err(EsError::illegal(format!("[{k}] must be a finite float, got {w}"))),
-            };
-            rescore.push(Rescore {
-                window: d.get("window_size").and_then(|x| x.as_u64()).unwrap_or(10) as usize,
-                query: query::parse(
-                    qd.get("rescore_query")
-                        .ok_or_else(|| EsError::parsing("[rescore] [query] requires [rescore_query]"))?,
-                )?,
-                query_weight: weight("query_weight")?,
-                rescore_weight: weight("rescore_query_weight")?,
-                mode: match qd.get("score_mode").and_then(|x| x.as_str()) {
-                    None | Some("total") => RescoreMode::Total,
-                    Some("multiply") => RescoreMode::Multiply,
-                    Some("avg") => RescoreMode::Avg,
-                    Some("max") => RescoreMode::Max,
-                    Some("min") => RescoreMode::Min,
-                    Some(other) => return Err(EsError::illegal(format!("[rescore] illegal score_mode [{other}]"))),
-                },
-            });
+            rescore.push(Rescore::parse(d)?);
         }
         if !rescore.is_empty() && sort.iter().any(|x| !matches!(x.field, SortField::Score)) {
             return Err(EsError::new(
@@ -1043,52 +1234,48 @@ impl SearchReq {
                 "Validation Failed: 1: Cannot use [sort] option in conjunction with [rescore].;",
             ));
         }
-        if let Some(r) = rescore.iter().find(|r| r.window > query::limits::MAX_RESCORE_WINDOW) {
-            return Err(EsError::illegal(format!(
-                "Rescore window [{}] is too large. It must be less than [{}]. This prevents allocating massive heaps for storing the results to be rescored. This limit can be set by changing the [index.max_rescore_window] index level setting.",
-                r.window,
-                query::limits::MAX_RESCORE_WINDOW
-            )));
-        }
         if collapse.is_some() && !rescore.is_empty() {
             return Err(EsError::illegal("cannot use `collapse` in conjunction with `rescore`"));
         }
         let same = |c: &Collapse| matches!(&sort[..], [s] if matches!(&s.field, SortField::Field(f) if *f == c.field));
+        if from > 0 && o.contains_key("search_after") {
+            return Err(EsError::new(
+                400,
+                "action_request_validation_exception",
+                "Validation Failed: 1: [from] parameter must be set to 0 when [search_after] is used;",
+            ));
+        }
         if o.contains_key("search_after") && collapse.as_ref().is_some_and(|c| !same(c)) {
             return Err(EsError::illegal(
                 "Cannot use [collapse] in conjunction with [search_after] unless the search is sorted on the same field. Multiple sort fields are not allowed.",
             ));
         }
-        let mut indices_boost = Vec::new();
-        match o.get("indices_boost") {
-            None | Some(J::Null) => {}
-            Some(J::Array(a)) => {
-                for e in a {
-                    let m = e
-                        .as_object()
-                        .filter(|m| m.len() == 1)
-                        .ok_or_else(|| EsError::parsing("[indices_boost] entries must be objects with one index"))?;
-                    for (k, b) in m {
-                        indices_boost.push((
-                            k.clone(),
-                            b.as_f64()
-                                .ok_or_else(|| EsError::parsing("[indices_boost] boost must be a number"))?
-                                as f32,
-                        ));
-                    }
+        let mut boosts = Boosts::default();
+        for (at, e) in o
+            .get("indices_boost")
+            .and_then(J::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            crate::util::paced(1);
+            let m = e
+                .as_object()
+                .filter(|m| m.len() == 1)
+                .ok_or_else(|| EsError::parsing("[indices_boost] entries must be objects with one index"))?;
+            for (k, b) in m {
+                let Some(b) = b.as_f64().filter(|_| b.is_number()) else {
+                    let token = query::token_name(b);
+                    let why = format!("Expected [VALUE_NUMBER] in [indices_boost] but found [{token}]");
+                    return Err(EsError::parsing(why).at_value(k));
+                };
+                let b = b as f32;
+                if !b.is_finite() || b.is_sign_negative() {
+                    let b = crate::util_fmt::java_double_string(b as f64);
+                    return Err(EsError::illegal(format!("boost must be a positive float, got {b}")));
                 }
+                boosts.add(k, at, b);
             }
-            Some(J::Object(m)) => {
-                for (k, b) in m {
-                    indices_boost.push((
-                        k.clone(),
-                        b.as_f64()
-                            .ok_or_else(|| EsError::parsing("[indices_boost] boost must be a number"))?
-                            as f32,
-                    ));
-                }
-            }
-            Some(_) => return Err(EsError::parsing("[indices_boost] malformed")),
         }
         let deadline = match (o.get("timeout").map(crate::query::json_text), param("timeout")) {
             (Some(t), _) | (None, Some(t)) => {
@@ -1175,6 +1362,7 @@ impl SearchReq {
                 None if !script_fields.is_empty() || matches!(stored, Stored::Listed { source: false }) => {
                     SourceFilter::None
                 }
+                Some(J::Bool(false)) if stored == (Stored::Listed { source: true }) => SourceFilter::All,
                 v => parse_source(v)?,
             },
             track_total,
@@ -1199,7 +1387,7 @@ impl SearchReq {
             script_fields,
             collapse,
             rescore,
-            indices_boost,
+            indices_boost: Arc::new(boosts),
             profile: flag("profile")?,
             runtime: match o.get("__runtime_cols") {
                 Some(J::Object(m)) => m
@@ -1231,10 +1419,7 @@ impl SearchReq {
 
     /// Boost of an index from `indices_boost` (the first entry whose name or pattern matches).
     fn index_boost(&self, index: &str) -> f32 {
-        self.indices_boost
-            .iter()
-            .find(|(p, _)| p == index || crate::util::stars(p, index))
-            .map_or(1.0, |(_, b)| *b)
+        self.indices_boost.of(index)
     }
 
     /// Whether the time asked for is over.
@@ -1248,13 +1433,13 @@ impl SearchReq {
     }
 
     /// Whether the shard may take the shortcuts that assume a plain top-N query.
-    fn plain(&self, index: &str) -> bool {
+    fn plain(&self, boost: f32) -> bool {
         self.min_score.is_none()
             && self.terminate_after == 0
             && self.rescore.is_empty()
             && self.collapse.is_none()
             && self.deadline.is_none()
-            && self.index_boost(index) == 1.0
+            && boost == 1.0
     }
 
     fn needs_scores(&self) -> bool {
@@ -1330,7 +1515,7 @@ pub fn cmp_keys(specs: &[SortSpec], a: &[SK], b: &[SK]) -> Ordering {
         let o = match (&a[i], &b[i]) {
             (SK::F(x), SK::F(y)) => cmp_f64(*x, *y),
             (SK::I(x), SK::I(y)) => x.cmp(y),
-            (SK::Score(x), SK::Score(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+            (SK::Score(x), SK::Score(y)) => cmp_score(*x, *y),
             (SK::S(x), SK::S(y)) => match (x, y) {
                 (Some(x), Some(y)) => x.as_bytes().cmp(y.as_bytes()),
                 (None, None) => Ordering::Equal,
@@ -2179,6 +2364,24 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
             (SK::F(x), None) => SK::F(x as f32 as f64),
             (k, _) => k,
         },
+        // (whole numbers are added as such, and the one in the middle is not rounded)
+        KeySrc::Agg(dv, mv, mode, true, m) if matches!(mv.vals(), crate::index::MvVals::I(_)) => {
+            let (Some(first), crate::index::MvVals::I(v)) = (dv.i64(row as usize), mv.vals()) else {
+                return m.clone();
+            };
+            let r = mv.range(row);
+            let n = r.len() + 1;
+            let get = |i: usize| if i == 0 { first } else { v.get(r.start + i - 1) };
+            let sum = || (0..n).map(get).fold(0i64, i64::wrapping_add);
+            let round = |x: f64| crate::present::java_round(x) as i64;
+            SK::I(match mode {
+                _ if n == 1 => first,
+                SortMode::Sum => sum(),
+                SortMode::Avg => round(sum() as f64 / n as f64),
+                _ if n % 2 == 1 => get(n / 2),
+                _ => round((get(n / 2 - 1) as f64 + get(n / 2) as f64) / 2.0),
+            })
+        }
         KeySrc::Agg(dv, mv, mode, int, m) => {
             let Some(first) = dv.f64(row as usize) else {
                 return m.clone();
@@ -2206,38 +2409,40 @@ fn make_key_rare(k: &KeySrc, row: u32, score: f32) -> SK {
         }
         KeySrc::Geo(pts, g, mode, far) => {
             // the distances of every point of the document to every point of the sort
+            let each = |on: &mut dyn FnMut(f64)| {
+                let mut pace = crate::util::Pace::default();
+                pts.each(row, |la, lo| {
+                    // (the coordinates of the doc values, as Elasticsearch reads them)
+                    let (la, lo) = crate::geo::quantize(la, lo);
+                    for p in &g.points {
+                        pace.step(64);
+                        let m = if g.plane {
+                            crate::geo::plane_m(la, lo, p.0, p.1)
+                        } else {
+                            crate::geo::sloppy_m(la, lo, p.0, p.1)
+                        };
+                        // (each distance in the unit of the sort, before the mode combines them)
+                        on(m / g.unit_m)
+                    }
+                })
+            };
+            if !matches!(mode, Some(SortMode::Avg | SortMode::Median)) {
+                let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+                each(&mut |d| (least, most) = (least.min(d), most.max(d)));
+                return SK::F(if *far && most != f64::NEG_INFINITY { most } else { least });
+            }
             let mut all: Vec<f64> = Vec::new();
-            pts.each(row, |la, lo| {
-                // (the coordinates of the doc values, as Elasticsearch reads them)
-                let (la, lo) = crate::geo::quantize(la, lo);
-                // (each distance in the unit of the sort, before the mode combines them)
-                all.extend(g.points.iter().map(|p| {
-                    let m = if g.plane {
-                        crate::geo::plane_m(la, lo, p.0, p.1)
-                    } else {
-                        crate::geo::sloppy_m(la, lo, p.0, p.1)
-                    };
-                    m / g.unit_m
-                }))
-            });
+            each(&mut |d| all.push(d));
             if all.is_empty() {
                 return SK::F(f64::INFINITY);
             }
             // (in ascending order, as Elasticsearch's sorted values are summed)
-            all.sort_by(|a, b| cmp_f64(*a, *b));
+            all.sort_unstable_by(|a, b| cmp_f64(*a, *b));
+            let n = all.len();
             let d = match mode {
-                Some(SortMode::Avg) => all.iter().sum::<f64>() / all.len() as f64,
-                Some(SortMode::Median) => {
-                    all.sort_by(|a, b| cmp_f64(*a, *b));
-                    let n = all.len();
-                    if n % 2 == 1 {
-                        all[n / 2]
-                    } else {
-                        (all[n / 2 - 1] + all[n / 2]) / 2.0
-                    }
-                }
-                _ if *far => all.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                _ => all.iter().copied().fold(f64::INFINITY, f64::min),
+                Some(SortMode::Avg) => all.iter().sum::<f64>() / n as f64,
+                _ if n % 2 == 1 => all[n / 2],
+                _ => (all[n / 2 - 1] + all[n / 2]) / 2.0,
             };
             SK::F(d)
         }
@@ -2525,6 +2730,16 @@ fn collapse_source(c: &Collapse, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<
 }
 
 /// `rescore`: the best `window` candidates of the shard get a second score from another query.
+/// The order of scores: what is no number (the weights of a rescore can give it) is the least of them, as an order that
+/// makes it equal to all would be none.
+#[inline]
+fn cmp_score(a: f32, b: f32) -> Ordering {
+    a.partial_cmp(&b).unwrap_or_else(|| {
+        let of = |x: f32| if x.is_nan() { f32::NEG_INFINITY } else { x };
+        of(a).total_cmp(&of(b))
+    })
+}
+
 fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [Cand]) -> EsResult<()> {
     for r in &req.rescore {
         let n = r.window.min(cands.len());
@@ -2559,12 +2774,7 @@ fn apply_rescore(ctx: &ShardCtx<'_>, t: &Target, req: &SearchReq, cands: &mut [C
             c.score *= r.query_weight;
             c.keys[0] = SK::Score(c.score);
         }
-        cands.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(Ordering::Equal)
-                .then(a.doc.cmp(&b.doc))
-        });
+        cands.sort_by(|a, b| cmp_score(b.score, a.score).then(a.doc.cmp(&b.doc)));
     }
     Ok(())
 }
@@ -2746,6 +2956,10 @@ fn search_shard(
     } else {
         ctx.own_check(&req.query, false)?;
     }
+    for q in req.post_filter.iter().chain(req.rescore.iter().map(|r| &r.query)) {
+        ctx.check_sizes(q).map_err(|e| query::unmade(e.reason))?;
+    }
+    crate::nested::check_asked(&ctx, req)?;
     check_sorts(&ctx, specs)?;
     if let Some(c) = &req.collapse {
         collapse_field(c, &mapping)?;
@@ -2779,10 +2993,10 @@ fn search_shard(
         None => None,
     };
     if req.has_nested {
-        crate::nested::check_request(req, &mapping)?;
+        crate::nested::check_request(req, &mapping, crate::nested::inner_window(&t.index.settings))?;
     }
     let boost = req.index_boost(&t.index.name);
-    let plain = req.plain(&t.index.name);
+    let plain = req.plain(boost);
     let (mut seen, mut terminated, mut timed_out) = (0u64, false, false);
     // collapse: the best candidate of every group seen so far
     let mut groups: std::collections::HashMap<GroupKey, Cand> = std::collections::HashMap::new();
@@ -3378,13 +3592,20 @@ fn search_shard(
                 }
                 if req.terminate_after > 0 {
                     let left = req.terminate_after - seen;
-                    if docs.len() >= left {
-                        terminated = true;
-                        if let Some(first_out) = docs.select(left as u32) {
-                            docs.remove_range(first_out..);
-                        }
+                    // (the hits it counts are those the `post_filter` leaves; the documents beside them are aggregated)
+                    let passed = match &req.post_filter {
+                        Some(pf) => Some(exec::filter_within(&ctx, pf, st, &docs)?),
+                        None => None,
+                    };
+                    let counted = passed.as_ref().unwrap_or(&docs);
+                    // (a shard with exactly as many hits is at its end, unless another segment follows)
+                    let n = counted.len();
+                    let cut = counted.select(left as u32);
+                    terminated = n > left || n == left && si + 1 < segs.len();
+                    if let Some(first_out) = cut {
+                        docs.remove_range(first_out..);
                     }
-                    seen += docs.len();
+                    seen += n.min(left);
                 }
             }
             Ok((res, docs))
@@ -4436,6 +4657,58 @@ impl ReqCache {
     }
 }
 
+/// The keys of [`REQ_CACHE`] whose answers are being made.
+#[derive(Default)]
+pub struct Making(
+    rdb_common::sync::Mutex<std::collections::HashSet<String>>,
+    rdb_common::sync::Condvar,
+);
+
+pub static MAKING: rdb_common::sync::LazyLock<Making> = rdb_common::sync::LazyLock::new(Making::default);
+
+/// One makes the answer of a key until this is dropped.
+pub struct Made<'a>(&'a Making, String);
+
+impl Drop for Made<'_> {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+        self.0 .1.notify_all();
+    }
+}
+
+impl Making {
+    /// `Some`: nobody is at work at the key, the caller is now. `None`: somebody was, and has come to an end, or takes
+    /// longer than anybody should wait.
+    pub fn begin(&self, key: &str) -> Option<Made<'_>> {
+        /// (whoever waits keeps a thread of the server)
+        const LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+        let end = Instant::now() + LONGEST;
+        let mut keys = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if keys.insert(key.to_string()) {
+            return Some(Made(self, key.to_string()));
+        }
+        while keys.contains(key) && Instant::now() < end {
+            // (the client of this one may go meanwhile)
+            let short = std::time::Duration::from_millis(50);
+            keys = self.1.wait_timeout(keys, short).unwrap_or_else(|p| p.into_inner()).0;
+            drop(keys);
+            crate::util::in_time();
+            keys = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        }
+        None
+    }
+}
+
+/// The text of a request as a key of the cache: a long one by its hash. The key is copied for every shard and compared
+/// under the lock of the cache.
+pub fn short_key(k: String) -> String {
+    use sha2::Digest;
+    match k.len() > 1024 {
+        true => format!("#{}", crate::s3::hex(&sha2::Sha256::digest(k.as_bytes()))),
+        false => k,
+    }
+}
+
 /// Bytes written up to a size; a write past it fails.
 struct AtMost(Vec<u8>, usize);
 
@@ -4780,6 +5053,7 @@ pub fn search_with(
     // A shard that failed took its candidates with it: where the others left out hits for them, or stopped counting for
     // what it had counted, they are asked again, each for itself.
     let whole = |r: &EsResult<ShardResult>| r.as_ref().map_or(0, |r| r.total);
+    unfit_indices(exec, &mut results);
     if allow_partial && results.iter().any(Result::is_err) && results.iter().any(Result::is_ok) {
         let pruned = bound
             .as_ref()
@@ -4799,6 +5073,7 @@ pub fn search_with(
         }
     }
     // (an error says in which index it is)
+    unfit_indices(exec, &mut results);
     for (i, r) in results.iter_mut().enumerate() {
         if let Err(e) = r {
             if e.at_request || e.status == 403 {
@@ -4813,14 +5088,13 @@ pub fn search_with(
             }
         }
     }
-    unfit_indices(exec, &mut results);
     // stage `merge`: the shard results into one ranked page
     let t_merge = crate::obs::clock(&trace);
     let mut total = 0u64;
     let mut lists: Vec<Vec<Cand>> = Vec::new();
     let mut shard_aggs = Vec::new();
     let mut max_score = f32::NEG_INFINITY;
-    let mut failures: Vec<J> = Vec::new();
+    let mut failures = Failures::default();
     let mut failed = 0usize;
     let mut first_err: Option<EsError> = None;
     let mut only_400 = true;
@@ -4872,14 +5146,14 @@ pub fn search_with(
             let breaker = e.typ == "circuit_breaking_exception";
             if only_400 && failed == n {
                 // (one reason: the caller says what failed)
-                if failures.len() == 1 && !is_unmapped_sort(&e) {
+                if failures.0.len() == 1 && !is_unmapped_sort(&e) {
                     return Err(e);
                 }
                 let mut err = EsError::shard_failure(e, "");
                 err.extra
                     .iter_mut()
                     .filter(|x| x.0 == "failed_shards")
-                    .for_each(|x| x.1 = J::Array(failures.clone()));
+                    .for_each(|x| x.1 = J::Array(failures.0.clone()));
                 return Err(err);
             }
             let mut err = EsError::new(
@@ -4896,6 +5170,7 @@ pub fn search_with(
                     }
                     // (a scroll or a point in time that was closed, or whose time is over)
                     _ if failures
+                        .0
                         .iter()
                         .all(|f| f["reason"]["type"] == "search_context_missing_exception") =>
                     {
@@ -4915,7 +5190,7 @@ pub fn search_with(
             err.extra = vec![
                 ("phase".into(), J::String("query".into())),
                 ("grouped".into(), J::Bool(true)),
-                ("failed_shards".into(), J::Array(failures)),
+                ("failed_shards".into(), J::Array(failures.0)),
             ];
             if breaker {
                 err.extra.push(("caused_by".into(), J::Object(e.cause())));
@@ -4944,7 +5219,7 @@ pub fn search_with(
     timed_out |= !req.runtime_fields.is_empty() && req.is_late();
     let (mut hits, page) = match fetched {
         Ok(hits) => (hits, page),
-        Err(e) if e.status != 400 || e.at_request || !allow_partial || n == 1 => return Err(e),
+        Err(e) if e.status == 403 || e.at_request || !allow_partial || n == 1 => return Err(e),
         // a shard that cannot give its hits is a failed one: the page has those of the others
         Err(_) => {
             let mut by_shard: crate::btree::BTreeMap<usize, Vec<(usize, Cand)>> = Default::default();
@@ -4956,7 +5231,7 @@ pub fn search_with(
                 let (at, cands): (Vec<usize>, Vec<Cand>) = of.into_iter().unzip();
                 match fetch(&cands) {
                     Ok(hits) => there.extend(at.into_iter().zip(hits).zip(cands).map(|((a, h), c)| (a, h, c))),
-                    Err(e) if e.status == 400 && failed + 1 < n => {
+                    Err(e) if e.status != 403 && !e.at_request && failed + 1 < n => {
                         let (index, shard, node) = exec.describe(i);
                         failed += 1;
                         let e = crate::api::in_index(e, &index, &exec.index_uuid(i));
@@ -4973,7 +5248,17 @@ pub fn search_with(
         for (hit, cand) in hits.iter_mut().zip(&page) {
             let mut inner = Map::new();
             for (name, def) in &col.inner_hits {
-                inner.insert(name.clone(), collapse_inner_hits(exec, req, col, cand, def, pool)?);
+                let (found, late, lost) = collapse_inner_hits(exec, req, col, cand, def, pool, allow_partial)?;
+                timed_out |= late;
+                // (a shard that failed for one group only is a failed one all the same)
+                for f in lost {
+                    let same = |x: &J| x["index"] == f["index"] && x["shard"] == f["shard"];
+                    if !failures.0.iter().any(same) {
+                        failed = n.min(failed + 1);
+                        failures.0.push(f);
+                    }
+                }
+                inner.insert(name.clone(), found);
             }
             // (beside those of the nested queries)
             match hit.get_mut("inner_hits").and_then(|h| h.as_object_mut()) {
@@ -5032,10 +5317,10 @@ pub fn search_with(
     }
     out.insert(
         "_shards".into(),
-        if failures.is_empty() {
+        if failures.0.is_empty() {
             json!({"total": n, "successful": n, "skipped": 0, "failed": 0})
         } else {
-            json!({"total": n, "successful": n - failed, "skipped": 0, "failed": failed, "failures": failures})
+            json!({"total": n, "successful": n - failed, "skipped": 0, "failed": failed, "failures": failures.0})
         },
     );
     out.insert("hits".into(), J::Object(hits_obj));
@@ -5144,12 +5429,19 @@ fn query_type(q: &Q) -> &'static str {
 }
 
 /// Notes a failed shard. The shards of one index that fail the same way are one entry, as in Elasticsearch.
-fn add_failure(failures: &mut Vec<J>, e: &EsError, index: &str, shard: u32, node: &str) {
+fn add_failure(failures: &mut Failures, e: &EsError, index: &str, shard: u32, node: &str) {
     let reason = J::Object(e.cause());
-    if !failures.iter().any(|f| f["index"] == index && f["reason"] == reason) {
-        failures.push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
+    let of = failures.1.entry(index.to_string()).or_default();
+    if !of.iter().any(|i| failures.0[*i]["reason"] == reason) {
+        of.push(failures.0.len());
+        failures
+            .0
+            .push(json!({"shard": shard, "index": index, "node": node, "reason": reason}));
     }
 }
+
+/// The entries about failed shards, and where those of an index are.
+type Failures = (Vec<J>, std::collections::HashMap<String, Vec<usize>>);
 
 /// What an index cannot be asked (a field it does not have, or has with another type) fails on all of its shards, in
 /// Elasticsearch before a document is looked at. Here a shard without documents may not notice: it fails with the others.
@@ -5186,7 +5478,8 @@ fn collapse_inner_hits(
     cand: &Cand,
     def: &J,
     pool: &rayon::ThreadPool,
-) -> EsResult<J> {
+    allow_partial: bool,
+) -> EsResult<(J, bool, Vec<J>)> {
     let mut body: Map<String, J> = def.as_object().cloned().unwrap_or_default();
     body.shift_remove("name");
     body.shift_remove("ignore_unmapped");
@@ -5234,8 +5527,10 @@ fn collapse_inner_hits(
     inner.indices_boost = req.indices_boost.clone();
     let page = body.as_object().unwrap_or(&Map::new()).clone();
     let exec = exec.of_group(&group, &page, req.deadline);
-    let (out, _) = search_with(&*exec, &inner, pool, true)?;
-    Ok(json!({"hits": out["hits"]}))
+    let (mut out, _) = search_with(&*exec, &inner, pool, allow_partial)?;
+    let lost = out["_shards"]["failures"].as_array_mut().map(std::mem::take);
+    let late = out["timed_out"] == json!(true);
+    Ok((json!({"hits": out["hits"].take()}), late, lost.unwrap_or_default()))
 }
 
 /// Fetch phase: `_source`, sort values, highlighting, and the per-hit extras (`fields`, `_explanation`, ...).
@@ -5266,6 +5561,10 @@ const PAR_FETCH: usize = 64;
 const WARM_MIN: usize = 4;
 /// A page that needs more blocks than this decodes them as it goes: they are not all kept in memory at once for it.
 const WARM_MAX: usize = 256;
+/// The largest block decoded ahead: a block is closed after 64 KB, only long documents make larger ones.
+const WARM_BLOCK: usize = 4 << 20;
+/// The most bytes decoded ahead for a page.
+const WARM_BYTES: usize = 64 << 20;
 
 /// See [`ShardExec::warm`]: the hits of a sorted page are spread over the index, nearly each in a block of its
 /// own, and decoding these is most of the page's fetch.
@@ -5282,13 +5581,27 @@ fn warm_sources<'a>(page: &[Cand], seg: impl Fn(&Cand) -> &'a Arc<crate::index::
         return;
     }
     use rayon::prelude::*;
-    let cold: Vec<(&Arc<crate::index::Seg>, usize)> = cold.into_iter().map(|(_, b, i)| (seg(&page[i]), b)).collect();
+    let mut cold: Vec<(&Arc<crate::index::Seg>, usize, usize)> = cold
+        .into_iter()
+        .map(|(_, b, i)| (seg(&page[i]), b, seg(&page[i]).source_block(page[i].row).1))
+        .collect();
+    // (the cache does not take a large block, which the fetch would decode again, and a large page has them one by one)
+    cold.retain(|x| x.2 <= WARM_BLOCK);
+    if cold.iter().map(|x| x.2).sum::<usize>() > WARM_BYTES {
+        return;
+    }
     // (an error is met again, and reported, by the fetch)
     pool.install(|| {
-        cold.par_iter().for_each(|(s, b)| {
+        cold.par_iter().for_each(|(s, b, _)| {
             let _ = s.warm_source(*b);
         })
     });
+}
+
+/// The rows of the page that lie in the segment of `c`.
+fn rows_of(page: &[Cand], c: &Cand) -> RoaringBitmap {
+    let here = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
+    here.map(|o| o.row).collect()
 }
 
 /// The fetch phase proper. `nest` — the hits are nested objects (the `inner_hits` of a nested query): they
@@ -5421,7 +5734,10 @@ fn fetch_part(
 ) -> EsResult<Vec<J>> {
     /// The highlights of a page may take this long after the time of the search is over.
     const HIGHLIGHT: Duration = Duration::from_secs(10);
-    let began = Instant::now();
+    if inner_cache.end.get().is_none() {
+        let now = Instant::now();
+        (inner_cache.end).set(req.end().map(|end| end.max(now + HIGHLIGHT)));
+    }
     let mut hits = Vec::with_capacity(page.len());
     let IdReads { ids, vers } = reads;
     // the decoded `_source` block last used, and the segment it belongs to
@@ -5702,10 +6018,9 @@ fn fetch_part(
             let mut ctx = ShardCtx::new(t.index, t.snap, &mapping, true).with_names(&found[c.shard_idx]);
             ctx.runtime = req.runtime.clone();
             // (another runtime field that one of these reads is computed for the hits only, and for all of them at once)
-            let hits = shown_rows.entry((c.shard_idx, c.seg)).or_insert_with(|| {
-                let here = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
-                here.map(|o| o.row).collect()
-            });
+            let hits = shown_rows
+                .entry((c.shard_idx, c.seg))
+                .or_insert_with(|| rows_of(page, c));
             crate::runtime::show(
                 &req.runtime_fields,
                 &ctx,
@@ -5753,16 +6068,18 @@ fn fetch_part(
             if !req.script_fields.is_empty() {
                 use std::collections::hash_map::Entry;
                 // (a runtime field a script reads is computed for the hits only, and for all of them at once)
+                let own: RoaringBitmap;
                 let hits = match req.runtime.is_empty() {
-                    true => std::iter::once(c.row).collect(),
-                    false => page
-                        .iter()
-                        .filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg))
-                        .map(|o| o.row)
-                        .collect(),
+                    true => {
+                        own = std::iter::once(c.row).collect();
+                        &own
+                    }
+                    false => &*shown_rows
+                        .entry((c.shard_idx, c.seg))
+                        .or_insert_with(|| rows_of(page, c)),
                 };
                 let mut at = |ctx: &ShardCtx<'_>| -> EsResult<()> {
-                    crate::nested::among(ctx, st, &hits, || {
+                    crate::nested::among(ctx, st, hits, || {
                         for (name, sc) in &req.script_fields {
                             let key = (c.shard_idx, c.seg, name.as_str());
                             out.scripted(name, &sc.0, sc.1, |s| {
@@ -5818,8 +6135,7 @@ fn fetch_part(
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::hash_map::Entry::Vacant(e) => {
                             // (asked of the hits only)
-                            let hits = page.iter().filter(|o| (o.shard_idx, o.seg) == (c.shard_idx, c.seg));
-                            let hits = hits.map(|o| o.row).collect();
+                            let hits = rows_of(page, c);
                             e.insert(crate::nested::among(ctx, st, &hits, || ctx.eval(q, st, false))?.docs)
                         }
                     };
@@ -5871,7 +6187,7 @@ fn fetch_part(
                     .with_knn(&knns[c.shard_idx])),
             };
             // (the shards may have used all of the time: the page has its fragments, which take a moment as a rule)
-            match req.end().map(|end| end.max(began + HIGHLIGHT)) {
+            match inner_cache.end.get() {
                 None => all()?,
                 Some(end) => crate::util::finished_by(end, all).unwrap_or_else(|| {
                     Err(EsError::new(
@@ -7130,8 +7446,12 @@ mod fetch_bench {
         // per-span sums over traced scrolls
         let mut sums: crate::btree::BTreeMap<(u8, String), u64> = Default::default();
         for _ in 0..n {
-            let tr = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false)
-                .unwrap();
+            let tr = crate::obs::Trace::begin(
+                Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+                false,
+                true,
+            )
+            .unwrap();
             crate::obs::set_current(Some(tr.clone()));
             let mut o = Vec::new();
             scroll(&mut o);

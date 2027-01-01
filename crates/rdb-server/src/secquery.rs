@@ -1,13 +1,9 @@
 //! `_security/_query/role` and `_security/_query/user`: queries over the records of roles and users.
-use crate::api::body_json;
+use crate::api::{body_json, Server};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
-use crate::rights::strings;
 use serde_json::{json, Value as J};
 use std::cmp::Ordering;
-
-/// The most clauses inside one another.
-const DEEP: usize = 30;
 
 fn allowed(users: bool, field: &str) -> EsResult<()> {
     let ok = match users {
@@ -67,157 +63,50 @@ fn text(v: &J) -> Option<String> {
     }
 }
 
-fn words(t: &str) -> Vec<String> {
-    let w = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    w.map(str::to_lowercase).collect()
+/// The fields of a record: names are whole words to the queries, a description, a full name and an address are texts.
+fn mapping(users: bool) -> J {
+    let (word, text) = (json!({"type": "keyword"}), json!({"type": "text"}));
+    json!({"dynamic": false, "properties": match users {
+        true => json!({
+            "username": word, "roles": word, "full_name": text, "email": text, "enabled": {"type": "boolean"},
+        }),
+        false => json!({
+            "name": word, "description": text, "metadata": {"type": "flattened"},
+            "applications": {"properties": {"application": word, "privileges": word, "resources": word}},
+        }),
+    }})
 }
 
-struct Matcher {
-    users: bool,
-}
-
-impl Matcher {
-    fn all(&self, clauses: Option<&J>, doc: &J, deep: usize) -> EsResult<(usize, usize)> {
-        let list: Vec<&J> = match clauses {
-            None => vec![],
-            Some(J::Array(a)) => a.iter().collect(),
-            Some(one) => vec![one],
-        };
-        let mut yes = 0;
-        for c in &list {
-            yes += self.matches(c, doc, deep + 1)? as usize;
-        }
-        Ok((yes, list.len()))
-    }
-
-    /// (Every clause is looked at, also when the answer is known: a mistake in it is told.)
-    fn matches(&self, q: &J, doc: &J, deep: usize) -> EsResult<bool> {
-        let one = q.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next());
-        let Some((kind, body)) = one else {
-            return Err(EsError::parsing("query malformed, expected one name of a query"));
-        };
-        if deep > DEEP {
-            return Err(EsError::illegal(format!("a query of more than {DEEP} levels")));
-        }
-        if kind == "match_all" {
-            return Ok(true);
-        }
-        if kind == "bool" {
-            let known = ["must", "filter", "should", "must_not", "minimum_should_match", "boost"];
-            if let Some(k) = body
-                .as_object()
-                .and_then(|o| o.keys().find(|k| !known.contains(&k.as_str())))
-            {
-                return Err(EsError::parsing(format!("[bool] query does not support [{k}]")));
-            }
-            let part = |k: &str| self.all(body.get(k), doc, deep);
-            let (must, filter, should, not) = (part("must")?, part("filter")?, part("should")?, part("must_not")?);
-            let least = match body.get("minimum_should_match") {
-                None => (should.1 > 0 && must.1 + filter.1 == 0) as usize,
-                Some(v) => {
-                    let n = v.as_u64().or_else(|| v.as_str()?.parse().ok());
-                    n.ok_or_else(|| EsError::unsupported("[minimum_should_match] other than a number"))? as usize
-                }
-            };
-            return Ok(must.0 == must.1 && filter.0 == filter.1 && not.0 == 0 && should.0 >= least);
-        }
-        if kind == "exists" {
-            let f = body["field"]
-                .as_str()
-                .ok_or_else(|| EsError::illegal("[exists] must be provided with a [field]"))?;
-            allowed(self.users, f)?;
-            return Ok(!values(doc, f).is_empty());
-        }
-        if kind == "ids" {
-            let id = if self.users { &doc["username"] } else { &doc["name"] };
-            return Ok(strings(&body["values"]).any(|v| *id == *v));
-        }
-        let refused = || EsError::illegal(format!("Query type [{kind}] is not supported in this API"));
-        if !matches!(
-            kind.as_str(),
-            "term" | "terms" | "prefix" | "wildcard" | "range" | "match" | "match_phrase"
-        ) {
-            return Err(refused());
-        }
-        let named = body
-            .as_object()
-            .and_then(|o| o.iter().find(|(k, _)| *k != "boost" && *k != "_name"));
-        let Some((field, how)) = named else {
-            return Err(EsError::parsing(format!("[{kind}] query malformed, no field")));
-        };
-        allowed(self.users, field)?;
-        let has = values(doc, field);
-        let given = |k: &str| {
-            let v = if how.is_object() { how.get(k)? } else { how };
-            text(v)
-        };
-        let need = |k: &str| given(k).ok_or_else(|| EsError::illegal(format!("[{kind}] needs a value")));
-        // (a description is a text: words, in small letters)
-        let analyzed = field == "description" || field == "full_name" && kind.starts_with("match");
-        let has_words = || has.iter().flat_map(|v| words(v)).collect::<Vec<_>>();
-        let insensitive = how.get("case_insensitive") == Some(&J::Bool(true));
-        let small = |s: &str| if insensitive { s.to_lowercase() } else { s.to_string() };
-        let terms = if field == "description" {
-            has_words()
-        } else {
-            has.clone()
-        };
-        Ok(match kind.as_str() {
-            "term" => {
-                let v = small(&need("value")?);
-                terms.iter().any(|h| small(h) == v)
-            }
-            "terms" => how
-                .as_array()
-                .ok_or_else(|| EsError::parsing("[terms] query needs a list"))?
-                .iter()
-                .filter_map(text)
-                .any(|v| terms.contains(&v)),
-            "prefix" => {
-                let v = small(&need("value")?);
-                terms.iter().any(|h| small(h).starts_with(&v))
-            }
-            "wildcard" => {
-                let v = small(&given("value").or_else(|| given("wildcard")).ok_or_else(refused)?);
-                terms.iter().any(|h| crate::util::wildcard(&v, &small(h)))
-            }
-            "range" => {
-                let bound = |k: &str| how.get(k).and_then(text);
-                terms.iter().any(|h| {
-                    bound("gt").is_none_or(|b| *h > b)
-                        && bound("gte").is_none_or(|b| *h >= b)
-                        && bound("lt").is_none_or(|b| *h < b)
-                        && bound("lte").is_none_or(|b| *h <= b)
-                })
-            }
-            _ => {
-                let v = need("query")?;
-                match analyzed {
-                    false => has.contains(&v),
-                    true => {
-                        let (asked, there) = (words(&v), has_words());
-                        match kind == "match_phrase" {
-                            true => !asked.is_empty() && there.windows(asked.len()).any(|w| w == asked),
-                            false if how["operator"].as_str().is_some_and(|o| o.eq_ignore_ascii_case("and")) => {
-                                !asked.is_empty() && asked.iter().all(|a| there.contains(a))
-                            }
-                            false => asked.iter().any(|a| there.contains(a)),
-                        }
-                    }
-                }
-            }
-        })
-    }
+/// The documents `q` finds, by their place in `docs`.
+fn found(srv: &Server, q: &J, users: bool, docs: &[J]) -> EsResult<Vec<usize>> {
+    let of = |d: &J| {
+        let keys = mapping(users)["properties"].as_object().cloned().unwrap_or_default();
+        let given = keys.keys().filter(|k| !d[k.as_str()].is_null());
+        J::Object(given.map(|k| (k.clone(), d[k.as_str()].clone())).collect())
+    };
+    let name = if users { "username" } else { "name" };
+    let ids = docs.iter().map(|d| d[name].as_str().unwrap_or_default().to_string());
+    let records = ids.clone().zip(docs.iter().map(of)).collect();
+    let targets = crate::apikeys::in_memory(srv, "security", mapping(users), records)?;
+    let body = json!({"query": q, "sort": ["_doc"], "size": docs.len(), "_source": false, "track_total_hits": true});
+    let asked = crate::search::SearchReq::parse(&body, &[])?;
+    let (hits, _) = crate::search::search_cached(&targets, &asked, &srv.pool, None, false)?;
+    let at: std::collections::HashMap<String, usize> = ids.enumerate().map(|(i, n)| (n, i)).collect();
+    let hits = hits["hits"]["hits"].as_array().into_iter().flatten();
+    Ok(hits.filter_map(|h| at.get(h["_id"].as_str()?).copied()).collect())
 }
 
 /// Runs the query of the request over `docs`, which have their name under `username` or `name`.
-pub(crate) fn run(req: &Request, users: bool, mut docs: Vec<J>) -> EsResult<J> {
+pub(crate) fn run(srv: &Server, req: &Request, users: bool, mut docs: Vec<J>) -> EsResult<J> {
     let what = if users {
         "query_user_request_payload"
     } else {
         "query_role_request_payload"
     };
-    let body = body_json(req)?;
+    let mut body = body_json(req)?;
+    if !body.is_object() && !body.is_null() {
+        return Err(EsError::x_content(format!("[{what}] Expected START_OBJECT")));
+    }
     let known = ["query", "sort", "from", "size", "search_after"];
     if let Some(k) = body
         .as_object()
@@ -270,18 +159,23 @@ pub(crate) fn run(req: &Request, users: bool, mut docs: Vec<J>) -> EsResult<J> {
             _ => return Err(bad()),
         }
     }
-    let m = Matcher { users };
-    if let Some(q) = body.get("query").filter(|q| !q.is_null()) {
-        // (looked at once even where there is nothing to look in)
-        m.matches(q, &J::Null, 0)?;
-        let mut kept = Vec::new();
-        for d in docs {
-            crate::memgov::check_search("<security_query>")?;
-            if m.matches(q, &d, 0)? {
-                kept.push(d);
-            }
-        }
-        docs = kept;
+    if let Some(q) = body.get_mut("query").filter(|q| !q.is_null()) {
+        let fields: &[&str] = match users {
+            true => &["username", "roles", "full_name", "email", "enabled"],
+            false => &[
+                "name",
+                "description",
+                "metadata",
+                "applications.application",
+                "applications.privileges",
+                "applications.resources",
+            ],
+        };
+        crate::apikeys::check_query(q, 0, (&|f| allowed(users, f), fields))?;
+        let mut here: Vec<bool> = vec![false; docs.len()];
+        found(srv, q, users, &docs)?.into_iter().for_each(|i| here[i] = true);
+        let mut here = here.into_iter();
+        docs.retain(|_| here.next() == Some(true));
     }
     let mut rows: Vec<(Vec<Option<String>>, J)> = docs
         .into_iter()
@@ -341,6 +235,7 @@ mod tests {
 
     #[test]
     fn roles_are_found_by_what_they_say() {
+        let srv = crate::oracle::server();
         let role = |n: &str, reserved: bool, space: &str| {
             let metadata = if reserved {
                 json!({"_reserved": true})
@@ -358,7 +253,12 @@ mod tests {
             ]
         };
         let ask = |body: J| {
-            let r = run(&crate::oracle::request("POST", "/x", &body.to_string()), false, docs())?;
+            let r = run(
+                &srv,
+                &crate::oracle::request("POST", "/x", &body.to_string()),
+                false,
+                docs(),
+            )?;
             let names = r["roles"]
                 .as_array()
                 .unwrap()

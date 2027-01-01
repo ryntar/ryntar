@@ -1287,6 +1287,34 @@ pub fn indic_norm(w: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Every line of the table is a step or a rule that can be read, and the steps are those the stemmer takes.
+    #[test]
+    fn the_galician_table_is_whole() {
+        let data = include_str!("../data/rslp/galician.tsv");
+        for l in data.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = l.split('\t').collect();
+            assert_eq!(f.len(), 5, "{l}");
+            assert!(matches!(f[0], "S" | "R") && f[2].parse::<usize>().is_ok(), "{l}");
+        }
+        let steps = rslp_steps(data);
+        let mut names: Vec<&str> = steps.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let all = [
+            "Adverb",
+            "Augmentative",
+            "Noun",
+            "Plural",
+            "Unification",
+            "Verb",
+            "Vowel",
+        ];
+        assert_eq!(names, all);
+        assert!(steps.values().all(|s| !s.rules.is_empty()));
+        assert_eq!((galician("luces"), galician("casas")), ("luz".into(), "cas".into()));
+    }
+
     #[test]
     fn light_stemmers() {
         assert_eq!(super::italian_light("biciclette"), "biciclett");

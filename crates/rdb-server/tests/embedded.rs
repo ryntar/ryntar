@@ -1406,6 +1406,23 @@ fn mcp_scripts_combine_search_redis_and_writes_within_limits_and_permissions() {
         r#"try { es("GET", "/missing/_doc/1"); } catch (e) { return e.status; }"#,
     );
     assert_eq!((err, text.as_str()), (false, "404"));
+    // what a promise comes to is the result; one that nothing settles is an error
+    let (err, text) = mcp_run(&server, root, "return (async () => { await null; return 5; })()");
+    assert_eq!((err, text.as_str()), (false, "5"));
+    assert!(mcp_run(&server, root, "return new Promise(() => {})").0);
+    // a text of `_cat` stays one
+    let (_, text) = mcp_run(&server, root, r#"return typeof es("GET", "/_cat/count?h=count")"#);
+    assert_eq!(text, "\"string\"");
+    for bad in [
+        json!([]),
+        json!(5),
+        json!({"jsonrpc": "2.0", "id": 1, "method": 5}),
+        json!({"jsonrpc": "2.0"}),
+    ] {
+        let (_, v) = call(&server, root, "POST", "/_mcp", &bad.to_string());
+        let v = if v.is_array() { v[0].clone() } else { v };
+        assert_eq!(v["error"]["code"], -32600, "{bad}: {v}");
+    }
     let (err, text) = mcp_run(&server, root, "throw new Error('mine')");
     assert!(err && text.starts_with("mine"), "{text}");
     // the caller's permissions apply to every operation

@@ -1173,6 +1173,19 @@ pub fn sloppy_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     1.27420175428E7 * t.asin((key * 0.5).sqrt().min(1.0))
 }
 
+/// Whether a point is at most `meters` from a center, as Elasticsearch decides it: by the point its doc values hold
+/// ([`quantize`]) and [`sloppy_m`].
+pub fn in_circle(lat: f64, lon: f64, meters: f64, y: f64, x: f64) -> bool {
+    let (y, x) = quantize(y, x);
+    sloppy_m(lat, lon, y, x) <= meters
+}
+
+/// How far in latitude (degrees) a point of a circle may be from its center at most, with a margin for what
+/// [`in_circle`] rounds.
+pub fn circle_band(meters: f64) -> f64 {
+    meters / 111_194.9 + 1e-5
+}
+
 /// [`sloppy_m`] from one point: what depends on it alone computed once (the same operations, the same bits).
 pub struct SloppyFrom {
     t: &'static Sloppy,
@@ -1965,6 +1978,13 @@ pub fn geohash_parse(hash: &str) -> Result<(u64, u32), String> {
         len += 1;
     }
     Ok((cell, len))
+}
+
+/// What is wrong with a point written as a geohash; `None`: it is not written as one.
+pub fn bad_hash(v: &serde_json::Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    let other = s.contains(',') || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("point"));
+    geohash_parse(s).err().filter(|_| !other)
 }
 
 /// The rectangle of a geohash cell as Elasticsearch's `Geohash.toBoundingBox` computes it:

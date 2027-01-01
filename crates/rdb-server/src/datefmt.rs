@@ -181,19 +181,11 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
         in_day / 1000 % 60,
         in_day % 1000,
     );
-    let first = days_from_civil(y, 1, 1);
     // (1970-01-01 was a Thursday; Monday is 0)
     let of_week = |day: i64| (day + 3).rem_euclid(7);
-    // days since the Sunday a week begins with, in the calendar of the United States
-    let since_sunday = |day: i64| (of_week(day) + 1) % 7;
     let off = zone.offset_at(utc);
     let (sign, abs) = (if off < 0 { '-' } else { '+' }, off.abs());
     let (oh, om, os) = (abs / 3_600_000, abs / 60_000 % 60, abs / 1000 % 60);
-    let seconds = |colon: bool, there: bool| match (there && os > 0, colon) {
-        (false, _) => String::new(),
-        (_, true) => format!(":{os:02}"),
-        _ => format!("{os:02}"),
-    };
     let mut out = String::new();
     for item in items {
         let (c, n, pad) = match item {
@@ -218,19 +210,21 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
             5 => full[..1].to_string(),
             _ => full[..3].to_string(),
         };
-        let offset = |colon: bool, short: bool| match (short && om == 0, colon) {
-            (true, _) => format!("{sign}{oh:02}"),
-            (_, true) => format!("{sign}{oh:02}:{om:02}"),
-            (_, false) => format!("{sign}{oh:02}{om:02}"),
+        // (`long`: with the seconds, if there are any; what is left of less is nought, and that has no minus)
+        let offset = |colon: bool, short: bool, long: bool| {
+            let sign = if long || oh + om > 0 { sign } else { '+' };
+            let c = if colon { ":" } else { "" };
+            match (short && om == 0, long && os > 0) {
+                (true, _) => format!("{sign}{oh:02}"),
+                (_, true) => format!("{sign}{oh:02}{c}{om:02}{c}{os:02}"),
+                _ => format!("{sign}{oh:02}{c}{om:02}"),
+            }
         };
         let quarter = (mo - 1) / 3;
         let part = match c {
             'u' => year(y),
             'y' => year(if y > 0 { y } else { 1 - y }),
-            'Y' => {
-                let next = days_from_civil(y + 1, 1, 1);
-                year(if next - since_sunday(next) <= day { y + 1 } else { y })
-            }
+            'Y' => year(part_of_day(c, day)),
             'G' => match (y > 0, n) {
                 (true, 4) => "Anno Domini".into(),
                 (false, 4) => "Before Christ".into(),
@@ -246,19 +240,10 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
                 4 => format!("{} quarter", ["1st", "2nd", "3rd", "4th"][quarter as usize]),
                 _ => (quarter + 1).to_string(),
             },
-            'w' => {
-                let next = days_from_civil(y + 1, 1, 1);
-                num(match next - since_sunday(next) <= day {
-                    true => 1,
-                    false => (day - first + since_sunday(first)) / 7 + 1,
-                })
-            }
-            'W' => num((d - 1 + since_sunday(day - d + 1)) / 7 + 1),
-            'F' => num((d - 1) / 7 + 1),
-            'D' => num(day - first + 1),
+            'w' | 'W' | 'F' | 'D' => num(part_of_day(c, day)),
             'g' => num(day + 40_587),
             'd' => num(d),
-            'e' | 'c' if n < 3 => num(since_sunday(day) + 1),
+            'e' | 'c' if n < 3 => num(part_of_day('e', day)),
             'E' | 'e' | 'c' => name(DAYS[of_week(day) as usize]),
             'a' => if h < 12 { "AM" } else { "PM" }.into(),
             'B' => PERIODS[period(h, mi)].into(),
@@ -272,15 +257,22 @@ pub fn print_nanos(items: &[Item], utc: i64, rest: u32, zone: &Zone) -> String {
             'n' => num(ms * 1_000_000 + rest),
             'A' => num(in_day),
             'N' => num(in_day * 1_000_000 + rest),
-            'X' if off == 0 => "Z".into(),
-            'X' | 'x' => offset(n == 3 || n == 5, n == 1) + &seconds(n == 5, n > 3),
-            'Z' if n < 4 => offset(false, false),
+            'X' if off == 0 || (n < 4 && abs < 60_000) => "Z".into(),
+            'X' | 'x' => offset(n == 3 || n == 5, n == 1, n > 3),
+            'Z' if n < 4 => offset(false, false, false),
             'Z' if n == 5 && off == 0 => "Z".into(),
-            'Z' if n == 5 => offset(true, false) + &seconds(true, true),
+            'Z' if n == 5 => offset(true, false, true),
             'O' | 'Z' if off == 0 => "GMT".into(),
-            'O' if n == 1 && om == 0 && os == 0 => format!("GMT{sign}{oh}"),
-            'O' if n == 1 => format!("GMT{sign}{oh}:{om:02}{}", seconds(true, true)),
-            'O' | 'Z' => format!("GMT{}{}", offset(true, false), seconds(true, true)),
+            'O' if n == 1 => {
+                let minutes = if om + os > 0 {
+                    format!(":{om:02}")
+                } else {
+                    String::new()
+                };
+                let seconds = if os > 0 { format!(":{os:02}") } else { String::new() };
+                format!("GMT{sign}{oh}{minutes}{seconds}")
+            }
+            'O' | 'Z' => format!("GMT{}", offset(true, false, true)),
             'z' | 'v' | 'V' => zone_name(c, n, utc, zone),
             ISO_YEAR..=ISO_DAY => {
                 // (the year of a week is that of its Thursday)
@@ -672,6 +664,39 @@ pub struct Moment {
     pub day: Option<Unit>,
     /// whether it has a time of the day
     pub clock: bool,
+    /// Whether the day of the week, the quarter and the like that the text says besides are those of its day. Java
+    /// refuses a text where they are not; the date formats of Elasticsearch do not look at them.
+    pub agrees: bool,
+}
+
+/// The parts of a date that follow from its day, as a text that tells the day says them.
+fn said_besides(r: &Read) -> Option<Vec<(char, i64)>> {
+    let whole = r.of('D').is_some() || (r.of('M').is_some() && r.of('d').is_some()) || r.of('g').is_some();
+    if !whole {
+        return None;
+    }
+    let parts = ['e', 'Q', 'D', 'F', 'W', 'w', 'Y'];
+    Some(parts.iter().filter_map(|c| Some((*c, r.of(*c)?))).collect())
+}
+
+/// The number of a day for a letter of a pattern, by the calendar of the United States where that matters.
+fn part_of_day(c: char, day: i64) -> i64 {
+    // days since the Sunday a week begins with (1970-01-01 was a Thursday)
+    let since_sunday = |day: i64| (day + 4).rem_euclid(7);
+    let (y, mo, d, _) = crate::datemath::civil_of(day * DAY);
+    let first = days_from_civil(y, 1, 1);
+    let next = days_from_civil(y + 1, 1, 1);
+    let next_year = next - since_sunday(next) <= day;
+    match c {
+        'Y' => y + i64::from(next_year),
+        'Q' => (mo - 1) / 3 + 1,
+        'w' if next_year => 1,
+        'w' => (day - first + since_sunday(first)) / 7 + 1,
+        'W' => (d - 1 + since_sunday(day - d + 1)) / 7 + 1,
+        'F' => (d - 1) / 7 + 1,
+        'D' => day - first + 1,
+        _ => since_sunday(day) + 1,
+    }
 }
 
 /// Reads a whole text; `year`: the one of a text that has none.
@@ -821,8 +846,29 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
         {
             return None;
         }
+        // (an hour that is said twice is the same one)
+        let twelve = r.of('h').map(|h| h % 12);
+        let other = |v: Option<i64>, is: i64| v.is_some_and(|v| v != is);
+        if other(r.of('k').map(|k| k % 24), h) || other(r.of('K'), h % 12) || other(twelve, h % 12) {
+            return None;
+        }
     }
     let (mi, sec, nano) = (r.of('m'), r.of('s'), r.of('n'));
+    // (and so are the parts of a time that is also told as one number)
+    for (whole, second) in [(r.of('A'), 1000), (r.of('N'), 1_000_000_000)] {
+        let Some(t) = whole else { continue };
+        let of_second = nano.map(|n| n / (1_000_000_000 / second));
+        let said = [
+            (hour, t / second / 3600),
+            (mi, t / second / 60 % 60),
+            (sec, t / second % 60),
+            (of_second, t % second),
+            (r.of('A').map(|a| a * (second / 1000)), t - t % (second / 1000)),
+        ];
+        if said.iter().any(|(v, is)| v.is_some_and(|v| v != *is)) {
+            return None;
+        }
+    }
     let time = if let Some(ms) = r.of('A').or_else(|| r.of('N').map(|n| n / 1_000_000)) {
         unit = Unit::Milli;
         Some(ms)
@@ -844,6 +890,7 @@ fn moment(r: &Read, default_year: i64) -> Option<Moment> {
     }
     let day = day.unwrap_or_else(|| first(default_year));
     Some(Moment {
+        agrees: said_besides(r).is_none_or(|said| said.iter().all(|(c, v)| part_of_day(*c, day) == *v)),
         local: day.checked_mul(DAY)?.checked_add(time.unwrap_or(0))?,
         rest: match (r.of('A'), r.of('N')) {
             (Some(_), _) => 0,
@@ -873,6 +920,64 @@ mod tests {
         // (a number of any width leaves the digits of those behind it)
         let p = parts("yyyyMMdd").unwrap();
         assert!(parse(&p, "20240506", Widths::Exact, 1970).is_some());
+    }
+
+    /// What Painless of Elasticsearch 9.5.7 prints.
+    #[test]
+    fn the_seconds_of_an_offset_are_printed() {
+        let all = [
+            "X", "XX", "XXX", "XXXX", "XXXXX", "x", "xxxx", "xxxxx", "Z", "ZZZZ", "ZZZZZ", "O", "OOOO",
+        ];
+        for (offset, want) in [
+            (
+                10_815_000,
+                "+03 +0300 +03:00 +030015 +03:00:15 +03 +030015 +03:00:15 +0300 GMT+03:00:15 +03:00:15 GMT+3:00:15 GMT+03:00:15",
+            ),
+            (
+                10_800_000,
+                "+03 +0300 +03:00 +0300 +03:00 +03 +0300 +03:00 +0300 GMT+03:00 +03:00 GMT+3 GMT+03:00",
+            ),
+            (
+                -15_000,
+                "Z Z Z -000015 -00:00:15 +00 -000015 -00:00:15 +0000 GMT-00:00:15 -00:00:15 GMT-0:00:15 GMT-00:00:15",
+            ),
+        ] {
+            let got = all.map(|p| print(&items(p).unwrap(), 0, &Zone::Fixed(offset)));
+            assert_eq!(got.join(" "), want);
+        }
+    }
+
+    /// Asked of Elasticsearch 9.5.7: a date format refuses a time that is said twice and differs, and does not look at
+    /// the day of the week, the quarter and the like; `LocalDate.parse` does.
+    #[test]
+    fn what_a_text_says_twice() {
+        let read = |p: &str, s: &str| parse(&items(p).unwrap(), s, Widths::Exact, 1970).map(|m| m.agrees);
+        for (p, s, want) in [
+            ("EEE, dd MMM yyyy", "Mon, 10 Feb 2026", Some(false)),
+            ("EEE, dd MMM yyyy", "Tue, 10 Feb 2026", Some(true)),
+            ("yyyy-MM-dd Q", "2026-02-10 3", Some(false)),
+            ("yyyy-MM-dd Q", "2026-02-10 1", Some(true)),
+            ("yyyy-MM-dd D", "2026-02-10 42", Some(false)),
+            ("yyyy-MM-dd D", "2026-02-10 41", Some(true)),
+            ("yyyy-MM-dd F", "2026-02-10 3", Some(false)),
+            ("yyyy-MM-dd W", "2026-02-10 5", Some(false)),
+            ("yyyy-MM-dd W", "2026-02-10 2", Some(true)),
+            ("yyyy-MM-dd w", "2026-02-10 9", Some(false)),
+            ("yyyy-MM-dd w", "2026-02-10 7", Some(true)),
+            ("yyyy-MM-dd e", "2026-02-10 1", Some(false)),
+            ("yyyy-MM-dd Y", "2026-02-10 2025", Some(false)),
+            ("yyyy-MM EEE", "2026-02 Mon", Some(true)),
+            ("yyyy-MM-dd HH h", "2026-02-10 13 1", Some(true)),
+            ("yyyy-MM-dd HH h", "2026-02-10 13 2", None),
+            ("yyyy-MM-dd HH k", "2026-02-10 13 12", None),
+            ("yyyy-MM-dd HH K", "2026-02-10 13 2", None),
+            ("yyyy-MM-dd HH:mm A", "2026-02-10 13:00 5", None),
+            ("yyyy-MM-dd HH:mm A", "2026-02-10 13:00 46800000", Some(true)),
+            ("yyyy-MM-dd HH:mm N", "2026-02-10 13:00 5", None),
+            ("yyyy-MM-dd HH:mm N", "2026-02-10 13:00 46800000000000", Some(true)),
+        ] {
+            assert_eq!(read(p, s), want, "{p} {s}");
+        }
     }
 
     #[test]

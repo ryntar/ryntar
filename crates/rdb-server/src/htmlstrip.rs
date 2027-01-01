@@ -74,8 +74,7 @@ pub fn strip(text: &str) -> String {
     }
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    // (a tag that is none is read once more as text: what may be read again has an end)
-    let mut again = 32 * text.len() + 1024;
+    let mut places = Places::default();
     let mut i = 0;
     while i < b.len() {
         let next = b[i..]
@@ -95,7 +94,7 @@ pub fn strip(text: &str) -> String {
                     i += 1;
                 }
             },
-            Some(_) => match markup(text, i, &mut out, &mut again) {
+            Some(_) => match markup(text, i, &mut out, &mut places) {
                 Some(end) => i = end,
                 None => {
                     out.push('<');
@@ -109,7 +108,7 @@ pub fn strip(text: &str) -> String {
 }
 
 /// What the `<` at `i` begins: its end, with what it leaves in `out`. `None`: it is text.
-fn markup(text: &str, i: usize, out: &mut String, again: &mut usize) -> Option<usize> {
+fn markup(text: &str, i: usize, out: &mut String, places: &mut Places) -> Option<usize> {
     let b = text.as_bytes();
     let rest = &text[i..];
     if rest.starts_with("<!--") {
@@ -122,10 +121,10 @@ fn markup(text: &str, i: usize, out: &mut String, again: &mut usize) -> Option<u
         return Some(end.map_or(b.len(), |e| e + 3));
     }
     if rest.starts_with("<!") {
-        return within(b, i + 2, again).map(|e| e + 1);
+        return places.next(b, b'>', i + 2).map(|e| e + 1);
     }
     if rest.starts_with("<?") {
-        let e = within(b, i + 2, again)?;
+        let e = places.next(b, b'>', i + 2)?;
         return (e > i + 2 && b[e - 1] == b'?').then_some(e + 1);
     }
     let mut at = i + 1;
@@ -154,7 +153,7 @@ fn markup(text: &str, i: usize, out: &mut String, again: &mut usize) -> Option<u
     }
     for script in ["script", "style"] {
         if tag.starts_with(script) {
-            let from = within(b, at, again)? + 1;
+            let from = places.next(b, b'>', at)? + 1;
             return Some(match closed(text, from, script) {
                 Some(e) => {
                     out.push('\n');
@@ -164,7 +163,7 @@ fn markup(text: &str, i: usize, out: &mut String, again: &mut usize) -> Option<u
             });
         }
     }
-    let e = tag_end(b, end, again)?;
+    let e = tag_end(b, end, places)?;
     leaves(&tag, out);
     Some(e)
 }
@@ -175,20 +174,41 @@ fn leaves(tag: &str, out: &mut String) {
     }
 }
 
-/// The next `>`.
-fn within(b: &[u8], from: usize, again: &mut usize) -> Option<usize> {
-    let n = b.get(from..)?.iter().take(*again).position(|c| *c == b'>');
-    *again = again.saturating_sub(n.unwrap_or(b.len() - from));
-    n.map(|n| from + n)
+/// Where some characters of a text are. (A tag that is none is read once more as text, as often as there are `<`: what
+/// was looked for behind it is not looked for again.)
+#[derive(Default)]
+struct Places {
+    /// `>`, `"` and `'`, each looked up when it is asked for first
+    of: [Option<roaring::RoaringBitmap>; 3],
+    /// where a value in quotes ended in a tag that does not end
+    open: std::collections::HashSet<usize>,
+}
+
+impl Places {
+    /// The next `c` from `from` on.
+    fn next(&mut self, b: &[u8], c: u8, from: usize) -> Option<usize> {
+        let k = match c {
+            b'>' => 0,
+            b'"' => 1,
+            _ => 2,
+        };
+        // (most are near)
+        let near = b.get(from..)?;
+        if let Some(n) = near.iter().take(64).position(|x| *x == c) {
+            return Some(from + n);
+        }
+        let all = self.of[k].get_or_insert_with(|| {
+            let at = b.iter().enumerate().filter(|(_, x)| **x == c);
+            at.map_while(|(i, _)| u32::try_from(i).ok()).collect()
+        });
+        all.range(u32::try_from(from).ok()?..).next().map(|i| i as usize)
+    }
 }
 
 /// The end of a tag whose name ends at `at`: a value in quotes may have `>` and `<` in it.
-fn tag_end(b: &[u8], mut at: usize, again: &mut usize) -> Option<usize> {
-    let from = at;
+fn tag_end(b: &[u8], mut at: usize, places: &mut Places) -> Option<usize> {
+    let mut passed = Vec::new();
     let end = loop {
-        if at - from > *again {
-            break None;
-        }
         match b.get(at) {
             None | Some(b'<') => break None,
             Some(b'>') => break Some(at + 1),
@@ -199,17 +219,25 @@ fn tag_end(b: &[u8], mut at: usize, again: &mut usize) -> Option<usize> {
                 }
                 if let Some(quote @ (b'"' | b'\'')) = b.get(at) {
                     // (without a second one it is a character like others)
-                    let value = b[at + 1..].iter().take(*again).position(|c| c == quote);
-                    if value.is_none() {
-                        *again = again.saturating_sub(b.len() - at);
+                    match places.next(b, *quote, at + 1) {
+                        None => at += 1,
+                        Some(e) => {
+                            at = e + 1;
+                            // (from here on it goes as it went)
+                            if places.open.contains(&at) {
+                                break None;
+                            }
+                            passed.push(at);
+                        }
                     }
-                    at += value.map_or(1, |n| n + 2);
                 }
             }
             Some(_) => at += 1,
         }
     };
-    *again = again.saturating_sub(at - from);
+    if end.is_none() {
+        places.open.extend(passed);
+    }
     end
 }
 
@@ -342,9 +370,12 @@ mod tests {
     #[test]
     fn a_long_text_of_open_tags_takes_no_longer() {
         let t = std::time::Instant::now();
-        for part in ["<a b='", "<a b=\"' <", "<a =' =\"", "<!", "<?", "<script "] {
-            strip(&format!("{}>", part.repeat(200_000)));
-            strip(&format!(">{}", part.repeat(200_000)));
+        for part in ["<a b='", "<a b=\"' <", "<a =' =\"", "<a ='<' ", "<!", "<?", "<script "] {
+            let many = part.repeat(200_000);
+            // (a text whose `>` is before all tags has none)
+            assert!(strip(&format!(">{many}")).len() >= many.len() / 2, "{part}");
+            let left = strip(&format!("{many}>x<script>y</script><p a='>'>z"));
+            assert!(left.ends_with('z') && !left.contains("<script>"), "{part}");
         }
         assert!(t.elapsed().as_secs() < 20);
     }

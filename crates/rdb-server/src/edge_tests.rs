@@ -667,6 +667,91 @@ fn the_subdomain_is_found_in_letters_of_any_script() {
     assert_eq!((sub(0), sub(1), sub(2)), (json!("WWW"), json!("a"), J::Null), "{r}");
 }
 
+/// The answers are Elasticsearch's: the rules of the public suffix list, private ones, wildcards and exceptions.
+#[test]
+fn the_registered_domain_of_every_kind_of_rule() {
+    let s = server();
+    // (the text, its registered domain, its suffix, what stands before)
+    let cases = [
+        ("a.b.github.io", "github.io", "io", "a.b"),
+        ("github.io", "github.io", "io", ""),
+        (
+            "x.y.compute.amazonaws.com",
+            "y.compute.amazonaws.com",
+            "compute.amazonaws.com",
+            "x",
+        ),
+        ("www.ck", "www.ck", "ck", ""),
+        ("a.www.ck", "www.ck", "ck", "a"),
+        ("a.b.ck", "a.b.ck", "b.ck", ""),
+        ("b.ck", "", "b.ck", ""),
+        ("xn--85x722f.com.cn", "xn--85x722f.com.cn", "com.cn", ""),
+        (
+            "a.xn--85x722f.xn--55qx5d.cn",
+            "xn--85x722f.xn--55qx5d.cn",
+            "xn--55qx5d.cn",
+            "a",
+        ),
+        ("食狮.公司.cn", "食狮.公司.cn", "公司.cn", ""),
+        ("a.b.c.kobe.jp", "b.c.kobe.jp", "c.kobe.jp", "a"),
+        ("city.kobe.jp", "city.kobe.jp", "kobe.jp", ""),
+        ("x.city.kobe.jp", "city.kobe.jp", "kobe.jp", "x"),
+        ("c.kobe.jp", "", "c.kobe.jp", ""),
+        ("a.blogspot.com", "blogspot.com", "com", "a"),
+        ("ck", "", "", ""),
+        ("example.unknowntld", "", "", ""),
+        ("localhost", "", "", ""),
+        ("1.2.3.4", "", "", ""),
+        ("example.com.", "", "", ""),
+        (".example.com", "", "", ""),
+    ];
+    let docs: Vec<J> = cases.iter().map(|c| json!({"_source": {"f": c.0}})).collect();
+    let of = json!([{"registered_domain": {"field": "f", "target_field": "u"}}]);
+    let r = good(
+        &s,
+        "POST /_ingest/pipeline/_simulate",
+        json!({"pipeline": {"processors": of}, "docs": docs}),
+    );
+    for (i, (text, registered, top, sub)) in cases.into_iter().enumerate() {
+        let u = &r["docs"][i]["doc"]["_source"]["u"];
+        let got = |k: &str| u[k].as_str().unwrap_or("");
+        let all = (got("registered_domain"), got("top_level_domain"), got("subdomain"));
+        assert_eq!(all, (registered, top, sub), "{text}: {u}");
+        assert_eq!(u.is_null(), top.is_empty(), "{text}: {u}");
+    }
+}
+
+/// Two points a few millimeters from the edge of a circle that are in it by Elasticsearch's distance and out of it by an
+/// exact one, and two that are clearly on one side.
+#[test]
+fn the_edge_of_a_circle_is_where_elasticsearch_has_it() {
+    let s = server();
+    good(
+        &s,
+        "PUT /circle",
+        json!({"mappings": {"properties": {"p": {"type": "geo_point"}}}}),
+    );
+    let points = [
+        (50.8767212, 16.9208977),
+        (50.6719341, 14.7370107),
+        (50.0, 16.4),
+        (51.2, 16.4),
+    ];
+    for (i, (lat, lon)) in points.into_iter().enumerate() {
+        good(
+            &s,
+            &format!("PUT /circle/_doc/{i}?refresh=true"),
+            json!({"p": {"lat": lat, "lon": lon}}),
+        );
+    }
+    let q = json!({"geo_distance": {"distance": "300km", "p": {"lat": 48.2, "lon": 16.4}}});
+    for legacy in [false, true] {
+        let mut found = crate::exec::with_legacy(legacy, || ids(&s, "circle", q.clone()));
+        found.sort();
+        assert_eq!(found, ["0", "1", "2"], "legacy {legacy}");
+    }
+}
+
 #[test]
 fn rules_changed_at_once_all_stay() {
     let s = server();

@@ -371,6 +371,9 @@ impl Response {
     pub fn into_body(self) -> Vec<u8> {
         self.body
     }
+    pub(crate) fn content_type(&self) -> &str {
+        self.content_type
+    }
 
     fn from_http(r: http::Response) -> Response {
         Response {

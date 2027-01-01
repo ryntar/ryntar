@@ -1602,7 +1602,10 @@ fn scripts_at_the_edges_answer_as_elasticsearch_did() {
         let case: J = crate::jsonin::from_str(line).unwrap();
         let (request, body) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
         let (status, r) = call(&s, request, body);
-        let Some(want) = case[2].as_str() else { continue };
+        let Some(want) = case[2].as_str() else {
+            assert!(status < 500, "{request} {body}: {status} {r}");
+            continue;
+        };
         let is = if status >= 400 && r["error"].is_object() {
             let shard = r.pointer("/error/failed_shards/0/reason");
             format!("{status} {}", causes(shard.unwrap_or(&r["error"])))

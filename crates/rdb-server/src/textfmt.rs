@@ -768,17 +768,18 @@ impl TextFile {
         let (n_terms, doc_count, sum_ttf) = (v(0), v(1), v(2));
         let (norms_off, present_off, present_len, post_off, pos_off, dict_off, index_off, n_blocks) =
             (v(3), v(4), v(5), v(6), v(7), v(8), v(9), v(10));
-        let len = b.len() as u64;
-        let ok = norms_off + rows as u64 <= present_off
-            && present_off + present_len <= post_off
+        // (in order, so that what lies inside needs no look again; a sum may not run over)
+        let within = |from: u64, n: u64, to: u64| from.checked_add(n).is_some_and(|end| end <= to);
+        let dict = n_blocks.checked_add(1).and_then(|n| n.checked_mul(8));
+        let ok = within(norms_off, u64::from(rows), present_off)
+            && within(present_off, present_len, post_off)
             && post_off <= pos_off
             && pos_off <= dict_off
             && dict_off <= index_off
-            && index_off + (n_blocks + 1) * 8 <= t as u64
-            && t as u64 <= len
+            && dict.is_some_and(|n| within(index_off, n, t as u64))
             && n_blocks.saturating_mul(DICT_BLOCK as u64) >= n_terms
-            && n_terms > n_blocks.saturating_sub(1) * DICT_BLOCK as u64;
-        if !ok && !(n_terms == 0 && n_blocks == 0) {
+            && (n_blocks == 0 || n_terms > (n_blocks - 1) * DICT_BLOCK as u64);
+        if !ok {
             return Err(bad("section offsets"));
         }
         let f = TextFile {
@@ -1175,8 +1176,12 @@ impl<'a> PostingsCursor<'a> {
                 *x += 1;
             }
         }
+        // (gaps of 24 bits cannot run over the end of the numbers and come back: with wider ones a document may lie
+        // before the one before it, or after the last)
+        let sum = |docs: &[u32]| docs.iter().map(|x| u64::from(*x) + 1).sum::<u64>();
+        let over = dw > 24 && u64::from(base) + sum(&self.docs[..n]) > u64::from(self.f.rows);
         let d = add_up(base, &mut self.docs[..n]);
-        if d != rd_u32(b, e) || d >= self.f.rows {
+        if d != rd_u32(b, e) || d >= self.f.rows || over {
             self.fail();
             return;
         }
@@ -1636,6 +1641,34 @@ mod tests {
 
     /// The bytes of an index file are pinned, for one whose positions and dictionary fit in memory and for one
     /// that goes through the scratch files (over 1 MB of each).
+    /// A file without terms is checked like any other, and offsets whose sums run over are refused.
+    #[test]
+    fn damaged_offsets_are_an_error() {
+        for terms in [0, 3] {
+            let st = rdb_format::storage::MemStorage::new();
+            let present: RoaringBitmap = (0..5).collect();
+            let mut w = TextWriter::create(&st, "x", &[1; 5], &present, false).unwrap();
+            for t in 0..terms {
+                w.start_term(format!("t{t}").as_bytes());
+                w.add_doc(t, 1, &[0]).unwrap();
+                w.finish_term().unwrap();
+            }
+            w.finish(5, 5).unwrap();
+            let good = st.read_all("x").unwrap();
+            assert_eq!(TextFile::open(&st, "x").unwrap().unwrap().present().unwrap(), present);
+            // (norms_off to n_blocks)
+            for i in 3..11 {
+                for v in [u64::MAX, u64::MAX / 2, u64::MAX - 7, good.len() as u64] {
+                    let mut bad = good.clone();
+                    let at = bad.len() - TRAILER + 8 + i * 8;
+                    bad[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                    st.put("y", &bad).unwrap();
+                    assert!(TextFile::open(&st, "y").is_err(), "{terms} terms, value {i} is {v}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn index_file_bytes_are_pinned() {
         let mut got = Vec::new();

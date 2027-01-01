@@ -1716,7 +1716,7 @@ impl Server {
                 resp.body = body;
             }
         }
-        if crate::obs::is_query(&req.path) {
+        if crate::obs::is_query(&req.method, &req.path) {
             use rdb_common::metrics::METRICS;
             METRICS.queries_total.inc();
             METRICS.query_seconds.observe(t.elapsed());
@@ -2276,6 +2276,7 @@ impl Server {
         if let Err(e) = self.open_index(&idx) {
             rdb_common::log!(rdb_common::log::Module::Core, rdb_common::log::Level::Error, "an index cannot be opened: it is not available until its files are back, or it is deleted and restored"; index = n.as_str(), uuid = idx.uuid.as_str(), error = e.reason.as_str());
         }
+        idx.listed();
         cat.indices.insert(n, idx);
         Ok(())
     }
@@ -2835,6 +2836,19 @@ impl Server {
                 "{what} while masters of an older version, or that are away and may be, belong to the cluster"
             ))),
         }
+    }
+
+    /// Puts a document and tells whether there was one, by the write itself: of two that come at once one is the first.
+    pub(crate) fn meta_put_over(&self, section: &str, name: &str, body: J) -> EsResult<bool> {
+        for _ in 0..50 {
+            let old = self.meta_doc(section, name);
+            if self.meta_replace(section, name, old.as_deref(), Some(body.clone()))? {
+                return Ok(old.is_some());
+            }
+        }
+        // (somebody writes it all the time)
+        self.meta_put(section, name, body)?;
+        Ok(true)
     }
 
     /// Puts `body` (None: removes the document) where `seen` is what there is. `false`: there is something else.
@@ -3654,6 +3668,7 @@ impl Server {
         if aliases.is_some_and(|a| !a.is_empty()) {
             self.cat().check_aliases(&cat.aliases)?;
         }
+        idx.listed();
         cat.indices.insert(name.to_string(), idx.clone());
         also(&mut cat)?;
         cat.put();
@@ -3739,7 +3754,16 @@ impl Server {
     pub(crate) fn update_all_settings_shared(&self, list: &[Arc<Index>], v: &J) -> EsResult<()> {
         match self.node.get() {
             Some(n) => crate::cluster::update_settings(n, list, v),
-            None => Index::change_settings(list, v),
+            None => Index::change_settings(list, v, None),
+        }
+    }
+
+    /// [`Server::update_all_settings_shared`] of those of the indices that have the setting `only.0` with the value
+    /// `only.1` when they are changed.
+    pub(crate) fn update_settings_where(&self, list: &[Arc<Index>], v: &J, only: (&str, &str)) -> EsResult<()> {
+        match self.node.get() {
+            Some(n) => crate::cluster::update_settings_where(n, list, v, Some(only)),
+            None => Index::change_settings(list, v, Some(only)),
         }
     }
 
@@ -3974,7 +3998,7 @@ impl Server {
         check_settings_change(&list, s)?;
         check_copies(s, list.len())?;
         for (s, list) in crate::ixsettings::to_change(req, s, &list)? {
-            Index::change_settings(&list, &s)?;
+            Index::change_settings(&list, &s, None)?;
         }
         crate::expandrep::adjust(self, &list)?;
         ok(json!({"acknowledged": true}))
@@ -4002,7 +4026,7 @@ impl Server {
             false => ok(json!({"acknowledged": true, "indices": out}))?,
         };
         let v = if on { json!(true) } else { J::Null };
-        Index::change_settings(&list, &json!({ format!("index.blocks.{block}"): v }))?;
+        Index::change_settings(&list, &json!({ format!("index.blocks.{block}"): v }), None)?;
         Ok(answer)
     }
 
@@ -4651,7 +4675,7 @@ impl Server {
 
     /// Removes a cluster-wide document; `false` when there was none.
     pub(crate) fn meta_delete(&self, section: &str, name: &str) -> EsResult<bool> {
-        if !self.meta(section).contains_key(name) {
+        if self.meta_doc(section, name).is_none() {
             return Ok(false);
         }
         // (another request may have removed it meanwhile: one of them has done it)
@@ -5999,6 +6023,7 @@ impl Server {
         crate::obs::stage(&trace, 0, "plan", c, || json!({"part": "rewrite"}));
         let c = crate::obs::clock(&trace);
         let sreq = SearchReq::parse(&body, &req.query).map_err(|e| crate::vectors::request_error(e, idx.copied()));
+        let sreq = sreq.and_then(|r| crate::join::check_names(&inner, &r.inner).map(|()| r));
         crate::obs::stage(&trace, 0, "parse", c, || json!({"part": "request"}));
         let c = crate::obs::clock(&trace);
         let targets = match &pit {
@@ -6114,6 +6139,7 @@ impl Server {
         let cache_key = cache_key.filter(|k| !crate::datemath::mentions_now(k) && !runtime && suggest.is_none());
         // (nor is one that asks for chance, whatever `request_cache` says)
         let cache_key = cache_key.filter(|k| !crate::datemath::leaves_to_chance(k));
+        let cache_key = cache_key.map(search::short_key);
         // cache of the finished response: key — snapshot versions of all shards of the request + the request; a hit is served without reduction
         // (what `inner_hits` ask and the slots of a `percolate` left the request: the shards do not need them)
         let whole = inner.is_empty() && rewritten.slots.is_empty();
@@ -6126,8 +6152,19 @@ impl Server {
             s.push_str(k);
             s
         });
+        let cached = |rk: &String| search::REQ_CACHE.lock().ok().and_then(|mut c| c.get(rk));
+        // (held to the end of the request)
+        let mut _made = None;
         if let Some(rk) = &resp_key {
-            if let Some(b) = search::REQ_CACHE.lock().ok().and_then(|mut c| c.get(rk)) {
+            let mut hit = cached(rk);
+            // the same request may come many times at once, as from a dashboard after a refresh: one is worked at, the
+            // others take its answer. (Not where the time is limited: an answer that ran out of it is not kept)
+            if hit.is_none() && sreq.deadline.is_none() {
+                _made = search::MAKING.begin(rk);
+                // (the one before may have ended just now)
+                hit = cached(rk);
+            }
+            if let Some(b) = hit {
                 let mut body = format!("{{\"took\":{},", t0.elapsed().as_millis()).into_bytes();
                 body.extend_from_slice(&b[1..]);
                 crate::obs::stage(
@@ -6667,6 +6704,14 @@ impl Server {
                 let mut flat = crate::btree::BTreeMap::new();
                 crate::mapping::flatten_settings("", &s.raw, &mut flat);
                 shingles = shingle_diff(&flat);
+            }
+        }
+        for kind in ["tokenizer", "filter", "char_filter"] {
+            let defs = own[kind]
+                .as_array()
+                .map_or(std::slice::from_ref(&own[kind]), |a| &a[..]);
+            for d in defs.iter().filter(|d| d.is_object()) {
+                crate::analysis::check_flags(d)?;
             }
         }
         let inline = own["filter"].as_array().into_iter().flatten();
@@ -8625,8 +8670,12 @@ mod server_tests {
         ];
         for (path, body, want) in cases {
             let plain = raw(path, body, None);
-            let t = crate::obs::Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false)
-                .unwrap();
+            let t = crate::obs::Trace::begin(
+                Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+                false,
+                true,
+            )
+            .unwrap();
             let traced = raw(path, body, Some(t.clone()));
             assert_eq!(
                 String::from_utf8_lossy(&plain),

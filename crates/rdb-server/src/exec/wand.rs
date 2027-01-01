@@ -655,8 +655,7 @@ fn plan_with(ctx: &ShardCtx, q: &Q, scored: bool) -> EsResult<Option<Node>> {
             msm,
             boost,
         } => {
-            // (the legacy lenient reading of a float range: see `conj::float_range_quirk`)
-            if must.len() + should.len() > MAX_PARTS || filter.iter().any(|q| super::conj::float_range_quirk(ctx, q)) {
+            if must.len() + should.len() > MAX_PARTS {
                 return Ok(None);
             }
             let part = |q: &Q| -> EsResult<Option<Part>> {
@@ -2385,6 +2384,8 @@ enum Lead {
 struct BoolScorer<'a> {
     pace: crate::util::Pace,
     must: Vec<Box<dyn DocScorer + 'a>>,
+    /// the sum of the constant scores of `must` clauses that every row led to matches
+    sure: f64,
     should: Vec<Box<dyn DocScorer + 'a>>,
     filter: Vec<Check<'a>>,
     must_not: Vec<Check<'a>>,
@@ -2397,6 +2398,11 @@ struct BoolScorer<'a> {
     /// `should` parts that no longer lead (MaxScore): a row matching only such parts scores at most the
     /// minimum competitive score, so rows are taken from the other parts and these are only advanced to them
     trails: Vec<bool>,
+    /// the `should` parts by their greatest scores, the smallest first; the first `trailing` of them trail, whose
+    /// greatest scores have the sum `trailed`
+    order: Vec<(f64, usize)>,
+    trailing: usize,
+    trailed: f64,
     err: Option<EsError>,
     /// an upper bound of every score (`f32::INFINITY` when the parts give none)
     bound: f32,
@@ -2434,18 +2440,10 @@ impl<'a> BoolScorer<'a> {
         } else if min_should >= 1 && !should.is_empty() {
             Lead::Should
         } else {
-            let mut rows_b = RoaringBitmap::new();
-            if filter.is_empty() {
-                rows_b.insert_range(0..rows);
-            } else {
-                let mut it = filter.iter();
-                if let Some(c) = it.next() {
-                    rows_b = c.bitmap(None)?;
-                }
-                for c in it {
-                    rows_b &= c.bitmap(None)?;
-                }
-            }
+            let rows_b = match filter.is_empty() {
+                true => super::clause::universe(rows, None),
+                false => super::conj::all_of(filter.iter().map(|c| &**c).collect())?,
+            };
             Lead::Rows(ConstScorer::new(rows_b, 0.0))
         };
         let filter = match lead {
@@ -2453,11 +2451,69 @@ impl<'a> BoolScorer<'a> {
             _ => filter.iter().map(|c| Check::of(&**c)).collect::<EsResult<_>>()?,
         };
         let must_not = must_not.iter().map(|c| Check::of(&**c)).collect::<EsResult<_>>()?;
+        Ok(BoolScorer::led(
+            lead, must, 0.0, should, filter, must_not, min_should, boost,
+        ))
+    }
+
+    /// The scorer of a `bool` whose rows were found to count them ([`const_bool_rows`]).
+    fn of_counted(
+        must: &'a [BPart],
+        should: &'a [BPart],
+        min_should: usize,
+        boost: f32,
+        found: Counted,
+    ) -> EsResult<BoolScorer<'a>> {
+        let worth = |p: &BPart| match p {
+            BPart::Const(_, v) => *v as f64,
+            BPart::Scored(_) => f64::NAN,
+        };
+        let sure = must.iter().map(worth).sum();
+        let should = match found.should {
+            Some(rows) => {
+                let parts = should.iter().zip(rows);
+                let of =
+                    |(p, rows): (&BPart, _)| Box::new(ConstScorer::new(rows, worth(p) as f32)) as Box<dyn DocScorer>;
+                parts.map(of).collect()
+            }
+            None => should.iter().map(part_scorer).collect::<EsResult<_>>()?,
+        };
+        let lead = match found.led {
+            true => Lead::Rows(ConstScorer::new(found.rows, 0.0)),
+            false => Lead::Should,
+        };
+        let must_not = match lead {
+            Lead::Should => found.out.into_iter().map(Check::B).collect(),
+            _ => Vec::new(),
+        };
+        Ok(BoolScorer::led(
+            lead,
+            Vec::new(),
+            sure,
+            should,
+            Vec::new(),
+            must_not,
+            min_should,
+            boost,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn led(
+        lead: Lead,
+        must: Vec<Box<dyn DocScorer + 'a>>,
+        sure: f64,
+        should: Vec<Box<dyn DocScorer + 'a>>,
+        filter: Vec<Check<'a>>,
+        must_not: Vec<Check<'a>>,
+        min_should: usize,
+        boost: f32,
+    ) -> BoolScorer<'a> {
         let n = should.len();
         // the score's own arithmetic over the parts' maxima (an optional part that does not match adds 0): rounding
         // is monotone, so no row scores above it
         let bound = {
-            let (mut req, mut opt) = (0f64, 0f64);
+            let (mut req, mut opt) = (sure, 0f64);
             for p in &must {
                 req += p.max_score() as f64;
             }
@@ -2471,9 +2527,12 @@ impl<'a> BoolScorer<'a> {
                 b
             }
         };
+        let mut order: Vec<(f64, usize)> = should.iter().map(|p| p.max_score() as f64).zip(0..).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut s = BoolScorer {
             pace: Default::default(),
             must,
+            sure,
             should,
             filter,
             must_not,
@@ -2484,12 +2543,15 @@ impl<'a> BoolScorer<'a> {
             score: 0.0,
             should_on: vec![false; n],
             trails: vec![false; n],
+            order,
+            trailing: 0,
+            trailed: 0.0,
             err: None,
             bound,
             done: false,
         };
         s.doc = s.find(0);
-        Ok(s)
+        s
     }
 
     fn candidate(&mut self, mut target: u32) -> u32 {
@@ -2579,7 +2641,7 @@ impl<'a> BoolScorer<'a> {
                 continue;
             }
             // clause scores in request order: must, then should
-            let (mut must, mut should) = (0f64, 0f64);
+            let (mut must, mut should) = (self.sure, 0f64);
             for p in self.must.iter_mut() {
                 must += p.score() as f64;
             }
@@ -2631,31 +2693,19 @@ impl DocScorer for BoolScorer<'_> {
             return;
         }
         // the parts with the smallest maxima trail while the score of a row matching only them stays at or below
-        // `thr`: bounded by the score's own arithmetic over their maxima (in request order, an optional part
-        // that does not match adds 0, rounding is monotone); at least one part keeps leading
-        let mut order: Vec<usize> = (0..self.should.len()).collect();
-        order.sort_by(|&a, &b| {
-            self.should[a]
-                .max_score()
-                .total_cmp(&self.should[b].max_score())
-                .then(a.cmp(&b))
-        });
-        let mut trails = vec![false; self.should.len()];
-        for &i in &order[..order.len().saturating_sub(1)] {
-            trails[i] = true;
-            let mut acc = 0f64;
-            for (p, t) in self.should.iter().zip(&trails) {
-                if *t {
-                    acc += p.max_score().max(0.0) as f64;
-                }
-            }
-            let b = (acc as f32) * self.boost;
+        // `thr`, which only rises: a part that trails does so for good; at least one part keeps leading
+        while self.trailing + 1 < self.order.len() {
+            let (most, i) = self.order[self.trailing];
+            let sum = self.trailed + most.max(0.0);
+            // (no less than what the score's own arithmetic gives, in whatever order it adds)
+            let b = loose(sum) * self.boost;
             if b.is_nan() || b > thr {
-                trails[i] = false;
                 break;
             }
+            self.trails[i] = true;
+            self.trailed = sum;
+            self.trailing += 1;
         }
-        self.trails = trails;
     }
     fn cost(&self) -> u64 {
         match &self.lead {
@@ -2969,6 +3019,12 @@ impl Clause for TextClause {
             Some(Within::Set(set)) if self.all.get().is_some() => self.all()? & *set,
             Some(Within::Rows(w)) => self.bitmap_in(w.start, w.end)?,
             Some(Within::Set(set)) => {
+                // few rows: each is looked for, and what lies between them is not read
+                if set.len().saturating_mul(8) < self.est.rows {
+                    if let Some(mut v) = self.verifier() {
+                        return super::conj::filter_rows(set, &mut *v, true);
+                    }
+                }
                 let (Some(lo), Some(hi)) = (set.min(), set.max()) else {
                     return Ok(RoaringBitmap::new());
                 };
@@ -3154,11 +3210,23 @@ fn live_df(t: &TermDocs, dels: Option<&RoaringBitmap>) -> EsResult<u64> {
     Ok(df - dead)
 }
 
-/// The live matches of a `bool` whose scoring clauses are all constant-score, counted from the clauses' rows
-/// (`must` and filters intersected, at least one `should` when one is required, no `must_not`), so that the
-/// scorer need not visit every match to count it (and may stop at its score bound); `None` for any other
-/// shape (several required `should` clauses among them).
-fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+/// The rows of a `bool` that were found to count them, deleted ones left out.
+struct Counted {
+    rows: RoaringBitmap,
+    /// the rows of each `should` clause, where one of them has to match
+    should: Option<Vec<RoaringBitmap>>,
+    /// whether the scorer is to go by `rows`; it goes by those of the `should` clauses where nothing else is required,
+    /// for they may fall behind (`BoolScorer::trails`)
+    led: bool,
+    /// the rows that are excluded then
+    out: Vec<RoaringBitmap>,
+}
+
+/// The live matches of a `bool` whose scoring clauses are all constant-score, from the clauses' rows (`must` and filters
+/// intersected, at least one `should` when one is required, no `must_not`), so that the scorer need not visit every
+/// match to count it (and may stop at its score bound); `None` for any other shape (several required `should` clauses
+/// among them). The scorer takes them from here ([`BoolScorer::of_counted`]): no clause is evaluated twice.
+fn const_bool_rows(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<Counted>> {
     let Bound::Bool {
         must,
         should,
@@ -3171,73 +3239,90 @@ fn const_bool_count(b: &Bound, dels: Option<&RoaringBitmap>) -> EsResult<Option<
     else {
         return Ok(None);
     };
-    let mut req: Vec<&dyn Clause> = Vec::with_capacity(must.len() + filter.len());
-    for p in must {
-        match p {
-            BPart::Const(c, _) => req.push(&**c),
-            BPart::Scored(_) => return Ok(None),
+    fn consts<'b>(parts: &'b [BPart]) -> Option<Vec<&'b dyn Clause>> {
+        let mut out: Vec<&'b dyn Clause> = Vec::with_capacity(parts.len());
+        for p in parts {
+            match p {
+                BPart::Const(c, _) => out.push(&**c),
+                BPart::Scored(_) => return None,
+            }
         }
+        Some(out)
     }
-    let mut opt: Vec<&dyn Clause> = Vec::with_capacity(should.len());
-    for p in should {
-        match p {
-            BPart::Const(c, _) => opt.push(&**c),
-            BPart::Scored(_) => return Ok(None),
-        }
-    }
+    let (Some(mut req), Some(opt)) = (consts(must), consts(should)) else {
+        return Ok(None);
+    };
     if *min_should > 1 || (*min_should == 1 && opt.is_empty()) {
         return Ok(None);
     }
     req.extend(filter.iter().map(|c| &**c));
-    let mut base: Option<RoaringBitmap> = None;
-    for c in req {
-        crate::util::in_time();
-        let r = c.bitmap(None)?;
-        let x = match base.take() {
-            None => r,
-            Some(mut x) => {
-                x &= &r;
-                x
-            }
+    let led = !req.is_empty() || *min_should == 0;
+    let mut base = match req.is_empty() {
+        true => None,
+        false => Some(super::conj::all_of(req)?),
+    };
+    let mut each = None;
+    if *min_should == 1 && base.as_ref().is_none_or(|b| !b.is_empty()) {
+        let of = |c: &&dyn Clause| match &base {
+            Some(b) => super::conj::and(*c, b),
+            None => c.bitmap(None),
         };
-        if x.is_empty() {
-            return Ok(Some(0));
-        }
-        base = Some(x);
-    }
-    if *min_should == 1 {
+        let rows: Vec<RoaringBitmap> = opt.iter().map(of).collect::<EsResult<_>>()?;
         let mut any = RoaringBitmap::new();
-        for c in opt {
-            any |= c.bitmap(None)?;
-        }
-        base = Some(match base.take() {
-            None => any,
-            Some(mut x) => {
-                x &= &any;
-                x
-            }
-        });
+        rows.iter().for_each(|r| any |= r);
+        base = Some(any);
+        each = Some(rows);
     }
-    let mut base = base.unwrap_or_else(|| {
-        let mut all = RoaringBitmap::new();
-        all.insert_range(0..*rows);
-        all
-    });
+    let mut base = base.unwrap_or_else(|| super::clause::universe(*rows, None));
+    let mut out = Vec::new();
     for c in must_not {
         if base.is_empty() {
             break;
         }
-        base -= c.bitmap(None)?;
+        if led {
+            base = super::conj::minus(&**c, base)?;
+        } else {
+            let no = c.bitmap(Some(&super::clause::Within::Set(&base)))?;
+            base -= &no;
+            out.push(no);
+        }
     }
     if let Some(d) = dels {
         base -= d;
     }
-    Ok(Some(base.len()))
+    Ok(Some(Counted {
+        rows: base,
+        should: each,
+        led,
+        out,
+    }))
 }
 
-/// Segments [`scored_topk`] left out by their score bound, and shards it ranked (tests: that the paths run).
-pub(crate) static SEGS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub(crate) static SHARDS_RANKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What [`scored_topk`] did with the shards of each index (tests: that the paths run; other tests search beside them).
+#[cfg(test)]
+pub(crate) mod seen {
+    use rdb_common::sync::Mutex;
+    static BY_INDEX: Mutex<Vec<(String, [u64; 2])>> = Mutex::new(Vec::new());
+    /// segments left out by their score bound
+    pub const SKIPPED: usize = 0;
+    /// shards ranked
+    pub const RANKED: usize = 1;
+
+    pub fn bump(index: &str, what: usize) {
+        let mut all = BY_INDEX.lock().unwrap();
+        let at = all.iter().position(|x| x.0 == index).unwrap_or_else(|| {
+            all.push((index.to_string(), [0; 2]));
+            all.len() - 1
+        });
+        all[at].1[what] += 1;
+    }
+
+    pub fn count(s: &crate::api::Server, index: &str, what: usize) -> u64 {
+        let uuid = s.cat().indices[index].uuid.clone();
+        let all = BY_INDEX.lock().unwrap();
+        all.iter().find(|x| x.0 == uuid).map_or(0, |x| x.1[what])
+    }
+}
 
 /// The score of every match of a constant-score clause of a plan, known without compiling it on a segment:
 /// `prefix`, `wildcard` and `regexp` over a text field (`compile` evaluates them with the score `boost`, the
@@ -3382,7 +3467,8 @@ fn scored_topk_run(
         if !counting && heap.len() >= k {
             let thr = heap.peek().map_or(f32::NEG_INFINITY, |e| e.score);
             if seg_bound(ctx, st, &node)?.is_some_and(|b| thr >= b) {
-                SEGS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(test)]
+                seen::bump(&ctx.index.uuid, seen::SKIPPED);
                 doc_base += st.seg.rows as i64;
                 continue;
             }
@@ -3392,6 +3478,7 @@ fn scored_topk_run(
             return Ok(None);
         };
         let b = &b;
+        let mut found = None;
         if counting {
             if let Bound::Term { t, .. } = b {
                 total += match t {
@@ -3399,17 +3486,34 @@ fn scored_topk_run(
                     None => 0,
                 };
                 counting = false;
-            } else if let Some(n) = match cap {
+            } else if let Some(c) = match cap {
                 // only when the cap leaves every row of the segment to count: else the scorer counts up to the
                 // cap and then stops at its score bound, without the clauses' whole row sets
-                Some(_) if room >= st.seg.rows as u64 => const_bool_count(b, dels)?,
+                Some(_) if room >= st.seg.rows as u64 => const_bool_rows(b, dels)?,
                 _ => None,
             } {
-                total += n;
+                total += c.rows.len();
                 counting = false;
+                if c.rows.is_empty() {
+                    doc_base += st.seg.rows as i64;
+                    continue;
+                }
+                found = Some(c);
             }
         }
-        let mut s = scorer(b)?;
+        let mut s = match (found, b) {
+            (
+                Some(found),
+                Bound::Bool {
+                    must,
+                    should,
+                    min_should,
+                    boost,
+                    ..
+                },
+            ) => Box::new(BoolScorer::of_counted(must, should, *min_should, *boost, found)?),
+            _ => scorer(b)?,
+        };
         let mut thr: Option<f32> = (heap.len() >= k).then(|| heap.peek().map_or(f32::NEG_INFINITY, |e| e.score));
         if let (false, Some(t)) = (counting, thr) {
             s.set_min_competitive(t);
@@ -3479,7 +3583,8 @@ fn scored_topk_run(
             doc: e.doc,
         })
         .collect();
-    SHARDS_RANKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    seen::bump(&ctx.index.uuid, seen::RANKED);
     super::window::add_seen(shared.as_ref(), total);
     Ok(Some(TopScored {
         total,
@@ -3490,10 +3595,9 @@ fn scored_topk_run(
 
 #[cfg(test)]
 mod tests {
-    use super::{SEGS_SKIPPED, SHARDS_RANKED};
+    use super::seen;
     use crate::oracle::{assert_same, http, run_both_at, server};
     use serde_json::json;
-    use std::sync::atomic::Ordering::Relaxed;
 
     /// Two shards of many small segments: text fields `name`, `alt` (place names), `cc` (one token per row, so
     /// that a term of it scores the same on every row) and a keyword `k`.
@@ -3587,7 +3691,7 @@ mod tests {
             json!({"query_string": {"query": "san* AND cc:us", "default_field": "name"}}),
             json!({"bool": {"must": [{"prefix": {"name": "geo"}}, {"match": {"cc": "de"}}]}}),
         ];
-        let ranked = SHARDS_RANKED.load(Relaxed);
+        let ranked = seen::count(&s, "pl", seen::RANKED);
         for q in &queries {
             for (size, tth) in [
                 (10, json!(null)),
@@ -3600,21 +3704,100 @@ mod tests {
                 if !tth.is_null() {
                     body["track_total_hits"] = tth;
                 }
-                let before = SHARDS_RANKED.load(Relaxed);
+                let before = seen::count(&s, "pl", seen::RANKED);
                 let (old, new) = run_both_at(&s, "/pl/_search", &body);
                 assert_eq!(old.0, 200, "{body}\n{}", old.1);
                 assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
                 assert!(
-                    SHARDS_RANKED.load(Relaxed) > before,
+                    seen::count(&s, "pl", seen::RANKED) > before,
                     "not ranked on the scorers: {body}"
                 );
             }
         }
-        assert!(SHARDS_RANKED.load(Relaxed) > ranked);
+        assert!(seen::count(&s, "pl", seen::RANKED) > ranked);
     }
 
     /// `match_phrase_prefix` (one word and several, a repeated word, `slop`, few expansions, words no segment or
     /// not every segment has) ranks on the scorers, filters and sorts by a field as the legacy evaluation does.
+    /// A `bool` of constant scores that is counted reads the rows of each clause once, and scores as one that is not.
+    #[test]
+    fn rows_found_to_count_a_bool_are_scored_too() {
+        use super::*;
+        use rdb_common::sync::atomic::{AtomicU32, Ordering};
+        struct Rows(RoaringBitmap, Arc<AtomicU32>);
+        impl Clause for Rows {
+            fn est(&self) -> super::super::clause::Est {
+                super::super::clause::Est::exact(self.0.len())
+            }
+            fn bitmap(&self, within: Option<&super::super::clause::Within>) -> EsResult<RoaringBitmap> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok(&self.0 & super::super::clause::universe(1000, within))
+            }
+            fn verifier(&self) -> Option<Box<dyn super::super::clause::Verifier + '_>> {
+                None
+            }
+            fn const_score(&self) -> Option<f32> {
+                Some(1.0)
+            }
+            fn name(&self) -> &'static str {
+                "rows"
+            }
+        }
+        let read = Arc::new(AtomicU32::new(0));
+        let every = |n: u32| -> Box<dyn Clause> {
+            let rows = (0..1000).filter(|r| r % n == 0).collect();
+            Box::new(Rows(rows, read.clone()))
+        };
+        let dels: RoaringBitmap = (0..1000).filter(|r| r % 11 == 0).collect();
+        // (must, should, filter, must_not, min_should)
+        let shapes: [(&[u32], &[u32], &[u32], &[u32], usize); 6] = [
+            (&[2], &[3, 5], &[], &[7], 0),
+            (&[2], &[3, 5], &[], &[7], 1),
+            (&[2, 3], &[], &[5], &[], 0),
+            (&[], &[3, 5, 9], &[], &[7], 1),
+            (&[], &[3, 5], &[2], &[], 1),
+            (&[], &[3, 5], &[2], &[], 0),
+        ];
+        for (must, should, filter, must_not, min_should) in shapes {
+            let parts = |of: &[u32]| {
+                of.iter()
+                    .map(|n| BPart::Const(every(*n), *n as f32))
+                    .collect::<Vec<_>>()
+            };
+            let b = Bound::Bool {
+                must: parts(must),
+                should: parts(should),
+                filter: filter.iter().map(|n| every(*n)).collect(),
+                must_not: must_not.iter().map(|n| every(*n)).collect(),
+                min_should,
+                boost: 2.0,
+                rows: 1000,
+            };
+            let run = |mut s: Box<dyn DocScorer + '_>| {
+                let mut out = Vec::new();
+                while s.doc() != NO_MORE {
+                    if !dels.contains(s.doc()) {
+                        out.push((s.doc(), s.score()));
+                    }
+                    s.next();
+                }
+                out
+            };
+            let want = run(scorer(&b).unwrap());
+            read.store(0, Ordering::Relaxed);
+            let found = const_bool_rows(&b, Some(&dels)).unwrap().unwrap();
+            assert_eq!(found.rows.len() as usize, want.len());
+            let Bound::Bool { must, should, .. } = &b else {
+                unreachable!()
+            };
+            // (a `should` clause that need not match is read by its scorer)
+            let clauses = must.len() + should.len() + filter.len() + must_not.len();
+            let s = BoolScorer::of_counted(must, should, min_should, 2.0, found).unwrap();
+            assert_eq!(run(Box::new(s)), want);
+            assert_eq!(read.load(Ordering::Relaxed) as usize, clauses);
+        }
+    }
+
     /// Terms of every frequency, over more rows than are counted at a time.
     #[test]
     fn rows_with_all_or_any_terms_are_counted_as_they_are() {
@@ -3714,12 +3897,12 @@ mod tests {
                             false,
                         ),
                     ] {
-                        let before = SHARDS_RANKED.load(Relaxed);
+                        let before = seen::count(&s, "pl", seen::RANKED);
                         let (old, new) = run_both_at(&s, "/pl/_search", &body);
                         assert_eq!(old.0, 200, "{body}\n{}", old.1);
                         assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
                         assert!(
-                            !ranked || SHARDS_RANKED.load(Relaxed) > before,
+                            !ranked || seen::count(&s, "pl", seen::RANKED) > before,
                             "not ranked on the scorers: {body}"
                         );
                         some += (new.1["hits"]["total"]["value"].as_u64() > Some(0)) as u32;
@@ -3828,7 +4011,7 @@ mod tests {
     #[test]
     fn segments_that_cannot_compete_are_left_out() {
         let s = places();
-        let skipped = SEGS_SKIPPED.load(Relaxed);
+        let skipped = seen::count(&s, "pl", seen::SKIPPED);
         for body in [
             json!({"query": {"query_string": {"query": "san* AND cc:us", "default_field": "name"}},
                 "track_total_hits": 20}),
@@ -3840,7 +4023,7 @@ mod tests {
             assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
             assert_eq!(new.1["hits"]["total"]["relation"], json!("gte"), "{}", new.1);
         }
-        assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
+        assert!(seen::count(&s, "pl", seen::SKIPPED) > skipped, "no segment left out");
     }
 
     /// A `dis_max` without a tie breaker (`query_string` of a pattern over several fields): its bound is the best
@@ -3850,7 +4033,7 @@ mod tests {
     #[test]
     fn dis_max_without_tie_leaves_segments_out() {
         let s = places();
-        let skipped = SEGS_SKIPPED.load(Relaxed);
+        let skipped = seen::count(&s, "pl", seen::SKIPPED);
         for q in [
             json!({"query_string": {"query": "*an*", "fields": ["name", "alt"]}}),
             json!({"query_string": {"query": "*e*", "fields": ["name^2", "alt"]}}),
@@ -3870,6 +4053,6 @@ mod tests {
                 assert_same(&old, &new).unwrap_or_else(|d| panic!("{body}\n{d}"));
             }
         }
-        assert!(SEGS_SKIPPED.load(Relaxed) > skipped, "no segment left out");
+        assert!(seen::count(&s, "pl", seen::SKIPPED) > skipped, "no segment left out");
     }
 }

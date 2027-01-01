@@ -224,7 +224,7 @@ struct Arc {
     word: u32,
     left: u16,
     right: u16,
-    word_cost: i16,
+    word_cost: i32,
     pos: u16,
     unknown: bool,
 }
@@ -296,11 +296,47 @@ pub struct UserDict {
     details: Vec<(Vec<rdb_common::sync::Arc<str>>, rdb_common::sync::Arc<str>)>,
     /// the surfaces
     places: Longest,
+    /// what a word of it costs
+    cost: i32,
+}
+
+/// The columns of a line of a dictionary as Lucene reads them (`CSVUtil`): a comma in quotes does not end one.
+fn columns(line: &str) -> Vec<String> {
+    let (mut out, mut one, mut quoted) = (Vec::new(), String::new(), false);
+    for c in line.chars() {
+        quoted ^= c == '"';
+        match c == ',' && !quoted {
+            true => out.push(std::mem::take(&mut one)),
+            false => one.push(c),
+        }
+    }
+    out.push(one);
+    if quoted {
+        return Vec::new();
+    }
+    let bare = |s: String| {
+        let whole = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        let whole = whole.filter(|s| !s.is_empty() && !s.contains('"'));
+        whole
+            .map_or_else(|| s.replace("\"\"", "\""), String::from)
+            .trim()
+            .to_string()
+    };
+    out.into_iter().map(bare).collect()
+}
+
+/// The word a rule of a user dictionary is for, in an index of this version of the analysis.
+pub fn word_of_rule(rule: &str, version: u32) -> String {
+    match version {
+        0..3 => rule.split(',').next().unwrap_or("").trim().to_string(),
+        _ => columns(rule).into_iter().next().unwrap_or_default(),
+    }
 }
 
 /// The part of speech that marks a user dictionary word on the lattice (its `word` is the entry).
 const USER_POS: u16 = u16::MAX;
-const USER_COST: i16 = i16::MIN;
+/// What a word of a user dictionary costs (Lucene's `WORD_COST`).
+const USER_COST: i32 = -100_000;
 const USER_ID: u16 = 5;
 
 impl UserDict {
@@ -311,8 +347,10 @@ impl UserDict {
     }
 
     /// Rules `surface,segmentation,readings,part of speech` (`#` starts a comment).
-    /// `strict`: the segmentation must spell the word, not only be as long.
-    pub fn parse(rules: &[String], strict: bool) -> Result<UserDict, String> {
+    /// `version`: that of the analysis. In version 0 the segmentation may be another word of the same length; before
+    /// version 3 quotes are characters like others, a word has no spaces, and costs a little more.
+    pub fn parse(rules: &[String], version: u32) -> Result<UserDict, String> {
+        let (strict, old) = (version > 0, version < 3);
         let mut entries: Vec<(Vec<u16>, Vec<usize>)> = Vec::new();
         let mut details = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -323,7 +361,10 @@ impl UserDict {
             }
             // (pieces, their lengths and readings)
             crate::analysis::charge(64 * line.bytes().filter(|b| *b == b',' || b.is_ascii_whitespace()).count());
-            let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+            let parts: Vec<String> = match old {
+                true => line.split(',').map(|p| p.trim().to_string()).collect(),
+                false => columns(line),
+            };
             if parts.len() < 4 {
                 // (what comes of reading the columns in Lucene)
                 let n = parts.len();
@@ -348,8 +389,15 @@ impl UserDict {
             }
             let surface: Vec<u16> = parts[0].encode_utf16().collect();
             let lens: Vec<usize> = segs.iter().map(|x| x.encode_utf16().count()).collect();
-            let spelled = segs.concat() == parts[0].split_whitespace().collect::<String>();
-            if surface.is_empty() || lens.iter().sum::<usize>() != surface.len() || (strict && !spelled) {
+            let bare = parts[0].split_whitespace().collect::<String>();
+            let spelled = segs.concat() == bare;
+            // (a word may have spaces in it: its segments are then laid over it without them, as in Lucene)
+            let len = if old {
+                surface.len()
+            } else {
+                bare.encode_utf16().count()
+            };
+            if surface.is_empty() || lens.iter().sum::<usize>() != len || (strict && !spelled) {
                 return Err(format!(
                     "Illegal user dictionary entry {} - the concatenated segmentation ({}) does not match the surface form ({})",
                     parts[0],
@@ -358,13 +406,14 @@ impl UserDict {
                 ));
             }
             entries.push((surface, lens));
-            details.push((readings.iter().map(|r| (*r).into()).collect(), parts[3].into()));
+            details.push((readings.iter().map(|r| (*r).into()).collect(), parts[3].as_str().into()));
         }
         let places = Longest::new(entries.iter().map(|e| e.0.as_slice()));
         Ok(UserDict {
             entries,
             details,
             places,
+            cost: if old { i16::MIN.into() } else { USER_COST },
         })
     }
 
@@ -541,7 +590,7 @@ fn rescore(arcs: &mut [Vec<Arc>], text: &[u16], d: &Dict, start: usize, end: usi
                 (least, least_arc)
             };
             arcs[to].push(Arc {
-                cost: least + word.word_cost as i32 + penalty(d, &text[pos..to]),
+                cost: least + word.word_cost + penalty(d, &text[pos..to]),
                 from: pos as u32,
                 from_arc: least_arc as u32,
                 ..word
@@ -650,6 +699,8 @@ fn commit(
         best = arc.from_arc as usize;
     }
     out[first..].reverse();
+    // (the list may be twice as long as what is in it)
+    crate::analysis::charge(2 * std::mem::size_of::<Word>() * (out.len() - first));
 }
 
 /// The segmentation of a piece of text.
@@ -669,31 +720,32 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             unknown: false,
         },
     );
-    let add = |lattice: &mut Lattice<Arc>, start: usize, end: usize, m: &Morph, word: u32, unknown: bool| {
-        let mut least = i32::MAX;
-        let mut least_arc = 0u32;
-        for (i, a) in lattice.arcs[start].iter().enumerate() {
-            let cost = a.cost + d.connection(a.right, m.left);
-            if cost < least {
-                least = cost;
-                least_arc = i as u32;
+    let add =
+        |lattice: &mut Lattice<Arc>, start: usize, end: usize, m: &Morph, word_cost: i32, word: u32, unknown: bool| {
+            let mut least = i32::MAX;
+            let mut least_arc = 0u32;
+            for (i, a) in lattice.arcs[start].iter().enumerate() {
+                let cost = a.cost + d.connection(a.right, m.left);
+                if cost < least {
+                    least = cost;
+                    least_arc = i as u32;
+                }
             }
-        }
-        lattice.push(
-            end,
-            Arc {
-                cost: least + m.cost as i32,
-                from: start as u32,
-                from_arc: least_arc,
-                word,
-                left: m.left,
-                right: m.right,
-                word_cost: m.cost,
-                pos: m.pos,
-                unknown,
-            },
-        );
-    };
+            lattice.push(
+                end,
+                Arc {
+                    cost: least + word_cost,
+                    from: start as u32,
+                    from_arc: least_arc,
+                    word,
+                    left: m.left,
+                    right: m.right,
+                    word_cost,
+                    pos: m.pos,
+                    unknown,
+                },
+            );
+        };
     let mut out = Vec::new();
     let mut trace = |arcs: &mut [Vec<Arc>], committed: usize, end: usize, index: usize| {
         commit(arcs, committed, end, index, text, d, o, &mut out)
@@ -712,16 +764,16 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
         // the longest user word that starts here stands in for the system dictionary
         let mut any = false;
         let u = text[pos];
-        if let Some(i) = o.user.as_ref().and_then(|ud| ud.longest(text, pos)) {
-            let len = o.user.as_ref().map_or(0, |ud| ud.entries[i].0.len());
+        if let Some((i, ud)) = o.user.as_ref().and_then(|ud| Some((ud.longest(text, pos)?, ud))) {
+            let len = ud.entries[i].0.len();
             let m = Morph {
                 left: USER_ID,
                 right: USER_ID,
-                cost: USER_COST,
+                cost: 0,
                 pos: USER_POS,
                 base: 0,
             };
-            add(&mut lattice, pos, pos + len, &m, i as u32, false);
+            add(&mut lattice, pos, pos + len, &m, ud.cost, i as u32, false);
             any = true;
         }
         // every dictionary word that starts here: narrow the range of surfaces unit by unit
@@ -735,7 +787,8 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             if d.bounds[lo + 1] - d.bounds[lo] == len as u32 {
                 any = true;
                 for k in d.first[lo]..d.first[lo + 1] {
-                    add(&mut lattice, pos, pos + len, &d.morphs[k as usize], k + 1, false);
+                    let m = &d.morphs[k as usize];
+                    add(&mut lattice, pos, pos + len, m, m.cost.into(), k + 1, false);
                 }
             }
             if pos + len >= n {
@@ -761,7 +814,7 @@ fn segment(text: &[u16], d: &Dict, o: &Options) -> Vec<Word> {
             }
             if let Some(list) = d.unknown.get(class as usize) {
                 for m in list {
-                    add(&mut lattice, pos, pos + len, m, 0, true);
+                    add(&mut lattice, pos, pos + len, m, m.cost.into(), 0, true);
                 }
             }
         }
@@ -796,6 +849,8 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
         }
     };
     if o.fold_width {
+        // (beside the sixteen bytes for each of the text that every text of this tokenizer is counted with)
+        crate::analysis::charge(text.len() * 10);
         width_folded(text).into_iter().for_each(|(c, b)| push(c, b));
     } else {
         text.char_indices().for_each(|(b, c)| push(c, b));
@@ -825,6 +880,7 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
                     byte_of[at + l],
                 );
                 if o.attributes {
+                    crate::analysis::charge(std::mem::size_of::<DictAttr>());
                     t.attr = Some(Box::new(DictAttr {
                         japanese_pos: USER_POS,
                         user_pos: Some(part_of_speech.clone()),
@@ -857,7 +913,10 @@ pub fn tokenize(text: &str, o: &Options, out: &mut Vec<Token>) {
         let mut t = Token::word(term, pos, byte_of[w.start], byte_of[w.end]);
         t.len = w.parts;
         if o.attributes {
-            t.attr = Some(Box::new(DictAttr::japanese(d, o, &w, &surface())));
+            let attr = DictAttr::japanese(d, o, &w, &surface());
+            let texts = attr.base.as_ref().map_or(0, |b| b.len()) + attr.reading.as_ref().map_or(0, |r| 16 + r.len());
+            crate::analysis::charge(std::mem::size_of::<DictAttr>() + texts);
+            t.attr = Some(Box::new(attr));
         }
         out.push(t);
     }
@@ -1001,6 +1060,33 @@ mod tests {
         };
         tokenize(s, &options, &mut out);
         out.into_iter().map(|t| t.term).collect()
+    }
+
+    /// The words of users: columns in quotes, words with spaces, and a word that wins over those of the dictionary.
+    #[test]
+    fn words_of_users() {
+        let cut = |rule: &str, text: &str| {
+            let reg = crate::analysis::Registry::from_settings(&serde_json::json!({
+                "tokenizer": {"k": {"type": "kuromoji_tokenizer", "mode": "normal", "user_dictionary_rules": [rule]}},
+                "analyzer": {"a": {"tokenizer": "k"}}
+            }))
+            .unwrap_or_else(|e| panic!("{rule}: {}", e.reason));
+            reg.get("a").unwrap().terms(text)
+        };
+        assert_eq!(cut(r#""1,000円","1,000円",センエン,名詞"#, "1,000円"), ["1,000円"]);
+        assert_eq!(
+            cut(r#""東京都","東 京都","ヒガシ キョウト","名詞""#, "東京都"),
+            ["東", "京都"]
+        );
+        let word = cut("ード,ード,ード,名詞", "クレードル興農");
+        assert!(word.contains(&"ード".to_string()), "{word:?}");
+        let parse = |rules: &[&str]| {
+            let rules: Vec<String> = rules.iter().map(|r| r.to_string()).collect();
+            UserDict::parse(&rules, 3).map(|_| ())
+        };
+        assert!(parse(&["New York,New York,ニュー ヨーク,名詞"]).is_ok());
+        assert!(parse(&["ab,a b,x y,z", "ab,a b,x y,z"]).is_err_and(|e| e.contains("duplicate term [ab]")));
+        assert!(parse(&["ab,a b,x,z"]).is_err_and(|e| e.contains("number of segmentations (2)")));
     }
 
     #[test]

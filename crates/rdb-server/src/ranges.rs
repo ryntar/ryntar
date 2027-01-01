@@ -604,6 +604,9 @@ fn query_integer(v: &J, min: i64, max: i64, type_name: &str) -> Result<i64, Stri
         }
     }
     let t = text.trim();
+    if t.is_empty() {
+        return Err("empty String".into());
+    }
     if let Ok(x) = t.parse::<i64>() {
         return if x >= min && x <= max {
             Ok(x)
@@ -637,7 +640,7 @@ fn query_point(kind: &RangeKind, v: &J, round_up: bool, date: &DateOpts) -> EsRe
                 texts: true,
                 ..date.clone()
             };
-            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(|e| EsError::new(400, "parse_exception", e))?)
+            Pt::N(crate::datemath::resolve(v, round_up, &opts).map_err(crate::datemath::no_date)?)
         }
         RangeKind::Ip => Pt::A(u128::from_be_bytes(crate::ip::value_addr(v).map_err(query_error)?)),
     })

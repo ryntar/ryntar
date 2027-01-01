@@ -249,12 +249,12 @@ pub mod flag {
             }
             Some(J::String(s)) => s.clone(),
             Some(J::Bool(b)) => b.to_string(),
-            Some(J::Null) => {
-                return Err(EsError::parsing(
-                    "[simple_query_string] unknown token [VALUE_NULL] after [flags]",
-                ))
+            Some(J::Array(_)) => return Err(EsError::parsing("[simple_query_string] query does not support [flags]")),
+            Some(v) => {
+                let token = crate::query::token_name(v);
+                let why = format!("[simple_query_string] unknown token [{token}] after [flags]");
+                return Err(EsError::parsing(why));
             }
-            Some(_) => return Err(EsError::parsing("[simple_query_string] query does not support [flags]")),
         };
         if text.is_empty() {
             return Ok(-1);
@@ -317,59 +317,46 @@ impl Opts {
                 false => format!("[{name}] query does not support [{k}]"),
             }));
         }
-        let text = |key: &str| text_param(name, p, key);
+        let text = |k: &str| crate::query::text_option(name, p, k);
         let mut fields: Vec<(String, f32)> = Vec::new();
-        let field = |s: &str| -> EsResult<(String, f32)> {
-            match s.rsplit_once('^') {
-                Some((f, b)) => Ok((
-                    f.to_string(),
-                    java_float(b)
-                        .ok_or_else(|| EsError::parsing(format!("[{name}] bad boost in field [{s}]")))
-                        .and_then(|b| crate::query::valid_boost(b, s))?,
-                )),
-                None => Ok((s.to_string(), 1.0)),
-            }
-        };
         match p.get("fields") {
             None => {}
             Some(J::Array(a)) => {
-                let mut seen = std::collections::HashSet::new();
                 for f in a {
-                    let s = match f {
-                        J::Null | J::Array(_) | J::Object(_) => {
-                            return Err(EsError::parsing(format!("[{name}] [fields] must be strings")))
-                        }
-                        f => crate::query::json_text(f),
-                    };
-                    let (f, b) = field(&s)?;
-                    // (one named again has the boost that is given last)
-                    if seen.insert(f.clone()) || s.contains('^') {
-                        fields.push((f, b));
-                    }
+                    fields.push(crate::query::field_spec(f)?);
                 }
                 fields = crate::query::each_once(fields);
             }
-            Some(v @ (J::Null | J::Object(_))) => return Err(unknown_token(name, "fields", v)),
-            Some(_) if simple => return Err(EsError::parsing(format!("[{name}] unsupported field [fields]"))),
-            Some(_) => return Err(EsError::parsing(format!("[{name}] query does not support [fields]"))),
+            Some(v @ (J::Object(_) | J::Null)) => {
+                let token = crate::query::token_name(v);
+                let why = format!("[{name}] unknown token [{token}] after [fields]");
+                return Err(EsError::parsing(why).at_value("fields"));
+            }
+            Some(_) => {
+                let why = match simple {
+                    true => "[simple_query_string] unsupported field [fields]",
+                    false => "[query_string] query does not support [fields]",
+                };
+                return Err(EsError::parsing(why).at_value("fields"));
+            }
         }
         let listed = !fields.is_empty();
-        if let Some(df) = &text("default_field")? {
+        if let Some(df) = text("default_field")? {
             if !fields.is_empty() {
                 return Err(EsError::illegal(format!(
                     "[{name}] cannot use [fields] parameter in conjunction with [default_field]"
                 )));
             }
-            fields.push(field(df)?);
+            fields.push(crate::query::field_spec(&J::String(df))?);
         }
         let all_fields = fields.is_empty();
         if all_fields {
-            // index.query.default_field
-            fields.push(("*".into(), 1.0));
+            fields.push((crate::query::OWN_FIELDS.into(), 1.0));
         }
         // (simple_query_string adds up what the fields give)
-        let ty = text("type")?.unwrap_or_else(|| (if simple { "most_fields" } else { "best_fields" }).into());
-        match ty.as_str() {
+        let ty = text("type")?.unwrap_or_else(|| if simple { "most_fields" } else { "best_fields" }.into());
+        let ty = ty.as_str();
+        match ty {
             "best_fields" | "phrase" | "most_fields" => {}
             "cross_fields" | "phrase_prefix" | "bool_prefix" => {
                 return Err(EsError::unsupported(format!("[{name}] type [{ty}]")))
@@ -402,7 +389,8 @@ impl Opts {
         Ok(Opts {
             whole: crate::query::OneQuery::now(),
             // (a query over all fields is lenient unless told otherwise, even for the fields its text names)
-            lenient: flag("lenient")?.unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*")),
+            lenient: flag("lenient")?
+                .unwrap_or_else(|| fields.iter().any(|(f, _)| f == "*" || f == crate::query::OWN_FIELDS)),
             fields,
             and,
             effort: match p.get("max_determinized_states") {
@@ -432,23 +420,9 @@ impl Opts {
     }
 }
 
-fn unknown_token(name: &str, key: &str, v: &J) -> EsError {
-    let token = crate::query::token_name(v);
-    EsError::parsing(format!("[{name}] unknown token [{token}] after [{key}]"))
-}
-
-/// A parameter that is a text; a number and a boolean are what they are written as.
-fn text_param(name: &str, p: &J, key: &str) -> EsResult<Option<String>> {
-    match p.get(key) {
-        None => Ok(None),
-        Some(v @ (J::Null | J::Object(_))) => Err(unknown_token(name, key, v)),
-        Some(J::Array(_)) => Err(EsError::parsing(format!("[{name}] query does not support [{key}]"))),
-        Some(v) => Ok(Some(crate::query::json_text(v))),
-    }
-}
-
 fn query_text(name: &str, p: &J) -> EsResult<String> {
-    text_param(name, p, "query")?.ok_or_else(|| EsError::parsing(format!("[{name}] must be provided with a [query]")))
+    crate::query::text_option(name, p, "query")?
+        .ok_or_else(|| EsError::parsing(format!("[{name}] must be provided with a [query]")))
 }
 
 /// Lucene's `QueryParser.escape`: the text stands for itself, without operators.
@@ -1163,6 +1137,10 @@ pub trait Words {
     fn analyzer<'x>(&self, f: &'x FieldDef) -> std::borrow::Cow<'x, str>;
     /// Whether an analyzer exists.
     fn knows(&self, analyzer: &str) -> bool;
+    /// The fields of `index.query.default_field`.
+    fn own_fields(&self) -> Vec<(String, f32)> {
+        vec![("*".into(), 1.0)]
+    }
 }
 
 /// A clause as a query. A clause the analyzer leaves nothing of is none.
@@ -1255,8 +1233,12 @@ impl<'a> Expander<'a> {
         match field {
             Some(f) => add(f, 1.0)?,
             None => {
-                for (f, b) in &self.opts.fields {
-                    add(f, *b)?;
+                let given = &self.opts.fields;
+                match given.first() {
+                    Some((f, _)) if f == crate::query::OWN_FIELDS => {
+                        self.words.own_fields().iter().try_for_each(|(f, b)| add(f, *b))?;
+                    }
+                    _ => given.iter().try_for_each(|(f, b)| add(f, *b))?,
                 }
             }
         }
@@ -1531,6 +1513,14 @@ impl<'a> Expander<'a> {
     }
 
     fn term(&self, f: &FieldDef, text: &str) -> EsResult<Leaf> {
+        if matches!(f.ty, FType::GeoPoint | FType::GeoShape) && !self.opts.lenient {
+            let why = format!(
+                "Field [{}] of type [{}] does not support match queries",
+                f.path,
+                f.type_name()
+            );
+            return Err(crate::query::unmade(why));
+        }
         Ok(match self.typed(f, text)? {
             None => Leaf::Misfit,
             Some(value) => Leaf::Is(Q::Term {
@@ -1746,7 +1736,8 @@ impl<'a> Expander<'a> {
         Ok(match n {
             // (`*` in named fields: the documents that have one of them)
             Node::Wildcard { field: None, pattern } if pattern == "*" => {
-                if o.simple || o.fields.iter().any(|(f, _)| f.contains('*')) {
+                let named = |(f, _): &(String, f32)| f.contains('*') || f == crate::query::OWN_FIELDS;
+                if o.simple || o.fields.iter().any(named) {
                     return Ok(Some(Out::of(Q::MatchAll(1.0))));
                 }
                 let fields = self.fields(&None)?;

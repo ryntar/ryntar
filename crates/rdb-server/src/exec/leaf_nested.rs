@@ -80,7 +80,9 @@ pub(crate) fn seek_objects(join: &[u32], from: usize, row: u32) -> usize {
 fn up(join: &[u32], objs: &RoaringBitmap) -> RoaringBitmap {
     let mut out = RoaringBitmap::new();
     let mut last = u32::MAX;
+    let mut pace = crate::util::Pace::default();
     for c in objs {
+        pace.step(1);
         let Some(&p) = join.get(c as usize) else { break };
         if p != last {
             out.push(p);
@@ -262,7 +264,9 @@ impl Clause for NestedClause {
                             last: 0,
                         };
                         let mut out = RoaringBitmap::new();
+                        let mut pace = crate::util::Pace::default();
                         for r in s.iter().take_while(|&r| r < self.rows) {
+                            pace.step(1);
                             if v.matches(r)? {
                                 out.push(r);
                             }
@@ -272,7 +276,9 @@ impl Clause for NestedClause {
                 }
                 let mut objs = RoaringBitmap::new();
                 let mut c = 0usize;
+                let mut pace = crate::util::Pace::default();
                 for r in s.iter() {
+                    pace.step(1);
                     // (candidates ascend: the search goes on from the objects of the previous one)
                     let a = seek_objects(join, c, r);
                     let b = seek_objects(join, a, r.saturating_add(1));

@@ -1183,8 +1183,14 @@ fn field(f: &str) -> EsResult<()> {
 /// How deep queries and aggregations may stand in one another.
 const DEEP: usize = 30;
 
+pub(crate) type Fields<'a> = (&'a dyn Fn(&str) -> EsResult<()>, &'a [&'a str]);
+
+const KEYS: Fields<'static> = (&field, &FIELDS);
+
 /// Refuses what may not be asked about keys: other fields and other kinds of queries than those of Elasticsearch.
-fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
+/// `allowed`: whether a field may be asked for, and the fields a query that names none looks in.
+pub(crate) fn check_query(q: &mut J, deep: usize, allowed: Fields<'_>) -> EsResult<()> {
+    let field = allowed.0;
     if deep > DEEP {
         return Err(EsError::illegal(format!("a query of more than {DEEP} levels")));
     }
@@ -1201,8 +1207,8 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
         "bool" => {
             for k in ["must", "filter", "should", "must_not"] {
                 match body.get_mut(k) {
-                    Some(J::Array(a)) => a.iter_mut().try_for_each(|c| check_query(c, deep + 1))?,
-                    Some(c) => check_query(c, deep + 1)?,
+                    Some(J::Array(a)) => a.iter_mut().try_for_each(|c| check_query(c, deep + 1, allowed))?,
+                    Some(c) => check_query(c, deep + 1, allowed)?,
                     None => {}
                 }
             }
@@ -1212,7 +1218,7 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
                 field(f)?;
             }
         }
-        "term" | "terms" | "match" | "prefix" | "wildcard" | "range" => {
+        "term" | "terms" | "match" | "match_phrase" | "prefix" | "wildcard" | "range" => {
             let names = body.as_object().into_iter().flat_map(|o| o.keys());
             names
                 .filter(|k| !matches!(k.as_str(), "boost" | "_name"))
@@ -1229,7 +1235,7 @@ fn check_query(q: &mut J, deep: usize) -> EsResult<()> {
             }
             None => {
                 if let Some(o) = body.as_object_mut() {
-                    o.insert("fields".into(), json!(FIELDS));
+                    o.insert("fields".into(), json!(allowed.1));
                     o.insert("lenient".into(), true.into());
                 }
             }
@@ -1252,10 +1258,10 @@ fn check_aggs(aggs: &mut J, deep: usize) -> EsResult<()> {
             match kind.as_str() {
                 "meta" => {}
                 "aggs" | "aggregations" => check_aggs(body, deep + 1)?,
-                "filter" => check_query(body, 0)?,
+                "filter" => check_query(body, 0, KEYS)?,
                 "filters" => match body.get_mut("filters") {
-                    Some(J::Array(a)) => a.iter_mut().try_for_each(|q| check_query(q, 0))?,
-                    Some(J::Object(o)) => o.values_mut().try_for_each(|q| check_query(q, 0))?,
+                    Some(J::Array(a)) => a.iter_mut().try_for_each(|q| check_query(q, 0, KEYS))?,
+                    Some(J::Object(o)) => o.values_mut().try_for_each(|q| check_query(q, 0, KEYS))?,
                     _ => {}
                 },
                 "terms" | "range" | "date_range" | "missing" | "cardinality" | "value_count" => {
@@ -1315,29 +1321,47 @@ fn unsearchable(v: &J, depth: usize, path: usize) -> Option<String> {
 
 /// The documents a query for keys looks in: an index of this request alone, in memory, that no other request can name.
 fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::search::Target>> {
-    use crate::index::{Index, NewDoc};
-    use crate::mapping::Settings;
-    use rdb_format::BlockCache;
     let date = json!({"type": "date", "format": "epoch_millis"});
     let word = json!({"type": "keyword"});
-    let mapping = crate::mapping::Mapping::from_json(&json!({"dynamic": false, "properties": {
+    let mapping = json!({"dynamic": false, "properties": {
         "name": word, "type": word, "username": word, "realm_name": word, "invalidated": {"type": "boolean"},
         "creation": date, "expiration": date, "invalidation": date, "metadata": {"type": "flattened"},
-    }}))?;
-    let settings = json!({"index": {"number_of_shards": 1, "number_of_replicas": 0}});
-    let settings = Settings::parse(&settings, crate::util::uuid(), crate::util::now_ms())?;
-    let storage = Arc::new(rdb_format::storage::MemStorage::new());
-    let cache = BlockCache::new(1 << 20, srv.budget.clone());
-    let index = Index::new("api_keys", settings, mapping, storage, cache)?.into_shared();
-    let mut docs = Vec::with_capacity(keys.len());
-    for (id, k) in keys {
-        crate::memgov::check_search("<security_query>")?;
+    }});
+    let doc = |k: &J| {
         let mut doc = json!({"realm_name": k["realm"]});
         for f in FIELDS.iter().filter(|f| **f != "realm_name" && !k[**f].is_null()) {
             doc[*f] = k[*f].clone();
         }
+        doc
+    };
+    let docs = keys.iter().map(|(id, k)| (id.clone(), doc(k))).collect();
+    in_memory(srv, "api_keys", mapping, docs)
+}
+
+/// An index of one request alone, in memory, that no other request can name.
+pub(crate) fn in_memory(
+    srv: &Server,
+    name: &str,
+    mapping: J,
+    records: Vec<(String, J)>,
+) -> EsResult<Vec<crate::search::Target>> {
+    use crate::index::{Index, NewDoc};
+    use crate::mapping::Settings;
+    use rdb_format::BlockCache;
+    let mapping = crate::mapping::Mapping::from_json(&mapping)?;
+    let settings = json!({"index": {"number_of_shards": 1, "number_of_replicas": 0}});
+    let settings = Settings::parse(&settings, crate::util::uuid(), crate::util::now_ms())?;
+    let storage = Arc::new(rdb_format::storage::MemStorage::new());
+    let cache = BlockCache::new(1 << 20, srv.budget.clone());
+    let index = Index::new(name, settings, mapping, storage, cache)?.into_shared();
+    let mut docs = Vec::with_capacity(records.len());
+    for (id, mut doc) in records {
+        crate::memgov::check_search("<security_query>")?;
+        crate::util::in_time();
+        // (the words of texts are read from it)
+        let source = Arc::from(doc.to_string().into_bytes());
         docs.push(NewDoc {
-            id: id.clone(),
+            id,
             doc: match index.parse_doc(&doc) {
                 Ok(d) => d,
                 // (one of before there were limits for it: it is found by all but that)
@@ -1346,7 +1370,7 @@ fn searched(srv: &Server, keys: &[(String, Arc<J>)]) -> EsResult<Vec<crate::sear
                     index.parse_doc(&doc)?
                 }
             },
-            source: Arc::from(&b"{}"[..]),
+            source,
             create: true,
             if_seq: None,
             auto_id: false,
@@ -1388,7 +1412,7 @@ fn query(srv: &Server, req: &Request) -> EsResult<J> {
         }
     }
     if let Some(q) = o.get_mut("query") {
-        check_query(q, 0)?;
+        check_query(q, 0, KEYS)?;
     }
     for k in ["aggs", "aggregations"] {
         if let Some(a) = o.get_mut(k) {
@@ -1564,6 +1588,22 @@ mod tests {
         let (status, r) = call(s, who, line, body);
         assert_eq!(status, 200, "{line}: {r}");
         r
+    }
+
+    /// The answer grew with names times privileges, for every signed-in caller.
+    #[test]
+    fn privileges_to_check_are_counted() {
+        let s = crate::oracle::server();
+        let who = user(&s, "asks", &["monitor"]);
+        let list = |n: usize| (0..n).map(|i| format!("a{i}")).collect::<Vec<_>>();
+        let ask = |n: usize| {
+            let body = json!({"application": [{"application": "app", "privileges": list(n), "resources": list(n)}]});
+            call(&s, &who, "POST /_security/user/_has_privileges", body)
+        };
+        let (status, r) = ask(400);
+        assert_eq!(status, 400, "{r}");
+        assert!(r.to_string().contains("too many privileges to check: [160000]"), "{r}");
+        assert_eq!(ask(4).0, 200);
     }
 
     /// Makes a user with these cluster privileges, who may read and write `mine-*`.

@@ -30,17 +30,59 @@ fn max_rules(srv: &Server) -> usize {
         .map_or(DEFAULT_MAX_RULES, |n| n as usize)
 }
 
+/// Refuses a key of `o` that is not one of `known`.
+fn only(what: &str, o: &Map<String, J>, known: &[&str]) -> EsResult<()> {
+    match o.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(EsError::x_content(format!("[{{pos}}] [{what}] unknown field [{k}]")).at_key(k)),
+        None => Ok(()),
+    }
+}
+
+/// A criterion as it is stored: with a list of values.
+fn criterion_of(c: &J) -> EsResult<J> {
+    const WHAT: &str = "query_rule_criteria";
+    let mut c = c
+        .as_object()
+        .ok_or_else(|| EsError::illegal("a criterion must be an object"))?
+        .clone();
+    only(WHAT, &c, &["type", "metadata", "values"])?;
+    for (k, v) in &mut c {
+        let kind = match v {
+            J::Number(_) => "VALUE_NUMBER",
+            J::Bool(_) => "VALUE_BOOLEAN",
+            J::Object(_) => "START_OBJECT",
+            J::Array(_) if k != "values" => "START_ARRAY",
+            _ => "",
+        };
+        if k != "values" && !kind.is_empty() {
+            return Err(
+                EsError::x_content(format!("[{{pos}}] [{WHAT}] {k} doesn't support values of type: {kind}"))
+                    .at_value(k),
+            );
+        }
+        if k == "values" && !v.is_null() {
+            if !v.is_array() {
+                *v = json!([v.take()]);
+            }
+            if v.as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x.is_object() || x.is_array())
+            {
+                let why = EsError::x_content(format!("[{{pos}}] [{WHAT}] failed to parse field [values]"));
+                return Err(why.at_value(k));
+            }
+        }
+    }
+    Ok(J::Object(c))
+}
+
 /// A rule as it is stored, checked.
 fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
     let o = v
         .as_object()
         .ok_or_else(|| EsError::parsing("[query_rule] a rule must be an object"))?;
-    if let Some(k) = o
-        .keys()
-        .find(|k| !matches!(k.as_str(), "rule_id" | "type" | "criteria" | "actions" | "priority"))
-    {
-        return Err(EsError::x_content(format!("[{{pos}}] [query_rule] unknown field [{k}]")).at_value(k));
-    }
+    only("query_rule", o, &["rule_id", "type", "criteria", "actions", "priority"])?;
     let id = match (id, o.get("rule_id").and_then(|x| x.as_str())) {
         (Some(id), _) | (None, Some(id)) if !id.is_empty() => id,
         _ => return Err(EsError::illegal("rule_id cannot be null or blank")),
@@ -55,16 +97,17 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
                 o.get("type").and_then(|x| x.as_str()).unwrap_or("null")
             ))
         })?;
-    let criteria: Vec<&J> = match o.get("criteria") {
-        Some(J::Array(a)) => a.iter().collect(),
-        Some(one @ J::Object(_)) => vec![one],
-        _ => vec![],
-    };
+    let criteria: Vec<J> = match o.get("criteria") {
+        Some(J::Array(a)) => a.iter().map(criterion_of).collect::<EsResult<_>>(),
+        Some(one @ J::Object(_)) => criterion_of(one).map(|c| vec![c]),
+        _ => Ok(vec![]),
+    }
+    .map_err(|e| EsError::wrapped(e, "[query_rule] failed to parse field [criteria]"))?;
     if criteria.is_empty() {
         return Err(EsError::illegal("criteria cannot be empty"));
     }
     // (every value is compared with those of every query that names the ruleset)
-    let values = |c: &&J| c.get("values").and_then(|v| v.as_array()).map_or(0, Vec::len);
+    let values = |c: &J| c.get("values").and_then(|v| v.as_array()).map_or(0, Vec::len);
     let n = criteria.len() + criteria.iter().map(values).sum::<usize>();
     if n > MAX_CRITERIA {
         return Err(EsError::illegal(format!(
@@ -93,6 +136,19 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
         .get("actions")
         .and_then(|a| a.as_object())
         .ok_or_else(|| EsError::illegal("actions cannot be null or empty"))?;
+    only("query_rule", actions, &["ids", "docs"])?;
+    for (k, v) in actions {
+        let fits = match v {
+            J::Null => true,
+            J::Array(a) if k == "ids" => a.iter().all(|i| i.is_string() || i.is_number()),
+            J::Array(a) => a.iter().all(|d| d.is_object()),
+            _ => false,
+        };
+        if !fits {
+            let what = if k == "ids" { "ids of documents" } else { "documents" };
+            return Err(EsError::illegal(format!("[actions.{k}] must be a list of {what}")));
+        }
+    }
     let ids = actions.get("ids").and_then(|a| a.as_array()).map_or(0, |a| a.len());
     let docs = actions.get("docs").and_then(|a| a.as_array()).map_or(0, |a| a.len());
     match (ids, docs) {
@@ -107,6 +163,7 @@ fn rule(v: &J, id: Option<&str>) -> EsResult<J> {
         _ => {}
     }
     for d in actions.get("docs").and_then(|d| d.as_array()).into_iter().flatten() {
+        only("query_rule", d.as_object().unwrap_or(&Map::new()), &["_index", "_id"])?;
         if d.get("_id").is_none_or(|i| !i.is_string()) {
             return Err(EsError::illegal("Required [_id]"));
         }
@@ -153,6 +210,7 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
         ("GET", [id]) => json!({"ruleset_id": id, "rules": rules_of(&*get(id)?)}),
         ("PUT", [id]) => {
             let body = body()?;
+            only("query_ruleset", body.as_object().unwrap_or(&Map::new()), &["rules"])?;
             let given = match body.get("rules") {
                 Some(J::Array(a)) => a.iter().collect(),
                 Some(one @ J::Object(_)) => vec![one],
@@ -166,7 +224,19 @@ pub fn route(srv: &Server, req: &Request, rest: &[&str]) -> EsResult<Response> {
                 ));
             }
             too_many(srv, given.len())?;
-            let rules = given.into_iter().map(|r| rule(r, None)).collect::<EsResult<Vec<_>>>()?;
+            let rules = given.into_iter().map(|r| rule(r, None)).collect::<EsResult<Vec<_>>>();
+            let rules = rules.map_err(|e| EsError::wrapped(e, "[query_ruleset] failed to parse field [rules]"))?;
+            // (a rule is read, changed and deleted by its id)
+            let mut seen = std::collections::HashSet::new();
+            if let Some(twice) = rules
+                .iter()
+                .filter_map(|r| r["rule_id"].as_str())
+                .find(|i| !seen.insert(*i))
+            {
+                return Err(EsError::illegal(format!(
+                    "rule_id [{twice}] is there more than once in the ruleset"
+                )));
+            }
             put(srv, id, rules)?
         }
         ("DELETE", [id]) => {
@@ -248,8 +318,7 @@ fn change<T>(srv: &Server, id: &str, f: impl Fn(Option<&J>) -> EsResult<(T, Vec<
 }
 
 fn put(srv: &Server, id: &str, rules: Vec<J>) -> EsResult<J> {
-    let known = srv.meta(SECTION).contains_key(id);
-    srv.meta_put(SECTION, id, json!({ "rules": sorted(rules) }))?;
+    let known = srv.meta_put_over(SECTION, id, json!({ "rules": sorted(rules) }))?;
     Ok(json!({"result": if known { "updated" } else { "created" }}))
 }
 
@@ -504,6 +573,77 @@ pub fn rewrite(srv: &Server, body: &J, work: &mut Work) -> EsResult<J> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keys nobody reads, ids that are none and a rule twice are refused, and nothing of them is stored.
+    #[test]
+    fn a_ruleset_is_checked_before_it_is_stored() {
+        let s = crate::oracle::server();
+        let c = json!([{"type": "exact", "metadata": "m", "values": ["a"]}]);
+        let with = |criteria: J, actions: J| json!({"rule_id": "r", "type": "pinned", "criteria": criteria, "actions": actions});
+        let rule = |actions: J| with(c.clone(), actions);
+        let good = rule(json!({"ids": ["1"]}));
+        let typo = json!([{"type": "exact", "metadata": "m", "values": ["a"], "value": "x"}]);
+        let number = json!([{"type": "exact", "metadata": 5, "values": ["a"]}]);
+        for (body, why) in [
+            (
+                json!({"junk": 1, "rules": [good]}),
+                "[query_ruleset] unknown field [junk]",
+            ),
+            (
+                json!({"rules": [with(typo, json!({"ids": ["1"]}))]}),
+                "[query_rule_criteria] unknown field [value]",
+            ),
+            (
+                json!({"rules": [with(number, json!({"ids": ["1"]}))]}),
+                "metadata doesn't support values of type: VALUE_NUMBER",
+            ),
+            (
+                json!({"rules": [rule(json!({"ids": ["1"], "foo": 1}))]}),
+                "unknown field [foo]",
+            ),
+            (json!({"rules": [rule(json!({"ids": [{"a": 1}]}))]}), "[actions.ids]"),
+            (
+                json!({"rules": [rule(json!({"docs": [{"_index": "a", "_id": "1", "x": 1}]}))]}),
+                "unknown field [x]",
+            ),
+            (json!({"rules": [good, good]}), "rule_id [r] is there more than once"),
+        ] {
+            let (status, r) = crate::medium_tests::call(&s, "PUT /_query_rules/x", &body.to_string());
+            assert!(status == 400 && r.to_string().contains(why), "{body}: {status} {r}");
+        }
+        assert_eq!(crate::medium_tests::call(&s, "GET /_query_rules/x", "").0, 404);
+        // (a lone value is a list of one)
+        let one = with(
+            json!({"type": "exact", "metadata": "m", "values": "a"}),
+            json!({"ids": ["1"]}),
+        );
+        let put = || crate::medium_tests::good(&s, "PUT /_query_rules/x", &json!({"rules": [one]}).to_string());
+        assert_eq!(
+            (put()["result"].clone(), put()["result"].clone()),
+            (json!("created"), json!("updated"))
+        );
+        let got = crate::medium_tests::good(&s, "GET /_query_rules/x", "");
+        assert_eq!(got["rules"][0]["criteria"], c);
+    }
+
+    /// Of many that put one new document at once, one is told that it is new.
+    #[test]
+    fn one_of_many_creates() {
+        let s = crate::oracle::server();
+        for name in ["a", "b", "c"] {
+            let new = std::sync::atomic::AtomicUsize::new(0);
+            rdb_common::thread::scope(|scope| {
+                for i in 0..8 {
+                    let (s, new) = (&s, &new);
+                    scope.spawn(move || {
+                        let known = s.meta_put_over("query_rules", name, json!({"rules": [i]})).unwrap();
+                        new.fetch_add(usize::from(!known), std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+            });
+            assert_eq!(new.into_inner(), 1);
+        }
+    }
 
     #[test]
     fn criteria_match_as_their_type_says() {

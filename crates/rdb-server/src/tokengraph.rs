@@ -368,6 +368,8 @@ struct OutputNode {
     start: i64,
     end: i64,
     next_out: usize,
+    /// so many inputs as the node has now were found to get no more tokens
+    complete: usize,
 }
 
 /// Nodes by number; asking for one makes it exist (Lucene's `RollingBuffer`).
@@ -422,6 +424,7 @@ impl Flatten {
             node.start = start;
         }
         node.inputs.push(from);
+        node.complete = 0;
         let input = self.inputs.at(from);
         input.known = true;
         input.output = index;
@@ -444,14 +447,21 @@ impl Flatten {
                 self.output_from += 1;
                 continue;
             }
-            crate::analysis::work(inputs);
-            let mut max_to = -1;
-            for k in 0..inputs {
-                let i = self.outputs.at(at).inputs[k];
-                max_to = max_to.max(self.inputs.at(i).max_to);
-            }
-            if max_to > self.input_from && !self.done {
-                return false;
+            // (not for every token of the node: there may be as many of them as inputs)
+            if !self.done && node.complete != inputs {
+                let (from, mut past) = (self.input_from, true);
+                for k in 0..inputs {
+                    crate::analysis::work(1);
+                    crate::util::paced(1);
+                    let i = self.outputs.at(at).inputs[k];
+                    if self.inputs.at(i).max_to > from {
+                        return false;
+                    }
+                    past &= i < from;
+                }
+                if past {
+                    self.outputs.at(at).complete = inputs;
+                }
             }
             let Some(input_id) = first else {
                 self.free();
@@ -539,7 +549,9 @@ impl Flatten {
                     list.remove(i);
                 }
             }
-            self.outputs.at(next).inputs.push(to);
+            let node = self.outputs.at(next);
+            node.inputs.push(to);
+            node.complete = 0;
             self.inputs.at(to).output = next;
         }
         let output = self.inputs.at(to).output;
@@ -577,6 +589,7 @@ pub fn flatten(mut toks: Vec<Token>) -> Vec<Token> {
                 start: -1,
                 end: -1,
                 next_out: 0,
+                complete: 0,
             },
         },
         input_from: -1,

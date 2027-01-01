@@ -215,10 +215,18 @@ pub fn run(
     Ok(out)
 }
 
+/// The values a script made for a reader: a document has none where the script failed as it was written. That there is no
+/// memory for them, or no time, ends the request.
+pub fn or_none(made: EsResult<Vec<J>>) -> Vec<J> {
+    match made {
+        Err(e) if matches!(e.status, 429 | 504) => crate::memgov::raise(e),
+        made => made.unwrap_or_default(),
+    }
+}
+
 /// The values of a field with a script as `fields` (or, `doc_values`, `docvalue_fields`) shows them.
 pub fn shown(r: &Reader<'_>, f: &FieldDef, def: &J, src: &J, format: Option<&str>, doc_values: bool) -> Vec<J> {
-    // (the document has none, where the script failed as it was written)
-    let vals = run(
+    let vals = or_none(run(
         f,
         def,
         r.whole.unwrap_or(src),
@@ -226,8 +234,7 @@ pub fn shown(r: &Reader<'_>, f: &FieldDef, def: &J, src: &J, format: Option<&str
         r.analyzers,
         r.index,
         doc_values,
-    )
-    .unwrap_or_default();
+    ));
     if !doc_values && matches!(f.ty, FType::Keyword { .. }) {
         return vals;
     }

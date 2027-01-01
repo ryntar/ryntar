@@ -177,6 +177,15 @@ impl Clause for ConstScore {
     fn geo_total(&self, st: &SegState, col: u32) -> EsResult<Option<crate::geototals::Total>> {
         self.inner.geo_total(st, col)
     }
+    fn min_rows(&self) -> u64 {
+        self.inner.min_rows()
+    }
+    fn count(&self, deletes: Option<&RoaringBitmap>) -> EsResult<Option<u64>> {
+        self.inner.count(deletes)
+    }
+    fn as_term(&self) -> Option<Option<&super::leaf_text::TermDocs>> {
+        self.inner.as_term()
+    }
     fn name(&self) -> &'static str {
         "constant_score"
     }

@@ -6410,7 +6410,7 @@ fn field_value(r: &crate::present::Reader<'_>, name: &str, ty: Ty, src: &J) -> E
         }
         let made = crate::fieldscript::of(f)
             .map(|def| crate::fieldscript::run(f, def, r.whole.unwrap_or(src), r.mapping, r.analyzers, r.index, false));
-        let made = made.and_then(Result::ok).unwrap_or_default();
+        let made = made.map(crate::fieldscript::or_none).unwrap_or_default();
         raw.extend(&made);
         let mut out = Vec::new();
         for v in raw {
@@ -6883,7 +6883,7 @@ fn run(srv: &Server, p: &mut Plan, sink: Option<Sink>) -> EsResult<Ran> {
         // (what a shard cannot make a query of)
         "number_format_exception" => crate::api::in_index(e, "", ""),
         "parse_exception" if e.reason.starts_with("failed to parse date field") => {
-            let why = format!("failed to create query: {0}: [{0}]", e.reason);
+            let why = format!("failed to create query: {}", e.reason);
             EsError::new(400, "query_shard_exception", why)
         }
         _ => e,

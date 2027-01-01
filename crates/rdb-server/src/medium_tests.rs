@@ -401,9 +401,13 @@ fn the_two_zeros_are_two_values() {
                 let r = good(&s, &format!("POST /{name}/_search"), &body);
                 let hits = r["hits"]["hits"].as_array().unwrap().iter();
                 let got: Vec<_> = hits.map(|h| h["_id"].as_str().unwrap()).collect();
-                if !whole {
-                    assert_eq!(got.join(" "), rows, "{f} {order} {merged}");
-                }
+                // (whole numbers have one zero: the three are equal, in the order of their rows)
+                let rows = match (whole, order) {
+                    (false, _) => rows,
+                    (true, "asc") => "m neg pos one",
+                    (true, _) => "one neg pos m",
+                };
+                assert_eq!(got.join(" "), rows, "{f} {order} {merged}");
             }
             let body = json!({"aggs": {"t": {"terms": {"field": f}}, "i": {"terms": {"field": f, "include": [0.0]}}}});
             let r = good(&s, &format!("POST /{name}/_search"), &body.to_string());
@@ -961,14 +965,6 @@ fn a_start_removes_leftovers_and_leaves_out_only_what_is_damaged() {
         }
     }
     let s = open();
-    println!(
-        "{:?} {:?}",
-        files(&whole),
-        s.indices()
-            .iter()
-            .map(|i| (i.name.clone(), i.broken().map(String::from)))
-            .collect::<Vec<_>>()
-    );
     assert!(!files(&whole).iter().any(|f| f.to_string_lossy().contains("99999999")));
     assert_eq!(count(&s, "/good/_count"), 1);
     assert_eq!(good(&s, "GET /_cluster/health", "")["status"], "red");
@@ -1479,11 +1475,19 @@ fn the_variance_of_buckets_is_counted_in_the_order_of_elasticsearch() {
         "m": {"extended_stats": {"field": "v"}}
     }});
     let r = good(&s, "POST /q/_search", &aggs.to_string());
-    let e = &r["aggregations"]["e"];
-    let (sum, squares) = (e["sum"].as_f64().unwrap(), e["sum_of_squares"].as_f64().unwrap());
-    let around = squares - sum * sum / 4.0;
-    assert_eq!(e["variance"].as_f64().unwrap(), around / 4.0);
-    assert_eq!(e["variance_sampling"].as_f64().unwrap(), around / 3.0);
+    // (as Elasticsearch gives them for these values, a float field)
+    for name in ["e", "m"] {
+        let of = &r["aggregations"][name];
+        for (key, want) in [
+            ("sum", 17.500000275671482),
+            ("sum_of_squares", 171.1500055149198),
+            ("variance", 23.64687577569858),
+            ("variance_sampling", 31.52916770093144),
+            ("std_deviation", 4.862805340099332),
+        ] {
+            assert_eq!(of[key].as_f64(), Some(want), "{name} {key}");
+        }
+    }
 }
 
 #[test]
@@ -1642,14 +1646,49 @@ fn everything_of_others_is_named_with_its_licence() {
     ] {
         assert!(text.contains(words), "the text with {words:?} is not in THIRD-PARTY.md");
     }
+    // the crates of other people that Cargo.lock has are those of the file, and no others
+    use crate::btree::BTreeSet as Set;
     let crates = read("THIRD-PARTY-CRATES.md");
+    let head = crates.split("\n## ").next().unwrap();
+    let lines = |start: &str| head.lines().filter_map(|l| l.strip_prefix(start)).collect::<Vec<_>>();
+    let table: Set<String> = lines("| ")
+        .iter()
+        .filter_map(|l| l.split(" |").next().filter(|n| n.contains(' ') && !n.starts_with('-')))
+        .map(String::from)
+        .collect();
+    let unused: Set<String> = lines("In `Cargo.lock` only, part of no program: ")
+        .iter()
+        .flat_map(|l| l.split('`').skip(1).step_by(2))
+        .map(String::from)
+        .collect();
     let lock = read("Cargo.lock");
-    for p in lock.split("[[package]]").filter(|p| p.contains("source = ")) {
-        let of = |key: &str| p.split(&format!("{key} = \"")).nth(1).and_then(|v| v.split('"').next());
-        let one = format!("{} {}", of("name").unwrap(), of("version").unwrap());
-        // (in the table, or among those that are part of no program)
-        let named = crates.contains(&format!("\n| {one} |")) || crates.contains(&format!("`{one}`"));
-        assert!(named, "{one} is missing: run scripts/crate_licences.py");
+    let all: Set<String> = lock
+        .split("[[package]]")
+        .skip(1)
+        .filter_map(|p| {
+            let of = |key: &str| {
+                p.split(&format!("\n{key} = \""))
+                    .nth(1)
+                    .and_then(|v| v.split('"').next())
+            };
+            let (name, version) = (of("name").unwrap(), of("version").unwrap());
+            let theirs = of("source").is_some() || root.join("../../vendor").join(name).exists();
+            theirs.then(|| format!("{name} {version}"))
+        })
+        .collect();
+    let named: Set<String> = table.union(&unused).cloned().collect();
+    assert!(table.is_disjoint(&unused) && all.len() > 300, "{}", all.len());
+    let differ: Vec<_> = all.symmetric_difference(&named).collect();
+    assert!(differ.is_empty(), "{differ:?}: run scripts/crate_licences.py");
+    for title in crates.split("\n## ").skip(1).filter_map(|t| t.lines().next()) {
+        // (a licence text may have such lines of its own)
+        let of: Vec<&str> = title.split(", ").collect();
+        if of.iter().any(|n| table.contains(*n)) {
+            assert!(
+                of.iter().all(|n| table.contains(*n)),
+                "{title}: run scripts/crate_licences.py"
+            );
+        }
     }
     // the terms of a crate are in the file LICENSE, or its text is here
     let with_text: std::collections::HashSet<&str> = crates

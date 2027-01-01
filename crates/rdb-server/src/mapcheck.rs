@@ -70,7 +70,12 @@ fn of_type(table: &[(&str, &'static str)], ty: &str) -> Option<&'static str> {
 
 /// `Failed to parse mapping: WHY`, with its cause, as Elasticsearch answers.
 pub(crate) fn failed(cause: EsError) -> EsError {
-    let mut e = EsError::mapper_parsing(format!("Failed to parse mapping: {}", cause.reason));
+    let why = format!("Failed to parse mapping: {}", cause.reason);
+    // (an exception of Elasticsearch itself is the root, one of Java is not)
+    if cause.typ == "parse_exception" || cause.reason.ends_with("must not have a [null] value") {
+        return EsError::because(400, "mapper_parsing_exception", why, cause);
+    }
+    let mut e = EsError::mapper_parsing(why);
     e.extra.push(("caused_by".into(), J::Object(cause.cause())));
     e
 }
@@ -448,7 +453,7 @@ pub(crate) fn invalid_template(name: &str, t: &J, cause: EsError) -> EsError {
     e
 }
 
-/// Settings of an index that would be taken and not carried out. `flat`: by their full names.
+/// Settings of an index that would be taken and not carried out, or that are wrong though nothing uses them yet.
 pub(crate) fn settings(raw: &J) -> EsResult<()> {
     let mut flat = Default::default();
     crate::mapping::flatten_settings("", raw, &mut flat);
@@ -459,7 +464,8 @@ pub(crate) fn settings(raw: &J) -> EsResult<()> {
             _ => {}
         }
     }
-    Ok(())
+    flat.get("index.analysis")
+        .map_or(Ok(()), crate::analysis::check_definitions)
 }
 
 #[cfg(test)]

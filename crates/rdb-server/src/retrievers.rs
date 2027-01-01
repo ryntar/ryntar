@@ -368,10 +368,19 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
     let int = |k: &str, default: i64| -> EsResult<i64> {
         match body.get(k) {
             None => Ok(default),
-            Some(v) => v
-                .as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                .ok_or_else(|| unread(kind, k, no_number(v))),
+            Some(v) if !v.is_number() && !v.is_string() => {
+                let token = crate::vectors::token_name(v);
+                let why = format!("[{{pos}}] [{kind}] {k} doesn't support values of type: {token}");
+                Err(EsError::x_content(why).at_value(k))
+            }
+            Some(_) => crate::query::int_option(
+                kind,
+                &J::Object(Map::from_iter([(k.to_string(), body[k].clone())])),
+                k,
+                0,
+            )
+            .map(i64::from)
+            .map_err(|e| unread(kind, k, e)),
         }
     };
     let filters = filter_list(body.get("filter"));
@@ -418,9 +427,25 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
             let mut weights = Vec::with_capacity(list.len());
             for one in list {
                 // (`{"retriever": .., "weight": ..}`, or the retriever itself)
-                let (r, w) = match one.get("retriever") {
-                    Some(r) => (r, one.get("weight")),
-                    None => (one, None),
+                let Some(o) = one.as_object() else {
+                    let token = crate::query::lexed(one);
+                    let token = if one.is_number() { "VALUE_NUMBER" } else { token };
+                    return Err(EsError::parsing(format!("expected object but found [{token}]")));
+                };
+                let (r, w) = match o.get("retriever") {
+                    Some(r) => {
+                        if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "retriever" | "weight")) {
+                            let why = format!("unknown field [{k}], expected [retriever] or [weight]");
+                            return Err(EsError::parsing(why).at_value(k));
+                        }
+                        (r, o.get("weight"))
+                    }
+                    None => {
+                        if let Some(k) = o.keys().nth(1) {
+                            return Err(EsError::parsing(format!("unknown field [{k}] after retriever")).at_value(k));
+                        }
+                        (one, None)
+                    }
                 };
                 weights.push(weight(w)?);
                 retrievers.push(r.clone());
@@ -473,18 +498,24 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
                         .get("rescore")
                         .ok_or_else(|| EsError::illegal("Required [rescore]"))?;
                     // the largest window of the rescorers is what is kept
-                    window = match r {
-                        J::Array(l) => l.iter().collect(),
-                        one => vec![one],
+                    let list = match r {
+                        J::Array(l) => &l[..],
+                        one => std::slice::from_ref(one),
+                    };
+                    let mut most = None;
+                    for r in list {
+                        let size = match r.get("window_size") {
+                            Some(v) if !v.is_number() && !v.is_string() => Err(no_number(v)),
+                            _ => crate::query::int_option("rescore", r, "window_size", DEFAULT_WINDOW as i32),
+                        };
+                        let size = size.map_err(|e| {
+                            let mut e = unread(kind, "rescore", e);
+                            (e.typ, e.reason) = ("parsing_exception".into(), e.reason.replace("[{pos}] ", ""));
+                            e
+                        })?;
+                        most = most.max(Some(size as i64));
                     }
-                    .iter()
-                    .map(|r| {
-                        r.get("window_size")
-                            .and_then(|w| w.as_i64())
-                            .unwrap_or(DEFAULT_WINDOW as i64)
-                    })
-                    .max()
-                    .unwrap_or(DEFAULT_WINDOW as i64);
+                    window = most.unwrap_or(DEFAULT_WINDOW as i64);
                     rescore = Some(r.clone());
                     Kind::Rescorer { over: None }
                 }
@@ -532,7 +563,15 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
         }
     }
     let size = match request.get("size") {
-        Some(s) => s.as_u64(),
+        Some(s) if s.is_null() => None,
+        // (as the search itself reads it)
+        Some(_) => u64::try_from(crate::query::int_option(
+            "search",
+            &J::Object(request.clone()),
+            "size",
+            0,
+        )?)
+        .ok(),
         None => params
             .iter()
             .rev()
@@ -546,15 +585,17 @@ pub fn compound(request: &Map<String, J>, params: &[(String, String)]) -> EsResu
     };
     // (of the page a search has without a size only this one is held against the window, if that has no room at all)
     let size = size.or_else(|| (window < 1 && who == "rank").then_some(10));
-    if window < 0 && who != "rank" {
-        return Err(not_valid(&[format!(
-            "[{what}] parameter cannot be negative, found [{window}]"
-        )]));
-    }
+    let mut wrong = Vec::new();
     if let Some(size) = size.filter(|s| i64::try_from(*s).is_ok_and(|s| s > window)) {
-        return Err(not_valid(&[format!(
+        wrong.push(format!(
             "[{who}] requires [{what}: {window}] be greater than or equal to [size: {size}]"
-        )]));
+        ));
+    }
+    if window < 0 && who != "rank" {
+        wrong.push(format!("[{what}] parameter cannot be negative, found [{window}]"));
+    }
+    if !wrong.is_empty() {
+        return Err(not_valid(&wrong));
     }
     let window = window.max(0) as usize;
     if window > MAX_WINDOW {
@@ -719,7 +760,8 @@ fn made_of_fields(srv: &Server, kind: &str, o: &mut Map<String, J>, expr: &str) 
     for i in &indices {
         let all = match &given {
             Some(g) => g.clone(),
-            None => default_fields(i)
+            None => i
+                .default_field_names()
                 .iter()
                 .map(|f| weighted(kind, f))
                 .collect::<EsResult<_>>()?,
@@ -802,16 +844,6 @@ fn made_of_fields(srv: &Server, kind: &str, o: &mut Map<String, J>, expr: &str) 
     }
     o.insert("retrievers".into(), J::Array(parts));
     Ok(())
-}
-
-/// The fields a query without any searches in an index.
-fn default_fields(i: &crate::index::Index) -> Vec<String> {
-    let set = i.settings.read().map(|s| s.shown(&i.name, true)).unwrap_or(J::Null);
-    match &set["index.query.default_field"] {
-        J::Array(a) => a.iter().map(value_text).collect(),
-        J::String(s) => s.split(',').map(|f| f.trim().to_string()).collect(),
-        _ => vec!["*".into()],
-    }
 }
 
 // ------------------------------------------------------------------ running them
@@ -1222,36 +1254,30 @@ fn combine(pages: Vec<Vec<Cand>>, parts: &[(f32, Normalizer)]) -> Vec<Cand> {
 /// Reciprocal rank fusion. Of equal scores the document that scores higher in the first list both are in comes
 /// first, then the one a list has and the other has not, then the lower shard and document.
 fn fuse(pages: Vec<Vec<Cand>>, constant: u32, weights: &[f32]) -> Vec<Cand> {
-    let lists = pages.len();
+    use std::cmp::Ordering::{self, Equal};
     let mut at: HashMap<(usize, usize, u32), usize> = HashMap::new();
-    // the document, its score, and its score in each list
-    let mut docs: Vec<(Cand, f32, Vec<Option<f32>>)> = Vec::new();
+    // the document, its score, and its scores in the lists it is in, by the number of the list
+    let mut docs: Vec<(Cand, f32, Vec<(usize, f32)>)> = Vec::new();
     for (list, page) in pages.into_iter().enumerate() {
+        crate::util::paced(page.len());
         for (i, c) in page.into_iter().enumerate() {
             let add = weights[list] * (1.0 / (constant as f32 + (i + 1) as f32));
             let own = c.score;
             let n = *at.entry((c.shard_idx, c.seg, c.row)).or_insert_with(|| {
-                docs.push((c, 0.0, vec![None; lists]));
+                docs.push((c, 0.0, Vec::new()));
                 docs.len() - 1
             });
             docs[n].1 += add;
-            docs[n].2[list] = Some(own);
+            docs[n].2.push((list, own));
         }
     }
     docs.sort_by(|(a, x, xs), (b, y, ys)| {
-        use std::cmp::Ordering::*;
         y.total_cmp(x)
             .then_with(|| {
-                xs.iter()
-                    .zip(ys)
-                    .map(|pair| match pair {
-                        (Some(x), Some(y)) => y.total_cmp(x),
-                        (Some(_), None) => Less,
-                        (None, Some(_)) => Greater,
-                        (None, None) => Equal,
-                    })
-                    .find(|o| *o != Equal)
-                    .unwrap_or(Equal)
+                crate::util::paced(1);
+                // (the first list that has one of them only, or has them apart)
+                let pairs = xs.iter().zip(ys).map(|(x, y)| x.0.cmp(&y.0).then(y.1.total_cmp(&x.1)));
+                pairs.fold(Equal, Ordering::then).then(ys.len().cmp(&xs.len()))
             })
             .then_with(|| (a.shard_idx, a.seg, a.row).cmp(&(b.shard_idx, b.seg, b.row)))
     });

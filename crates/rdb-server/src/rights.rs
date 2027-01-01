@@ -1334,11 +1334,11 @@ pub(crate) fn routed(srv: &Server, req: &Request, rest: &[&str]) -> Option<EsRes
                 r["name"] = n.into();
                 r
             });
-            crate::secquery::run(req, false, docs.collect())
+            crate::secquery::run(srv, req, false, docs.collect())
         }),
         ("GET" | "POST", ["_query", "user"]) => run(&|| {
             let users = srv.meta(USERS);
-            crate::secquery::run(req, true, users.iter().map(|(n, u)| shown_user(n, u)).collect())
+            crate::secquery::run(srv, req, true, users.iter().map(|(n, u)| shown_user(n, u)).collect())
         }),
         // (there are none)
         ("GET", ["role_mapping"]) => answer(200, &json!({})),

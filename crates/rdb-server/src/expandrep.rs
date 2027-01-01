@@ -46,20 +46,23 @@ pub(crate) fn wanted(s: &Settings, nodes: u32) -> Option<u32> {
 /// Gives those of the indices another number of replicas that should have one by now.
 pub(crate) fn adjust(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> {
     let nodes = srv.data_nodes();
-    let mut by_number: crate::btree::BTreeMap<u32, Vec<Arc<Index>>> = Default::default();
+    let mut by_number: crate::btree::BTreeMap<(u32, String), Vec<Arc<Index>>> = Default::default();
     for i in list {
-        let r = i
-            .settings
-            .read()
-            .map_or(None, |s| wanted(&s, nodes).filter(|w| *w != s.replicas));
+        let r = i.settings.read().map_or(None, |s| {
+            let r = wanted(&s, nodes).filter(|w| *w != s.replicas)?;
+            Some((r, crate::mapping::json_word(s.raw.get(SETTING)?)))
+        });
         if let Some(r) = r {
             by_number.entry(r).or_default().push(i.clone());
         }
     }
+    #[cfg(test)]
+    tests::BEFORE.take().into_iter().for_each(|f| f());
     let mut done = Ok(());
-    for (r, list) in &by_number {
+    for ((r, range), list) in &by_number {
         let v: J = json!({ "index.number_of_replicas": r });
-        done = done.and(srv.update_all_settings_shared(list, &v));
+        // (the range may be gone meanwhile, by a request that gave a number of its own)
+        done = done.and(srv.update_settings_where(list, &v, (SETTING, range)));
     }
     done
 }
@@ -67,6 +70,34 @@ pub(crate) fn adjust(srv: &Server, list: &[Arc<Index>]) -> EsResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// runs once between the look at the settings and their change
+        pub(super) static BEFORE: std::cell::Cell<Option<Box<dyn Fn()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_number_given_meanwhile_stays() {
+        let s = Arc::new(crate::oracle::server());
+        let put = |path: &str, b: J| crate::oracle::http(&s, "PUT", path, b.to_string().as_bytes());
+        put("/a", json!({"settings": {"number_of_replicas": 1}}));
+        let i = s.cat().indices["a"].clone();
+        i.settings
+            .write()
+            .map(|mut x| {
+                let x = Arc::make_mut(&mut x);
+                x.raw[SETTING] = json!("0-1");
+            })
+            .unwrap();
+        let of = s.clone();
+        BEFORE.set(Some(Box::new(move || {
+            let b = json!({"index": {"auto_expand_replicas": false, "number_of_replicas": 2}});
+            let r = crate::oracle::http(&of, "PUT", "/a/_settings", b.to_string().as_bytes());
+            assert_eq!(r.0, 200, "{}", r.1);
+        })));
+        adjust(&s, std::slice::from_ref(&i)).unwrap();
+        assert_eq!(i.settings.read().unwrap().replicas, 2);
+    }
 
     #[test]
     fn values() {

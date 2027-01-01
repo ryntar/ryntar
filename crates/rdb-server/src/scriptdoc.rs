@@ -17,6 +17,7 @@ pub type Cursor = Rc<Cell<u32>>;
 /// The fields a script may read in a segment. (Threads share them.)
 pub struct SegCols {
     salt: u32,
+    /// (in the order of their names, as [`Names`] has them)
     fields: Vec<(Box<str>, Col, Classes)>,
     /// the names in `fields` are all the script can ask for
     all: bool,
@@ -114,7 +115,9 @@ impl SegCols {
     /// The fields `names` of a segment.
     pub fn bind(names: &Names, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<SegCols> {
         let mut fields = Vec::with_capacity(names.fields.len());
+        // (the texts of the parameters may be among them, as many as there are)
         for name in &names.fields {
+            crate::util::paced(16);
             let (col, of) = SegCols::col(name, names.own, ctx, st)?;
             fields.push((name.as_str().into(), col, of));
         }
@@ -130,6 +133,10 @@ impl SegCols {
             fields,
             all: !names.others,
         })
+    }
+
+    fn find(&self, name: &str) -> Option<usize> {
+        self.fields.binary_search_by(|f| (*f.0).cmp(name)).ok()
     }
 
     fn col(name: &str, own: bool, ctx: &ShardCtx<'_>, st: &SegState) -> EsResult<(Col, Classes)> {
@@ -237,7 +244,7 @@ impl SegDoc {
 
 impl plan::Known for SegDoc {
     fn field(&self, name: &str) -> Option<u32> {
-        let i = self.cols.fields.iter().position(|f| *f.0 == *name)?;
+        let i = self.cols.find(name)?;
         match &self.cols.fields[i].1 {
             Col::Values(As::Text, dv, _) if matches!(dv.whole(), Dv::K { .. } | Dv::Missing) => Some(i as u32),
             Col::Values(As::Number | As::Bool | As::Date, dv, _) if !matches!(dv.whole(), Dv::K { .. }) => {
@@ -303,7 +310,7 @@ impl Row for SegDoc {
     }
 
     fn field(&self, name: &str) -> EsResult<Option<u32>> {
-        match self.cols.fields.iter().position(|f| *f.0 == *name) {
+        match self.cols.find(name) {
             Some(i) => match &self.cols.fields[i].1 {
                 Col::Unmapped => Ok(None),
                 Col::Refused(e) => Err(e.clone()),
@@ -317,8 +324,8 @@ impl Row for SegDoc {
     }
 
     fn has(&self, name: &str) -> EsResult<bool> {
-        match self.cols.fields.iter().find(|f| *f.0 == *name) {
-            Some(f) => Ok(!matches!(f.1, Col::Unmapped)),
+        match self.cols.find(name) {
+            Some(i) => Ok(!matches!(self.cols.fields[i].1, Col::Unmapped)),
             None => self.field(name).map(|f| f.is_some()),
         }
     }
@@ -900,14 +907,15 @@ impl Bound {
 /// Whether a script may read the documents through its parameters.
 fn in_params(prog: &Program) -> bool {
     let has = |s: &str| prog.source().contains(s);
-    has("params")
-        && (has("_doc") || has("_fields") || has("params.doc") || has("params['doc']"))
-        && prog.context().name != "filter"
+    // (a text in the script may name the key, in either quotes)
+    let named = || prog.doc_reads().texts.iter().any(|t| t == "doc") || has("'doc'") || has("\"doc\"");
+    has("params") && (has("_doc") || has("_fields") || has("params.doc") || named()) && prog.context().name != "filter"
 }
 
 /// The names of fields a script may ask `doc` for.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
+    /// (sorted, each of them once)
     pub fields: Vec<String>,
     /// some name is made while the script runs: it is one of the texts of the script or its parameters, or refused
     pub others: bool,

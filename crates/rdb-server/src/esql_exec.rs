@@ -1366,13 +1366,21 @@ fn nearest(
             continue;
         }
         if nd.n <= gix::SCAN || nd.level >= 64 {
+            // (many rows may have one point)
+            let mut last: Option<(i64, f64)> = None;
             vx.for_each(lo, hi, |key, row| {
                 crate::util::paced(1);
                 if deletes.is_some_and(|d| d.contains(row)) {
                     return;
                 }
-                let (la, lo) = gix::point(key);
-                let d = reg.dist_enc(la, lo);
+                let d = match last {
+                    Some((k, d)) if k == key => d,
+                    _ => {
+                        let (la, lo) = gix::point(key);
+                        reg.dist_enc(la, lo)
+                    }
+                };
+                last = Some((key, d));
                 if !reg.ok(d) || d > kth {
                     return;
                 }

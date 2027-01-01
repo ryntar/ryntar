@@ -69,13 +69,27 @@ fn is_stored(k: &str, v: &J) -> bool {
     k == "script" && ["id", "stored"].iter().any(|k| v.get(k).is_some_and(J::is_string))
 }
 
+/// Whether what `o` has under `k` is the client's data: the parameters of a script, or a document.
+fn is_data(o: &serde_json::Map<String, J>, k: &str) -> bool {
+    let any = |names: &[&str]| names.iter().any(|n| o.contains_key(*n));
+    match k {
+        "params" => any(&["source", "id", "inline", "stored", "lang"]) || crate::painless::has_params(o),
+        "document" | "documents" => o.contains_key("field"),
+        "doc" => any(&["_index", "_id", "fields", "routing"]) || o.len() == 1 && !o.values().any(names_script),
+        _ => false,
+    }
+}
+
+/// (what a name given by the client stands for, in `script_fields` and as a runtime field)
+fn names_script(v: &J) -> bool {
+    v.get("script").is_some()
+}
+
 fn has_stored(v: &J) -> bool {
     match v {
-        J::Object(o) => {
-            let given = crate::painless::has_params(o);
-            o.iter()
-                .any(|(k, v)| is_stored(k, v) || !(given && k == "params") && has_stored(v))
-        }
+        J::Object(o) => o
+            .iter()
+            .any(|(k, v)| is_stored(k, v) || !is_data(o, k) && has_stored(v)),
         J::Array(a) => a.iter().any(has_stored),
         _ => false,
     }
@@ -85,13 +99,13 @@ fn has_stored(v: &J) -> bool {
 fn stored(v: &mut J, srv: &Server) -> EsResult<()> {
     match v {
         J::Object(o) => {
-            let given = crate::painless::has_params(o);
-            o.iter_mut().try_for_each(|(k, v)| match is_stored(k, v) {
+            let data: Vec<String> = o.keys().filter(|k| is_data(o, k)).cloned().collect();
+            let mut parts = o.iter_mut().filter(|(k, _)| !data.contains(k));
+            parts.try_for_each(|(k, v)| match is_stored(k, v) {
                 true => {
                     *v = srv.script_def(v)?;
                     Ok(())
                 }
-                false if given && k == "params" => Ok(()),
                 false => stored(v, srv),
             })
         }
@@ -156,6 +170,13 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
         unwrap(body, 0)?;
     }
     crate::painless::from_client(body)?;
+    if let Some(k) = ["__runtime_cols", "__runtime_fields"]
+        .into_iter()
+        .find(|k| body.get(k).is_some())
+    {
+        let token = crate::vectors::token_name(&body[k]);
+        return Err(EsError::parsing(format!("Unknown key for a {token} in [{k}].")).at_value(k));
+    }
     if let Some(b) = body.get_mut("indices_boost") {
         boosts(srv, b)?;
     }
@@ -167,9 +188,17 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
             })?;
         }
     }
+    for inner in each(body.get_mut("collapse").and_then(|c| c.get_mut("inner_hits"))) {
+        for key in ["sort", "script_fields", "highlight"] {
+            if let Some(v) = inner.get_mut(key).filter(|v| has_stored(v)) {
+                stored(v, srv)?;
+            }
+        }
+    }
     for key in [
         "query",
         "post_filter",
+        "highlight",
         "rescore",
         "sort",
         "script_fields",
@@ -198,13 +227,18 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
     if !mentions(body) {
         return Ok(out);
     }
-    struct Forget;
-    impl Drop for Forget {
+    // (a query may run a search of its own, which is rewritten within this one and counts with it)
+    struct Within;
+    impl Drop for Within {
         fn drop(&mut self) {
-            forget();
+            DEPTH.set(DEPTH.get() - 1);
+            if DEPTH.get() == 0 {
+                forget();
+            }
         }
     }
-    let _forget = Forget;
+    DEPTH.set(DEPTH.get() + 1);
+    let _within = Within;
     let _work = OneRequest::new();
     if let Some(q) = body.get_mut("query") {
         percolate(srv, q, default_index, &mut out.slots, 0)?;
@@ -220,6 +254,9 @@ pub fn rewrite(srv: &Server, body: &mut J, default_index: Option<&str>) -> EsRes
         }
     }
     beside(srv, body, default_index)?;
+    for inner in each(body.get_mut("collapse").and_then(|c| c.get_mut("inner_hits"))) {
+        beside(srv, inner, default_index)?;
+    }
     for key in ["aggs", "aggregations"] {
         if let Some(a) = body.get_mut(key) {
             aggs(srv, a, default_index, 0)?;
@@ -327,6 +364,9 @@ fn is_leaf(query: &str) -> bool {
             | "sparse_vector"
             | "semantic"
             | "script"
+            | "gauss"
+            | "exp"
+            | "linear"
     )
 }
 
@@ -346,7 +386,7 @@ fn percolate(
         }
         J::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if !is_leaf(k) && k != "terms" && k != "geo_shape" {
+                if !is_leaf(k) && !matches!(k.as_str(), "terms" | "geo_shape" | "more_like_this") {
                     percolate(srv, x, default_index, slots, depth)?;
                 }
             }
@@ -478,6 +518,8 @@ fn query(srv: &Server, v: &mut J, default_index: Option<&str>, mut depth: usize)
 thread_local! {
     /// The documents [`fetched`] so far: a request may name one any number of times.
     static FETCHED: std::cell::RefCell<Fetched> = Default::default();
+    /// The rewrites that run one within another.
+    static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// What the `rule` queries of the request may still take, all together.
     static RULES: std::cell::RefCell<crate::qrules::Work> = Default::default();
 }
@@ -575,7 +617,6 @@ fn values_at(source: &J, path: &str) -> Vec<J> {
 /// Puts the names of the indices in place of the aliases that `indices_boost` names; the shards know of none.
 fn boosts(srv: &Server, given: &mut J) -> EsResult<()> {
     let list: Vec<(String, J)> = match given {
-        J::Object(o) => std::mem::take(o).into_iter().collect(),
         J::Array(a) if a.iter().all(|e| e.as_object().is_some_and(|o| o.len() == 1)) => std::mem::take(a)
             .into_iter()
             .filter_map(|e| match e {
@@ -630,16 +671,21 @@ fn terms_lookup(srv: &Server, terms: &mut J) -> EsResult<()> {
             }
             None => vec![],
         };
-        if values.len() > crate::query::limits::MAX_TERMS_COUNT {
-            return Err(EsError::illegal(format!(
-                "The number of terms [{}] used in the Terms Query request has exceeded the allowed maximum of [{}]. This maximum can be set by changing the [index.max_terms_count] index level setting.",
-                values.len(),
-                crate::query::limits::MAX_TERMS_COUNT
-            )));
-        }
         *spec = J::Array(values);
     }
     Ok(())
+}
+
+/// A text that names something: a number or a boolean is read as its text.
+fn text_of(v: Option<&J>) -> EsResult<Option<String>> {
+    match v {
+        None => Ok(None),
+        Some(v @ (J::String(_) | J::Number(_) | J::Bool(_))) => Ok(Some(crate::query::value_text(v))),
+        Some(v) => {
+            let token = crate::query::token_name(v);
+            Err(EsError::illegal(format!("Expected text but found {token}")))
+        }
+    }
 }
 
 fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResult<()> {
@@ -648,20 +694,13 @@ fn like_docs(srv: &Server, items: &mut J, default_index: Option<&str>) -> EsResu
         if o.contains_key("doc") {
             return Ok(());
         }
-        let Some(id) = o.get("_id").and_then(|x| x.as_str()).map(String::from) else {
+        let Some(id) = text_of(o.get("_id"))? else {
             return Ok(());
         };
-        let index = o
-            .get("_index")
-            .and_then(|x| x.as_str())
-            .or(default_index)
-            .ok_or_else(|| EsError::illegal("[more_like_this] a document reference requires [_index]"))?
-            .to_string();
-        let routing = o
-            .get("routing")
-            .or(o.get("_routing"))
-            .and_then(|x| x.as_str())
-            .map(String::from);
+        let index = text_of(o.get("_index"))?
+            .or(default_index.map(String::from))
+            .ok_or_else(|| EsError::illegal("[more_like_this] a document reference requires [_index]"))?;
+        let routing = text_of(o.get("routing").or(o.get("_routing")))?;
         match fetched(srv, &index, &id, routing.as_deref()) {
             Ok(doc) => {
                 if let Some(src) = &doc.doc {
@@ -692,14 +731,11 @@ fn indexed_shape(srv: &Server, geo_shape: &mut J) -> EsResult<()> {
         let Some(ix) = spec.get("indexed_shape").cloned() else {
             continue;
         };
-        let get = |k: &str| ix.get(k).and_then(|x| x.as_str());
-        let (Some(index), Some(id)) = (get("index"), get("id")) else {
-            return Err(EsError::illegal(
-                "[geo_shape] [indexed_shape] requires [index] and [id]",
-            ));
-        };
-        let path = get("path").unwrap_or("shape");
-        let found = fetched(srv, index, id, get("routing"))?;
+        let get = |k: &str| text_of(ix.get(k));
+        let index = get("index")?.unwrap_or_else(|| "shapes".into());
+        let id = get("id")?.ok_or_else(|| EsError::illegal("either shape or indexedShapeId is required"))?;
+        let path = get("path")?.unwrap_or_else(|| "shape".into());
+        let found = fetched(srv, &index, &id, get("routing")?.as_deref())?;
         let mut cur = found
             .doc
             .as_ref()

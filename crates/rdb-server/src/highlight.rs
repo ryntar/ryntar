@@ -94,10 +94,10 @@ const OPTIONS: &[&str] = &[
 /// The first of the `pre_tags` or `post_tags`: a string or a list.
 fn tag(o: &Map<String, J>, key: &str) -> Option<String> {
     match o.get(key)? {
-        J::Array(a) => a.first()?.as_str(),
-        x => x.as_str(),
+        J::Array(a) => a.first(),
+        x => Some(x),
     }
-    .map(String::from)
+    .map(crate::mapping::json_word)
 }
 
 /// `AbstractHighlighterBuilder.setupParser`: what it refuses once the options at `path` are read.
@@ -232,6 +232,18 @@ fn given(o: &Map<String, J>, path: &[&str], more: &[&str]) -> EsResult<Given> {
                     _ => {}
                 }
             }
+            "pre_tags" | "post_tags" => match v {
+                J::String(_) => {}
+                J::Array(a) => match a.iter().find(|t| t.is_null() || t.is_array() || t.is_object()) {
+                    Some(J::Null) => return refused("Expected text but found VALUE_NULL".into()),
+                    Some(_) => {
+                        let why = format!("[{{pos}}] [{parser}] failed to parse field [{k}]");
+                        return Err(EsError::x_content(why).at_value(&place(k)));
+                    }
+                    None => {}
+                },
+                _ => return unfit(),
+            },
             "highlight_query" => {
                 if !v.is_object() {
                     return unfit();
@@ -434,9 +446,15 @@ pub(crate) fn fragments(
     if !touched && opts.no_match == 0 {
         return Ok(None);
     }
-    let Some(mut vals) = st.seg.text_values(&f.source_path, row, f.is_stored(), read)? else {
+    // (also of the fields that are copied to it)
+    let from = crate::present::paths(ctx.mapping, f);
+    let Some(mut vals) = st.seg.text_values(&from, row, f.is_stored(), read)? else {
         return Ok(None);
     };
+    // (what is too long for the index is no value of the field)
+    if f.ty.is_keyword_column() {
+        vals.retain(|v| !crate::present::too_long(f, v));
+    }
     // (as the index has them)
     if !f.norm_ops.is_empty() {
         vals = vals.iter().map(|v| f.normalize(v).into_owned()).collect();
@@ -454,8 +472,18 @@ pub(crate) fn fragments(
         bounds.push((base, content.len()));
     }
     let marks = if touched {
-        marked(ctx, st, row, f, query, own.is_none(), opts, &content, &bounds)?
+        let all = marked(ctx, st, row, f, query, own.is_none(), opts, &content, &bounds)?;
+        // (of two matches with words of each other, one that goes over into another value is left out)
+        let mut out: Vec<crate::marks::Mark> = Vec::with_capacity(all.len());
+        for m in all {
+            let over = || content[m.0..m.1].contains(MULTIVAL_SEP);
+            if bounds.len() < 2 || out.last().is_none_or(|l| l.1 <= m.0) || !over() {
+                out.push(m);
+            }
+        }
+        out
     } else {
+        limit_of(ctx, row, f, opts, &content)?;
         Vec::new()
     };
     if marks.is_empty() {
@@ -469,7 +497,6 @@ pub(crate) fn fragments(
                 let ms: Vec<(usize, usize)> = marks[marks.partition_point(|m| m.0 < s0)..]
                     .iter()
                     .take_while(|m| m.0 <= e0)
-                    .filter(|m| m.1 <= e0)
                     .map(|m| (m.0, m.1))
                     .collect();
                 (!ms.is_empty()).then_some((s0, e0, ms))
@@ -479,6 +506,8 @@ pub(crate) fn fragments(
     };
     let mut out = Vec::new();
     for (ps, pe, ms) in passages {
+        // (a match may go over into the next value)
+        let pe = ms.last().map_or(pe, |m| m.1.max(pe));
         // (the tags come from the request, and stand around every match)
         crate::memgov::made(
             (pe - ps) + ms.len().saturating_mul(opts.pre.len() + opts.post.len()),
@@ -500,9 +529,40 @@ pub(crate) fn fragments(
         if pos < pe {
             put_text(&mut sn, &content[pos..pe], opts.html);
         }
+        if bounds.len() > 1 {
+            sn = sn.replace(MULTIVAL_SEP, " ");
+        }
         out.extend(trimmed(&sn));
     }
     Ok((!out.is_empty()).then_some(out))
+}
+
+/// Whether the field is mapped to keep where its words are: the limit of a text that is analyzed once more does not hold
+/// for it.
+fn has_offsets(f: &FieldDef) -> bool {
+    let is = |k: &str, what: &str| f.extra.get(k).and_then(J::as_str).is_some_and(|v| v.starts_with(what));
+    is("index_options", "offsets") || is("term_vector", "with_positions_offsets")
+}
+
+/// How much of the text is looked at; an error for one that is longer than the index allows.
+fn limit_of(ctx: &ShardCtx<'_>, row: u32, f: &FieldDef, opts: &Options, content: &str) -> EsResult<Option<usize>> {
+    let (most, _) = of_index(ctx);
+    // (the length counts UTF-16 units, of which there are no more than bytes)
+    let offsets = has_offsets(f);
+    let long = || content.len() > most && content.encode_utf16().count() > most;
+    Ok(match opts.max_offset {
+        Some(None) => Some(most),
+        Some(Some(n)) if n <= most || offsets || !long() => Some(n),
+        None if offsets || !long() => None,
+        _ => {
+            return Err(EsError::illegal(format!(
+                "The length [{}] of field [{}] in doc[{row}]/index[{}] exceeds the [index.highlight.max_analyzed_offset] limit [{most}]. To avoid this error, set the query parameter [max_analyzed_offset] to a value less than index setting [{most}] and this will tolerate long field values by truncating them.",
+                content.encode_utf16().count(),
+                f.path,
+                ctx.index.name
+            )))
+        }
+    })
 }
 
 /// The marks of the text, one after another. `known`: the query is that of the request, which the document matches.
@@ -518,22 +578,8 @@ fn marked(
     content: &str,
     bounds: &[(usize, usize)],
 ) -> EsResult<Vec<crate::marks::Mark>> {
-    let (most, weigh) = of_index(ctx);
-    // (the length counts UTF-16 units, of which there are no more than bytes)
-    let long = || content.len() > most && content.encode_utf16().count() > most;
-    let limit = match opts.max_offset {
-        Some(None) => Some(most),
-        Some(Some(n)) if n <= most || !long() => Some(n),
-        None if !long() => None,
-        _ => {
-            return Err(EsError::illegal(format!(
-                "The length [{}] of field [{}] in doc[{row}]/index[{}] exceeds the [index.highlight.max_analyzed_offset] limit [{most}]. To avoid this error, set the query parameter [max_analyzed_offset] to a value less than index setting [{most}] and this will tolerate long field values by truncating them.",
-                content.encode_utf16().count(),
-                f.path,
-                ctx.index.name
-            )))
-        }
-    };
+    let (_, weigh) = of_index(ctx);
+    let limit = limit_of(ctx, row, f, opts, content)?;
     let an = match &f.ty {
         FType::Text { analyzer, .. } | FType::SearchAsYouType { analyzer } => ctx.index.analyzers.get(analyzer)?,
         _ => ctx.index.analyzers.get("keyword")?,
@@ -552,11 +598,14 @@ fn marked(
     let end = if f.ty.is_text() { end } else { content.len() };
     let mut values: Vec<crate::marks::Value> = Vec::new();
     for &(from, to) in bounds.iter().take_while(|b| b.0 <= last) {
-        let mut toks = crate::text::shingle_for(f.shingle, an.analyze(&content[from..to.min(end)]));
+        let text = &content[from..to.min(end)];
+        let toks = an.analyze(text);
+        let moves_on = an.moves_on(text, &toks);
+        let mut toks = crate::text::shingle_for(f.shingle, toks);
         if limit.is_some() {
             toks.retain(|t| from + t.start as usize <= last);
         }
-        values.push((from, toks));
+        values.push((from, toks, moves_on));
     }
     let how = crate::marks::How {
         known,

@@ -9,7 +9,7 @@ use rdb_common::metrics::Histogram;
 use rdb_common::sync::{Arc, Mutex, OnceLock, RwLock};
 use serde_json::{json, Value as J};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type Key = (&'static str, Vec<(&'static str, String)>);
@@ -113,12 +113,30 @@ pub fn forget_index(index: &str) {
 
 /// The name of an index whose series are dropped with it. (One that is made anew under the name before the old one is
 /// let go begins its counts again.)
-pub struct Series(pub String);
+pub struct Series {
+    of: String,
+    listed: AtomicBool,
+}
+
+impl Series {
+    pub fn new(of: String) -> Series {
+        Series {
+            of,
+            listed: false.into(),
+        }
+    }
+    /// The index is one that others see: until then the series of the name are not its own.
+    pub fn listed(&self) {
+        self.listed.store(true, Ordering::Relaxed);
+    }
+}
 
 impl Drop for Series {
     fn drop(&mut self) {
         let _firm = rdb_common::sync::Firm::new();
-        forget_index(&self.0);
+        if self.listed.load(Ordering::Relaxed) {
+            forget_index(&self.of);
+        }
     }
 }
 
@@ -228,8 +246,12 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
     }
 }
 
-/// Whether a client asks for a search with a request to this path, in whatever language.
-pub fn is_query(path: &str) -> bool {
+/// Whether a client asks for a search with this request, in whatever language. Closing a scroll is none, nor is asking
+/// for the answer of an async search or deleting it.
+pub fn is_query(method: &str, path: &str) -> bool {
+    if method == "DELETE" {
+        return false;
+    }
     let mut last = path.trim_end_matches('/').rsplit('/');
     match last.next() {
         Some("_search" | "_msearch" | "_count" | "_async_search" | "_knn_search" | "_sql" | "_query") => {
@@ -238,6 +260,7 @@ pub fn is_query(path: &str) -> bool {
         // (`_eql` is `<index>/_eql/search`)
         Some("template" | "scroll") => last.next() == Some("_search"),
         Some("search") => last.next() == Some("_eql"),
+        Some("async") => last.next() == Some("_query"),
         _ => false,
     }
 }
@@ -353,7 +376,7 @@ pub fn set_slowlog_ms(ms: u64) {
 /// parallel (shards, segments).
 pub fn slowlog(
     endpoint: &str,
-    path: &str,
+    (method, path): (&str, &str),
     body: &[u8],
     took: Duration,
     total: Option<Duration>,
@@ -364,7 +387,7 @@ pub fn slowlog(
     if thr == u64::MAX || (took.as_millis() as u64) < thr {
         return;
     }
-    if is_query(path.split('?').next().unwrap_or(path)) {
+    if is_query(method, path.split('?').next().unwrap_or(path)) {
         rdb_common::metrics::METRICS.slow_queries_total.inc();
     }
     count("slow_requests_total", &[("endpoint", endpoint)], 1);
@@ -574,6 +597,7 @@ fn most_waiting() -> usize {
 }
 
 /// Where the exporter thread sends traces (the endpoint and the service name); `None`: they are dropped.
+static EXPORTING: AtomicBool = AtomicBool::new(false);
 static EXPORT_TO: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// Enable export: `endpoint` — OTLP/HTTP (`http://collector:4318/v1/traces`), `ratio` — fraction of traces 0..1.
@@ -581,6 +605,7 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
     SAMPLE_PPM.store((ratio.clamp(0.0, 1.0) * 1e6) as u64, Ordering::Relaxed);
     let to = endpoint.filter(|e| !e.is_empty()).map(|e| (e, service));
     let wanted = to.is_some();
+    EXPORTING.store(wanted, Ordering::Relaxed);
     if let Ok(mut t) = EXPORT_TO.lock() {
         *t = to;
     }
@@ -592,43 +617,73 @@ pub fn init_tracing(endpoint: Option<String>, ratio: f64, service: String) {
         .name("otlp-export".into())
         .spawn(move || loop {
             std::thread::sleep(Duration::from_secs(2));
-            let batch: Vec<J> = EXPORTER
-                .get()
-                .and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v).0))
-                .unwrap_or_default();
-            if batch.is_empty() {
-                continue;
-            }
-            let Some((ep, service)) = EXPORT_TO.lock().ok().and_then(|t| t.clone()) else {
-                continue;
-            };
-            // (as text at once: a tree around the spans would be a copy of them)
-            let made = crate::memgov::job(move || {
-                let service = json!([{"key": "service.name", "value": {"stringValue": service}}]);
-                let mut body = format!(
-                    r#"{{"resourceSpans":[{{"resource":{{"attributes":{service}}},"scopeSpans":[{{"scope":{{"name":"ryntar"}},"spans":"#
-                )
-                .into_bytes();
-                serde_json::to_writer(&mut body, &batch).map_err(|e| crate::error::EsError::illegal(e.to_string()))?;
-                body.extend_from_slice(b"}]}]}");
-                Ok(body)
-            });
-            // (without the memory for it there is no trace)
-            let Ok(body) = made else {
-                count("otlp_exports_total", &[("result", "error")], 1);
-                continue;
-            };
-            let r = ureq::post(&ep)
-                .timeout(Duration::from_secs(5))
-                .set("content-type", "application/json")
-                .send_bytes(&body);
-            count(
-                "otlp_exports_total",
-                &[("result", if r.is_ok() { "ok" } else { "error" })],
-                1,
-            );
+            let _one = SENDING.lock();
+            export_waiting(Duration::from_secs(5));
         })
         .ok();
+}
+
+/// Held while a batch of traces is on its way to the collector.
+static SENDING: Mutex<()> = Mutex::new(());
+
+/// Sends the traces that wait, before the process ends; a collector that does not answer holds it up for `timeout` at
+/// most.
+pub fn flush_traces(timeout: Duration) {
+    let end = Instant::now() + timeout;
+    while exporting() {
+        if let Ok(_one) = SENDING.try_lock() {
+            let left = end.saturating_duration_since(Instant::now());
+            return export_waiting(left.max(Duration::from_millis(100)));
+        }
+        if Instant::now() >= end {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether there is a collector.
+fn exporting() -> bool {
+    EXPORTING.load(Ordering::Relaxed)
+}
+
+/// Sends the traces that wait as one request, which may take `timeout`.
+fn export_waiting(timeout: Duration) {
+    let batch: Vec<J> = EXPORTER
+        .get()
+        .and_then(|q| q.lock().ok().map(|mut v| std::mem::take(&mut *v).0))
+        .unwrap_or_default();
+    if batch.is_empty() {
+        return;
+    }
+    let Some((ep, service)) = EXPORT_TO.lock().ok().and_then(|t| t.clone()) else {
+        return;
+    };
+    // (as text at once: a tree around the spans would be a copy of them)
+    let made = crate::memgov::job(move || {
+        let service = json!([{"key": "service.name", "value": {"stringValue": service}}]);
+        let mut body = format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":{service}}},"scopeSpans":[{{"scope":{{"name":"ryntar"}},"spans":"#
+        )
+        .into_bytes();
+        serde_json::to_writer(&mut body, &batch).map_err(|e| crate::error::EsError::illegal(e.to_string()))?;
+        body.extend_from_slice(b"}]}]}");
+        Ok(body)
+    });
+    // (without the memory for it there is no trace)
+    let Ok(body) = made else {
+        count("otlp_exports_total", &[("result", "error")], 1);
+        return;
+    };
+    let r = ureq::post(&ep)
+        .timeout(timeout)
+        .set("content-type", "application/json")
+        .send_bytes(&body);
+    count(
+        "otlp_exports_total",
+        &[("result", if r.is_ok() { "ok" } else { "error" })],
+        1,
+    );
 }
 
 /// Whether these are the parts of a `traceparent` (W3C Trace Context): version, ids that are not all zeros, flags.
@@ -662,17 +717,23 @@ impl Trace {
 
     /// Start a request trace: continues an incoming `traceparent` (W3C) or starts a new one with the sampling probability.
     /// `node`: the request is of another node of the cluster, which has decided for the whole of it.
+    /// Without a collector only the slow log needs one.
     pub fn start(traceparent: Option<&str>, node: bool) -> Option<Arc<Trace>> {
+        Trace::begin(traceparent, node, exporting())
+    }
+
+    pub(crate) fn begin(traceparent: Option<&str>, node: bool, exported: bool) -> Option<Arc<Trace>> {
         let ppm = SAMPLE_PPM.load(Ordering::Relaxed);
         let drawn = || ppm != 0 && u64::from_str_radix(&rand_hex(4), 16).unwrap_or(0) % 1_000_000 < ppm;
         let (trace_id, parent, sampled) = match traceparent.map(|t| t.split('-').collect::<Vec<_>>()) {
             Some(p) if is_traceparent(&p) => (
                 p[1].to_string(),
                 Some(p[2].to_string()),
-                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && (node || asked_for() || drawn()),
+                u8::from_str_radix(p[3], 16).is_ok_and(|f| f & 1 == 1) && exported && (node || asked_for() || drawn()),
             ),
             _ => (rand_hex(16), None, !node && drawn()),
         };
+        let sampled = sampled && exported;
         if !sampled && SLOW_MS.load(Ordering::Relaxed) == u64::MAX {
             return None;
         }
@@ -948,13 +1009,41 @@ mod tests {
     }
 
     #[test]
+    fn closing_is_no_search() {
+        for (method, path, want) in [
+            ("DELETE", "/_search/scroll", false),
+            ("POST", "/_search/scroll", true),
+            ("POST", "/_query/async", true),
+            ("GET", "/a/_search", true),
+            ("GET", "/_query/async/abc", false),
+        ] {
+            assert_eq!(is_query(method, path), want, "{method} {path}");
+        }
+    }
+
+    /// An index that was made for one request leaves the series of the real one with its name.
+    #[test]
+    fn a_passing_index_forgets_nothing_of_others() {
+        let there = || total("t_passing", |_| true) > 0;
+        count("t_passing", &[("index", "passing-by")], 1);
+        drop(Series::new("passing-by".into()));
+        assert!(there());
+        let listed = Series::new("passing-by".into());
+        listed.listed();
+        drop(listed);
+        assert!(!there());
+    }
+
+    #[test]
     fn the_requests_of_a_node_are_no_strangers() {
         let mut last = (0, 0);
         assert_eq!((0..1000).filter(|_| one_more(&mut last, 7)).count(), 200);
         assert!(one_more(&mut last, 8));
         // (what a node has decided for a request is not counted, however many shards it asks)
         let parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        assert!((0..1000).all(|_| Trace::start(Some(parent), true).is_some_and(|t| t.sampled)));
+        assert!((0..1000).all(|_| Trace::begin(Some(parent), true, true).is_some_and(|t| t.sampled)));
+        // (nobody to send it to: it is not taken)
+        assert!(Trace::begin(Some(parent), true, false).is_none_or(|t| !t.sampled));
     }
 
     /// A sink that writes slowly into a shared buffer (a slow disk behind stderr).
@@ -1044,7 +1133,12 @@ mod tests {
     }
     #[test]
     fn traceparent_continues() {
-        let t = Trace::start(Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), false).unwrap();
+        let t = Trace::begin(
+            Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"),
+            false,
+            true,
+        )
+        .unwrap();
         assert_eq!(t.trace_id, "0af7651916cd43dd8448eb211c80319c");
         assert!(t.traceparent().starts_with("00-0af7651916cd43dd8448eb211c80319c-"));
     }

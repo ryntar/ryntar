@@ -923,7 +923,7 @@ pub(crate) fn record_rollover(meta: &mut crate::index::MetaDocs, index: &str, ta
 
 /// When `index` was rolled over as the write index of `target`.
 pub(crate) fn rolled_over_at(srv: &Server, index: &str, target: &str) -> Option<u64> {
-    srv.meta(ROLLOVERS).get(index)?.get(target)?.as_u64()
+    srv.meta_doc(ROLLOVERS, index)?.get(target)?.as_u64()
 }
 
 /// Refuses to delete the index a data stream writes to: every write to the stream would fail after it.

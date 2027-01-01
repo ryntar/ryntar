@@ -3360,11 +3360,10 @@ pub fn parse_knn(body: &J, top: bool) -> EsResult<(KnnQ, Option<String>)> {
             }
             "similarity" => q.similarity = Some(number(k, x)? as f32),
             "boost" => {
-                q.boost = Some(number(k, x)?)
-                    // (a negative boost of a section is found when the section runs)
-                    .filter(|b| top || *b >= 0.0)
-                    .ok_or_else(|| EsError::x_content("[knn] failed to parse field [boost]"))?
-                    as f32;
+                // (a negative boost of a section is found when the section runs)
+                q.boost = crate::query::float_option("knn", body, "boost")?
+                    .filter(|b| top || b.is_nan() || *b >= 0.0)
+                    .ok_or_else(|| EsError::x_content("[knn] failed to parse field [boost]").at_value("boost"))?;
                 crate::query::valid_boost(q.boost.abs(), "knn")?;
             }
             "_name" => name = x.as_str().map(String::from),
@@ -4286,7 +4285,9 @@ pub fn search(
     let mut profiles = Vec::new();
     for (clause, name) in &knn.clauses {
         if clause.boost < 0.0 {
-            return Err(EsError::illegal("negative [boost] are not allowed in [knn]"));
+            return Err(EsError::illegal(
+                "negative [boost] are not allowed in [knn], use a value between 0 and 1 to deboost",
+            ));
         }
         let k = clause.k.unwrap_or(req.size);
         let mut first = SearchReq::parse(&json!({"size": k, "_source": false, "track_total_hits": false}), &[])?;

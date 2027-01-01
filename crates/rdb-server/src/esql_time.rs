@@ -82,19 +82,6 @@ pub(super) fn span_text(s: &str) -> Result<Option<(V, Ty)>, String> {
     }
 }
 
-/// The instant of a wall-clock time that is the beginning of something: of a time that a zone skipped, the moment it
-/// did so.
-fn start_of(local: i64, zone: &Zone) -> i64 {
-    let at = zone.to_utc(local);
-    let gap = zone.to_local(at).saturating_sub(local);
-    if gap > 0 {
-        if let Some(t) = zone.next_transition(at.saturating_sub(gap + 1)) {
-            return t.min(at);
-        }
-    }
-    at
-}
-
 fn month_len(y: i64, m: i64) -> i64 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     days_from_civil(ny, nm, 1) - days_from_civil(y, m, 1)
@@ -168,9 +155,9 @@ impl Unit {
             if zone.to_local(same) == down {
                 return same;
             }
-            return start_of(down, zone).min(ms);
+            return zone.start_of(down).min(ms);
         }
-        start_of(self.local_floor(local), zone)
+        zone.start_of(self.local_floor(local))
     }
 
     fn local_floor(self, local: i64) -> i64 {
@@ -206,7 +193,7 @@ impl Unit {
             Unit::Years(n) => civil_ms(civil_of(local).0 + n, 1, 1),
             Unit::Fixed(by) => local.saturating_add(by),
         };
-        let to = start_of(self.local_floor(to), zone);
+        let to = zone.start_of(self.local_floor(to));
         // (an hour the clock shows twice)
         if to > ms {
             return to;

@@ -76,8 +76,9 @@ impl Limit {
     }
 }
 
-/// The bytes of code whose compilation takes the most take 145 times as much; so much is asked for, and given.
-const COMPILED: (usize, usize) = (200, 500);
+/// So much is asked for, and given, for each byte of code: most code takes 145 times its length or less, functions deep in
+/// each other that use the variables of the outer ones several hundred times as much.
+const COMPILED: usize = 500;
 /// What an interpreter takes before there is any code, and more.
 const EMPTY: usize = 4 << 20;
 
@@ -123,9 +124,23 @@ impl<'js> Compiled<'js> {
     }
 }
 
+/// Runs the next thing that stands in the queue of the interpreter (what follows an `await`); false: there is none.
+pub fn next_job(ctx: &Ctx<'_>) -> rquickjs::Result<bool> {
+    use rquickjs::qjs;
+    let mut of = std::ptr::null_mut();
+    // SAFETY: the context is alive and in use by this thread, as it is for everything else the program does; `of`, where
+    // the job ran, is written to and outlives the call.
+    let n = unsafe { qjs::JS_ExecutePendingJob(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), &mut of) };
+    match n {
+        0 => Ok(false),
+        1.. => Ok(true),
+        _ => Err(rquickjs::Error::Exception),
+    }
+}
+
 /// What has to be there before `bytes` of code are compiled.
 pub fn room_to_compile(bytes: usize) -> usize {
-    EMPTY + COMPILED.0 * bytes
+    EMPTY + COMPILED * bytes
 }
 
 impl Heap {
@@ -133,7 +148,7 @@ impl Heap {
     pub fn new(bytes: usize) -> (Heap, Rc<Limit>) {
         let limit = Rc::new(Limit {
             used: Cell::new(0),
-            most: Cell::new(EMPTY + COMPILED.1 * bytes),
+            most: Cell::new(EMPTY + COMPILED * bytes),
             extra: Cell::new(0),
             sure: Cell::new(true),
             #[cfg(test)]

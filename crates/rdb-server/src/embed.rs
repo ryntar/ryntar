@@ -337,7 +337,7 @@ impl Core {
                 );
                 let total = sent.done.saturating_duration_since(first);
                 if !ep.starts_with("internal") {
-                    obs::slowlog(ep, &path, &body, took, Some(total), status, Some(&t));
+                    obs::slowlog(ep, (&method, &path), &body, took, Some(total), status, Some(&t));
                 }
                 let name = if ep.starts_with("internal") {
                     format!("internal {path}")
@@ -347,7 +347,7 @@ impl Core {
                 t.finish(&name, first, serde_json::json!({"http.method": method, "http.target": path, "http.status_code": status, "ryntar.endpoint": ep}));
             }));
         } else if !ep.starts_with("internal") {
-            obs::slowlog(ep, &req.path, &req.body, took, None, resp.status, None);
+            obs::slowlog(ep, (&req.method, &req.path), &req.body, took, None, resp.status, None);
         }
         resp
     }
@@ -781,7 +781,8 @@ impl Server {
     pub fn wait(&self) {
         self.served.wait();
         // the slow log lines still queued to its writer thread are written before the process exits; a stuck
-        // stderr delays the exit by at most the timeout
+        // stderr delays the exit by at most the timeout; the traces of the last requests go the same way
+        obs::flush_traces(Duration::from_secs(2));
         obs::flush_slowlog(Duration::from_secs(2));
     }
 
@@ -1132,6 +1133,7 @@ impl Server {
         if let Ok(mut c) = search::REQ_CACHE.lock() {
             c.clear();
         }
+        obs::flush_traces(Duration::from_secs(2));
         obs::flush_slowlog(Duration::from_secs(2));
         Ok(())
     }

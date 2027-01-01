@@ -3,12 +3,16 @@
 use crate::api::Server;
 use crate::medium_tests::{call, good, refused};
 use serde_json::{json, Value as J};
+use std::collections::HashMap;
 
 /// An index with a document for each of `docs`, by their places.
 pub(crate) fn index(s: &Server, name: &str, mapping: J, docs: &[J]) {
     let body = json!({"mappings": {"properties": mapping}, "settings": {"number_of_shards": 1}});
     good(s, &format!("PUT /{name}"), &body.to_string());
     let line = |(i, d): (usize, &J)| format!("{}\n{d}\n", json!({"index": {"_id": i.to_string()}}));
+    if docs.is_empty() {
+        return;
+    }
     let lines: String = docs.iter().enumerate().map(line).collect();
     let r = good(s, &format!("POST /{name}/_bulk?refresh=true"), &lines);
     assert_eq!(r["errors"], false, "{r}");
@@ -314,7 +318,9 @@ fn places_beyond_the_globe() {
     let shape = json!({"geo_shape": {"g": {"shape": {"type": "polygon", "coordinates": ring}}}});
     assert_eq!(found(&s, "a", shape), "1");
     let grid = json!({"geohex_grid": {"field": "s", "precision": 0}});
-    for b in agg(&s, "a", grid)["buckets"].as_array().unwrap() {
+    let cells = agg(&s, "a", grid)["buckets"].as_array().unwrap().clone();
+    assert_eq!(cells.len(), 2);
+    for b in &cells {
         let of = found(&s, "a", json!({"geo_grid": {"s": {"geohex": b["key"]}}}));
         assert_eq!(of.split(',').count() as u64, b["doc_count"].as_u64().unwrap(), "{b}");
     }
@@ -592,17 +598,498 @@ fn a_shard_that_fails_or_is_late_takes_nothing_from_the_others() {
             (190..200).rev().map(|n| n.to_string()).collect::<Vec<_>>().join(",")
         );
     }
-    // (out of time in the last segment: what the others gave stays)
+    // (out of time in the last segment, which would take many times as long as there is: what the others gave stays)
     let slow =
-        "if (doc['n'].value > 0) { emit(1); return; } long x = 0; for (int i = 0; i < 20000; i++) { x += i } emit(x)";
+        "if (doc['n'].value > 0) { emit(1); return; } long x = 0; for (int i = 0; i < 300000; i++) { x += i } emit(x)";
     let late = json!({
-        "size": 300, "timeout": "50ms", "runtime_mappings": {"slow": {"type": "long", "script": slow}},
+        "size": 300, "timeout": "1s", "runtime_mappings": {"slow": {"type": "long", "script": slow}},
         "query": {"range": {"slow": {"gte": 0}}}, "aggs": {"m": {"max": {"field": "n"}}}
     });
     let r = search(&s, "a,b", late);
     assert_eq!(r["timed_out"], true, "{r}");
     assert_eq!(r["hits"]["total"]["value"], 200, "{r}");
     assert_eq!(r["aggregations"]["m"]["value"], 1099.0, "{r}");
+}
+
+/// A word that ends with `*` is a word, and not the start of others.
+#[test]
+fn a_star_in_a_word_is_marked_as_it_is() {
+    let s = crate::oracle::server();
+    index(
+        &s,
+        "a",
+        json!({"k": {"type": "keyword"}}),
+        &[json!({"k": ["C*", "CPU", "*"]})],
+    );
+    for (query, want) in [
+        (json!({"term": {"k": "C*"}}), json!(["<em>C*</em>"])),
+        (json!({"match": {"k": "*"}}), json!(["<em>*</em>"])),
+        (json!({"prefix": {"k": "C"}}), json!(["<em>C*</em>", "<em>CPU</em>"])),
+    ] {
+        let r = search(&s, "a", json!({"query": query, "highlight": {"fields": {"k": {}}}}));
+        assert_eq!(r["hits"]["hits"][0]["highlight"]["k"], want, "{query}");
+    }
+}
+
+/// The explanation of a hit says what was asked, but not all of a long list for every hit.
+#[test]
+fn an_explanation_has_an_end() {
+    let s = crate::oracle::server();
+    index(
+        &s,
+        "a",
+        json!({"k": {"type": "keyword"}}),
+        &[json!({"k": "v1"}), json!({"k": "v2"})],
+    );
+    let many: Vec<String> = (0..30_000).map(|i| format!("v{i}")).collect();
+    let q = json!({"bool": {"filter": [{"terms": {"k": many}}]}});
+    let r = search(&s, "a", json!({"query": q, "explain": true}));
+    for hit in r["hits"]["hits"].as_array().unwrap() {
+        let n = hit["_explanation"].to_string().len();
+        assert!((1000..100_000).contains(&n), "{n}");
+    }
+    assert_eq!(ids(&r), "0,1");
+}
+
+/// What only the server asks of itself is nothing a client may ask, however it is wrapped.
+#[test]
+fn requests_of_the_server_to_itself_are_its_own() {
+    use base64::Engine;
+    let s = crate::oracle::server();
+    index(&s, "a", json!({"n": {"type": "long"}}), &[json!({"n": 1})]);
+    for (name, body) in [
+        ("_eql_condition", json!({"steps": [{"value": true}]})),
+        ("_listed", json!({"ids": [["0", -5]]})),
+        ("__runtime", json!({})),
+    ] {
+        let q = json!({name: body});
+        let wrapped = base64::engine::general_purpose::STANDARD.encode(q.to_string());
+        for q in [
+            q.clone(),
+            json!({"bool": {"must": [q]}}),
+            json!({"wrapper": {"query": wrapped}}),
+        ] {
+            no_search(&s, "a", json!({"query": q}), &format!("[{name}]"));
+        }
+    }
+    for key in ["__runtime_cols", "__runtime_fields"] {
+        let (status, r) = call(&s, "POST /a/_search", &json!({key: {}}).to_string());
+        assert!(status == 400 && r.to_string().contains(key), "{r}");
+    }
+}
+
+/// The settings that errors name are those the limits follow.
+#[test]
+fn limits_follow_the_settings_of_the_index() {
+    let s = crate::oracle::server();
+    let map = json!({"k": {"type": "keyword"}, "o": {"type": "nested", "properties": {"n": {"type": "long"}}}});
+    index(&s, "a", map, &[json!({"k": "a", "o": [{"n": 1}]})]);
+    let terms = |n: usize| json!({"query": {"terms": {"k": (0..n).map(|i| i.to_string()).collect::<Vec<_>>()}}});
+    let top = |n: usize| json!({"size": 0, "aggs": {"t": {"top_hits": {"size": n}}}});
+    let inner =
+        |n: usize| json!({"query": {"nested": {"path": "o", "query": {"match_all": {}}, "inner_hits": {"size": n}}}});
+    let asks = [
+        (&terms as &dyn Fn(usize) -> J, 3, "index.max_terms_count"),
+        (&top, 101, "max_inner_result_window"),
+        (&inner, 101, "max_inner_result_window"),
+    ];
+    for (body, n, _) in &asks[1..] {
+        no_search(&s, "a", body(*n), "max_inner_result_window");
+    }
+    search(&s, "a", terms(3));
+    good(
+        &s,
+        "PUT /a/_settings",
+        r#"{"index.max_terms_count": 2, "index.max_inner_result_window": 500}"#,
+    );
+    no_search(&s, "a", terms(3), asks[0].2);
+    for body in [&top as &dyn Fn(usize) -> J, &inner] {
+        search(&s, "a", body(500));
+        no_search(&s, "a", body(501), "max_inner_result_window");
+    }
+}
+
+/// The document of a `percolate` is read as the index maps it, also where its metadata may not be read.
+#[test]
+fn a_block_of_metadata_does_not_change_what_percolates() {
+    let s = crate::oracle::server();
+    let map = json!({"q": {"type": "percolator"}, "k": {"type": "keyword"}});
+    index(&s, "a", map, &[json!({"q": {"term": {"k": "A b"}}})]);
+    let q = json!({"percolate": {"field": "q", "document": {"k": "A b"}}});
+    assert_eq!(found(&s, "a", q.clone()), "0");
+    good(&s, "PUT /a/_settings", r#"{"index.blocks.metadata": true}"#);
+    assert_eq!(found(&s, "a", q), "0");
+}
+
+/// A join field takes the keys it has, an index one such field, and inner hits one name each.
+#[test]
+fn a_join_field_is_strict() {
+    let s = crate::oracle::server();
+    let join = json!({"type": "join", "relations": {"p": "c"}});
+    index(&s, "a", json!({"j": join}), &[json!({"j": "p"})]);
+    refused(&s, "PUT /a/_doc/9", r#"{"j":{"name":"p","foo":1}}"#, 400, "foo");
+    let two = json!({"properties": {"i": {"type": "join", "relations": {"x": "y"}}}});
+    refused(&s, "PUT /a/_mapping", &two.to_string(), 400, "one [parent-join] field");
+    let both = json!({"mappings": {"properties": {"j": join, "i": {"type": "join", "relations": {"x": "y"}}}}});
+    refused(&s, "PUT /b", &both.to_string(), 400, "one [parent-join] field");
+    let child = |with: J| {
+        let mut q = json!({"type": "c", "query": {"match_all": {}}});
+        q.as_object_mut().unwrap().extend(with.as_object().unwrap().clone());
+        json!({"has_child": q})
+    };
+    let twice = json!({"bool": {"should": [child(json!({"inner_hits": {}})), child(json!({"inner_hits": {}}))]}});
+    let (status, r) = call(&s, "POST /a/_search", &json!({"query": twice}).to_string());
+    assert!(status == 400 && r.to_string().contains("[c]"), "{r}");
+    for with in [json!({"boost": "abc"}), json!({"score_mode": 5})] {
+        let (status, _) = call(
+            &s,
+            "POST /a/_search",
+            &json!({"query": child(with.clone())}).to_string(),
+        );
+        assert_eq!(status, 400, "{with}");
+    }
+}
+
+/// The shards of a search, of which one fails in one of the phases.
+struct Failing<'a> {
+    of: crate::search::Local<'a>,
+    query: Option<usize>,
+    fetch: Option<usize>,
+}
+
+impl crate::search::ShardExec for Failing<'_> {
+    fn shards(&self) -> usize {
+        self.of.shards()
+    }
+    fn query(
+        &self,
+        i: usize,
+        req: &crate::search::SearchReq,
+        specs: &[crate::search::SortSpec],
+        k: usize,
+        after: Option<&Vec<crate::search::SK>>,
+    ) -> crate::error::EsResult<crate::search::ShardResult> {
+        if self.query == Some(i) {
+            // (after the others, which leave out what those before them have better)
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            return Err(crate::error::EsError::illegal("the index cannot be asked this"));
+        }
+        self.of.query(i, req, specs, k, after)
+    }
+    fn fetch(
+        &self,
+        page: &[crate::search::Cand],
+        req: &crate::search::SearchReq,
+        specs: &[crate::search::SortSpec],
+    ) -> crate::error::EsResult<Vec<J>> {
+        if page.iter().any(|c| Some(c.shard_idx) == self.fetch) {
+            return Err(crate::error::EsError::new(503, "node_disconnected_exception", "gone"));
+        }
+        self.of.fetch(page, req, specs)
+    }
+    fn describe(&self, i: usize) -> (String, u32, String) {
+        self.of.describe(i)
+    }
+    fn index_uuid(&self, i: usize) -> String {
+        self.of.index_uuid(i)
+    }
+    fn of_group<'b>(
+        &'b self,
+        group: &J,
+        page: &serde_json::Map<String, J>,
+        end: Option<std::time::Instant>,
+    ) -> Box<dyn crate::search::ShardExec + 'b> {
+        self.of.of_group(group, page, end)
+    }
+}
+
+/// A shard that fails takes nothing from the others: neither what they left out for its sake, nor the page when it cannot
+/// give its hits.
+#[test]
+fn a_failed_shard_leaves_the_hits_of_the_others() {
+    let s = crate::oracle::server();
+    for (name, shards, from) in [("a", 2, 1000), ("b", 1, 0)] {
+        let body =
+            json!({"settings": {"number_of_shards": shards}, "mappings": {"properties": {"n": {"type": "long"}}}});
+        good(&s, &format!("PUT /{name}"), &body.to_string());
+        let lines: String = (0..300)
+            .map(|i| format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"n\":{}}}\n", from + i))
+            .collect();
+        good(&s, &format!("POST /{name}/_bulk?refresh=true"), &lines);
+    }
+    let asked = crate::http::Request {
+        method: "POST".into(),
+        path: "/a,b/_search".into(),
+        query: vec![],
+        headers: vec![],
+        body: vec![],
+    };
+    let targets = s.targets("a,b", &asked).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+    let body = json!({"size": 10, "sort": [{"n": "desc"}]});
+    let req = crate::search::SearchReq::parse(&body, &[]).unwrap();
+    let run = |query, fetch| {
+        let of = crate::search::Local(&targets, None);
+        let all = Failing { of, query, fetch };
+        crate::search::search_with(&all, &req, &pool, true).unwrap().0
+    };
+    for _ in 0..20 {
+        // (the other shard of its index goes with it)
+        let r = run(Some(0), None);
+        assert_eq!(r["_shards"]["failed"], 2, "{r}");
+        assert_eq!(ids(&r), "299,298,297,296,295,294,293,292,291,290");
+    }
+    let all = run(None, None);
+    let r = run(None, Some(1));
+    assert_eq!(r["_shards"]["failed"], 1, "{r}");
+    let left = r["hits"]["hits"].as_array().unwrap();
+    assert!(!left.is_empty() && left.len() < 10, "{r}");
+    assert!(
+        left.iter().all(|h| all["hits"]["hits"].as_array().unwrap().contains(h)),
+        "{r}"
+    );
+}
+
+/// An index without documents refuses what one with them does.
+#[test]
+fn an_empty_index_checks_every_field_of_a_search() {
+    let s = crate::oracle::server();
+    index(&s, "e", json!({"n": {"type": "integer"}, "t": {"type": "text"}}), &[]);
+    for typ in ["best_fields", "most_fields", "cross_fields"] {
+        let q = json!({"multi_match": {"query": "red", "fields": ["t", "n"], "type": typ}});
+        no_search(&s, "e", json!({"query": q}), "For input string");
+    }
+    let q = json!({"multi_match": {"query": "red", "fields": ["t", "n"], "lenient": true}});
+    assert_eq!(found(&s, "e", q), "");
+}
+
+/// A word that is like the one asked for counts in all shards, where the statistics are those of all shards.
+#[test]
+fn words_alike_have_the_statistics_of_all_shards() {
+    let s = crate::oracle::server();
+    let body = json!({"settings": {"number_of_shards": 3}, "mappings": {"properties": {"t": {"type": "text"}}}});
+    good(&s, "PUT /a", &body.to_string());
+    let lines: String = (0..20)
+        .map(|i| {
+            let word = ["brown", "crown", "other"][i % 3];
+            format!("{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"t\":\"{word}\"}}\n")
+        })
+        .collect();
+    good(&s, "POST /a/_bulk?refresh=true", &lines);
+    for q in [
+        json!({"match": {"t": {"query": "brown", "fuzziness": 1}}}),
+        json!({"fuzzy": {"t": "brown"}}),
+    ] {
+        let body = json!({"query": q, "size": 20}).to_string();
+        let r = good(&s, "POST /a/_search?search_type=dfs_query_then_fetch", &body);
+        let mut scores: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        for h in r["hits"]["hits"].as_array().unwrap() {
+            let word = h["_source"]["t"].to_string();
+            scores.entry(word).or_default().insert(h["_score"].to_string());
+        }
+        assert_eq!(scores.len(), 2, "{r}");
+        assert!(scores.values().all(|s| s.len() == 1), "{scores:?}");
+    }
+}
+
+/// The groups of a search that had no time for them are not all there is, and it says so.
+#[test]
+fn groups_without_time_end_the_search_late() {
+    let s = crate::oracle::server();
+    let map = json!({"k": {"type": "keyword"}, "n": {"type": "long"}});
+    let docs: Vec<J> = (0..200).map(|n| json!({"k": "a", "n": n})).collect();
+    index(&s, "a", map, &docs);
+    let slow = "long x = 0; for (int i = 0; i < 300000; i++) { x += i } return x + doc['n'].value";
+    let body = |timeout: &str, group: J| json!({"timeout": timeout, "collapse": {"field": "k", "inner_hits": group}});
+    let r = search(
+        &s,
+        "a",
+        body(
+            "100ms",
+            json!({"name": "g", "sort": [{"_script": {"type": "number", "script": slow}}]}),
+        ),
+    );
+    assert_eq!(r["timed_out"], true, "{r}");
+    let r = search(&s, "a", body("1m", json!({"name": "g", "sort": [{"n": "desc"}]})));
+    assert_eq!(r["timed_out"], false, "{r}");
+}
+
+/// The distances between the points of a document and those asked for take no room, and end with the time there is.
+#[test]
+fn many_points_end_in_time() {
+    let s = crate::oracle::server();
+    let points = |n: i32| J::from((0..n).map(|i| json!([i % 180, i % 90])).collect::<Vec<_>>());
+    index(
+        &s,
+        "a",
+        json!({"p": {"type": "geo_point"}}),
+        &[json!({"p": points(8000)})],
+    );
+    for mode in ["min", "avg"] {
+        let sort = json!([{"_geo_distance": {"p": points(4000), "mode": mode}}]);
+        let r = search(&s, "a", json!({"timeout": "100ms", "sort": sort, "_source": false}));
+        assert_eq!(r["timed_out"], true, "{mode}");
+    }
+}
+
+/// The vectors of the objects of a document are shown where they are asked for, also among the top hits.
+#[test]
+fn top_objects_show_their_vectors() {
+    let s = crate::oracle::server();
+    let vec = json!({"type": "dense_vector", "dims": 2});
+    let map = json!({"o": {"type": "nested", "properties": {"v": vec, "n": {"type": "long"}}}});
+    index(&s, "a", map, &[json!({"o": [{"n": 1, "v": [1.0, 2.0]}]})]);
+    for (without, shown) in [(true, false), (false, true)] {
+        let top = json!({"top_hits": {"_source": {"exclude_vectors": without}}});
+        let r = agg(&s, "a", json!({"nested": {"path": "o"}, "aggs": {"t": top}}));
+        let source = &r["t"]["hits"]["hits"][0]["_source"];
+        assert_eq!(source["n"], 1, "{r}");
+        assert_eq!(source.get("v").is_some(), shown, "{r}");
+    }
+}
+
+/// A script that had no memory or no time ends the request; one that fails has no values.
+#[test]
+fn only_a_failed_script_has_no_values() {
+    use crate::error::EsError;
+    use crate::fieldscript::or_none;
+    let of = |status| crate::memgov::guarded(|| Ok(or_none(Err(EsError::new(status, "x", "y")))));
+    assert_eq!(of(400).unwrap(), Vec::<J>::new());
+    for status in [429, 504] {
+        assert_eq!(of(status).unwrap_err().status, status);
+    }
+}
+
+/// What is asked about roles and users is read as any other query, and refused as one.
+#[test]
+fn queries_of_roles_are_strict() {
+    let s = crate::oracle::server();
+    let ask = |body: J| {
+        let req = crate::oracle::request("POST", "/x", &body.to_string());
+        let roles = vec![json!({"name": "superuser"}), json!({"name": "other"})];
+        crate::secquery::run(&s, &req, false, roles)
+    };
+    for q in [
+        json!({"simple_query_string": {"query": "super*", "fields": ["name"]}}),
+        json!({"bool": {"filter": [{"term": {"name": "superuser"}}]}}),
+    ] {
+        assert_eq!(ask(json!({ "query": q })).unwrap()["total"], 1, "{q}");
+    }
+    for q in [
+        json!({"range": {"name": {"gtt": "zzz"}}}),
+        json!({"bool": 5}),
+        json!({"nope": {}}),
+    ] {
+        assert_eq!(ask(json!({ "query": q })).unwrap_err().status, 400, "{q}");
+    }
+    assert_eq!(ask(json!([1])).unwrap_err().status, 400);
+}
+
+/// A search application takes the parameters it knows, and is created once.
+#[test]
+fn a_search_application_is_strict() {
+    let s = crate::oracle::server();
+    good(&s, "PUT /a", "{}");
+    let put = |with: &str| {
+        call(
+            &s,
+            &format!("PUT /_application/search_application/app{with}"),
+            r#"{"indices":["a"]}"#,
+        )
+        .0
+    };
+    assert_eq!((put("?create=true"), put("?create=true"), put("")), (200, 409, 200));
+    let (status, r) = call(
+        &s,
+        "POST /_application/search_application/app/_search",
+        r#"{"parms":{"query_string":"x"}}"#,
+    );
+    assert!(status == 400 && r.to_string().contains("parms"), "{r}");
+    refused(&s, "GET /_application/search_application?size=abc", "", 400, "abc");
+}
+
+/// A term too long for the index is refused where the document comes, as by Elasticsearch, whatever made it; a tokenizer that
+/// cuts long words makes none.
+#[test]
+fn a_term_too_long_is_refused() {
+    let s = crate::oracle::server();
+    let body = json!({
+        "settings": {"analysis": {
+            "tokenizer": {"ws": {"type": "whitespace", "max_token_length": 100000}},
+            "analyzer": {"w": {"tokenizer": "ws"}}
+        }},
+        "mappings": {"properties": {
+            "k": {"type": "text", "analyzer": "keyword"}, "w": {"type": "text", "analyzer": "w"}, "s": {"type": "text"}
+        }}
+    });
+    good(&s, "PUT /a", &body.to_string());
+    for (field, text, fits) in [
+        ("k", "ab ".repeat(13_000), false),
+        ("k", "ab ".repeat(10_000), true),
+        ("w", format!("ab {}", "b".repeat(40_000)), false),
+        ("w", "ab ".repeat(13_000), true),
+        ("s", "b".repeat(40_000), true),
+    ] {
+        let doc = json!({field: text}).to_string();
+        if fits {
+            good(&s, "PUT /a/_doc/1", &doc);
+        } else {
+            refused(&s, "PUT /a/_doc/1", &doc, 400, "at least one immense term in field=");
+        }
+    }
+}
+
+/// An empty value moves the next one by the gap alone, and the words a filter took from the end of a value keep their
+/// places, in the index and in highlights.
+#[test]
+fn values_follow_each_other_as_in_lucene() {
+    let s = crate::oracle::server();
+    let map = json!({
+        "t": {"type": "text", "position_increment_gap": 0},
+        "p": {"type": "text", "analyzer": "stop", "position_increment_gap": 0}
+    });
+    let docs = [json!({"t": ["foo", "", "bar"]}), json!({"p": ["foo the", "bar"]})];
+    index(&s, "a", map, &docs);
+    for (field, slop, want) in [("t", 0, "0"), ("p", 0, ""), ("p", 1, "1")] {
+        let q = json!({"match_phrase": {field: {"query": "foo bar", "slop": slop}}});
+        let r = search(
+            &s,
+            "a",
+            json!({"query": q, "highlight": {"fields": {field: {"number_of_fragments": 0}}}}),
+        );
+        assert_eq!(ids(&r), want, "{field} {slop}");
+        if let Some(hit) = r["hits"]["hits"].get(0) {
+            assert!(hit["highlight"][field].to_string().contains("<em>foo"), "{hit}");
+        }
+    }
+}
+
+/// Equal requests that come together are worked at once: the others wait for the answer, and go on by themselves when
+/// there is none.
+#[test]
+fn one_makes_the_answer_others_wait_for() {
+    let making = crate::search::Making::default();
+    let first = making.begin("k").unwrap();
+    assert!(making.begin("other").is_some());
+    let (waits, came) = std::sync::mpsc::channel();
+    rdb_common::thread::scope(|scope| {
+        for _ in 0..3 {
+            let (making, waits) = (&making, waits.clone());
+            scope.spawn(move || {
+                let alone = making.begin("k").is_some();
+                waits.send(alone).unwrap();
+            });
+        }
+        assert!(came.recv_timeout(std::time::Duration::from_millis(120)).is_err());
+        drop(first);
+        for _ in 0..3 {
+            assert!(!came.recv().unwrap());
+        }
+    });
+    assert!(making.begin("k").is_some());
+    // (a long request is a short key, an own one for each)
+    let key = |c: &str| crate::search::short_key(c.repeat(5000));
+    assert!(key("a").len() < 100 && key("a") != key("b"));
 }
 
 /// A script field prints a double as one: 2.0 for 1.0 * 2.
@@ -636,4 +1123,93 @@ fn doubles_of_script_fields() {
     let params = json!({"source": "params.a * params.b", "params": {"a": 1, "b": 2.0}});
     assert_eq!(show(params, "0"), "2.0");
     assert_eq!(show(json!({"source": "1 + 1", "lang": "expression"}), "0"), "2.0");
+}
+
+/// Requests with the answers of Elasticsearch 9.5.7 (`testdata/es_recorded_low_search.jsonl`; the indices of one group `g`
+/// belong together).
+#[test]
+fn recorded_searches() {
+    /// An answer as it was recorded: an error is its first cause, and numbers of the run are left out.
+    fn brief(j: &J) -> J {
+        if let Some(e) = j.get("error").filter(|e| e.is_object()) {
+            let first = e["root_cause"].get(0).unwrap_or(e);
+            let why = first["reason"].as_str().unwrap_or("null");
+            let place = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b':');
+            let why = match why.strip_prefix('[').and_then(|w| w.split_once("] ")) {
+                Some((at, rest)) if place(at) => rest,
+                _ => why,
+            };
+            let why = why.split("\n at [").next().unwrap_or(why);
+            let mut words = why.split(' ').peekable();
+            let mut out: Vec<&str> = Vec::new();
+            while let Some(w) = words.next() {
+                match w == "at" && words.peek().is_some_and(|p| p.contains(':') && place(p)) {
+                    true => drop(words.next()),
+                    false => out.push(w),
+                }
+            }
+            return brief(&json!(format!(
+                "{}: {}",
+                first["type"].as_str().unwrap_or("null"),
+                out.join(" ")
+            )));
+        }
+        const RUN: [&str; 7] = [
+            "took",
+            "_shards",
+            "_seq_no",
+            "_primary_term",
+            "timed_out",
+            "profile",
+            "_version",
+        ];
+        match j {
+            J::Object(o) => o
+                .iter()
+                .filter(|(k, _)| !RUN.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), brief(v)))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            J::Array(a) => a.iter().map(brief).collect(),
+            // (a whole number may be written as either)
+            J::Number(n) => json!(n.as_f64()),
+            // (what follows is the query as the builders of Elasticsearch print it, and a place in the text)
+            J::String(s) => [" are not allowed in [", " clause found at ["]
+                .iter()
+                .find_map(|cut| s.split_once(cut))
+                .map_or(s.as_str(), |(first, _)| first)
+                .into(),
+            v => v.clone(),
+        }
+    }
+    let (mut wrong, mut n) = (Vec::new(), 0);
+    let mut servers: std::collections::HashMap<String, Server> = Default::default();
+    for line in include_str!("testdata/es_recorded_low_search.jsonl").lines() {
+        let d: J = crate::jsonin::from_str(line).unwrap();
+        let text = |k: &str| d[k].as_str().unwrap().to_string();
+        let s = servers.entry(text("g")).or_insert_with(crate::oracle::server);
+        let body = d.get("b").map_or(String::new(), J::to_string);
+        let (status, j) = crate::oracle::http(s, &text("m"), &text("p"), body.as_bytes());
+        n += 1;
+        let (mut got, mut want) = (brief(&j), d.get("a").map(brief));
+        // (where a document is in an index is the business of its merges)
+        if d["b"]["sort"] == json!(["_doc"]) {
+            for a in [Some(&mut got), want.as_mut()].into_iter().flatten() {
+                if let Some(hits) = a.pointer_mut("/hits/hits").and_then(J::as_array_mut) {
+                    hits.sort_by_key(|h| h["_id"].to_string());
+                }
+            }
+        }
+        if d["s"] != json!(status) || want.as_ref().is_some_and(|w| *w != got) {
+            let want = want.unwrap_or_default();
+            wrong.push(format!(
+                "{} {} {body}\n  es {} {want}\n  we {status} {got}",
+                text("m"),
+                text("p"),
+                d["s"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {n} differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(n > 250, "{n}");
 }

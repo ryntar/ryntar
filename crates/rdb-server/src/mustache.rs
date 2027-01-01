@@ -110,9 +110,11 @@ fn parse<'t>(mut text: &'t str, open: Option<&str>, depth: usize) -> EsResult<(V
 }
 
 /// The value a name stands for: the innermost scope that has it as it is written, or all of its parts but the last.
-fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<&'v J>> {
+/// A list has its `size` beside its values.
+fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Option<std::borrow::Cow<'v, J>>> {
+    use std::borrow::Cow;
     if name == "." {
-        return Ok(scopes.last().copied());
+        return Ok(scopes.last().copied().map(Cow::Borrowed));
     }
     // (each may be asked)
     left.steps(scopes.len())?;
@@ -125,19 +127,23 @@ fn lookup<'v>(scopes: &[&'v J], name: &str, left: &mut Budget) -> EsResult<Optio
         Some((path, last)) => (Some(path), last),
         None => (None, name),
     };
+    let end = |v: &'v J, part: &str| match v {
+        J::Array(a) if part == "size" => Some(Cow::Owned(J::from(a.len()))),
+        v => step(v, part).map(Cow::Borrowed),
+    };
     for s in scopes.iter().rev() {
         if let Some(v) = s.as_object().and_then(|o| o.get(name)) {
-            return Ok(Some(v));
+            return Ok(Some(Cow::Borrowed(v)));
         }
         match path {
             None => {
-                if let Some(v) = step(s, last) {
+                if let Some(v) = end(s, last) {
                     return Ok(Some(v));
                 }
             }
             Some(path) => {
                 if let Some(v) = path.split('.').try_fold(*s, step) {
-                    return Ok(step(v, last));
+                    return Ok(end(v, last));
                 }
             }
         }
@@ -300,16 +306,7 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
             }
             Part::Value { name, escape } => {
                 left.steps(name.len() / 64)?;
-                let list = match name.strip_suffix(".size") {
-                    Some(n) => lookup(scopes, n, left)?.and_then(J::as_array),
-                    None => None,
-                };
-                let size = list.map(|a| J::from(a.len()));
-                let v = match &size {
-                    Some(n) => Some(n),
-                    None => lookup(scopes, name, left)?,
-                };
-                if let Some(v) = v {
+                if let Some(v) = lookup(scopes, name, left)?.as_deref() {
                     left.value(v)?;
                     let text = variable(v);
                     match left.escape {
@@ -331,7 +328,20 @@ fn run(parts: &[Part], scopes: &mut Vec<&J>, out: &mut String, left: &mut Budget
                     call(function, words.next().unwrap_or("").trim(), body, scopes, out, left)?;
                     continue;
                 }
-                let v = lookup(scopes, name, left)?;
+                let v = match lookup(scopes, name, left)? {
+                    Some(std::borrow::Cow::Borrowed(v)) => Some(v),
+                    // (the size of a list)
+                    Some(std::borrow::Cow::Owned(n)) => {
+                        if !*inverted {
+                            left.steps(scopes.len())?;
+                            let mut inside = scopes.clone();
+                            inside.push(&n);
+                            run(body, &mut inside, out, left)?;
+                        }
+                        continue;
+                    }
+                    None => None,
+                };
                 if *inverted {
                     if !truthy(v) {
                         run(body, scopes, out, left)?;
@@ -387,7 +397,7 @@ fn call(
     let name = match body {
         [Part::Text(t)] => {
             left.steps(t.len() / 64)?;
-            t.trim()
+            *t
         }
         _ => {
             return Err(invalid(format!(
@@ -396,6 +406,7 @@ fn call(
         }
     };
     let v = lookup(scopes, name, left)?;
+    let v = v.as_deref();
     if let Some(v) = v {
         left.value(v)?;
     }
@@ -421,17 +432,19 @@ fn call(
             .and_then(|d| d.strip_suffix('\''))
             .ok_or_else(|| invalid(format!("Mustache function [join] has unknown options [{o}]")))?,
     };
-    if let Some(v) = v {
-        let text = match v {
-            J::Array(a) => {
-                left.text(delimiter.len().saturating_mul(a.len()))?;
-                a.iter().map(text_of).collect::<Vec<_>>().join(delimiter)
-            }
-            other => text_of(other),
-        };
-        json_escape(out, &text, left)?;
+    match v {
+        Some(J::Array(a)) => {
+            left.text(delimiter.len().saturating_mul(a.len()))?;
+            let text = a.iter().map(text_of).collect::<Vec<_>>().join(delimiter);
+            json_escape(out, &text, left)
+        }
+        // (what is no list stays as it is written)
+        _ => {
+            left.text(name.len())?;
+            out.push_str(name);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// `script.max_size_in_bytes`: a tag of four bytes makes a part of fifty.
@@ -513,37 +526,43 @@ fn body_of(srv: &Server, body: &J, id: Option<&str>) -> EsResult<J> {
     }
     let none = J::Object(Map::new());
     let params = o.get("params").unwrap_or(&none);
-    let mut out = match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
-        (Some(id), _) => {
-            let scripts = srv.meta("scripts");
-            let source = scripts
-                .get(id)
-                .filter(|s| s["lang"] == "mustache")
-                .and_then(|s| s.get("source"))
-                .ok_or_else(|| {
-                    EsError::new(
-                        404,
-                        "resource_not_found_exception",
-                        format!("unable to find script [{id}] in cluster state"),
-                    )
-                })?;
-            render_body(source, params)?
-        }
-        (None, Some(source)) => render_body(source, params)?,
-        (None, None) => {
-            return Err(EsError::new(
-                400,
-                "action_request_validation_exception",
-                "Validation Failed: 1: template is missing;2: template's script type is missing;",
-            ))
-        }
-    };
+    if !params.is_object() {
+        let token = crate::query::token_name(params);
+        let why = format!("[{{pos}}] [search_template] params doesn't support values of type: {token}");
+        return Err(EsError::x_content(why).at_value("params"));
+    }
     for k in ["explain", "profile"] {
-        if let (Some(v), Some(b)) = (o.get(k), out.as_object_mut()) {
-            b.insert(k.into(), v.clone());
+        let flag = |v: &J| v.is_boolean() || matches!(v.as_str(), Some("true" | "false"));
+        if let Some(v) = o.get(k).filter(|v| !flag(v)) {
+            let why = match v {
+                J::String(_) => format!("[{{pos}}] [search_template] failed to parse field [{k}]"),
+                v => format!(
+                    "[{{pos}}] [search_template] {k} doesn't support values of type: {}",
+                    crate::query::token_name(v)
+                ),
+            };
+            return Err(EsError::x_content(why).at_value(k));
         }
     }
-    Ok(out)
+    match (id.or_else(|| o.get("id").and_then(|i| i.as_str())), o.get("source")) {
+        (Some(id), _) => {
+            let script = srv.meta_doc("scripts", id).filter(|s| s["lang"] == "mustache");
+            let source = script.as_deref().and_then(|s| s.get("source")).ok_or_else(|| {
+                EsError::new(
+                    404,
+                    "resource_not_found_exception",
+                    format!("unable to find script [{id}] in cluster state"),
+                )
+            })?;
+            render_body(source, params)
+        }
+        (None, Some(source)) => render_body(source, params),
+        (None, None) => Err(EsError::new(
+            400,
+            "action_request_validation_exception",
+            "Validation Failed: 1: template is missing;2: template's script type is missing;",
+        )),
+    }
 }
 
 /// `POST /_render/template[/{id}]`.
@@ -554,7 +573,15 @@ pub fn render_api(srv: &Server, req: &Request, id: Option<&str>) -> EsResult<J> 
 /// The search a `_search/template` request stands for.
 pub fn search_request(srv: &Server, req: &Request) -> EsResult<Request> {
     let mut r = req.clone();
-    r.body = body_of(srv, &body_json(req)?, None)?.to_string().into_bytes();
+    let given = body_json(req)?;
+    let mut made = body_of(srv, &given, None)?;
+    // (options of the request, which the template does not have)
+    for k in ["explain", "profile"] {
+        if let (Some(v), Some(b)) = (given.get(k), made.as_object_mut()) {
+            b.insert(k.into(), v.clone());
+        }
+    }
+    r.body = made.to_string().into_bytes();
     // (from the segments, as the router reads them: a path that kept its `template` would be rendered again, without end)
     let mut segments = req.segments();
     if segments.pop().as_deref() != Some("template") {

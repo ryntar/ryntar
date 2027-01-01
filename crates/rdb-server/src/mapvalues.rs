@@ -80,7 +80,7 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             let shaped = matches!(
                 k,
                 "meta" | "position_increment_gap" | "orientation" | "scaling_factor" | "format" | "max_shingle_size"
-            ) || k == "value" && ty == "constant_keyword";
+            ) || matches!((ty, k), ("constant_keyword", "value") | ("join", "relations"));
             if flag || whole_number.is_some() || shaped || !words.is_empty() && k != "time_series_metric" {
                 return Err(EsError::mapper_parsing(format!(
                     "[{k}] on mapper [{name}] of type [{ty}] must not have a [null] value"
@@ -99,6 +99,11 @@ pub(crate) fn check(name: &str, path: &str, ty: &str, o: &Map<String, J>) -> EsR
             }
         }
         match k {
+            "relations" if ty == "join" && !v.is_object() => {
+                let class = crate::ingest::type_name(v);
+                let why = format!("relations should be a map but was of type: class {class}");
+                return Err(EsError::new(400, "parse_exception", why));
+            }
             "max_shingle_size" => {
                 let n = whole(v)?;
                 if !(2..=4).contains(&n) {
@@ -394,6 +399,7 @@ pub(crate) fn kept(ty: &str, name: &str, v: &J) -> Option<J> {
         "term_vector" if text == "no" => return None,
         "scaling_factor" => float(v),
         "value" if ty == "constant_keyword" => J::String(text),
+        "relations" if ty == "join" => crate::join::printed(v),
         "orientation" => match text.to_lowercase().as_str() {
             "left" | "clockwise" | "cw" => J::from("LEFT"),
             "right" | "counterclockwise" | "ccw" => J::from("RIGHT"),

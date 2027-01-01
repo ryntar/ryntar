@@ -689,7 +689,17 @@ fn apply_cmd(s: &mut CState, mut c: J) -> J {
                     return json!({"error": "shard_limit", "reason": reason});
                 }
             }
+            // (`only`: a setting and the value it must have, of masters of form 6)
+            let only = serde_json::from_value::<(String, String)>(take(&mut c, "only")).ok();
+            let fits = |im: &IndexMeta| {
+                let has =
+                    |(k, v): &(String, String)| setting_of(im, k).is_some_and(|x| crate::mapping::json_word(&x) == *v);
+                only.as_ref().is_none_or(has)
+            };
             for name in several.as_deref().unwrap_or(std::slice::from_ref(&name)) {
+                if s.indices.get(name).is_some_and(|im| !fits(im)) {
+                    continue;
+                }
                 if let Some(im) = index_mut(s, name) {
                     if let Some(r) = replicas {
                         im.replicas = r as u32;
@@ -2804,6 +2814,7 @@ impl Node {
                             Ok(i) => {
                                 let digest = digest(&im.mapping);
                                 in_place.insert(im.uuid.clone(), InPlace { of: im.clone(), digest });
+                                i.listed();
                                 cat.indices.insert(name.clone(), Arc::new(i));
                             }
                             Err(e) => {
@@ -6067,6 +6078,8 @@ fn new_index_meta(n: &Node, name: &str, b: &J, composed: bool) -> EsResult<Index
     // (a node of an older version, which may get a copy, would read the settings as those of version 1)
     if !n.masters_know(3) {
         settings.analysis_version = 1;
+    } else if !n.masters_know(6) {
+        settings.analysis_version = 2;
     }
     settings.analysis_files = crate::analysis_files::collect(&settings.analysis)?;
     let mut mapping = match b.get("mappings") {
@@ -6458,7 +6471,7 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
     crate::api::check_copies(&b, list.len())?;
     // (the nodes are waited for once, not for each index)
     let changes = crate::ixsettings::to_change(req, s, &list)?;
-    let done = changes.iter().try_for_each(|(s, of)| propose_settings(n, of, s));
+    let done = changes.iter().try_for_each(|(s, of)| propose_settings(n, of, s, None));
     n.catch_up();
     done?;
     crate::expandrep::adjust(&n.server, &list)?;
@@ -6467,6 +6480,16 @@ fn put_settings(n: &Node, expr: &str, req: &Request) -> EsResult<Response> {
 
 /// A settings change of indices through the cluster state, validated on the local copies first.
 pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
+    update_settings_where(n, list, update, None)
+}
+
+/// [`update_settings`] of those of the indices that have the setting `only.0` with the value `only.1`.
+pub(crate) fn update_settings_where(
+    n: &Node,
+    list: &[Arc<Index>],
+    update: &J,
+    only: Option<(&str, &str)>,
+) -> EsResult<()> {
     if list.is_empty() {
         return Ok(());
     }
@@ -6475,7 +6498,7 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
         let mut s = Settings::clone(&*i.settings.read().map_err(err500)?);
         s.update(update)?;
     }
-    propose_settings(n, list, update)?;
+    propose_settings(n, list, update, only)?;
     n.catch_up();
     Ok(())
 }
@@ -6484,7 +6507,7 @@ pub(crate) fn update_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsRe
 /// other as long as a master may be of a version that knows only that). More replicas count against the limit of shards,
 /// as in Elasticsearch: here, and in the one change where it is applied (two at once cannot pass it then). The caller
 /// waits for the nodes ([`Node::catch_up`]).
-fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
+fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J, only: Option<(&str, &str)>) -> EsResult<()> {
     let names: Vec<String> = list.iter().map(|i| i.name.clone()).collect();
     #[derive(Serialize)]
     struct Update<'a> {
@@ -6495,8 +6518,12 @@ fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
         names: Option<&'a [String]>,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuids: Option<Vec<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        only: Option<(&'a str, &'a str)>,
         update: &'a J,
     }
+    // (masters of an older form would not look at it, and have another state then)
+    let only = only.filter(|_| n.masters_know(6));
     if let Some(r) = replicas_of(update) {
         let s = n.sm.get();
         let more = more_copies(&s, &names, r);
@@ -6516,6 +6543,7 @@ fn propose_settings(n: &Node, list: &[Arc<Index>], update: &J) -> EsResult<()> {
             name,
             names,
             uuids,
+            only,
             update,
         })?;
         match r["error"].as_str() {
@@ -6564,7 +6592,7 @@ fn set_block(n: &Node, expr: &str, block: &str, on: bool) -> EsResult<Response> 
     }
     let (list, out) = crate::api::blocked_each(list, on);
     if !list.is_empty() {
-        propose_settings(n, &list, &update)?;
+        propose_settings(n, &list, &update, None)?;
         n.catch_up();
     }
     if on {
@@ -8946,6 +8974,7 @@ fn search_all(n: &Node, req: &Request, idx: Option<&&str>) -> EsResult<Response>
         }
     }
     let sreq = SearchReq::parse(&b, &params);
+    let sreq = sreq.and_then(|r| crate::join::check_names(&inner, &r.inner).map(|()| r));
     let shards = match &pit {
         Some(p) => {
             if idx.is_some() {
@@ -10415,6 +10444,11 @@ mod tests {
         let mut a = read(&first);
         share(&mut a, &CState::default(), &mut known);
         let mut next = read(&first);
+        // (a change for an index with a setting that it has no more)
+        let other = json!({"op": "settings_update", "names": ["x"], "only": ["index.auto_expand_replicas", "0-1"],
+            "update": {"index.number_of_replicas": 9}});
+        apply_cmd(&mut next, &other);
+        assert!(next.indices["x"].replicas != 9);
         let set = json!({"op": "settings_update", "names": ["x"], "update": {"index.max_result_window": 7}});
         apply_cmd(&mut next, &set);
         let mut b = read(&next);

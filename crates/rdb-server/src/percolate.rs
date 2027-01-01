@@ -137,55 +137,135 @@ fn shift(e: &mut EsError) -> Option<String> {
     Some(format!("1:{mark}"))
 }
 
-/// Fields a query names (keys of leaf queries and `field` / `fields` values), for the mapping check.
-fn fields_of(q: &J, out: &mut Vec<String>) {
-    const COMPOUND: [&str; 8] = [
-        "bool",
-        "must",
-        "should",
-        "filter",
-        "must_not",
-        "dis_max",
-        "constant_score",
-        "boosting",
+/// Checks what the query at `q` names (a query that was parsed already): the fields of its leaves have to be in the
+/// mapping, as Elasticsearch asks it (`exists`, `multi_match`, `combined_fields` and the query strings ask for nothing).
+/// It reads no other documents: what they say would be seen with the rights of whoever percolates.
+fn check_names(m: &crate::mapping::Mapping, q: &J) -> EsResult<()> {
+    /// What stands beside the field in a query that has it as a key.
+    const OPTIONS: [&str; 9] = [
+        "boost",
+        "_name",
+        "distance",
+        "distance_type",
+        "validation_method",
+        "ignore_unmapped",
+        "ignore_malformed",
+        "type",
+        "unit",
     ];
-    let Some(o) = q.as_object() else {
-        if let J::Array(a) = q {
-            a.iter().for_each(|x| fields_of(x, out));
-        }
-        return;
+    let known = |f: &str| match m.get(f).is_some() || matches!(f, "_id" | "_index" | "_routing" | "_ignored" | "_tier")
+    {
+        true => Ok(()),
+        false => Err(shard_error(format!(
+            "No field mapping can be found for the field with name [{f}]"
+        ))),
     };
-    for (k, v) in o {
-        match k.as_str() {
-            "match"
-            | "match_phrase"
-            | "match_phrase_prefix"
-            | "term"
-            | "terms"
-            | "range"
-            | "prefix"
-            | "wildcard"
-            | "regexp"
-            | "fuzzy"
-            | "match_bool_prefix" => {
-                if let Some(f) = v
-                    .as_object()
-                    .and_then(|m| m.keys().find(|k| !matches!(k.as_str(), "boost" | "_name")))
-                {
-                    out.push(f.clone());
-                }
-            }
-            "exists" => {
-                if let Some(f) = v.get("field").and_then(|f| f.as_str()) {
-                    out.push(f.to_string());
-                }
-            }
-            k if COMPOUND.contains(&k) || k == "queries" || k == "positive" || k == "negative" || k == "query" => {
-                fields_of(v, out)
-            }
-            _ => {}
+    let Some((kind, v)) = q.as_object().and_then(|o| o.iter().next()) else {
+        return Ok(());
+    };
+    let inside = |keys: &[&str]| {
+        (keys.iter().filter_map(|k| v.get(*k))).try_for_each(|q| match q {
+            J::Array(a) => a.iter().try_for_each(|q| check_names(m, q)),
+            q => check_names(m, q),
+        })
+    };
+    match kind.as_str() {
+        "match"
+        | "match_phrase"
+        | "match_phrase_prefix"
+        | "match_bool_prefix"
+        | "term"
+        | "terms"
+        | "terms_set"
+        | "range"
+        | "prefix"
+        | "wildcard"
+        | "regexp"
+        | "fuzzy"
+        | "intervals"
+        | "span_term"
+        | "geo_shape"
+        | "shape"
+        | "geo_grid"
+        | "geo_distance"
+        | "geo_bounding_box"
+        | "geo_polygon" => {
+            let mut names = v.as_object().into_iter().flat_map(|o| o.keys());
+            names
+                .find(|k| !OPTIONS.contains(&k.as_str()))
+                .map_or(Ok(()), |f| known(f))
         }
+        "distance_feature" | "rank_feature" => v.get("field").and_then(|f| f.as_str()).map_or(Ok(()), known),
+        "more_like_this" => {
+            let of = |k: &str| match v.get(k) {
+                Some(J::Array(a)) => a.iter().collect(),
+                one => Vec::from_iter(one),
+            };
+            if (of("like").into_iter().chain(of("unlike"))).any(|l| l.get("_id").is_some()) {
+                return Err(EsError::unsupported(
+                    "a [more_like_this] query of a percolator field that reads documents by their [_id]",
+                ));
+            }
+            of("fields").into_iter().filter_map(|f| f.as_str()).try_for_each(known)
+        }
+        "nested" => {
+            let path = v.get("path").and_then(|p| p.as_str()).unwrap_or_default();
+            match m.nested.contains_key(path) {
+                true => inside(&["query"]),
+                false
+                    if v.get("ignore_unmapped")
+                        .is_some_and(|i| i == &J::Bool(true) || i == "true") =>
+                {
+                    Ok(())
+                }
+                false => Err(shard_error(format!(
+                    "[nested] failed to find nested object under path [{path}]"
+                ))),
+            }
+        }
+        "function_score" => {
+            inside(&["query"])?;
+            let one = std::iter::once(v);
+            for f in one.chain(v.get("functions").and_then(|f| f.as_array()).into_iter().flatten()) {
+                if let Some(q) = f.get("filter") {
+                    check_names(m, q)?;
+                }
+                let Some(by) = f.get("field_value_factor") else {
+                    continue;
+                };
+                let field = by.get("field").and_then(|f| f.as_str()).unwrap_or_default();
+                if by.get("missing").is_none() && m.get(field).is_none() {
+                    return Err(EsError::new(
+                        400,
+                        "exception",
+                        format!("Unable to find a field mapper for field [{field}]. No 'missing' value defined."),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        "bool" => inside(&["must", "filter", "should", "must_not"]),
+        "dis_max" => inside(&["queries"]),
+        "constant_score" => inside(&["filter"]),
+        "boosting" => inside(&["positive", "negative"]),
+        "script_score" => inside(&["query"]),
+        "pinned" => inside(&["organic"]),
+        "span_near" | "span_or" => inside(&["clauses"]),
+        "span_not" => inside(&["include", "exclude"]),
+        "span_first" | "span_multi" => inside(&["match"]),
+        "span_containing" | "span_within" => inside(&["big", "little"]),
+        "span_field_masking" | "field_masking_span" => inside(&["query"]),
+        _ => Ok(()),
     }
+}
+
+/// The error of a document that has a query at `path` already when `v` comes.
+pub fn second_query(path: &str, v: &J) -> EsError {
+    let e = EsError::illegal("a document can only contain one percolator query");
+    let mut out = wrap_doc_error(e, crate::error::DOC_POS, path, v);
+    // (an exception of Java is not the root)
+    out.inner = None;
+    out
 }
 
 /// Checks a stored query when its document is indexed.
@@ -204,18 +284,17 @@ pub fn check_query(index: &Index, path: &str, v: &J) -> EsResult<()> {
         let pos = shift(&mut e).unwrap_or_else(|| DOC_POS.to_string());
         wrap_doc_error(e, &pos, path, v)
     })?;
-    let mut fields = Vec::new();
-    fields_of(v, &mut fields);
-    if let Some(f) = fields.iter().find(|f| mapping.get(f).is_none()) {
-        let mut e = EsError::new(
-            400,
-            "query_shard_exception",
-            format!("No field mapping can be found for the field with name [{f}]"),
-        );
-        e.extra.push(("index_uuid".into(), J::String(index.uuid.clone())));
-        e.extra.push(("index".into(), J::String(index.name.clone())));
-        return Err(wrap_doc_error(e, DOC_POS, path, v));
+    // (what was accepted once is not refused later)
+    if crate::memgov::is_acknowledged() {
+        return Ok(());
     }
+    check_names(&mapping, v).map_err(|mut e| {
+        if e.typ == "query_shard_exception" {
+            e.extra.push(("index_uuid".into(), J::String(index.uuid.clone())));
+            e.extra.push(("index".into(), J::String(index.name.clone())));
+        }
+        wrap_doc_error(e, DOC_POS, path, v)
+    })?;
     Ok(())
 }
 
@@ -236,14 +315,10 @@ struct Alike {
 }
 
 impl Alike {
-    fn of(srv: &Server, index: &Index) -> Alike {
+    fn of(index: &Index) -> Alike {
         let name = &index.name;
-        let (mapping, settings) = crate::scope::with_names([name.clone()], || {
-            let path = |what: &str| format!("/{}/{what}", crate::util::url_encode(name));
-            let get = |what: &str| srv.call("GET", &path(what), vec![], &J::Null).1;
-            (get("_mapping"), get("_settings"))
-        });
-        let mut props = mapping[name]["mappings"].clone();
+        let settings = index.settings.read().map(|s| s.shown(name, false)).unwrap_or(J::Null);
+        let mut props = index.mapping().to_json();
         if let Some(p) = props.get_mut("properties").and_then(|p| p.as_object_mut()) {
             p.retain(|_, v| v.get("type").and_then(|t| t.as_str()) != Some("percolator"));
         }
@@ -251,8 +326,8 @@ impl Alike {
         if let Some(p) = props.as_object_mut() {
             p.remove("_routing");
         }
-        let limits = settings[name]["settings"]["index"]["mapping"].clone();
-        let analysis = settings[name]["settings"]["index"]["analysis"].clone();
+        let limits = settings["index"]["mapping"].clone();
+        let analysis = settings["index"]["analysis"].clone();
         let mut create = json!({"mappings": props, "settings": {"index": {"number_of_shards": 1, "number_of_replicas": 0, "hidden": true}}});
         if !analysis.is_null() {
             create["settings"]["index"]["analysis"] = analysis;
@@ -323,7 +398,14 @@ impl Alike {
             for h in stored["hits"]["hits"].as_array().into_iter().flatten() {
                 crate::util::in_time();
                 let src = crate::util::source_of(h);
-                let Some(q) = value_at(&src, field) else { continue };
+                let mut given = Vec::new();
+                queries_at(&src, field, &mut given);
+                // (one that was written before a second query was refused matches by any of its queries)
+                let q = match given[..] {
+                    [] => continue,
+                    [q] => q.clone(),
+                    _ => json!({"dis_max": {"queries": given}}),
+                };
                 // (a search of its own: each was accepted by itself, and how many there may be has its own limit)
                 let one = json!({"size": docs.len(), "query": q, "_source": false, "track_total_hits": false});
                 let search = || srv.dispatch("POST", &format!("/{temp}/_search"), vec![], &one);
@@ -453,7 +535,7 @@ pub fn rewrite(srv: &Server, target: &str, body: &J, slots: &mut Slots) -> EsRes
             unfit = unfit.or(why);
             continue;
         }
-        let of = Alike::of(srv, index);
+        let of = Alike::of(index);
         match groups
             .iter_mut()
             .find(|g| g.create == of.create && g.analysis == of.analysis)
@@ -526,14 +608,21 @@ pub fn fill_hits(out: &mut J, slots: &Slots) {
     }
 }
 
-/// The value at a dotted path of a document.
-fn value_at<'a>(src: &'a J, path: &str) -> Option<&'a J> {
-    if let Some(v) = src.get(path) {
-        return Some(v);
+/// The queries at a dotted path of a document: names may have dots in them, and arrays are crossed.
+fn queries_at<'a>(v: &'a J, path: &str, out: &mut Vec<&'a J>) {
+    match v {
+        J::Array(a) => a.iter().for_each(|x| queries_at(x, path, out)),
+        J::Object(_) if path.is_empty() => out.push(v),
+        J::Object(o) => {
+            if let Some(x) = o.get(path) {
+                queries_at(x, "", out);
+            }
+            for (i, _) in path.match_indices('.') {
+                if let Some(x) = o.get(&path[..i]) {
+                    queries_at(x, &path[i + 1..], out);
+                }
+            }
+        }
+        _ => {}
     }
-    let mut cur = src;
-    for part in path.split('.') {
-        cur = cur.get(part)?;
-    }
-    Some(cur)
 }

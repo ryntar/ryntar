@@ -17,7 +17,7 @@
 //! compared as `SK`.
 //!
 //! **Value-index keys.** The groups of the value index (`vix.rs`) come in rank order when the cursor walks in
-//! the sort direction ([`ColKey::rank_of_vix_key`]); the two zero keys of a double column share one rank.
+//! the sort direction ([`ColKey::rank_of_vix_key`]), one rank for each key.
 //!
 //! **Missing values.** A row without a value has the key `missing` (`_last`/`_first` or a custom value), whose
 //! rank may equal that of real values: the walk merges those rows into that rank's group (`topk.rs`).

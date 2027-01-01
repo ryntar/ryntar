@@ -245,8 +245,14 @@ fn completion(
     let found = crate::join::search_wide_with(
         srv,
         index,
-        shards.clone(),
-        json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001}),
+        shards,
+        json!({
+            "query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": 10001,
+            "_source": match source.and_then(|s| s.get("exclude_vectors")) {
+                Some(x) => json!({"exclude_vectors": x}),
+                None => json!(true),
+            },
+        }),
     )?;
     // options are ranked by weight over the hits read here: past 10000 matches the best ones could be missed
     if found["hits"]["total"]["value"].as_u64().unwrap_or(0) > 10000 {
@@ -254,25 +260,8 @@ fn completion(
             "completion suggestions on [{field}] for a prefix that matches more than 10000 documents"
         )));
     }
-    // the source shown, filtered as the request asks
-    let shown = match source {
-        None => None,
-        Some(f) => Some(crate::join::search_wide_with(
-            srv,
-            index,
-            shards,
-            json!({"query": {"prefix": {field: prefix}}, "size": 10000, "track_total_hits": false, "_source": f}),
-        )?),
-    };
-    let shown_by: std::collections::HashMap<(String, String), &J> = shown
-        .as_ref()
-        .and_then(|s| s["hits"]["hits"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|h| Some(((h["_index"].to_string(), h["_id"].to_string()), h.get("_source")?)))
-        .collect();
-    let shown_of =
-        |id: &J, index: &J| -> Option<J> { shown_by.get(&(index.to_string(), id.to_string())).map(|x| (*x).clone()) };
+    // (the source that is shown is that of the document that was found, whatever was written since)
+    let shown = crate::search::parse_source(source)?;
     // one option per document: its best input
     let mut options: Vec<(i64, String, J)> = Vec::new();
     for h in found["hits"]["hits"].as_array().into_iter().flatten() {
@@ -291,15 +280,8 @@ fn completion(
             opt.insert("_index".into(), h["_index"].clone());
             opt.insert("_id".into(), h["_id"].clone());
             opt.insert("_score".into(), json!(weight as f64));
-            match source {
-                None => {
-                    opt.insert("_source".into(), src);
-                }
-                Some(_) => {
-                    if let Some(x) = shown_of(&h["_id"], &h["_index"]) {
-                        opt.insert("_source".into(), x);
-                    }
-                }
+            if let Some(x) = crate::search::filter_source(&src, &shown) {
+                opt.insert("_source".into(), x);
             }
             options.push((weight, input, J::Object(opt)));
         }
@@ -451,35 +433,62 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
     if let Some(k) = o.keys().find(|k| !KNOWN.contains(&k.as_str())) {
         return Err(EsError::parsing(format!("suggester[term] doesn't support field [{k}]")).at_value(k));
     }
-    if o.get("string_distance")
-        .and_then(|x| x.as_str())
-        .is_some_and(|d| d != "internal")
-    {
-        return Err(EsError::unsupported("[string_distance] other than [internal]"));
+    match o.get("string_distance").map(crate::query::json_text).as_deref() {
+        None | Some("internal") => {}
+        Some("damerau_levenshtein" | "levenshtein" | "jaro_winkler" | "ngram") => {
+            return Err(EsError::unsupported("[string_distance] other than [internal]"))
+        }
+        Some(other) => return Err(EsError::illegal(format!("Illegal distance option {other}"))),
     }
     let field = o
         .get("field")
         .and_then(|x| x.as_str())
         .ok_or_else(|| EsError::illegal("[field] is a required option for a term suggestion"))?;
-    let num = |k: &str, d: f64| o.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
+    const NAME: &str = "suggester[term]";
+    for (k, v) in o {
+        if v.is_null() || v.is_array() || v.is_object() {
+            return Err(EsError::parsing(format!("{NAME} parsing failed on [{k}]")).at_value(k));
+        }
+    }
+    let float = |k: &str, d: f32| -> EsResult<f32> { Ok(crate::query::float_option(NAME, t, k)?.unwrap_or(d)) };
+    let share = |k: &str, d: f32, why: &str| match float(k, d)? {
+        x if x < 0.0 || x >= 1.0 && x.fract() != 0.0 => Err(EsError::illegal(why.to_string())),
+        // (the share as it was written, which a float is not)
+        _ if o.get(k).is_some_and(J::is_f64) => Ok(o[k].as_f64().unwrap_or_default()),
+        x => Ok(x.to_string().parse().unwrap_or(f64::from(x))),
+    };
+    let least = |k: &str, d: i32, least: i32, why: &str| match crate::query::int_option(NAME, t, k, d)? {
+        n if n < least => Err(EsError::illegal(why.to_string())),
+        n => Ok(n as usize),
+    };
+    let word = |k: &str| o.get(k).map(crate::query::json_text);
     let size = count(o, "size", 5)?;
     count(o, "shard_size", size)?;
-    let max_edits = num("max_edits", 2.0) as usize;
-    if !(1..=2).contains(&max_edits) {
-        return Err(EsError::illegal("Illegal max_edits value: must be 1 or 2"));
+    let max_edits = least("max_edits", 2, 1, "maxEdits must be between 1 and 2")?;
+    if max_edits > 2 {
+        return Err(EsError::illegal("maxEdits must be between 1 and 2"));
     }
-    let prefix_len = num("prefix_length", 1.0) as usize;
-    let min_word = num("min_word_length", 4.0) as usize;
-    let accuracy = num("accuracy", 0.5) as f32;
-    let (min_df, max_tf) = (num("min_doc_freq", 0.0), num("max_term_freq", 0.01));
-    let mode = o.get("suggest_mode").and_then(|x| x.as_str()).unwrap_or("missing");
-    if !matches!(mode, "missing" | "popular" | "always") {
-        return Err(EsError::illegal(format!("Illegal suggest mode {mode}")));
+    let prefix_len = least("prefix_length", 1, 0, "prefixLength must be positive")?;
+    let min_word = least("min_word_length", 4, 1, "minWordLength must be greater or equal to 1")?;
+    least("max_inspections", 5, 0, "maxInspections must be positive")?;
+    let accuracy = float("accuracy", 0.5)?;
+    if !(0.0..=1.0).contains(&accuracy) {
+        return Err(EsError::illegal("accuracy must be between 0 and 1"));
     }
-    let by_freq = match o.get("sort").and_then(|x| x.as_str()).unwrap_or("score") {
-        "score" => false,
-        "frequency" => true,
-        other => return Err(EsError::illegal(format!("Illegal suggest sort {other}"))),
+    let min_df = share("min_doc_freq", 0.0, "minDocFreq must be positive")?;
+    let max_tf = share("max_term_freq", 0.01, "maxTermFreq must be positive")?;
+    let none_of = |kind: &str, given: &str| {
+        let what = "No enum constant org.elasticsearch.search.suggest";
+        EsError::illegal(format!("{what}.{kind}.{}", given.to_uppercase()))
+    };
+    let mode = word("suggest_mode").map_or("missing".to_string(), |m| m.to_lowercase());
+    if !matches!(mode.as_str(), "missing" | "popular" | "always") {
+        return Err(none_of("term.TermSuggestionBuilder.SuggestMode", &mode));
+    }
+    let by_freq = match word("sort").map(|s| s.to_lowercase()).as_deref() {
+        None | Some("score") => false,
+        Some("frequency") => true,
+        Some(other) => return Err(none_of("SortBy", other)),
     };
     // the term dictionaries of the field's segments: read per token (prefix and length filtered), the whole
     // dictionary is not materialized
@@ -500,12 +509,11 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
             )));
         };
         if analyzer.is_none() {
-            let name = o
-                .get("analyzer")
-                .and_then(|x| x.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| search_analyzer.clone().unwrap_or_else(|| a.clone()));
-            analyzer = Some(tg.index.analyzers.get(&name)?);
+            analyzer = Some(match word("analyzer") {
+                Some(name) => (tg.index.analyzers.get(&name))
+                    .map_err(|_| EsError::illegal(format!("analyzer [{name}] doesn't exists")))?,
+                None => tg.index.analyzers.get(search_analyzer.as_ref().unwrap_or(a))?,
+            });
         }
         for st in &tg.snap.segs {
             num_docs += st.live_count();
@@ -533,7 +541,14 @@ fn term(text: &str, t: &J, targets: &[crate::search::Target]) -> EsResult<Vec<J>
         Ok(n)
     };
     let threshold = |x: f64| if x < 1.0 { x * num_docs as f64 } else { x };
-    let Some(analyzer) = analyzer else { return Ok(vec![]) };
+    let Some(analyzer) = analyzer else {
+        // (found on the shards in Elasticsearch: a shard failure)
+        let e = EsError::illegal(format!("no mapping found for field [{field}]"));
+        return Err(match targets.first() {
+            Some(t) => EsError::shard_failure(e, &t.index.name),
+            None => e,
+        });
+    };
     // (from the place asked for last: the tokens come in order)
     let last = std::cell::Cell::new((0usize, 0usize));
     let utf16 = |b: usize| {
@@ -640,11 +655,15 @@ pub fn reduce(defs: &J, parts: Vec<J>) -> J {
             continue;
         }
         let (kind, by_freq) = match (def.get("term"), def.get("phrase")) {
-            (Some(t), _) => (t, t.get("sort").and_then(|s| s.as_str()) == Some("frequency")),
+            (Some(t), _) => {
+                let by = t.get("sort").and_then(|s| s.as_str());
+                (t, by.is_some_and(|s| s.eq_ignore_ascii_case("frequency")))
+            }
             (_, Some(p)) => (p, false),
             _ => continue,
         };
-        let size = kind.get("size").and_then(|x| x.as_u64()).unwrap_or(5) as usize;
+        // (as the shards read it: what they refuse does not come here)
+        let size = kind.as_object().map_or(Ok(5), |o| count(o, "size", 5)).unwrap_or(5);
         let mut entries: Vec<J> = Vec::new();
         // (where the option of a text is, by entry)
         let mut places: Vec<std::collections::HashMap<&str, usize>> = Vec::new();

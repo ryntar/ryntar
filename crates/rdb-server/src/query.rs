@@ -27,7 +27,8 @@ pub mod limits {
     pub const MAX_CLAUSE_COUNT: usize = 4096;
     /// `indices.query.bool.max_nested_depth`: nesting of compound queries.
     pub const MAX_NESTED_DEPTH: usize = 30;
-    /// `index.max_terms_count`: values of one `terms` query (also applied to `ids`).
+    /// Values of a `terms_set` and of the lists the server makes itself. (Those of `terms` are for
+    /// `index.max_terms_count` to say, on the shard.)
     pub const MAX_TERMS_COUNT: usize = 65_536;
     /// `search.max_buckets` default: aggregation buckets in one response.
     pub const MAX_BUCKETS: usize = 65_536;
@@ -57,8 +58,6 @@ pub mod limits {
     /// circuit breaker; buckets below `min_doc_count` are dropped only at the final reduce, so the
     /// shard-side cap is deliberately above `MAX_BUCKETS`.
     pub const MAX_SHARD_HISTOGRAM_BUCKETS: usize = 16 * MAX_BUCKETS;
-    /// `index.max_inner_result_window`: `from + size` of top_hits.
-    pub const MAX_INNER_RESULT_WINDOW: usize = 100;
     /// `script.max_size_in_bytes`: source of an inline script.
     pub const MAX_SCRIPT_SIZE: usize = 65_535;
     /// Recursion depth of the script parser: unary operators, casts, ternaries and call arguments take one
@@ -66,8 +65,6 @@ pub mod limits {
     pub const MAX_SCRIPT_NESTING: usize = 200;
     /// Height of a compiled expression tree (bounds evaluation recursion; covers long operator chains).
     pub const MAX_SCRIPT_TREE_HEIGHT: usize = 256;
-    /// `index.max_rescore_window` default: documents one rescorer may score again per shard.
-    pub const MAX_RESCORE_WINDOW: usize = 10_000;
     /// Maximum edit distance of a fuzzy term (Lucene's Levenshtein automata go no further).
     pub const MAX_FUZZY_EDITS: u32 = 2;
 
@@ -508,7 +505,10 @@ fn geo_field<'a>(name: &str, body: &'a J, options: &[&str]) -> EsResult<(String,
     let (f, p) = it
         .next()
         .ok_or_else(|| EsError::parsing(format!("failed to parse [{name}] query. field name is missing")))?;
-    if let Some((other, _)) = it.next() {
+    if let Some((other, v)) = it.next() {
+        if name == "geo_shape" && !v.is_object() && !v.is_array() {
+            return Err(EsError::parsing(format!("query does not support [{other}]")).at_value(other));
+        }
         return Err(EsError::parsing(format!(
             "failed to parse [{name}] query. unexpected field [{other}]"
         )));
@@ -543,6 +543,8 @@ pub(crate) fn split_synonyms(name: &str, params: &J) -> EsResult<bool> {
 
 /// Queries whose option may be `null`: it is read as not given.
 const NULL_IS_NOTHING: &[&str] = &[
+    "has_child",
+    "has_parent",
     "boosting",
     "function_score",
     "geo_bounding_box",
@@ -566,6 +568,10 @@ const OBJECTS: &[(&str, bool)] = &[
     ("match_all", true),
     ("pinned", true),
     ("rank_feature", false),
+    ("saturation", false),
+    ("log", false),
+    ("sigmoid", false),
+    ("linear", false),
     ("script_score", false),
 ];
 
@@ -583,7 +589,7 @@ pub(crate) fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError 
         None if v.is_null() || v.is_array() || v.is_object() => {
             EsError::parsing(format!("[{name}] unknown token [{token}] after [{key}]"))
         }
-        None => EsError::x_content(format!("Current token ({token}) not {what}")),
+        None => EsError::x_content(format!("Current token ({}) not {what}", lexed(v))),
     };
     e.at_value(key)
 }
@@ -608,13 +614,9 @@ pub(crate) fn float_option(name: &str, body: &J, key: &str) -> EsResult<Option<f
         None => Ok(None),
         Some(J::Null) if NULL_IS_NOTHING.contains(&name) => Ok(None),
         Some(J::Number(n)) => Ok(n.as_f64().map(|x| x as f32)),
-        Some(J::String(s)) => crate::querystring::java_float(s).map(Some).ok_or_else(|| {
-            let why = match s.trim().is_empty() {
-                true => "empty String".to_string(),
-                false => format!("For input string: \"{s}\""),
-            };
-            bad_option(name, key, EsError::new(400, "number_format_exception", why))
-        }),
+        Some(J::String(s)) => crate::querystring::java_float(s)
+            .map(Some)
+            .ok_or_else(|| bad_option(name, key, EsError::new(400, "number_format_exception", no_number(s)))),
         Some(v) => Err(no_such_kind(
             name,
             key,
@@ -642,10 +644,61 @@ pub(crate) fn bool_option(name: &str, body: &J, key: &str) -> EsResult<Option<bo
     }
 }
 
+/// An option of the query `name` that is a text: a number or a boolean is read as its text.
+pub(crate) fn text_option(name: &str, body: &J, key: &str) -> EsResult<Option<String>> {
+    let v = match body.get(key) {
+        None => return Ok(None),
+        Some(v @ (J::String(_) | J::Number(_) | J::Bool(_))) => return Ok(Some(json_text(v))),
+        Some(v) => v,
+    };
+    let token = token_name(v);
+    let why = match name {
+        "regexp" | "geo_distance" if v.is_null() => return Ok(None),
+        "range" | "geo_shape" | "regexp" => {
+            return Err(EsError::illegal(format!("Expected text but found {token}")).at_value(key));
+        }
+        "query_string" | "simple_query_string" if v.is_array() => format!("[{name}] query does not support [{key}]"),
+        _ => format!("[{name}] unknown token [{token}] after [{key}]"),
+    };
+    Err(EsError::parsing(why).at_value(key))
+}
+
+/// Refuses what is no text, number or flag in any of these options.
+fn plain_options(name: &str, body: &J, keys: &[&str]) -> EsResult<()> {
+    keys.iter().try_for_each(|k| text_option(name, body, k).map(|_| ()))
+}
+
+/// One of the names in the `fields` of a query, with its boost.
+pub(crate) fn field_spec(v: &J) -> EsResult<(String, f32)> {
+    let text = match v {
+        J::String(_) | J::Number(_) | J::Bool(_) => json_text(v),
+        v => return Err(EsError::illegal(format!("Expected text but found {}", token_name(v)))),
+    };
+    let Some((field, boost)) = text.split_once('^') else {
+        return Ok((text, 1.0));
+    };
+    let boost = crate::querystring::java_float(boost)
+        .ok_or_else(|| EsError::new(400, "number_format_exception", no_number(boost)))?;
+    Ok((field.to_string(), valid_boost(boost, &text)?))
+}
+
+/// Why Java cannot read the text as a number.
+fn no_number(s: &str) -> String {
+    match s.trim().is_empty() {
+        true => "empty String".to_string(),
+        false => format!("For input string: \"{s}\""),
+    }
+}
+
 /// `operator` and `default_operator`: whether it is `and`.
 pub(crate) fn and_option(name: &str, body: &J, key: &str) -> EsResult<bool> {
-    let Some(v) = body.get(key) else { return Ok(false) };
-    let text = json_text(v).to_uppercase();
+    let text = match OBJECTS.iter().any(|o| o.0 == name) {
+        true => body.get(key).map(json_text),
+        false => text_option(name, body, key)?,
+    };
+    let Some(text) = text.map(|t| t.to_uppercase()) else {
+        return Ok(false);
+    };
     match text.as_str() {
         "AND" => Ok(true),
         "OR" => Ok(false),
@@ -674,7 +727,7 @@ fn wanted(name: &str, v: &J) -> EsResult<String> {
 }
 
 /// The text a query of the full-text kind searches for.
-fn text_option(name: &str, body: &J) -> EsResult<String> {
+fn searched_text(name: &str, body: &J) -> EsResult<String> {
     match body.get("query") {
         Some(v @ (J::String(_) | J::Number(_) | J::Bool(_))) => Ok(json_text(v)),
         Some(v) => Err(no_such_kind(name, "query", v, "a text")),
@@ -683,8 +736,8 @@ fn text_option(name: &str, body: &J) -> EsResult<String> {
     }
 }
 
-fn analyzer_option(body: &J) -> Option<String> {
-    body.get("analyzer").filter(|a| !a.is_null()).map(json_text)
+fn analyzer_option(name: &str, body: &J) -> EsResult<Option<String>> {
+    text_option(name, body, "analyzer")
 }
 
 pub(crate) fn boost_of(name: &str, v: &J) -> EsResult<f32> {
@@ -696,12 +749,27 @@ pub(crate) fn boost_in(name: &str, v: &J) -> EsResult<f32> {
     valid_boost(float_option(name, v, "boost")?.unwrap_or(1.0), "query")
 }
 
+/// A boost as Lucene takes one: no infinity, and nothing below zero.
+pub(crate) fn finite_boost(b: f32) -> EsResult<f32> {
+    match b.is_finite() && b >= 0.0 {
+        true => Ok(b),
+        false => {
+            let b = match b {
+                _ if b.is_nan() => "NaN".to_string(),
+                _ if b.is_infinite() => format!("{}Infinity", if b < 0.0 { "-" } else { "" }),
+                _ => format!("{b:?}"),
+            };
+            Err(EsError::illegal(format!("boost must be a positive float, got {b}")))
+        }
+    }
+}
+
 /// `b` when it may be the boost of `of`: a negative one turns the bounds that skip blocks around (hits would be lost),
 /// and NaN or infinity makes scores no order holds for.
 pub(crate) fn valid_boost(b: f32, of: impl std::fmt::Display) -> EsResult<f32> {
     if b.is_nan() || b == f32::INFINITY {
         let b = if b.is_nan() { "NaN" } else { "Infinity" };
-        return Err(EsError::illegal(format!("boost must be a positive float, got {b}")));
+        return Err(unmade(format!("boost must be a positive float, got {b}")));
     }
     if b.is_sign_negative() {
         return Err(EsError::illegal(format!(
@@ -798,8 +866,18 @@ pub(crate) fn parse_fuzz(v: Option<&J>) -> EsResult<Fuzz> {
             }
             edits(x, s)
         }
-        Some(J::Number(n)) => edits(n.as_f64().unwrap_or(f64::NAN), n),
-        Some(other) => Err(EsError::illegal(format!("failed to parse fuzziness [{other}]"))),
+        Some(J::Number(n)) => {
+            let x = n.as_f64().unwrap_or(f64::NAN);
+            // (the number that was cut is shown)
+            match x.abs() < i32::MAX as f64 {
+                true => edits(x, &(x as i32)),
+                false => edits(x, n),
+            }
+        }
+        Some(other) => Err(EsError::illegal(format!(
+            "Can't parse fuzziness on token: [{}]",
+            token_name(other)
+        ))),
     }
 }
 
@@ -820,6 +898,17 @@ pub(crate) fn token_name(v: &J) -> &'static str {
     }
 }
 
+/// What its reader calls a value that cannot be one of another kind.
+pub(crate) fn lexed(v: &J) -> &'static str {
+    match v {
+        J::Bool(true) => "VALUE_TRUE",
+        J::Bool(false) => "VALUE_FALSE",
+        J::Number(n) if !n.is_f64() => "VALUE_NUMBER_INT",
+        J::Number(_) => "VALUE_NUMBER_FLOAT",
+        v => token_name(v),
+    }
+}
+
 /// An integer option of the query `name`, `or` when it is not given.
 pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i32> {
     match body.get(key) {
@@ -831,20 +920,24 @@ pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i
             .map(|x| x as i32)
             .ok_or_else(|| {
                 let why = format!("Numeric value ({n}) out of range of int (-2147483648 - 2147483647)");
-                EsError::new(400, "input_coercion_exception", why).at_value(key)
+                EsError::x_content(why).at_value(key)
             }),
         // (the text of any number, whose fraction is cut)
-        Some(J::String(s)) => match s.trim().parse::<f64>() {
-            Ok(x) if (i32::MIN as f64..=i32::MAX as f64).contains(&x.trunc()) => Ok(x as i32),
-            Ok(_) => {
+        Some(J::String(s)) => match crate::util_fmt::parse_java_double(s) {
+            // (what is no number is 0, as where Java casts one)
+            Some(x) if x.is_nan() || (i32::MIN as f64..=i32::MAX as f64).contains(&x.trunc()) => Ok(x as i32),
+            Some(_) => {
                 let why = format!("Value [{s}] is out of range for an integer");
                 Err(EsError::illegal(why).at_value(key))
             }
-            Err(_) => {
-                let why = format!("For input string: \"{s}\"");
-                Err(EsError::new(400, "number_format_exception", why).at_value(key))
-            }
+            None => Err(EsError::new(400, "number_format_exception", no_number(s)).at_value(key)),
         },
+        Some(v @ J::Bool(_)) => Err(no_such_kind(
+            name,
+            key,
+            v,
+            "numeric, can not use numeric value accessors",
+        )),
         Some(v) => {
             let why = format!("[{name}] unknown token [{}] after [{key}]", token_name(v));
             Err(EsError::parsing(why).at_value(key))
@@ -852,10 +945,11 @@ pub(crate) fn int_option(name: &str, body: &J, key: &str, or: i32) -> EsResult<i
     }
 }
 
-/// Refuses a way of making queries of many terms that there is not. (The ones there are find the same documents.)
-pub(crate) fn rewrite_method(v: Option<&J>) -> EsResult<()> {
+/// Refuses a way of making queries of many terms that there is not. Whether the one there is scores them all alike is all
+/// that is used of it (see docs/compatibility.md, "Queries").
+pub(crate) fn rewrite_method(v: Option<&J>) -> EsResult<bool> {
     let Some(name) = v.filter(|v| !v.is_null()).map(json_text) else {
-        return Ok(());
+        return Ok(false);
     };
     let top = ["top_terms_", "top_terms_boost_", "top_terms_blended_freqs_"];
     let known = matches!(
@@ -863,9 +957,17 @@ pub(crate) fn rewrite_method(v: Option<&J>) -> EsResult<()> {
         "constant_score" | "constant_score_blended" | "constant_score_boolean" | "scoring_boolean"
     ) || (top.iter().filter_map(|t| name.strip_prefix(t))).any(|n| n.parse::<i32>().is_ok());
     if known {
-        return Ok(());
+        return Ok(name.starts_with("constant_score"));
     }
     Err(unmade(format!("Failed to parse rewrite_method [{name}]")))
+}
+
+/// What the fields of a query that are not the best of them add, as Lucene takes it. (No number is none of them.)
+fn tie_of(tie: f32) -> EsResult<()> {
+    match (0.0..=1.0).contains(&tie) {
+        true => Ok(()),
+        false => Err(unmade("tieBreakerMultiplier must be in [0, 1]".into())),
+    }
 }
 
 /// What a shard cannot make a query of.
@@ -876,10 +978,11 @@ fn combinable(f: &FieldDef) -> EsResult<()> {
             "[combined_fields] queries cannot be used with per-field similarities",
         ));
     }
-    if matches!(f.ty, FType::SearchAsYouType { .. }) {
-        return Err(EsError::illegal(format!(
-            "Field [{}] of type [search_as_you_type] does not support [combined_fields] queries",
-            f.path
+    if matches!(f.ty, FType::SearchAsYouType { .. } | FType::GeoPoint | FType::GeoShape) {
+        return Err(unmade(format!(
+            "Field [{}] of type [{}] does not support [combined_fields] queries",
+            f.path,
+            f.type_name()
         )));
     }
     Ok(())
@@ -922,6 +1025,50 @@ pub(crate) fn unmade(why: String) -> EsError {
     e.extra
         .push(("caused_by".into(), J::Object(EsError::illegal(why).cause())));
     e
+}
+
+/// Refuses a query by a value on a field of places.
+fn geometry(f: &FieldDef, q: &Q) -> EsResult<()> {
+    let kind = match q {
+        Q::Terms { values, .. } if values.is_empty() => return Ok(()),
+        Q::Term { .. } | Q::Terms { .. } | Q::TermsSet { .. } => {
+            return Err(unmade(format!(
+                "Geometry fields do not support exact searching, use dedicated geometry queries instead: [{}]",
+                f.path
+            )))
+        }
+        Q::Range { .. } => return Err(no_ranges(&f.path, f.type_name())),
+        Q::Match { .. } | Q::MultiMatch { .. } => "match",
+        Q::MatchPhrase { .. } => "match_phrase",
+        Q::MatchPhrasePrefix { .. } => "match_phrase_prefix",
+        Q::BoolPrefix { .. } => "match_bool_prefix",
+        Q::Prefix { .. } => return Err(wrong_type("prefix", "keyword, text and wildcard", f)),
+        Q::MultiTerm { matcher, .. } => {
+            return Err(match matcher.source().regexp_len() {
+                Some(_) => wrong_type("regexp", "keyword and text", f),
+                None => wrong_type("wildcard", "keyword, text and wildcard", f),
+            })
+        }
+        Q::Fuzzy { .. } => return Err(unmade(wrong_type("fuzzy", "keyword and text", f).reason)),
+        _ => return Ok(()),
+    };
+    Err(unmade(format!(
+        "Field [{}] of type [{}] does not support {kind} queries",
+        f.path,
+        f.type_name()
+    )))
+}
+
+fn wrong_type(query: &str, on: &str, f: &FieldDef) -> EsError {
+    EsError::new(
+        400,
+        "query_shard_exception",
+        format!(
+            "Can only use {query} queries on {on} fields - not on [{}] which is of type [{}]",
+            f.path,
+            f.type_name()
+        ),
+    )
 }
 
 pub(crate) fn no_ranges(field: &str, typ: &str) -> EsError {
@@ -1039,7 +1186,6 @@ pub(crate) fn check_limits(q: &Q, depth: usize, clauses: &mut usize) -> EsResult
         }
         leaf => {
             let n = match leaf {
-                Q::Terms { values, .. } => values.len(),
                 Q::TermsSet { terms, .. } => terms.len(),
                 Q::Listed(l) => l.ids.len(),
                 Q::Runtime { pred, .. } => pred.terms(),
@@ -1184,11 +1330,39 @@ const QUERY_NAMES: &[&str] = &[
     "wrapper",
 ];
 
+/// Where a query that only the server makes has [`own_word`].
+pub(crate) const OWN: &str = "own";
+
+/// Random bits of this process: what has them was made here, and is not of a client.
+pub(crate) fn own_word() -> &'static str {
+    static WORD: rdb_common::sync::LazyLock<String> = rdb_common::sync::LazyLock::new(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!("{:016x}{:016x}", word(), word())
+    });
+    &WORD
+}
+
+/// Refuses the queries and keys the server writes for itself in what a client sent.
+pub(crate) fn not_own(key: &str, v: &J) -> EsResult<()> {
+    let made = match key {
+        LISTED | crate::eql::FILTER => v.get("ids").or_else(|| v.get("steps")).is_some(),
+        "__runtime" => v.get("def").is_some(),
+        _ => false,
+    };
+    match made && v.get(OWN).and_then(J::as_str) != Some(own_word()) {
+        true => Err(unknown_query(key)),
+        false => Ok(()),
+    }
+}
+
 /// The key of [`Listed`] in a request of the server to itself.
 pub(crate) const LISTED: &str = "_listed";
 
 /// The documents of one index a join or percolate query has found: a list, where a `bool` with a clause for each would go
 /// past the limit of clauses.
+///
+/// Only the server makes one ([`own_word`]).
 #[derive(Debug)]
 pub struct Listed {
     pub index: Option<String>,
@@ -1199,7 +1373,7 @@ pub struct Listed {
 
 impl Listed {
     fn parse(body: &J) -> EsResult<Listed> {
-        let ids = body["ids"].as_array().into_iter().flatten();
+        let ids = (body["ids"].as_array()).ok_or_else(|| unknown_query(LISTED))?.iter();
         let ids: Option<Vec<(String, f32)>> = ids
             .map(|x| Some((x[0].as_str()?.to_string(), x[1].as_f64()? as f32)))
             .collect();
@@ -1214,13 +1388,13 @@ impl Listed {
     /// The request: documents of `index` with these ids, or with one of them in `field`.
     pub fn json(index: Option<&str>, field: Option<&str>, ids: &[(String, f64)]) -> J {
         let ids: Vec<J> = ids.iter().map(|(id, s)| serde_json::json!([id, s])).collect();
-        serde_json::json!({LISTED: {"index": index, "field": field, "ids": ids}})
+        serde_json::json!({LISTED: {"index": index, "field": field, "ids": ids, OWN: own_word()}})
     }
 }
 
 /// "unknown query [x] did you mean [y]?", as Elasticsearch words it: the known names whose Levenshtein
 /// similarity (Lucene's: 1 − distance / longer length) is above 0.5, the closest first, then by name.
-fn unknown_query(name: &str) -> EsError {
+pub(crate) fn unknown_query(name: &str) -> EsError {
     let mut e = EsError::parsing(format!("unknown query [{name}]{}", did_you_mean(name, QUERY_NAMES)));
     let mut cause = serde_json::Map::new();
     cause.insert("type".into(), J::String("named_object_not_found_exception".into()));
@@ -1278,7 +1452,11 @@ fn transpositions(name: &str, opts: &J) -> EsResult<bool> {
 
 fn tolerant(name: &str, q: Q, lenient: bool, opts: &J) -> EsResult<Q> {
     let q = index_name_query(q);
-    let zero_terms_all = match opts.get("zero_terms_query").map(json_text) {
+    let given = match OBJECTS.iter().any(|o| o.0 == name) {
+        true => opts.get("zero_terms_query").map(json_text),
+        false => text_option(name, opts, "zero_terms_query")?,
+    };
+    let zero_terms_all = match given {
         Some(z) if z.eq_ignore_ascii_case("all") => true,
         Some(z) if !z.eq_ignore_ascii_case("none") => {
             let why = format!("Unsupported zero_terms_query value [{z}]");
@@ -1322,8 +1500,8 @@ fn parse_q(v: &J) -> EsResult<Q> {
     let q = index_name_query(parse_plain(v)?);
     let one = v.as_object().and_then(|o| o.iter().next());
     // (as text elsewhere)
-    if let Some((name, n @ J::Number(_))) = one.and_then(|(k, b)| Some((k, b.get("_name")?))) {
-        if OBJECTS.iter().any(|o| o.0 == name) {
+    if let Some((name, n)) = one.and_then(|(k, b)| Some((k, b.get("_name")?))) {
+        if !n.is_string() && OBJECTS.iter().any(|o| o.0 == name) {
             return Err(no_such_kind(name, "_name", n, "a text"));
         }
     }
@@ -1352,11 +1530,19 @@ fn parse_rank_feature(body: &J) -> EsResult<Q> {
     let o = body
         .as_object()
         .ok_or_else(|| EsError::parsing("[rank_feature] query malformed"))?;
-    only(
-        "rank_feature",
-        o,
-        &["field", "saturation", "log", "sigmoid", "linear", "boost", "_name"],
-    )?;
+    // (what Elasticsearch calls the object of the query and those in it)
+    const OPTIONS: [&str; 7] = ["field", "saturation", "log", "sigmoid", "linear", "boost", "_name"];
+    let known = |of: &str, o: &serde_json::Map<String, J>, allowed: &[&str]| match o
+        .keys()
+        .find(|k| !allowed.contains(&k.as_str()))
+    {
+        Some(k) => {
+            let why = format!("[{of}] unknown field [{k}]{}", did_you_mean(k, allowed));
+            Err(EsError::x_content(why).at_value(k))
+        }
+        None => Ok(()),
+    };
+    known("feature", o, &OPTIONS)?;
     let field = o
         .get("field")
         .and_then(|x| x.as_str())
@@ -1381,17 +1567,39 @@ fn parse_rank_feature(body: &J) -> EsResult<Q> {
         e.extra.push(("caused_by".into(), J::Object(c)));
         return Err(e);
     }
-    let num = |f: &J, k: &str| -> EsResult<f32> {
-        f.get(k)
-            .and_then(|x| x.as_f64())
-            .map(|x| x as f32)
-            .ok_or_else(|| EsError::parsing(format!("[rank_feature] function requires [{k}]")))
+    let num = |of: &str, k: &str| -> EsResult<f32> {
+        float_option(of, &o[of], k)?.ok_or_else(|| {
+            let mut e = EsError::x_content(format!("[feature] failed to parse field [{of}]"));
+            let why = format!("Required [{k}]");
+            e.extra.push((
+                "caused_by".into(),
+                serde_json::json!({"type": "illegal_argument_exception", "reason": why}),
+            ));
+            e.at_value(of)
+        })
     };
-    let func = match given.first().copied() {
-        Some("log") => RankFn::Log(num(&o["log"], "scaling_factor")?),
-        Some("sigmoid") => RankFn::Sigmoid(num(&o["sigmoid"], "pivot")?, num(&o["sigmoid"], "exponent")?),
+    let of = given.first().copied();
+    if let Some(of) = of {
+        let Some(own) = o[of].as_object() else {
+            let why = format!("[feature] {of} doesn't support values of type: {}", token_name(&o[of]));
+            return Err(EsError::x_content(why).at_value(of));
+        };
+        known(
+            of,
+            own,
+            match of {
+                "log" => &["scaling_factor"],
+                "sigmoid" => &["pivot", "exponent"],
+                "saturation" => &["pivot"],
+                _ => &[],
+            },
+        )?;
+    }
+    let func = match of {
+        Some("log") => RankFn::Log(num("log", "scaling_factor")?),
+        Some("sigmoid") => RankFn::Sigmoid(num("sigmoid", "pivot")?, num("sigmoid", "exponent")?),
         Some("linear") => RankFn::Linear,
-        Some(_) => RankFn::Saturation(o["saturation"].get("pivot").and_then(|x| x.as_f64()).map(|x| x as f32)),
+        Some(_) => RankFn::Saturation(float_option("saturation", &o["saturation"], "pivot")?),
         None => RankFn::Saturation(None),
     };
     let check = |ok: bool, what: &str, x: f32| match ok && x.is_finite() {
@@ -1501,6 +1709,9 @@ type Once<K, A, T> = rdb_common::sync::Mutex<HashMap<K, (A, T)>>;
 type IndexPattern = Option<Arc<crate::multiterm::TermMatcher>>;
 type Fields = Arc<Vec<(String, f32)>>;
 
+/// The field of a query that names none: it stands for those of `index.query.default_field`.
+pub(crate) const OWN_FIELDS: &str = "\u{0}";
+
 /// What is asked of the fields a query names.
 #[derive(PartialEq, Eq, Hash)]
 enum Asked {
@@ -1532,6 +1743,8 @@ pub struct Named {
     /// The terms that a pattern matches in a segment, by the segment, the nested path it is a table of, the field and the
     /// pattern: for the highlights of its hits.
     matching: rdb_common::sync::Mutex<HashMap<(u64, String, u32, String), Arc<Vec<u32>>>>,
+    /// The fields `index.query.default_field` names.
+    own: std::sync::OnceLock<Fields>,
     /// What the queries in `expanded` and the terms in `matching` take, of all indices of the request.
     kept: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -1679,6 +1892,10 @@ impl crate::querystring::Words for ShardCtx<'_> {
     fn knows(&self, analyzer: &str) -> bool {
         self.index.analyzers.get(analyzer).is_ok()
     }
+
+    fn own_fields(&self) -> Vec<(String, f32)> {
+        self.own_fields().to_vec()
+    }
 }
 
 /// The rows that are in `min` of the sets or more.
@@ -1764,7 +1981,7 @@ impl ShardCtx<'_> {
         let texts = || {
             let mut seen = std::collections::HashSet::new();
             let mut out = Vec::new();
-            for (p, _) in fields.iter() {
+            for (p, _) in self.named_fields(fields).iter() {
                 crate::util::in_time();
                 for f in self.mapping.matching(p) {
                     if f.ty.is_text() && seen.insert(f.path.as_str()) {
@@ -1777,9 +1994,35 @@ impl ShardCtx<'_> {
         self.fields_once(fields, Asked::Texts, texts).unwrap_or_default()
     }
 
-    /// Whether the fields a `multi_match` names, by themselves or by a pattern, have `field` among them.
+    /// The fields a query without any searches in this index.
+    pub(crate) fn own_fields(&self) -> &Fields {
+        self.named.own.get_or_init(|| Arc::new(self.index.default_fields()))
+    }
+
+    fn named_fields<'f>(&'f self, fields: &'f Fields) -> &'f Fields {
+        match fields.first() {
+            Some((f, _)) if f == OWN_FIELDS => self.own_fields(),
+            _ => fields,
+        }
+    }
+
+    /// Whether two names are of one field: one of them may be an alias of it.
+    pub(crate) fn same_field(&self, a: &str, b: &str) -> bool {
+        let real = |f| self.mapping.get(f).and_then(|f| f.alias_of.as_deref());
+        a == b || real(a).unwrap_or(a) == real(b).unwrap_or(b)
+    }
+
+    /// [`ShardCtx::multi_match_names`], also by another name of the field.
+    pub(crate) fn multi_match_means(&self, fields: &Fields, field: &str) -> bool {
+        self.multi_match_names(fields, field)
+            || fields
+                .iter()
+                .any(|(f, _)| !f.contains('*') && self.same_field(f, field))
+    }
+
     pub(crate) fn multi_match_names(&self, fields: &Fields, field: &str) -> bool {
         crate::util::in_time();
+        let fields = self.named_fields(fields);
         let names = || self.mapping.fields.keys().cloned().zip(0..).collect();
         let bits = self.named.bits.get_or_init(names);
         // (this is asked for each hit and each of its fields: the names of the clause are gone through once)
@@ -1891,17 +2134,16 @@ fn parse_plain(v: &J) -> EsResult<Q> {
     let o = v
         .as_object()
         .ok_or_else(|| EsError::parsing("query malformed, must start with start_object"))?;
-    if o.len() != 1 {
-        return Err(EsError::parsing(format!(
-            "[_na] query malformed, expected a single query but found {} keys",
-            o.len()
-        )));
-    }
-    let (name, body) = o.iter().next().ok_or_else(|| EsError::parsing("empty query"))?;
+    let mut all = o.iter();
+    let (name, body) = all.next().ok_or_else(|| EsError::empty_clause("query"))?;
     if !body.is_object() {
         return Err(
             EsError::parsing(format!("[{name}] query malformed, no start_object after query name")).at_value(name),
         );
+    }
+    if let Some((more, _)) = all.next() {
+        let why = format!("[{name}] malformed query, expected [END_OBJECT] but found [FIELD_NAME]");
+        return Err(EsError::parsing(why).at_beside(&[name, more]));
     }
     let list = |x: Option<&J>| -> EsResult<Vec<Q>> {
         match x {
@@ -1927,7 +2169,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         "rank_feature" => parse_rank_feature(body)?,
         "sparse_vector" => crate::sparse::parse(body)?,
         "weighted_tokens" => crate::sparse::parse_weighted(body)?,
-        "__runtime" => {
+        "__runtime" if body.get("def").is_some() => {
             let field = body["field"].as_str().unwrap_or("");
             let kind = body["kind"].as_str().unwrap_or("");
             let rf = crate::runtime::RuntimeField::parse(field, &body["def"])?;
@@ -2026,44 +2268,39 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 )?;
             }
             let mut date = crate::datemath::DateOpts::new(
-                p.get("format").and_then(|x| x.as_str()),
-                p.get("time_zone").and_then(|x| x.as_str()),
+                text_option(name, p, "format")?.as_deref(),
+                text_option(name, p, "time_zone")?.as_deref(),
             )
             .map_err(EsError::illegal)?;
             // (the format of the field is for texts only)
             date.texts = date.format.is_some();
             let date = Arc::new(date);
-            let (mut gt, mut gte, mut lt, mut lte) = (
-                p.get("gt").cloned(),
-                p.get("gte").cloned(),
-                p.get("lt").cloned(),
-                p.get("lte").cloned(),
-            );
-            if let Some(f) = p.get("from").filter(|x| !x.is_null()) {
-                if bool_option(name, p, "include_lower")?.unwrap_or(true) {
-                    gte = Some(f.clone())
-                } else {
-                    gt = Some(f.clone())
+            // (of two bounds of one side the last one holds, as they are written)
+            let (mut lo, mut hi) = ((None, true), (None, true));
+            for (k, v) in p.as_object().into_iter().flatten() {
+                let v = Some(v).filter(|v| !v.is_null()).cloned();
+                match k.as_str() {
+                    "gte" | "gt" => lo = (v, k == "gte"),
+                    "lte" | "lt" => hi = (v, k == "lte"),
+                    "from" => lo.0 = v,
+                    "to" => hi.0 = v,
+                    "include_lower" => lo.1 = bool_option(name, p, k)?.unwrap_or(true),
+                    "include_upper" => hi.1 = bool_option(name, p, k)?.unwrap_or(true),
+                    _ => {}
                 }
             }
-            if let Some(t) = p.get("to").filter(|x| !x.is_null()) {
-                if bool_option(name, p, "include_upper")?.unwrap_or(true) {
-                    lte = Some(t.clone())
-                } else {
-                    lt = Some(t.clone())
-                }
-            }
-            let nn = |x: Option<J>| x.filter(|v| !v.is_null());
-            let relation = match p.get("relation").and_then(|x| x.as_str()) {
-                Some(name) => crate::ranges::Relation::parse(name)?,
+            let of = |(v, inclusive): (Option<J>, bool)| if inclusive { (v, None) } else { (None, v) };
+            let ((gte, gt), (lte, lt)) = (of(lo), of(hi));
+            let relation = match text_option(name, p, "relation")? {
+                Some(relation) => crate::ranges::Relation::parse(&relation)?,
                 None => Default::default(),
             };
             Q::Range {
                 field,
-                gt: nn(gt),
-                gte: nn(gte),
-                lt: nn(lt),
-                lte: nn(lte),
+                gt,
+                gte,
+                lt,
+                lte,
                 boost: boost_of(name, p)?,
                 date,
                 relation,
@@ -2078,9 +2315,8 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 None => body,
             }
             .get("field")
-            .and_then(|f| f.as_str())
-            .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?
-            .to_string(),
+            .map_or(Ok(None), |_| text_option(name, body, "field"))?
+            .ok_or_else(|| EsError::parsing("[exists] must be provided with a [field]"))?,
             boost: boost_of(name, body)?,
         },
         "ids" => {
@@ -2109,6 +2345,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let (field, p) = single_field(name, body)?;
             if let J::Object(m) = p {
                 only(name, m, &["value", "boost", "case_insensitive", "rewrite", "_name"])?;
+                if let Some(v @ (J::Array(_) | J::Object(_))) = m.get("rewrite") {
+                    let why = format!("Expected text but found {}", token_name(v));
+                    return Err(EsError::illegal(why).at_value("rewrite"));
+                }
                 rewrite_method(m.get("rewrite"))?;
             }
             let value = match p {
@@ -2162,7 +2402,29 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         ],
                     )?;
                     // other operator sets of Lucene's regular expressions are not implemented
-                    let flags = m.get("flags").and_then(|x| x.as_str()).unwrap_or("ALL");
+                    let flags = text_option(name, p, "flags")?.unwrap_or_else(|| "ALL".into());
+                    const FLAGS: [&str; 8] = [
+                        "ALL",
+                        "ANYSTRING",
+                        "COMPLEMENT",
+                        "EMPTY",
+                        "INTERSECTION",
+                        "INTERVAL",
+                        "AUTOMATON",
+                        "NONE",
+                    ];
+                    let unknown = |f: &&str| !f.is_empty() && !FLAGS.contains(&f.to_ascii_uppercase().as_str());
+                    if let Some(f) = flags.split('|').find(unknown) {
+                        return Err(EsError::illegal(format!("Unknown regexp flag [{f}]")).at_value("flags"));
+                    }
+                    if let Some(v) = m.get("flags_value").filter(|v| !v.is_number() && !v.is_string()) {
+                        return Err(no_such_kind(
+                            name,
+                            "flags_value",
+                            v,
+                            "numeric, can not use numeric value accessors",
+                        ));
+                    }
                     if flags != "ALL"
                         || m.get("flags_value")
                             .is_some_and(|v| v.as_i64() != Some(65535) && v.as_i64() != Some(-1))
@@ -2188,7 +2450,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     Some(v) => crate::multiterm::effort_of(v)?,
                 };
                 (
-                    crate::multiterm::TermMatcher::regexp_within(&value, ci, effort)?,
+                    crate::multiterm::TermMatcher::regexp_within(&value, ci, effort).map_err(|e| {
+                        // (in the words of Lucene, which reads it on the shard)
+                        let why = e.reason.strip_prefix(&format!("failed to parse regexp [{value}]: "));
+                        match why.and_then(|w| w.rsplit_once(" at position ")) {
+                            Some((why, _)) => unmade(why.to_string()),
+                            None => e,
+                        }
+                    })?,
                     "regexp",
                 )
             };
@@ -2221,21 +2490,33 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .ok_or_else(|| EsError::illegal("query value cannot be null"))??,
                 v => wanted(name, v)?,
             };
-            rewrite_method(p.get("rewrite"))?;
+            let alike = rewrite_method(p.get("rewrite"))?;
             // a fuzzy query without `fuzziness` means AUTO (unlike `match`, where it means exact)
             let fuzz = match p.get("fuzziness") {
                 None => Fuzz::AUTO,
+                Some(J::Null) => {
+                    let why = "[fuzzy] unexpected token [VALUE_NULL] after [fuzziness]";
+                    return Err(EsError::parsing(why).at_value("fuzziness"));
+                }
                 f => parse_fuzz(f)?,
             };
             let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
-            Q::Fuzzy {
+            let boost = boost_of(name, p)?;
+            let q = Q::Fuzzy {
                 field,
                 value,
                 fuzz,
                 prefix_length,
                 max_expansions,
                 transpositions: bool_option(name, p, "transpositions")?.unwrap_or(true),
-                boost: boost_of(name, p)?,
+                boost: if alike { 1.0 } else { boost },
+            };
+            match alike {
+                true => Q::ConstantScore {
+                    filter: Box::new(q),
+                    boost,
+                },
+                false => q,
             }
         }
         "bool" => {
@@ -2254,7 +2535,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     return Err(EsError::parsing(format!("[bool] query does not support [{k}]")));
                 }
             }
-            bool_option(name, body, "adjust_pure_negative")?;
+            let pure_negative = bool_option(name, body, "adjust_pure_negative")?.unwrap_or(true);
             // a clause that fails to parse is reported as the field of `bool` it is in
             let clause = |k: &str| {
                 list(body.get(k).filter(|x| !x.is_null()))
@@ -2269,6 +2550,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             if must.is_empty() && filter.is_empty() && should.is_empty() && must_not.is_empty() {
                 // (Elasticsearch's `BoolQueryBuilder`: no clauses is every document, scored 1)
                 return Ok(Q::MatchAll(boost_of(name, body)?));
+            }
+            if !pure_negative && must.is_empty() && filter.is_empty() && should.is_empty() {
+                // (exclusions have nothing to take from)
+                return Ok(Q::MatchNone);
             }
             Q::Bool {
                 // (a null is not read, as in Elasticsearch)
@@ -2318,13 +2603,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 }
             }
             let (max_expansions, prefix_length) = fuzzy_options(name, p)?;
+            plain_options(name, p, &["fuzzy_rewrite", "fuzziness", "minimum_should_match"])?;
             rewrite_method(p.get("fuzzy_rewrite"))?;
             match p {
                 J::Object(m) => tolerant(
                     name,
                     Q::Match {
                         field,
-                        query: text_option(name, p)?,
+                        query: searched_text(name, p)?,
                         and: and_option(name, p, "operator")?,
                         fuzz: parse_fuzz(m.get("fuzziness"))?,
                         prefix_length,
@@ -2332,7 +2618,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                         transpositions: transpositions(name, p)?,
                         msm: m.get("minimum_should_match").cloned(),
                         boost: boost_of(name, p)?,
-                        analyzer: analyzer_option(p),
+                        analyzer: analyzer_option(name, p)?,
                         split_synonyms: split_synonyms(name, p)?,
                     },
                     bool_option(name, p, "lenient")?.unwrap_or(false),
@@ -2361,10 +2647,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     name,
                     Q::MatchPhrase {
                         field,
-                        query: text_option(name, p)?,
+                        query: searched_text(name, p)?,
                         slop: slop_of(name, p)?,
                         boost: boost_of(name, p)?,
-                        analyzer: analyzer_option(p),
+                        analyzer: analyzer_option(name, p)?,
                     },
                     false,
                     p,
@@ -2393,7 +2679,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 ],
             )?;
             let query = match p {
-                J::Object(_) => text_option(name, p)?,
+                J::Object(_) => searched_text(name, p)?,
                 v => wanted(name, v)?,
             };
             let most = int_option(name, p, "max_expansions", 50)?;
@@ -2406,7 +2692,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 slop: slop_of(name, p)?,
                 max_expansions: most.max(1) as usize,
                 boost: boost_of(name, p)?,
-                analyzer: analyzer_option(p),
+                analyzer: analyzer_option(name, p)?,
             };
             tolerant(name, q, false, p)?
         }
@@ -2432,12 +2718,12 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             Q::BoolPrefix {
                 field,
                 query: match p {
-                    J::Object(_) => text_option(name, p)?,
+                    J::Object(_) => searched_text(name, p)?,
                     v => wanted(name, v)?,
                 },
                 boost: boost_of(name, p)?,
                 more: Arc::new(crate::scoreform::PrefixMore {
-                    analyzer: analyzer_option(p),
+                    analyzer: analyzer_option(name, p)?,
                     and: and_option(name, p, "operator")?,
                     msm: p.get("minimum_should_match").cloned(),
                     fuzz: parse_fuzz(p.get("fuzziness"))?,
@@ -2451,6 +2737,23 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             let o = body
                 .as_object()
                 .ok_or_else(|| EsError::parsing(format!("[{name}] query malformed")))?;
+            const COMBINED: [&str; 8] = [
+                "query",
+                "fields",
+                "operator",
+                "minimum_should_match",
+                "zero_terms_query",
+                "auto_generate_synonyms_phrase_query",
+                "boost",
+                "_name",
+            ];
+            let other = (o.keys()).find(|k| name == "combined_fields" && !COMBINED.contains(&k.as_str()));
+            if let Some(k) = other {
+                let near = did_you_mean(k, &COMBINED);
+                return Err(
+                    EsError::x_content(format!("[{{pos}}] [combined_fields] unknown field [{k}]{near}")).at_key(k),
+                );
+            }
             only(
                 name,
                 o,
@@ -2479,50 +2782,38 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .get("query")
                 .map(|q| wanted(name, q))
                 .ok_or_else(|| EsError::parsing(format!("[{name}] requires query")))??;
-            let field_spec = |s: &str| -> EsResult<(String, f32)> {
-                Ok(match s.split_once('^') {
-                    Some((f, b)) => {
-                        let b = crate::querystring::java_float(b)
-                            .ok_or_else(|| EsError::illegal(format!("For input string: \"{b}\"")))?;
-                        (f.to_string(), valid_boost(b, s)?)
-                    }
-                    None => (s.to_string(), 1.0),
-                })
-            };
             let fields = match body.get("fields") {
-                Some(J::Array(a)) => a
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .map(field_spec)
-                    .collect::<EsResult<_>>()?,
-                Some(J::String(f)) => vec![field_spec(f)?],
-                _ => vec![("*".to_string(), 1.0)],
+                Some(J::Array(a)) => a.iter().map(field_spec).collect::<EsResult<Vec<_>>>()?,
+                Some(J::Null | J::Object(_)) => {
+                    let why = format!("[{name}] query does not support [fields]");
+                    return Err(EsError::parsing(why).at_value("fields"));
+                }
+                Some(v) => vec![field_spec(v)?],
+                None => vec![],
+            };
+            let fields = match fields.is_empty() {
+                true => vec![(OWN_FIELDS.to_string(), 1.0)],
+                false => fields,
             };
             let fields = each_once(fields);
             let typ = if name == "combined_fields" {
                 "combined_fields".to_string()
             } else {
-                body.get("type")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("best_fields")
-                    .to_string()
+                text_option(name, body, "type")?.unwrap_or_else(|| "best_fields".into())
             };
             if !matches!(
                 typ.as_str(),
-                "best_fields"
-                    | "most_fields"
-                    | "bool_prefix"
-                    | "phrase"
-                    | "phrase_prefix"
-                    | "cross_fields"
-                    | "combined_fields"
-            ) {
+                "best_fields" | "most_fields" | "bool_prefix" | "phrase" | "phrase_prefix" | "cross_fields"
+            ) && name != "combined_fields"
+            {
                 return Err(EsError::new(
                     400,
                     "parse_exception",
                     format!("failed to parse [multi_match] query type [{typ}]. unknown type."),
                 ));
             }
+            plain_options(name, body, &["fuzzy_rewrite", "fuzziness", "minimum_should_match"])?;
+            rewrite_method(body.get("fuzzy_rewrite"))?;
             let fuzz = parse_fuzz(body.get("fuzziness"))?;
             if !matches!(fuzz, Fuzz::None) && matches!(typ.as_str(), "cross_fields" | "phrase" | "phrase_prefix") {
                 return Err(EsError::illegal(format!("Fuzziness not allowed for type [{typ}]")));
@@ -2537,7 +2828,7 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 return Err(EsError::illegal("No negative prefix length allowed."));
             }
             // (with all fields, a value is searched where it may be one)
-            let all = fields.iter().any(|(f, _)| f == "*");
+            let all = fields.iter().any(|(f, _)| f == "*" || f == OWN_FIELDS);
             let q = Q::MultiMatch {
                 fields: Arc::new(fields),
                 query,
@@ -2559,15 +2850,39 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     transpositions: transpositions(name, body)?,
                     lenient: bool_option(name, body, "lenient")?.unwrap_or(all),
                     split_synonyms: split_synonyms(name, body)?,
-                    analyzer: analyzer_option(body),
+                    analyzer: analyzer_option(name, body)?,
                 }),
             };
             // (`lenient` is said of each field)
             tolerant(name, q, false, body)?
         }
         "geo_bounding_box" => {
-            let (field, p) = geo_field(name, body, &["validation_method", "type", "ignore_unmapped"])?;
+            let (field, p) = geo_field(name, body, &["validation_method", "ignore_unmapped"])?;
             let bad = |what: &str| EsError::parsing(format!("failed to parse [geo_bounding_box] query. {what}"));
+            const CORNERS: [&str; 13] = [
+                "top_left",
+                "topLeft",
+                "bottom_right",
+                "bottomRight",
+                "top_right",
+                "topRight",
+                "bottom_left",
+                "bottomLeft",
+                "top",
+                "left",
+                "bottom",
+                "right",
+                "wkt",
+            ];
+            if let Some(k) = p
+                .as_object()
+                .and_then(|o| o.keys().find(|k| !CORNERS.contains(&k.as_str())))
+            {
+                let why = format!(
+                    "failed to parse [geo_bounding_box] query. [failed to parse bounding box. unexpected field [{k}]]"
+                );
+                return Err(EsError::new(400, "parse_exception", why));
+            }
             let [top, left, bottom, right] = crate::geo::parse_box(p).map_err(|e| bad(&e))?;
             if top < bottom {
                 let shown = crate::util_fmt::java_double_string;
@@ -2620,20 +2935,33 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     "ignore_unmapped",
                 ],
             )?;
+            // (the members of the object are read one by one: each has to be a coordinate)
+            if p.as_object()
+                .is_some_and(|o| o.contains_key("lat") && o.keys().any(|k| k != "lat" && k != "lon"))
+            {
+                let why = format!("[geo_distance] query does not support [{field}]");
+                return Err(EsError::parsing(why).at_value(&field));
+            }
             let (lat, lon) = crate::geo::read_point(p)
                 .map_err(|why| EsError::parsing(format!("failed to parse [geo_distance] query. {why}")))?;
-            let distance = body
-                .get("distance")
-                .ok_or_else(|| EsError::parsing("geo_distance requires 'distance' to be specified"))?;
+            let distance = match body.get("distance") {
+                None | Some(J::Null) => {
+                    return Err(EsError::parsing("geo_distance requires 'distance' to be specified"))
+                }
+                Some(v @ J::Bool(_)) => {
+                    let why = "numeric, can not use numeric value accessors";
+                    return Err(no_such_kind(name, "distance", v, why));
+                }
+                Some(d) => json_text(d),
+            };
             let unit = match body.get("unit") {
-                None => 1.0,
+                None | Some(J::Null) => 1.0,
                 Some(u) => {
                     let u = json_text(u);
                     crate::geo::unit_meters(&u)
                         .ok_or_else(|| EsError::illegal(format!("No distance unit match [{u}]")))?
                 }
             };
-            let distance = json_text(distance);
             let (number, own) = crate::geo::split_distance(&distance);
             let meters = crate::util_fmt::parse_java_double(number).ok_or_else(|| {
                 let why = match number.trim().is_empty() {
@@ -2664,10 +2992,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 _ => crate::geo::normalize_point(lat, lon, true),
             };
             taken_by_lucene(&field, lat, lon)?;
-            let plane = match body.get("distance_type").and_then(|x| x.as_str()) {
+            let plane = match text_option(name, body, "distance_type")?.as_deref() {
                 None | Some("arc") => false,
                 Some("plane") => true,
-                Some(other) => return Err(EsError::illegal(format!("No GeoDistance defined for [{other}]"))),
+                Some(other) => return Err(EsError::illegal(format!("No geo distance for [{other}]"))),
             };
             Q::GeoDistance {
                 field,
@@ -2681,6 +3009,14 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         }
         "geo_shape" => {
             let (field, p) = geo_field(name, body, &["ignore_unmapped"])?;
+            if let Some(o) = p.as_object() {
+                if let Some(k) = o
+                    .keys()
+                    .find(|k| !matches!(k.as_str(), "shape" | "relation" | "indexed_shape"))
+                {
+                    return Err(EsError::parsing(format!("query does not support [{k}]")).at_value(k));
+                }
+            }
             // a reference to a stored shape has been replaced by the shape on the coordinator (see `rewrite`)
             let shape = p
                 .get("shape")
@@ -2688,13 +3024,10 @@ fn parse_plain(v: &J) -> EsResult<Q> {
             // a shape in WKT: as GeoJSON (several points or shapes are read below, from the text)
             let wkt = shape.as_str().and_then(|s| crate::esql::wkt_geojson(s, true));
             let shape = wkt.as_ref().unwrap_or(shape);
-            let relation = p
-                .get("relation")
-                .and_then(|x| x.as_str())
-                .unwrap_or("intersects")
-                .to_ascii_lowercase();
+            let given = text_option(name, p, "relation")?.unwrap_or_else(|| "intersects".into());
+            let relation = given.to_ascii_lowercase();
             if !matches!(relation.as_str(), "intersects" | "disjoint" | "within" | "contains") {
-                return Err(EsError::illegal(format!("Unknown shape operation [{relation}]")));
+                return Err(EsError::parsing(format!("Unknown shape operation [{given} ]")).at_value("relation"));
             }
             let kind = shape.get("type").and_then(|t| t.as_str()).unwrap_or("");
             // (the centre of a circle and a point are brought into the range, as in what is indexed)
@@ -2812,6 +3145,11 @@ fn parse_plain(v: &J) -> EsResult<Q> {
         "geo_polygon" => {
             // deprecated in Elasticsearch in favour of geo_shape, which is what it runs as
             let (field, p) = geo_field(name, body, &["validation_method", "ignore_unmapped"])?;
+            if let Some((k, v)) = p.as_object().and_then(|o| o.iter().find(|(k, _)| *k != "points")) {
+                let token = token_name(v);
+                let why = format!("[geo_polygon] query does not support token type [{token}] under [{k}]");
+                return Err(EsError::parsing(why).at_value(k));
+            }
             let mut ring: Vec<(f64, f64)> = p
                 .get("points")
                 .and_then(|x| x.as_array())
@@ -2870,12 +3208,12 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                     .ok_or_else(|| EsError::parsing(format!("[boosting] query requires '{k}' query to be set")))
             };
             let negative_boost = float_option(name, body, "negative_boost")?
-                .ok_or_else(|| EsError::parsing("[boosting] query requires 'negative_boost' to be set"))?;
-            if negative_boost < 0.0 {
-                return Err(EsError::illegal(
-                    "query requires negativeBoost to be set to positive value",
-                ));
-            }
+                // (a score times what is no finite number has no place among others)
+                .filter(|b| b.is_finite() && *b >= 0.0)
+                .ok_or_else(|| {
+                    let why = "[boosting] query requires 'negative_boost' to be set to be a positive value'";
+                    EsError::parsing(why).at_end(&["boosting"])
+                })?;
             Q::Boosting {
                 positive: part("positive")?,
                 negative: part("negative")?,
@@ -3015,21 +3353,40 @@ fn parse_plain(v: &J) -> EsResult<Q> {
                 .as_object()
                 .ok_or_else(|| EsError::parsing("[pinned] query malformed"))?;
             only(name, o, &["ids", "docs", "organic", "boost", "_name"])?;
-            let ids: Vec<(String, Option<String>)> = match (o.get("ids"), o.get("docs")) {
-                (Some(J::Array(a)), None) => a
-                    .iter()
-                    .map(|x| (x.as_str().map(String::from).unwrap_or_else(|| x.to_string()), None))
-                    .collect(),
-                (None, Some(J::Array(a))) => a
-                    .iter()
-                    .filter_map(|d| {
-                        let of = |k: &str| d.get(k).and_then(|x| x.as_str()).map(String::from);
-                        Some((of("_id")?, of("_index")))
-                    })
-                    .collect(),
-                (None, None) => return Err(EsError::parsing("[pinned] query requires [ids] or [docs]")),
-                _ => return Err(EsError::parsing("[pinned] query accepts only one of [ids] and [docs]")),
+            let bad = |key: &str| EsError::parsing(format!("[pinned] failed to parse field [{key}]")).at_value(key);
+            let id = |v: &J| match v {
+                J::String(_) | J::Number(_) | J::Bool(_) => Ok((json_text(v), None)),
+                _ => Err(bad("ids")),
             };
+            let doc = |v: &J| {
+                let o = v.as_object().ok_or_else(|| bad("docs"))?;
+                let known = o.keys().all(|k| matches!(k.as_str(), "_id" | "_index"));
+                match (o.get("_id"), o.get("_index")) {
+                    (Some(J::String(id)), None) if known => Ok((id.clone(), None)),
+                    (Some(J::String(id)), Some(J::String(index))) if known => Ok((id.clone(), Some(index.clone()))),
+                    _ => Err(bad("docs")),
+                }
+            };
+            let wrong = |key: &str, v: &J| {
+                let why = format!("[pinned] {key} doesn't support values of type: {}", token_name(v));
+                EsError::parsing(why).at_value(key)
+            };
+            let ids: Vec<(String, Option<String>)> = match (o.get("ids"), o.get("docs")) {
+                (Some(J::Array(a)), None) => a.iter().map(id).collect::<EsResult<_>>()?,
+                (Some(v @ J::String(_)), None) => vec![id(v)?],
+                (Some(v), None) => return Err(wrong("ids", v)),
+                (None, Some(J::Array(a))) => a.iter().map(doc).collect::<EsResult<_>>()?,
+                (None, Some(v @ J::Object(_))) => vec![doc(v)?],
+                (None, Some(v)) => return Err(wrong("docs", v)),
+                (None, None) => {
+                    let why = "Failed to build [pinned] after last required field arrived";
+                    return Err(EsError::parsing(why).at_end(&["pinned"]));
+                }
+                (Some(_), Some(_)) => return Err(bad("organic")),
+            };
+            if ids.iter().any(|(id, _)| id.is_empty()) {
+                return Err(unmade("Ids can't be empty".into()));
+            }
             if ids.len() > 100 {
                 return Err(EsError::illegal("[pinned] Max of 100 ids exceeded"));
             }
@@ -3235,6 +3592,7 @@ pub struct ShardCtx<'a> {
 }
 
 /// A term expanded over the dictionaries of all segments of the shard.
+#[derive(Default)]
 pub(crate) struct Expansion {
     /// (term, score weight relative to an exact match)
     pub(crate) terms: Vec<(String, f32)>,
@@ -3364,14 +3722,12 @@ fn whole(v: &J, long: bool) -> EsResult<Whole> {
 }
 
 fn not_a_number(v: &J) -> EsError {
-    EsError::new(
-        400,
-        "number_format_exception",
-        format!("For input string: \"{}\"", json_text(v)),
-    )
+    EsError::new(400, "number_format_exception", no_number(&json_text(v)))
 }
 
 const NO_FUZZY: &str = "Can only use fuzzy queries on keyword and text fields";
+/// A part of the error of a regular expression that is too long.
+const IN_REGEXP_QUERY: &str = "used in the Regexp Query request has";
 const NO_PHRASE_PREFIX: &str = "failed to create query: Can only use phrase prefix queries on text fields";
 
 /// A query over the terms of a field that has none.
@@ -3478,7 +3834,7 @@ pub(crate) fn date_value(f: &FieldDef, v: &J, up: bool, date: &crate::datemath::
         }
         _ => date,
     };
-    crate::datemath::resolve(v, up, opts).map_err(|e| EsError::new(400, "parse_exception", e))
+    crate::datemath::resolve(v, up, opts).map_err(crate::datemath::no_date)
 }
 
 /// Whether a zero of a double column is a value or a bound of the predicate.
@@ -4289,7 +4645,7 @@ impl<'a> ShardCtx<'a> {
                 zero_terms_all,
             } => {
                 if *zero_terms_all && self.analyzes_to_nothing(query)? {
-                    return Ok(filt(all_rows(st), 1.0));
+                    return Ok(filt(all_rows(st), self.wordless_boost(query)));
                 }
                 match self.eval(query, st, scored) {
                     // a value the field cannot hold: the clause matches nothing instead of failing the request
@@ -4520,17 +4876,15 @@ impl<'a> ShardCtx<'a> {
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
                         // points outside the latitude band of the circle are rejected without trigonometry
-                        let band = meters / 111_194.9 + 1e-9;
+                        let band = crate::geo::circle_band(*meters);
                         let near = |y: f64, x: f64| {
                             if (y - lat).abs() > band {
                                 return false;
                             }
-                            let d = if *plane {
-                                crate::geo::plane_m(*lat, *lon, y, x)
-                            } else {
-                                crate::geo::haversine_m(*lat, *lon, y, x)
-                            };
-                            d <= *meters
+                            match *plane {
+                                true => crate::geo::plane_m(*lat, *lon, y, x) <= *meters,
+                                false => crate::geo::in_circle(*lat, *lon, *meters, y, x),
+                            }
                         };
                         for r in 0..rows {
                             if r % 1024 == 0 {
@@ -4635,9 +4989,9 @@ impl<'a> ShardCtx<'a> {
                     Some(f) if matches!(f.ty, FType::GeoPoint) => {
                         // a point in the circle intersects it and is within it; no point contains a circle
                         let pts = crate::index::GeoPts::open(&st.seg, f.col)?;
-                        let band = meters / 111_194.9 + 1e-9;
+                        let band = crate::geo::circle_band(*meters);
                         let inside = |y: f64, x: f64| {
-                            (y - lat).abs() <= band && crate::geo::haversine_m(*lat, *lon, y, x) <= *meters
+                            (y - lat).abs() <= band && crate::geo::in_circle(*lat, *lon, *meters, y, x)
                         };
                         for r in 0..rows {
                             if r % 1024 == 0 {
@@ -4841,30 +5195,37 @@ impl<'a> ShardCtx<'a> {
             scores: need.then(|| const_scores(&docs, rows, boost)),
             docs,
         };
-        let scored = |term: String, boost: f32| -> Res {
+        let scored = |term: String, boost: f32| -> EsResult<Res> {
             let docs = select(&|f| f == term);
-            let scores = need.then(|| {
-                // (N, n, entries) over the shard
-                let (mut n_docs, mut df, mut entries) = (0u64, 0u64, 0u64);
-                for s in self.stat_segments().iter() {
-                    for fields in s.seg.ignored.values() {
-                        n_docs += 1;
-                        entries += fields.len() as u64;
-                        df += u64::from(fields.iter().any(|f| **f == *term));
+            let score = || -> EsResult<Vec<f32>> {
+                // (over the shard: counted once, not in each segment)
+                let count = || {
+                    let mut all = Expansion::default();
+                    for s in self.stat_segments().iter() {
+                        crate::util::paced(s.seg.ignored.len());
+                        for fields in s.seg.ignored.values() {
+                            all.doc_count += 1;
+                            all.values += fields.len() as u64;
+                            all.df += u64::from(fields.iter().any(|f| **f == *term));
+                        }
                     }
-                }
+                    Ok(all)
+                };
+                let all = self.expansion(format!("ignored\u{1}{term}"), count)?;
+                let (n_docs, df, entries) = (all.doc_count, all.df, all.values);
                 let idf = (1.0 + (n_docs as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln() as f32;
                 let avgdl = (entries as f32 / n_docs.max(1) as f32).max(f32::MIN_POSITIVE);
                 let tf = 1.0 / (1.0 + 1.2 * (1.0 - 0.75 + 0.75 / avgdl));
-                const_scores(&docs, rows, boost * 2.2 * idf * tf)
-            });
-            Res { docs, scores }
+                Ok(const_scores(&docs, rows, boost * 2.2 * idf * tf))
+            };
+            let scores = need.then(score).transpose()?;
+            Ok(Res { docs, scores })
         };
         Ok(Some(match q {
-            Q::Term { field, value, boost } if field == IGNORED => scored(value_text(value), *boost),
+            Q::Term { field, value, boost } if field == IGNORED => scored(value_text(value), *boost)?,
             Q::Match {
                 field, query, boost, ..
-            } if field == IGNORED => scored(query.clone(), *boost),
+            } if field == IGNORED => scored(query.clone(), *boost)?,
             Q::Terms { field, values, boost } if field == IGNORED => {
                 let wanted: std::collections::HashSet<String> = values.iter().map(value_text).collect();
                 constant(select(&|f| wanted.contains(f)), *boost)
@@ -6038,6 +6399,7 @@ impl<'a> ShardCtx<'a> {
 
     /// The fields a `multi_match` searches, with their boosts: the patterns resolved in the mapping.
     fn multi_match_resolve(&self, fields: &Fields, query: &str) -> Fields {
+        let fields = self.named_fields(fields);
         self.fields_once(fields, Asked::Any, || self.multi_match_find(fields, None))
             .or_else(|| {
                 let of = || self.multi_match_find(fields, Some(query));
@@ -6226,6 +6588,32 @@ impl<'a> ShardCtx<'a> {
     }
 
     /// Whether the text of a full-text query has no terms after analysis (only stop words, punctuation).
+    /// The score of every document where a query has no words and `zero_terms_query` is `all`.
+    pub(crate) fn wordless_boost(&self, q: &Q) -> f32 {
+        match q {
+            Q::Match { boost, .. } | Q::MatchPhrase { boost, .. } | Q::MatchPhrasePrefix { boost, .. } => *boost,
+            Q::MultiMatch {
+                fields,
+                query,
+                typ,
+                tie,
+                boost,
+                ..
+            } if typ != "combined_fields" => {
+                // (each text field finds every document with its own boost)
+                let resolved = self.multi_match_resolve(fields, query);
+                let own = resolved
+                    .iter()
+                    .filter(|(f, _)| self.field(f).is_some_and(|f| f.ty.is_text()));
+                let (sum, most) = own.fold((0f32, 0f32), |(sum, most), (_, b)| (sum + b, most.max(*b)));
+                boost * (most + tie * (sum - most))
+            }
+            Q::MultiMatch { boost, .. } => *boost,
+            Q::Named { query, .. } => self.wordless_boost(query),
+            _ => 1.0,
+        }
+    }
+
     pub(crate) fn analyzes_to_nothing(&self, q: &Q) -> EsResult<bool> {
         let empty = |field: &str, text: &str, analyzer: Option<&str>| -> EsResult<bool> {
             match self.field(field).filter(|f| f.ty.is_text()) {
@@ -6324,9 +6712,7 @@ impl<'a> ShardCtx<'a> {
             }
         }
         match q {
-            Q::Range { .. } if matches!(f.ty, FType::GeoPoint | FType::GeoShape) => {
-                Err(no_ranges(&f.path, f.type_name()))
-            }
+            q if matches!(f.ty, FType::GeoPoint | FType::GeoShape) && geometry(f, q).is_err() => geometry(f, q),
             q if f.ty.is_text() && crate::ip::disabled(f, "index") => {
                 let more = match q {
                     Q::Fuzzy { .. } | Q::Range { .. } => "",
@@ -6356,6 +6742,44 @@ impl<'a> ShardCtx<'a> {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// Refuses more values of a `terms` query than `index.max_terms_count` says, and regular expressions longer than
+    /// `index.max_regex_length`.
+    fn check_size(&self, q: &Q) -> EsResult<()> {
+        if let Q::Terms { field, values, .. } = q {
+            let (n, most) = (values.len(), crate::nested::most_terms(&self.index.settings));
+            if n as u64 > most && (field == "_id" || self.field(field).is_some()) {
+                return Err(EsError::illegal(format!(
+                    "The number of terms [{n}] used in the Terms Query request has exceeded the allowed maximum of [{most}]. This maximum can be set by changing the [index.max_terms_count] index level setting."
+                )));
+            }
+        }
+        let (len, what) = match q {
+            Q::MultiTerm { matcher, .. } => (matcher.source().regexp_len(), IN_REGEXP_QUERY),
+            Q::Positional(p, _) if p.interval_scoring => (
+                p.query.longest_regexp(),
+                "used in the [regexp] rule of the Intervals Query request has",
+            ),
+            Q::Positional(p, _) => (p.query.longest_regexp(), IN_REGEXP_QUERY),
+            _ => return Ok(()),
+        };
+        let Some(len) = len else { return Ok(()) };
+        let most = crate::nested::regex_length(&self.index.settings);
+        if len as u64 <= most {
+            return Ok(());
+        }
+        let of = if what == IN_REGEXP_QUERY { "regex " } else { "" };
+        Err(EsError::illegal(
+            format!("The length of {of}[{len}] {what} exceeded the allowed maximum of [{most}]. This maximum can be set by changing the [index.max_regex_length] index level setting."),
+        ))
+    }
+
+    /// [`ShardCtx::check_size`] of a filter beside the query, of an aggregation say, and of all in it.
+    pub(crate) fn check_sizes(&self, q: &Q) -> EsResult<()> {
+        crate::util::paced(1);
+        self.check_size(q)?;
+        q.children().into_iter().try_for_each(|c| self.check_sizes(c))
     }
 
     /// Refuses what is wrong with the queries themselves in this index, whatever its documents are. `forgiven`: they are
@@ -6391,6 +6815,23 @@ impl<'a> ShardCtx<'a> {
             if query.split_whitespace().nth(1).is_some() {
                 parse_msm(least, 2)?;
             }
+        }
+        self.check_size(q).map_err(|e| unmade(e.reason))?;
+        match q {
+            Q::DisMax { queries, tie, .. } if queries.len() > 1 => tie_of(*tie)?,
+            Q::MultiMatch {
+                fields,
+                query,
+                typ,
+                tie,
+                ..
+            } if typ != "combined_fields"
+                && tie_of(*tie).is_err()
+                && self.multi_match_resolve(fields, query).len() > 1 =>
+            {
+                tie_of(*tie)?
+            }
+            _ => {}
         }
         let read: Vec<&str> = match q {
             Q::FunctionScore(fs) => fs.functions.iter().filter_map(|f| f.kind.field()).collect(),
@@ -6440,7 +6881,10 @@ impl<'a> ShardCtx<'a> {
         }
         if let Q::QueryString { ast, opts } = q {
             let made = self.query_string(ast, opts)?;
-            return self.own_check(&made, forgiven || opts.lenient);
+            return self.own_check(&made, forgiven || opts.lenient).map_err(|mut e| {
+                e.reason = e.reason.replace(IN_REGEXP_QUERY, "used in the [query_string] has");
+                e
+            });
         }
         let inner = match q {
             Q::Tolerant { query, .. } => vec![&**query],
@@ -6456,7 +6900,24 @@ impl<'a> ShardCtx<'a> {
             return Ok(());
         }
         self.own_check(q, false)?;
+        self.built(q)
+    }
+
+    /// [`ShardCtx::build_check`] of a query whose parts have gone through [`ShardCtx::own_check`].
+    fn built(&self, q: &Q) -> EsResult<()> {
+        if self.elsewhere(q) {
+            return Ok(());
+        }
         match q {
+            Q::MultiMatch { .. } => {
+                // (what it stands for is made here, and was not looked at yet)
+                if let Some(q) = self.cross_groups(q)? {
+                    return self.build_check(&q);
+                }
+                if let Some(q) = self.multi_match_expand(q) {
+                    return self.build_check(&q);
+                }
+            }
             Q::QueryString { ast, opts } => {
                 self.query_string(ast, opts)?;
             }
@@ -6539,7 +7000,7 @@ impl<'a> ShardCtx<'a> {
             }
             _ => {}
         }
-        q.children().into_iter().try_for_each(|c| self.build_check(c))
+        q.children().into_iter().try_for_each(|c| self.built(c))
     }
 
     /// Reads a value as the field does, for its errors only.
@@ -6761,6 +7222,8 @@ impl<'a> ShardCtx<'a> {
             // rare: looking every one up in every segment costs more than finding them); blended frequency:
             // df = maximum over the terms
             let constant = crate::text::Rule::of(f).constant;
+            // (the frequencies are those of all shards, where the request collects them)
+            let shared = need && (self.stat_segs.is_some() || self.dfs_stats.is_some() || self.dfs_collect.is_some());
             let mut df = 0u64;
             let mut terms = Vec::with_capacity(near.len());
             let mut entries: HashMap<u64, Vec<(u32, crate::textfmt::TermInfo)>> = HashMap::new();
@@ -6772,6 +7235,9 @@ impl<'a> ShardCtx<'a> {
                     d += ti.df as u64;
                     let file = self.snap.segs[si].seg.reader.file_id();
                     entries.entry(file).or_default().push((n as u32, ti));
+                }
+                if shared {
+                    d = self.doc_freq(f, &t)?;
                 }
                 df = df.max(d);
                 terms.push((t, if constant { 1.0 } else { b }));
@@ -7075,19 +7541,29 @@ impl<'a> ShardCtx<'a> {
         let positive = f.extra.get("positive_score_impact") != Some(&J::Bool(false));
         let func = match func {
             // the pivot by default: the mean of the stored frequencies over the shard, decoded
-            RankFn::Saturation(None) => {
-                let (mut sum, mut n) = (0f64, 0u64);
-                for s in self.snap.segs.iter() {
-                    let dv = s.seg.dv(f.col)?;
-                    for r in 0..s.seg.rows {
-                        if let Some(x) = Self::feature_of(&dv, r, positive) {
-                            sum += (x.to_bits() >> 15) as f64;
-                            n += 1;
+            RankFn::Saturation(None) if need => {
+                // (counted once, not in each segment)
+                let mean = self.expansion(format!("feature\u{1}{}", f.col), || {
+                    let (mut sum, mut n) = (0f64, 0u64);
+                    for s in self.snap.segs.iter() {
+                        let dv = s.seg.dv(f.col)?;
+                        for r in 0..s.seg.rows {
+                            if r % 1024 == 0 {
+                                crate::util::paced(1024);
+                            }
+                            if let Some(x) = Self::feature_of(&dv, r, positive) {
+                                sum += (x.to_bits() >> 15) as f64;
+                                n += 1;
+                            }
                         }
                     }
-                }
-                let avg = if n == 0 { 0.0 } else { (sum / n as f64) as f32 };
-                RankFn::Saturation(Some(f32::from_bits((avg as u32) << 15)))
+                    Ok(Expansion {
+                        doc_count: n,
+                        sum_idf: if n == 0 { 0.0 } else { sum / n as f64 },
+                        ..Expansion::default()
+                    })
+                })?;
+                RankFn::Saturation(Some(f32::from_bits((mean.sum_idf as f32 as u32) << 15)))
             }
             other => other,
         };
@@ -8458,6 +8934,8 @@ impl EditRows {
 pub const PHRASE_SEP: &str = "\u{1}";
 /// Before a phrase whose words are marked one by one (a phrase that is evaluated as spans).
 pub const WORDS: char = '\u{2}';
+/// Before a word of [`highlight_terms`]: any term that starts so.
+pub const STARTS: char = '\u{3}';
 
 /// The terms to highlight of a query whose text gives a token graph; `false` when it does not.
 fn graph_terms(q: &Q, ctx: &ShardCtx, out: &mut Vec<String>) -> EsResult<bool> {
@@ -8525,7 +9003,7 @@ pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(V
             let word = fd.normalize(query).into_owned();
             match q {
                 Q::Match { .. } => out.push(vec![word]),
-                _ => out.push(vec![format!("{word}*")]),
+                _ => out.push(vec![format!("{STARTS}{word}")]),
             }
         }
         Q::Match {
@@ -8558,7 +9036,7 @@ pub(crate) fn match_words(q: &Q, field: &str, ctx: &ShardCtx<'_>) -> EsResult<(V
             if crate::marks::prefix_apart(fd) {
                 return Ok((out, last));
             }
-            out.extend(last.map(|t| vec![format!("{t}*")]));
+            out.extend(last.map(|t| vec![format!("{STARTS}{t}")]));
         }
         _ => {}
     }
@@ -8590,7 +9068,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         }
         Q::ConstantScore { filter, .. } => highlight_terms(filter, field, ctx, out)?,
         Q::Nested(n) => highlight_terms(&n.query, field, ctx, out)?,
-        Q::Term { field: f, value, .. } if f == field => {
+        Q::Term { field: f, value, .. } if ctx.same_field(f, field) => {
             let text = value_text(value);
             out.push(match ctx.mapping.get(field) {
                 Some(f) => f.normalize(&text).into_owned(),
@@ -8601,11 +9079,11 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
         | Q::MatchPhrase { field: f, .. }
         | Q::MatchPhrasePrefix { field: f, .. }
         | Q::BoolPrefix { field: f, .. }
-            if f == field && graph_terms(q, ctx, out)? => {}
-        Q::Synonyms { field: f, terms, .. } if f == field => out.extend(terms.iter().cloned()),
+            if ctx.same_field(f, field) && graph_terms(q, ctx, out)? => {}
+        Q::Synonyms { field: f, terms, .. } if ctx.same_field(f, field) => out.extend(terms.iter().cloned()),
         Q::MultiPhrase {
             field: f, positions, ..
-        } if f == field => {
+        } if ctx.same_field(f, field) => {
             // every phrase it stands for, as long as they are few
             let mut phrases: Vec<String> = vec![String::new()];
             for (i, (terms, _)) in positions.iter().enumerate() {
@@ -8627,7 +9105,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             }
             out.extend(phrases);
         }
-        Q::Match { field: f, .. } if f == field => {
+        Q::Match { field: f, .. } if ctx.same_field(f, field) => {
             out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());
         }
         Q::MatchPhrase {
@@ -8635,7 +9113,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             query,
             analyzer,
             ..
-        } if f == field => {
+        } if ctx.same_field(f, field) => {
             if let Some(fd) = ctx.mapping.get(f) {
                 // a phrase is highlighted as a single fragment (weight matches mode in ES); phrase terms are separated by \u{1}
                 let ts = ctx.phrase_analyzer(fd, analyzer.as_deref())?.terms(query);
@@ -8652,7 +9130,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             prefix_length,
             more,
             ..
-        } if ctx.multi_match_names(fields, field) => {
+        } if ctx.multi_match_means(fields, field) => {
             // (a field that several patterns name has its terms once)
             let sub = if typ == "bool_prefix" {
                 Q::BoolPrefix {
@@ -8678,12 +9156,12 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             };
             highlight_terms(&sub, field, ctx, out)?;
         }
-        Q::BoolPrefix { field: f, .. } if f == field => {
+        Q::BoolPrefix { field: f, .. } if ctx.same_field(f, field) => {
             out.extend(match_words(q, field, ctx)?.0.into_iter().flatten());
         }
-        Q::Prefix { field: f, value, .. } if f == field => out.push(match ctx.mapping.get(field) {
-            Some(f) => format!("{}*", f.normalize(value)),
-            None => format!("{value}*"),
+        Q::Prefix { field: f, value, .. } if ctx.same_field(f, field) => out.push(match ctx.mapping.get(field) {
+            Some(f) => format!("{STARTS}{}", f.normalize(value)),
+            None => format!("{STARTS}{value}"),
         }),
         Q::QueryString { ast, opts } => highlight_terms(&*ctx.query_string(ast, opts)?, field, ctx, out)?,
         Q::Named { query, .. } | Q::ScriptScore { query, .. } | Q::Tolerant { query, .. } => {
@@ -8701,17 +9179,17 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             query,
             analyzer,
             ..
-        } if f == field => {
+        } if ctx.same_field(f, field) => {
             if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
                 let an = ctx.phrase_analyzer(fd, analyzer.as_deref())?;
                 let mut terms: Vec<String> = an.analyze(query).into_iter().map(|t| t.term).collect();
                 if let Some(last) = terms.last_mut() {
-                    last.push('*');
+                    last.insert(0, STARTS);
                 }
                 out.extend(terms);
             }
         }
-        Q::MultiTerm { field: f, matcher, .. } if f == field => {
+        Q::MultiTerm { field: f, matcher, .. } if ctx.same_field(f, field) => {
             // the terms the pattern matches in this shard (bounded: highlighting needs a list, not a set of docs)
             if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
                 for st in &ctx.snap.segs {
@@ -8730,7 +9208,7 @@ pub fn highlight_terms(q: &Q, field: &str, ctx: &ShardCtx<'_>, out: &mut Vec<Str
             max_expansions,
             transpositions,
             ..
-        } if f == field => {
+        } if ctx.same_field(f, field) => {
             if let Some(fd) = ctx.mapping.get(field).filter(|fd| fd.ty.is_text()) {
                 let exp = ctx.fuzzy_expansion(
                     fd,
@@ -8938,14 +9416,6 @@ mod limit_tests {
         let e = err(nest(limits::MAX_NESTED_DEPTH + 1));
         assert_eq!((e.status, e.typ.as_str()), (400, "illegal_argument_exception"));
         assert!(e.reason.contains("[indices.query.bool.max_nested_depth]"));
-    }
-
-    #[test]
-    fn terms_count_is_limited() {
-        let vals = |n: usize| -> Vec<J> { (0..n).map(|i| json!(i)).collect() };
-        assert!(parse(&json!({"terms": {"k": vals(limits::MAX_TERMS_COUNT)}})).is_ok());
-        let e = err(json!({"terms": {"k": vals(limits::MAX_TERMS_COUNT + 1)}}));
-        assert!(e.reason.contains("[index.max_terms_count]"));
     }
 
     fn res(rows: &[u32], scores: Option<Vec<f32>>) -> Res {
