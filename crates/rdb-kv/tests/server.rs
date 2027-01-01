@@ -4398,6 +4398,92 @@ fn a_key_of_another_type_for_a_moment_wakes_nobody() {
     s.stop();
 }
 
+/// A client that is woken by keys of another type alone goes on waiting, also when another client takes them away between
+/// its try and its look at what they are.
+#[test]
+fn keys_of_another_type_alone_wake_nobody() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let blocked = |c: &mut Cli, n: usize| {
+        until("the clients wait", || info(c, "blocked_clients") == n.to_string());
+    };
+    let m = || V::A(vec![b("m"), b("1")]);
+    let zset: (&[&str], V) = (&["ZADD", "good", "1", "m"], V::A(vec![b("good"), V::A(vec![m()])]));
+    let list = |v: V| (&["RPUSH", "good", "m"][..], v);
+    let cases: [(&[&str], (&[&str], V)); 6] = [
+        (&["BZMPOP", "0", "2", "other", "good", "MIN"], zset),
+        (
+            &["BZPOPMIN", "other", "good", "0"],
+            (&["ZADD", "good", "1", "m"], arr(&["good", "m", "1"])),
+        ),
+        (&["BLPOP", "other", "good", "0"], list(arr(&["good", "m"]))),
+        (
+            &["BLMPOP", "0", "2", "other", "good", "LEFT"],
+            list(V::A(vec![b("good"), arr(&["m"])])),
+        ),
+        (&["BLMOVE", "good", "to", "LEFT", "LEFT", "0"], list(b("m"))),
+        (
+            &["XREAD", "BLOCK", "0", "STREAMS", "other", "good", "0", "0"],
+            (
+                &["XADD", "good", "1-1", "f", "v"],
+                V::A(vec![V::A(vec![
+                    b("good"),
+                    V::A(vec![V::A(vec![b("1-1"), arr(&["f", "v"])])]),
+                ])]),
+            ),
+        ),
+    ];
+    for (wait, (write, want)) in cases {
+        let other = if wait[0] == "BLMOVE" { "good" } else { "other" };
+        let mut w = Cli::new(s.addr);
+        w.send(wait);
+        blocked(&mut c, 1);
+        // (a type that none of them waits for, there and gone again in turn)
+        for _ in 0..50 {
+            c.cmd(&["HSET", other, "f", "v"]);
+            c.cmd(&["DEL", other]);
+        }
+        c.cmd(&["HSET", other, "f", "v"]);
+        std::thread::sleep(Duration::from_millis(50));
+        blocked(&mut c, 1);
+        if other == "good" {
+            c.cmd(&["DEL", "good"]);
+        }
+        c.cmd(write);
+        assert_eq!(w.read(), want, "{wait:?}");
+        c.cmd(&["FLUSHALL"]);
+    }
+    // (one waits for lists and takes what the other, who waits for sorted sets, was woken by)
+    let mut z = Cli::new(s.addr);
+    z.send(&["BZMPOP", "0", "2", "l", "good", "MIN"]);
+    let mut l = Cli::new(s.addr);
+    for i in 0..300 {
+        l.send(&["BLPOP", "l", "0"]);
+        blocked(&mut c, 2);
+        c.cmd(&["RPUSH", "l", "x"]);
+        assert_eq!(l.read(), arr(&["l", "x"]), "{i}");
+        blocked(&mut c, 1);
+    }
+    c.cmd(&["ZADD", "good", "1", "m"]);
+    assert_eq!(z.read(), V::A(vec![b("good"), V::A(vec![m()])]));
+    // (the source has another type for a moment, and is a list right after)
+    for i in 0..300 {
+        z.send(&["BLMOVE", "src", "to", "LEFT", "LEFT", "0"]);
+        blocked(&mut c, 1);
+        c.cmd(&["SET", "src", "v"]);
+        c.cmd(&["DEL", "src"]);
+        c.cmd(&["RPUSH", "src", "x"]);
+        assert_eq!(z.read(), b("x"), "{i}");
+    }
+    // (where it goes to is no list: that is for the client)
+    z.send(&["BLMOVE", "src", "str", "LEFT", "LEFT", "0"]);
+    blocked(&mut c, 1);
+    c.cmd(&["SET", "str", "v"]);
+    c.cmd(&["RPUSH", "src", "x"]);
+    assert!(show(&z.read()).starts_with("-WRONGTYPE"));
+    s.stop();
+}
+
 /// A write wakes whoever waits for its key, and costs what that key does, however many others the client names.
 #[test]
 fn a_reader_of_many_keys_looks_at_those_that_were_written() {

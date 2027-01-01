@@ -1767,8 +1767,8 @@ impl Session {
                     .as_ref()
                     .filter(|_| o.reply.is_wrongtype())
                     .and_then(|w| match (&part, &woken) {
-                        (Some(_), Some(k)) => self.of_its_type(k, name),
-                        _ => self.of_its_type(&w.keys, name),
+                        (Some(_), Some(k)) => self.of_its_type(k, &argv, name),
+                        _ => self.of_its_type(&w.keys, &argv, name),
                     });
                 let wrong = of_type.is_some();
                 let moved = waiting.is_some() && matches!(&o.reply, Reply::Err(e) if e.starts_with("TRYAGAIN"));
@@ -1861,8 +1861,9 @@ impl Session {
     }
 
     /// The keys of the type that a blocked client waits for, after one of `keys` had another: that one may be gone again
-    /// by now. None: the error is for the client, as it is about something else.
-    fn of_its_type<K: AsRef<[u8]>>(&self, keys: &[K], name: &str) -> Option<Vec<Arc<[u8]>>> {
+    /// by now, which is why nothing is concluded from what the keys are at this moment: with none left the client waits on.
+    /// None: the error is for the client, as it is about something else.
+    fn of_its_type<K: AsRef<[u8]>>(&self, keys: &[K], argv: &[Bytes], name: &str) -> Option<Vec<Arc<[u8]>>> {
         let want = match name {
             "blmove" | "brpoplpush" | "blpop" | "brpop" | "blmpop" => "list",
             "bzpopmin" | "bzpopmax" | "bzmpop" => "zset",
@@ -1870,16 +1871,23 @@ impl Session {
             // (XREADGROUP gets the error: its group is gone with the stream)
             _ => return None,
         };
-        let is = |k: &[u8]| matches!(self.kv.call(vec![b"TYPE".to_vec(), k.to_vec()]), Reply::Simple(t) if t == want);
+        let type_of = |k: &[u8]| match self.kv.call(vec![b"TYPE".to_vec(), k.to_vec()]) {
+            Reply::Simple(t) => t,
+            _ => String::new(),
+        };
         let good: Vec<Arc<[u8]>> = keys
             .iter()
             .map(AsRef::as_ref)
-            .filter(|k| is(k))
+            .filter(|k| type_of(k) == want)
             .map(Into::into)
             .collect();
-        // (the list it takes from is one: it is the destination that has another type)
+        // (there is something to take, and where it goes to is no list. The source may have been the one of another type a
+        // moment ago: then it is tried again)
         if matches!(name, "blmove" | "brpoplpush") && !good.is_empty() {
-            return None;
+            let to = type_of(&argv[2]);
+            if to != want && to != "none" {
+                return None;
+            }
         }
         Some(good)
     }
