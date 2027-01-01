@@ -14,7 +14,9 @@ pub fn takes(class: &str, name: &str) -> Option<std::ops::RangeInclusive<usize>>
         "nullSafeFilter" | "nullSafeSortNumeric" | "nullSafeSortString" | "not" | "isNull" | "isNotNull" => {
             return n(1)
         }
-        "eq" | "nulleq" | "neq" | "lt" | "lte" | "gt" | "gte" | "and" | "or" | "in" => return n(2),
+        "eq" | "nulleq" | "neq" | "lt" | "lte" | "gt" | "gte" | "and" | "or" | "in" | "nullSafeCastNumeric" => {
+            return n(2)
+        }
         "startsWith" => return n(3),
         "add" | "div" | "mod" | "mul" | "sub" => return n(2),
         "neg" => return n(1),
@@ -94,6 +96,47 @@ pub fn calculated(op: &str, a: &V, b: &V) -> EsResult<V> {
     }))
 }
 
+/// A number as one of the type `to` (`LONG`).
+fn cast_number(v: &V, to: &V) -> EsResult<V> {
+    let Some(x) = as_f64(v) else {
+        return Err(wrong(format!("A number is required; received [{}]", of_java(v))));
+    };
+    let to = to.text()?.to_ascii_lowercase();
+    let out = |of: &str| wrong(format!("[{}] out of [{of}] range", v.text().unwrap_or_default()));
+    let most = match to.as_str() {
+        "double" => return Ok(V::Num(x)),
+        "float" => return Ok(V::Num(f64::from(x as f32))),
+        "unsigned_long" => {
+            return match x.trunc() {
+                n if !(0.0..18446744073709551616.0).contains(&n) || x < 0.0 => Err(out(&to)),
+                n if n < 9223372036854775808.0 => Ok(V::Int(if let V::Int(i) = v { *i } else { n as i64 })),
+                n => Ok(V::Num(n)),
+            }
+        }
+        "long" => i64::MAX,
+        "integer" => i64::from(i32::MAX),
+        "short" => i64::from(i16::MAX),
+        "byte" => i64::from(i8::MAX),
+        _ => {
+            return Err(wrong(format!(
+                "cannot convert from [{}], type [{}] to [{to}]",
+                v.text()?,
+                of_java(v).to_ascii_lowercase()
+            )))
+        }
+    };
+    let n = match v {
+        V::Int(n) => *n,
+        // (a half goes up, as in Java)
+        _ if (-9223372036854775808.0..9223372036854775808.0).contains(&x) => (x + 0.5).floor() as i64,
+        _ => return Err(out("long")),
+    };
+    match (-most - 1..=most).contains(&n) {
+        true => Ok(V::Int(n)),
+        false => Err(wrong(format!("[{n}] out of [{to}] range"))),
+    }
+}
+
 /// The order of two values, if they have one.
 fn ordered(a: &V, b: &V) -> Option<std::cmp::Ordering> {
     match (a, b) {
@@ -122,6 +165,13 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
     match name {
         "nullSafeFilter" => return Ok(V::Bool(truth(&a[0])?.unwrap_or(false))),
         "nullSafeSortNumeric" => return Ok(if null(0) { V::Num(0.0) } else { a[0].clone() }),
+        "nullSafeCastNumeric" => {
+            return if null(0) {
+                Ok(V::Null)
+            } else {
+                cast_number(&a[0], &a[1])
+            }
+        }
         "nullSafeSortString" => return Ok(if null(0) { V::str("") } else { V::str(a[0].text()?) }),
         "isNull" => return Ok(V::Bool(null(0))),
         "isNotNull" => return Ok(V::Bool(!null(0))),
@@ -294,7 +344,11 @@ pub fn call(name: &str, a: &[V]) -> EsResult<V> {
                 _ => V::Num(crate::sql::truncate_to(num(0)?, to)),
             }
         }
-        "asDateTime" => V::Time(date(0)?),
+        "asDateTime" => match &a[0] {
+            // (what an aggregation found)
+            V::Num(ms) => V::Time(Rc::new(Time::of_millis(*ms as i64))),
+            _ => V::Time(date(0)?),
+        },
         "dateTimeExtract" => {
             let field = text(2)?;
             let n = date(0)?.extract(&zoned(1)?.0, &field).ok_or_else(|| {
