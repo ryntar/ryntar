@@ -10028,6 +10028,13 @@ fn close_pit(n: &Node, req: &Request) -> EsResult<Response> {
     ))
 }
 
+/// Closes a point in time of the caller that nobody needs any more, without waiting for it.
+pub(crate) fn drop_pit(n: &Node, id: &str) {
+    if let Ok((shards, _)) = decode_pit(id) {
+        drop(Pinned { node: n, shards });
+    }
+}
+
 /// The position after `last` for the scroll id (`null` — no hit returned yet).
 fn encode_cursor(last: Option<&Cand>) -> J {
     last.and_then(|c| bincode::serialize(&search::Cursor::of(c)).ok())

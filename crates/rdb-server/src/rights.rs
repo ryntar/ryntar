@@ -507,7 +507,7 @@ fn digest(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// Bytes nobody can guess: the keys of the standard hasher come from the system.
-fn random() -> String {
+pub(crate) fn random() -> String {
     let a = RandomState::new().hash_one(1);
     let b = RandomState::new().hash_one(2);
     let id = crate::util::uuid();

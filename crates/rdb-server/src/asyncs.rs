@@ -1,4 +1,5 @@
-//! Searches that a client does not wait for: `_async_search` and `_query/async`.
+//! Searches that a client does not wait for: `_async_search`, `_query/async` and `_sql`; and the rows of a statement
+//! that the next pages are made of.
 //!
 //! Each runs on a thread of its own, as the request without the word `async` would. What it gave is kept in memory, on
 //! the node it runs on, until `keep_alive` is over or it is deleted: it does not survive a restart (Elasticsearch keeps
@@ -21,12 +22,16 @@ const MOST_RUNNING: usize = 256;
 /// `search.max_async_search_response_size` of Elasticsearch: what is longer is not kept.
 const LONGEST: usize = 10 << 20;
 /// `search.async_search` of Elasticsearch: at least this long.
-const DEFAULT_KEEP: Duration = Duration::from_secs(5 * 86_400);
+pub(crate) const DEFAULT_KEEP: Duration = Duration::from_secs(5 * 86_400);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Search,
     Esql,
+    /// the page of a statement, which whoever asks for it writes as wanted
+    Sql,
+    /// rows of a statement, one in a line ([`keep_lines`])
+    Rows,
 }
 
 /// The answer, or the error (a whole error body), its status and when it came.
@@ -139,6 +144,21 @@ fn millis(d: Duration) -> u64 {
 }
 
 impl Job {
+    fn new(kind: Kind, keep: Duration, passes: bool, shaped: Vec<&'static str>) -> Job {
+        let start = now();
+        Job {
+            kind,
+            owner: crate::scope::owner().map(|o| o.to_string()),
+            start,
+            expires: AtomicU64::new(start.saturating_add(millis(keep))),
+            done: Mutex::new(None),
+            told: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            passes: AtomicBool::new(passes),
+            shaped,
+        }
+    }
+
     fn done(&self) -> Option<Arc<Done>> {
         self.done.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
@@ -209,8 +229,10 @@ impl Job {
         if let Some(id) = id {
             head.push_str(&format!("\"id\":\"{id}\","));
         }
-        if self.kind == Kind::Esql {
-            return Ok(self.esql_answer(id, head, done));
+        match self.kind {
+            Kind::Esql => return Ok(self.esql_answer(id, head, done)),
+            Kind::Sql => return Ok(sql_answer(head, done)),
+            Kind::Search | Kind::Rows => {}
         }
         let start = self.start;
         let times = format!("\"start_time_in_millis\":{start},\"expiration_time_in_millis\":{expires}");
@@ -282,6 +304,30 @@ impl Job {
         r.headers.push(("X-Elasticsearch-Async-Is-Running".into(), flag.into()));
         r
     }
+}
+
+/// `{"id", "running", "page"}`, or the error.
+fn sql_answer(mut head: String, done: Option<&Done>) -> Response {
+    let Some(d) = done else {
+        head.push_str("\"running\":true}");
+        return Response::json(200, head.into_bytes());
+    };
+    if let Some(cause) = &d.error {
+        // (told of the search, as by Elasticsearch)
+        let (typ, why) = (
+            cause["type"].as_str().unwrap_or("exception"),
+            cause["reason"].as_str().unwrap_or_default(),
+        );
+        let e = EsError::new(d.status, typ, format!("{typ}: {why}"));
+        let mut v = e.to_json();
+        v["status"] = json!(e.status);
+        return Response::json(d.status, v.to_string().into_bytes());
+    }
+    crate::memgov::made(d.text.len(), "<sql>");
+    head.push_str("\"running\":false,\"page\":");
+    head.push_str(&d.text);
+    head.push('}');
+    Response::json(200, head.into_bytes())
 }
 
 /// Forgets what is kept for longer than it was asked for, and stops what still runs then.
@@ -415,6 +461,13 @@ pub(crate) fn esql(srv: &Server, req: &Request) -> EsResult<Response> {
     )
 }
 
+/// `POST /_sql` of a client that waits for so long, and lets the page be kept for so long. What comes is for
+/// [`crate::sql`], which writes it in the form that is wanted.
+pub(crate) fn sql(srv: &Server, req: &Request, wait: Duration, keep: Duration, keep_done: bool) -> EsResult<Response> {
+    let asked = Asked { wait, keep, keep_done };
+    start(srv, Kind::Sql, req.clone(), asked, None)
+}
+
 /// Whether the search has begun: what is wrong with the request itself is told as by `_search`.
 fn while_running(e: &EsError) -> bool {
     e.status >= 429
@@ -424,25 +477,56 @@ fn while_running(e: &EsError) -> bool {
         )
 }
 
+/// Gives a search its place among those that are kept, if there is one: under the id.
+fn admit(srv: &Server, job: &Arc<Job>) -> EsResult<String> {
+    let own = format!("{}:{}", crate::util::uuid(), srv.node_name_of_ids());
+    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
+    let mut all = jobs();
+    /// The most that are kept at once, however small they are: each that ends looks at all of them.
+    const MOST: usize = 20_000;
+    if all.len() >= MOST {
+        return Err(EsError::new(
+            429,
+            "circuit_breaking_exception",
+            format!(
+                "[async_search] {MOST} searches are kept on this node, no more may be: delete those that are not \
+                 needed, or keep them for a shorter time"
+            ),
+        ));
+    }
+    let (kept, most) = (kept_by(&all), most_kept());
+    if kept > most {
+        return Err(EsError::new(
+            429,
+            "circuit_breaking_exception",
+            format!(
+                "[async_search] the answers kept on this node take [{kept}] bytes, more than the limit of [{most}]: \
+                 delete those that are not needed, or keep them for a shorter time"
+            ),
+        ));
+    }
+    // (nor all the threads)
+    let mine = |j: &&Arc<Job>| job.owner.is_some() && j.owner == job.owner && j.done().is_none();
+    if all.values().filter(mine).count() >= MOST_RUNNING / 4 * 3 {
+        return Err(EsError::new(
+            429,
+            "es_rejected_execution_exception",
+            format!(
+                "rejected execution of an async search: {} of this user are running",
+                MOST_RUNNING / 4 * 3
+            ),
+        ));
+    }
+    all.insert(id.clone(), job.clone());
+    Ok(id)
+}
+
 fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<String>) -> EsResult<Response> {
     expire();
     let Some(srv) = srv.shared() else {
         return Err(EsError::new(500, "exception", "the server has not started"));
     };
-    let start = now();
-    let job = Arc::new(Job {
-        kind,
-        owner: crate::scope::owner().map(|o| o.to_string()),
-        start,
-        expires: AtomicU64::new(start.saturating_add(millis(asked.keep))),
-        done: Mutex::new(None),
-        told: Condvar::new(),
-        cancelled: AtomicBool::new(false),
-        passes: AtomicBool::new(!asked.keep_done),
-        shaped: shapes(&req),
-    });
-    let own = format!("{}:{}", crate::util::uuid(), srv.node_name_of_ids());
-    let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(own);
+    let job = Arc::new(Job::new(kind, asked.keep, !asked.keep_done, shapes(&req)));
     let Some(running) = Running::begin() else {
         return Err(EsError::new(
             429,
@@ -450,45 +534,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<St
             format!("rejected execution of an async search: {MOST_RUNNING} are running"),
         ));
     };
-    {
-        let mut all = jobs();
-        /// The most that are kept at once, however small they are: each that ends looks at all of them.
-        const MOST: usize = 20_000;
-        if all.len() >= MOST {
-            return Err(EsError::new(
-                429,
-                "circuit_breaking_exception",
-                format!(
-                    "[async_search] {MOST} searches are kept on this node, no more may be: delete those that are not \
-                     needed, or keep them for a shorter time"
-                ),
-            ));
-        }
-        let (kept, most) = (kept_by(&all), most_kept());
-        if kept > most {
-            return Err(EsError::new(
-                429,
-                "circuit_breaking_exception",
-                format!(
-                    "[async_search] the answers kept on this node take [{kept}] bytes, more than the limit of [{most}]: \
-                     delete those that are not needed, or keep them for a shorter time"
-                ),
-            ));
-        }
-        // (nor all the threads)
-        let mine = |j: &&Arc<Job>| job.owner.is_some() && j.owner == job.owner && j.done().is_none();
-        if all.values().filter(mine).count() >= MOST_RUNNING / 4 * 3 {
-            return Err(EsError::new(
-                429,
-                "es_rejected_execution_exception",
-                format!(
-                    "rejected execution of an async search: {} of this user are running",
-                    MOST_RUNNING / 4 * 3
-                ),
-            ));
-        }
-        all.insert(id.clone(), job.clone());
-    }
+    let id = admit(&srv, &job)?;
     let caller = crate::scope::current();
     let j = job.clone();
     let run = move || {
@@ -506,7 +552,11 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<St
             // (an error quotes what was sent, more than once: where there is no room for that, the answer says so)
             let _one = crate::rewrite::OneRequest::new();
             crate::memgov::job(|| {
-                let mut done = outcome(kind, &req, srv.route_own(&req));
+                let r = match kind {
+                    Kind::Sql => crate::sql::page_of(&srv, &req),
+                    _ => srv.route_own(&req),
+                };
+                let mut done = outcome(kind, &req, r);
                 // (an answer that only its sender gets has the names as that one wants them)
                 if kind == Kind::Search && done.error.is_none() {
                     done.names = crate::typedkeys::Kept::of(&srv, &req, target.as_deref());
@@ -539,7 +589,7 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<St
         return job.answer(Some(&id), None, None);
     };
     // (a request that is wrong was never a search)
-    if d.error.is_some() && (kind == Kind::Esql || d.at == 0) {
+    if d.error.is_some() && (kind != Kind::Search || d.at == 0) {
         jobs().remove(&id);
         return Ok(Response::json(d.status, d.text.clone().into_bytes()));
     }
@@ -547,7 +597,8 @@ fn start(srv: &Server, kind: Kind, req: Request, asked: Asked, target: Option<St
     if !kept {
         jobs().remove(&id);
     }
-    job.answer(kept.then_some(id.as_str()), Some(&d), None)
+    // (Elasticsearch tells the id of a statement in any case)
+    job.answer((kept || kind == Kind::Sql).then_some(id.as_str()), Some(&d), None)
 }
 
 /// What the answers kept on this node may take together (as the results cache).
@@ -591,7 +642,7 @@ fn outcome(kind: Kind, req: &Request, r: EsResult<Response>) -> Done {
             e.place(&req.body);
             let mut v = e.to_json();
             v["status"] = json!(e.status);
-            let begun = kind == Kind::Esql || while_running(&e);
+            let begun = kind != Kind::Search || while_running(&e);
             Done {
                 status: e.status,
                 text: v.to_string(),
@@ -608,9 +659,85 @@ pub(crate) enum Op {
     Get,
     Status,
     Delete,
+    /// some of the lines
+    Part,
 }
 
-/// `GET|DELETE /_async_search/<id>`, `GET /_async_search/status/<id>` and the same of `_query/async`.
+/// The node that an id names.
+fn node_of(id: &str) -> Option<String> {
+    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id).ok()?;
+    let text = String::from_utf8(text).ok()?;
+    text.split_once(':').map(|t| t.1.to_string())
+}
+
+/// Keeps lines for the one who asks, until nobody has wanted any of them for so long: their id.
+pub(crate) fn keep_lines(srv: &Server, text: String, keep: Duration) -> EsResult<String> {
+    expire();
+    let job = Arc::new(Job::new(Kind::Rows, keep, false, vec![]));
+    let id = admit(srv, &job)?;
+    job.finish(Done {
+        status: 200,
+        text,
+        error: None,
+        at: now(),
+        names: None,
+    });
+    match job.done().filter(|d| d.error.is_some()) {
+        Some(d) => {
+            jobs().remove(&id);
+            let why = d.error.as_ref().and_then(|e| e["reason"].as_str()).unwrap_or_default();
+            Err(EsError::new(d.status, "circuit_breaking_exception", why))
+        }
+        None => Ok(id),
+    }
+}
+
+/// `n` of the lines kept under an id, from the byte `at` on, and where those after them begin, if there are any. They are
+/// kept for so long from now on.
+pub(crate) fn lines(
+    srv: &Server,
+    id: &str,
+    (at, n): (usize, usize),
+    keep: Duration,
+) -> EsResult<(String, Option<usize>)> {
+    let mut r = of_rows(srv, id, Op::Part, (at, n), keep)?;
+    let next = r["next"].as_u64().map(|n| n as usize);
+    match r["lines"].take() {
+        J::String(s) => Ok((s, next)),
+        _ => Err(EsError::new(404, "resource_not_found_exception", id)),
+    }
+}
+
+/// Forgets lines; whether they were there.
+pub(crate) fn drop_lines(srv: &Server, id: &str) -> EsResult<bool> {
+    match of_rows(srv, id, Op::Delete, (0, 0), Duration::ZERO) {
+        Ok(_) => Ok(true),
+        Err(e) if e.status == 404 => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn of_rows(srv: &Server, id: &str, op: Op, part: (usize, usize), keep: Duration) -> EsResult<J> {
+    let missing = || EsError::new(404, "resource_not_found_exception", id);
+    let node = node_of(id).ok_or_else(missing)?;
+    let owner = crate::scope::owner();
+    let owner = owner.as_deref();
+    if node == srv.node_name_of_ids() {
+        let wait = (Duration::ZERO, Some(keep));
+        return act_here(Kind::Rows, op, id, (owner, false), &[], wait, false, part)?.tree();
+    }
+    let n = srv.node.get().ok_or_else(missing)?;
+    let body = json!({
+        "kind": "Rows", "op": format!("{op:?}"), "id": id, "owner": owner, "keep": millis(keep), "part": part
+    });
+    let r = crate::cluster::async_search_of(n, &node, &body, Duration::from_secs(30))?.ok_or_else(missing)?;
+    crate::util::read_back(
+        r["body"].as_str().unwrap_or_default().as_bytes(),
+        "the answer of a node",
+    )
+}
+
+/// `GET|DELETE /_async_search/<id>`, `GET /_async_search/status/<id>` and the same of `_query/async` and `_sql/async`.
 pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> EsResult<Response> {
     let time = |name: &str| req.param(name).map(|v| duration(name, v)).transpose();
     let wait = time("wait_for_completion_timeout")?.unwrap_or(Duration::ZERO);
@@ -630,22 +757,20 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
         sides.iter().all(|r| crate::rights::has_cluster(r, "cancel_task"))
     };
     let any = op == Op::Delete && owner.is_some() && ends();
-    let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(id);
-    let text = text.ok().and_then(|t| String::from_utf8(t).ok());
-    let node = text.as_deref().and_then(|t| t.split_once(':')).map(|t| t.1);
-    let Some(node) = node else {
+    let Some(node) = node_of(id) else {
         return Err(EsError::illegal(format!("invalid id: [{id}]")));
     };
     if node == srv.node_name_of_ids() {
-        return act_here(kind, op, id, (owner, any), &shaped, (wait, keep), typed);
+        return act_here(kind, op, id, (owner, any), &shaped, (wait, keep), typed, (0, 0));
     }
     let Some(n) = srv.node.get() else { return Err(missing()) };
     let wait = wait.min(Duration::from_secs(3600));
     let body = json!({
-        "esql": kind == Kind::Esql, "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
+        // (a node of 1.6 knows the two kinds by `esql`)
+        "esql": kind == Kind::Esql, "kind": format!("{kind:?}"), "op": format!("{op:?}"), "id": id, "owner": owner, "wait": millis(wait),
         "keep": keep.map(millis), "any": any, "shaped": shaped, "typed": typed
     });
-    let r = crate::cluster::async_search_of(n, node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
+    let r = crate::cluster::async_search_of(n, &node, &body, wait + Duration::from_secs(30))?.ok_or_else(missing)?;
     let mut out = Response::json(
         r["status"].as_u64().unwrap_or(500) as u16,
         r["body"].as_str().unwrap_or_default().as_bytes().to_vec(),
@@ -660,8 +785,15 @@ pub(crate) fn act(srv: &Server, req: &Request, kind: Kind, op: Op, id: &str) -> 
 
 /// What another node asks of this one ([`act`]).
 pub(crate) fn act_for(b: &J) -> EsResult<Response> {
-    let kind = if b["esql"] == true { Kind::Esql } else { Kind::Search };
+    let kind = match b["kind"].as_str() {
+        Some("Sql") => Kind::Sql,
+        Some("Rows") => Kind::Rows,
+        _ if b["esql"] == true => Kind::Esql,
+        _ => Kind::Search,
+    };
+    let part = |i: usize| b["part"][i].as_u64().unwrap_or(0) as usize;
     let op = match b["op"].as_str() {
+        Some("Part") => Op::Part,
         Some("Get") => Op::Get,
         Some("Status") => Op::Status,
         _ => Op::Delete,
@@ -681,11 +813,13 @@ pub(crate) fn act_for(b: &J) -> EsResult<Response> {
         (wait, b["keep"].as_u64().map(Duration::from_millis)),
         // (a node of 1.6 does not say)
         b["typed"] == true,
+        (part(0), part(1)),
     )?;
     let body = String::from_utf8(r.body).unwrap_or_default();
     ok(json!({"status": r.status, "body": body, "headers": r.headers}))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn act_here(
     kind: Kind,
     op: Op,
@@ -694,6 +828,7 @@ fn act_here(
     shaped: &[&str],
     (wait, keep): (Duration, Option<Duration>),
     typed: bool,
+    (at, n): (usize, usize),
 ) -> EsResult<Response> {
     expire();
     let missing = || EsError::new(404, "resource_not_found_exception", id);
@@ -715,6 +850,26 @@ fn act_here(
             job.cancelled.store(true, Ordering::Relaxed);
             jobs().remove(id);
             ok(json!({"acknowledged": true}))
+        }
+        Op::Part => {
+            let d = job.done().ok_or_else(missing)?;
+            let text = d.text.get(at..).ok_or_else(missing)?;
+            let ends = memchr::memchr_iter(b'\n', text.as_bytes());
+            let end = ends.take(n).last().map_or(0, |e| e + 1);
+            crate::memgov::made(2 * end, "<sql>");
+            ok(json!({"lines": text[..end], "next": (end < text.len()).then_some(at + end)}))
+        }
+        Op::Status if kind == Kind::Sql => {
+            let d = job.done();
+            let mut out = json!({
+                "id": id, "is_running": d.is_none(), "is_partial": false, "start_time_in_millis": job.start,
+                "expiration_time_in_millis": job.expires.load(Ordering::Relaxed)
+            });
+            if let Some(d) = d {
+                out.as_object_mut().map(|o| o.shift_remove("start_time_in_millis"));
+                out["completion_status"] = d.status.into();
+            }
+            ok(out)
         }
         Op::Status => {
             let d = job.done();

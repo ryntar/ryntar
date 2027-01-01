@@ -561,6 +561,7 @@ const NULL_IS_NOTHING: &[&str] = &[
 const OBJECTS: &[(&str, bool)] = &[
     ("eql/search", false),
     ("sql/query", false),
+    ("indices:data/read/sql/close_cursor", false),
     ("bool", false),
     ("combined_fields", false),
     ("distance_feature", false),
@@ -575,12 +576,20 @@ const OBJECTS: &[(&str, bool)] = &[
     ("script_score", false),
 ];
 
+/// Where the place of an error stands that is about a whole body (`sql/query`): that of a query is told elsewhere.
+fn placed(name: &str) -> &'static str {
+    match name.contains("sql/") {
+        true => "[{pos}] ",
+        false => "",
+    }
+}
+
 /// The error of an option whose value is of a kind it cannot have (`what`: "numeric", "of boolean type").
 pub(crate) fn no_such_kind(name: &str, key: &str, v: &J, what: &str) -> EsError {
     let token = token_name(v);
     let e = match OBJECTS.iter().find(|o| o.0 == name) {
         Some((_, parsing)) => {
-            let why = format!("[{name}] {key} doesn't support values of type: {token}");
+            let why = format!("{}[{name}] {key} doesn't support values of type: {token}", placed(name));
             match parsing {
                 true => EsError::parsing(why),
                 false => EsError::x_content(why),
@@ -599,7 +608,7 @@ pub(crate) fn bad_option(name: &str, key: &str, e: EsError) -> EsError {
     let Some((_, parsing)) = OBJECTS.iter().find(|o| o.0 == name) else {
         return e.at_value(key);
     };
-    let why = format!("[{name}] failed to parse field [{key}]");
+    let why = format!("{}[{name}] failed to parse field [{key}]", placed(name));
     let mut w = match parsing {
         true => EsError::parsing(why),
         false => EsError::x_content(why),

@@ -56,6 +56,7 @@ const PLACES: &[(&str, &str, usize, &str)] = &[
     ("rdb-server/src/embed.rs", "unstoppable(", 1, "code of the program; its requests run on their own"),
     ("rdb-server/src/http.rs", "unstoppable(", 1, "a part of an answer is compressed, in a buffer of its size"),
     ("rdb-server/src/http.rs", "Firm::new(", 1, "the times of an answer"),
+    ("rdb-server/src/sql.rs", "Firm::new(", 1, "a point in time of `_sql` is closed: one entry taken out, or the names of its shards"),
     ("rdb-server/src/kvglue.rs", "unstoppable(", 1, "`refuse::whole`"),
     ("rdb-server/src/kvglue.rs", "accepted(", 1, "`refuse::accepted`"),
     ("rdb-server/src/kvglue.rs", "acknowledged(", 1, "`refuse::stored`"),

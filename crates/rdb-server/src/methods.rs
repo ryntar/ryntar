@@ -98,6 +98,8 @@ const METHODS: &[(&str, &[&str])] = &[
             "_snapshot/_status",
             "_stats",
             "_stats/*",
+            "_sql/async/*",
+            "_sql/async/status/*",
             "_synonyms",
             "_tasks",
             "_tasks/*",
@@ -107,6 +109,7 @@ const METHODS: &[(&str, &[&str])] = &[
         ],
     ),
     ("GET,DELETE", &["_async_search/*", "_query/async/*"]),
+    ("DELETE", &["_sql/async/delete/*"]),
     ("GET,HEAD", &["*/_source/*", "_xpack"]),
     (
         "GET,POST",

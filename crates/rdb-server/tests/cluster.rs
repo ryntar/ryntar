@@ -5037,6 +5037,67 @@ fn a_cluster_answers_a_client_as_one_node_does() {
     }
 }
 
+/// Each page of `_sql` may be asked of another node than the one before, and so may what is kept of a statement.
+#[test]
+fn pages_of_sql_are_read_at_any_node() {
+    let c = Cluster::start("sqlpages");
+    c.call(
+        0,
+        "PUT",
+        "/p",
+        r#"{"settings":{"number_of_shards":5,"number_of_replicas":0},
+            "mappings":{"properties":{"k":{"type":"keyword"},"n":{"type":"long"}}}}"#,
+    );
+    let docs: String = (0..40)
+        .map(|i| {
+            format!(
+                "{{\"index\":{{\"_id\":\"{i}\"}}}}\n{{\"k\":\"k{:02}\",\"n\":{i}}}\n",
+                i % 13
+            )
+        })
+        .collect();
+    assert_eq!(c.call(1, "POST", "/p/_bulk?refresh=true", &docs)["errors"], false);
+    for q in [
+        "SELECT n, k FROM p ORDER BY n DESC",
+        "SELECT k, SUM(n) FROM p GROUP BY k",
+        "SELECT k, SUM(n) s FROM p GROUP BY k ORDER BY s DESC",
+    ] {
+        let whole = c.call(0, "POST", "/_sql", &json!({ "query": q }).to_string())["rows"].clone();
+        let first = json!({"query": q, "fetch_size": 4}).to_string();
+        let (mut v, mut rows, mut node) = (c.call(0, "POST", "/_sql", &first), vec![], 0);
+        loop {
+            rows.extend(v["rows"].as_array().unwrap().iter().cloned());
+            let Some(cursor) = v["cursor"].as_str() else { break };
+            node += 1;
+            v = c.call(node % 3, "POST", "/_sql", &json!({ "cursor": cursor }).to_string());
+        }
+        assert!(node > 2, "{q}");
+        assert_eq!(json!(rows), whole, "{q}");
+        // (a cursor that was closed is there at no node)
+        let v = c.call(1, "POST", "/_sql", &first);
+        let cursor = json!({ "cursor": v["cursor"] }).to_string();
+        assert_eq!(c.call(2, "POST", "/_sql/close", &cursor)["succeeded"], true, "{q}");
+        for n in 0..3 {
+            assert_eq!(c.try_call(n, "POST", "/_sql", &cursor).unwrap().0, 404, "{q}");
+        }
+    }
+    let body = json!({"query": "SELECT n FROM p ORDER BY n", "fetch_size": 3, "keep_on_completion": true,
+        "wait_for_completion_timeout": "20s"});
+    for n in 0..3 {
+        let v = c.call(n, "POST", "/_sql", &body.to_string());
+        let id = v["id"].as_str().unwrap();
+        for other in 0..3 {
+            let got = c.call(other, "GET", &format!("/_sql/async/{id}?format=json"), "");
+            assert_eq!(got["rows"], json!([[0], [1], [2]]), "{got}");
+            let got = c.call(other, "GET", &format!("/_sql/async/status/{id}"), "");
+            assert_eq!(got["completion_status"], 200, "{got}");
+        }
+        c.call((n + 1) % 3, "DELETE", &format!("/_sql/async/delete/{id}"), "");
+        let path = format!("/_sql/async/{id}?format=json");
+        assert_eq!(c.try_call(n, "GET", &path, "").unwrap().0, 404);
+    }
+}
+
 /// ES|QL reads the columns of a shard on the node that has it: the rows are those of the `_source` of every document,
 /// whichever node is asked, also through aliases with a filter or a routing, and no context is left behind.
 #[test]

@@ -288,6 +288,8 @@ mod sortform;
 mod spans;
 mod sparse;
 mod sql;
+#[cfg(test)]
+mod sql_page_tests;
 mod stem;
 mod suggest;
 mod synonyms;

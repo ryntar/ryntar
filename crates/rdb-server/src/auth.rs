@@ -418,7 +418,12 @@ pub fn sign(r: ureq::Request) -> ureq::Request {
 
 /// A mark that `data` was issued by this cluster to the client `name`.
 pub(crate) fn seal(name: &str, data: &str) -> String {
-    let key = get().cluster_secret.as_deref().unwrap_or_default();
+    // (a node of its own needs to know only what it issued itself since it started)
+    static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let key = match get().cluster_secret.as_deref() {
+        Some(k) => k,
+        None => OWN.get_or_init(crate::rights::random),
+    };
     crate::s3::hex(&crate::s3::hmac(
         key.as_bytes(),
         format!("context\0{name}\0{data}").as_bytes(),
@@ -427,7 +432,7 @@ pub(crate) fn seal(name: &str, data: &str) -> String {
 
 /// Whether `mark` is the [`seal`] of `data` for `name`.
 pub(crate) fn sealed(name: &str, data: &str, mark: &str) -> bool {
-    get().cluster_secret.is_some() && ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
+    ct_eq(seal(name, data).as_bytes(), mark.as_bytes())
 }
 
 pub(crate) fn base64_encode(b: &[u8]) -> String {
@@ -570,6 +575,7 @@ fn required_role_of(method: &str, parts: &[&str], endpoint: &str) -> Role {
             "_pit" if parts.len() == 1 => Role::Read,
             "_async_search" if parts.len() == 2 => Role::Read,
             "_query" if parts.len() == 3 && parts[1] == "async" => Role::Read,
+            "_sql" if parts.len() == 4 && parts[1] == "async" && parts[2] == "delete" => Role::Read,
             "_doc" => Role::Write,
             _ => Role::Admin,
         };

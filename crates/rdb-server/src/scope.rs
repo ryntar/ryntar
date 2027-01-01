@@ -205,6 +205,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         ["_ilm", "move", _] => Path(&[(2, One)]),
         // ---- names in the body or in a context
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
+        ["_sql", "async", _] | ["_sql", "async", "status" | "delete", _] => Handler,
         ["_search", "scroll"] | ["_search", "scroll", _] => Handler,
         // (the search of an application is a request of its own, on the indices the application names)
         ["_application", "search_application", _, "_search"] => Handler,
@@ -1978,6 +1979,50 @@ mod tests {
         good(&s, r, "DELETE /_pit", &close);
     }
 
+    /// The pages of `_sql`, those read with a cursor and those kept for later.
+    #[test]
+    fn pages_of_sql_belong_to_who_asked() {
+        let s = Arc::new(seeded());
+        let _ = s.me.set(Arc::downgrade(&s));
+        let (r, other) = (reader(), cred(Credential::new("o", "x", Role::Read)));
+        // (what is ordered by an aggregate keeps its rows, not a point in time)
+        for q in [
+            "SELECT k FROM \"open*\"",
+            "SELECT k, COUNT(*) c FROM \"open*\" GROUP BY k ORDER BY c",
+        ] {
+            let v = good(&s, r, "POST /_sql", &json!({"query": q, "fetch_size": 1}).to_string());
+            let c = v["cursor"].as_str().unwrap();
+            let next = json!({ "cursor": c }).to_string();
+            for who in [other, None] {
+                assert_eq!(call(&s, who, "POST /_sql", &next).0, 404, "{q}");
+                let (st, v) = call(&s, who, "POST /_sql/close", &next);
+                assert!(st == 404 || v["succeeded"] == false, "{q}: {st} {v}");
+            }
+            good(&s, r, "POST /_sql", &next);
+        }
+        let body = json!({"query": "SELECT k FROM \"open*\"", "fetch_size": 1, "keep_on_completion": true,
+            "wait_for_completion_timeout": "10s"});
+        let v = good(&s, r, "POST /_sql", &body.to_string());
+        let id = v["id"].as_str().unwrap();
+        for who in [other, None] {
+            for line in [
+                format!("GET /_sql/async/{id}?format=json"),
+                format!("GET /_sql/async/status/{id}"),
+                format!("DELETE /_sql/async/delete/{id}"),
+            ] {
+                assert_eq!(call(&s, who, &line, "").0, 404, "{line}");
+            }
+        }
+        good(&s, r, &format!("DELETE /_sql/async/delete/{id}"), "");
+        // (what one may not read is not there)
+        let q = r#"{"query":"SELECT k FROM secret"}"#;
+        for line in ["POST /_sql", "POST /_sql/translate"] {
+            let (st, v) = call(&s, r, line, q);
+            let why = v["error"]["reason"].as_str().unwrap();
+            assert!(st == 400 && why.ends_with("Unknown index [secret]"), "{line}: {v}");
+        }
+    }
+
     /// The routes that need another role than `read` to look (`GET`, `HEAD`) and `admin` for all else.
     const ODD_ROLES: &str = "Read DELETE /_async_search/x
         Write DELETE /_kv/_command
@@ -1986,6 +2031,9 @@ mod tests {
         Read DELETE /_query/async/x
         Read DELETE /_search/scroll
         Read DELETE /_search/scroll/x
+        Read DELETE /_sql/async/delete/x
+        Read POST /_sql/close
+        Read POST /_sql/translate
         Write DELETE /x/_doc/x
         Write GET /_flush
         Admin GET /_cache/clear

@@ -895,7 +895,7 @@ fn ends_with_its_client(req: &Request) -> bool {
             // (closing one is no search)
             req.method != "DELETE"
         }
-        ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] => true,
+        ["_count" | "_query" | "_sql" | "_knn_search" | "_terms_enum" | "_field_caps"] | ["_sql", "translate"] => true,
         // (these change nothing either, and may take long)
         ["_mget"] => true,
         [name, ..] if matches!(*name, "_termvectors" | "_explain" | "_validate") => true,
@@ -2523,8 +2523,17 @@ impl Server {
             (_, ["_query", "view"]) => crate::esql::view::route(self, req, None),
             (_, ["_query", "view", name]) => crate::esql::view::route(self, req, Some(name)),
             ("POST" | "GET", ["_query"]) => crate::esql::handle(self, req).map_err(EsError::closed_is_a_block),
-            ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, &body_json(req)?, req),
-            (_, ["_sql", other]) => Err(EsError::unsupported(format!("_sql/{other}"))),
+            ("POST" | "GET", ["_sql"]) => crate::sql::handle(self, req),
+            ("POST" | "GET", ["_sql", "translate"]) => crate::sql::translated(self, req),
+            ("POST", ["_sql", "close"]) => crate::sql::close(self, req),
+            ("GET", ["_sql", "async", "status", id]) => {
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Sql, crate::asyncs::Op::Status, id)
+            }
+            ("GET", ["_sql", "async", id]) => crate::sql::async_page(self, req, id),
+            ("DELETE", ["_sql", "async", "delete", id]) => {
+                crate::asyncs::act(self, req, crate::asyncs::Kind::Sql, crate::asyncs::Op::Delete, id)
+            }
+            (_, ["_sql", _, ..]) => Ok(crate::methods::no_handler(req)),
             ("PUT", ["_ilm", "policy", name]) => ok(crate::ilm::put(self, name, &req.body)?),
             ("GET", ["_ilm", "policy"]) => ok(crate::ilm::get(self, None)?),
             ("GET", ["_ilm", "policy", names]) => ok(crate::ilm::get(self, Some(names))?),
@@ -6537,6 +6546,23 @@ impl Server {
             .collect();
         all.dedup_by(|a, b| Arc::ptr_eq(a, b));
         Ok(all)
+    }
+
+    /// Closes a point in time of the caller that nobody needs any more. (What ends a request may do this, too.)
+    pub(crate) fn drop_pit(&self, id: &str) {
+        if let Some(n) = self.node.get() {
+            return crate::cluster::drop_pit(n, id);
+        }
+        let _gone = {
+            let mut pits = self.pits.lock().unwrap_or_else(|p| p.into_inner());
+            let own = pits.get(id).is_some_and(|p| p.owner == crate::scope::owner());
+            own.then(|| pits.remove(id)).flatten()
+        };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_pits(&self) -> usize {
+        self.pits.lock().unwrap().len()
     }
 
     fn close_pit(&self, req: &Request) -> EsResult<Response> {
