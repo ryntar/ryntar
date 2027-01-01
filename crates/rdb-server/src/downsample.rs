@@ -1244,13 +1244,53 @@ pub(crate) fn finish(told: Option<Told>) -> EsResult<()> {
     }
 }
 
+/// Under this key the rollovers of an index say which one takes its place (the others are names, which have no blank).
+const REPLACED: &str = "replaced by";
+
+/// Deletes the index that `i` took the place of, if the server ended before it was. (One that is there although a client
+/// put `i` in its place stays.)
+pub(crate) fn finish_swap(srv: &Server, i: &Index) -> EsResult<()> {
+    use crate::datastream::{stream_of, ROLLOVERS};
+    let s = i
+        .settings
+        .read()
+        .map(|s| Settings::clone(&s))
+        .map_err(|_| EsError::illegal("settings"))?;
+    let (Some(name), Some(uuid)) = (
+        flat(&s, "index.downsample.source.name"),
+        flat(&s, "index.downsample.source.uuid"),
+    ) else {
+        return Ok(());
+    };
+    let Some(source) = srv.cat().indices.get(&name).filter(|x| x.uuid == uuid).cloned() else {
+        return Ok(());
+    };
+    let replaced = srv
+        .meta_doc(ROLLOVERS, &name)
+        .is_some_and(|r| r[REPLACED] == i.uuid.as_str());
+    match replaced && stream_of(srv, &name).is_none() {
+        true => crate::index::more_changes(1, || srv.delete_this_index(&source)),
+        false => Ok(()),
+    }
+}
+
 /// `to` takes the place of `i` in the data stream `name`, and `i` goes.
 pub(crate) fn swap_in_stream(srv: &Server, name: &str, i: &Index, to: &Index) -> EsResult<()> {
     use crate::datastream::{get, ROLLOVERS, SECTION};
     // (its age counts from the rollover of the source)
     if let Some(at) = srv.meta_doc(ROLLOVERS, &i.name) {
-        srv.meta_put(ROLLOVERS, &to.name, (*at).clone())?;
+        let mut at = (*at).clone();
+        if let Some(o) = at.as_object_mut() {
+            o.shift_remove(REPLACED);
+        }
+        srv.meta_put(ROLLOVERS, &to.name, at)?;
     }
+    // (what ends between the two steps is ended by `finish_swap`)
+    srv.meta_change(ROLLOVERS, &i.name, |of| {
+        let mut of = of.cloned().unwrap_or_else(|| json!({}));
+        of[REPLACED] = to.uuid.as_str().into();
+        Ok(of)
+    })?;
     for _ in 0..50 {
         let Some(seen) = get(srv, name) else {
             return Err(EsError::index_not_found(name));

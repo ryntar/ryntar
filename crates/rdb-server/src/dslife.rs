@@ -430,6 +430,7 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
         let Some(i) = srv.cat().indices.get(&index).cloned() else {
             continue;
         };
+        done = done.and(crate::downsample::finish_swap(srv, &i));
         // (documents may still come into it)
         let end = i.settings.read().ok().and_then(|s| crate::downsample::end_time(&s));
         if has_policy(&i) || end.is_some_and(|end| now as i64 <= end) {

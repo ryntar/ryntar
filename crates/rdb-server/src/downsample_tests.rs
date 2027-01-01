@@ -392,6 +392,29 @@ fn the_lifecycle_of_a_data_stream_downsamples_its_old_indices() {
     sound(&s, "m", 3, 40);
 }
 
+/// Between the two steps of a swap the source is no part of the stream any more, and still there.
+#[test]
+fn a_source_that_was_replaced_goes_also_after_a_crash() {
+    use crate::datastream::{get, ROLLOVERS, SECTION};
+    let s = Arc::new(crate::oracle::server());
+    let (old, _) = stream(&s, json!({}));
+    let to = "downsample-1h-old";
+    good(&s, "PUT", "/old/_settings", json!({"index.blocks.write": true}));
+    good(&s, "POST", &format!("/old/_downsample/{to}"), json!({"fixed_interval": "1h"}));
+    let seen = get(&s, "m").unwrap();
+    let mut with = J::clone(&seen);
+    with["indices"][0] = json!(to);
+    assert!(s.meta_replace(SECTION, "m", Some(&seen), Some(with)).unwrap());
+    // (a client may have done that, and wants to keep it)
+    crate::dslife::run(&s);
+    assert!(s.cat().indices.contains_key(&old));
+    let uuid = s.cat().indices[to].uuid.clone();
+    s.meta_put(ROLLOVERS, &old, json!({"replaced by": uuid})).unwrap();
+    crate::dslife::run(&s);
+    assert!(!s.cat().indices.contains_key(&old));
+    sound(&s, "m", 3, 40);
+}
+
 /// Answers of Elasticsearch 9.5.7.
 #[test]
 fn rounds_that_make_no_sense_are_refused() {
