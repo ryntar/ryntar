@@ -4407,10 +4407,12 @@ fn keys_of_another_type_alone_wake_nobody() {
     let blocked = |c: &mut Cli, n: usize| {
         until("the clients wait", || info(c, "blocked_clients") == n.to_string());
     };
+    /// What is written, and what the client that waits then gets.
+    type Served<'a> = (&'a [&'a str], V);
     let m = || V::A(vec![b("m"), b("1")]);
-    let zset: (&[&str], V) = (&["ZADD", "good", "1", "m"], V::A(vec![b("good"), V::A(vec![m()])]));
+    let zset: Served = (&["ZADD", "good", "1", "m"], V::A(vec![b("good"), V::A(vec![m()])]));
     let list = |v: V| (&["RPUSH", "good", "m"][..], v);
-    let cases: [(&[&str], (&[&str], V)); 6] = [
+    let cases: [(&[&str], Served); 6] = [
         (&["BZMPOP", "0", "2", "other", "good", "MIN"], zset),
         (
             &["BZPOPMIN", "other", "good", "0"],
