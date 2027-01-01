@@ -113,7 +113,7 @@ fn create_backing(srv: &Server, name: &str, index: &str, with: Option<J>, old: O
     };
     match srv.node.get() {
         Some(n) => crate::cluster::create_index_with(n, index, &body, how),
-        None => srv.keep_index(index, &body, true),
+        None => crate::index::more_changes(2, || srv.keep_index(index, &body, true)),
     }
 }
 
@@ -747,7 +747,7 @@ pub fn create_rolled(srv: &Server, alias: &str, old: &str, new: &str, explicit_w
             // (this node is behind)
             i
         }
-        None => srv.create_index_shared(new, body)?,
+        None => crate::index::more_changes(2, || srv.create_index_shared(new, body))?,
     };
     move_alias(srv, alias, old, new, explicit_write).inspect_err(|_| {
         let _ = srv.delete_this_index(&i);
@@ -1187,7 +1187,7 @@ pub fn parts_of(srv: &Server, expr: &str, what: &str) -> EsResult<J> {
 /// `DELETE _data_stream/<expr>`: the streams and their backing indices.
 /// Deletes the stream `name` with its only index: this very one, not another made with its name since.
 pub(crate) fn delete_with(srv: &Server, name: &str, only: &crate::index::Index) -> EsResult<()> {
-    srv.delete_this_index(only)?;
+    crate::index::more_changes(1, || srv.delete_this_index(only))?;
     let now = all(srv).get(name).cloned();
     if now.as_ref().is_some_and(|ds| indices_of(ds).is_empty()) {
         srv.meta_replace(SECTION, name, now.as_deref(), None)?;
@@ -1203,7 +1203,7 @@ pub fn delete(srv: &Server, expr: &str) -> EsResult<J> {
         list.retain(|i| srv.cat().indices.contains_key(i));
         let list = list.join(",");
         if !list.is_empty() {
-            srv.delete_index_shared(&list)?;
+            crate::index::more_changes(1, || srv.delete_index_shared(&list))?;
         }
         srv.meta_delete(SECTION, &name)?;
     }

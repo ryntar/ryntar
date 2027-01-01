@@ -501,7 +501,8 @@ fn run_action(
                     );
                     return Ok(Outcome::Wait("delete", Some(json!({ "message": why }))));
                 }
-                None => srv.delete_this_index(i),
+                // (and then its state)
+                None => crate::index::more_changes(1, || srv.delete_this_index(i)),
             };
             match gone {
                 Ok(()) => Ok(Outcome::Deleted),
@@ -898,7 +899,8 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
         }
         // states of indices that are gone
         for n in states.keys().filter(|n| !names.contains(*n)) {
-            let _ = srv.meta_delete(STATE, n);
+            // (what there is no memory for now is for the next look)
+            let _ = crate::memgov::job(|| srv.meta_delete(STATE, n));
         }
         checked.retain(|n, _| names.contains(n));
         let uuids: HashSet<String> = srv.cat().indices.values().map(|i| i.uuid.clone()).collect();
@@ -915,7 +917,7 @@ pub fn runner(srv: Arc<Server>, stop: Arc<AtomicBool>) {
                 // (an index may have entered the phase since)
                 let now = || srv.meta(STATE).values().any(|s| s["phase_ref"].as_str() == Some(d));
                 if old && !now() {
-                    let _ = srv.meta_delete(DEFS, d);
+                    let _ = crate::memgov::job(|| srv.meta_delete(DEFS, d));
                 }
             }
         }
@@ -1030,6 +1032,9 @@ pub fn remove(srv: &Server, target: &str) -> EsResult<J> {
     let indices = srv.cat().resolve(target, false)?;
     // (at once: after the first of many changes the request could not be refused any more)
     let own = ["name", "indexing_complete", "rollover_alias"].map(|k| (format!("index.lifecycle.{k}"), J::Null));
+    if srv.node.get().is_none() {
+        crate::memgov::reserve(srv.cat().change_size());
+    }
     srv.update_all_settings_shared(&indices, &own.into_iter().collect())?;
     for i in &indices {
         srv.meta_delete(STATE, &i.name)?;
