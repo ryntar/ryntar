@@ -201,6 +201,26 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 1
 
+  kv:
+    # The store beside a real Redis, reply by reply, and its races for longer than in `test`
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports: ["6390:6379"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.0
+      - run: cargo build --release -p rdb-kv --example kv-server
+      - run: |
+          target/release/examples/kv-server 127.0.0.1:6391 &
+          for i in $(seq 50); do (echo > /dev/tcp/127.0.0.1/6391) 2>/dev/null && break; sleep 0.2; done
+          python3 scripts/kv-diff.py 127.0.0.1:6390 127.0.0.1:6391 crates/rdb-kv/tests/diff/cases.txt
+      - run: cargo test --release -p rdb-kv --test races -- --ignored --skip mixed --test-threads 1
+
   audit:
     # Known advisories of the dependencies
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

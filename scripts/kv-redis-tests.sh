@@ -5,7 +5,7 @@
 #
 # REDIS_SRC: an unpacked source tree of Redis 7.4 (its tests/ are used, nothing is built). KV_BINARY: an
 # x86-64/arm64 Linux build of examples/kv-server. Units default to the data types. Tests that need what kv does
-# not have (DUMP/RESTORE, SORT, bitmaps, DEBUG, replication...) are skipped by name, listed with the reasons in
+# not have (MIGRATE, MONITOR, ACL, DEBUG, values dumped by a Redis...) are skipped by name, listed with the reasons in
 # crates/rdb-kv/tests/redis-suite/skip.txt; when a unit stops on such a command, add the test there
 # with the reason and run the unit again.
 set -e

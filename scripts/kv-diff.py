@@ -3,13 +3,18 @@
 
     kv-diff.py REDIS_HOST:PORT RYNTAR_HOST:PORT [CASES_FILE]
 
-Each case is one line of space-separated arguments (`\\x..` escapes allowed); a blank line starts a fresh
+Each case is one line of space-separated arguments (`\\x..` escapes allowed, a word in "..." may have spaces
+and may be empty); a blank line starts a fresh
 keyspace (FLUSHALL on both); `#` begins a comment; a line starting with `~` compares the reply as a set of
 lines (for orders Redis does not define: SPOP, SRANDMEMBER, RANDOMKEY...), with `!` only the reply type.
 Exit status 1 when a reply differs.
 """
+import re
 import socket
 import sys
+
+# a word, or one in quotes
+WORD = re.compile(r'(?<!\S)"((?:[^"\\]|\\.)*)"(?!\S)|\S+')
 
 
 def enc(args):
@@ -65,9 +70,8 @@ class Conn:
 
 def parse(line):
     out = []
-    for w in line.split(" "):
-        if w == "":
-            continue
+    for m in WORD.finditer(line):
+        w = m.group(1) if m.group(1) is not None else m.group(0)
         out.append(w.encode().decode("unicode_escape").encode("latin-1"))
     return out
 
