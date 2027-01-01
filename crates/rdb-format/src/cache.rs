@@ -363,7 +363,7 @@ mod tests {
     fn clock_keeps_hot_entries() {
         let cache = BlockCache::unbounded(16 * 10_000);
         // not all keys are guaranteed to land in one shard, so we check statistically
-        for round in 0..50u32 {
+        for round in 0..if cfg!(miri) { 5 } else { 50u32 } {
             for i in 0..200u32 {
                 cache.insert(key(round * 1000 + i), Arc::new(0u8), 500);
                 cache.get(&key(7)); // hot key

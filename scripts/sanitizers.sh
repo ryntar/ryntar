@@ -1,6 +1,6 @@
 #!/bin/bash
 # Sanitizers and miri (requires nightly: rustup toolchain install nightly --component miri,rust-src).
-# Usage: scripts/sanitizers.sh [miri|asan|tsan|all]   (logs go to $SAN_LOG_DIR, default target/san-logs)
+# Usage: scripts/sanitizers.sh [miri|miri-codec|miri-common|miri-format|asan|tsan|all]   (logs go to $SAN_LOG_DIR, default target/san-logs)
 # Exit status: 0 only if every step built and passed; non-zero if any step failed (CI relies on it).
 set -u
 cd "$(dirname "$0")/.."
@@ -31,11 +31,16 @@ run() { # name, command...
   fi
   grep -E "^test result" "$LOG/$name.log" | awk '{p+=$4; f+=$6} END {print "   passed:", p+0, "failed:", f+0}'
 }
-if [ "$WHAT" = miri ] || [ "$WHAT" = all ]; then
-  # miri does not run external functions (zstd, sysctl, mmap, flock), so such tests are skipped.
-  # miri: all unsafe code reachable by the interpreter (codecs, bitmaps, memory accounting, logger, cache, expressions)
+wants() { [ "$2" = "$1" ] || [ "$2" = all ]; }
+# miri does not run external functions (zstd, sysctl, mmap, flock), so such tests are skipped.
+# miri: all unsafe code reachable by the interpreter (codecs, bitmaps, memory accounting, logger, cache, expressions)
+if wants miri "$WHAT" || [ "$WHAT" = miri-codec ]; then
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-codec cargo "+$NIGHTLY" miri test -p rdb-codec --lib -- --skip presence_modes_and_sizes --skip alp_is_compact --skip accuracy --skip compress::tests
+fi
+if wants miri "$WHAT" || [ "$WHAT" = miri-common ]; then
   MIRIFLAGS="-Zmiri-disable-isolation" run miri-common cargo "+$NIGHTLY" miri test -p rdb-common --lib -- --skip concurrent_never_exceeds --skip config:: --skip sysinfo::
+fi
+if wants miri "$WHAT" || [ "$WHAT" = miri-format ]; then
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=2 run miri-format cargo "+$NIGHTLY" miri test -p rdb-format --lib -- --skip all_backends --skip concurrent
 fi
 if [ "$WHAT" = asan ] || [ "$WHAT" = all ]; then
@@ -45,8 +50,8 @@ if [ "$WHAT" = tsan ] || [ "$WHAT" = all ]; then
   RUSTFLAGS="-Zsanitizer=thread" CARGO_TARGET_DIR=target/tsan run tsan cargo "+$NIGHTLY" test -Zbuild-std --target "$HOST" -p rdb-common -p rdb-format -p rdb-engine -p rdb-kv --lib --tests --no-fail-fast
 fi
 case "$WHAT" in
-  miri | asan | tsan | all) ;;
-  *) echo "unknown mode: $WHAT (expected miri|asan|tsan|all)" >&2; exit 2 ;;
+  miri | miri-codec | miri-common | miri-format | asan | tsan | all) ;;
+  *) echo "unknown mode: $WHAT (expected miri|miri-codec|miri-common|miri-format|asan|tsan|all)" >&2; exit 2 ;;
 esac
 if [ "$FAILED" -gt 0 ]; then
   echo "== $FAILED step(s) FAILED"

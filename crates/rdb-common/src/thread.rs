@@ -406,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a stack of Miri has no addresses that go down")]
     fn the_stack_left_is_known() {
         #[inline(never)]
         fn down(n: usize) -> usize {

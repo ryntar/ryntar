@@ -45,6 +45,9 @@ mod tests {
         assert_eq!(hash_u64(1), 0x25b7_75fa_eca8_f520);
         assert_ne!(hash_bytes(b"a"), hash_bytes(b"b"));
         assert_ne!(hash_bytes(b"abcdefgh"), hash_bytes(b"abcdefgh\0"));
+        if cfg!(miri) {
+            return;
+        }
         let mut buckets = [0u32; 16];
         for i in 0..16000u32 {
             buckets[(hash_bytes(format!("k{i}").as_bytes()) % 16) as usize] += 1;

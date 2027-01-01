@@ -1044,6 +1044,7 @@ mod tests {
 
     /// A page of a mapped file that the disk does not give is zeros and a mark, not the end of the process.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn a_page_that_cannot_be_read_is_reported() {
         let d = tmp("bus");
         let page = 1 << 16;
@@ -1100,6 +1101,7 @@ mod tests {
 
     /// A new directory is there with its entry, or not at all.
     #[test]
+    #[cfg_attr(miri, ignore = "Miri syncs no directories")]
     fn new_directories_are_made_for_every_kind_of_write() {
         let d = tmp("dirs");
         let fs = LocalFs::new(&d).unwrap();
@@ -1144,6 +1146,7 @@ mod tests {
 
     /// A scratch file of a durable local storage reads back as written (it is only not fsynced).
     #[test]
+    #[cfg_attr(miri, ignore = "Miri syncs no directories")]
     fn scratch_files_read_back() {
         let d = tmp("scratch");
         let fs = LocalFs::new(&d).unwrap();
@@ -1161,6 +1164,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_equals_read_all() {
         let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
         let mem = MemStorage::new();
@@ -1186,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_survives_rename_and_delete() {
         let d = tmp("map-survive");
         let fs = LocalFs::with_options(&d, false, false).unwrap();
@@ -1207,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri maps no files")]
     fn map_is_shared_per_path() {
         let d = tmp("map-shared");
         let fs = LocalFs::with_options(&d, false, false).unwrap();

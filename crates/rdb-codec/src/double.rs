@@ -423,14 +423,16 @@ mod tests {
 
     #[test]
     fn auto_picks_expected() {
-        let decimals: Vec<f64> = (0..4000u64)
+        // (Miri is a thousand times as slow)
+        let n = if cfg!(miri) { 300 } else { 4000 };
+        let decimals: Vec<f64> = (0..n)
             .map(|i| (rdb_common::hash::hash_u64(i) % 1_000_000) as f64 / 100.0)
             .collect();
         assert_eq!(rt(&decimals, F64Scheme::Auto), T_ALP);
         let consts = vec![3.25; 1000];
         let t = rt(&consts, F64Scheme::Auto);
         assert!(t == T_ALP || t == T_INTBITS);
-        let noise: Vec<f64> = (0..4000u64)
+        let noise: Vec<f64> = (0..n)
             .map(|i| f64::from_bits(rdb_common::hash::hash_u64(i) >> 2))
             .collect();
         let t = rt(&noise, F64Scheme::Auto);
@@ -459,7 +461,7 @@ mod tests {
         let mut mixed = decimals.clone();
         mixed[7] = f64::NAN;
         mixed[100] = 1.0 / 3.0;
-        mixed[3999] = -0.0;
+        mixed[n as usize - 1] = -0.0;
         assert_eq!(rt(&mixed, F64Scheme::Auto), T_ALP);
     }
 

@@ -1452,10 +1452,20 @@ mod access_tests {
     fn point_access_validity_and_decodes_on_every_codec_and_presence() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);
         let mut seen = BTreeSet::new();
-        for rows in [8192usize, 1000, 65, 64, 1] {
+        // (Miri is a thousand times as slow: it takes hours for the long ones, and sees one in eleven of the others)
+        let mut nth = 0;
+        let mut left_out = || {
+            nth += 1;
+            cfg!(miri) && nth % 11 != 1
+        };
+        let all: &[usize] = if cfg!(miri) { &[65, 1] } else { &[8192, 1000, 65, 64, 1] };
+        for &rows in all {
             for valid in presences(rows, &mut rng) {
                 for (d, vals) in int_data(rows, &mut rng).iter().enumerate() {
                     for s in [IntScheme::Auto, IntScheme::For, IntScheme::Delta, IntScheme::Rle] {
+                        if left_out() {
+                            continue;
+                        }
                         let stored = build(vals, None, &valid, s, F64Scheme::Auto);
                         let what = format!("i64 rows {rows} data {d} {s:?}");
                         seen.insert(check(&stored, Kind::I64, &valid, &what));
@@ -1470,12 +1480,18 @@ mod access_tests {
                         F64Scheme::Raw,
                         F64Scheme::IntBits,
                     ] {
+                        if left_out() {
+                            continue;
+                        }
                         let stored = build(&[], Some(vals), &valid, IntScheme::Auto, s);
                         let what = format!("f64 rows {rows} data {d} {s:?}");
                         seen.insert(check(&stored, Kind::F64, &valid, &what));
                     }
                 }
             }
+        }
+        if cfg!(miri) {
+            return;
         }
         let want = [
             "all/const",

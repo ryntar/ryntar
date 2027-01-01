@@ -7129,7 +7129,8 @@ impl Index {
             }
             buffered.retain(|_, id| !id.is_empty());
         }
-        let mut last: HashMap<&str, (u64, (u64, u32))> = HashMap::new();
+        // (what grows takes its room twice: here and in `commit_merge` all has its size from the start, as it is asked for)
+        let mut last: HashMap<&str, (u64, (u64, u32))> = HashMap::with_capacity(buffered.len());
         if !buffered.is_empty() {
             let at: HashMap<u64, &SegState> = segs.iter().map(|s| (s.seg.id, s)).collect();
             for d in &w.pending_deletes {
@@ -7154,12 +7155,16 @@ impl Index {
             }
         }
         let stay: std::collections::HashSet<(u64, u32)> = last.into_values().map(|x| x.1).collect();
-        let (kept, deletes): (Vec<(u64, u32)>, Vec<(u64, u32)>) =
-            w.pending_deletes.iter().copied().partition(|d| stay.contains(d));
+        let mut kept = Vec::with_capacity(stay.len());
         // deletes in published segments
         let mut by_seg: HashMap<u64, Vec<u32>> = HashMap::new();
-        for (s, r) in deletes.into_iter().map(now) {
-            by_seg.entry(s).or_default().push(r);
+        for d in &w.pending_deletes {
+            if stay.contains(d) {
+                kept.push(*d);
+            } else {
+                let (s, r) = now(*d);
+                by_seg.entry(s).or_default().push(r);
+            }
         }
         for st in &mut segs {
             if let Some(rows) = by_seg.get(&st.seg.id) {
@@ -8422,10 +8427,10 @@ impl Index {
         let merged = merged.map(Arc::new);
         let mut deletes = RoaringBitmap::new();
         // (where rows went that are queued to be deleted)
-        let mut moved: HashMap<(u64, u32), u32> = HashMap::new();
+        let mut moved: HashMap<(u64, u32), u32> = HashMap::with_capacity(w.pending_deletes.len());
         if let Some(seg) = &merged {
             // rows deleted in the sources after the merge read them, published or not, by (segment, row)
-            let mut gone: Vec<(&SegState, u32, bool)> = Vec::new();
+            let mut gone: Vec<(&SegState, u32, bool)> = Vec::with_capacity(rows);
             for s in sources {
                 if let Some(now) = current(s).and_then(|c| c.deletes.as_deref()) {
                     let newly = match s.deletes.as_deref() {
