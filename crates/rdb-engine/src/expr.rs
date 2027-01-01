@@ -501,7 +501,6 @@ impl CompiledExpr {
     pub fn max_live(&self) -> usize {
         self.max_live
     }
-    /// Memory estimate of the evaluator for a block of `rows` rows.
     /// [`Self::compile`], with the columns checked against the schema: one that is not there is not a column of nulls.
     pub fn compile_for(e: &Expr, schema: &crate::schema::TableSchema) -> Result<CompiledExpr> {
         let c = Self::compile(e)?;
@@ -512,6 +511,7 @@ impl CompiledExpr {
         }
         Ok(c)
     }
+    /// Memory estimate of the evaluator for a block of `rows` rows.
     pub fn memory_estimate(&self, rows: usize) -> usize {
         (self.max_live + 2) * (rows * 8 + rows / 4 + 64)
     }

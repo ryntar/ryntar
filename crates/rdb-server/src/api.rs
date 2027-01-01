@@ -5048,9 +5048,16 @@ impl Server {
                     continue;
                 };
                 let requested = named(i);
+                // (the routing of the request, not that of an alias)
+                let own = own_routings.binary_search_by_key(&i, |(at, _)| *at).ok();
+                let given = match self.cat().aliases.contains_key(idx) {
+                    true => own.map(|at| own_routings[at].1.clone()),
+                    false => routings[i].clone(),
+                };
+                let of = given.as_deref();
                 if action == "update" {
                     let (new, id) = (&mut slow, id.as_deref());
-                    let done = crate::bulkline::update_through_pipelines(new, self, requested, idx, id, source);
+                    let done = crate::bulkline::update_through_pipelines(new, self, requested, idx, id, of, source);
                     let done = done.and_then(|new| {
                         new.map(|new| press.longer(source.len(), new.len()).map(|()| new))
                             .transpose()
@@ -5073,13 +5080,6 @@ impl Server {
                     }
                     continue;
                 }
-                // (the routing of the request, not that of an alias)
-                let own = own_routings.binary_search_by_key(&i, |(at, _)| *at).ok();
-                let given = match self.cat().aliases.contains_key(idx) {
-                    true => own.map(|at| own_routings[at].1.clone()),
-                    false => routings[i].clone(),
-                };
-                let of = given.as_deref();
                 let done = crate::ingest::apply_within(&mut slow, self, requested, idx, id.as_deref(), of, source);
                 ran |= !matches!(done, Ok(crate::ingest::Ingested::Unchanged));
                 let error = match done {
@@ -5722,8 +5722,16 @@ impl Server {
         let retry = util::retries(req.param("retry_on_conflict").map(J::from).as_ref())?;
         let mut text = update_text(req, cas, retry)?;
         self.check_required(idx, Self::required(req, &J::Null))?;
-        if crate::ingest::any_index_pipeline(self) {
-            let new = crate::bulkline::update_through_pipelines(&mut 0, self, None, idx, Some(id), &text)?;
+        if crate::ingest::has_pipeline(self, idx) {
+            let new = crate::bulkline::update_through_pipelines(
+                &mut 0,
+                self,
+                None,
+                idx,
+                Some(id),
+                req.param("routing"),
+                &text,
+            )?;
             text = new.unwrap_or(text);
         }
         let mut body = guarded_reading(|| crate::updates::read(&text))?;

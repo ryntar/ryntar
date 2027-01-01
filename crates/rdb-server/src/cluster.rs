@@ -8048,7 +8048,15 @@ fn parse_bulk(
         if action == "update" && (requested.is_some() || of_index()) {
             let t = Instant::now();
             let (server, id) = (&n.server, id.as_deref());
-            let done = crate::bulkline::update_through_pipelines(&mut slow, server, requested, &idx, id, &src);
+            let done = crate::bulkline::update_through_pipelines(
+                &mut slow,
+                server,
+                requested,
+                &idx,
+                id,
+                given.as_deref(),
+                &src,
+            );
             let done = done.and_then(|new| {
                 new.map(|new| press.longer(src.len(), new.len()).map(|()| new))
                     .transpose()
@@ -8449,8 +8457,16 @@ fn single_update(n: &Node, req: &Request, idx: &str, id: &str) -> EsResult<Respo
     let mut body = crate::api::update_text(req, cas, retry)?;
     n.server
         .check_required(idx, crate::api::Server::required(req, &J::Null))?;
-    if crate::ingest::any_index_pipeline(&n.server) {
-        let new = crate::bulkline::update_through_pipelines(&mut 0, &n.server, None, idx, Some(id), &body)?;
+    if crate::ingest::has_pipeline(&n.server, idx) {
+        let new = crate::bulkline::update_through_pipelines(
+            &mut 0,
+            &n.server,
+            None,
+            idx,
+            Some(id),
+            req.param("routing"),
+            &body,
+        )?;
         body = new.unwrap_or(body);
     }
     let index = write_index(n, idx, false, None).map_err(EsError::closed_is_a_block)?;

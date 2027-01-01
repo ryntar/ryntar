@@ -972,7 +972,8 @@ fn size_in_bytes(s: &str) -> EsResult<J> {
         Ok(n) => i128::from(n) * one,
         Err(_) if power == 0 => return Err(no_number()),
         Err(_) => {
-            let x: f64 = n.parse().map_err(|_| no_number())?;
+            // (`nan` and `inf` are numbers for Rust alone)
+            let x: f64 = n.parse().ok().filter(|_| !n.contains('n')).ok_or_else(no_number)?;
             let plain = n.trim_start_matches('+').split_once('.');
             match plain.filter(|(a, b)| [a, b].iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))) {
                 _ if x < 0.0 => return Err(wrong("", "", None)),
@@ -2679,7 +2680,6 @@ pub(crate) fn network_internal(networks: &[Internal], ip: &str) -> EsResult<bool
     Ok(false)
 }
 
-/// Java's class name of a JSON value, as Jackson maps it.
 /// The text that a field has to have.
 fn text_in<'a>(field: &str, v: &'a J) -> EsResult<&'a str> {
     v.as_str().ok_or_else(|| {
@@ -2690,6 +2690,7 @@ fn text_in<'a>(field: &str, v: &'a J) -> EsResult<&'a str> {
     })
 }
 
+/// Java's class name of a JSON value, as Jackson maps it.
 fn java_type(v: &J) -> &'static str {
     match v {
         J::Bool(_) => "java.lang.Boolean",

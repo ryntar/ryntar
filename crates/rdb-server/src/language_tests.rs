@@ -569,6 +569,7 @@ fn processors_make_of_values_what_elasticsearch_does() {
                 ),
                 (json!("-5kb"), Err("Values less than -1 bytes are not supported: -5kb")),
                 (json!("1.5b"), Err("For input string: \"1.5\"")),
+                (json!("nankb"), Err("For input string: \"nan\"")),
                 (json!("5xb"), Err("For input string: \"5x\"")),
                 (json!("1.001kb"), Err("with more than two decimals in value [1.001kb]")),
                 (json!("2.5"), Err("as a size in bytes: unit is missing or unrecognized")),

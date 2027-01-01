@@ -3920,9 +3920,7 @@ pub fn parse_shape(v: &J, close: bool, clockwise: bool) -> Option<Vec<Rings>> {
 
 /// Whether a field of shapes closes the open rings of its polygons (`coerce`).
 pub(crate) fn closes_rings(f: &FieldDef) -> bool {
-    f.extra
-        .get("coerce")
-        .is_some_and(|c| crate::mapping::json_word(c) == "true")
+    shape_ways(f).0
 }
 
 fn is_clockwise(orientation: &str) -> bool {

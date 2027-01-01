@@ -99,6 +99,7 @@ pub(crate) fn update_through_pipelines(
     requested: Option<&str>,
     index: &str,
     id: Option<&str>,
+    routing: Option<&str>,
     body: &[u8],
 ) -> EsResult<Option<Vec<u8>>> {
     let mut all: J = crate::api::guarded_reading(|| {
@@ -112,7 +113,7 @@ pub(crate) fn update_through_pipelines(
         return Ok(None);
     };
     let text = crate::util_fmt::to_vec(doc);
-    let done = crate::ingest::apply_within(slow, srv, requested, index, id, &text)?;
+    let done = crate::ingest::apply_within(slow, srv, requested, index, id, routing, &text)?;
     let crate::ingest::Ingested::Doc { source, .. } = done else {
         return Ok(None);
     };
