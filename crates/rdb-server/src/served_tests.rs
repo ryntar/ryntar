@@ -221,3 +221,11 @@ fn rank_eval() {
     let known = [65, 67, 74, 106, 126, 138, 143, 145, 146];
     replay(include_str!("testdata/es_recorded_rank_eval.jsonl"), &known);
 }
+
+#[test]
+fn msearch_template() {
+    // (a search of all indices there are; the words of errors of a parser; the last digit of a number explained; text
+    // behind a rendered search)
+    let known = [11, 20, 21, 25, 26];
+    replay(include_str!("testdata/es_recorded_msearch_template.jsonl"), &known);
+}

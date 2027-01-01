@@ -1098,7 +1098,8 @@ documentation and code and **were not compared** with a running one. Search temp
 * `_application/search_application/{name}` (`PUT`, `GET`, `DELETE`, list), `_search`, `_render_query`. The template is
   a mustache script; `dictionary` is refused. Behavioural analytics is not served.
 * `_search/template`, `_render/template`, stored scripts with `lang: mustache`: variables, sections, inverted
-  sections, `toJson`, `join`, `url`, default values. `_msearch/template` is not served.
+  sections, `toJson`, `join`, `url`, default values. `_msearch/template`, also with an index: the templates are read before the
+  first search runs, and an error of one is that of its answer, as in Elasticsearch.
 
 ## Text analysis
 

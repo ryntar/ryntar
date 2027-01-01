@@ -221,7 +221,11 @@ pub fn endpoint(method: &str, path: &str) -> &'static str {
             _ => "internal_other",
         },
         [] => "root",
-        [.., "_search"] | [.., "_search", "template"] | [.., "_msearch"] | [.., "_rank_eval"] => "search",
+        [.., "_search"]
+        | [.., "_search", "template"]
+        | [.., "_msearch"]
+        | [.., "_msearch", "template"]
+        | [.., "_rank_eval"] => "search",
         [.., "_eql", "search"] | [.., "_async_search"] | [.., "_knn_search"] | ["_sql"] | ["_query"] => "search",
         ["_sql", "translate"] => "search",
         [.., "_doc"] => "index_doc",
@@ -259,7 +263,7 @@ pub fn is_query(method: &str, path: &str) -> bool {
             "_search" | "_msearch" | "_count" | "_async_search" | "_knn_search" | "_sql" | "_query" | "_rank_eval",
         ) => !path.starts_with("/_internal/"),
         // (`_eql` is `<index>/_eql/search`)
-        Some("template" | "scroll") => last.next() == Some("_search"),
+        Some("template" | "scroll") => matches!(last.next(), Some("_search" | "_msearch")),
         Some("search") => last.next() == Some("_eql"),
         Some("async") => last.next() == Some("_query"),
         _ => false,

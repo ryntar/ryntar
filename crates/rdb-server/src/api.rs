@@ -1185,7 +1185,7 @@ pub(crate) fn counted(out: &J, shards: J, ends: bool) -> EsResult<Response> {
 
 /// The searches of a body of `_msearch`: the lines of their headers and bodies. An empty line in the place of a header is
 /// one that says nothing; a header without a body is left out.
-fn msearch_pairs(req: &Request) -> EsResult<Vec<(&[u8], &[u8])>> {
+fn msearch_pairs(req: &Request, template: bool) -> EsResult<Vec<(&[u8], &[u8])>> {
     if req.body.is_empty() {
         let why = "request body or source parameter is required";
         return Err(EsError::new(400, "parse_exception", why));
@@ -1208,7 +1208,7 @@ fn msearch_pairs(req: &Request) -> EsResult<Vec<(&[u8], &[u8])>> {
     let mut lines = whole.split(|b| *b == b'\n').map(|l| l.trim_ascii());
     let mut out = Vec::new();
     while let (Some(header), Some(body)) = (lines.next(), lines.next()) {
-        if body.is_empty() {
+        if body.is_empty() && !template {
             return Err(EsError::parsing("Expected [START_OBJECT] but found [null]"));
         }
         out.push((header, body));
@@ -2431,8 +2431,10 @@ impl Server {
             ("POST" | "GET", [idx, "_search"]) => self.search(req, Some(idx)),
             ("POST" | "GET", ["_count"]) => self.count(req, None),
             ("POST" | "GET", [idx, "_count"]) => self.count(req, Some(idx)),
-            ("POST" | "GET", ["_msearch"]) => self.msearch(req, None),
-            ("POST" | "GET", [idx, "_msearch"]) => self.msearch(req, Some(idx)),
+            ("POST" | "GET", ["_msearch"]) => self.msearch(req, None, false),
+            ("POST" | "GET", [idx, "_msearch"]) => self.msearch(req, Some(idx), false),
+            ("POST" | "GET", ["_msearch", "template"]) => self.msearch(req, None, true),
+            ("POST" | "GET", [idx, "_msearch", "template"]) => self.msearch(req, Some(idx), true),
             ("POST" | "GET", ["_search", "scroll"]) => crate::scope::explained(self, None, self.scroll(req, None)?),
             ("POST" | "GET", ["_search", "scroll", id]) => {
                 crate::scope::explained(self, None, self.scroll(req, Some(id))?)
@@ -6638,10 +6640,41 @@ impl Server {
         })
     }
 
-    fn msearch(&self, req: &Request, idx: Option<&&str>) -> EsResult<Response> {
+    /// `_msearch`, and with `template` `_msearch/template`.
+    fn msearch(&self, req: &Request, idx: Option<&&str>, template: bool) -> EsResult<Response> {
         let t0 = Instant::now();
         let mut responses = Vec::new();
-        for (h, body) in msearch_pairs(req)? {
+        let pairs = msearch_pairs(req, template)?;
+        if template {
+            // (all are read before the first one runs)
+            for (h, body) in &pairs {
+                crate::util::in_time();
+                let header: J = match *h {
+                    b"" => J::Null,
+                    h => crate::jsonin::from_slice(h).map_err(|e| EsError::x_content(e.to_string()))?,
+                };
+                if !header.is_object() && !header.is_null() {
+                    return Err(EsError::x_content("[1:2] Unexpected token after end of object"));
+                }
+                msearch_params(req, &header)?;
+                guarded_reading(|| crate::mustache::check_request(body))?;
+            }
+            const PARAMS: [&str; 11] = [
+                "allow_no_indices",
+                "ccs_minimize_roundtrips",
+                "expand_wildcards",
+                "ignore_unavailable",
+                "index",
+                "max_concurrent_searches",
+                "project_routing",
+                "routing",
+                "rest_total_hits_as_int",
+                "search_type",
+                "typed_keys",
+            ];
+            crate::synsets::known_params(req, &PARAMS)?;
+        }
+        for (h, body) in pairs {
             // (the answers are kept until the last one)
             crate::memgov::check_search("<msearch>")?;
             let header: J = match h {
@@ -6670,6 +6703,14 @@ impl Server {
                 headers: vec![],
                 body: body.to_vec(),
             };
+            let (sub, unrendered) = match template {
+                false => (sub, None),
+                true => match guarded_reading(|| crate::mustache::search_text(self, body)) {
+                    Ok(body) => (Request { body, ..sub }, None),
+                    Err(e) => (sub, Some(e)),
+                },
+            };
+            let body = &sub.body[..];
             let target = index.or(idx.map(|s| s.to_string()));
             let pit = crate::scope::is_limited()
                 && crate::jsonin::from_slice::<J>(body).is_ok_and(|b| b.get("pit").is_some_and(|p| p.is_object()));
@@ -6682,15 +6723,10 @@ impl Server {
                 // (what is refused of one search does not take the answers of the others)
                 guarded_reading(|| crate::scope::narrow(self, "POST", "_search", target.as_deref()))
             };
-            let r = || {
-                target.and_then(|t| match self.node.get() {
-                    // (in a cluster the shards of a search may be on any node)
-                    Some(n) => guarded_reading(|| crate::cluster::search(n, &sub, t.as_deref().as_ref())),
-                    None => guarded_reading(|| self.search(&sub, t.as_deref().as_ref())),
-                })
+            let r = match unrendered {
+                Some(e) => Err(e),
+                None => target.and_then(|t| self.search_within(&sub, t.as_deref())),
             };
-            // (each search is as much as a request)
-            let r = crate::util::names_anew(r);
             match r {
                 // (the response goes in as it is: a whole `_source` is the stored text)
                 Ok(resp) => {

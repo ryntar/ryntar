@@ -206,6 +206,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_lifecycle", "explain"] => FIRST,
         ["_ilm", "move", _] => Path(&[(2, One)]),
         // ---- names in the body or in a context
+        ["_msearch", "template"] => Handler,
         ["_rank_eval"] => Insert(0, Any),
         ["_bulk" | "_msearch" | "_mget" | "_reindex" | "_query" | "_sql" | "_pit"] | ["_sql", _] => Handler,
         ["_sql", "async", _] | ["_sql", "async", "status" | "delete", _] => Handler,
@@ -244,7 +245,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
             _ => return None,
         },
         // (the index in the path is the one of lines without their own)
-        [_, "_bulk" | "_msearch" | "_mget"] => Handler,
+        [_, "_bulk" | "_msearch" | "_mget"] | [_, "_msearch", "template"] => Handler,
         [_, "_rank_eval"] => FIRST,
         [_, "_search" | "_count" | "_refresh" | "_flush" | "_forcemerge" | "_field_caps" | "_search_shards"] => FIRST,
         [_, "_stats" | "_segments" | "_recovery" | "_mapping" | "_settings" | "_pit" | "_analyze"] => FIRST,
@@ -2093,7 +2094,9 @@ mod tests {
         Admin GET /_cache/clear
         Admin GET /x/_cache/clear
         Read POST /_cluster/allocation/explain
+        Read POST /_msearch/template
         Read POST /_rank_eval
+        Read POST /x/_msearch/template
         Read POST /x/_rank_eval
         Read POST /x/_lifecycle/explain
         Admin GET /_ingest/pipeline/_simulate
