@@ -49,7 +49,8 @@ replication` says so: it can become the primary, and takes writes once they are 
 
 Streams longer than 64 MB of entries keep the older entries in segment files under `<data dir>/kv/streams`
 and only their ids in memory (28 bytes an entry), so a stream may be larger than memory; reads of old
-entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry.
+entries then go to disk. The files are a spill, not a record: the journal and snapshots hold every entry. A file of which
+three quarters are deleted is written anew without them.
 
 Snapshots of ryntar with `include_global_state` (the default) take the keys of kv as well, at the same
 moment as the shards; a restore with `include_global_state: true` replaces the keys with those of the
@@ -206,6 +207,13 @@ encodings of Redis (insertion order up to 128 entries, sorted integers in small 
   holds up all others, and such a user cannot stop it.
 - An index of `FT.CREATE` has at most 1024 fields, 128 of them `TEXT`, 1024 prefixes and 65,536 stopwords; `FT.SEARCH` takes 1024 `FILTER`s. A query takes at most 5 seconds (`Timeout limit was reached`),
   1024 words with `*` or `%` and 50,000 words in all.
+- What the fields of an index read of one document is at most 8 times its size and 1 MB more: past that, which takes a
+  schema that names one long value many times, the values of a field are not indexed. `RETURN` and `LOAD` find also what
+  is not in the schema, in JSON documents by path (`$` is the whole document); a path that names several values gives the first.
+- A pattern of `KEYS`, `SCAN` and the like, `PUBSUB CHANNELS` or `PSUBSCRIBE` with `?` or `[...]` after a `*`, held against names of tens of kilobytes
+  that it nearly matches everywhere, ends with `ERR the pattern takes too long to match against names this long`.
+- Once a script or a transaction has changed something, it is not stopped for `maxmemory` or `min-replicas-to-write` any
+  more, as in Redis, where this holds for scripts; a command of it still gets `OOM` when the server itself has no memory for it.
 - In scripts `unpack` gives fewer than 8000 values, `cmsgpack.unpack` at most 4000, and a pattern (`string.find` and
   the like) has at most 200 of `? * + - ( )`.
 - The kv port has no TLS, whatever `--tls-cert` says: clients' passwords and the data go over it in clear, also

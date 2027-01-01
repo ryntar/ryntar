@@ -865,51 +865,131 @@ fn found(p: &Path, root: &J) -> Vec<Vec<json::Step>> {
     paths
 }
 
-/// The values of a field in a document as texts, none when they take more than `room`: a path may name one value again
-/// and again (`$['a','a','a']`), and values that are in one another.
-fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> Vec<String> {
-    match v {
-        Value::Hash(h) if !ix.json => h
-            .map()
-            .get(f.path.as_bytes())
-            .map(|x| vec![String::from_utf8_lossy(x).to_string()])
-            .unwrap_or_default(),
-        Value::Json(root) if ix.json => {
-            let Ok(p) = Path::parse(f.path.as_bytes()) else {
+/// What all fields read of one document together: a schema may name one value a thousand times. The values of what is
+/// past it are not indexed.
+fn room_of(v: &Value) -> usize {
+    let size = match v {
+        Value::Json(root) => root.held(),
+        Value::Hash(h) => h.bytes(),
+        _ => 0,
+    };
+    (8 * size + (1 << 20)).min(super::max_reply())
+}
+
+/// The values of a field in a JSON document, none when they take more than `room`: a path may name one value again and
+/// again (`$['a','a','a']`), and values that are in one another.
+fn json_values<'a>(f: &Field, root: &'a J, room: &mut usize) -> Vec<&'a J> {
+    let Ok(p) = Path::parse(f.path.as_bytes()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for q in found(&p, root) {
+        let v = json::at(root, &q);
+        match room.checked_sub(32 + v.map_or(0, J::held)) {
+            Some(left) => *room = left,
+            None => {
+                *room = 0;
                 return Vec::new();
-            };
-            let mut out = Vec::new();
-            for q in found(&p, root) {
-                let v = json::at(root, &q);
-                match room.checked_sub(32 + v.map_or(0, J::held)) {
-                    Some(left) => *room = left,
-                    None => {
-                        *room = 0;
-                        return Vec::new();
-                    }
-                }
-                match v {
-                    Some(J::Str(s)) => out.push(s.clone()),
-                    Some(J::Arr(a)) => {
-                        for x in a {
-                            match x {
-                                J::Str(s) => out.push(s.clone()),
-                                J::Null => {}
-                                x => out.push(x.to_text()),
-                            }
-                        }
-                    }
-                    Some(J::Null) | None => {}
-                    Some(x) => out.push(x.to_text()),
-                }
             }
-            out
         }
-        _ => Vec::new(),
+        out.extend(v);
+    }
+    out
+}
+
+/// The value of a field of a hash, if there is `room` for it.
+fn hash_value<'a>(h: &'a crate::types::Hash, f: &Field, room: &mut usize) -> Option<&'a Bytes> {
+    // (all fields together read little of those)
+    const SHORT: usize = 1 << 10;
+    let x = h.map().get(f.path.as_bytes())?;
+    if x.len() > SHORT {
+        *room = room.checked_sub(x.len()).unwrap_or(0);
+        if *room == 0 {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+/// A value as RETURN and LOAD show it: a string as it is, any other as JSON.
+fn shown(v: &J) -> String {
+    match v {
+        J::Str(s) => s.clone(),
+        x => x.to_text(),
     }
 }
 
+/// The values of a field in a document as texts, and what RETURN shows of them.
+fn field_values(ix: &Index, f: &Field, v: &Value, room: &mut usize) -> (Vec<String>, String) {
+    match v {
+        Value::Hash(h) if !ix.json => {
+            let x = hash_value(h, f, room).map(|x| String::from_utf8_lossy(x).to_string());
+            (x.iter().cloned().collect(), x.unwrap_or_default())
+        }
+        Value::Json(root) if ix.json => {
+            let vals = json_values(f, root, room);
+            let mut out = Vec::new();
+            for v in &vals {
+                match v {
+                    J::Arr(a) => out.extend(a.iter().filter(|x| !matches!(x, J::Null)).map(shown)),
+                    J::Null => {}
+                    x => out.push(shown(x)),
+                }
+            }
+            let first = match out.is_empty() {
+                true => String::new(),
+                false => vals.first().map_or(String::new(), |v| shown(v)),
+            };
+            (out, first)
+        }
+        _ => Default::default(),
+    }
+}
+
+/// The point a text names, `lon,lat`.
+fn point(s: &str) -> Option<[f64; 2]> {
+    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
+    match (it.next(), it.next()) {
+        (Some(Ok(lon)), Some(Ok(lat))) => Some([lon, lat]),
+        _ => None,
+    }
+}
+
+/// Whether [`build_doc`] makes a document of it, without that: only numbers and points that are none stand in the way.
+fn makes_doc(ix: &Index, v: &Value) -> bool {
+    if !matches!((v, ix.json), (Value::Hash(_), false) | (Value::Json(_), true)) {
+        return false;
+    }
+    let strict = |f: &Field| matches!(f.kind, Kind::Numeric | Kind::Geo) && !f.noindex;
+    let Some(last) = ix.fields.iter().rposition(strict) else {
+        return true;
+    };
+    json::work_anew();
+    let mut room = room_of(v);
+    for f in &ix.fields[..=last] {
+        let fine = |s: &str| match f.kind {
+            Kind::Numeric => crate::num::parse_f64(s.as_bytes()).is_some(),
+            _ => point(s).is_some(),
+        };
+        if strict(f) {
+            if !field_values(ix, f, v, &mut room).0.iter().all(|s| fine(s)) {
+                return false;
+            }
+            continue;
+        }
+        // (what it takes of the room is missing for those after it)
+        match v {
+            Value::Hash(h) => drop(hash_value(h, f, &mut room)),
+            Value::Json(root) => drop(json_values(f, root, &mut room)),
+            _ => {}
+        }
+    }
+    true
+}
+
 fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
+    #[cfg(test)]
+    tests::BUILT.set(tests::BUILT.get() + 1);
     let mut d = Doc {
         key: key.to_vec(),
         id,
@@ -936,30 +1016,14 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
         _ => return None,
     }
     let mut pos = 0u32;
-    // (what all fields read of a JSON document together, and the work of their paths)
     json::work_anew();
-    let mut room = match v {
-        Value::Json(root) => (8 * root.held() + (1 << 20)).min(super::max_reply()),
-        _ => 0,
-    };
+    let mut room = room_of(v);
     for (fi, f) in ix.fields.iter().enumerate() {
-        let vals = field_values(ix, f, v, &mut room);
+        let (vals, first) = field_values(ix, f, v, &mut room);
         if vals.is_empty() {
             continue;
         }
-        d.text[fi] = Some(match v {
-            Value::Json(root) => {
-                // (RETURN of a JSON field: a string as it is, any other value as JSON)
-                let p = Path::parse(f.path.as_bytes()).ok();
-                let found = p.as_ref().map(|p| found(p, root)).unwrap_or_default();
-                match found.first().and_then(|q| json::at(root, q)) {
-                    Some(J::Str(s)) => s.clone(),
-                    Some(x) => x.to_text(),
-                    None => String::new(),
-                }
-            }
-            _ => vals[0].clone(),
-        });
+        d.text[fi] = Some(first);
         if f.noindex {
             continue;
         }
@@ -1007,7 +1071,8 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
                             continue;
                         }
                         let p = if *case { p.to_string() } else { p.to_lowercase() };
-                        if seen.insert(p.clone()) {
+                        if !seen.contains(&p) {
+                            seen.insert(p.clone());
                             d.tags[fi].push(p);
                         }
                     }
@@ -1021,14 +1086,7 @@ fn build_doc(ix: &Index, key: &[u8], v: &Value, id: u64) -> Option<Doc> {
             }
             Kind::Geo => {
                 for s in &vals {
-                    let mut it = s.split(',').map(|x| x.trim().parse::<f64>());
-                    match (it.next(), it.next()) {
-                        (Some(Ok(lon)), Some(Ok(lat))) => {
-                            d.nums[fi].push(lon);
-                            d.nums[fi].push(lat);
-                        }
-                        _ => return None,
-                    }
+                    d.nums[fi].extend(point(s)?);
                 }
             }
         }
@@ -2867,6 +2925,61 @@ fn cmp_opt(a: &Option<SortV>, b: &Option<SortV>) -> std::cmp::Ordering {
     }
 }
 
+/// What RETURN or LOAD asks for.
+enum Asked {
+    /// A field of the schema, by its name or its path.
+    Field(usize),
+    /// Any other field of the hash.
+    Other(Bytes),
+    /// Any other value of the JSON document.
+    Path(Path),
+    Nothing,
+}
+
+/// `names` as they are found in the documents of `ix`.
+fn asked<'a>(ix: &Index, names: impl Iterator<Item = &'a str>) -> Vec<Asked> {
+    // (the first field that has it as its name, or else as its path)
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for (fi, f) in ix.fields.iter().enumerate() {
+        named.entry(&f.name).or_insert(fi);
+    }
+    for (fi, f) in ix.fields.iter().enumerate() {
+        named.entry(&f.path).or_insert(fi);
+    }
+    names
+        .map(|n| match named.get(n) {
+            Some(fi) => Asked::Field(*fi),
+            None if !ix.json => Asked::Other(n.as_bytes().to_vec()),
+            None => Path::parse(n.as_bytes()).map_or(Asked::Nothing, Asked::Path),
+        })
+        .collect()
+}
+
+/// The value of it in the document `d`, as the key is now.
+fn value_of(c: &mut Ctx, ix: &Index, d: &Doc, what: &Asked) -> Result<Option<String>, Reply> {
+    let of_hash = |k: &[u8]| {
+        let x = d.content.iter().find(|(name, _)| name == k && !ix.json);
+        x.map(|(_, v)| String::from_utf8_lossy(v).to_string())
+    };
+    Ok(match what {
+        Asked::Field(fi) => d.text[*fi].clone().or_else(|| of_hash(ix.fields[*fi].path.as_bytes())),
+        Asked::Other(k) => of_hash(k),
+        Asked::Path(p) => {
+            let h = c.kv.db.hash(&d.key);
+            let Some(Value::Json(root)) = c.lk.shard(h).get(h, &d.key).map(|e| &*e.val) else {
+                return Ok(None);
+            };
+            let first = p.find(root).into_iter().next();
+            if json::too_many() {
+                return Err(json::too_many_error());
+            }
+            let v = first.and_then(|q| json::at(root, &q));
+            v.filter(|v| !matches!(v, J::Null)).map(shown)
+        }
+        Asked::Nothing => None,
+    })
+}
+
 /// Options of FT.SEARCH that would change what it answers.
 const NOT_SERVED: [&str; 10] = [
     "highlight",
@@ -3080,12 +3193,8 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
         }),
     }
     let mut out = vec![Reply::Int(total as i64)];
-    // (the names of RETURN: the first field that has it as its name or path)
-    let mut named: HashMap<&str, usize> = HashMap::new();
-    for (fi, f) in ix.fields.iter().enumerate() {
-        named.entry(&f.name).or_insert(fi);
-        named.entry(&f.path).or_insert(fi);
-    }
+    let shows = asked(&ix, ret.iter().flatten().map(|(f, _)| f.as_str()));
+    json::work_anew();
     // (a field may be asked for many times)
     let mut room = super::Room::new();
     for (d, score) in hits.into_iter().skip(off).take(num) {
@@ -3132,17 +3241,9 @@ pub fn search(c: &mut Ctx, a: &[Bytes]) -> Reply {
             }
             Some(rs) => {
                 let mut v = Vec::new();
-                for (f, alias) in rs {
+                for (what, (_, alias)) in shows.iter().zip(rs) {
                     tryr!(cost.step(4 + d.content.len()));
-                    let val = match named.get(f.as_str()) {
-                        Some(&fi) => d.text[fi].clone(),
-                        None if !ix.json => d
-                            .content
-                            .iter()
-                            .find(|(k, _)| k == f.as_bytes())
-                            .map(|(_, v)| String::from_utf8_lossy(v).to_string()),
-                        None => None,
-                    };
+                    let val = tryr!(value_of(c, &ix, &d, what));
                     if let Some(val) = val {
                         if let Err(e) = room.take(96 + val.len() + alias.len()) {
                             return e;
@@ -3294,14 +3395,15 @@ pub fn dropindex(c: &mut Ctx, a: &[Bytes]) -> Reply {
         _ => return cmd::syntax(),
     };
     if dd {
-        // (looked at one by one: what is built for a search may not fit)
+        // (looked at one by one, and no more of each than it takes: everyone else waits. What is built for a search may not
+        // fit)
         let now = c.now;
         let mut recs = Vec::new();
         for g in c.lk.shards() {
             for e in g.all() {
                 let mine =
                     !e.expired(now) && crate::dbs::is_of(0, &e.key) && ix.prefixes.iter().any(|p| e.key.starts_with(p));
-                if mine && build_doc(&ix, &e.key, &e.val, 0).is_some() {
+                if mine && makes_doc(&ix, &e.val) {
                     recs.push(vec![b"DEL".to_vec(), e.key.clone()]);
                 }
             }
@@ -3756,7 +3858,8 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     };
     let s = |b: &[u8]| String::from_utf8_lossy(b).to_string();
     let q = s(&a[2]);
-    let mut load: Vec<String> = Vec::new();
+    // (the property, and the name it gets)
+    let mut load: Vec<(String, String)> = Vec::new();
     let mut load_all = false;
     let mut steps: Vec<Step> = Vec::new();
     let mut verbatim = false;
@@ -3780,12 +3883,15 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 continue;
             }
             let n = tryr!(count(i + 1));
-            load.extend(
-                a.get(i + 2..i + 2 + n)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|x| s(x).trim_start_matches('@').to_string()),
-            );
+            let names = a.get(i + 2..i + 2 + n).unwrap_or(&[]);
+            let mut j = 0;
+            while let Some(f) = names.get(j) {
+                let f = s(f).trim_start_matches('@').to_string();
+                let named = names.get(j + 1).filter(|x| eq(x, "as")).and(names.get(j + 2));
+                j += if named.is_some() { 3 } else { 1 };
+                let name = named.map_or(f.clone(), |x| s(x));
+                load.push((f, name));
+            }
             i += 2 + n;
         } else if eq(w, "groupby") {
             let n = tryr!(count(i + 1));
@@ -3877,7 +3983,7 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     // (fields the steps name are read from the documents; sort keys are shown with the loaded fields)
     let mut refs: Vec<String> = Vec::new();
     let mut shown_extra: Vec<String> = Vec::new();
-    let mut known: HashSet<String> = load.iter().cloned().collect();
+    let mut known: HashSet<String> = load.iter().map(|(_, n)| n.clone()).collect();
     for st in &steps {
         match st {
             Step::Group { by, reducers } => {
@@ -3908,12 +4014,14 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let mut rows: Vec<Row> = Vec::new();
     // (the rows are copies of the documents)
     let mut room = super::Room::new();
-    let load: Vec<String> = {
+    let load: Vec<(String, String)> = {
         let mut seen = HashSet::new();
-        load.into_iter().filter(|l| seen.insert(l.clone())).collect()
+        load.into_iter().filter(|(_, n)| seen.insert(n.clone())).collect()
     };
+    let loads = asked(&ix, load.iter().map(|(f, _)| f.as_str()));
+    json::work_anew();
     // (sortable fields are there without LOAD; LOAD adds the others)
-    let loaded: HashSet<&str> = load.iter().map(String::as_str).collect();
+    let loaded: HashSet<&str> = load.iter().map(|(_, n)| n.as_str()).collect();
     let refs: HashSet<String> = refs.into_iter().collect();
     let wanted = |f: &Field| load_all || loaded.contains(f.name.as_str()) || f.sortable || refs.contains(&f.name);
     let fields: Vec<(usize, &Field)> = ix.fields.iter().enumerate().filter(|(_, f)| wanted(f)).collect();
@@ -3929,26 +4037,15 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
                 r.insert(f.name.clone(), v);
             }
         }
-        if !ix.json {
-            for l in &load {
-                if !r.contains_key(l) {
-                    if let Some((_, v)) = d.content.iter().find(|(k, _)| k == l.as_bytes()) {
-                        r.insert(l.clone(), AV::S(String::from_utf8_lossy(v).to_string()));
-                    }
-                }
+        for (what, (_, name)) in loads.iter().zip(&load) {
+            if let Some(v) = tryr!(value_of(c, &ix, d, what)) {
+                r.insert(name.clone(), AV::S(v));
             }
-            if load_all {
-                for (k, v) in &d.content {
-                    r.entry(String::from_utf8_lossy(k).to_string())
-                        .or_insert(AV::S(String::from_utf8_lossy(v).to_string()));
-                }
-            }
-        } else if load_all {
+        }
+        if load_all {
             for (k, v) in &d.content {
-                r.insert(
-                    String::from_utf8_lossy(k).to_string(),
-                    AV::S(String::from_utf8_lossy(v).to_string()),
-                );
+                r.entry(String::from_utf8_lossy(k).to_string())
+                    .or_insert(AV::S(String::from_utf8_lossy(v).to_string()));
             }
         }
         // (only what LOAD named, the sortables and later steps show up)
@@ -3958,7 +4055,12 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
     let shown: Option<Vec<String>> = if load_all {
         None
     } else {
-        Some(load.iter().cloned().chain(shown_extra.iter().cloned()).collect())
+        Some(
+            load.iter()
+                .map(|(_, n)| n.clone())
+                .chain(shown_extra.iter().cloned())
+                .collect(),
+        )
     };
     let mut grouped = false;
     for st in &steps {
@@ -4034,6 +4136,101 @@ pub fn aggregate(c: &mut Ctx, a: &[Bytes]) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Documents built on this thread.
+        pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn words(t: &str) -> Vec<Bytes> {
+        t.split(' ').map(|w| w.as_bytes().to_vec()).collect()
+    }
+
+    /// Whether a value makes a document is told without making it, and is the same.
+    #[test]
+    fn documents_are_told_without_being_built() {
+        let hash = |pairs: &[(&str, &str)]| {
+            let mut h = crate::types::Hash::new();
+            for (k, v) in pairs {
+                h.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+            }
+            Value::Hash(h)
+        };
+        let doc = |t: &str| Value::Json(Box::new(json::Doc::new(json::parse(t.as_bytes()).unwrap())));
+        let long = "7".repeat(300_000);
+        let values = [
+            hash(&[("t", "some words"), ("n", "1"), ("g", "1,2")]),
+            hash(&[("t", "x"), ("n", "one")]),
+            hash(&[("g", "1,2,3")]),
+            hash(&[("g", "1;2")]),
+            hash(&[("t", &long), ("n", &long)]),
+            hash(&[("t", &long), ("n", "x")]),
+            hash(&[]),
+            doc(r#"{"t":["a","b"],"n":[1,null,2],"g":"1,2"}"#),
+            doc(r#"{"t":1,"n":"x"}"#),
+            doc(r#"{"n":[[1]]}"#),
+            doc(r#"{"g":["1,2","3"]}"#),
+            doc("[1]"),
+            Value::Str(b"x".to_vec()),
+        ];
+        let many: String = (0..20).map(|i| format!(" t AS t{i} TEXT")).collect();
+        let (mut yes, mut no) = (0, 0);
+        for on in ["HASH", "JSON"] {
+            for schema in [
+                "t TEXT",
+                "t TEXT n NUMERIC",
+                "g GEO t TAG n NUMERIC",
+                "n NUMERIC NOINDEX g GEO",
+                &format!("t TAG{many} n NUMERIC"),
+            ] {
+                let mut args = words(&format!("ON {on} SCHEMA {schema}"));
+                if on == "JSON" {
+                    for w in args.iter_mut().filter(|w| w.len() == 1) {
+                        *w = [b"$.", &w[..]].concat();
+                    }
+                }
+                let ix = parse_create("i", &args).unwrap_or_else(|e| panic!("{e:?}"));
+                for v in &values {
+                    let want = build_doc(&ix, b"k", v, 0).is_some();
+                    assert_eq!(makes_doc(&ix, v), want, "{on} {schema}: {v:.200?}");
+                    (yes, no) = (yes + want as usize, no + !want as usize);
+                }
+            }
+        }
+        assert!(yes > 20 && no > 20, "{yes} {no}");
+    }
+
+    /// A schema that names one value a thousand times reads it a few times; those that are short are all read.
+    #[test]
+    fn one_value_under_many_names_is_not_read_for_each() {
+        let fields: String = (0..500).map(|i| format!(" f AS n{i} TAG s AS s{i} TAG")).collect();
+        let ix = parse_create("i", &words(&format!("SCHEMA{fields}"))).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut h = crate::types::Hash::new();
+        h.insert(b"f".to_vec(), b"a,".repeat(250_000));
+        h.insert(b"s".to_vec(), b"x,y".to_vec());
+        let d = build_doc(&ix, b"k", &Value::Hash(h), 0).unwrap();
+        let of = |n: usize| d.tags.iter().filter(|t| t.len() == n).count();
+        assert!((8..=10).contains(&of(1)), "{}", of(1));
+        assert_eq!(of(2), ix.fields.len() / 2);
+    }
+
+    #[test]
+    fn an_index_is_dropped_with_its_documents_and_none_is_built() {
+        let kv = crate::Kv::open(crate::Config::default()).unwrap();
+        let call = |t: &str| kv.call(words(t));
+        call("FT.CREATE i PREFIX 1 d: SCHEMA t TEXT n NUMERIC");
+        for i in 0..50 {
+            call(&format!(
+                "HSET d:{i} t word n {}",
+                if i % 5 == 0 { "none" } else { "1" }
+            ));
+        }
+        let before = BUILT.get();
+        assert_eq!(call("FT.DROPINDEX i DD"), Reply::Ok);
+        assert_eq!(BUILT.get(), before);
+        // (those that were no documents stay)
+        assert_eq!(call("DBSIZE"), Reply::Int(10));
+    }
 
     #[test]
     fn tokens_and_numbers() {

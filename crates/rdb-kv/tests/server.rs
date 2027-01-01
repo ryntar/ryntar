@@ -4303,3 +4303,53 @@ fn a_reader_of_many_keys_looks_at_those_that_were_written() {
     assert!(matches!(g.read(), V::E(e) if e.starts_with("NOGROUP")));
     s.stop();
 }
+
+/// RETURN and LOAD find what is not in the schema, whole documents too, and LOAD gives it another name.
+#[test]
+fn searches_return_what_is_not_in_the_schema() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    c.cmd(&["JSON.SET", "d", "$", r#"{"a":"x","b":5,"c":{"e":["y",null]},"z":null}"#]);
+    c.cmd(&["FT.CREATE", "i", "ON", "JSON", "SCHEMA", "$.a", "AS", "a", "TAG"]);
+    c.cmd(&["HSET", "h", "a", "x", "b", "5"]);
+    c.cmd(&["FT.CREATE", "j", "SCHEMA", "a", "AS", "aa", "TAG"]);
+    let mut ask = |ix: &str, words: &[&str]| {
+        let c = &mut c;
+        match c.cmd(&[&[words[0], ix, "*"], &words[1..]].concat()) {
+            V::A(mut v) => v.pop().unwrap(),
+            o => panic!("{o:?}"),
+        }
+    };
+    for (of, want) in [
+        (&["$.b"][..], &["$.b", "5"][..]),
+        (&["$.b", "AS", "p"], &["p", "5"]),
+        (&["$.c.e[0]", "$.none", "$.z"], &["$.c.e[0]", "y"]),
+        (&["$.a", "a"], &["$.a", "x", "a", "x"]),
+        (&["$.c"], &["$.c", r#"{"e":["y",null]}"#]),
+        (
+            &["$", "AS", "all"],
+            &["all", r#"{"a":"x","b":5,"c":{"e":["y",null]},"z":null}"#],
+        ),
+    ] {
+        let n = of.len().to_string();
+        assert_eq!(ask("i", &[&["FT.SEARCH", "RETURN", &n], of].concat()), arr(want));
+        assert_eq!(ask("i", &[&["FT.AGGREGATE", "LOAD", &n], of].concat()), arr(want));
+    }
+    for (ix, of) in [("i", "@$.b"), ("j", "@b")] {
+        let group = ["GROUPBY", "1", "@p", "REDUCE", "COUNT", "0", "AS", "n"];
+        let words = [&["FT.AGGREGATE", "LOAD", "3", of, "AS", "p"], &group[..]].concat();
+        assert_eq!(ask(ix, &words), arr(&["p", "5", "n", "1"]));
+    }
+    // (by the name and by the path, and a name that the schema has for another field)
+    for of in ["@a", "@aa"] {
+        assert_eq!(
+            ask("j", &["FT.AGGREGATE", "LOAD", "3", of, "AS", "x"]),
+            arr(&["x", "x"])
+        );
+    }
+    assert_eq!(
+        ask("j", &["FT.AGGREGATE", "LOAD", "3", "@b", "as", "aa"]),
+        arr(&["aa", "5"])
+    );
+    s.stop();
+}

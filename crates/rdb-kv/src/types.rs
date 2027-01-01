@@ -407,6 +407,10 @@ impl Hash {
     pub fn map(&self) -> &IndexMap<Bytes, Bytes> {
         &self.m
     }
+    /// The lengths of the fields and values, added up.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
     pub fn insert(&mut self, k: Bytes, v: Bytes) -> bool {
         if k.len() > lim(&HASH_VALUE) || v.len() > lim(&HASH_VALUE) {
             self.packed = false;
