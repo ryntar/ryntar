@@ -81,7 +81,29 @@ pub fn delete_path(table: &str, shard: u32, id: u64, version: u64) -> String {
     format!("{}/del-{id:010}-{version:08}.del", shard_dir(table, shard))
 }
 
+/// The last field of a manifest: the CRC-32 of what stands before it. (Older versions leave it out, and pass it over.)
+const SUM: &str = ",\"crc32\":";
+
+fn summed<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    let mut b = serde_json::to_vec(v).map_err(|e| Error::invalid(format!("serialize manifest: {e}")))?;
+    if b.len() > 2 && b.pop_if(|c| *c == b'}').is_some() {
+        let sum = crc32fast::hash(&b);
+        b.extend_from_slice(format!("{SUM}{sum}}}").as_bytes());
+    }
+    Ok(b)
+}
+
 fn parse<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> Result<T> {
+    // (at most ten digits stand behind it: one further away is of a segment)
+    let tail = bytes.len().saturating_sub(SUM.len() + 11);
+    let at = bytes[tail..].windows(SUM.len()).rposition(|w| w == SUM.as_bytes());
+    if let Some(at) = at.map(|at| tail + at) {
+        let said = bytes[at + SUM.len()..].strip_suffix(b"}");
+        let said = said.and_then(|s| std::str::from_utf8(s).ok()?.parse().ok());
+        if said != Some(crc32fast::hash(&bytes[..at])) {
+            return Err(Error::corrupt(format!("{what}: checksum mismatch")));
+        }
+    }
     serde_json::from_slice(bytes).map_err(|e| Error::corrupt(format!("{what}: {e}")))
 }
 
@@ -130,18 +152,31 @@ pub fn read_shard_manifest(storage: &dyn Storage, table: &str, shard: u32, versi
     if m.version != version || m.shard != shard {
         return Err(Error::corrupt("shard manifest is inconsistent"));
     }
+    // (files of another table would be read here, and deleted with a merge)
+    let dir = format!("{}/", shard_dir(table, shard));
+    for s in &m.segments {
+        let of_segment = |f: &str| {
+            let name = f.strip_prefix(&dir).and_then(|n| n.strip_suffix(".del"));
+            name.is_some_and(|n| n.starts_with(&format!("del-{:010}-", s.id)) && !n.contains('/'))
+        };
+        if s.file != segment_path(table, shard, s.id) || s.deletes.as_ref().is_some_and(|d| !of_segment(&d.file)) {
+            return Err(Error::corrupt(format!(
+                "shard manifest: '{}' is no file of segment {}",
+                s.file, s.id
+            )));
+        }
+    }
     Ok(m)
 }
 
 pub fn write_json<T: Serialize>(storage: &dyn Storage, path: &str, v: &T) -> Result<()> {
-    let b = serde_json::to_vec(v).map_err(|e| Error::invalid(format!("serialize manifest: {e}")))?;
-    storage.put(path, &b)
+    storage.put(path, &summed(v)?)
 }
 
 /// The last file of a version in the directory of its shard. By a rename, which makes the entries of the
 /// directory durable: those of the segments and deletion maps written before it as well.
 pub fn write_shard_manifest(storage: &dyn Storage, table: &str, m: &ShardManifest) -> Result<()> {
-    let b = serde_json::to_vec(m).map_err(|e| Error::invalid(format!("serialize manifest: {e}")))?;
+    let b = summed(m)?;
     storage.put_atomic(&shard_manifest_path(table, m.shard, m.version), &b)
 }
 
@@ -198,6 +233,29 @@ mod tests {
         assert!(matches!(read_table_manifest(&st, "t", 4), Err(Error::Corrupt(_))));
         st.put(&current_path("t"), b"abc").unwrap();
         assert!(read_current(&st, "t").is_err());
+        // (one of an older version has no sum; what else is there counts)
+        let plain = |v: &ShardManifest| serde_json::to_vec(v).unwrap();
+        let p = shard_manifest_path("t", 2, 5);
+        st.put(&p, &plain(&sm)).unwrap();
+        assert_eq!(read_shard_manifest(&st, "t", 2, 5).unwrap(), sm);
+        let mut other = sm.clone();
+        other.segments[0].file = segment_path("u", 2, 9);
+        st.put(&p, &plain(&other)).unwrap();
+        assert!(read_shard_manifest(&st, "t", 2, 5).is_err());
+        other = sm.clone();
+        other.segments[0].deletes.as_mut().unwrap().file = delete_path("t", 2, 8, 5);
+        st.put(&p, &plain(&other)).unwrap();
+        assert!(read_shard_manifest(&st, "t", 2, 5).is_err());
+        write_shard_manifest(&st, "t", &sm).unwrap();
+        let good = st.read_all(&p).unwrap();
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] = if bad[i] == b'1' { b'2' } else { b'1' };
+            st.put(&p, &bad).unwrap();
+            // (without the name of the sum it is one of an older version, which says the same)
+            let r = read_shard_manifest(&st, "t", 2, 5);
+            assert!(r.is_err() || (r.unwrap() == sm && good.len() - i < 20), "byte {i}");
+        }
         let mut bad = tm.clone();
         bad.format = 99;
         write_json(&st, &table_manifest_path("t", 3), &bad).unwrap();

@@ -446,5 +446,47 @@ mod tests {
             let mut out = Vec::new();
             let _ = decode(&bytes, n, &mut out);
         }
+        /// With a header that is one: bytes by chance hardly ever get beyond it.
+        #[test]
+        fn garbage_behind_a_header_never_panics(
+            bytes in proptest::collection::vec(any::<u8>(), 0..200),
+            first in any::<i64>(),
+            (n, runs) in (1usize..300).prop_flat_map(|n| (Just(n), 0..=n + 1)),
+            width in 0u8..66,
+        ) {
+            let inner = |tag: u8, width: u8| {
+                let mut b = vec![tag];
+                b.extend(first.to_le_bytes());
+                if tag == T_DELTA { b.extend(7i64.to_le_bytes()); }
+                if tag != T_CONST { b.push(width); }
+                b
+            };
+            let mut all = vec![inner(T_CONST, 0), inner(T_FOR, width), inner(T_DELTA, width)];
+            let mut rle = vec![T_RLE];
+            rle.extend((runs as u32).to_le_bytes());
+            rle.extend(inner(T_CONST, 0));
+            for lengths in [T_CONST, T_FOR, T_DELTA] {
+                all.push([&rle[..], &inner(lengths, width % 4)].concat());
+            }
+            for mut b in all {
+                b.extend(&bytes);
+                let _ = decode(&b, n, &mut Vec::new());
+            }
+        }
+        #[test]
+        fn a_damaged_vector_never_panics(
+            v in proptest::collection::vec((any::<i16>(), 1usize..9), 1..60),
+            at in any::<usize>(),
+            to in any::<u8>(),
+        ) {
+            let v: Vec<i64> = v.iter().flat_map(|(x, n)| std::iter::repeat_n(*x as i64, *n)).collect();
+            for s in [IntScheme::For, IntScheme::Delta, IntScheme::Rle] {
+                let mut b = Vec::new();
+                encode_with(&v, s, &mut b);
+                let i = at % b.len();
+                b[i] = to;
+                let _ = decode(&b, v.len(), &mut Vec::new());
+            }
+        }
     }
 }

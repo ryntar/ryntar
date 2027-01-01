@@ -440,7 +440,7 @@ impl Replay {
 impl Aof {
     /// Opens the directory: returns the journal and what is to be replayed before anything is appended.
     pub fn open(dir: &Path, fsync: Fsync) -> io::Result<(Arc<Aof>, Replay)> {
-        fs::create_dir_all(dir)?;
+        rdb_common::dirs::make(dir, true, Some(0o700))?;
         let mut first_gen = 1;
         let snap = dir.join("snapshot.resp");
         let mut snapshot_size = 0;
@@ -478,7 +478,7 @@ impl Aof {
         let _ = fs::remove_file(dir.join("snapshot.tmp"));
         let path = journal_path(dir, last);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        sync_dir(dir)?;
+        rdb_common::dirs::sync(dir)?;
         let size = file.metadata()?.len();
         let aof = Arc::new(Aof {
             dir: dir.to_path_buf(),
@@ -861,7 +861,7 @@ impl Aof {
         let dst = self.dir.join("snapshot.resp");
         fs::rename(&tmp, &dst)?;
         // (first: with the next journal in its place and the older snapshot there, its records would go to the wrong keys)
-        sync_dir(&self.dir)?;
+        rdb_common::dirs::sync(&self.dir)?;
         self.join(gen)?;
         self.snapshot_size
             .store(fs::metadata(&dst).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
@@ -884,7 +884,7 @@ impl Aof {
         fs::rename(apart_path(&self.dir, gen), journal_path(&self.dir, gen))?;
         st.apart = false;
         drop(st);
-        sync_dir(&self.dir)
+        rdb_common::dirs::sync(&self.dir)
     }
 }
 
@@ -1021,15 +1021,6 @@ pub(crate) fn write_entry(w: &mut dyn Write, e: &Entry) -> io::Result<()> {
     Ok(())
 }
 
-/// Makes the entries of a directory durable (after a rename into it). Filesystems that cannot sync a directory
-/// (`EINVAL`, `ENOTSUP`) are no error: there the rename is as durable as they make it.
-fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    match File::open(dir).and_then(|d| d.sync_all()) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTSUP)) => Ok(()),
-        r => r,
-    }
-}
-
 /// A journal file that was just replaced by the next one.
 pub struct Rotated<'a> {
     aof: &'a Aof,
@@ -1043,7 +1034,11 @@ impl Rotated<'_> {
     /// Puts the old file on disk (the keys need not be locked for this). An error leaves the journal refused: what
     /// the old file lost of its end cannot be written again.
     pub fn settle(mut self) -> io::Result<u64> {
-        if let Err(e) = self.old.sync_data().and_then(|()| sync_dir(&self.aof.dir)) {
+        if let Err(e) = self
+            .old
+            .sync_data()
+            .and_then(|()| rdb_common::dirs::sync(&self.aof.dir))
+        {
             self.w.sync_failed_in = self.gen - 1;
             self.aof.lost.store(true, Ordering::Relaxed);
             self.aof.failed.store(true, Ordering::Relaxed);

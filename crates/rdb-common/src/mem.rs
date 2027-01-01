@@ -47,6 +47,11 @@ impl MemoryBudget {
     pub fn pool_used(&self, p: Pool) -> usize {
         self.pool_used[p as usize].load(Ordering::Relaxed)
     }
+    /// What could be reserved of the pool now.
+    pub fn room(&self, p: Pool) -> usize {
+        let of_pool = self.pool_quota(p).saturating_sub(self.pool_used(p));
+        of_pool.min(self.limit.saturating_sub(self.used()))
+    }
     pub fn pool_quota(&self, p: Pool) -> usize {
         self.quota[p as usize]
     }

@@ -79,7 +79,7 @@ impl Holder {
     /// This thread serves the connection from here on, until the end of what is returned.
     pub fn serve(self: Arc<Holder>) -> Serving {
         MINE.set(Arc::as_ptr(&self));
-        Serving(self)
+        Serving(self, OfThread::default())
     }
 
     /// (Never less than nothing: it may free what others took, and would hide what they hold.)
@@ -110,8 +110,16 @@ impl Drop for Holder {
     }
 }
 
-/// See [`Holder::serve`].
-pub struct Serving(Arc<Holder>);
+/// What is of one thread and cannot be given to another.
+type OfThread = std::marker::PhantomData<*const ()>;
+
+/// See [`Holder::serve`]. Its thread has a pointer into it, so it ends there:
+///
+/// ```compile_fail,E0277
+/// let serving = rdb_common::holders::Holder::new(|| {}).serve();
+/// rdb_common::thread::spawn(move || drop(serving));
+/// ```
+pub struct Serving(Arc<Holder>, OfThread);
 
 impl Drop for Serving {
     fn drop(&mut self) {
@@ -181,15 +189,18 @@ pub fn keep() {
 }
 
 /// While it lives the connection of this thread works: to end it would free nothing, and lose an answer.
-pub struct Busy(Option<bool>);
+pub struct Busy(Option<bool>, OfThread);
 
 #[inline]
 pub fn busy() -> Busy {
-    Busy(mine(|h| {
-        let before = h.busy.load(Relaxed);
-        h.busy.store(true, Relaxed);
-        before
-    }))
+    Busy(
+        mine(|h| {
+            let before = h.busy.load(Relaxed);
+            h.busy.store(true, Relaxed);
+            before
+        }),
+        OfThread::default(),
+    )
 }
 
 impl Drop for Busy {
@@ -202,17 +213,20 @@ impl Drop for Busy {
 }
 
 /// The connection of this thread waits while it lives, and may be ended.
-pub struct Waits(Option<bool>);
+pub struct Waits(Option<bool>, OfThread);
 
 /// The connection of this thread begins to wait, with `n` bytes that it holds.
 #[inline]
 pub fn waits(n: usize) -> Waits {
     is(n);
-    Waits(mine(|h| {
-        let before = h.busy.load(Relaxed);
-        h.busy.store(false, Relaxed);
-        before
-    }))
+    Waits(
+        mine(|h| {
+            let before = h.busy.load(Relaxed);
+            h.busy.store(false, Relaxed);
+            before
+        }),
+        OfThread::default(),
+    )
 }
 
 impl Drop for Waits {

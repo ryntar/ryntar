@@ -1883,7 +1883,7 @@ impl Seg {
                     None => self.rows as usize * 8,
                 };
                 // (twice as strings: as they are read, and one by one)
-                let text = self.reader.dict_bytes(&meta)?.saturating_mul(3);
+                let text = self.reader.dict_text_bytes(&meta)?.saturating_mul(3);
                 if bytes + text > 1 << 20 {
                     crate::memgov::check_room(bytes + text, "<fielddata>")?;
                 }

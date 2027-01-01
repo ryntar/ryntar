@@ -339,6 +339,15 @@ impl<S: Storage> Storage for PackFs<S> {
         }
         self.inner.read_at(path, offset, len)
     }
+    /// A file of its own as the storage reads one: in one go, as another may take its place meanwhile.
+    fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+        if !self.own(path)? {
+            if let Some((_, _, len)) = self.member(path)? {
+                return self.read_at(path, 0, len as usize);
+            }
+        }
+        self.inner.read_all(path)
+    }
     fn map(&self, path: &str) -> Result<Arc<dyn Mapped>> {
         if !self.own(path)? {
             if let Some((m, off, len)) = self.member(path)? {
@@ -411,6 +420,43 @@ impl<S: Storage> Storage for PackFs<S> {
 mod tests {
     use super::*;
     use crate::storage::MemStorage;
+
+    #[test]
+    fn a_file_that_is_replaced_is_read_whole() {
+        /// Another file takes its place whenever its size is asked for.
+        struct Changing(MemStorage);
+        impl Storage for Changing {
+            fn read_at(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                self.0.read_at(path, offset, len)
+            }
+            fn read_all(&self, path: &str) -> Result<Vec<u8>> {
+                self.0.read_all(path)
+            }
+            fn size(&self, path: &str) -> Result<u64> {
+                let n = self.0.size(path)?;
+                self.0.put(path, &vec![1; n as usize + 10])?;
+                Ok(n)
+            }
+            fn exists(&self, path: &str) -> Result<bool> {
+                self.0.exists(path)
+            }
+            fn create(&self, path: &str) -> Result<Box<dyn StorageWrite>> {
+                self.0.create(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> Result<()> {
+                self.0.rename(from, to)
+            }
+            fn delete(&self, path: &str) -> Result<()> {
+                self.0.delete(path)
+            }
+            fn list(&self, dir: &str) -> Result<Vec<String>> {
+                self.0.list(dir)
+            }
+        }
+        let st = PackFs::new(Changing(MemStorage::default()));
+        st.put("server.id", b"old").unwrap();
+        assert_eq!(st.read_all("server.id").unwrap(), b"old");
+    }
 
     #[test]
     fn members_read_as_files_and_go_with_their_pack() {

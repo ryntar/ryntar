@@ -964,6 +964,8 @@ pub struct ColumnMeta {
 struct DictIndex {
     chunks: Vec<(u64, u32, u32)>,
     first: StrVec,
+    /// See [`SegmentReader::dict_text_bytes`].
+    text: rdb_common::sync::OnceLock<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1230,6 +1232,11 @@ impl SegmentReader {
         }
     }
 
+    /// What is wrong with a column of this file.
+    fn corrupt(&self, meta: &ColumnMeta, what: &str) -> Error {
+        Error::corrupt(format!("{}: column {}: {what}", self.path, meta.id))
+    }
+
     fn read_checked(&self, off: u64, len: usize, want_crc: u32, what: &str) -> Result<Vec<u8>> {
         if off < 8 || off.checked_add(len as u64).is_none_or(|e| e > self.data_end) {
             return Err(Error::corrupt(format!("{}: {what} range out of bounds", self.path)));
@@ -1376,7 +1383,7 @@ impl SegmentReader {
         let mut r = Rd::new(&b);
         let n = r.u32()? as usize;
         if n != (kw.dict_count as usize).div_ceil(DICT_CHUNK) {
-            return Err(Error::corrupt("dictionary chunk count mismatch"));
+            return Err(self.corrupt(meta, "dictionary chunk count mismatch"));
         }
         let mut chunks = Vec::with_capacity(n);
         let mut first = StrVec::with_capacity(n, 0);
@@ -1385,7 +1392,11 @@ impl SegmentReader {
             let l = r.u32()? as usize;
             first.push(r.take(l)?);
         }
-        let idx = Arc::new(DictIndex { chunks, first });
+        let idx = Arc::new(DictIndex {
+            chunks,
+            first,
+            text: rdb_common::sync::OnceLock::new(),
+        });
         if meta.dict_index.set(idx.clone()).is_ok() {
             self.pin(64 + n * 16 + idx.first.heap_bytes());
         }
@@ -1400,14 +1411,14 @@ impl SegmentReader {
         let (off, len, crc) = *idx
             .chunks
             .get(c)
-            .ok_or_else(|| Error::corrupt("dictionary chunk out of range"))?;
+            .ok_or_else(|| self.corrupt(meta, "dictionary chunk out of range"))?;
         let stored = self.read_checked(off, len as usize, crc, "dictionary chunk")?;
         let raw = compress::unwrap(&stored)?;
         let mut r = Rd::new(&raw);
         let n = r.u32()? as usize;
         let expect = (Self::kw(meta)?.dict_count as usize - c * DICT_CHUNK).min(DICT_CHUNK);
         if n != expect {
-            return Err(Error::corrupt("dictionary chunk entry count mismatch"));
+            return Err(self.corrupt(meta, "dictionary chunk entry count mismatch"));
         }
         let lens = r.take(n * 4)?;
         let mut offsets = Vec::with_capacity(n + 1);
@@ -1417,7 +1428,7 @@ impl SegmentReader {
             let l = u32::from_le_bytes([l[0], l[1], l[2], l[3]]);
             end = end
                 .checked_add(l)
-                .ok_or_else(|| Error::corrupt("dictionary chunk lengths overflow"))?;
+                .ok_or_else(|| self.corrupt(meta, "dictionary chunk lengths overflow"))?;
             offsets.push(end);
         }
         let sv = Arc::new(StrVec::from_parts(offsets, r.take(end as usize)?.to_vec()));
@@ -1453,6 +1464,32 @@ impl SegmentReader {
         Ok(self.dict_index(meta)?.chunks.iter().map(|c| c.1 as usize).sum())
     }
 
+    /// The bytes of the dictionary of a keyword column once it is read, as its chunks say, 0 for other columns: what is
+    /// stored may be compressed to a small part of them. Looked up once, in the headers of the chunks.
+    pub fn dict_text_bytes(&self, meta: &ColumnMeta) -> Result<usize> {
+        if meta.kw.is_none() {
+            return Ok(0);
+        }
+        let idx = self.dict_index(meta)?;
+        if let Some(n) = idx.text.get() {
+            return Ok(*n);
+        }
+        let mut all = 0usize;
+        for &(off, len, _) in &idx.chunks {
+            all = all.saturating_add(self.unwrapped_len(off, len)?);
+        }
+        Ok(*idx.text.get_or_init(|| all))
+    }
+
+    /// The bytes that `len` bytes at `off` are without compression, as their header says.
+    fn unwrapped_len(&self, off: u64, len: u32) -> Result<usize> {
+        let head = self.read_raw(off, len.min(5) as usize)?;
+        Ok(match head[..] {
+            [0, ..] => len as usize - 1,
+            _ => compress::unwrapped_len(&head),
+        })
+    }
+
     /// The bytes of the largest chunk of the dictionary of a keyword column once it is read: what a walk over the
     /// dictionary holds at a time, 0 for other columns. (By those that are the longest as they are stored.)
     pub fn dict_widest(&self, meta: &ColumnMeta) -> Result<usize> {
@@ -1465,12 +1502,7 @@ impl SegmentReader {
         longest.sort_unstable_by(|a, b| b.cmp(a));
         let mut widest = 0;
         for (len, off) in longest.into_iter().take(LOOK) {
-            let head = self.read_raw(off, len.min(5) as usize)?;
-            let raw = match head[..] {
-                [0, ..] => len as usize - 1,
-                _ => compress::unwrapped_len(&head),
-            };
-            widest = widest.max(raw);
+            widest = widest.max(self.unwrapped_len(off, len)?);
         }
         Ok(widest)
     }
@@ -1687,14 +1719,14 @@ impl SegmentReader {
             return Ok(None);
         }
         if code >= kw.dict_count {
-            return Err(Error::corrupt(format!("postings code {code} out of range")));
+            return Err(self.corrupt(meta, &format!("postings code {code} out of range")));
         }
         let key = self.key(K_POSTINGS, meta.id, code);
         if let Some(b) = self.cache.get_as::<RoaringBitmap>(&key) {
             return Ok(Some(b));
         }
         let (inv_off, inv_len) = kw.inv;
-        let bad = || Error::corrupt(format!("{}: inverted index entry invalid", self.path));
+        let bad = || self.corrupt(meta, "inverted index entry invalid");
         if inv_off.checked_add(inv_len).is_none_or(|e| e > self.data_end) || inv_len < (kw.dict_count as u64 + 1) * 8 {
             return Err(bad());
         }
@@ -1713,20 +1745,20 @@ impl SegmentReader {
         let want = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         if crc(&b[4..]) != want {
             METRICS.checksum_failures_total.inc();
-            return Err(Error::corrupt(format!("{}: postings checksum mismatch", self.path)));
+            return Err(self.corrupt(meta, "postings checksum mismatch"));
         }
-        let bm = RoaringBitmap::deserialize_from(&b[4..]).map_err(|e| Error::corrupt(format!("postings: {e}")))?;
+        let bm = RoaringBitmap::deserialize_from(&b[4..]).map_err(|e| self.corrupt(meta, &format!("postings: {e}")))?;
         if bm.max().is_some_and(|m| m as u64 >= self.num_rows) {
             return Err(bad());
         }
         let bm = Arc::new(bm);
-        self.cache.insert(key, bm.clone(), 32 + bm.serialized_size());
+        // (a container has a header and an allocation of its own)
+        let weight = 32 + bm.serialized_size() + bm.statistics().n_containers as usize * 48;
+        self.cache.insert(key, bm.clone(), weight);
         Ok(Some(bm))
     }
 }
 
-/// `partition_point` over `[from, n)` that probes `from`, `from + 1`, `from + 3`, … before the binary search:
-/// cheap when the answer is near `from`, as for a sorted run of keys.
 /// The first 8 bytes of `s` as a big-endian number, zero-padded: `prefix8(a) < prefix8(b)` implies `a < b`
 /// by bytes (and `a > b` for `>`), so equal prefixes are the only case that needs the bytes.
 #[inline]
@@ -1817,6 +1849,8 @@ impl SortedKeys {
     }
 }
 
+/// `partition_point` over `[from, n)` that probes `from`, `from + 1`, `from + 3`, … before the binary search:
+/// cheap when the answer is near `from`, as for a sorted run of keys.
 fn gallop(from: usize, n: usize, pred: impl Fn(usize) -> bool) -> usize {
     let (mut lo, mut step) = (from, 1);
     while lo < n && pred(lo) {

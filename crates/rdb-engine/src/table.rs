@@ -363,6 +363,13 @@ impl Table {
             let sm = manifest::read_shard_manifest(&*self.storage, &self.dir, s, tm.shard_versions[s as usize])?;
             let mut segments = Vec::with_capacity(sm.segments.len());
             for e in &sm.segments {
+                // (the next one written would take its file)
+                if e.id >= tm.next_segment_id {
+                    return Err(Error::corrupt(format!(
+                        "{}: the table manifest says the next segment is {}",
+                        e.file, tm.next_segment_id
+                    )));
+                }
                 let reader = match reuse.get(&e.file) {
                     Some(v) => v.reader.clone(),
                     None => SegmentReader::open(self.storage.clone(), &e.file, self.cache.clone())?,

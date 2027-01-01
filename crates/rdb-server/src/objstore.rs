@@ -164,10 +164,6 @@ fn io_err(e: std::io::Error) -> EsError {
     unavailable(e.to_string())
 }
 
-fn sync_dir(d: &Path) -> std::io::Result<()> {
-    std::fs::File::open(d)?.sync_all()
-}
-
 pub struct FsStore {
     root: PathBuf,
     /// fsync the file before the rename and the directory after it: an acknowledged `put` survives power loss.
@@ -186,7 +182,7 @@ impl FsStore {
 
     pub fn with_durability(root: impl Into<PathBuf>, durable: bool) -> EsResult<Self> {
         let root = root.into();
-        std::fs::create_dir_all(&root).map_err(io_err)?;
+        rdb_common::dirs::make(&root, durable, None).map_err(io_err)?;
         Ok(FsStore {
             root,
             durable,
@@ -204,23 +200,7 @@ impl FsStore {
         if self.dirs.lock().unwrap_or_else(|p| p.into_inner()).contains(d) {
             return Ok(());
         }
-        let mut created = Vec::new();
-        let mut cur = d;
-        while !cur.exists() {
-            created.push(cur);
-            match cur.parent() {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
-        std::fs::create_dir_all(d)?;
-        if self.durable {
-            for c in created.iter().rev() {
-                if let Some(p) = c.parent() {
-                    sync_dir(p)?;
-                }
-            }
-        }
+        rdb_common::dirs::make(d, self.durable, None)?;
         self.dirs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -281,7 +261,7 @@ impl FsStore {
         }
         let done = done.map_err(io_err)?;
         if done && self.durable {
-            sync_dir(&dir).map_err(io_err)?;
+            rdb_common::dirs::sync(&dir).map_err(io_err)?;
         }
         Ok(done)
     }

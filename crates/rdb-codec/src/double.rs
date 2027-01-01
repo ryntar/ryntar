@@ -495,6 +495,26 @@ mod tests {
         fn garbage_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..300), n in 0usize..3000) {
             let mut out = Vec::new();
             let _ = decode(&bytes, n, &mut out);
+            // (bytes by chance hardly ever begin with a tag)
+            for tag in 10..=14 {
+                let _ = decode(&[&[tag], &bytes[..]].concat(), n % 40, &mut out);
+            }
+        }
+        #[test]
+        fn a_damaged_vector_never_panics(
+            v in proptest::collection::vec((-9000i64..9000, 0u8..20), 1..200),
+            at in any::<usize>(),
+            to in any::<u8>(),
+        ) {
+            let of = |(x, odd): &(i64, u8)| if *odd == 0 { f64::from_bits(*x as u64) } else { *x as f64 / 100.0 };
+            let v: Vec<f64> = v.iter().map(of).collect();
+            for s in ALL {
+                let mut b = Vec::new();
+                encode(&v, s, Compression::None, &mut b);
+                let i = at % b.len();
+                b[i] = to;
+                let _ = decode(&b, v.len(), &mut Vec::new());
+            }
         }
     }
 }

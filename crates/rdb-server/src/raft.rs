@@ -1,4 +1,4 @@
-//! Raft for cluster metadata (ADR-0023): leader election, log replication, state snapshot.
+//! Raft for cluster metadata (ADR-0014): leader election, log replication, state snapshot.
 //! Only master nodes vote (a static membership from settings). Transport — JSON over the internal HTTP API.
 //! Persistent state (term, vote, snapshot, log tail) is written durably (temp file + fsync + atomic rename +
 //! directory fsync) before any RPC reply that depends on it and before the leader counts its own log entry.
@@ -353,12 +353,8 @@ impl Drop for Unnamed {
     }
 }
 
-fn sync_dir(_dir: &std::path::Path) -> Result<(), String> {
-    #[cfg(unix)]
-    std::fs::File::open(_dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn sync_dir(dir: &std::path::Path) -> Result<(), String> {
+    rdb_common::dirs::sync(dir).map_err(|e| e.to_string())
 }
 
 pub struct Raft {
@@ -531,7 +527,7 @@ impl Raft {
         stop: Arc<AtomicBool>,
     ) -> EsResult<Raft> {
         let fail = |e: String| EsError::new(500, "exception", format!("raft state: {e}"));
-        std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
+        rdb_common::dirs::make(&dir, true, Some(0o700)).map_err(|e| fail(e.to_string()))?;
         let path = dir.join("raft.json");
         // Only "no file yet" means a fresh node. Any other read error must stop the node: starting from an
         // empty state would forget the vote and the log, which breaks Raft safety.
