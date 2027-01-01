@@ -4222,3 +4222,84 @@ fn what_has_begun_to_write_goes_on() {
     );
     s.stop();
 }
+
+/// A write wakes whoever waits for its key, and costs what that key does, however many others the client names.
+#[test]
+fn a_reader_of_many_keys_looks_at_those_that_were_written() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    const N: usize = 20_000;
+    let names: Vec<String> = (0..N).map(|i| format!("k{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let looked = |c: &mut Cli| match c.cmd(&["INFO", "stats"]) {
+        V::B(t) => {
+            let t = String::from_utf8(t).unwrap();
+            let n = t.lines().find_map(|l| l.strip_prefix("keyspace_misses:")).unwrap();
+            n.trim().parse::<usize>().unwrap()
+        }
+        o => panic!("{o:?}"),
+    };
+    let blocked = |c: &mut Cli, n: usize| {
+        until("the clients wait", || match c.cmd(&["INFO", "clients"]) {
+            V::B(t) => String::from_utf8(t)
+                .unwrap()
+                .contains(&format!("blocked_clients:{n}\r")),
+            _ => false,
+        });
+        // (each has tried once more since)
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    // (one waits for an id that never comes, and for others)
+    let mut r = Cli::new(s.addr);
+    let never = format!("{}-0", u64::MAX);
+    let ids = [&vec!["0"; N / 2][..], &[&never], &vec!["$"; N / 2]].concat();
+    let keys = [&names[..N / 2], &["s"], &names[N / 2..]].concat();
+    r.send(&[&["XREAD", "BLOCK", "0", "STREAMS"], &keys[..], &ids].concat());
+    let mut l = Cli::new(s.addr);
+    l.send(&[&["BLPOP"], &keys[..], &["0"]].concat());
+    let mut m = Cli::new(s.addr);
+    let many = (N + 1).to_string();
+    m.send(&[&["BZMPOP", "0", &many], &keys[..], &["MIN", "COUNT", "2"]].concat());
+    c.cmd(&["XGROUP", "CREATE", "gs", "g", "$", "MKSTREAM"]);
+    let mut g = Cli::new(s.addr);
+    g.send(&[
+        "XREADGROUP",
+        "GROUP",
+        "g",
+        "me",
+        "BLOCK",
+        "0",
+        "STREAMS",
+        "gs",
+        "gs",
+        ">",
+        ">",
+    ]);
+    blocked(&mut c, 4);
+    let before = looked(&mut c);
+    for i in 1..=50 {
+        c.cmd(&["XADD", "s", &format!("{i}-0"), "a", "b"]);
+    }
+    let more = looked(&mut c) - before;
+    assert!(more < 2000, "{more} keys were looked at");
+    // (a key that was written is found wherever it stands, with its own id)
+    c.cmd(&["XADD", "k15000", "7-1", "a", "b"]);
+    let entry = V::A(vec![b("7-1"), arr(&["a", "b"])]);
+    assert_eq!(r.read(), V::A(vec![V::A(vec![b("k15000"), V::A(vec![entry])])]));
+    c.cmd(&["RPUSH", "k19999", "x"]);
+    assert_eq!(l.read(), arr(&["k19999", "x"]));
+    c.cmd(&["ZADD", "k7", "1", "one", "2", "two", "3", "three"]);
+    let of = |m: &str, s: &str| V::A(vec![b(m), b(s)]);
+    assert_eq!(
+        m.read(),
+        V::A(vec![b("k7"), V::A(vec![of("one", "1"), of("two", "2")])])
+    );
+    c.cmd(&["XADD", "gs", "1-1", "a", "b"]);
+    assert!(matches!(g.read(), V::A(_)));
+    // (and the group that goes is told of)
+    g.send(&["XREADGROUP", "GROUP", "g", "me", "BLOCK", "0", "STREAMS", "gs", ">"]);
+    blocked(&mut c, 1);
+    c.cmd(&["DEL", "gs"]);
+    assert!(matches!(g.read(), V::E(e) if e.starts_with("NOGROUP")));
+    s.stop();
+}

@@ -1,7 +1,7 @@
 //! Clients waiting in `BLPOP`, `BLMOVE`, `XREAD BLOCK` and the like: they are served in the order they came,
 //! per key, and woken by the writes to the keys they wait for.
 use crate::types::Bytes;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -37,6 +37,10 @@ struct Client {
     /// `CLIENT UNBLOCK` asked for: with an error (else as a timeout).
     unblock: Option<bool>,
     cv: Arc<Condvar>,
+    /// The keys it was woken for since it last tried.
+    woken: FxHashSet<Arc<[u8]>>,
+    /// It was woken for no key: any of them may have changed.
+    all: bool,
     /// The writers that woke it (see `TOKEN`), and the wake-up each of them waits for.
     by: FxHashMap<u64, u64>,
 }
@@ -95,8 +99,12 @@ impl St {
         }
     }
 
-    fn wake(&mut self, id: u64, writers: &[u64]) {
+    fn wake(&mut self, id: u64, key: Option<&Arc<[u8]>>, writers: &[u64]) {
         let Some(c) = self.clients.get_mut(&id) else { return };
+        match key {
+            Some(k) => drop(c.woken.insert(k.clone())),
+            None => c.all = true,
+        }
         c.want = c.tried.max(c.want) + 1;
         for w in writers {
             if c.by.insert(*w, c.want).is_none() {
@@ -115,8 +123,12 @@ impl St {
                 .flat_map(|(l, d)| d.iter().take(if *l == Line::READERS { usize::MAX } else { 1 }))
                 .copied()
                 .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let k = Arc::from(k.as_slice());
             for id in ids {
-                self.wake(id, writers);
+                self.wake(id, Some(&k), writers);
             }
         }
     }
@@ -167,7 +179,9 @@ impl Waiters {
         let long: usize = keys.iter().map(Vec::len).sum();
         let mut st = loop {
             let grows = self.lock().grows(keys.len(), nokey);
-            crate::refuse::fits((long + keys.len() * 200) * (1 + nokey as usize) + grows)?;
+            // (the keys may all be there a last time, as those it is woken for)
+            let woken = long + keys.len() * 60;
+            crate::refuse::fits((long + keys.len() * 200) * (1 + nokey as usize) + woken + grows)?;
             // (others come in meanwhile, and the tables are those of all)
             let st = self.lock();
             if st.grows(keys.len(), nokey) <= grows {
@@ -295,17 +309,22 @@ impl Waiters {
             let all: Vec<u64> = st.clients.keys().copied().collect();
             let writers = st.writers();
             for id in all {
-                st.wake(id, &writers);
+                st.wake(id, None, &writers);
             }
         }
     }
 
-    /// The last wake-up of `client`: taken before it tries, and given to [`Waiters::tried`] after.
-    pub fn asked(&self, client: u64) -> u64 {
-        let st = self.lock();
-        let Some(c) = st.clients.get(&client) else { return 0 };
+    /// The last wake-up of `client`: taken before it tries, and given to [`Waiters::tried`] after. With it the keys that
+    /// were written since it was asked last; None: any may have been.
+    pub fn asked(&self, client: u64) -> (u64, Option<Vec<Arc<[u8]>>>) {
+        let mut st = self.lock();
+        let Some(c) = st.clients.get_mut(&client) else {
+            return (0, None);
+        };
         TRYING.with(|t| t.set(client));
-        c.want
+        let keys = std::mem::take(&mut c.woken);
+        let all = std::mem::take(&mut c.all);
+        (c.want, (!all).then(|| keys.into_iter().collect()))
     }
 
     /// A blocked client tried again after its wake-up `seen`.
@@ -385,11 +404,11 @@ mod tests {
         let c = w.clone();
         let both = rdb_common::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let seen = c.asked(1);
+            let seen = c.asked(1).0;
             c.wake(&[b"b".to_vec()]);
             c.tried(1, seen);
             std::thread::sleep(Duration::from_millis(40));
-            let seen = c.asked(2);
+            let seen = c.asked(2).0;
             c.tried(2, seen);
         });
         let t = Instant::now();
@@ -426,7 +445,8 @@ mod tests {
         let all: Vec<u64> = (1..=7).filter(|id| woken(*id)).collect();
         assert_eq!(all, [1, 2, 4, 5, 6]);
         for id in all {
-            let seen = w.asked(id);
+            let (seen, keys) = w.asked(id);
+            assert_eq!(keys.unwrap(), [Arc::from(&b"k"[..])]);
             w.tried(id, seen);
         }
         w.unregister(&key(), 1, false);

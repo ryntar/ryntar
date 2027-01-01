@@ -1634,17 +1634,27 @@ impl Session {
             )
         };
         let mut waiting: Option<Waiting> = None;
+        // The places of the keys in the command, in the order of the keys.
+        let mut sorted: Vec<u32> = Vec::new();
+        // (the next try is with every key, not only with those that were written)
+        let mut whole = true;
         loop {
             // (the server ended it: an element taken now would go nowhere)
             if waiting.is_some() && (self.conn.is_dead() || rdb_common::holders::is_ended()) {
                 return None;
             }
-            let (seen, here) = (kv.blk.asked(self.id), place());
+            let ((seen, woken), here) = (kv.blk.asked(self.id), place());
+            // (there was nothing at the others, and there still is: a write costs what its keys do, however many more this
+            // client waits for)
+            let woken = woken.filter(|k| !whole && !k.is_empty());
+            let part = woken.as_ref().and_then(|k| of_keys(name, &argv, &sorted, k));
+            let tries = part.as_ref().unwrap_or(&argv);
+            whole = waiting.is_none();
             // (the slot may have gone to another shard, or begun to, meanwhile: also while the replies before this
             // command waited for the disk or a replica)
             self.slots = kv.slots_gen.load(Ordering::Acquire);
             let elsewhere = match kv.cluster() {
-                Some(v) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, &argv),
+                Some(v) if !kv.proxy.load(Ordering::Relaxed) => self.cluster_route(&v, name, tries),
                 _ => None,
             };
             // (what is said of slots that move changes with no write to the keys: it is asked again and again)
@@ -1656,23 +1666,25 @@ impl Session {
                 }
             }
             if !again {
-                let o = kv.run(&argv, &self.opts(true));
+                let o = kv.run(tries, &self.opts(true));
                 // (a key that changed type while the client waited does not wake it: Redis serves only the
                 // keys of the type it waits for)
                 let wrong = o.reply.is_wrongtype()
-                    && waiting
-                        .as_ref()
-                        .is_some_and(|w| self.source_changed_type(&w.keys, name));
+                    && waiting.as_ref().is_some_and(|w| match (&part, &woken) {
+                        (Some(_), Some(k)) => self.source_changed_type(k, name),
+                        _ => self.source_changed_type(&w.keys, name),
+                    });
                 let moved = waiting.is_some() && matches!(&o.reply, Reply::Err(e) if e.starts_with("TRYAGAIN"));
                 if !o.would_block && !wrong && !moved {
                     self.seq = self.seq.max(o.seq);
                     return Some(o.reply);
                 }
                 again = moved;
-                if let Some(r) = o.retry_as {
+                if let Some(r) = o.retry_as.filter(|_| part.is_none()) {
                     argv = r;
                 }
             }
+            whole |= again;
             kv.blk.tried(self.id, seen);
             if waiting.is_none() {
                 let long = |i: usize| size_of::<Bytes>() + argv[i].len();
@@ -1688,6 +1700,8 @@ impl Session {
                 let mut known = std::collections::HashSet::new();
                 let keys = spec.keys(&argv).take(all).filter(|i| known.insert(argv[*i].as_slice()));
                 let keys: Vec<Bytes> = keys.map(|i| argv[i].clone()).collect();
+                sorted = spec.keys(&argv).map(|i| i as u32).collect();
+                sorted.sort_unstable_by(|a, b| argv[*a as usize].cmp(&argv[*b as usize]));
                 let nokey = name == "xreadgroup";
                 let line = match name {
                     "xread" => Line::READERS,
@@ -1736,7 +1750,9 @@ impl Session {
                 }
                 let _waits = self.waits(bytes);
                 let woken = kv.blk.wait(self.id, left.min(Duration::from_millis(100)));
-                if woken || again || place() != here {
+                let moved = place() != here;
+                whole |= moved;
+                if woken || again || moved {
                     break;
                 }
             }
@@ -1744,8 +1760,8 @@ impl Session {
     }
 
     /// Whether a key a blocked client takes from holds another type now (not the destination of BLMOVE).
-    fn source_changed_type(&self, keys: &[Bytes], name: &str) -> bool {
-        let (src, want): (&[Bytes], &[u8]) = match name {
+    fn source_changed_type<K: AsRef<[u8]>>(&self, keys: &[K], name: &str) -> bool {
+        let (src, want): (&[K], &[u8]) = match name {
             "blmove" | "brpoplpush" => (&keys[..1.min(keys.len())], b"list"),
             "blpop" | "brpop" | "blmpop" => (keys, b"list"),
             "bzpopmin" | "bzpopmax" | "bzmpop" => (keys, b"zset"),
@@ -1754,7 +1770,7 @@ impl Session {
             _ => return false,
         };
         src.iter()
-            .any(|k| match self.kv.call(vec![b"TYPE".to_vec(), k.clone()]) {
+            .any(|k| match self.kv.call(vec![b"TYPE".to_vec(), k.as_ref().to_vec()]) {
                 Reply::Simple(t) => t.as_bytes() != want && t != "none",
                 _ => false,
             })
@@ -2912,6 +2928,45 @@ impl Session {
             )),
         }
     }
+}
+
+/// The blocking command `argv` with `keys` only, of all it names; None: it has nothing to leave out. `sorted`: the places
+/// of its keys in the order of the keys.
+fn of_keys(name: &str, argv: &[Bytes], sorted: &[u32], keys: &[Arc<[u8]>]) -> Option<Vec<Bytes>> {
+    let mut at = Vec::new();
+    for k in keys {
+        let from = sorted.partition_point(|i| *argv[*i as usize] < **k);
+        let same = sorted[from..].iter().map(|i| *i as usize);
+        at.extend(same.take_while(|i| *argv[*i] == **k));
+    }
+    if at.is_empty() || at.len() == sorted.len() {
+        return None;
+    }
+    at.sort_unstable();
+    let n = sorted.len();
+    let mut out = Vec::new();
+    let mut add = |v: &[Bytes]| out.extend_from_slice(v);
+    match name {
+        "xread" | "xreadgroup" => {
+            add(&argv[..=cmd::streams_at(argv)?]);
+            at.iter().for_each(|i| add(&argv[*i..=*i]));
+            // (each key has its id, in the same order)
+            at.iter().for_each(|i| add(&argv[*i + n..=*i + n]));
+        }
+        "blpop" | "brpop" | "bzpopmin" | "bzpopmax" => {
+            add(&argv[..1]);
+            at.iter().for_each(|i| add(&argv[*i..=*i]));
+            add(&argv[n + 1..]);
+        }
+        "blmpop" | "bzmpop" => {
+            add(&argv[..2]);
+            add(&[at.len().to_string().into_bytes()]);
+            at.iter().for_each(|i| add(&argv[*i..=*i]));
+            add(&argv[n + 3..]);
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// The wait of a blocking command in ms (0: forever); None when it will not block (XREAD without BLOCK) or its
