@@ -231,6 +231,7 @@ const METHODS: &[(&str, &[&str])] = &[
             "*/_close",
             "*/_delete_by_query",
             "*/_doc",
+            "*/_downsample/*",
             "*/_forcemerge",
             "*/_ilm/remove",
             "*/_ilm/retry",

@@ -239,11 +239,17 @@ fn check_action(action: &str, params: &J, raw: &[u8], path: &str) -> Result<(), 
                 text.is_some_and(|t| crate::datastream::limit_of(t, size).is_some())
             }
         };
-        if fits {
+        let method = v.as_str().filter(|_| k == "sampling_method");
+        let method = method.map_or(Ok(()), |m| crate::downsample::Method::of(m).map(drop));
+        if fits && method.is_ok() {
             continue;
         }
         let at = pos(raw, &of, true);
         let mut e = EsError::x_content(format!("[{at}] [{parser}] failed to parse field [{k}]"));
+        if let Err(why) = method {
+            e.extra.push(("caused_by".into(), J::Object(why.cause())));
+            return Err(Box::new((at, e)));
+        }
         let what = match kind {
             Kind::Age => "a time value",
             Kind::Size => "a size in bytes",
@@ -449,6 +455,11 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
                                 m.entry("delete_searchable_snapshot").or_insert(J::Bool(true));
                             }
                         }
+                        if a == "downsample" {
+                            if let J::Object(m) = &mut p {
+                                m.entry("wait_timeout").or_insert_with(|| json!("1d"));
+                            }
+                        }
                         acts.insert(a.clone(), p);
                     }
                     if let Some(k) = po.keys().find(|k| *k != "min_age" && *k != "actions") {
@@ -500,10 +511,47 @@ fn normalize(body: &J, raw: &[u8]) -> EsResult<J> {
             ordered.insert(p.into(), v);
         }
     }
+    check_downsampling(&ordered)?;
     let mut policy = Map::new();
     policy.insert("phases".into(), J::Object(ordered));
     policy.extend(out);
     Ok(J::Object(policy))
+}
+
+/// An index that has been downsampled in one phase can only be made coarser in the next.
+fn check_downsampling(phases: &Map<String, J>) -> EsResult<()> {
+    use crate::downsample::{Config, Method};
+    let mut last: Option<(&str, Config)> = None;
+    for (name, phase) in phases {
+        let p = &phase["actions"]["downsample"];
+        let method = Method::of(p["sampling_method"].as_str().unwrap_or("aggregate"))?;
+        // (an interval that is none is found when an index comes to it)
+        let Some(now) = p["fixed_interval"].as_str().and_then(|i| Config::new(i, method).ok()) else {
+            continue;
+        };
+        if let Some((before, was)) = &last {
+            let must = match now.about() {
+                n if n <= was.about() => "greater than",
+                n if n % was.about() != 0 => "a multiple of",
+                _ => "",
+            };
+            if !must.is_empty() {
+                return Err(validation(format!(
+                    "Downsampling interval [{}] for phase [{name}] must be {must} the interval [{}] for phase [{before}]",
+                    now.interval, was.interval
+                )));
+            }
+            if method.name() != was.method.name() {
+                return Err(validation(format!(
+                    "Downsampling method [{}] for phase [{name}] must be compatible with the method [{}] for phase [{before}]",
+                    method.name(),
+                    was.method.name()
+                )));
+            }
+        }
+        last = Some((name, now));
+    }
+    Ok(())
 }
 
 /// `line:col` just past the object that is the value of `key`.

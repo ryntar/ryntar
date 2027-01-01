@@ -6098,3 +6098,110 @@ fn an_index_is_copied_through_every_node() {
         assert_eq!(whole_docs(&c, 0, &to), was, "round {round}");
     }
 }
+
+/// The documents and the sums of a downsampled index: `hosts` hosts with `points` points each.
+fn downsampled_whole(c: &Cluster, node: usize, index: &str, hosts: u64, points: u64) {
+    let of = r#"{"size":0,"aggs":{"h":{"terms":{"field":"host","size":100},"aggs":{"n":{"value_count":{"field":"cpu"}},"s":{"sum":{"field":"cpu"}}}}}}"#;
+    c.call(node, "POST", &format!("/{index}/_refresh"), "");
+    let r = c.call(node, "POST", &format!("/{index}/_search"), of);
+    let b = r["aggregations"]["h"]["buckets"].as_array().unwrap();
+    assert_eq!(b.len() as u64, hosts, "{r}");
+    for b in b {
+        assert_eq!(b["doc_count"], json!(points), "{b}");
+        assert_eq!(b["n"]["value"], json!(points), "{b}");
+        assert_eq!(b["s"]["value"], json!((points * (points - 1) / 2) as f64), "{b}");
+    }
+}
+
+/// A time series index is downsampled through every node and by a policy, and a node that is killed meanwhile leaves the
+/// source as it was and no half of a target.
+#[test]
+fn an_index_is_downsampled_through_every_node() {
+    let mut c = Cluster::start("downsample");
+    let made = r#"{"settings":{"index":{"mode":"time_series","routing_path":["host"],"number_of_shards":3,"number_of_replicas":1,
+        "time_series":{"start_time":"2026-01-01T00:00:00Z","end_time":"2026-01-03T00:00:00Z"}}},
+        "mappings":{"properties":{"@timestamp":{"type":"date"},"host":{"type":"keyword","time_series_dimension":true},
+        "cpu":{"type":"double","time_series_metric":"gauge"}}}}"#;
+    c.call(0, "PUT", "/s", made);
+    for h in 0..8 {
+        let body: String = (0..120)
+            .map(|i| {
+                let (hour, minute) = (i / 12, i % 12 * 5);
+                let (day, hour) = (1 + hour / 24, hour % 24);
+                format!("{{\"create\":{{}}}}\n{{\"@timestamp\":\"2026-01-0{day}T{hour:02}:{minute:02}:00Z\",\"host\":\"h{h}\",\"cpu\":{i}}}\n")
+            })
+            .collect();
+        let r = c.call(h % 3, "POST", "/s/_bulk?refresh=true", &body);
+        assert_eq!(r["errors"], json!(false));
+    }
+    c.call(0, "PUT", "/s/_settings", r#"{"index.blocks.write":true}"#);
+    wait_green(&c, 0, "s");
+    let was = whole_docs(&c, 0, "s");
+    assert_eq!(was.len(), 960);
+    for node in 0..3 {
+        let to = format!("d{node}");
+        let r = c.call(
+            node,
+            "POST",
+            &format!("/s/_downsample/{to}"),
+            r#"{"fixed_interval":"1h"}"#,
+        );
+        assert_eq!(r["acknowledged"], json!(true), "{r}");
+        wait_green(&c, (node + 1) % 3, &to);
+        for other in 0..3 {
+            downsampled_whole(&c, other, &to, 8, 120);
+        }
+        assert_eq!(whole_docs(&c, node, "s"), was);
+    }
+    for (round, wait) in [(0, 5), (1, 60), (2, 200)] {
+        let (p, to) = (2, format!("k{round}"));
+        let path = format!("/s/_downsample/{to}");
+        let body = r#"{"fixed_interval":"10m"}"#;
+        rdb_common::thread::scope(|s| {
+            let c = &c;
+            let (path, pid) = (&path, c.nodes[p].id());
+            s.spawn(move || c.try_call(p, "POST", path, body));
+            std::thread::sleep(Duration::from_millis(wait));
+            let killed = Command::new("sh").args(["-c", &format!("kill -9 {pid}")]).status();
+            assert!(killed.is_ok_and(|s| s.success()));
+        });
+        let _ = c.nodes[p].wait();
+        c.nodes[p] = c.spawn(p);
+        wait_green(&c, 0, "s");
+        wait_green(&c, p, "s");
+        assert_eq!(whole_docs(&c, 0, "s"), was, "round {round}");
+        let end = Instant::now() + Duration::from_secs(120);
+        // (one that is there already is the same answer)
+        while c.try_call(0, "POST", &path, body).is_none_or(|r| r.0 != 200) {
+            assert!(Instant::now() < end, "[{to}] cannot be made again");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        wait_green(&c, 0, &to);
+        downsampled_whole(&c, 1, &to, 8, 120);
+    }
+    // a policy of two phases: the source is replaced twice
+    c.call(
+        0,
+        "PUT",
+        "/_cluster/settings",
+        r#"{"persistent":{"indices.lifecycle.poll_interval":"1s"}}"#,
+    );
+    let policy = r#"{"policy":{"phases":{"warm":{"min_age":"0ms","actions":{"downsample":{"fixed_interval":"1h"}}},
+        "cold":{"min_age":"0ms","actions":{"downsample":{"fixed_interval":"2h"}}}}}}"#;
+    c.call(1, "PUT", "/_ilm/policy/p", policy);
+    c.call(
+        1,
+        "POST",
+        "/_aliases",
+        r#"{"actions":[{"add":{"index":"s","alias":"all"}}]}"#,
+    );
+    c.call(1, "PUT", "/s/_settings", r#"{"index.lifecycle.name":"p"}"#);
+    let end = Instant::now() + Duration::from_secs(120);
+    let there = |i: &str| c.try_call(0, "GET", &format!("/{i}"), "").map(|r| r.0);
+    while there("downsample-2h-s") != Some(200) || there("downsample-1h-s") != Some(404) || there("s") != Some(404) {
+        let now = c.try_call(0, "GET", "/_all/_ilm/explain", "");
+        assert!(Instant::now() < end, "{now:?}");
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    downsampled_whole(&c, 1, "all", 8, 120);
+}

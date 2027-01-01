@@ -2574,6 +2574,7 @@ impl Server {
                 };
                 crate::resize::route(self, req, idx, kind, new)
             }
+            ("POST", [idx, "_downsample", new]) => crate::downsample::route(self, req, idx, new),
             ("POST", [target, "_rollover"]) => self.rollover(req, target, None),
             ("POST", [target, "_rollover", new]) => self.rollover(req, target, Some(new)),
             (_, ["_index_template"]) => self.template_api(req, crate::templates::Kind::Index, None),

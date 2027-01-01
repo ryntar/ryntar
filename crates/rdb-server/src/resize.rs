@@ -53,7 +53,7 @@ fn state(why: String) -> EsError {
 }
 
 /// What the body of a request asks for.
-struct Asked {
+pub(crate) struct Asked {
     /// by their full names; null: what the source has is not taken over
     settings: BTreeMap<String, J>,
     aliases: Vec<(String, AliasMeta)>,
@@ -62,6 +62,15 @@ struct Asked {
 }
 
 impl Asked {
+    /// As a request would ask for it.
+    pub(crate) fn of_settings(settings: BTreeMap<String, J>) -> Asked {
+        Asked {
+            settings,
+            aliases: Vec::new(),
+            largest: None,
+        }
+    }
+
     fn read(req: &Request) -> EsResult<Asked> {
         let body = body_json(req)?;
         // (the column of a field, or of its value)
@@ -268,7 +277,7 @@ fn merged(into: &mut J, more: &J) {
 }
 
 /// The definition of the new index.
-fn define(
+pub(crate) fn define(
     srv: &Server,
     kind: Kind,
     source: &Settings,
@@ -388,15 +397,15 @@ fn check_settings(kind: Kind, source: &Settings, asked: &Asked) -> EsResult<()> 
 }
 
 /// The index that is copied, as the cluster has it now.
-struct Source {
-    index: Arc<Index>,
-    settings: Settings,
-    mapping: Mapping,
+pub(crate) struct Source {
+    pub index: Arc<Index>,
+    pub settings: Settings,
+    pub mapping: Mapping,
     /// of the state of the cluster these are from
     version: Option<u64>,
 }
 
-fn source(srv: &Server, name: &str) -> EsResult<Source> {
+pub(crate) fn source(srv: &Server, name: &str) -> EsResult<Source> {
     let missing = || EsError::index_not_found(name);
     if let Some(n) = srv.node.get() {
         // (the block that another node has just put must be seen)
@@ -425,7 +434,7 @@ fn source(srv: &Server, name: &str) -> EsResult<Source> {
 }
 
 /// No document of the source can change.
-fn check_blocked(s: &Settings, name: &str) -> EsResult<()> {
+pub(crate) fn check_blocked(s: &Settings, name: &str) -> EsResult<()> {
     let on = |b: &str| {
         let v = s.raw.get(format!("index.blocks.{b}"));
         v.is_some_and(|v| crate::mapping::json_word(v) == "true")
@@ -439,15 +448,15 @@ fn check_blocked(s: &Settings, name: &str) -> EsResult<()> {
 }
 
 /// The segments of the source, and what keeps their files where they are.
-struct Held {
-    shards: Vec<(u64, Vec<SegFile>)>,
+pub(crate) struct Held {
+    pub shards: Vec<(u64, Vec<SegFile>)>,
     /// (a segment whose files nobody uses any more loses them)
     local: Vec<Vec<crate::index::SegState>>,
     pins: Option<Pins>,
 }
 
 /// The segments with everything that was written into the source.
-fn hold(srv: &Server, of: &Source, id: &str) -> EsResult<Held> {
+pub(crate) fn hold(srv: &Server, of: &Source, id: &str) -> EsResult<Held> {
     let mut out = Held {
         shards: Vec::new(),
         local: Vec::new(),
@@ -563,7 +572,7 @@ fn elsewhere(
         }
     }
     let f = &held.shards[sh].1[at];
-    let dir = Scratch(srv, format!("{SCRATCH}/{}/{}", n.incarnation(), util::new_id()));
+    let dir = Scratch(srv, scratch());
     let base = format!("{}/seg", dir.1);
     let limiter = crate::snapshot::limiter(srv, "restore/".into(), None);
     let stop = || crate::snapshot::closing(srv);
@@ -699,7 +708,7 @@ fn lay_out(
 }
 
 /// The source is what it was when its segments were taken: nothing was written since.
-fn check_same(srv: &Server, name: &str, uuid: &str, was: &[u64], held: &Held, id: &str) -> EsResult<()> {
+pub(crate) fn check_same(srv: &Server, name: &str, uuid: &str, was: &[u64], held: &Held, id: &str) -> EsResult<()> {
     let changed = || state(format!("index {name} was changed while it was copied"));
     let of = source(srv, name).map_err(|_| changed())?;
     if of.index.uuid != uuid {
@@ -746,7 +755,7 @@ fn make(
         },
     );
     // (first the note: a file without one is never removed)
-    let claim = restore::note(srv, &plan)?;
+    let claim = crate::memgov::apart(|| restore::note(srv, &plan))?;
     let held = hold(srv, &of, &id)?;
     let (shards, jobs) = lay_out(srv, kind, &of, &held, &plan.indices[0].meta)?;
     plan.indices[0].shards = shards;
@@ -786,7 +795,7 @@ fn run(
 }
 
 /// The name is free, and the aliases can be given.
-fn check_names(srv: &Server, target: &str, aliases: &[(String, AliasMeta)]) -> EsResult<()> {
+pub(crate) fn check_names(srv: &Server, target: &str, aliases: &[(String, AliasMeta)]) -> EsResult<()> {
     restore::check_name(target)?;
     let cat = srv.cat();
     if let Some(i) = cat.indices.get(target) {
@@ -842,6 +851,51 @@ pub(crate) fn route(srv: &Server, req: &Request, name: &str, kind: Kind, target:
     create(srv, kind, name, target, asked, wait, copies)
 }
 
+/// Keeps the name for the index `meta`, and has `work` make it in the background: what comes of it is told.
+pub(crate) fn reserved(
+    srv: &Server,
+    target: &str,
+    meta: IndexMeta,
+    aliases: &[(String, AliasMeta)],
+    work: impl FnOnce(&Server, IndexMeta) -> EsResult<()> + Send + 'static,
+) -> EsResult<std::sync::mpsc::Receiver<EsResult<()>>> {
+    let plan = Plan::of_copy(
+        format!("[{target}]"),
+        RestoreIndex {
+            target: target.to_string(),
+            meta: meta.clone(),
+            shards: Vec::new(),
+            aliases: aliases.to_vec(),
+            sources: HashMap::new(),
+            failed: 0,
+            instead: None,
+            keeps: false,
+        },
+    );
+    restore::check_conflicts(srv, &plan, &srv.cat())?;
+    let mut reserved = Reserved::new(srv, "", "", &plan).map_err(|_| EsError::exists(target, "_na_"))?;
+    drop(plan);
+    crate::memgov::commit();
+    reserved.moved = true;
+    let id = reserved.id;
+    drop(reserved);
+    let (tell, told) = std::sync::mpsc::channel();
+    let job = move |srv: &Server| {
+        let _reserved = Reserved { srv, id, moved: false };
+        let r = crate::memgov::job(|| work(srv, meta));
+        if let Err(e) = &r {
+            crate::snapshot::warn("a copy of an index failed", e);
+        }
+        // (who asked may have stopped waiting)
+        let _ = tell.send(r);
+    };
+    if let Err(e) = in_background(srv, job) {
+        drop(Reserved { srv, id, moved: false });
+        return Err(e);
+    }
+    Ok(told)
+}
+
 fn create(
     srv: &Server,
     kind: Kind,
@@ -865,41 +919,10 @@ fn create(
     let meta = define(srv, kind, &of.settings, of.mapping.clone(), &asked, to)?;
     let needed = copies.of_new(meta.replicas)?;
     check_blocked(&of.settings, name)?;
-    let plan = Plan::of_copy(
-        format!("[{target}]"),
-        RestoreIndex {
-            target: target.to_string(),
-            meta: meta.clone(),
-            shards: Vec::new(),
-            aliases: asked.aliases.clone(),
-            sources: HashMap::new(),
-            failed: 0,
-            instead: None,
-            keeps: false,
-        },
-    );
-    restore::check_conflicts(srv, &plan, &srv.cat())?;
-    let mut reserved = Reserved::new(srv, "", "", &plan).map_err(|_| EsError::exists(target, "_na_"))?;
-    drop(plan);
-    crate::memgov::commit();
-    reserved.moved = true;
-    let id = reserved.id;
-    drop(reserved);
-    let (tell, told) = std::sync::mpsc::channel();
-    let (made, aliases) = (target.to_string(), asked.aliases);
-    let job = move |srv: &Server| {
-        let _reserved = Reserved { srv, id, moved: false };
-        let r = crate::memgov::job(|| run(srv, kind, of, meta, &made, aliases));
-        if let Err(e) = &r {
-            crate::snapshot::warn("a copy of an index failed", e);
-        }
-        // (who asked may have stopped waiting)
-        let _ = tell.send(r);
-    };
-    if let Err(e) = in_background(srv, job) {
-        drop(Reserved { srv, id, moved: false });
-        return Err(e);
-    }
+    let (made, aliases) = (target.to_string(), asked.aliases.clone());
+    let told = reserved(srv, target, meta, &asked.aliases, move |srv, meta| {
+        run(srv, kind, of, meta, &made, aliases)
+    })?;
     let answer =
         |known: bool, whole: bool| ok(json!({"acknowledged": known, "shards_acknowledged": whole, "index": target}));
     match told.recv_timeout(end.saturating_duration_since(Instant::now())) {
@@ -915,10 +938,69 @@ fn create(
     answer(true, whole)
 }
 
-/// Removes what an earlier run of this node had fetched to read.
+/// What this process writes beside the indices is under a name of its own.
+static RUN: std::sync::LazyLock<String> = std::sync::LazyLock::new(util::new_id);
+
+/// A place in the local storage for an index that nobody sees.
+pub(crate) fn scratch() -> String {
+    format!("{SCRATCH}/{}/{}", *RUN, util::new_id())
+}
+
+/// Copies the files of `made`, an index of this process, to where those of the index `meta` are; it is there when all
+/// of them are. `last`: asked right before that.
+pub(crate) fn put_in_place(
+    srv: &Server,
+    made: &Arc<Index>,
+    meta: IndexMeta,
+    target: &str,
+    last: impl Fn(&Server) -> EsResult<()> + Send + Sync + 'static,
+) -> EsResult<()> {
+    let uuid = meta.uuid.clone();
+    let mut plan = Plan::of_copy(
+        format!("[{target}]"),
+        RestoreIndex {
+            target: target.to_string(),
+            meta,
+            shards: Vec::new(),
+            aliases: Vec::new(),
+            sources: HashMap::new(),
+            failed: 0,
+            instead: None,
+            keeps: false,
+        },
+    );
+    let claim = crate::memgov::apart(|| restore::note(srv, &plan))?;
+    // (a segment whose files nobody uses any more loses them)
+    let (mut held, mut jobs) = (Vec::new(), Vec::new());
+    for sh in 0..made.shard_count() {
+        let (segs, seq) = made.capture_shard(sh)?;
+        let mut files = crate::snapshot::local_segments(made, &segs)?;
+        for f in &mut files {
+            let base = format!("{uuid}/{sh}/seg-{:08}", f.id);
+            for (ext, size, crc) in &f.files {
+                validate_seg_file(&base, ext)?;
+                jobs.push(Job {
+                    blob: format!("{}.{ext}", f.base),
+                    path: format!("{base}.{ext}"),
+                    sum: (*crc != 0).then_some((*size, *crc)),
+                });
+            }
+            f.base = base;
+        }
+        plan.indices[0].shards.push((seq, files));
+        held.push(segs);
+    }
+    plan.last = Some(Box::new(last));
+    let from: Box<Origin> = Box::new(|path| open_local(made, path));
+    match (srv.node.get(), claim) {
+        (Some(n), Some(claim)) => restore::run_cluster(srv, n, &*from, &J::Null, &plan, &jobs, claim).map(drop),
+        _ => restore::run_local(srv, &*from, &J::Null, &mut plan, &jobs, None),
+    }
+}
+
+/// Removes what an earlier run of this node had written there.
 pub(crate) fn sweep(srv: &Server) {
-    let Some(n) = srv.node.get() else { return };
-    let own = format!("{SCRATCH}/{}/", n.incarnation());
+    let own = format!("{SCRATCH}/{}/", *RUN);
     for f in srv.storage.list(SCRATCH).unwrap_or_default() {
         if !f.starts_with(&own) {
             let _ = srv.storage.delete(&f);

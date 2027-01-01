@@ -654,7 +654,18 @@ const REQUESTS: &[(&str, &str)] = &[
     ("", "POST /_queue/q «4000000^x»"),
     (MOVED, "POST /_ilm/move/i {\"current_step\":{\"phase\":\"new\",\"action\":\"complete\",\"name\":\"complete\"},\"next_step\":{\"phase\":\"hot\"}}"),
     ("", "POST /_mcp [{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"code\":\"return redis('SET','a','b')\"}}},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"«4000000^m»\"}]"),
+    (BLOCKED, "POST /i/_clone/j {\"aliases\":{«N*\"a#\":{}»}}"),
+    (BLOCKED, "POST /i/_split/j {\"settings\":{\"index.number_of_shards\":2}}"),
+    (SHARDS, "POST /i/_shrink/j"),
+    (SERIES, "POST /i/_downsample/j {\"fixed_interval\":\"1h\"}"),
 ];
+
+const SHARDS: &str =
+    "PUT /i {\"settings\":{\"number_of_shards\":2}};DOCS;PUT /i/_settings {\"index.blocks.write\":true}";
+const BLOCKED: &str = "DOCS;PUT /i/_settings {\"index.blocks.write\":true}";
+
+/// Each document is a series of its own: as many come out as go in.
+const SERIES: &str = "PUT /i {\"settings\":{\"index\":{\"mode\":\"time_series\",\"routing_path\":[\"h\"],\"time_series\":{\"start_time\":\"2026-01-01T00:00:00Z\",\"end_time\":\"2026-01-02T00:00:00Z\"}}},\"mappings\":{\"properties\":{\"@timestamp\":{\"type\":\"date\"},\"h\":{\"type\":\"keyword\",\"time_series_dimension\":true},\"c\":{\"type\":\"double\",\"time_series_metric\":\"gauge\"}}}};POST /i/_bulk?refresh=true «N^{\"create\":{}}¶{\"@timestamp\":\"2026-01-01T01:00:00Z\",\"h\":\"h#\",\"c\":#}¶»;PUT /i/_settings {\"index.blocks.write\":true}";
 
 const MOVED: &str = "PUT /_ilm/policy/p {\"policy\":{\"_meta\":{«N*\"m#\":[1,{}]»},\"phases\":{\"hot\":{\"min_age\":\"1000d\",\"actions\":{\"set_priority\":{\"priority\":«1^1»}}}}}};PUT /i {\"settings\":{\"index.lifecycle.name\":\"p\"}}";
 

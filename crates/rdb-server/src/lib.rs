@@ -112,6 +112,9 @@ mod dmname;
 mod docapi;
 mod doccount;
 mod docpos;
+mod downsample;
+#[cfg(test)]
+mod downsample_tests;
 mod dslife;
 #[cfg(test)]
 mod edge_tests;

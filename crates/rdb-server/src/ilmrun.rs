@@ -380,7 +380,7 @@ fn merges() -> rdb_common::sync::MutexGuard<'static, HashMap<String, Option<EsRe
 
 /// Merges `i` into `n` segments; `false`: that goes on.
 fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
-    let work = {
+    apart(srv, i, "indices:admin/forcemerge", {
         let i = i.clone();
         move |srv: &Server| match srv.node.get() {
             // (the primaries are on the nodes: the cluster's force merge reaches them)
@@ -394,7 +394,16 @@ fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
                 .map(drop),
             None => i.force_merge(n),
         }
-    };
+    })
+}
+
+/// Runs work that takes long, one for an index at a time; `false`: it goes on.
+fn apart(
+    srv: &Server,
+    i: &Arc<Index>,
+    what: &'static str,
+    work: impl FnOnce(&Server) -> EsResult<()> + Send + 'static,
+) -> EsResult<bool> {
     // (who calls it without the loop waits)
     let Some(shared) = srv.shared().filter(|_| RUNNER.load(Ordering::Relaxed)) else {
         return work(srv).map(|()| true);
@@ -418,7 +427,7 @@ fn merge(srv: &Server, i: &Arc<Index>, n: usize) -> EsResult<bool> {
         merges().insert(uuid, Some(r));
         Ok(json!({}))
     };
-    let started = crate::tasks::spawn(srv, "indices:admin/forcemerge", format!("ILM: [{}]", i.name), run);
+    let started = crate::tasks::spawn(srv, what, format!("ILM: [{}]", i.name), run);
     if let Err(e) = started {
         merges().remove(&i.uuid);
         return Err(e);
@@ -461,6 +470,10 @@ fn run_action(
     p: &J,
     st: &mut Map<String, J>,
 ) -> EsResult<Outcome> {
+    // (also where it has been done: the index has the name of what would be made of it)
+    if action == "downsample" && downsampled(i, p)?.is_none() {
+        return Ok(Outcome::Done);
+    }
     if matches!(
         action,
         "readonly" | "forcemerge" | "shrink" | "downsample" | "searchable_snapshot"
@@ -549,6 +562,7 @@ fn run_action(
             }
         }
         "rollover" => rollover(srv, i, p, st),
+        "downsample" => downsample(srv, i, phase, p, st),
         "delete" => {
             // the write index of a data stream goes with the stream when it is its only one, else it stays until a
             // rollover
@@ -597,6 +611,78 @@ fn run_action(
         }
         other => Err(EsError::unsupported(format!("the ILM action [{other}]"))),
     }
+}
+
+/// The name of the index that the action makes of this one; `None`: there is nothing to do.
+fn downsampled(i: &Index, p: &J) -> EsResult<Option<String>> {
+    let s = i.settings.read().map_err(|_| EsError::illegal("settings"))?;
+    let interval = p["fixed_interval"].as_str().unwrap_or_default();
+    let target = crate::downsample::target_name(&s, &i.name, interval);
+    Ok((crate::downsample::is_time_series(&s) && target != i.name).then_some(target))
+}
+
+/// A downsampled index takes the place of this one.
+fn downsample(srv: &Server, i: &Arc<Index>, phase: &str, p: &J, st: &Map<String, J>) -> EsResult<Outcome> {
+    use crate::downsample::{begin, end_time, finish, made_of, swap_aliases, swap_in_stream, Config, Method};
+    let Some(target) = downsampled(i, p)? else {
+        return Ok(Outcome::Done);
+    };
+    let end = i.settings.read().ok().and_then(|s| end_time(&s));
+    if let Some(end) = end.filter(|end| (now() as i64) < *end) {
+        let why = format!(
+            "The [index.time_series.end_time] setting for index [{}] is [{end}]. Waiting until the index's time series end time lapses before proceeding with action [downsample] as the index can still accept writes.",
+            i.name
+        );
+        return Ok(Outcome::Wait(
+            "check-ts-end-time-passed",
+            Some(json!({ "message": why })),
+        ));
+    }
+    let Some(made) = made_of(srv, i, &target)? else {
+        if !flag(i, "index.blocks.write") {
+            update(srv, i, json!({"index.blocks.write": true}))?;
+        }
+        let method = Method::of(p["sampling_method"].as_str().unwrap_or("aggregate"))?;
+        let cfg = Config::new(p["fixed_interval"].as_str().unwrap_or_default(), method)?;
+        let (name, to) = (i.name.clone(), target.clone());
+        let work = move |srv: &Server| finish(begin(srv, &name, &to, cfg)?);
+        return match apart(srv, i, "indices:admin/xpack/downsample", work)? {
+            // (the next look goes on with what was made)
+            true if srv.cat().indices.contains_key(&target) => downsample(srv, i, phase, p, st),
+            _ => Ok(Outcome::Wait("downsample", None)),
+        };
+    };
+    let force = p.get("force_merge_index").and_then(crate::sparse::boolean) == Some(true);
+    if force && !merge(srv, &made, 1)? {
+        return Ok(Outcome::Wait("forcemerge", None));
+    }
+    // the new index goes on behind this action, as old as the one it is made of
+    let policy = get_str(st, "policy").to_string();
+    let mut next = st.clone();
+    next.insert("uuid".into(), made.uuid.as_str().into());
+    next.insert("lifecycle_date".into(), lifecycle_date(i, st).into());
+    let def = phase_def(srv, st);
+    let mut actions = actions_of(phase, &def).into_iter().skip_while(|a| a.0 != "downsample");
+    match actions.nth(1) {
+        Some((a, _)) => set_step(&mut next, Some(a), first_step(a)),
+        None => set_step(&mut next, Some("complete"), "complete"),
+    }
+    let old = srv.meta_doc(STATE, &made.name);
+    if old.as_ref().is_none_or(|o| o["uuid"] != made.uuid.as_str()) {
+        keep_state(srv, &made.name, old.as_deref(), next)?;
+    }
+    if setting_str(&made, "index.lifecycle.name").as_deref() != Some(&policy) {
+        update(srv, &made, json!({ "index.lifecycle.name": policy }))?;
+    }
+    match crate::datastream::stream_of(srv, &i.name) {
+        Some((name, ..)) => swap_in_stream(srv, &name, i, &made)?,
+        // (it took the place in the stream already, and the source was to go)
+        None if crate::datastream::stream_of(srv, &made.name).is_some() => {
+            crate::index::more_changes(1, || srv.delete_this_index(i))?
+        }
+        None => swap_aliases(srv, i, &made)?,
+    }
+    Ok(Outcome::Deleted)
 }
 
 fn rollover(srv: &Server, i: &Arc<Index>, p: &J, st: &mut Map<String, J>) -> EsResult<Outcome> {

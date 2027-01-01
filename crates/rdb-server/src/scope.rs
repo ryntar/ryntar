@@ -255,7 +255,7 @@ pub(crate) fn place(method: &str, parts: &[&str]) -> Option<Place> {
         [_, "_doc", _, "_update"] | [_, "_termvectors"] | [_, "_termvectors", _] => FIRST_ONE,
         [_, "_rollover"] => Rollover(&[(0, One)]),
         [_, "_rollover", _] => Rollover(&[(0, One), (2, One)]),
-        [_, "_clone" | "_shrink" | "_split", _] => Rollover(&[(0, One), (2, One)]),
+        [_, "_clone" | "_shrink" | "_split" | "_downsample", _] => Rollover(&[(0, One), (2, One)]),
         [_, "_alias"] | [_, "_alias", _] if matches!(method, "GET" | "HEAD") => FIRST,
         [_, "_alias" | "_aliases", _] if method == "DELETE" => Path(&[(0, Own), (2, Aliases)]),
         [_, "_alias" | "_aliases", _] => Path(&[(0, Own), (2, One)]),
@@ -378,6 +378,7 @@ fn action(method: &str, parts: &[&str]) -> (&'static str, &'static str) {
             "_close" => ("indices:admin/close", MANAGE),
             "_open" => ("indices:admin/open", MANAGE),
             "_clone" | "_shrink" | "_split" => ("indices:admin/resize", MANAGE),
+            "_downsample" => ("indices:admin/xpack/downsample", MANAGE),
             "_rollover" => ("indices:admin/rollover", "manage_follow_index,manage,all"),
             "_resolve" => ("indices:admin/resolve/index", "view_index_metadata,manage,read,all"),
             "_data_stream" if get => ("indices:admin/data_stream/get", VIEW),
@@ -1852,13 +1853,16 @@ mod tests {
         }
         let a = cred(Credential::new("a", "x", Role::None).on(Role::Admin, ["open*"]));
         let w = cred(Credential::new("w", "x", Role::None).on(Role::Write, ["open*"]));
-        for how in ["_clone", "_split", "_shrink"] {
-            refused(&s, a, &format!("PUT /secret/{how}/openc"), "");
-            refused(&s, a, &format!("PUT /open1/{how}/stolen"), "");
-            refused(&s, w, &format!("PUT /open1/{how}/openc"), "");
-            refused(&s, reader(), &format!("PUT /open1/{how}/openc"), "");
+        for how in ["_clone", "_split", "_shrink", "_downsample"] {
+            refused(&s, a, &format!("POST /secret/{how}/openc"), "");
+            refused(&s, a, &format!("POST /open1/{how}/stolen"), "");
+            refused(&s, w, &format!("POST /open1/{how}/openc"), "");
+            refused(&s, reader(), &format!("POST /open1/{how}/openc"), "");
             let split = r#"{"settings":{"index.number_of_shards":1}}"#;
-            assert_eq!(call(&s, a, &format!("PUT /openalias/{how}/openc"), split).0, 404);
+            assert_eq!(
+                call(&s, a, &format!("POST /openalias/{how}/openc"), split).0,
+                if how == "_downsample" { 400 } else { 404 }
+            );
         }
         refused(&s, a, "PUT /open1/_clone/openc", r#"{"aliases":{"stolen":{}}}"#);
         assert_eq!(call(&s, None, "HEAD /openc", "").0, 404);

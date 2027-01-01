@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value as J};
 use crate::api::Server;
 use crate::btree::BTreeMap;
 use crate::datastream::{self, indices_of, SECTION};
+use crate::downsample::{Config, Method};
 use crate::error::{EsError, EsResult};
 use crate::http::Request;
 use crate::index::Index;
@@ -43,15 +44,162 @@ pub(crate) fn read(what: &str, o: &Map<String, J>) -> EsResult<Map<String, J>> {
                 }
                 _ => return Err(wrong()),
             },
-            // (what is not done is not to be promised)
             "downsampling" | "downsampling_method" | "frozen_after" if v.is_null() => None,
-            "downsampling" | "downsampling_method" | "frozen_after" => {
-                return Err(EsError::unsupported(format!("[{k}] of the lifecycle of a data stream")))
+            "downsampling" => {
+                let list = v.as_array().ok_or_else(wrong)?;
+                rounds(list).map_err(|e| {
+                    let why = format!("[{{pos}}] [{what}] failed to parse field [{k}]");
+                    let mut x = EsError::x_content(why).at_value(k);
+                    x.extra.push(("caused_by".into(), J::Object(e.cause())));
+                    x
+                })?;
+                out.insert(k.clone(), v.clone())
             }
+            "downsampling_method" => {
+                let name = v.as_str().ok_or_else(wrong)?;
+                Method::of(name).map_err(|e| {
+                    let why = format!("[{{pos}}] [{what}] failed to parse field [{k}]");
+                    let mut x = EsError::x_content(why).at_value(k);
+                    x.extra.push(("caused_by".into(), J::Object(e.cause())));
+                    x
+                })?;
+                out.insert(k.clone(), v.clone())
+            }
+            // (what is not done is not to be promised)
+            "frozen_after" => return Err(EsError::unsupported(format!("[{k}] of the lifecycle of a data stream"))),
             _ => return Err(EsError::x_content(format!("[{{pos}}] [{what}] unknown field [{k}]")).at_key(k)),
         };
     }
+    let built = match out.get("downsampling").and_then(J::as_array) {
+        Some(list) => check_rounds(&rounds(list)?),
+        None if out.contains_key("downsampling_method") => Err(EsError::illegal(
+            "Downsampling method can only be set when there is at least one downsampling round.",
+        )),
+        None => Ok(()),
+    };
+    built.map_err(|e| {
+        let mut x = EsError::x_content(format!("Failed to build [{what}] after last required field arrived"));
+        x.extra.push(("caused_by".into(), J::Object(e.cause())));
+        x
+    })?;
     Ok(out)
+}
+
+/// When an index is downsampled: once it is so old (in milliseconds, and as it was written).
+struct Round {
+    after: u64,
+    text: String,
+    config: Config,
+}
+
+fn rounds(list: &[J]) -> EsResult<Vec<Round>> {
+    const ROUND: &str = "downsampling_round";
+    let one = |r: &J| {
+        let o = r.as_object().ok_or_else(|| {
+            let of = crate::templates::token(r);
+            EsError::x_content(format!("[{{pos}}] [{ROUND}] Expected START_OBJECT but was: {of}"))
+        })?;
+        let (mut after, mut interval) = (None, None);
+        for (k, v) in o {
+            let text = || {
+                let of = crate::templates::token(v);
+                let why = format!("[{{pos}}] [{ROUND}] {k} doesn't support values of type: {of}");
+                v.as_str().ok_or_else(|| EsError::x_content(why).at_value(k))
+            };
+            match k.as_str() {
+                "after" => after = Some(text()?),
+                "fixed_interval" => interval = Some(text()?),
+                _ => return Err(EsError::x_content(format!("[{{pos}}] [{ROUND}] unknown field [{k}]")).at_key(k)),
+            }
+        }
+        let interval = interval.ok_or_else(|| EsError::illegal("Required [fixed_interval]"))?;
+        let text = after.ok_or_else(|| EsError::illegal("Required [after]"))?;
+        let config = Config::new(interval, Method::Aggregate)?;
+        if config.about() < 300_000 {
+            return Err(EsError::illegal(format!(
+                "A downsampling round must have a fixed interval of at least five minutes but found: {interval}"
+            )));
+        }
+        let after = crate::ixsettings::time("after", text)?;
+        Ok(Round {
+            after: after.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            text: text.to_string(),
+            config,
+        })
+    };
+    list.iter().map(one).collect()
+}
+
+fn check_rounds(all: &[Round]) -> EsResult<()> {
+    if all.is_empty() {
+        return Err(EsError::illegal(
+            "Downsampling configuration should have at least one round configured.",
+        ));
+    }
+    if all.len() > 10 {
+        return Err(EsError::illegal(format!(
+            "Downsampling configuration supports maximum 10 configured rounds. Found: {}",
+            all.len()
+        )));
+    }
+    for w in all.windows(2) {
+        if w[1].after < w[0].after {
+            return Err(EsError::illegal(format!(
+                "A downsampling round must have a later 'after' value than the proceeding, {} is not after {}.",
+                w[1].text, w[0].text
+            )));
+        }
+        crate::downsample::check_intervals(&w[0].config, &w[1].config)?;
+    }
+    Ok(())
+}
+
+/// Downsamples an index of the stream that is old enough; `false`: there was nothing to do.
+fn downsample(srv: &Server, name: &str, i: &Index, age: u64, l: &Map<String, J>) -> EsResult<bool> {
+    use crate::downsample::{begin, config_of, is_time_series, made_of, swap_in_stream, target_name};
+    let s = i
+        .settings
+        .read()
+        .map(|s| s.clone())
+        .map_err(|_| EsError::illegal("settings"))?;
+    let all = rounds(l.get("downsampling").and_then(J::as_array).map_or(&[], |a| a))?;
+    let Some(round) = all.iter().rev().find(|r| age >= r.after).filter(|_| is_time_series(&s)) else {
+        return Ok(false);
+    };
+    let target = target_name(&s, &i.name, &round.config.interval);
+    // (it may have been downsampled more by another lifecycle)
+    if target == i.name || config_of(&s).is_some_and(|c| c.about() >= round.config.about()) {
+        return Ok(false);
+    }
+    if let Some(made) = made_of(srv, i, &target)? {
+        return swap_in_stream(srv, name, i, &made).map(|()| true);
+    }
+    let blocked = s.raw.get("index.blocks.write").map(crate::mapping::json_word);
+    if blocked.as_deref() != Some("true") {
+        let Some(shared) = srv.cat().indices.get(&i.name).cloned() else {
+            return Ok(false);
+        };
+        srv.update_settings_shared(&shared, &json!({"index.blocks.write": true}))?;
+    }
+    let method = l.get("downsampling_method").and_then(J::as_str).unwrap_or("aggregate");
+    let cfg = Config::new(&round.config.interval, Method::of(method)?)?;
+    match begin(srv, &i.name, &target, cfg) {
+        // (it goes on, and a later round puts it in place)
+        Ok(Some(told)) => match told.try_recv() {
+            Ok(r) => r?,
+            Err(_) => return Ok(true),
+        },
+        Ok(None) => {}
+        // (one that is being made keeps the name)
+        Err(e) if e.typ == "resource_already_exists_exception" && !srv.cat().indices.contains_key(&target) => {
+            return Ok(true)
+        }
+        Err(e) => return Err(e),
+    }
+    match made_of(srv, i, &target)? {
+        Some(made) => swap_in_stream(srv, name, i, &made).map(|()| true),
+        None => Ok(true),
+    }
 }
 
 /// `data_retention` in milliseconds.
@@ -278,19 +426,26 @@ fn step(srv: &Server, name: &str, ds: &J) -> EsResult<()> {
         // (what is too old goes also when there can be no new index, all the more then)
         done = datastream::rollover(srv, name, false, &conditions).map(drop);
     }
-    let Some(kept) = kept else { return done };
     for index in all {
         let Some(i) = srv.cat().indices.get(&index).cloned() else {
             continue;
         };
+        // (documents may still come into it)
+        let end = i.settings.read().ok().and_then(|s| crate::downsample::end_time(&s));
+        if has_policy(&i) || end.is_some_and(|end| now as i64 <= end) {
+            continue;
+        }
         let (made, rolled) = dates(srv, &i, name);
-        if !has_policy(&i) && now.saturating_sub(rolled.unwrap_or(made)) >= kept {
-            // (the stream may have got another lifecycle meanwhile)
-            let now = datastream::get(srv, name);
-            if now.is_some_and(|d| d["lifecycle"] == ds["lifecycle"]) {
-                // (one that cannot be deleted now does not keep the others)
+        let age = now.saturating_sub(rolled.unwrap_or(made));
+        // (the stream may have got another lifecycle meanwhile)
+        let same = || datastream::get(srv, name).is_some_and(|d| d["lifecycle"] == ds["lifecycle"]);
+        // (one that cannot be changed now does not keep the others)
+        if kept.is_some_and(|kept| age >= kept) {
+            if same() {
                 done = done.and(srv.delete_this_index(&i).map(drop));
             }
+        } else if l.get("downsampling").is_some_and(|d| !d.is_null()) && same() {
+            done = done.and(downsample(srv, name, &i, age, l).map(drop));
         }
     }
     done
