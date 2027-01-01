@@ -4179,3 +4179,38 @@ fn a_pattern_held_against_a_long_name_has_an_end() {
     assert!(matches!(c.cmd(&["PUBSUB", "CHANNELS", "*[a]"]), V::A(v) if v.len() == 1));
     s.stop();
 }
+
+/// A script or a transaction that has begun to write is not stopped by what the server is short of since: half of a
+/// transfer would stay.
+#[test]
+fn what_has_begun_to_write_goes_on() {
+    let s = start(None);
+    let mut c = Cli::new(s.addr);
+    let used = |c: &mut Cli| match c.cmd(&["INFO", "memory"]) {
+        V::B(t) => {
+            let t = String::from_utf8(t).unwrap();
+            let n = t.lines().find_map(|l| l.strip_prefix("used_memory:")).unwrap();
+            n.trim().parse::<usize>().unwrap()
+        }
+        o => panic!("{o:?}"),
+    };
+    let long = "x".repeat(2_000_000);
+    // (the second and the third have a value that takes the memory for itself)
+    let script = "redis.call('SET',KEYS[1],ARGV[1]) redis.call('SET',KEYS[2],'1') redis.call('SETRANGE',KEYS[3],2000000,'1') return 1";
+    let max = (used(&mut c) + 1_000_000).to_string();
+    c.cmd(&["CONFIG", "SET", "maxmemory", &max]);
+    assert_eq!(c.cmd(&["EVAL", script, "3", "a", "b", "d", &long]), V::I(1));
+    assert_eq!(c.cmd(&["MGET", "b"]), arr(&["1"]));
+    // (and none that begins past the limit)
+    assert!(matches!(c.cmd(&["EVAL", script, "3", "a", "b", "d", "1"]), V::E(e) if e.contains("OOM")));
+    // (one that frees something first has begun to write)
+    let free = "redis.call('DEL',KEYS[1]) redis.call('SET',KEYS[2],'2') return 1";
+    assert!(matches!(c.cmd(&["EVAL", free, "2", "none", "b"]), V::E(e) if e.contains("OOM")));
+    assert_eq!(c.cmd(&["EVAL", free, "2", "a", "b"]), V::I(1));
+    c.cmd(&["FLUSHALL"]);
+    for q in [&["MULTI"][..], &["SET", "a", &long], &["SET", "b", "1"], &["EVAL", free, "2", "none", "c"]] {
+        c.cmd(q);
+    }
+    assert_eq!(c.cmd(&["EXEC"]), V::A(vec![V::S("OK".into()), V::S("OK".into()), V::I(1)]));
+    s.stop();
+}

@@ -92,6 +92,8 @@ struct Run<'a, 'k> {
     o: &'a Opts,
     flags: u32,
     resp3: bool,
+    /// Memory was past its limit when the script began.
+    full: bool,
     /// The shards and the slots that move as they were when the script had its locks: what may be written does not
     /// change in the middle of it (a move that begins meanwhile waits for the locks).
     slots: crate::migrate::Places,
@@ -2019,7 +2021,9 @@ impl Kv {
             flags |= NO_WRITES;
         }
         let replica = self.repl.replica.load(Ordering::Relaxed);
-        if flags & DECLARED != 0 && flags & NO_WRITES == 0 {
+        // (the transaction it is in has changed something)
+        let amid = held.as_ref().is_some_and(|c| c.wrote);
+        if flags & DECLARED != 0 && flags & NO_WRITES == 0 && !amid {
             if replica {
                 out!(Reply::err("READONLY You can't write against a read only replica."));
             }
@@ -2096,12 +2100,14 @@ impl Kv {
                 p
             }
         };
+        let full = self.over_limit() && self.policy() == Policy::NoEviction;
         let run = RefCell::new(Run {
             c,
             kv: self,
             o,
             flags,
             resp3: false,
+            full,
             slots,
         });
         self.script_kill.store(false, Ordering::Relaxed);
@@ -2779,6 +2785,7 @@ fn rcall(lua: &Lua, run: &RefCell<Run>, args: Option<Vec<Bytes>>) -> mlua::Resul
                 }
                 if spec.write() && !rr.c.fx.journal.is_empty() {
                     rr.kv.script_wrote.store(true, Ordering::Relaxed);
+                    rr.c.wrote = true;
                 }
                 reply
             }
@@ -2865,8 +2872,10 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
             }
         }
     }
+    // (from its first write on the state of the server does not stop it, which would leave half of what it does)
+    let wrote = r.c.wrote;
     if spec.write() {
-        if let Some(e) = r.kv.no_writes() {
+        if let Some(e) = (!wrote).then(|| r.kv.no_writes()).flatten() {
             return Some(e);
         }
         if r.flags & NO_WRITES != 0 {
@@ -2878,25 +2887,18 @@ fn check(r: &Run, spec: &Spec, argv: &[Bytes]) -> Option<Reply> {
                 spec.name
             )));
         }
-        if r.kv.repl.replica.load(Ordering::Relaxed) {
+        if !wrote && r.kv.repl.replica.load(Ordering::Relaxed) {
             return Some(Reply::err("READONLY You can't write against a read only replica."));
         }
     }
-    // (not in the middle of what it writes)
-    if spec.flags & cmd::DENYOOM != 0
-        && !r.o.loading
-        && !r.o.over_limit
-        && r.kv.crowded.load(Ordering::Relaxed)
-        && !r.kv.script_wrote.load(Ordering::Relaxed)
-    {
-        return Some(crate::behind());
-    }
-    if spec.flags & cmd::DENYOOM != 0
-        && r.flags & ALLOW_OOM == 0
-        && r.kv.over_limit()
-        && r.kv.policy() == Policy::NoEviction
-    {
-        return Some(oom());
+    if spec.flags & cmd::DENYOOM != 0 && !wrote {
+        if !r.o.loading && !r.o.over_limit && r.kv.crowded.load(Ordering::Relaxed) {
+            return Some(crate::behind());
+        }
+        // (what there is no memory for at all is refused by the command itself, see `refuse`)
+        if r.flags & ALLOW_OOM == 0 && r.full {
+            return Some(oom());
+        }
     }
     None
 }

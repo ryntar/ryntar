@@ -143,6 +143,9 @@ pub struct Ctx<'a> {
     pub custom_journal: bool,
     /// Called from a Lua script (SORT orders what it would leave unordered, as Redis does there).
     pub script: bool,
+    /// The script or the transaction has changed something: what the server is short of (memory under `maxmemory`, replicas)
+    /// does not stop it in the middle any more, as in Redis.
+    pub wrote: bool,
     /// Nothing else is in this transaction: a command that makes many records may write them as it makes them.
     pub alone: bool,
     /// The database of the client (`SELECT`): the keys in `argv` are already its stored names.
@@ -186,6 +189,7 @@ impl<'a> Ctx<'a> {
             retry_as: None,
             custom_journal: false,
             script: false,
+            wrote: false,
             alone: false,
             leaves: false,
             db: 0,
@@ -236,7 +240,7 @@ impl<'a> Ctx<'a> {
             crate::refuse::room(bytes);
         }
         let max = self.kv.maxmemory();
-        if bytes < SMALL || max == 0 || self.loading || self.kv.repl.replica.load(Relaxed) {
+        if bytes < SMALL || max == 0 || self.loading || self.wrote || self.kv.repl.replica.load(Relaxed) {
             return Ok(());
         }
         let all = self.kv.growing.fetch_add(bytes, Relaxed) + bytes;

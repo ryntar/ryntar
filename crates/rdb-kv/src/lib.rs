@@ -1184,6 +1184,7 @@ impl Kv {
                 }
                 Step::Script(argv, db) => {
                     c.db = db;
+                    c.wrote |= !recs.is_empty();
                     let (r, back) = self.script_in(Some(c), &argv, &Opts { db, ..*o });
                     let held = rdb_common::sync::Firm::new();
                     c = back.unwrap_or_else(|| unreachable!("a script gives its locks back"));
@@ -1212,11 +1213,14 @@ impl Kv {
                 replies.push(unknown_command(&argv));
                 continue;
             };
-            if spec.write() && self.repl.replica.load(Ordering::Relaxed) {
+            // (once it has changed something, the state of the server does not stop it half way)
+            c.wrote |= !recs.is_empty();
+            let begins = !c.wrote;
+            if spec.write() && begins && self.repl.replica.load(Ordering::Relaxed) {
                 replies.push(Reply::err("READONLY You can't write against a read only replica."));
                 continue;
             }
-            if let Some(e) = spec.write().then(|| self.no_writes()).flatten() {
+            if let Some(e) = (spec.write() && begins).then(|| self.no_writes()).flatten() {
                 replies.push(e);
                 continue;
             }
@@ -1227,11 +1231,12 @@ impl Kv {
                 )));
                 continue;
             }
-            if spec.flags & cmd::DENYOOM != 0 && self.crowded.load(Ordering::Relaxed) {
+            if spec.flags & cmd::DENYOOM != 0 && begins && self.crowded.load(Ordering::Relaxed) {
                 replies.push(behind());
                 continue;
             }
-            if spec.flags & cmd::DENYOOM != 0 && (full || self.over_limit() && self.policy() == Policy::NoEviction) {
+            let over = || self.over_limit() && self.policy() == Policy::NoEviction;
+            if spec.flags & cmd::DENYOOM != 0 && (full || begins && over()) {
                 replies.push(oom());
                 continue;
             }
